@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quadratic-agi"
+version = "0.1.0"
+description = "Auditoria quadrática e ambiente de treino para raciocínio algébrico"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "ortools>=9.0",
+    "numpy",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+boolcrypt = ["boolcrypt"]
+dev = ["pytest", "pytest-cov", "black", "ruff", "mypy"]
+
+[project.scripts]
+quadratic-agi = "quadratic_agi.cli:main"

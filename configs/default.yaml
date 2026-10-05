@@ -1,0 +1,16 @@
+audit:
+  k: [4]
+  timeout: 3600
+  max_solutions: 1000000
+
+env:
+  max_steps: 10
+  task_kinds:
+    - classify_graph
+    - compute_arf
+    - agl_equiv
+
+train:
+  episodes: 1000
+  learning_rate: 0.001
+  seed: 42
