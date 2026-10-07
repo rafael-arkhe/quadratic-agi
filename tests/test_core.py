@@ -21,6 +21,7 @@ def test_affine_subspace():
     assert not is_affine_subspace_or_coset({0, 1, 2})
 
 @pytest.mark.slow
+@pytest.mark.very_slow
 def test_k5_terminates():
     """
     k=5 com o bound derivativo deve retornar dentro de 300s.

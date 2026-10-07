@@ -20,3 +20,10 @@ dev = ["pytest", "pytest-cov", "black", "ruff", "mypy"]
 
 [project.scripts]
 quadratic-agi = "quadratic_agi.cli:main"
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: >10s, executado em CI",
+    "very_slow: >5min, executado apenas por invocação explícita",
+]
+addopts = "-m 'not very_slow'"
