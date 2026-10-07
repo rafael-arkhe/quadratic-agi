@@ -324,7 +324,12 @@ def enumerate_quadratic_h(k, timeout=3600, max_solutions=1_000_000,
 
     collector = Collector()
     status = solver.Solve(model, collector)
-    collector.timed_out = (status == cp_model.UNKNOWN)
+
+    # We stopped early due to max_solutions (so status might be FEASIBLE not OPTIMAL)
+    # or due to timeout (so status might be UNKNOWN or FEASIBLE)
+    # If we reached max_solutions, it's considered timed out
+    capped = len(collector.solutions) >= max_solutions
+    collector.timed_out = (status == cp_model.UNKNOWN) or capped or (status == cp_model.FEASIBLE and not capped)
 
     if verbose:
         print(f"  CP-SAT: {len(collector.solutions)} soluções "

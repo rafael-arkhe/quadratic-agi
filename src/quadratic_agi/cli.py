@@ -1,59 +1,77 @@
+#!/usr/bin/env python3
+"""
+quadratic_agi.cli — interface de linha de comando.
+
+Uso:
+    quadratic-agi audit --k 3 4
+    quadratic-agi audit --k 4 --json results.json
+    quadratic-agi gl
+"""
 import argparse
+import json
+import sys
 
 from .core.quadratic_audit_v7 import audit, gillot_langevin_reference
-from .env.environment import QuadraticEnv
-from .env.tasks import TaskGenerator
-from .train.dataset import save_traces
-from .train.policy import RandomPolicy
-from .train.rlvr import train_rlvr
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Quadratic AGI")
-    sub = parser.add_subparsers(dest="cmd")
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="quadratic-agi",
+        description="Auditoria de h: {±1}^k -> {-1,0,1} quadráticas.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
 
-    p_audit = sub.add_parser("audit")
-    p_audit.add_argument("--k", type=int, nargs="+", default=[4])
-    p_audit.add_argument("--timeout", type=int, default=3600)
-    p_audit.add_argument("--json", type=str, default=None)
+    p_audit = sub.add_parser("audit", help="Enumera e audita h quadráticas")
+    p_audit.add_argument(
+        "--k", type=int, nargs="+", default=[4],
+        help="Dimensões a auditar (default: 4)",
+    )
+    p_audit.add_argument(
+        "--timeout", type=int, default=3600,
+        help="Timeout do CP-SAT em segundos (default: 3600)",
+    )
+    p_audit.add_argument(
+        "--max-solutions", type=int, default=1_000_000,
+        help="Cap de soluções (default: 1_000_000)",
+    )
+    p_audit.add_argument(
+        "--json", type=str, default=None,
+        help="Exportar resultados para JSON",
+    )
+    p_audit.add_argument(
+        "--quiet", action="store_true",
+        help="Suprimir progresso",
+    )
 
-    p_gen = sub.add_parser("generate")
-    p_gen.add_argument("--kind", type=str, default="classify_graph")
-    p_gen.add_argument("--k", type=int, default=4)
-    p_gen.add_argument("--n", type=int, default=5)
+    sub.add_parser("gl", help="Referência Gillot–Langevin 2023")
 
-    p_train = sub.add_parser("train")
-    p_train.add_argument("--episodes", type=int, default=100)
-    p_train.add_argument("--output", type=str, default="traces.jsonl")
+    args = parser.parse_args(argv)
 
-    sub.add_parser("gl")
-
-    args = parser.parse_args()
-
-    if args.cmd == "audit":
-        for k in args.k:
-            audit(k, timeout=args.timeout)
-
-    elif args.cmd == "generate":
-        gen = TaskGenerator(seed=42)
-        for i in range(args.n):
-            task = gen.generate(args.kind, args.k)
-            print(f"[{i}] {task.prompt}")
-            print(f"    solução: {task.solution}")
-
-    elif args.cmd == "train":
-        env = QuadraticEnv(TaskGenerator(seed=42))
-        policy = RandomPolicy(seed=42)
-        traces = train_rlvr(policy, env, episodes=args.episodes)
-        save_traces(traces, args.output)
-        print(f"Traces salvos em {args.output}")
-
-    elif args.cmd == "gl":
+    if args.command == "gl":
         gillot_langevin_reference()
+        return 0
 
-    else:
-        parser.print_help()
+    if args.command == "audit":
+        results = []
+        for k in args.k:
+            r = audit(
+                k,
+                timeout=args.timeout,
+                max_solutions=args.max_solutions,
+                verbose=not args.quiet,
+            )
+            if r is not None:
+                results.append(r)
+
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as f:
+                json.dump(results, f, indent=2)
+            print(f"\nResultados exportados para {args.json}")
+        return 0
+
+    parser.print_help()
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
