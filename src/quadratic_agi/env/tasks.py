@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 import random
 
-from ..core.quadratic_audit_v4 import (
+from ..core.quadratic_audit_v7 import (
     classify_h_graph,
     compute_arf_binary,
     h_to_g,
