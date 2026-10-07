@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quadratic-agi"
+version = "0.7.3"
+description = "Auditoria quadrática e ambiente de treino para raciocínio algébrico"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "ortools>=9.0",
+    "arkhe-attestation>=0.1,<0.2",
+]
+
+[project.optional-dependencies]
+boolcrypt = ["boolcrypt"]
+dev = [
+    "pytest",
+]
+
+[project.scripts]
+quadratic-agi = "quadratic_agi.cli:main"
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: >10s, runs in CI",
+    "very_slow: >5min, opt-in via --run-very-slow",
+]
+# Sem addopts: very_slow é skipped pelo conftest.py
+# a menos que --run-very-slow seja passado.
+# Isto evita o problema de múltiplos -m combinados com AND.
+
+[tool.uv.sources]
+arkhe-attestation = { workspace = true }

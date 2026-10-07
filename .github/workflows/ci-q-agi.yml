@@ -1,0 +1,14 @@
+name: CI q-agi
+on:
+  push:
+    paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -e packages/arkhe-attestation
+      - run: pip install -e packages/q-agi[dev]
+      - run: pytest packages/q-agi/tests/
