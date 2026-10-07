@@ -1,6 +1,6 @@
 import argparse
 
-from .core.quadratic_audit_v4 import audit, gillot_langevin_reference
+from .core.quadratic_audit_v7 import audit, gillot_langevin_reference
 from .env.environment import QuadraticEnv
 from .env.tasks import TaskGenerator
 from .train.dataset import save_traces

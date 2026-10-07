@@ -2,7 +2,7 @@
 
 Ambiente verificável de álgebra computacional para treinar raciocínio algébrico especializado.
 
-O núcleo é o script `quadratic_audit_v4.py`, que:
+O núcleo é o script `quadratic_audit_v7.py`, que:
 - enumera funções quadráticas \(h:\{\pm1\}^k \to \{-1,0,1\}\);
 - calcula formas canónicas AGL para \(k \le 4\);
 - testa equivalência afim com BoolCrypt para \(k \ge 5\);
