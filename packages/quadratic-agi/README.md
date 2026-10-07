@@ -1,0 +1,72 @@
+# quadratic-agi
+
+Auditoria de funções quadráticas h: {±1}^k → {-1, 0, 1} e ambiente
+de treino para raciocínio algébrico.
+
+## Instalação
+
+```bash
+pip install -e ".[dev]"
+```
+
+Dependência opcional (equivalência AGL exacta para k ≥ 5):
+```bash
+pip install -e ".[dev,boolcrypt]"
+```
+
+## Uso
+
+### Linha de comando
+
+```bash
+# Auditoria para k=3 e k=4
+quadratic-agi audit --k 3 4
+
+# Exportar resultados para JSON
+quadratic-agi audit --k 4 --json results.json
+
+# Referência Gillot–Langevin 2023
+quadratic-agi gl
+```
+
+### Python
+
+```python
+from quadratic_agi.core.quadratic_audit_v7 import audit
+
+r = audit(4)
+print(r["total"], r["escapes_agl"])
+```
+
+## Testes
+
+```bash
+# Suite rápida (fast + slow, exclui very_slow)
+pytest
+
+# Incluir o teste k=5 (~18 min)
+pytest --run-very-slow
+
+# Apenas very_slow
+pytest --run-very-slow -m very_slow
+
+# Apenas fast (excluir slow e very_slow)
+pytest -m "not slow"
+```
+
+## Resultados validados
+
+| k | total  | affine | degree 2 | escapes coset | escapes AGL |
+|:-:|-------:|-------:|---------:|--------------:|------------:|
+| 3 |   1107 |     33 |     1074 |             — |           — |
+| 4 |  13699 |     51 |    13648 |         13256 |        4512 |
+| 5 | 115009 |     73 |   114936 |             — |           — |
+
+O bound derivativo `|a_i| + Σ|a_ij| ≤ 4` está integrado no enumerador
+e é verificado em todas as soluções não-afins (`bound_violations == 0`).
+
+## Estrutura
+
+- `core/`: núcleo algébrico (enumeração CP-SAT, Arf, AGL, grafos).
+- `env/`: gerador de tarefas e verificadores.
+- `train/`: atestação de verificadores para RLVR.

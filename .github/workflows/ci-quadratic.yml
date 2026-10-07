@@ -1,0 +1,15 @@
+name: CI quadratic
+on:
+  push:
+    paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -e packages/arkhe-attestation
+      - run: pip install -e "packages/quadratic-agi[dev]"
+      - run: pytest packages/quadratic-agi/ -m "not very_slow"

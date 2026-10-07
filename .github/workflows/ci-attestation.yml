@@ -1,0 +1,13 @@
+name: CI attestation
+on:
+  push:
+    paths: ["packages/arkhe-attestation/**"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -e packages/arkhe-attestation[dev]
+      - run: pytest packages/arkhe-attestation/tests/

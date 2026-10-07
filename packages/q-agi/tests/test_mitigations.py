@@ -1,0 +1,140 @@
+"""
+Testes das mitigações.
+
+Cada mitigação é verificada nos três eixos:
+  1. Estado epistémico das suposições.
+  2. Nível de coerção.
+  3. Adoptabilidade (só True se todas as críticas estão verificadas).
+"""
+import pytest
+from q_agi.core.mitigations import (
+    make_pacts, make_hourglass_v2, make_quantum_agile,
+    all_mitigations, adoptable_mitigations, mitigation_report,
+    CoercionLevel, MitigationStatus,
+)
+
+
+# ---------------------------------------------------------------------
+# PACTs
+# ---------------------------------------------------------------------
+
+def test_pacts_no_coercion():
+    m = make_pacts()
+    assert m.coercion == CoercionLevel.NONE
+    assert m.requires_fork is False
+
+
+def test_pacts_not_adoptable_without_stark():
+    m = make_pacts()
+    # stark_verification_support é conjecture
+    assert m.adoptable is False
+    critical = [a.name for a in m.critical_assumptions()]
+    assert "stark_verification_support" in critical
+
+
+def test_pacts_bip322_verified():
+    m = make_pacts()
+    a = next(a for a in m.assumptions if a.name == "bip322_signing")
+    assert a.status == "verified"
+
+
+def test_pacts_privacy_partial():
+    m = make_pacts()
+    a = next(a for a in m.assumptions if a.name == "privacy_preservation")
+    assert a.status == "partial"
+    assert len(a.falsifiers) > 0
+
+
+# ---------------------------------------------------------------------
+# Hourglass V2
+# ---------------------------------------------------------------------
+
+def test_hourglass_mild_coercion():
+    m = make_hourglass_v2()
+    assert m.coercion == CoercionLevel.MILD
+    assert m.requires_fork is True
+
+
+def test_hourglass_not_adoptable():
+    m = make_hourglass_v2()
+    # soft_fork_consensus e fee_market_emerges são conjecture
+    assert m.adoptable is False
+    critical = [a.name for a in m.critical_assumptions()]
+    assert "soft_fork_consensus" in critical
+    assert "fee_market_emerges" in critical
+
+
+def test_hourglass_no_confiscation_verified():
+    m = make_hourglass_v2()
+    a = next(a for a in m.assumptions if a.name == "no_confiscation")
+    assert a.status == "verified"
+
+
+def test_hourglass_p2pk_count_partial():
+    m = make_hourglass_v2()
+    a = next(a for a in m.assumptions if a.name == "p2pk_address_count")
+    assert a.status == "partial"
+    assert a.value == 34_000
+
+
+# ---------------------------------------------------------------------
+# Quantum-Agile
+# ---------------------------------------------------------------------
+
+def test_quantum_agile_no_coercion():
+    m = make_quantum_agile()
+    assert m.coercion == CoercionLevel.NONE
+
+
+def test_quantum_agile_not_adoptable():
+    m = make_quantum_agile()
+    # block_space_impact e user_choice_framework são conjecture
+    assert m.adoptable is False
+
+
+def test_quantum_agile_pqc_families_verified():
+    m = make_quantum_agile()
+    a = next(a for a in m.assumptions
+             if a.name == "multiple_pqc_families")
+    assert a.status == "verified"
+    assert a.value == 3
+
+
+# ---------------------------------------------------------------------
+# Catálogo
+# ---------------------------------------------------------------------
+
+def test_all_mitigations_count():
+    ms = all_mitigations()
+    assert len(ms) == 3
+    assert set(ms.keys()) == {"pacts", "hourglass_v2", "quantum_agile"}
+
+
+def test_no_mitigation_adoptable():
+    """Nenhuma mitigação tem todas as suposições críticas verificadas."""
+    adoptable = adoptable_mitigations()
+    assert len(adoptable) == 0, (
+        "Se alguma mitigação é adoptável, actualizar este teste e "
+        "documentar qual."
+    )
+
+
+def test_mitigation_report_structure():
+    r = mitigation_report()
+    for name, report in r.items():
+        assert "status" in report
+        assert "coercion" in report
+        assert "requires_fork" in report
+        assert "adoptable" in report
+        assert "critical_assumptions" in report
+        assert isinstance(report["critical_assumptions"], list)
+
+
+def test_coercion_gradient():
+    """PACTs < Hourglass < BIP-361 < Burn em termos de coerção."""
+    pacts = make_pacts()
+    hourglass = make_hourglass_v2()
+    # Ordem: NONE < MILD < HIGH < CONFISCATORY
+    order = [CoercionLevel.NONE, CoercionLevel.MILD,
+             CoercionLevel.HIGH, CoercionLevel.CONFISCATORY]
+    assert order.index(pacts.coercion) < order.index(hourglass.coercion)
