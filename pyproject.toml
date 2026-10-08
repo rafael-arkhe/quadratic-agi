@@ -1,2 +1,5 @@
 [tool.uv.workspace]
 members = ["packages/*", "tools/*"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"

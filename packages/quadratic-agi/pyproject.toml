@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-boolcrypt = ["boolcrypt"]
+# boolcrypt = ["boolcrypt"]
 dev = [
     "pytest",
 ]
