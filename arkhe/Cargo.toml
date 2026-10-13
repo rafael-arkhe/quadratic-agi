@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/arkhe-core",
+    "crates/arkhe-verify",
+    "crates/arkhe-crypto",
+    "crates/arkhe-governance",
+    "crates/arkhe-wormgraph",
+    "crates/integration-tests",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+hex = "0.4"

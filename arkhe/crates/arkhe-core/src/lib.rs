@@ -1,0 +1,54 @@
+//! Kernel fail-closed para agentes autónomos verificáveis.
+
+pub mod autonomy;
+pub mod capabilities;
+pub mod enforcement;
+pub mod executor;
+
+pub use autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation, Policy};
+pub use capabilities::{Capability, CapabilityNamespace};
+pub use enforcement::{FailClosedGate, Verdict, Verifier};
+pub use executor::{AuthorizedAction, Effect, Executor};
+
+pub struct ArkheKernel<P: Policy = DefaultPolicy> {
+    gate: FailClosedGate,
+    limits: AutonomyLimits<P>,
+    capabilities: CapabilityNamespace,
+}
+
+impl<P: Policy> ArkheKernel<P> {
+    pub fn new(
+        gate: FailClosedGate,
+        limits: AutonomyLimits<P>,
+        capabilities: CapabilityNamespace,
+    ) -> Self {
+        Self {
+            gate,
+            limits,
+            capabilities,
+        }
+    }
+
+    /// Autoriza uma ação. Retorna um token que o executor exige.
+    ///
+    /// ATENÇÃO: este método NÃO executa efeitos. A execução obrigatória
+    /// é feita por `Executor::run`, que exige `AuthorizedAction`.
+    pub fn authorize(&self, action: &Action) -> Result<AuthorizedAction, Verdict> {
+        if !self.limits.permits(action) {
+            return Err(Verdict::Denied {
+                reason: "autonomy limit exceeded".into(),
+            });
+        }
+
+        match self.gate.evaluate(action) {
+            Verdict::Allowed => Ok(AuthorizedAction {
+                action: action.clone(),
+                capabilities: self.capabilities.clone(),
+            }),
+            Verdict::Denied { reason } => Err(Verdict::Denied { reason }),
+            Verdict::NotEvaluated => Err(Verdict::Denied {
+                reason: "verification not evaluated; fail-closed".into(),
+            }),
+        }
+    }
+}
