@@ -11,3 +11,8 @@ arkhe-governance = { path = "../arkhe-governance" }
 arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 rand.workspace = true
 ed25519-dalek.workspace = true
+
+[dependencies]
+hex.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
