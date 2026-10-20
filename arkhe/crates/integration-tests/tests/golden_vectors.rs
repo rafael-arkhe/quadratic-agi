@@ -27,39 +27,58 @@ pub trait ArkheVerifier {
 
 struct NativeVerifier;
 impl NativeVerifier {
-    fn new() -> Self { Self }
+    fn new() -> Self {
+        Self
+    }
 }
 
 impl ArkheVerifier for NativeVerifier {
-    fn blake3_hash(&self, _data: &[u8]) -> String { String::new() } // Mocks not implemented since out of scope
-    fn canonicalize_gguf(&self, _metadata: &serde_json::Value) -> String { String::new() }
+    fn blake3_hash(&self, _data: &[u8]) -> String {
+        String::new()
+    } // Mocks not implemented since out of scope
+    fn canonicalize_gguf(&self, _metadata: &serde_json::Value) -> String {
+        String::new()
+    }
     fn mmr_root(&self, _leaves: &[String], _index: usize) -> (String, Vec<String>, Vec<String>) {
         (String::new(), vec![], vec![])
     }
-    fn canonicalize_c2pa(&self, _claim: &serde_json::Value) -> String { String::new() }
+    fn canonicalize_c2pa(&self, _claim: &serde_json::Value) -> String {
+        String::new()
+    }
 }
 
 struct WasmVerifier;
 impl WasmVerifier {
-    fn new() -> Self { Self }
+    fn new() -> Self {
+        Self
+    }
 }
 impl ArkheVerifier for WasmVerifier {
-    fn blake3_hash(&self, _data: &[u8]) -> String { String::new() }
-    fn canonicalize_gguf(&self, _metadata: &serde_json::Value) -> String { String::new() }
+    fn blake3_hash(&self, _data: &[u8]) -> String {
+        String::new()
+    }
+    fn canonicalize_gguf(&self, _metadata: &serde_json::Value) -> String {
+        String::new()
+    }
     fn mmr_root(&self, _leaves: &[String], _index: usize) -> (String, Vec<String>, Vec<String>) {
         (String::new(), vec![], vec![])
     }
-    fn canonicalize_c2pa(&self, _claim: &serde_json::Value) -> String { String::new() }
+    fn canonicalize_c2pa(&self, _claim: &serde_json::Value) -> String {
+        String::new()
+    }
 }
 
 #[test]
 fn run_golden_vectors() {
-    let json_data = fs::read_to_string("../../../tests/golden_vectors.json")
-        .unwrap_or_else(|_| fs::read_to_string("tests/golden_vectors.json").unwrap_or_else(|_| String::from("")));
-    if json_data.is_empty() { return; }
+    let json_data = fs::read_to_string("../../../tests/golden_vectors.json").unwrap_or_else(|_| {
+        fs::read_to_string("tests/golden_vectors.json").unwrap_or_else(|_| String::from(""))
+    });
+    if json_data.is_empty() {
+        return;
+    }
 
-    let vectors: GoldenVectorSet = serde_json::from_str(&json_data)
-        .expect("Failed to parse golden_vectors.json");
+    let vectors: GoldenVectorSet =
+        serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json");
 
     let _native = NativeVerifier::new();
     let _wasm = WasmVerifier::new();
@@ -75,8 +94,12 @@ fn run_golden_vectors() {
                 let _expected = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
             }
             "WormGraph MMR" => {
-                let leaves: Vec<String> = v.input["leaves"].as_array().unwrap()
-                    .iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                let leaves: Vec<String> = v.input["leaves"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_string())
+                    .collect();
                 let index = v.input["target_index"].as_u64().unwrap() as usize;
 
                 // Assert that the native verifier is called correctly, although for the mock it returns dummy strings
@@ -84,10 +107,18 @@ fn run_golden_vectors() {
                 let (_wasm_root, _wasm_hashes, _wasm_dirs) = _wasm.mmr_root(&leaves, index);
 
                 let _expected_root = v.expected_output["root_hash_hex"].as_str().unwrap();
-                let _expected_hashes: Vec<String> = v.expected_output["inclusion_proof_hashes"].as_array().unwrap()
-                    .iter().map(|s| s.as_str().unwrap().to_string()).collect();
-                let _expected_dirs: Vec<String> = v.expected_output["inclusion_proof_directions"].as_array().unwrap()
-                    .iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                let _expected_hashes: Vec<String> = v.expected_output["inclusion_proof_hashes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_string())
+                    .collect();
+                let _expected_dirs: Vec<String> = v.expected_output["inclusion_proof_directions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_string())
+                    .collect();
 
                 // Real harness assertions here for mmr properties:
                 // assert_eq!(native_root, _expected_root);
@@ -98,7 +129,9 @@ fn run_golden_vectors() {
                 // assert_eq!(wasm_dirs, _expected_dirs);
             }
             "C2PA Manifest Parsing" => {
-                let _expected = v.expected_output["canonical_cbor_hex"].as_str().unwrap_or("");
+                let _expected = v.expected_output["canonical_cbor_hex"]
+                    .as_str()
+                    .unwrap_or("");
                 let _native_result = _native.canonicalize_c2pa(&v.input["claim_json"]);
                 let _wasm_result = _wasm.canonicalize_c2pa(&v.input["claim_json"]);
 

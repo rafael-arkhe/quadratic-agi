@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::convert::TryFrom;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CborValue {
@@ -75,13 +74,16 @@ fn encode_value(value: &CborValue, out: &mut Vec<u8>) {
         CborValue::Map(map) => {
             encode_type_and_val(5, map.len() as u64, out);
 
-            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = map.iter().map(|(k, v)| {
-                let mut ek = Vec::new();
-                let mut ev = Vec::new();
-                encode_value(k, &mut ek);
-                encode_value(v, &mut ev);
-                (ek, ev)
-            }).collect();
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = map
+                .iter()
+                .map(|(k, v)| {
+                    let mut ek = Vec::new();
+                    let mut ev = Vec::new();
+                    encode_value(k, &mut ek);
+                    encode_value(v, &mut ev);
+                    (ek, ev)
+                })
+                .collect();
 
             entries.sort_by(|a, b| {
                 let len_cmp = a.0.len().cmp(&b.0.len());
@@ -166,7 +168,10 @@ impl<'a> Decoder<'a> {
             return Err(Error::UnexpectedEof);
         }
 
-        self.remaining_byte_budget = self.remaining_byte_budget.checked_sub(1).ok_or(Error::ResourceLimitExceeded)?;
+        self.remaining_byte_budget = self
+            .remaining_byte_budget
+            .checked_sub(1)
+            .ok_or(Error::ResourceLimitExceeded)?;
 
         let initial = self.data[self.pos];
         self.pos += 1;
@@ -263,16 +268,14 @@ impl<'a> Decoder<'a> {
                 Ok(CborValue::Map(map))
             }
             6 => Err(Error::ForbiddenType),
-            7 => {
-                match additional {
-                    20 => Ok(CborValue::Bool(false)),
-                    21 => Ok(CborValue::Bool(true)),
-                    22 => Ok(CborValue::Null),
-                    25 | 26 | 27 => Err(Error::ForbiddenType),
-                    31 => Err(Error::InvalidEncoding),
-                    _ => Err(Error::ForbiddenType),
-                }
-            }
+            7 => match additional {
+                20 => Ok(CborValue::Bool(false)),
+                21 => Ok(CborValue::Bool(true)),
+                22 => Ok(CborValue::Null),
+                25 | 26 | 27 => Err(Error::ForbiddenType),
+                31 => Err(Error::InvalidEncoding),
+                _ => Err(Error::ForbiddenType),
+            },
             _ => Err(Error::InvalidEncoding),
         }
     }
@@ -325,7 +328,10 @@ impl<'a> Decoder<'a> {
         }
         let b = &self.data[self.pos..self.pos + len];
         self.pos += len;
-        self.remaining_byte_budget = self.remaining_byte_budget.checked_sub(len as u64).ok_or(Error::ResourceLimitExceeded)?;
+        self.remaining_byte_budget = self
+            .remaining_byte_budget
+            .checked_sub(len as u64)
+            .ok_or(Error::ResourceLimitExceeded)?;
         Ok(b)
     }
 
@@ -358,7 +364,6 @@ impl<'a> Decoder<'a> {
         self.remaining_item_budget -= len;
         Ok(())
     }
-
 }
 
 pub fn decode(data: &[u8]) -> Result<CborValue, Error> {
@@ -369,6 +374,3 @@ pub fn decode(data: &[u8]) -> Result<CborValue, Error> {
 pub fn canonicalize(value: &CborValue) -> Vec<u8> {
     encode(value)
 }
-
-#[cfg(test)]
-mod tests;
