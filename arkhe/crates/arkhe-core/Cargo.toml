@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+blake3 = "1.8.7"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_derive = "1.0.229"
+serde_json = "1.0.154"
 
 [dev-dependencies]
 hex.workspace = true

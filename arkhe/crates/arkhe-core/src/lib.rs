@@ -1,5 +1,9 @@
 //! Kernel fail-closed para agentes autónomos verificáveis.
 
+pub mod contracts;
+
+pub mod canonical;
+
 pub mod autonomy;
 pub mod capabilities;
 pub mod enforcement;
@@ -8,6 +12,9 @@ pub mod registry;
 
 pub use autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation, Policy};
 pub use capabilities::{Capability, CapabilityNamespace};
+pub use contracts::{
+    AuthorizationDecision, ContentHash, MMRProfile, WorkIntent, WorkerExecutionRecord, DID,
+};
 pub use enforcement::{FailClosedGate, Verdict, Verifier};
 pub use executor::{AuthorizedAction, Effect, Executor};
 pub use registry::{invariants, VerificationOutcome};
