@@ -1,0 +1,8 @@
+[package]
+name = "arkhe-jules-kernel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arkhe-jules-core = { workspace = true }
+thiserror = { workspace = true }

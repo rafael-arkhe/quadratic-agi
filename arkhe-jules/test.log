@@ -1,0 +1,112 @@
+   Compiling arkhe-jules-cli v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-cli)
+   Compiling arkhe-jules-router v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-router)
+   Compiling arkhe-jules-worker v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-worker)
+   Compiling arkhe-jules-client v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-client)
+   Compiling arkhe-jules-wormgraph v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-wormgraph)
+   Compiling arkhe-jules-kernel v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-kernel)
+   Compiling arkhe-jules-journal v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-journal)
+   Compiling arkhe-jules-core v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-core)
+   Compiling arkhe-jules-cost v0.1.0 (/app/arkhe-jules/crates/arkhe-jules-cost)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.55s
+     Running unittests src/main.rs (target/debug/deps/arkhe_jules-e80fdda20063782c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_client-da7c60ce11841285)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_core-29e2f1d2e9024584)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_cost-eb9d1ca4e6df6f8c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_journal-dacb96da9ae715b6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_kernel-744fdc4d72e046d3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_router-f3e93acba90c9a97)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_worker-63d614464532a6b4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/arkhe_jules_wormgraph-9f21b6300fce43a1)
+
+running 1 test
+test mmr::tests::tamper_at_every_position ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_cost
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_journal
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_kernel
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_router
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_worker
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arkhe_jules_wormgraph
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

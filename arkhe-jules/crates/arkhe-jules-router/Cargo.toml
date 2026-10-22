@@ -1,0 +1,7 @@
+[package]
+name = "arkhe-jules-router"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arkhe-jules-worker = { workspace = true }
