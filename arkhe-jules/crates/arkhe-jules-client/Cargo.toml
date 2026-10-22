@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-jules-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arkhe-jules-core = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
