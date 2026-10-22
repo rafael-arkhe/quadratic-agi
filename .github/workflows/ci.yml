@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  build_and_test:
+    name: Build and Test Rust Workspace
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: arkhe
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: arkhe
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy checks
+        run: cargo clippy --workspace -- -D warnings
+
+      - name: Build workspace
+        run: cargo build --locked --workspace
+
+      - name: Run tests
+        # We try to use cargo nextest if it's available, otherwise fallback to cargo test.
+        # But for CI simplicity without requiring nextest installation we just use cargo test as standard fallback.
+        # The criteria lists cargo nextest run, so we can install it:
+        run: |
+          cargo install cargo-nextest --locked
+          cargo nextest run --workspace || cargo test --workspace
