@@ -1,6 +1,4 @@
-use crate::agent::{
-    AgentContext, AgentVerdict, InvariantAgent, InvariantId, SubInvariant, Violation,
-};
+use crate::agent::{AgentContext, AgentVerdict, InvariantId, SubInvariant, Violation};
 
 pub enum CompositionProperty {
     /// I_A ∧ I_B → I_A∘B (implication)
@@ -19,7 +17,12 @@ pub struct CompositeAgent {
 }
 
 impl CompositeAgent {
-    pub fn new(a: InvariantId, b: InvariantId, id: InvariantId, property: CompositionProperty) -> Self {
+    pub fn new(
+        a: InvariantId,
+        b: InvariantId,
+        id: InvariantId,
+        property: CompositionProperty,
+    ) -> Self {
         Self { a, b, id, property }
     }
 
@@ -59,12 +62,14 @@ impl CompositeAgent {
         true
     }
 
-    pub fn evaluate(&self, va: &AgentVerdict, vb: &AgentVerdict, ctx: &AgentContext) -> AgentVerdict {
+    pub fn evaluate(
+        &self,
+        va: &AgentVerdict,
+        vb: &AgentVerdict,
+        ctx: &AgentContext,
+    ) -> AgentVerdict {
         match (va, vb) {
-            (
-                AgentVerdict::Clean { .. },
-                AgentVerdict::Clean { .. },
-            ) => {
+            (AgentVerdict::Clean { .. }, AgentVerdict::Clean { .. }) => {
                 if self.property_holds(ctx) {
                     AgentVerdict::Clean {
                         invariant_id: self.id,
@@ -88,20 +93,33 @@ impl CompositeAgent {
                     }
                 }
             }
-            (AgentVerdict::Violated { violation: v, severity, .. }, _)
-            | (_, AgentVerdict::Violated { violation: v, severity, .. }) => {
+            (
                 AgentVerdict::Violated {
-                    invariant_id: self.id,
-                    violation: v.clone(),
-                    evidence: vec![],
-                    tool_used: crate::agent::Tool::Foundry,
-                    severity: *severity,
-                    evaluated_at: ctx.block_timestamp,
-                }
-            }
+                    violation: v,
+                    severity,
+                    ..
+                },
+                _,
+            )
+            | (
+                _,
+                AgentVerdict::Violated {
+                    violation: v,
+                    severity,
+                    ..
+                },
+            ) => AgentVerdict::Violated {
+                invariant_id: self.id,
+                violation: v.clone(),
+                evidence: vec![],
+                tool_used: crate::agent::Tool::Foundry,
+                severity: *severity,
+                evaluated_at: ctx.block_timestamp,
+            },
             _ => AgentVerdict::NotMeasured {
                 invariant_id: self.id,
-                reason: "One or both underlying agents were not measured cleanly or cleanly violated",
+                reason:
+                    "One or both underlying agents were not measured cleanly or cleanly violated",
             },
         }
     }

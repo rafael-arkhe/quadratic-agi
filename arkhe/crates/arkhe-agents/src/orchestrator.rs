@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::agent::{AgentContext, AgentVerdict, InvariantAgent, Severity, Tool};
+use crate::agent::{AgentContext, AgentVerdict, InvariantAgent, Tool};
 use crate::composite::CompositeAgent;
 
 pub struct Budget {

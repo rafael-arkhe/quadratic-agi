@@ -1,7 +1,7 @@
 //! Verificação de artefactos e assinaturas.
 
-pub mod gguf;
 pub mod eval;
+pub mod gguf;
 
+pub use eval::{AgentCoverage, CompositionResult, EvalVerdict};
 pub use gguf::GgufAttestation;
-pub use eval::{EvalVerdict, AgentCoverage, CompositionResult};
