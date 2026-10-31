@@ -272,7 +272,7 @@ impl<'a> Decoder<'a> {
                 20 => Ok(CborValue::Bool(false)),
                 21 => Ok(CborValue::Bool(true)),
                 22 => Ok(CborValue::Null),
-                25 | 26 | 27 => Err(Error::ForbiddenType),
+                25..=27 => Err(Error::ForbiddenType),
                 31 => Err(Error::InvalidEncoding),
                 _ => Err(Error::ForbiddenType),
             },

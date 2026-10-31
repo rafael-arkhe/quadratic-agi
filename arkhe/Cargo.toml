@@ -5,7 +5,7 @@ members = [
     "crates/arkhe-crypto",
     "crates/arkhe-governance",
     "crates/arkhe-wormgraph",
-    "crates/integration-tests",
+    "crates/integration-tests", "crates/arkhe-agents",
 ]
 resolver = "2"
 

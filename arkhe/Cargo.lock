@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "arkhe-agents"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "serde",
+]
+
+[[package]]
 name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
