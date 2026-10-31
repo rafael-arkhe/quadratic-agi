@@ -1,0 +1,77 @@
+{
+  "version": "1.0",
+  "spec_hash": "sha256:dummyspechash1234567890",
+  "last_verified": "2026-10-31",
+  "agents": [
+    {
+      "id": 1,
+      "family": "AccessControl",
+      "severity": "Critical",
+      "tool": "Manual",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:dummyvalidpoc1",
+        "invalid_poc_hash": "sha256:dummyinvalidpoc1"
+      },
+      "decay_review": "2027-01-01",
+      "composes_with": [5, 6, 7],
+      "status": "fresh"
+    },
+    {
+      "id": 11,
+      "family": "BusinessLogic",
+      "severity": "Critical",
+      "tool": "Echidna",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:dummyvalidpoc11",
+        "invalid_poc_hash": "sha256:dummyinvalidpoc11"
+      },
+      "decay_review": "2027-01-01",
+      "composes_with": [3, 12],
+      "status": "fresh"
+    },
+    {
+      "id": 16,
+      "family": "BusinessLogic",
+      "severity": "Critical",
+      "tool": "Foundry",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:dummyvalidpoc16",
+        "invalid_poc_hash": "sha256:dummyinvalidpoc16"
+      },
+      "decay_review": "2027-01-01",
+      "composes_with": [19],
+      "status": "fresh"
+    },
+    {
+      "id": 107,
+      "family": "AiAgentSecurity",
+      "severity": "Critical",
+      "tool": "Foundry",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:dummyvalidpoc107",
+        "invalid_poc_hash": "sha256:dummyinvalidpoc107"
+      },
+      "decay_review": "2027-04-30",
+      "composes_with": [110],
+      "status": "fresh"
+    },
+    {
+      "id": 114,
+      "family": "PostQuantum",
+      "severity": "Critical",
+      "tool": "Halmos",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:dummyvalidpoc114",
+        "invalid_poc_hash": "sha256:dummyinvalidpoc114"
+      },
+      "decay_review": "2027-04-30",
+      "composes_with": [115],
+      "status": "fresh"
+    }
+  ],
+  "compositions": [
+    { "pair": [16, 19], "test": "test_compose_16_19", "status": "PENDING" },
+    { "pair": [5, 24],  "test": "test_compose_05_24", "status": "PENDING" },
+    { "pair": [107, 110], "test": "test_compose_107_110", "status": "PENDING" }
+  ]
+}
