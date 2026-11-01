@@ -87,6 +87,7 @@ dependencies = [
  "arkhe-jules-kernel",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
+ "chrono",
  "clap",
  "hex",
  "serde_json",

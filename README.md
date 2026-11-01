@@ -1,10 +1,74 @@
 # Arkhe Monorepo
 
-Este repositório contém três pacotes relacionados com a atestação verificável de suposições:
+O **Arkhe** é um ecossistema holístico para computação verificável, governança descentralizada, enlace criptográfico pós-quântico e kernels de confinamento fail-closed para inteligência artificial autônoma.
 
-- `packages/arkhe-attestation`: O contrato genérico de atestação (camada base, zero dependências).
-- `packages/quadratic-agi`: Auditoria de funções quadráticas h: {±1}^k → {-1, 0, 1} e ambiente de treino para raciocínio algébrico.
-- `packages/q-agi`: Atestação verificável de suposições sobre a ameaça quântica (Q-Day).
-- `tools/cross_verification`: Ferramenta de nível 3 para verificação cruzada.
+Para a documentação técnica arquitetural detalhada e completa, consulte [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-Veja o README.md em cada directório para mais detalhes.
+---
+
+## Estrutura do Monorepo
+
+### 1. Pilha Multicamada AGI-P2P (`arkhe-agi-p2p/`)
+Implementação completa dos quatro níveis de distribuição e verificação P2P:
+- **L1 Distribuição**: `arkhe-omninode-client` (CIDv1 via BLAKE3 para pesos neurais), `arkhe-hyperspace-sdk` (DAG Causal estilo Mysticeti), `arkhe-petals-adapter`.
+- **L2 Proveniência**: `arkhe-afir` (recibos pós-quânticos ML-DSA-65), `arkhe-spice` (verificação TEE / ZKML), `arkhe-inference-router`.
+- **L3 Evidência Local**: `arkhe-mobile-wer` (registros de execução em dispositivos), `arkhe-mobile-mmr` (Merkle Mountain Range), `arkhe-mobile-verify` (verificador offline).
+- **L4 Governança**: `arkhe-openclaw` (consenso BFT com penalidades), `arkhe-ann-spec` (acumuladores de convergência).
+
+### 2. Kernel Criptográfico & Agentes (`arkhe/`)
+O núcleo do Trusted Computing Base (TCB):
+- `arkhe-core`: Contratos canônicos (`WorkIntent`, `ContentHash`, `WorkerExecutionRecord`, invariantes `INV-ARKHE-*`).
+- `arkhe-verify`: Avaliação de evidências e verificação de contratos.
+- `arkhe-wormgraph`: Árvores Merkle Mountain Range (MMR) determinísticas com separação estrita de domínio.
+- `arkhe-boot`: Adaptador de boot imutável (composefs/ostree).
+- `arkhe-governance`: Primitivas de governança e atestação.
+
+### 3. Arkhe Jules (`arkhe-jules/`)
+Trust Kernel de contenção para agentes autônomos de desenvolvimento:
+- `ContainmentGate`: Validação estrita fail-closed antes da liberação de ações.
+- `InMemoryJournal`: Journal de idempotência prevenindo execuções duplicadas e conflitos.
+- `arkhe-jules-cli`: Interface de linha de comando para despacho, execução e verificação de sessões.
+
+### 4. Camada Física e Consenso Quântico (`causal-topological-blockchain/`)
+- **QKD-ICO**: Protocolo de distribuição de chaves quânticas com verificação de operadores internos e detecção de intrusos.
+- **Wegman-Carter MACs**: Autenticação com garantia incondicional na teoria da informação.
+
+### 5. Pacotes Python (`packages/`, `tools/`)
+- `packages/agi-core`: Orquestração, metacognição (InterruptAuthority, RollbackManager) e avaliação teleológica.
+- `packages/arkhe-attestation`: Contrato genérico de atestação pura sem dependências externas.
+- `packages/quadratic-agi`: Auditoria de funções booleanas quadráticas com CP-SAT (`ortools`).
+- `packages/q-agi`: Modelagem de cenários e avaliação de risco quântico (Q-Day).
+- `tools/cross_verification`: Ferramenta para validação cruzada entre subsistemas.
+
+### 6. Sistema Operacional & Verificação Host (`arkhe-linux/`)
+- `arkhe-linux/verify/arkhe-verify-host`: Loader seguro com validação de assinatura Rekor/Cosign e integridade criptográfica.
+
+### 7. Arkhe T0 (`arkhe-t0/`)
+- Congelamento público assinado do método Arkhe (`T0.json`), garantindo integridade e separação de claims.
+
+---
+
+## Guia de Execução e Verificação
+
+### Dependências
+- **Rust**: 1.80+ (edição 2021)
+- **Python**: 3.10+ com gerenciador `uv`
+
+### Testes Rápidos
+
+```bash
+# 1. Testes de todos os pacotes Python
+uv run pytest packages/ tests/ tools/ causal-topological-blockchain/tests/
+
+# 2. Testes do Kernel Arkhe
+cd arkhe && cargo test --workspace
+
+# 3. Testes da Stack AGI-P2P (L1-L4)
+cd arkhe-agi-p2p && cargo test --workspace
+
+# 4. Testes do Arkhe Jules
+cd arkhe-jules && cargo test --workspace
+
+# 5. Verificação do Arkhe T0
+cd arkhe-t0 && ./verify_t0.sh
+```

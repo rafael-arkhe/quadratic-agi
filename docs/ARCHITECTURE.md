@@ -1,0 +1,155 @@
+# Arquitetura Técnica Global do Ecossistema Arkhe
+
+## 1. Visão Executiva e Topologia Holística
+
+O ecossistema **Arkhe** é uma infraestrutura de computação verificável, governança e inteligência artificial autônoma projetada sobre os princípios fundamentais de **separação epistemológica estrita**, **sistemas fail-closed** e **não-repúdio criptográfico**.
+
+A arquitetura formaliza a máxima ontológica:
+$$\text{Observação} \neq \text{Prova} \neq \text{Decisão Política}$$
+
+O monorepo integra diferentes camadas de abstração, abrangendo desde o enlace físico-quântico de chaves e consenso causal por DAG, até a distribuição de tensores de redes neurais, atestações locais em hardware seguro (Titan M2 / Android StrongBox), kernels criptográficos para agentes de código autônomos (Jules) e um sistema de versionamento semântico (`arkhe-git`).
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                        Arkhe Holarchy & Layers                         │
+├────────────────────────────────────────────────────────────────────────┤
+│ L4: Governança & Metacognição (OpenClaw BFT, agi-core, ContainmentGate)│
+├────────────────────────────────────────────────────────────────────────┤
+│ L3: Evidência Local & MMR (Mobile WER, WormGraph MMR, StrongBox Seal)  │
+├────────────────────────────────────────────────────────────────────────┤
+│ L2: Proveniência & Inferência Pós-Quântica (AFIR ML-DSA-65, SPICE, ZK) │
+├────────────────────────────────────────────────────────────────────────┤
+│ L1: Distribuição & DAG Causal (Omninode CIDv1, Mysticeti DAG, Petals)  │
+├────────────────────────────────────────────────────────────────────────┤
+│ L0: Enlace Físico-Quântico & Consenso Causal (QKD-ICO, Wegman-Carter)  │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. A Pilha Tecnológica Multicamada (L0 a L4)
+
+### 2.1. L0 — Enlace Físico Quântico e Criptografia Teórica da Informação
+Localização: `causal-topological-blockchain/`, `packages/q-agi`
+- **QKD-ICO (Quantum Key Distribution with Internal Control Operators)**:
+  - Distribuição quântica de chaves baseada em estados entrelaçados e verificação de operadores internos.
+  - Detecção imediata de eavesdropping (Eve) via medições de controle que excedem o limiar de perturbação estatística de Bell/CHSH.
+- **Wegman-Carter One-Time MACs**:
+  - Autenticação com segurança incondicional na teoria da informação: cada mensagem assinada consome uma chave efêmera de 256 bits derivada do enlace QKD.
+- **Análise Contínua de Ameaça Quântica (`q-agi`)**:
+  - Modelagem do Q-Day e estimativa de exposição criptográfica para sistemas dependentes de ECDSA, RSA e curvas elípticas clássicas.
+
+### 2.2. L1 — Distribuição P2P e DAG de Consenso Causal
+Localização: `arkhe-agi-p2p/crates/l1-distribution/`
+- **Arkhe Omninode Client (`arkhe-omninode-client`)**:
+  - Chunking de parâmetros e matrizes de tensores neurais particionados em blocos de tamanho fixo com identificadores baseados em **BLAKE3 mapeados para CIDv1** (`dag-pb`/`raw`).
+  - Cache local indexado e resolução de fragmentos de pesos com deduplicação nativa.
+- **Hyperspace SDK (`arkhe-hyperspace-sdk`)**:
+  - Pipeline de DAG baseado em Mysticeti/DAG-rider com ordenação causal topológica determinística e sem dependência de relógios físicos coordenados.
+- **Petals Adapter (`arkhe-petals-adapter`)**:
+  - Pipeline de streaming distribuído para cálculo de ativações de modelos de linguagem e transformadores, garantindo a troca de camadas entre múltiplos nós na borda.
+
+### 2.3. L2 — Proveniência e Atestação Pós-Quântica (AFIR)
+Localização: `arkhe-agi-p2p/crates/l2-provenance/`
+- **AFIR (Attestation & Formal Inference Receipt)**:
+  - Recibo criptográfico padronizado para execuções de inferência emitido com assinaturas pós-quânticas **ML-DSA-65** (FIPS 204).
+  - Garante resistência contra ataques "Harvest Now, Decrypt Later".
+- **SPICE Engine (`arkhe-spice`)**:
+  - Verificação de cadeias de inferência (Inference Chain) e acoplamento a provas em ambientes TEE (AMD SEV-SNP, Intel SGX) e Zero-Knowledge Machine Learning (ZKML).
+- **Roteador de Inferência (`arkhe-inference-router`)**:
+  - Despacho baseado em reputação, capacidade computacional, suporte a hardware TEE e latência de rede.
+
+### 2.4. L3 — Evidência Local e Estruturas MMR
+Localização: `arkhe-agi-p2p/crates/l3-evidence/`, `arkhe/crates/arkhe-wormgraph/`
+- **Mobile Worker Execution Record (`arkhe-mobile-wer`)**:
+  - Registro imutável de ações cognitivas locais executadas em dispositivos móveis e nós de borda.
+  - Vínculo direto de integridade com o hardware de segurança Titan M2 (Google Pixel) e TEEs compatíveis.
+- **WormGraph & Local MMR (`arkhe-wormgraph`, `arkhe-mobile-mmr`)**:
+  - **Merkle Mountain Range (MMR)** estritamente determinística seguindo a especificação `spec/mmr-profile-v1.md`.
+  - Separação de domínios hexadecimais: `0x00` para nós folha, `0x01` para nós internos e nós pais.
+  - Suporte a provas de inclusão estáticas e checkpoints selados distribuídos (`SealedCheckpoint`).
+- **Assinatura Híbrida Distribuída**:
+  - Integração do Titan M2 / StrongBox (com suporte a ML-DSA-65) com chave TEE/Software Ed25519 para conformidade em execução offline.
+
+### 2.5. L4 — Governança BFT e Metacognição Fail-Closed
+Localização: `arkhe-agi-p2p/crates/l4-governance/`, `packages/agi-core/`, `arkhe/crates/arkhe-governance/`
+- **OpenClaw BFT (`arkhe-openclaw`)**:
+  - Mecanismo de tolerância a falhas bizantinas operando com quórum estrito de $\ge 2f+1$.
+  - Resolução de penalidades e slash automático para equivocação e duplo-gasto de atestações.
+- **ANN Spec (`arkhe-ann-spec`)**:
+  - Acumuladores e verificação de convergência para pesos neurais atualizados em rede descentralizada.
+- **AGI-Core Metacognition (`packages/agi-core`)**:
+  - `InterruptAuthority` e `RollbackManager` para monitoramento de invariantes, intervenção preventiva em processos autônomos e garantia de reversibilidade idempotente de ações.
+
+---
+
+## 3. Subsistemas Especializados
+
+### 3.1. Arkhe Jules (`arkhe-jules/`)
+Trust Kernel criptográfico de confinamento aplicado a sessões de agentes de código (Jules):
+- **ContainmentGate**: Porta de contenção que valida pré-requisitos antes de permitir que mudanças de código ou commits toquem branches protegidas.
+- **OperationJournal**: Journal durável em memória/SQLite WAL prevenindo execuções duplicadas e garantindo idempotência total contra repetições de transações.
+- **JulesWorkerRecord & WER**: Projeção determinística de sessões de codificação, cobrindo diff do repositório, digest do plano, resultados de execução de testes e atestações de VM.
+
+### 3.2. Arkhe-Git (`arkhe-git/`)
+Arquitetura de controle de versão formal que substitui os commits tradicionais por intenções e provas semânticas:
+- **Intents & Claims**: `WorkIntent` e reivindicações explícitas de verificação em vez de commits opacos de texto.
+- **AKG-CBOR-v1**: Perfil estrito de codificação determinística CBOR (sem floats, sem indefinite lengths, ordenação lexicográfica canônica de chaves).
+- **Domain Separation**: Prefixo de domínio BLAKE3 para prevenir ataques de confusão de contexto e colisão de tipos.
+
+### 3.3. ArkheOS e TCB Loader (`arkhe-linux/`, `arkhe/crates/arkhe-boot`)
+Sistema operacional imutável e seguro:
+- **ComposeFS com fs-verity**: Sistema de arquivos raiz montado em modo de leitura estrita com verificação de árvore Merkle em nível de bloco do kernel.
+- **OSTree Fallback**: Fallback adaptativo em `arkhe-boot` para kernels Linux 7.0+.
+- **arkhe-verify-host**: Binário de verificação fail-closed do Trusted Computing Base (TCB) integrando verificação Sigstore Cosign e integridade Rekor.
+
+### 3.4. Arkhe T0 (`arkhe-t0/`)
+Congelamento público formal de especificações e metodologia:
+- Disciplina T0 com hashing canônico `sha256-hex-lowercase`.
+- Rastreamento explícito de `non-claims` e separação rigorosa entre formulação matemática e execuções pendentes.
+
+---
+
+## 4. Invariantes do Sistema (Fail-Closed Guarantees)
+
+O ecossistema Arkhe opera sob os invariantes centralizados em `arkhe-core::registry`:
+
+1. **INV-ARKHE-01 a INV-ARKHE-10 (TCB & Epistemic Boundaries)**:
+   - A autoridade de execução reside exclusivamente no Kernel (código Rust determinístico). A cognição e redes neurais são consideradas não confiáveis por padrão.
+   - Decisões de contenção (`VerificationOutcome`) são discretas: `Pass`, `Fail`, `Inconclusive`. Proibido o uso de valores de confiança flutuantes (`f64`).
+2. **INV-ARKHE-11 a INV-ARKHE-13 (Kernel Confinement)**:
+   - Nenhuma transação pode ser autorizada sem confirmação de idempotência emitida pelo `OperationJournal`.
+   - Modificações de código exigem a presença comprovada de um `WorkerExecutionRecord` assinado com hash de testes passando (`SelfCheckResult::Pass`).
+3. **INV-ARKHE-14 a INV-ARKHE-18 (Autonomy & Hard Gates)**:
+   - Reparos de bugs e correções de segurança exigem verificação independente externa.
+   - Proibição absoluta de atenuação silenciosa de restrições de segurança ou expansão não supervisionada de privilégios.
+
+---
+
+## 5. Como Executar e Validar
+
+### 5.1. Testes dos Módulos Python
+```bash
+# Executa todos os testes Python (agi-core, q-agi, quadratic-agi, causal-topological-blockchain)
+uv run pytest packages/ tests/ tools/ causal-topological-blockchain/tests/
+```
+
+### 5.2. Testes dos Workspaces Rust
+```bash
+# Arkhe Core Kernel
+cd arkhe && cargo test --workspace
+
+# Arkhe AGI-P2P (L1-L4 Stack)
+cd arkhe-agi-p2p && cargo test --workspace
+
+# Arkhe Jules Kernel & CLI
+cd arkhe-jules && cargo test --workspace
+
+# Arkhe Linux Verify Host (TCB)
+cd arkhe-linux/verify/arkhe-verify-host && cargo test
+```
+
+### 5.3. Verificação do Arkhe T0
+```bash
+cd arkhe-t0 && ./verify_t0.sh
+```
