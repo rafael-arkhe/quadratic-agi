@@ -9,3 +9,4 @@ build/
 .ruff_cache/
 traces.jsonl
 arkhe/target/
+arkhe-linux/verify/arkhe-verify-host/target/
