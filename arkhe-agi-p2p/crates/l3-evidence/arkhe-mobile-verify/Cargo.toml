@@ -1,0 +1,15 @@
+[package]
+name = "arkhe-mobile-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arkhe-core.workspace = true
+arkhe-crypto.workspace = true
+arkhe-mobile-wer.workspace = true
+arkhe-mobile-mmr.workspace = true
+arkhe-afir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

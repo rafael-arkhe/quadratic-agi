@@ -1,0 +1,14 @@
+[package]
+name = "arkhe-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arkhe-core.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

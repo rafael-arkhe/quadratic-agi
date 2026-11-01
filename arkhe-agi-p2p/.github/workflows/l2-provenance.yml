@@ -1,0 +1,17 @@
+name: L2 Provenance Tests
+
+on:
+  push:
+    paths:
+      - 'arkhe-agi-p2p/crates/l2-provenance/**'
+
+jobs:
+  test-l2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test L2
+        run: |
+          cd arkhe-agi-p2p
+          cargo test -p arkhe-afir -p arkhe-spice -p arkhe-inference-router

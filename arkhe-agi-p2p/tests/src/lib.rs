@@ -1,0 +1,8 @@
+#[path = "e2e/l1_to_l2_flow.rs"]
+pub mod l1_to_l2_flow;
+
+#[path = "e2e/l2_to_l3_binding.rs"]
+pub mod l2_to_l3_binding;
+
+#[path = "e2e/offline_verification.rs"]
+pub mod offline_verification;

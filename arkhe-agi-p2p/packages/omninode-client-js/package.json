@@ -1,0 +1,13 @@
+{
+  "name": "@arkhe/omninode-client-js",
+  "version": "0.1.0",
+  "description": "OmniNode P2P content-addressed client in JS",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}
