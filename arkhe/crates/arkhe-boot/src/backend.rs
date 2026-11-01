@@ -8,9 +8,6 @@ use std::process::Command;
 /// Ver: https://github.com/bootc-dev/bootc/issues/2174
 const MIN_KERNEL_COMPOSEFS: KernelVersion = KernelVersion::new(7, 0, 0);
 
-/// Kernel recomendado para composefs estável (antes da regressão).
-const RECOMMENDED_KERNEL_COMPOSEFS: KernelVersion = KernelVersion::new(6, 19, 14);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KernelVersion {
     pub major: u32,
@@ -20,7 +17,11 @@ pub struct KernelVersion {
 
 impl KernelVersion {
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
-        Self { major, minor, patch }
+        Self {
+            major,
+            minor,
+            patch,
+        }
     }
 
     /// Lê a versão do kernel em execução via `uname -r`.
@@ -32,7 +33,10 @@ impl KernelVersion {
 
     /// Parse de "7.0.1-arch1-1" → KernelVersion { 7, 0, 1 }.
     pub fn parse(raw: &str) -> Result<Self, BootError> {
-        let base = raw.split('-').next().ok_or(BootError::InvalidKernelVersion)?;
+        let base = raw
+            .split('-')
+            .next()
+            .ok_or(BootError::InvalidKernelVersion)?;
         let parts: Vec<&str> = base.split('.').collect();
         if parts.len() < 2 {
             return Err(BootError::InvalidKernelVersion);
@@ -168,7 +172,8 @@ mod tests {
     fn kernel_6_19_selects_composefs() {
         if let Ok(fsverity) = fs_verity_available() {
             if fsverity {
-                let backend = BootBackend::select_with_kernel(KernelVersion::new(6, 19, 14)).unwrap();
+                let backend =
+                    BootBackend::select_with_kernel(KernelVersion::new(6, 19, 14)).unwrap();
                 assert_eq!(backend.backend, StorageBackend::Composefs);
                 assert!(!backend.fallback);
             }
