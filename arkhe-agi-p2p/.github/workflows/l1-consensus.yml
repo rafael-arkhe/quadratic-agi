@@ -1,0 +1,18 @@
+name: L1 Consensus Tests
+
+on:
+  push:
+    paths:
+      - 'arkhe-agi-p2p/crates/l1-distribution/**'
+      - 'arkhe-agi-p2p/services/**'
+
+jobs:
+  test-l1:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test L1
+        run: |
+          cd arkhe-agi-p2p
+          cargo test -p arkhe-omninode-client -p arkhe-hyperspace-sdk -p arkhe-petals-adapter

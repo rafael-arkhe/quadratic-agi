@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common/arkhe-core",
+    "crates/common/arkhe-crypto",
+    "crates/common/arkhe-test-utils",
+    "crates/l1-distribution/arkhe-omninode-client",
+    "crates/l1-distribution/arkhe-hyperspace-sdk",
+    "crates/l1-distribution/arkhe-petals-adapter",
+    "crates/l2-provenance/arkhe-spice",
+    "crates/l2-provenance/arkhe-afir",
+    "crates/l2-provenance/arkhe-inference-router",
+    "crates/l3-evidence/arkhe-mobile-wer",
+    "crates/l3-evidence/arkhe-mobile-mmr",
+    "crates/l3-evidence/arkhe-mobile-verify",
+    "crates/l4-governance/arkhe-openclaw",
+    "crates/l4-governance/arkhe-ann-spec",
+    "services/omninode",
+    "services/hyperspace-node",
+    "mobile/native",
+    "tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Arkhe Project Contributors"]
+license = "Apache-2.0"
+
+[workspace.dependencies]
+arkhe-core = { path = "crates/common/arkhe-core" }
+arkhe-crypto = { path = "crates/common/arkhe-crypto" }
+arkhe-test-utils = { path = "crates/common/arkhe-test-utils" }
+arkhe-omninode-client = { path = "crates/l1-distribution/arkhe-omninode-client" }
+arkhe-hyperspace-sdk = { path = "crates/l1-distribution/arkhe-hyperspace-sdk" }
+arkhe-petals-adapter = { path = "crates/l1-distribution/arkhe-petals-adapter" }
+arkhe-spice = { path = "crates/l2-provenance/arkhe-spice" }
+arkhe-afir = { path = "crates/l2-provenance/arkhe-afir" }
+arkhe-inference-router = { path = "crates/l2-provenance/arkhe-inference-router" }
+arkhe-mobile-wer = { path = "crates/l3-evidence/arkhe-mobile-wer" }
+arkhe-mobile-mmr = { path = "crates/l3-evidence/arkhe-mobile-mmr" }
+arkhe-mobile-verify = { path = "crates/l3-evidence/arkhe-mobile-verify" }
+arkhe-openclaw = { path = "crates/l4-governance/arkhe-openclaw" }
+arkhe-ann-spec = { path = "crates/l4-governance/arkhe-ann-spec" }
+
+blake3 = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ciborium = "0.2"
+hex = "0.4"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
