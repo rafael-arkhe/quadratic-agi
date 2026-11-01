@@ -1,5 +1,10 @@
 [tool.uv.workspace]
-members = ["packages/*", "tools/*"]
+members = ["packages/*", "tools/cross_verification"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
+
+[dependency-groups]
+dev = [
+    "scipy>=1.15.3",
+]
