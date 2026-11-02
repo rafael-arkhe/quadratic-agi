@@ -83,6 +83,13 @@ Localização: `arkhe-agi-p2p/crates/l4-governance/`, `packages/agi-core/`, `ark
 
 ---
 
+## 2.6. Especificação Normativa de Extensões de Arquivo (AKG-EXT-v1)
+O ecossistema Arkhe adota um padrão tipado e exaustivo para todos os formatos e extensões de arquivo trafegados, persistidos ou auditados nas 9 camadas do protocolo (Identidade, Manifestos/Modelos, Recibos/Evidência, Rede/P2P, Inferência, Fraude/Disputas, Governança, Integração Cross-chain e Supply Chain).
+
+As diretrizes detalhadas de serialização (AKG-CBOR-v1, RFC 8785 JCS), arquivos proibidos (como `.env`, `.pem` descriptografado, `.bak` de MMRs, `.dump` com payloads) e o manifesto mínimo de release estão documentados formalmente em [`spec/arkhe-file-extensions-v1.md`](../spec/arkhe-file-extensions-v1.md).
+
+---
+
 ## 3. Subsistemas Especializados
 
 ### 3.1. Arkhe Jules (`arkhe-jules/`)
