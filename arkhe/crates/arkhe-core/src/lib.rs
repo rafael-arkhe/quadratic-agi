@@ -1,8 +1,8 @@
 //! Kernel fail-closed para agentes autónomos verificáveis.
 
-pub mod contracts;
-
+pub mod artifact;
 pub mod canonical;
+pub mod contracts;
 
 pub mod autonomy;
 pub mod capabilities;
@@ -10,6 +10,10 @@ pub mod enforcement;
 pub mod executor;
 pub mod registry;
 
+pub use artifact::{
+    validate_file_path, ArkheFileExtension, ArtifactLayer, ExtensionStatus, FileClassificationError,
+    FileValidationError, FileValidationOutcome,
+};
 pub use autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation, Policy};
 pub use capabilities::{Capability, CapabilityNamespace};
 pub use contracts::{
