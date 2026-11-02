@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Lightweight, deterministic Merkle Mountain Range (MMR) implementation for local mobile storage.
 /// Strict append-only; tampering or history rewrites are immediately detected offline.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalMmr {
     pub leaves: Vec<Digest32>,
 }

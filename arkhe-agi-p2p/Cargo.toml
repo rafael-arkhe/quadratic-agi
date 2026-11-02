@@ -19,6 +19,7 @@ members = [
     "services/hyperspace-node",
     "mobile/native",
     "tests",
+    "arkhe-test",
 ]
 
 [workspace.package]
