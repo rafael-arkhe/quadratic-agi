@@ -1,0 +1,8 @@
+[release]
+version = "0.1.0"
+min_canary_success_rate = 0.995
+max_error_threshold_percent = 0.001
+max_rollback_time_minutes = 10
+hermetic_build = true
+signed_provenance_required = true
+staged_rollout = [10, 25, 50, 100]
