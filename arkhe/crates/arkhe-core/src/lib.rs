@@ -11,8 +11,8 @@ pub mod executor;
 pub mod registry;
 
 pub use artifact::{
-    validate_file_path, ArkheFileExtension, ArtifactLayer, ExtensionStatus, FileClassificationError,
-    FileValidationError, FileValidationOutcome,
+    validate_file_path, ArkheFileExtension, ArtifactLayer, ExtensionStatus,
+    FileClassificationError, FileValidationError, FileValidationOutcome,
 };
 pub use autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation, Policy};
 pub use capabilities::{Capability, CapabilityNamespace};

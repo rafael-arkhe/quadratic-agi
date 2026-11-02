@@ -564,7 +564,11 @@ impl fmt::Display for FileClassificationError {
             Self::InvalidPath(p) => write!(f, "Caminho de arquivo inválido: {}", p),
             Self::MissingExtension(n) => write!(f, "Arquivo sem extensão: {}", n),
             Self::UnknownExtension(e) => {
-                write!(f, "Extensão não reconhecida na taxonomia normativa Arkhe: .{}", e)
+                write!(
+                    f,
+                    "Extensão não reconhecida na taxonomia normativa Arkhe: .{}",
+                    e
+                )
             }
         }
     }
@@ -585,7 +589,11 @@ impl fmt::Display for FileValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Prohibited { extension, reason } => {
-                write!(f, "Extensão estritamente proibida '{}': {}", extension, reason)
+                write!(
+                    f,
+                    "Extensão estritamente proibida '{}': {}",
+                    extension, reason
+                )
             }
             Self::Classification(e) => write!(f, "Erro de classificação de arquivo: {}", e),
         }
