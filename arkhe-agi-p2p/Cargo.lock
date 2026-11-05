@@ -17,6 +17,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
+ "blake3",
+ "hex",
  "serde",
  "serde_json",
  "thiserror",

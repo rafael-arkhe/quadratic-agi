@@ -54,6 +54,12 @@ Localização: `arkhe-agi-p2p/crates/l2-provenance/`
 - **AFIR (Attestation & Formal Inference Receipt)**:
   - Recibo criptográfico padronizado para execuções de inferência emitido com assinaturas pós-quânticas **ML-DSA-65** (FIPS 204).
   - Garante resistência contra ataques "Harvest Now, Decrypt Later".
+- **AFIR Retrieval & Delivery (`arkhe-afir::afir_retrieval`)**:
+  - Perfil formal de recibos para obtenção de dados de fontes externas (retrieval) e comprovantes de entrega de serviços x402 (delivery).
+  - Layout binário canônico de 140 bytes com inteiros em big-endian (`version: 0x01`, `profile: 0x01` ML-DSA-65).
+  - Blindagem de privacidade (privacy-preserving salt blinding) com BLAKE3 keyed por salt efêmero de 32 bytes para `request_hash` e `response_hash`.
+  - Separação estrita de domínios criptográficos (`CONTEXT` vs `DELIVERY_CONTEXT`) prevenindo replay entre papéis.
+  - Fail-closed total: recusa de parâmetros de credenciais no query string (`token`, `apikey`, `api_key`, `access_token`), validação de status HTTP (100..=599) e nonces estritamente não-nulos.
 - **SPICE Engine (`arkhe-spice`)**:
   - Verificação de cadeias de inferência (Inference Chain) e acoplamento a provas em ambientes TEE (AMD SEV-SNP, Intel SGX) e Zero-Knowledge Machine Learning (ZKML).
 - **Roteador de Inferência (`arkhe-inference-router`)**:
