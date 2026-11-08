@@ -1,6 +1,8 @@
 use crate::bundle::{OfflineBundleVerifier, OfflineVerificationBundle, VerificationReport};
+use wasm_bindgen::prelude::*;
 
 /// WASM export interface for lightweight web/embedded verification
+#[wasm_bindgen]
 pub fn verify_bundle_json(bundle_json: &str) -> Result<String, String> {
     let bundle: OfflineVerificationBundle = serde_json::from_str(bundle_json)
         .map_err(|e| format!("Failed to parse OfflineVerificationBundle JSON: {}", e))?;
