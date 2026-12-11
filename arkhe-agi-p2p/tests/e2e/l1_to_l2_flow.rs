@@ -29,18 +29,23 @@ fn test_l1_to_l2_flow() {
 
     // 3. Issue AFiR post-quantum receipt (ML-DSA-65, TEE-free)
     let afir_key = MlDsa65KeyPair::generate();
+    let trusted_keys = vec![afir_key.public.clone()];
     let signer = AfirSigner::new(afir_key);
-    let receipt: AfirReceipt = signer.issue_receipt(
-        "sess-e2e-001",
-        1,
-        &chunk.cid.to_string_repr(),
-        input_digest,
-        output_digest,
-        inference_root,
-    );
+    let receipt: AfirReceipt = signer
+        .issue_receipt(
+            "sess-e2e-001",
+            1,
+            1770000000,
+            [0x21; 16],
+            &chunk.cid.to_string_repr(),
+            input_digest,
+            output_digest,
+            inference_root,
+        )
+        .unwrap();
 
     // 4. Verify receipt offline against inference_root without contacting node
-    assert!(AfirVerifier::verify_offline(&receipt).is_ok());
+    assert!(AfirVerifier::verify_offline(&receipt, &trusted_keys).is_ok());
     assert_eq!(receipt.inference_root, inference_root);
     assert_eq!(receipt.model_weights_cid, chunk.cid.to_string_repr());
 }

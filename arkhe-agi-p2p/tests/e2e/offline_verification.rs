@@ -53,14 +53,18 @@ fn test_offline_verification_detects_history_rewrite() {
     let target_idx = 1;
     let (target_wer, in_d, out_d) = &wers[target_idx];
     let proof = mmr.generate_inclusion_proof(target_idx).unwrap();
-    let receipt = afir_signer.issue_receipt(
-        "sess-seq-1",
-        1,
-        "bafk2-blake3-model",
-        *in_d,
-        *out_d,
-        arkhe_core::hash_blake3(b"chain_root"),
-    );
+    let receipt = afir_signer
+        .issue_receipt(
+            "sess-seq-1",
+            1,
+            1770000001,
+            [0x23; 16],
+            "bafk2-blake3-model",
+            *in_d,
+            *out_d,
+            arkhe_core::hash_blake3(b"chain_root"),
+        )
+        .unwrap();
 
     let bundle = OfflineVerificationBundle {
         wer: target_wer.clone(),

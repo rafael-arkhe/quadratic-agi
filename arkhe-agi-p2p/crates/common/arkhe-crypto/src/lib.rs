@@ -12,9 +12,6 @@ pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 /// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
 const ML_DSA_CONTEXT: &[u8] = &[];
 
-/// Length in bytes of a FIPS 204 ML-DSA-65 signature.
-pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
-
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlDsa65Signature {
@@ -103,6 +100,47 @@ impl DistributedHybridSignature {
         }
     }
 
+    /// Verifies both signatures strictly against expected pinned public keys.
+    /// Rejects any mismatch against the embedded keys and verifies both signatures
+    /// directly using the caller-supplied expected keys.
+    pub fn verify(
+        &self,
+        message: &[u8],
+        expected_pqc_pubkey: &MlDsa65PublicKey,
+        expected_ed25519_pubkey: &[u8; 32],
+    ) -> Result<(), CryptoError> {
+        if &self.strongbox_pqc_pubkey != expected_pqc_pubkey {
+            return Err(CryptoError::UntrustedKey);
+        }
+
+        if self.tee_ed25519_pubkey.len() != 32 || self.tee_ed25519_sig.len() != 64 {
+            return Err(CryptoError::InvalidEd25519KeyLength);
+        }
+
+        if self.tee_ed25519_pubkey.as_slice() != expected_ed25519_pubkey.as_slice() {
+            return Err(CryptoError::UntrustedKey);
+        }
+
+        // 1. Verify StrongBox ML-DSA-65 signature (FIPS 204) with the pinned key
+        if !expected_pqc_pubkey.verify(message, &self.strongbox_pqc_sig) {
+            return Err(CryptoError::InvalidPqcSignature);
+        }
+
+        // 2. Verify TEE Ed25519 signature strictly with the pinned key
+        let verifying_key = VerifyingKey::from_bytes(expected_ed25519_pubkey)
+            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
+
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(&self.tee_ed25519_sig);
+        let signature = Signature::from_bytes(&sig_bytes);
+
+        verifying_key
+            .verify_strict(message, &signature)
+            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
+
+        Ok(())
+    }
+
     /// Verifies both signatures strictly against externally pinned trust roots.
     pub fn verify_against(
         &self,
@@ -114,40 +152,23 @@ impl DistributedHybridSignature {
             return Err(CryptoError::UntrustedKey);
         }
 
-        if !trusted_pqc_keys.contains(&self.strongbox_pqc_pubkey) {
+        let Some(pinned_pqc) = trusted_pqc_keys
+            .iter()
+            .find(|k| *k == &self.strongbox_pqc_pubkey)
+        else {
             return Err(CryptoError::UntrustedKey);
-        }
+        };
 
         if self.tee_ed25519_pubkey.len() != 32 || self.tee_ed25519_sig.len() != 64 {
             return Err(CryptoError::InvalidEd25519KeyLength);
         }
         let mut pk_bytes = [0u8; 32];
         pk_bytes.copy_from_slice(&self.tee_ed25519_pubkey);
-        if !trusted_ed25519_keys.contains(&pk_bytes) {
+        let Some(pinned_ed) = trusted_ed25519_keys.iter().find(|k| *k == &pk_bytes) else {
             return Err(CryptoError::UntrustedKey);
-        }
+        };
 
-        // 1. Verify StrongBox ML-DSA-65 signature (FIPS 204)
-        if !self
-            .strongbox_pqc_pubkey
-            .verify(message, &self.strongbox_pqc_sig)
-        {
-            return Err(CryptoError::InvalidPqcSignature);
-        }
-
-        // 2. Verify TEE Ed25519 signature strictly
-        let verifying_key =
-            VerifyingKey::from_bytes(&pk_bytes).map_err(|e| CryptoError::Ed25519(e.to_string()))?;
-
-        let mut sig_bytes = [0u8; 64];
-        sig_bytes.copy_from_slice(&self.tee_ed25519_sig);
-        let signature = Signature::from_bytes(&sig_bytes);
-
-        verifying_key
-            .verify_strict(message, &signature)
-            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
-
-        Ok(())
+        self.verify(message, pinned_pqc, pinned_ed)
     }
 }
 
@@ -282,5 +303,51 @@ mod tests {
         assert!(tampered_pqc
             .verify_against(msg, &trusted_pqc, &trusted_ed)
             .is_err());
+    }
+
+    #[test]
+    fn test_distributed_hybrid_sig_rejects_mismatched_or_untrusted_keys() {
+        let pqc_key = MlDsa65KeyPair::generate();
+        let other_pqc_key = MlDsa65KeyPair::generate();
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let other_ed_key = SigningKey::generate(&mut rng);
+        let msg = b"checkpoint:key-pinning-test";
+
+        let hybrid = DistributedHybridSignature::sign(&pqc_key, &ed_key, msg);
+        let expected_ed = ed_key.verifying_key().to_bytes();
+        let other_ed = other_ed_key.verifying_key().to_bytes();
+
+        // Exact pinned keys succeed
+        assert!(hybrid.verify(msg, &pqc_key.public, &expected_ed).is_ok());
+
+        // Mismatched PQC key fails with UntrustedKey
+        assert!(matches!(
+            hybrid.verify(msg, &other_pqc_key.public, &expected_ed),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        // Mismatched Ed25519 key fails with UntrustedKey
+        assert!(matches!(
+            hybrid.verify(msg, &pqc_key.public, &other_ed),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        // Empty trusted key lists fail closed with UntrustedKey
+        assert!(matches!(
+            hybrid.verify_against(msg, &[], &[expected_ed]),
+            Err(CryptoError::UntrustedKey)
+        ));
+        assert!(matches!(
+            hybrid.verify_against(msg, std::slice::from_ref(&pqc_key.public), &[]),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        // Self-signed signature from untrusted attacker keys fails closed
+        let attacker_hybrid = DistributedHybridSignature::sign(&other_pqc_key, &other_ed_key, msg);
+        assert!(matches!(
+            attacker_hybrid.verify(msg, &pqc_key.public, &expected_ed),
+            Err(CryptoError::UntrustedKey)
+        ));
     }
 }

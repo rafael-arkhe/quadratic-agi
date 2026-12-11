@@ -14,14 +14,18 @@ fn test_l2_to_l3_binding() {
     // L2 AFiR Receipt
     let afir_key = MlDsa65KeyPair::generate();
     let signer = AfirSigner::new(afir_key);
-    let receipt = signer.issue_receipt(
-        "sess-binding-002",
-        1,
-        "bafk2-blake3-local-model",
-        input_digest,
-        output_digest,
-        arkhe_core::hash_blake3(b"spice_root"),
-    );
+    let receipt = signer
+        .issue_receipt(
+            "sess-binding-002",
+            1,
+            1770001000,
+            [0x22; 16],
+            "bafk2-blake3-local-model",
+            input_digest,
+            output_digest,
+            arkhe_core::hash_blake3(b"spice_root"),
+        )
+        .unwrap();
 
     // L3 MobileWER anchors L2 digests and hardware attestation
     let wer = MobileWER {
