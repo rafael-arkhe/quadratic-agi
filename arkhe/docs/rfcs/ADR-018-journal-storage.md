@@ -15,7 +15,7 @@ Decidimos usar o **`rusqlite`** (utilizando o modo WAL do SQLite) como o armazen
 A decisão de adotar `rusqlite` como default no lugar de `redb` baseou-se nos seguintes critérios:
 
 ### 1. Durabilidade e ACID (Atomicity, Consistency, Isolation, Durability)
-SQLite via `rusqlite` (especialmente usando Write-Ahead Logging / WAL) possui um longo histórico comprovado em termos de fiabilidade no tratamento de cenários de crash do sistema e power loss. Para o journal, onde a segurança da integridade e durabilidade de um registo é essencial *antes* de desencadear os side-effects, isto oferece o maior nível de garantias e estabilidade.
+SQLite via `rusqlite` (especialmente usando Write-Ahead Logging / WAL) possui um longo histórico comprovado em termos de fiabilidade no tratamento de cenários de crash do sistema e power loss. Para o journal, onde a segurança da integridade e durabilidade de um registro é essencial *antes* de desencadear os side-effects, isto oferece o maior nível de garantias e estabilidade.
 
 ### 2. Maturidade
 O SQLite é amplamente maduro, exaustivamente testado (com centenas de milhões de casos de teste no nível do software original), o que o torna a fundação sólida. O `redb` embora promissor, sendo pure-Rust, encontra-se numa fase de adoção e testes com menor histórico industrial a longo prazo, não sendo por enquanto recomendável adotar como base primária caso precisemos da robustez máxima em storage.
