@@ -1,0 +1,91 @@
+{
+  "spec": "AKG-RFC-0002",
+  "appendix": "B.2",
+  "version": "0.1.2",
+  "cases": [
+    {
+      "id": "P01",
+      "object_type": "VerificationRecord",
+      "description": "VerificationRecord canonicalization, digest, and signature message parity",
+      "input": {
+        "record_version": 1,
+        "intent_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "claim_refs": [
+          "claim:z",
+          "claim:a"
+        ],
+        "verifier": {
+          "scheme": "did",
+          "value": "did:arkhe:v1"
+        },
+        "verification_method": "smt-z3",
+        "result": "CERTIFIED",
+        "issued_at": 1790000100,
+        "policy_ref": "policy:v1",
+        "optional_absent": null
+      },
+      "expected": {
+        "canonical_cbor_hex": "a866726573756c7469434552544946494544687665726966696572a26576616c75656c6469643a61726b68653a763166736368656d6563646964696973737565645f61741a6ab13be46a636c61696d5f726566738267636c61696d3a6167636c61696d3a7a6a706f6c6963795f72656669706f6c6963793a76316d696e74656e745f6469676573747840313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131316e7265636f72645f76657273696f6e0173766572696669636174696f6e5f6d6574686f6466736d742d7a33",
+        "digest_hex": "908a993d2180d42206c4d935ce532504b91b655c3a56f6201efe11a1558f9bb4",
+        "signature_message_hex": "414b473a5645524946592d5349473a763100908a993d2180d42206c4d935ce532504b91b655c3a56f6201efe11a1558f9bb4"
+      }
+    },
+    {
+      "id": "P02",
+      "object_type": "IntegrationAssessment",
+      "description": "IntegrationAssessment canonicalization with TARGETED interference and canonical findings sort",
+      "input": {
+        "assessment_version": 1,
+        "interference_mode": "TARGETED",
+        "decision": "ELIGIBLE",
+        "certificate_ref": "cert:commutation-01",
+        "findings": [
+          {
+            "code": "F-02",
+            "severity": "INFO",
+            "detail": "second"
+          },
+          {
+            "code": "F-01",
+            "severity": "WARN",
+            "detail": "first"
+          }
+        ]
+      },
+      "expected": {
+        "canonical_cbor_hex": "a5686465636973696f6e68454c494749424c456866696e64696e677382a364636f646564462d30316664657461696c656669727374687365766572697479645741524ea364636f646564462d30326664657461696c667365636f6e6468736576657269747964494e464f6f63657274696669636174655f72656673636572743a636f6d6d75746174696f6e2d303171696e746572666572656e63655f6d6f6465685441524745544544726173736573736d656e745f76657273696f6e01",
+        "digest_hex": "3ef2106d5e40556246614f0c55c4cfa7447aa64352c658a925dab8a7976c8331",
+        "signature_message_hex": "414b473a4153534553532d5349473a7631003ef2106d5e40556246614f0c55c4cfa7447aa64352c658a925dab8a7976c8331",
+        "decision": "ELIGIBLE"
+      }
+    },
+    {
+      "id": "P03",
+      "object_type": "BranchIntegrationState",
+      "description": "BranchIntegrationState canonicalization with semantic sets and frontier (>1)",
+      "input": {
+        "state_version": 1,
+        "branch_ref": "refs/heads/main",
+        "frontier": [
+          "intent:02",
+          "intent:01"
+        ],
+        "incomparable_intents": [
+          "intent:b",
+          "intent:a"
+        ],
+        "ordering_edges": [
+          {
+            "from": "intent:01",
+            "to": "intent:02"
+          }
+        ]
+      },
+      "expected": {
+        "canonical_cbor_hex": "a56866726f6e746965728269696e74656e743a303169696e74656e743a30326a6272616e63685f7265666f726566732f68656164732f6d61696e6d73746174655f76657273696f6e016e6f72646572696e675f656467657381a262746f69696e74656e743a30326466726f6d69696e74656e743a303174696e636f6d70617261626c655f696e74656e74738268696e74656e743a6168696e74656e743a62",
+        "digest_hex": "0bfc1fffaf6e057045c85c0e84e71f7a902e6de17d1c69e4c445e196d7bacc84",
+        "signature_message_hex": "414b473a4252414e43482d5349473a7631000bfc1fffaf6e057045c85c0e84e71f7a902e6de17d1c69e4c445e196d7bacc84"
+      }
+    }
+  ]
+}

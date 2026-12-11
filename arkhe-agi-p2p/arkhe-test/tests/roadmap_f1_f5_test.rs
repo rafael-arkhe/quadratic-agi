@@ -1,6 +1,6 @@
 use arkhe_mobile_mmr::{LocalMmr, SealedCheckpoint};
-use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineVerificationBundle};
-use arkhe_mobile_wer::{MobileAction, MobileWER};
+use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle};
+use arkhe_mobile_wer::{MobileAction, MobileWER, MOBILE_WER_VERSION};
 use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher};
 use arkhe_openclaw::{BftConsensusSimulator, BftRoundState, BftVote};
 use arkhe_test_utils::TestDeviceIdentity;
@@ -116,7 +116,7 @@ fn test_roadmap_f4_offline_bundle_detects_history_rewrite() {
 
     for i in 0..5 {
         let wer = MobileWER {
-            version: 1,
+            version: MOBILE_WER_VERSION,
             device_attestation_hash: dev_hash,
             app_id: dev.app_measurement,
             action: MobileAction::InferenceExecution {
@@ -129,7 +129,7 @@ fn test_roadmap_f4_offline_bundle_detects_history_rewrite() {
             performed_at: 1770000000 + i as u64,
             evidence_refs: vec![],
         };
-        mmr.append_leaf(wer.compute_hash());
+        mmr.append_leaf(wer.compute_hash().unwrap());
         wers.push(wer);
     }
 
@@ -155,14 +155,20 @@ fn test_roadmap_f4_offline_bundle_detects_history_rewrite() {
         app_measurement: dev.app_measurement,
     };
 
-    let honest_rep = OfflineBundleVerifier::verify_bundle(&valid_bundle);
+    let trust_root = OfflineTrustRoot::without_required_afir(
+        vec![dev.strongbox_pqc_key.public.clone()],
+        vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
+        vec![],
+    );
+
+    let honest_rep = OfflineBundleVerifier::verify_bundle(&valid_bundle, &trust_root);
     assert!(honest_rep.overall_valid);
 
     // Adversary attempts history rewrite: removes 1 MobileWER from history
     let mut rewritten_mmr = LocalMmr::new();
     for (i, w) in wers.iter().enumerate() {
         if i != 1 {
-            rewritten_mmr.append_leaf(w.compute_hash());
+            rewritten_mmr.append_leaf(w.compute_hash().unwrap());
         }
     }
 
@@ -170,7 +176,7 @@ fn test_roadmap_f4_offline_bundle_detects_history_rewrite() {
     let mut attack_bundle = valid_bundle.clone();
     attack_bundle.mmr_proof = rewritten_proof;
 
-    let attack_rep = OfflineBundleVerifier::verify_bundle(&attack_bundle);
+    let attack_rep = OfflineBundleVerifier::verify_bundle(&attack_bundle, &trust_root);
     assert!(
         !attack_rep.overall_valid,
         "Roadmap F4 FALSIFIED: History rewrite (leaf removal) was not detected!"

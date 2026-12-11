@@ -1,8 +1,8 @@
 use arkhe_afir::AfirSigner;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_mobile_mmr::{LocalMmr, SealedCheckpoint};
-use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineVerificationBundle};
-use arkhe_mobile_wer::{MobileAction, MobileWER, TitanM2AttestationBinding};
+use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle};
+use arkhe_mobile_wer::{MobileAction, MobileWER, MOBILE_WER_VERSION};
 use arkhe_test_utils::TestDeviceIdentity;
 
 #[test]
@@ -21,7 +21,7 @@ fn test_offline_verification_detects_history_rewrite() {
         let output_d = arkhe_core::hash_blake3(format!("response_{}", i).as_bytes());
 
         let wer = MobileWER {
-            version: 1,
+            version: MOBILE_WER_VERSION,
             device_attestation_hash: dev_hash,
             app_id: dev.app_measurement,
             action: MobileAction::InferenceExecution {
@@ -35,7 +35,7 @@ fn test_offline_verification_detects_history_rewrite() {
             evidence_refs: vec![],
         };
 
-        let wer_hash = wer.compute_hash();
+        let wer_hash = wer.compute_hash().unwrap();
         mmr.append_leaf(wer_hash);
         wers.push((wer, input_d, output_d));
     }
@@ -72,15 +72,21 @@ fn test_offline_verification_detects_history_rewrite() {
         app_measurement: dev.app_measurement,
     };
 
+    let trust_root = OfflineTrustRoot::strict(
+        vec![dev.strongbox_pqc_key.public.clone()],
+        vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
+        vec![afir_signer.public_key().clone()],
+    );
+
     // 1. Honest bundle passes all checks offline
-    let report = OfflineBundleVerifier::verify_bundle(&bundle);
+    let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     assert!(report.overall_valid);
 
     // 2. An adversary tries to rewrite history by replacing a past WER (history rewrite attack)
     let mut rewritten_bundle = bundle.clone();
     rewritten_bundle.wer.output_digest = arkhe_core::hash_blake3(b"forged_malicious_output");
 
-    let report_rewritten = OfflineBundleVerifier::verify_bundle(&rewritten_bundle);
+    let report_rewritten = OfflineBundleVerifier::verify_bundle(&rewritten_bundle, &trust_root);
     // Offline verifier detects the rewrite because the forged WER does not match the MMR proof/checkpoint
     assert!(!report_rewritten.overall_valid);
     assert!(!report_rewritten.mmr_inclusion_valid);

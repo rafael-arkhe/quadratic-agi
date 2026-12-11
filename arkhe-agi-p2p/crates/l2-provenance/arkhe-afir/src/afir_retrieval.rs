@@ -335,15 +335,18 @@ fn verify_under(
     public_key: &MlDsa65PublicKey,
     expect: &Expectation<'_>,
 ) -> Result<Receipt, Error> {
-    if signed.len() < PAYLOAD_LEN {
+    if signed.len() != SIGNED_LEN {
         return Err(Error::Length);
+    }
+    if public_key.key_bytes.len() != PUBLIC_KEY_LEN {
+        return Err(Error::PublicKey);
     }
     let payload: &[u8; PAYLOAD_LEN] = signed[..PAYLOAD_LEN].try_into().map_err(|_| Error::Length)?;
     let receipt = Receipt::decode_payload(payload)?;
 
     let sig_bytes = &signed[PAYLOAD_LEN..];
-    if sig_bytes.is_empty() {
-        return Err(Error::Signature);
+    if sig_bytes.len() != SIGNATURE_LEN {
+        return Err(Error::Length);
     }
     let signature = MlDsa65Signature {
         sig_bytes: sig_bytes.to_vec(),

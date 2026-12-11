@@ -2,8 +2,10 @@ use arkhe_core::Digest32;
 use arkhe_crypto::{MlDsa65PublicKey, MlDsa65Signature};
 use serde::{Deserialize, Serialize};
 
+/// Current framed protocol version for AfirReceipt.
+pub const AFIR_RECEIPT_VERSION: u8 = 2;
+
 /// AFiR (SPICE TEE-free Profile) Receipt
-/// Lightweight post-quantum receipt (~384 bytes wire profile, ~0.785ms overhead)
 /// Proves that an inference fragment was processed and signed by an authenticated instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AfirReceipt {
@@ -28,9 +30,14 @@ impl AfirReceipt {
         inference_root: &Digest32,
     ) -> Vec<u8> {
         let mut data = Vec::new();
-        data.extend_from_slice(b"AFIR:RECEIPT:v1:");
+        data.extend_from_slice(b"AFIR:RECEIPT:v2:");
+        let session_len = u32::try_from(session_id.len()).expect("session_id exceeds u32::MAX");
+        data.extend_from_slice(&session_len.to_be_bytes());
         data.extend_from_slice(session_id.as_bytes());
         data.extend_from_slice(&sequence_number.to_be_bytes());
+        let cid_len =
+            u32::try_from(model_weights_cid.len()).expect("model_weights_cid exceeds u32::MAX");
+        data.extend_from_slice(&cid_len.to_be_bytes());
         data.extend_from_slice(model_weights_cid.as_bytes());
         data.extend_from_slice(input_digest.as_bytes());
         data.extend_from_slice(output_digest.as_bytes());

@@ -1,8 +1,51 @@
 use arkhe_afir::{AfirReceipt, AfirVerifier};
 use arkhe_core::Digest32;
-use arkhe_mobile_mmr::{LocalMmr, MmrProof, SealedCheckpoint};
+use arkhe_crypto::MlDsa65PublicKey;
+use arkhe_mobile_mmr::{CheckpointTrustRoot, LocalMmr, MmrProof, SealedCheckpoint};
 use arkhe_mobile_wer::{MobileWER, TitanM2AttestationBinding};
 use serde::{Deserialize, Serialize};
+
+/// External trust root supplied by an offline auditor or verifier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineTrustRoot {
+    pub checkpoint_trust_root: CheckpointTrustRoot,
+    pub trusted_afir_keys: Vec<MlDsa65PublicKey>,
+    pub require_afir_provenance: bool,
+}
+
+impl OfflineTrustRoot {
+    /// Strict policy: requires pinned checkpoint keys AND a valid AFiR receipt from a pinned key.
+    pub fn strict(
+        trusted_strongbox_pqc_keys: Vec<MlDsa65PublicKey>,
+        trusted_tee_ed25519_keys: Vec<[u8; 32]>,
+        trusted_afir_keys: Vec<MlDsa65PublicKey>,
+    ) -> Self {
+        Self {
+            checkpoint_trust_root: CheckpointTrustRoot {
+                trusted_strongbox_pqc_keys,
+                trusted_tee_ed25519_keys,
+            },
+            trusted_afir_keys,
+            require_afir_provenance: true,
+        }
+    }
+
+    /// Policy for bundles without inference receipts (still enforces pinned checkpoint keys).
+    pub fn without_required_afir(
+        trusted_strongbox_pqc_keys: Vec<MlDsa65PublicKey>,
+        trusted_tee_ed25519_keys: Vec<[u8; 32]>,
+        trusted_afir_keys: Vec<MlDsa65PublicKey>,
+    ) -> Self {
+        Self {
+            checkpoint_trust_root: CheckpointTrustRoot {
+                trusted_strongbox_pqc_keys,
+                trusted_tee_ed25519_keys,
+            },
+            trusted_afir_keys,
+            require_afir_provenance: false,
+        }
+    }
+}
 
 /// OfflineVerificationBundle: allows any 3rd party (auditor, regulator, peer agent)
 /// to verify offline without querying any central server:
@@ -33,15 +76,25 @@ pub struct VerificationReport {
 pub struct OfflineBundleVerifier;
 
 impl OfflineBundleVerifier {
-    pub fn verify_bundle(bundle: &OfflineVerificationBundle) -> VerificationReport {
-        let wer_hash = bundle.wer.compute_hash();
+    pub fn verify_bundle(
+        bundle: &OfflineVerificationBundle,
+        trust_root: &OfflineTrustRoot,
+    ) -> VerificationReport {
+        let (wer_hash, wer_hash_valid) = match bundle.wer.compute_hash() {
+            Ok(h) => (h, true),
+            Err(_) => (Digest32::ZERO, false),
+        };
 
         // 1. Verify MMR inclusion against checkpoint bagged peak
-        let mmr_inclusion_valid = LocalMmr::verify_inclusion(&wer_hash, &bundle.mmr_proof)
+        let mmr_inclusion_valid = wer_hash_valid
+            && LocalMmr::verify_inclusion(&wer_hash, &bundle.mmr_proof)
             && bundle.mmr_proof.bagged_peak_hash == bundle.sealed_checkpoint.bagged_peak_hash;
 
-        // 2. Verify checkpoint signature (StrongBox ML-DSA + TEE Ed25519)
-        let checkpoint_signature_valid = bundle.sealed_checkpoint.verify().is_ok();
+        // 2. Verify checkpoint signature against external trust root (StrongBox ML-DSA-65 + TEE Ed25519)
+        let checkpoint_signature_valid = bundle
+            .sealed_checkpoint
+            .verify(&trust_root.checkpoint_trust_root)
+            .is_ok();
 
         // 3. Verify hardware binding: device_attestation_hash == H(attestation_blob || nonce || app_measurement)
         let hardware_binding_valid = TitanM2AttestationBinding::verify_binding(
@@ -51,12 +104,12 @@ impl OfflineBundleVerifier {
             &bundle.app_measurement,
         );
 
-        // 4. Verify AFiR receipt if present
+        // 4. Verify AFiR receipt against pinned AFiR keys; fail closed if required by policy
         let afir_provenance_valid = if let Some(ref receipt) = bundle.afir_receipt {
-            AfirVerifier::verify_offline(receipt).is_ok()
+            AfirVerifier::verify_with_trusted_keys(receipt, &trust_root.trusted_afir_keys).is_ok()
                 && receipt.output_digest == bundle.wer.output_digest
         } else {
-            true
+            !trust_root.require_afir_provenance
         };
 
         let overall_valid = mmr_inclusion_valid
@@ -81,10 +134,10 @@ mod tests {
     use arkhe_afir::AfirSigner;
     use arkhe_crypto::MlDsa65KeyPair;
     use arkhe_mobile_mmr::StrongBoxKeyStore;
-    use arkhe_mobile_wer::MobileAction;
+    use arkhe_mobile_wer::{MobileAction, MOBILE_WER_VERSION};
 
     #[test]
-    fn test_offline_bundle_verification() {
+    fn test_offline_bundle_verification_with_trust_root() {
         let keystore = StrongBoxKeyStore::init_keystore();
         let attestation_blob = b"TITAN-M2-ATTESTED-BOOT".to_vec();
         let nonce = 12345u64;
@@ -100,6 +153,7 @@ mod tests {
 
         // AFiR receipt
         let afir_key = MlDsa65KeyPair::generate();
+        let afir_pub = afir_key.public.clone();
         let signer = AfirSigner::new(afir_key);
         let receipt = signer.issue_receipt(
             "sess-1",
@@ -111,7 +165,7 @@ mod tests {
         );
 
         let wer = MobileWER {
-            version: 1,
+            version: MOBILE_WER_VERSION,
             device_attestation_hash: dev_hash,
             app_id: arkhe_core::hash_blake3(b"arkhe.mobile"),
             action: MobileAction::InferenceExecution {
@@ -126,7 +180,7 @@ mod tests {
         };
 
         let mut mmr = LocalMmr::new();
-        let wer_hash = wer.compute_hash();
+        let wer_hash = wer.compute_hash().unwrap();
         let idx = mmr.append_leaf(wer_hash);
 
         let mmr_proof = mmr.generate_inclusion_proof(idx).unwrap();
@@ -148,11 +202,31 @@ mod tests {
             app_measurement: app_meas,
         };
 
-        let report = OfflineBundleVerifier::verify_bundle(&bundle);
+        let trust_root = OfflineTrustRoot::strict(
+            vec![keystore.strongbox_pqc().public.clone()],
+            vec![keystore.tee_ed25519().verifying_key().to_bytes()],
+            vec![afir_pub],
+        );
+
+        let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
         assert!(report.overall_valid);
         assert!(report.mmr_inclusion_valid);
         assert!(report.checkpoint_signature_valid);
         assert!(report.hardware_binding_valid);
         assert!(report.afir_provenance_valid);
+
+        // Self-signed bundle whose keys are absent from trust root MUST be rejected
+        let empty_trust_root = OfflineTrustRoot::strict(vec![], vec![], vec![]);
+        let untrusted_report = OfflineBundleVerifier::verify_bundle(&bundle, &empty_trust_root);
+        assert!(!untrusted_report.overall_valid);
+        assert!(!untrusted_report.checkpoint_signature_valid);
+        assert!(!untrusted_report.afir_provenance_valid);
+
+        // Absent afir_receipt under strict provenance policy MUST fail closed
+        let mut no_afir_bundle = bundle.clone();
+        no_afir_bundle.afir_receipt = None;
+        let strict_no_afir_report = OfflineBundleVerifier::verify_bundle(&no_afir_bundle, &trust_root);
+        assert!(!strict_no_afir_report.overall_valid);
+        assert!(!strict_no_afir_report.afir_provenance_valid);
     }
 }

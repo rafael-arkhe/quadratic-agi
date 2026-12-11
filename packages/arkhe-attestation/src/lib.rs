@@ -1,0 +1,235 @@
+use arkhe_core::evidence::{
+    self, AttestationRecord,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+#[allow(clippy::too_many_arguments)]
+fn build_record(
+    name: String,
+    item_count: u64,
+    falsifier_count: u64,
+    status: String,
+    artifact_hash: String,
+    tree_commit: String,
+    counterexamples_executed: u64,
+    counterexamples_survived: u64,
+    counterexamples_equivalent: u64,
+    record_hash: Option<String>,
+) -> AttestationRecord {
+    AttestationRecord {
+        name,
+        item_count,
+        falsifier_count,
+        status,
+        artifact_hash,
+        tree_commit,
+        counterexamples_executed,
+        counterexamples_survived,
+        counterexamples_equivalent,
+        record_hash,
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[allow(clippy::too_many_arguments)]
+fn encode_attestation_cbor<'py>(
+    py: Python<'py>,
+    name: String,
+    item_count: u64,
+    falsifier_count: u64,
+    status: String,
+    artifact_hash: String,
+    tree_commit: String,
+    counterexamples_executed: u64,
+    counterexamples_survived: u64,
+    counterexamples_equivalent: u64,
+    record_hash: Option<String>,
+) -> Bound<'py, PyBytes> {
+    let rec = build_record(
+        name,
+        item_count,
+        falsifier_count,
+        status,
+        artifact_hash,
+        tree_commit,
+        counterexamples_executed,
+        counterexamples_survived,
+        counterexamples_equivalent,
+        record_hash,
+    );
+    PyBytes::new(py, &rec.to_canonical_cbor())
+}
+
+#[pyfunction]
+fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
+    let rec = AttestationRecord::from_canonical_cbor(data)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&rec).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[allow(clippy::too_many_arguments)]
+fn attestation_digest(
+    name: String,
+    item_count: u64,
+    falsifier_count: u64,
+    status: String,
+    artifact_hash: String,
+    tree_commit: String,
+    counterexamples_executed: u64,
+    counterexamples_survived: u64,
+    counterexamples_equivalent: u64,
+    record_hash: Option<String>,
+) -> String {
+    let rec = build_record(
+        name,
+        item_count,
+        falsifier_count,
+        status,
+        artifact_hash,
+        tree_commit,
+        counterexamples_executed,
+        counterexamples_survived,
+        counterexamples_equivalent,
+        record_hash,
+    );
+    hex::encode(rec.compute_digest())
+}
+
+#[pyfunction]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[allow(clippy::too_many_arguments)]
+fn attestation_signing_message<'py>(
+    py: Python<'py>,
+    name: String,
+    item_count: u64,
+    falsifier_count: u64,
+    status: String,
+    artifact_hash: String,
+    tree_commit: String,
+    counterexamples_executed: u64,
+    counterexamples_survived: u64,
+    counterexamples_equivalent: u64,
+    record_hash: Option<String>,
+) -> Bound<'py, PyBytes> {
+    let rec = build_record(
+        name,
+        item_count,
+        falsifier_count,
+        status,
+        artifact_hash,
+        tree_commit,
+        counterexamples_executed,
+        counterexamples_survived,
+        counterexamples_equivalent,
+        record_hash,
+    );
+    PyBytes::new(py, &rec.signing_message())
+}
+
+#[pyfunction]
+fn generate_ed25519_keypair<'py>(
+    py: Python<'py>,
+) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+    let (pk, sk) = evidence::generate_ed25519_keypair();
+    (PyBytes::new(py, &pk), PyBytes::new(py, &sk))
+}
+
+#[pyfunction]
+fn sign_ed25519<'py>(
+    py: Python<'py>,
+    secret_key: &[u8],
+    message: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let sig = evidence::sign_ed25519(secret_key, message)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &sig))
+}
+
+#[pyfunction]
+#[pyo3(signature = (public_key, message, signature, trusted_keys=None))]
+fn verify_ed25519(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: Option<Vec<Vec<u8>>>,
+) -> bool {
+    evidence::verify_ed25519(public_key, message, signature, trusted_keys.as_deref())
+}
+
+#[pyfunction]
+fn generate_mldsa65_keypair<'py>(
+    py: Python<'py>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    let (pk, sk) = evidence::generate_mldsa65_keypair()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
+}
+
+#[pyfunction]
+fn sign_mldsa65<'py>(
+    py: Python<'py>,
+    secret_key: &[u8],
+    message: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let sig = evidence::sign_mldsa65(secret_key, message)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &sig))
+}
+
+#[pyfunction]
+#[pyo3(signature = (public_key, message, signature, trusted_keys=None))]
+fn verify_mldsa65(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: Option<Vec<Vec<u8>>>,
+) -> bool {
+    evidence::verify_mldsa65(public_key, message, signature, trusted_keys.as_deref())
+}
+
+#[pyfunction]
+fn canonicalize_rfc0002_object<'py>(
+    py: Python<'py>,
+    object_type: &str,
+    json_str: &str,
+) -> PyResult<(Bound<'py, PyBytes>, String, Bound<'py, PyBytes>)> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (cbor, digest, sig_msg) = evidence::canonicalize_rfc0002_object(object_type, &parsed)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((
+        PyBytes::new(py, &cbor),
+        hex::encode(digest),
+        PyBytes::new(py, &sig_msg),
+    ))
+}
+
+#[pyfunction]
+fn evaluate_rfc0002_conformance(case_json: &str) -> PyResult<String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(case_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    evidence::evaluate_rfc0002_conformance(&parsed)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(encode_attestation_cbor, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_attestation_cbor, m)?)?;
+    m.add_function(wrap_pyfunction!(attestation_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(attestation_signing_message, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_ed25519, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_ed25519, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_mldsa65_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_mldsa65, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_mldsa65, m)?)?;
+    m.add_function(wrap_pyfunction!(canonicalize_rfc0002_object, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_rfc0002_conformance, m)?)?;
+    Ok(())
+}

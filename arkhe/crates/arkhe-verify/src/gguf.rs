@@ -6,8 +6,12 @@
 //! ATENÇÃO: isto NÃO impede cópia de pesos. Confidencialidade requer
 //! key release atestado com raiz de confiança.
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
+
+/// Explicit domain separator for GGUF artifact attestations (v2).
+/// Prevents signatures over raw SHA-256 digests from replaying across signing contexts.
+pub const GGUF_ATTESTATION_DOMAIN_V2: &[u8] = b"ARKHE:GGUF:ATTEST:v2\0";
 
 #[derive(Debug, Clone)]
 pub struct GgufAttestation {
@@ -23,10 +27,30 @@ impl GgufAttestation {
         hasher.finalize().into()
     }
 
+    /// Computes the domain-separated signing payload for a GGUF artifact hash.
+    pub fn signing_payload(artifact_hash: &[u8; 32]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(GGUF_ATTESTATION_DOMAIN_V2.len() + 32);
+        payload.extend_from_slice(GGUF_ATTESTATION_DOMAIN_V2);
+        payload.extend_from_slice(artifact_hash);
+        payload
+    }
+
+    /// Creates a domain-separated GGUF attestation signed with `sk`.
+    pub fn sign(bytes: &[u8], sk: &SigningKey) -> Self {
+        let artifact_hash = Self::hash_artifact(bytes);
+        let payload = Self::signing_payload(&artifact_hash);
+        let sig = sk.sign(&payload);
+        Self {
+            artifact_hash,
+            signature: sig.to_bytes(),
+            public_key: sk.verifying_key().to_bytes(),
+        }
+    }
+
     /// Verifica:
     /// 1. Hash do artefacto corresponde.
     /// 2. Chave pública está na âncora de confiança.
-    /// 3. Assinatura válida (`verify_strict`).
+    /// 3. Assinatura válida (`verify_strict`) sobre o payload com separação de domínio.
     pub fn verify(&self, bytes: &[u8], trusted_keys: &[VerifyingKey]) -> bool {
         if Self::hash_artifact(bytes) != self.artifact_hash {
             return false;
@@ -42,24 +66,18 @@ impl GgufAttestation {
         let Ok(sig) = Signature::from_slice(&self.signature) else {
             return false;
         };
-        vk.verify_strict(&self.artifact_hash, &sig).is_ok()
+        let payload = Self::signing_payload(&self.artifact_hash);
+        vk.verify_strict(&payload, &sig).is_ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
 
     fn make_signed_attestation(bytes: &[u8], sk: &SigningKey) -> GgufAttestation {
-        let hash = GgufAttestation::hash_artifact(bytes);
-        let sig = sk.sign(&hash);
-        GgufAttestation {
-            artifact_hash: hash,
-            signature: sig.to_bytes(),
-            public_key: sk.verifying_key().to_bytes(),
-        }
+        GgufAttestation::sign(bytes, sk)
     }
 
     #[test]
@@ -69,6 +87,21 @@ mod tests {
         let bytes = b"model weights";
         let att = make_signed_attestation(bytes, &sk);
         assert!(att.verify(bytes, &trusted));
+    }
+
+    #[test]
+    fn raw_unseparated_digest_signature_rejected() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let trusted = vec![sk.verifying_key()];
+        let bytes = b"model weights";
+        let hash = GgufAttestation::hash_artifact(bytes);
+        let raw_sig = sk.sign(&hash);
+        let legacy_att = GgufAttestation {
+            artifact_hash: hash,
+            signature: raw_sig.to_bytes(),
+            public_key: sk.verifying_key().to_bytes(),
+        };
+        assert!(!legacy_att.verify(bytes, &trusted));
     }
 
     #[test]

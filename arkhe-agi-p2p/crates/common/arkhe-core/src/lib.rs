@@ -65,14 +65,65 @@ fn blake3_derive_key(domain: &str) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+#[path = "../../../../../arkhe/crates/arkhe-core/src/canonical/mod.rs"]
+pub mod canonical;
+
+fn ciborium_to_canonical(val: ciborium::Value) -> Result<canonical::CborValue, CoreError> {
+    match val {
+        ciborium::Value::Integer(int) => {
+            let n = i128::from(int);
+            if n >= 0 {
+                let u = u64::try_from(n)
+                    .map_err(|_| CoreError::Serialization("unsigned integer overflow".into()))?;
+                Ok(canonical::CborValue::Unsigned(u))
+            } else {
+                let i = i64::try_from(n)
+                    .map_err(|_| CoreError::Serialization("negative integer underflow".into()))?;
+                Ok(canonical::CborValue::Negative(i))
+            }
+        }
+        ciborium::Value::Bytes(b) => Ok(canonical::CborValue::Bytes(b)),
+        ciborium::Value::Text(s) => Ok(canonical::CborValue::Text(s)),
+        ciborium::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(ciborium_to_canonical(item)?);
+            }
+            Ok(canonical::CborValue::Array(out))
+        }
+        ciborium::Value::Map(entries) => {
+            let mut map = std::collections::BTreeMap::new();
+            for (k, v) in entries {
+                let ck = ciborium_to_canonical(k)?;
+                let cv = ciborium_to_canonical(v)?;
+                if map.insert(ck, cv).is_some() {
+                    return Err(CoreError::Serialization("duplicate CBOR map key".into()));
+                }
+            }
+            Ok(canonical::CborValue::Map(map))
+        }
+        ciborium::Value::Bool(b) => Ok(canonical::CborValue::Bool(b)),
+        ciborium::Value::Null => Ok(canonical::CborValue::Null),
+        ciborium::Value::Float(_) => {
+            Err(CoreError::Serialization("floating point values are forbidden in canonical CBOR".into()))
+        }
+        ciborium::Value::Tag(_, _) => {
+            Err(CoreError::Serialization("CBOR tags are forbidden in canonical CBOR".into()))
+        }
+        _ => Err(CoreError::Serialization("unsupported CBOR value".into())),
+    }
+}
+
 pub fn to_canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, CoreError> {
-    let mut buffer = Vec::new();
-    ciborium::ser::into_writer(value, &mut buffer)
+    let cval = ciborium::Value::serialized(value)
         .map_err(|e| CoreError::Serialization(e.to_string()))?;
-    Ok(buffer)
+    let canonical_val = ciborium_to_canonical(cval)?;
+    Ok(canonical::encode(&canonical_val))
 }
 
 pub fn from_canonical_cbor<T: for<'a> Deserialize<'a>>(bytes: &[u8]) -> Result<T, CoreError> {
+    // Strictly validate RFC 8949 canonical CBOR (shortest encoding, map-key order, no duplicates, no trailing bytes)
+    canonical::decode(bytes).map_err(|e| CoreError::Deserialization(format!("{:?}", e)))?;
     ciborium::de::from_reader(bytes).map_err(|e| CoreError::Deserialization(e.to_string()))
 }
 

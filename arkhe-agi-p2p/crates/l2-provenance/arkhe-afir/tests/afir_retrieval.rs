@@ -259,3 +259,51 @@ fn test_delivery_receipt_and_payment_nonce() {
         Err(Error::Signature)
     );
 }
+
+#[test]
+fn test_enforces_exact_signed_and_public_key_lengths() {
+    use arkhe_afir::afir_retrieval::{PUBLIC_KEY_LEN, SIGNED_LEN};
+    use arkhe_crypto::MlDsa65PublicKey;
+
+    let keypair = MlDsa65KeyPair::generate();
+    assert_eq!(keypair.public.key_bytes.len(), PUBLIC_KEY_LEN);
+
+    let receipt = Receipt {
+        policy_id: [0x11; 16],
+        source_fp: [0x22; 32],
+        request_hash: [0x33; 32],
+        response_hash: [0x44; 32],
+        http_status: 200,
+        session_nonce: [0x55; 16],
+        timestamp: 1793577600,
+    };
+    let signed = sign(&receipt, &keypair);
+    assert_eq!(signed.len(), SIGNED_LEN);
+
+    let expect = Expectation::default();
+
+    // Short signed buffer rejected with Error::Length
+    assert_eq!(
+        verify(&signed[..SIGNED_LEN - 1], &keypair.public, &expect),
+        Err(Error::Length)
+    );
+
+    // Oversized signed buffer rejected with Error::Length
+    let mut oversized = signed.clone();
+    oversized.push(0x00);
+    assert_eq!(
+        verify(&oversized, &keypair.public, &expect),
+        Err(Error::Length)
+    );
+
+    // Invalid public key length rejected with Error::PublicKey
+    let short_key = MlDsa65PublicKey {
+        key_bytes: vec![0xAA; PUBLIC_KEY_LEN - 1],
+    };
+    assert_eq!(verify(&signed, &short_key, &expect), Err(Error::PublicKey));
+
+    let long_key = MlDsa65PublicKey {
+        key_bytes: vec![0xAA; PUBLIC_KEY_LEN + 1],
+    };
+    assert_eq!(verify(&signed, &long_key, &expect), Err(Error::PublicKey));
+}

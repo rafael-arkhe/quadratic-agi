@@ -1,0 +1,442 @@
+{
+  "spec": "AKG-RFC-0002",
+  "appendix": "B.1",
+  "version": "0.1.2",
+  "domain_separators": {
+    "DomainIntent": "414b473a494e54454e543a763100",
+    "DomainIntentSig": "414b473a494e54454e542d5349473a763100",
+    "DomainVerify": "414b473a5645524946593a763100",
+    "DomainVerifySig": "414b473a5645524946592d5349473a763100",
+    "DomainAssess": "414b473a4153534553533a763100",
+    "DomainAssessSig": "414b473a4153534553532d5349473a763100",
+    "DomainBranch": "414b473a4252414e43483a763100",
+    "DomainBranchSig": "414b473a4252414e43482d5349473a763100"
+  },
+  "cases": [
+    {
+      "id": "C01",
+      "description": "VerificationRecord v\u00e1lido -> digest/signature v\u00e1lidos",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:safety-2"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        }
+      },
+      "expected_decision": "VALID"
+    },
+    {
+      "id": "C02",
+      "description": "claim_ref alterado ap\u00f3s assinatura -> signature invalid",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:tampered-99"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        }
+      },
+      "expected_decision": "SIGNATURE_INVALID"
+    },
+    {
+      "id": "C03",
+      "description": "mesmo patch, intent_digest diferente -> evidence invalid",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:safety-2"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        },
+        "target_intent_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "expected_decision": "EVIDENCE_INVALID"
+    },
+    {
+      "id": "C04",
+      "description": "author/verifier mesmo principal -> REJECTED",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:safety-2"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        },
+        "author_principal": "did:arkhe:verifier-1"
+      },
+      "expected_decision": "REJECTED"
+    },
+    {
+      "id": "C05",
+      "description": "environment materialmente diferente -> record insufficient",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:safety-2"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        },
+        "required_environment": "linux-aarch64-rustc-1.100"
+      },
+      "expected_decision": "RECORD_INSUFFICIENT"
+    },
+    {
+      "id": "C06",
+      "description": "freshness satisfeita -> evidence sufficient",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:safety-2"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        },
+        "freshness_min_issued_at": 1789999000,
+        "expect_sufficiency_check": true
+      },
+      "expected_decision": "EVIDENCE_SUFFICIENT"
+    },
+    {
+      "id": "C07",
+      "description": "freshness falha -> record insufficient",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:safety-2"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        },
+        "freshness_min_issued_at": 1790005000,
+        "expect_sufficiency_check": true
+      },
+      "expected_decision": "RECORD_INSUFFICIENT"
+    },
+    {
+      "id": "C08",
+      "description": "footprint COMPLETE/conservative suficiente -> composition PASS",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "footprint_completeness": "COMPLETE",
+          "disjoint_footprint": true
+        }
+      },
+      "expected_decision": "COMPOSITION_PASS"
+    },
+    {
+      "id": "C09",
+      "description": "footprint PARTIAL -> INCONCLUSIVE",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "footprint_completeness": "PARTIAL",
+          "disjoint_footprint": true
+        }
+      },
+      "expected_decision": "INCONCLUSIVE"
+    },
+    {
+      "id": "C10",
+      "description": "observed agreement em production -> NEEDS_EXPLICIT_ORDER",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "evidence_kind": "OBSERVED_PAIRWISE_AGREEMENT"
+        }
+      },
+      "expected_decision": "NEEDS_EXPLICIT_ORDER"
+    },
+    {
+      "id": "C11",
+      "description": "observed disagreement -> BLOCKING finding",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "evidence_kind": "OBSERVED_PAIRWISE_DISAGREEMENT"
+        }
+      },
+      "expected_decision": "BLOCKING"
+    },
+    {
+      "id": "C12",
+      "description": "semantic commutation certificate v\u00e1lido -> composition PASS",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "evidence_kind": "SEMANTIC_COMMUTATION"
+        }
+      },
+      "expected_decision": "COMPOSITION_PASS"
+    },
+    {
+      "id": "C13",
+      "description": "explicit ordering v\u00e1lido -> apenas ordem permitida",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "evidence_kind": "EXPLICIT_ORDERING"
+        }
+      },
+      "expected_decision": "EXPLICIT_ORDER_ONLY"
+    },
+    {
+      "id": "C14",
+      "description": "m\u00faltiplos ancestrais maximais -> NEEDS_EXPLICIT_ORDER",
+      "input": {
+        "ancestors": [
+          "intent:anc-a",
+          "intent:anc-b"
+        ]
+      },
+      "expected_decision": "NEEDS_EXPLICIT_ORDER"
+    },
+    {
+      "id": "C15",
+      "description": "bootstrap observed agreement -> POC_ELIGIBLE + assumption",
+      "input": {
+        "composition": {
+          "mode": "bootstrap",
+          "evidence_kind": "OBSERVED_PAIRWISE_AGREEMENT"
+        }
+      },
+      "expected_decision": "POC_ELIGIBLE"
+    },
+    {
+      "id": "C16",
+      "description": "bootstrap evidence em production -> REJECTED",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "evidence_tier": "bootstrap",
+          "evidence_kind": "OBSERVED_PAIRWISE_AGREEMENT"
+        }
+      },
+      "expected_decision": "REJECTED"
+    },
+    {
+      "id": "C17",
+      "description": "frontier alterado -> prior eligibility not inherited",
+      "input": {
+        "verification_record": {
+          "record_version": 1,
+          "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "claim_refs": [
+            "claim:invariant-1",
+            "claim:safety-2"
+          ],
+          "verifier_principal": "did:arkhe:verifier-1",
+          "verification_method": "formal-smt-v1",
+          "result": "CERTIFIED",
+          "environment": "linux-x86_64-rustc-1.100",
+          "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "issued_at": 1790000000,
+          "policy_ref": "policy:prod-v1",
+          "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+        },
+        "current_frontier_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "expected_decision": "NEEDS_TARGETED_REVERIFICATION"
+    },
+    {
+      "id": "C18",
+      "description": "higher-order closure com todos os pares cobertos -> composition PASS",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "incomparable_pairs": [
+            "A:B",
+            "B:C",
+            "A:C"
+          ],
+          "covered_pairs": [
+            "A:B",
+            "B:C",
+            "A:C"
+          ]
+        }
+      },
+      "expected_decision": "COMPOSITION_PASS"
+    },
+    {
+      "id": "C19",
+      "description": "par incompar\u00e1vel sem certificado -> NEEDS_EXPLICIT_ORDER",
+      "input": {
+        "composition": {
+          "mode": "production",
+          "incomparable_pairs": [
+            "A:B",
+            "B:C"
+          ],
+          "covered_pairs": [
+            "A:B"
+          ]
+        }
+      },
+      "expected_decision": "NEEDS_EXPLICIT_ORDER"
+    },
+    {
+      "id": "C20",
+      "description": "CERTIFIED + FALSIFIED independentes, sem regra -> DISPUTED (CE-4a)",
+      "input": {
+        "evidence_items": [
+          {
+            "record_version": 1,
+            "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "claim_refs": [
+              "claim:invariant-1",
+              "claim:safety-2"
+            ],
+            "verifier_principal": "did:arkhe:verifier-1",
+            "verification_method": "formal-smt-v1",
+            "result": "CERTIFIED",
+            "environment": "linux-x86_64-rustc-1.100",
+            "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "issued_at": 1790000000,
+            "policy_ref": "policy:prod-v1",
+            "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+            "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+          },
+          {
+            "record_version": 1,
+            "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "claim_refs": [
+              "claim:invariant-1",
+              "claim:safety-2"
+            ],
+            "verifier_principal": "did:arkhe:verifier-2",
+            "verification_method": "formal-smt-v1",
+            "result": "FALSIFIED",
+            "environment": "linux-x86_64-rustc-1.100",
+            "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "issued_at": 1790000000,
+            "policy_ref": "policy:prod-v1",
+            "verifier_pubkey_hex": "e420deb254b95881cfea2fc4378e45c1e35de4b940677bbb207ad15ebdd492a5",
+            "signature_hex": "9985f4d58d6f97b5989c3c7ece3ac5cf07465d5126251b7bcc617ec07b7fbdf12147e528e997852ff05b8f8b9c820d1e4c0b19dbef1fbf7fe0cbd3ceba4df200"
+          }
+        ]
+      },
+      "expected_decision": "DISPUTED"
+    },
+    {
+      "id": "C21",
+      "description": "FALSIFIED com assinatura inv\u00e1lida -> descartar evidence inv\u00e1lida; reavaliar",
+      "input": {
+        "evidence_items": [
+          {
+            "record_version": 1,
+            "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "claim_refs": [
+              "claim:invariant-1",
+              "claim:safety-2"
+            ],
+            "verifier_principal": "did:arkhe:verifier-1",
+            "verification_method": "formal-smt-v1",
+            "result": "CERTIFIED",
+            "environment": "linux-x86_64-rustc-1.100",
+            "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "issued_at": 1790000000,
+            "policy_ref": "policy:prod-v1",
+            "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+            "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
+          },
+          {
+            "record_version": 1,
+            "intent_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "claim_refs": [
+              "claim:invariant-1",
+              "claim:safety-2"
+            ],
+            "verifier_principal": "did:arkhe:verifier-2",
+            "verification_method": "formal-smt-v1",
+            "result": "FALSIFIED",
+            "environment": "linux-x86_64-rustc-1.100",
+            "base_frontier_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "issued_at": 1790000000,
+            "policy_ref": "policy:prod-v1",
+            "verifier_pubkey_hex": "e420deb254b95881cfea2fc4378e45c1e35de4b940677bbb207ad15ebdd492a5",
+            "signature_hex": "6685f4d58d6f97b5989c3c7ece3ac5cf07465d5126251b7bcc617ec07b7fbdf12147e528e997852ff05b8f8b9c820d1e4c0b19dbef1fbf7fe0cbd3ceba4df200"
+          }
+        ]
+      },
+      "expected_decision": "ELIGIBLE"
+    }
+  ]
+}
