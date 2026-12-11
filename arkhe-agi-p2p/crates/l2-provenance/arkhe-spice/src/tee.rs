@@ -239,43 +239,43 @@ pub struct VerifiedTeeAttestation {
 /// Typed fail-closed errors returned by [`TeeQuoteVerifier`].
 #[derive(Debug, Error)]
 pub enum TeeVerificationError {
-    #[error("unsupported TEE vendor '{vendor}'; only '{INTEL_TDX_VENDOR}' is supported")]
+    #[error("fornecedor TEE não suportado '{vendor}'; apenas '{INTEL_TDX_VENDOR}' é suportado")]
     UnsupportedVendor { vendor: String },
 
-    #[error("TEE quote bytes are empty")]
+    #[error("os bytes da cotação TEE estão vazios")]
     EmptyQuote,
 
-    #[error("claimed quote report_data ({claimed:?}) does not match expected inference_root ({expected:?})")]
+    #[error("report_data declarado na cotação ({claimed:?}) não corresponde ao inference_root esperado ({expected:?})")]
     ClaimedReportDataMismatch {
         expected: Digest32,
         claimed: Digest32,
     },
 
-    #[error("TDX measurement allowlist is empty; failing closed")]
+    #[error("a lista de permissões de medição TDX está vazia; falhando de forma fechada")]
     EmptyMeasurementAllowlist,
 
-    #[error("TDX measurement rejected (MRTD={mr_td}): {reason}")]
+    #[error("medição TDX rejeitada (MRTD={mr_td}): {reason}")]
     MeasurementNotAllowed { mr_td: String, reason: String },
 
-    #[error("TDX TCB status '{status}' rejected by policy (advisories: {advisory_ids:?})")]
+    #[error("status TCB TDX '{status}' rejeitado pela política (avisos: {advisory_ids:?})")]
     TcbStatusRejected {
         status: String,
         advisory_ids: Vec<String>,
     },
 
-    #[error("degraded collateral rejected by strict freshness policy (source={collateral_source}, validity={validity})")]
+    #[error("colateral degradado rejeitado pela política estrita de atualização (source={collateral_source}, validity={validity})")]
     DegradedCollateralRejected {
         collateral_source: String,
         validity: String,
     },
 
-    #[error("stale collateral rejected by policy (age={age_secs}s, max_age={max_age_secs:?}s)")]
+    #[error("colateral obsoleto rejeitado pela política (age={age_secs}s, max_age={max_age_secs:?}s)")]
     StaleCollateralRejected {
         age_secs: u64,
         max_age_secs: Option<u64>,
     },
 
-    #[error("Intel TDX verification error: {0}")]
+    #[error("erro de verificação Intel TDX: {0}")]
     Tdx(#[from] TeeError),
 }
 

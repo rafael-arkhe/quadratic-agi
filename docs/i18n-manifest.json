@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "canonical_locale": "pt-BR",
+  "mirror_locale": "en",
+  "mode": "warn",
+  "pairs": [
+    {
+      "canonical": "spec/mmr-profile-v1.md",
+      "mirror": "docs/en/spec/mmr-profile-v1.md"
+    }
+  ]
+}

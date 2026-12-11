@@ -8,28 +8,28 @@ const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v1";
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum BftError {
-    #[error("BFT simulator requires at least one registered validator")]
+    #[error("O simulador BFT requer pelo menos um validador registrado")]
     ZeroValidators,
-    #[error("Byzantine threshold exceeded: byzantine_nodes ({byzantine_nodes}) * 3 >= total_nodes ({total_nodes})")]
+    #[error("Limite bizantino excedido: byzantine_nodes ({byzantine_nodes}) * 3 >= total_nodes ({total_nodes})")]
     ByzantineThresholdExceeded {
         byzantine_nodes: usize,
         total_nodes: usize,
     },
-    #[error("Unregistered validator: {0}")]
+    #[error("Validador não registrado: {0}")]
     UnregisteredVoter(String),
-    #[error("Vote is unsigned (empty signature)")]
+    #[error("O voto não está assinado (assinatura vazia)")]
     UnsignedVote,
-    #[error("Malformed Ed25519 signature: expected {expected} bytes, got {actual}")]
+    #[error("Assinatura Ed25519 malformada: esperado {expected} bytes, obtido {actual}")]
     MalformedSignature { expected: usize, actual: usize },
-    #[error("Invalid Ed25519 signature for validator: {voter_id}")]
+    #[error("Assinatura Ed25519 inválida para o validador: {voter_id}")]
     InvalidSignature { voter_id: String },
-    #[error("Equivocation detected for validator '{voter_id}' on proposal {proposal_id} in round {round}")]
+    #[error("Equivocação detectada para o validador '{voter_id}' na proposta {proposal_id} na rodada {round}")]
     EquivocationDetected {
         voter_id: String,
         proposal_id: Digest32,
         round: u64,
     },
-    #[error("Canonical CBOR serialization error: {0}")]
+    #[error("Erro de serialização CBOR canônica: {0}")]
     SerializationError(String),
 }
 

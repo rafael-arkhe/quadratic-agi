@@ -129,13 +129,13 @@ pub fn from_canonical_cbor<T: for<'a> Deserialize<'a>>(bytes: &[u8]) -> Result<T
 
 #[derive(thiserror::Error, Debug)]
 pub enum CoreError {
-    #[error("Invalid digest length: expected 32, got {0}")]
+    #[error("Comprimento de resumo inválido: esperado 32, obtido {0}")]
     InvalidDigestLength(usize),
-    #[error("Hex decode error: {0}")]
+    #[error("Erro ao decodificar hexadecimal: {0}")]
     HexDecode(String),
-    #[error("Serialization error: {0}")]
+    #[error("Erro de serialização: {0}")]
     Serialization(String),
-    #[error("Deserialization error: {0}")]
+    #[error("Erro de desserialização: {0}")]
     Deserialization(String),
 }
 

@@ -14,13 +14,13 @@ pub struct ZkmlProof {
 /// Typed fail-closed errors returned by [`ZkmlVerifier`] and [`ZkmlBackend`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ZkmlError {
-    #[error("ZKML proof bytes are empty")]
+    #[error("os bytes da prova ZKML estão vazios")]
     EmptyProof,
 
-    #[error("ZKML proof system '{proof_system}' is not implemented; failing closed")]
+    #[error("sistema de prova ZKML '{proof_system}' não está implementado; falhando de forma fechada")]
     UnimplementedProofSystem { proof_system: String },
 
-    #[error("ZKML proof verification failed: {reason}")]
+    #[error("falha na verificação da prova ZKML: {reason}")]
     VerificationFailed { reason: String },
 }
 

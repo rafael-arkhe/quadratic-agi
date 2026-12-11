@@ -171,9 +171,9 @@ impl LocalMmr {
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum MmrError {
-    #[error("Leaf index out of bounds in MMR")]
+    #[error("Índice de folha fora dos limites no MMR")]
     IndexOutOfBounds,
-    #[error("Invalid MMR proof: {0}")]
+    #[error("Prova MMR inválida: {0}")]
     InvalidProof(String),
 }
 

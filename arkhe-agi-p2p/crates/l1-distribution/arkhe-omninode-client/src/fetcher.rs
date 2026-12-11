@@ -42,9 +42,9 @@ impl ContentAddressedFetcher for MockLibp2pFetcher {
 
 #[derive(thiserror::Error, Debug)]
 pub enum FetchError {
-    #[error("Chunk not found in P2P DHT: {0}")]
+    #[error("Chunk não encontrado na DHT P2P: {0}")]
     NotFound(String),
-    #[error("Chunk integrity failure: expected {0}")]
+    #[error("Falha de integridade do chunk: esperado {0}")]
     IntegrityMismatch(String),
 }
 

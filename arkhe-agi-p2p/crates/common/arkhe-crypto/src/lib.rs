@@ -174,13 +174,13 @@ impl DistributedHybridSignature {
 
 #[derive(thiserror::Error, Debug)]
 pub enum CryptoError {
-    #[error("Invalid ML-DSA-65 PQC signature")]
+    #[error("Assinatura PQC ML-DSA-65 inválida")]
     InvalidPqcSignature,
-    #[error("Invalid Ed25519 key length or signature length")]
+    #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
-    #[error("Ed25519 error: {0}")]
+    #[error("Erro Ed25519: {0}")]
     Ed25519(String),
-    #[error("Embedded public key is not present in trusted root")]
+    #[error("A chave pública incorporada não está presente na raiz confiável")]
     UntrustedKey,
 }
 

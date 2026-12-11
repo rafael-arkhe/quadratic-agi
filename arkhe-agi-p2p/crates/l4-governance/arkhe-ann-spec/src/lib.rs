@@ -19,19 +19,19 @@ const I64_UPPER_BOUND_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
 /// Error types for A.N.N. winding accumulator and convergence verification.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum AnnSpecError {
-    #[error("quasi-periodic modulus must be non-zero")]
+    #[error("o módulo quase-periódico deve ser diferente de zero")]
     ZeroModulus,
-    #[error("arithmetic overflow")]
+    #[error("estouro aritmético")]
     Overflow,
-    #[error("invalid winding step or digest mismatch")]
+    #[error("passo de enrolamento inválido ou divergência de resumo")]
     InvalidStep,
-    #[error("unknown previous accumulator hash")]
+    #[error("hash do acumulador anterior desconhecido")]
     UnknownPreviousHash,
-    #[error("convergence bounds violated")]
+    #[error("limites de convergência violados")]
     ConvergenceViolation,
-    #[error("non-finite floating-point metric")]
+    #[error("métrica de ponto flutuante não finita")]
     NonFiniteMetric,
-    #[error("invalid history capacity or retained root count exceeds limit")]
+    #[error("capacidade de histórico inválida ou contagem de raízes retidas excede o limite")]
     InvalidHistoryLimit,
 }
 

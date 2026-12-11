@@ -1,4 +1,4 @@
-# ADR-016 — Separação entre Evidência, Verificação, Política e Decisão Económica
+# ADR-016 — Separação entre Evidência, Verificação, Política e Decisão Econômica
 
 **Status:** Accepted for architecture; invariant wording frozen below.
 **Data:** 2026-10-15
@@ -10,9 +10,9 @@
 
 O Livepeer 2.0 introduz uma camada de validadores que atribuem `RewardMultiplier` (0–1) a node operators. A mediana dos scores determina a fracção da recompensa elegível. O objectivo é detectar self-dealing, fabricação de fees e resultados incorrectos em workloads heterogéneos de IA.
 
-Este modelo resolve um problema real — como julgar trabalho não determinístico — mas **trata o julgamento como objecto de confiança**. Um score contínuo é adequado para incentivos económicos; é inadequado para invariantes de segurança.
+Este modelo resolve um problema real — como julgar trabalho não determinístico — mas **trata o julgamento como objecto de confiança**. Um score contínuo é adequado para incentivos econômicos; é inadequado para invariantes de segurança.
 
-O Arkhe já construiu uma arquitectura epistemológica em que:
+O Arkhe já construiu uma arquitetura epistemológica em que:
 
 ```
 Evidence → VerificationRecord → PolicyEvaluation → IntegrationAssessment
@@ -28,10 +28,10 @@ Arkhe separa quatro classes que **MUST NOT** ser colapsadas:
 
 | Classe | Definição |
 |:---|:---|
-| **Evidence** | Observação ou artefacto verificável |
+| **Evidence** | Observação ou artefato verificável |
 | **VerificationRecord** | Atestação discreta sobre claims, método, evidence e contexto |
 | **PolicyDecision** | Interpretação contextual das verificações |
-| **EconomicDecision** | Consequência económica derivada |
+| **EconomicDecision** | Consequência econômica derivada |
 
 A cadeia é:
 
@@ -53,8 +53,8 @@ EpistemicValidity ⇏ EconomicSecurity
 ```
 
 **Formulação normativa:**
-> Um mecanismo económico MUST NOT ser tratado como prova de validade de uma proposição.
-> Uma verificação epistémica MUST NOT ser tratada como substituto de resistência económica a captura.
+> Um mecanismo econômico MUST NOT ser tratado como prova de validade de uma proposição.
+> Uma verificação epistémica MUST NOT ser tratada como substituto de resistência econômica a captura.
 
 **Nuance:** evidence não demonstra que uma proposição é "verdadeira no mundo". Demonstra `ProofWithinDeclaredDomain` sob assumptions, modelo e método explícitos.
 
@@ -77,11 +77,11 @@ VerificationValidity ⇏ CompensationEntitlement
 
 **Formulação normativa:**
 > A validade de um `VerificationRecord` MUST NOT depender de o verifier ter sido pago.
-> A existência de uma verificação válida MUST NOT criar automaticamente direito económico.
+> A existência de uma verificação válida MUST NOT criar automaticamente direito econômico.
 
-**Justificação:** existem verificadores legítimos internos, voluntários, públicos, subsidiados, ou executados localmente pelo utilizador. Exigir remuneração como condição de validade colapsaria `Payment ⇒ VerificationValidity`, violando o ADR.
+**Justificação:** existem verificadores legítimos internos, voluntários, públicos, subsidiados, ou executados localmente pelo usuário. Exigir remuneração como condição de validade colapsaria `Payment ⇒ VerificationValidity`, violando o ADR.
 
-**Consequência:** "verification is economically valuable work" permanece como **princípio económico** no `arkhe-governance`, não como regra do kernel.
+**Consequência:** "verification is economically valuable work" permanece como **princípio econômico** no `arkhe-governance`, não como regra do kernel.
 
 **Camada:** kernel/governance boundary.
 
@@ -98,7 +98,7 @@ SameEvidenceIdentity ⇏ SameCurrentSufficiency
 > Evidência content-addressed MUST ser reutilizável por referência sem alterar a sua identidade.
 > A sua suficiência MUST ser reavaliada no contexto corrente.
 
-**Justificação:** um `EvidenceRef` pode continuar a existir como artefacto, mas não necessariamente como prova suficiente noutro contexto — frontier, environment, policy, property version, domain, dependency closure.
+**Justificação:** um `EvidenceRef` pode continuar a existir como artefato, mas não necessariamente como prova suficiente noutro contexto — frontier, environment, policy, property version, domain, dependency closure.
 
 **Relação com RFC-0002:** a regra `HistoricalEvidence ≠ CurrentSufficiency` já está estabelecida. INV-ARKHE-13 formaliza-a como invariante do kernel de evidência.
 
@@ -153,7 +153,7 @@ O Arkhe **não está limitado a conjunção pura**. RFC-0002 admite:
 | Agregação | mediana de scores | **policy sobre atestações independentes** |
 | Semântica | score contínuo (0–1) | outcome discreto (PASS/FAIL/INCONCLUSIVE) |
 | Objecto de confiança | julgamento do validador | atestação verificável |
-| Relação com verdade | proxy económica | proposição verificável |
+| Relação com verdade | proxy econômica | proposição verificável |
 | Independência | identidade distinta | autoridade independente |
 | Contestação | retroativa (7 rounds) | pré-integração (fail-closed) |
 
@@ -205,7 +205,7 @@ PolicyDecision → Integration
 | **INV-ARKHE-12** | Remuneração do verifier não determina validade da verificação | kernel/governance boundary |
 | **INV-ARKHE-13** | Evidence mantém identidade content-addressed; suficiência é contextual | evidence kernel |
 
-**Princípio económico (não invariante):**
+**Princípio econômico (não invariante):**
 > Verification is valuable work and MAY be compensated.
 
 Esta distinção evita contaminar o kernel com tokenomics.
@@ -221,7 +221,7 @@ Policy may cause economic consequences.
 None of these objects are interchangeable.
 ```
 
-**Quinto princípio da arquitectura epistemológica:**
+**Quinto princípio da arquitetura epistemológica:**
 
 ```
 Economic security ≠ Epistemic validity

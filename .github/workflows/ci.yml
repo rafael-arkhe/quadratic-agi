@@ -4,24 +4,19 @@ on:
   push:
     branches:
       - main
+      - create-quadratic-agi-repo-10910192364603196741
   pull_request:
 
 jobs:
-  i18n_catalogs:
-    name: Validate i18n Catalogs
+  ptbr-hygiene:
+    name: pt-BR Hygiene Baseline Check
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Validate i18n catalog parity and PT-BR glossary
-        run: node scripts/check_i18n_catalogs.mjs
+      - name: Run pt-BR hygiene checker
+        run: python3 tools/scripts/check_ptbr_hygiene.py
 
   verify_golden_vectors:
     name: Verify Golden Vectors Reproducibility
@@ -39,6 +34,9 @@ jobs:
 
       - name: Check golden vectors for drift
         run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+
+      - name: Check pt-BR locale guard
+        run: python3 scripts/check_pt_br_locale.py
 
   build_and_test:
     name: Build and Test Rust Workspace
