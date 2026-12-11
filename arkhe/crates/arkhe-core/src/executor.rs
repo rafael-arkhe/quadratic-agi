@@ -3,10 +3,32 @@
 use crate::autonomy::Action;
 use crate::capabilities::{Capability, CapabilityNamespace};
 
-#[derive(Debug, Clone)]
+/// Token de autorização emitido exclusivamente por [`crate::ArkheKernel::authorize`].
+///
+/// Os campos são selados com `pub(crate)` para impedir construção externa:
+///
+/// ```compile_fail
+/// use arkhe_core::{Action, AuthorizedAction, CapabilityNamespace, Operation};
+///
+/// let _forged = AuthorizedAction {
+///     action: Action::new(Operation::WriteFile),
+///     capabilities: CapabilityNamespace::new(),
+/// };
+/// ```
+#[derive(Debug)]
 pub struct AuthorizedAction {
-    pub action: Action,
-    pub capabilities: CapabilityNamespace,
+    pub(crate) action: Action,
+    pub(crate) capabilities: CapabilityNamespace,
+}
+
+impl AuthorizedAction {
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
+    pub fn capabilities(&self) -> &CapabilityNamespace {
+        &self.capabilities
+    }
 }
 
 /// Efeito real de uma ação. Implementações concretas fazem I/O.
