@@ -1,6 +1,13 @@
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 
+pub mod rsi_evidence;
+pub use rsi_evidence::{
+    compute_nostr_state_digest, verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError,
+    RsiNostrContent, RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
+};
+
 /// Formal specification types for A.N.N. (Autonomous Neural Network).
 /// Represents the formal model with no central weight authority, where trust
 /// is established strictly through cryptographic verification against a quasi-periodic

@@ -4,6 +4,15 @@ on:
   push:
     paths:
       - 'arkhe-agi-p2p/crates/l4-governance/**'
+      - 'arkhe-agi-p2p/arkhe-test/**'
+      - 'arkhe-agi-p2p/tests/**'
+      - 'arkhe-agi-p2p/.github/workflows/l4-governance.yml'
+  pull_request:
+    paths:
+      - 'arkhe-agi-p2p/crates/l4-governance/**'
+      - 'arkhe-agi-p2p/arkhe-test/**'
+      - 'arkhe-agi-p2p/tests/**'
+      - 'arkhe-agi-p2p/.github/workflows/l4-governance.yml'
 
 jobs:
   test-l4:
@@ -14,4 +23,4 @@ jobs:
       - name: Test L4
         run: |
           cd arkhe-agi-p2p
-          cargo test -p arkhe-openclaw -p arkhe-ann-spec
+          cargo test -p arkhe-openclaw -p arkhe-ann-spec -p arkhe-test -p arkhe-tests
