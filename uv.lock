@@ -18,6 +18,7 @@ resolution-markers = [
 members = [
     "agi-core",
     "arkhe-attestation",
+    "causal-topological-blockchain",
     "cross-verification",
     "q-agi",
     "quadratic-agi",

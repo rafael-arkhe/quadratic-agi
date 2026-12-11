@@ -5,8 +5,8 @@ quadratic_audit_v7.py
 Auditoria de h: {±1}^k -> {-1,0,1} quadráticas.
 
 CORREÇÕES ACUMULADAS (v4 → v7):
-  1. ARF: regra `zeros >= half` (empates degenerados → Arf 0).
-     Corrige 2144/13648 soluções k=4 mal rotuladas em (2, Arf 1).
+  1. ARF: regra `zeros == half` → `None` (degenerada balanceada);
+     `zeros > half` → Arf 0; `zeros < half` → Arf 1.
   2. Docstring de compute_arf_binary: B_ij = a_ij mod 2 (não 4·a_ij).
   3. is_agl_equivalent devolve None (não RuntimeError) se BoolCrypt ausente.
   4. h_to_g valida h4 ∈ {-4, 0, 4} com raise ValueError.
@@ -369,38 +369,52 @@ def h_to_g(sol, k):
 # =====================================================================
 
 def classify_h_graph(sol, k):
-    edges = [(i, j) for (i, j), v in sol["aij"].items() if v != 0]
+    edges = sorted(
+        {
+            (min(i, j), max(i, j))
+            for (i, j), v in sol["aij"].items()
+            if v != 0 and i != j
+        }
+    )
     if not edges:
         return "empty", []
-    adj = defaultdict(list)
+
+    adj = defaultdict(set)
     for i, j in edges:
-        adj[i].append(j)
-        adj[j].append(i)
-    visited = [False] * k
+        adj[i].add(j)
+        adj[j].add(i)
+
+    # Enumera todos os ciclos simples distintos no grafo não-direcionado,
+    # de forma independente da ordem de visita DFS: cada ciclo tem vértice
+    # mínimo único `start` e orientação canónica `path[1] < path[-1]`.
     cycles = []
+    vertices = sorted(adj.keys())
 
-    def dfs(v, parent, path):
-        visited[v] = True
-        for u in adj[v]:
-            if u == parent:
-                continue
-            if not visited[u]:
-                dfs(u, v, path + [u])
-            elif u in path:
-                idx = path.index(u)
-                cl = len(path) - idx
-                if cl >= 3 and cl not in cycles:
-                    cycles.append(cl)
+    for start in vertices:
+        def dfs(curr, path, in_path):
+            for nxt in sorted(adj[curr]):
+                if nxt < start:
+                    continue
+                if nxt == start:
+                    if len(path) >= 3 and path[1] < path[-1]:
+                        cycles.append(len(path))
+                elif nxt not in in_path:
+                    in_path.add(nxt)
+                    path.append(nxt)
+                    dfs(nxt, path, in_path)
+                    path.pop()
+                    in_path.remove(nxt)
 
-    for v in range(k):
-        if not visited[v] and adj[v]:
-            dfs(v, -1, [v])
-    cycles = sorted(cycles)
+        dfs(start, [start], {start})
+
+    cycles.sort()
     if len(edges) == 1:
         return "edge", cycles
     if cycles:
-        if len(cycles) == 1 and len(edges) == cycles[0]:
-            return f"cycle_{cycles[0]}", cycles
+        if len(cycles) == 1:
+            if len(edges) == cycles[0]:
+                return f"cycle_{cycles[0]}", cycles
+            return f"cycle_{cycles[0]}_with_edges", cycles
         return f"multi_cycle_{len(cycles)}", cycles
     return f"edges_{len(edges)}", cycles
 
@@ -418,11 +432,14 @@ def compute_arf_binary(sol, k):
     não-trivial opera sobre a_ij, não sobre 4·a_ij. O filtro `v % 2 != 0`
     implementa esta redução.
 
-    Regra de desempate: zeros >= half → Arf 0.
-    Exemplo de empate válido:
+    Regra de balanceamento:
+      - zeros == half → (rank, None) (forma degenerada balanceada)
+      - zeros > half  → (rank, 0)
+      - zeros < half  → (rank, 1)
+    Exemplo degenerado balanceado:
         sol = {"a0": -3, "a": [0,0,0],
                "aij": {(0,1):1, (0,2):1, (1,2):1}}
-        rank, arf = compute_arf_binary(sol, 3)  # (2, 0)
+        rank, arf = compute_arf_binary(sol, 3)  # (2, None)
 
     Retorna (rank, arf) ou (rank, None) se degenerada/rank ímpar.
     """
@@ -466,7 +483,9 @@ def compute_arf_binary(sol, k):
             zeros += 1
 
     half = n // 2
-    return rank, (0 if zeros >= half else 1)
+    if zeros == half:
+        return rank, None
+    return rank, (0 if zeros > half else 1)
 
 
 # =====================================================================
@@ -498,10 +517,23 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
     escapes_agl = []
     escapes_coset = []
     indeterminados = 0
+    bound_violations = 0
     agl_computed = True
     agl_error = None
 
     for idx, sol in enumerate(sols):
+        a = sol["a"]
+        aij = sol["aij"]
+        if any(
+            abs(a[i]) + sum(
+                abs(aij.get((min(i, j), max(i, j)), 0))
+                for j in range(k)
+                if j != i
+            ) > 4
+            for i in range(k)
+        ):
+            bound_violations += 1
+
         if all(v == 0 for v in sol["aij"].values()):
             stats_cat["affine"] += 1
             continue
@@ -539,18 +571,41 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
 
     if arf_stats:
         print(f"\n  Arf (rank, arf):")
-        for (r, a), c in sorted(arf_stats.items()):
+        for (r, a), c in sorted(
+            arf_stats.items(),
+            key=lambda item: (item[0][0], -1 if item[0][1] is None else item[0][1]),
+        ):
             print(f"    rank={r}, arf={a}: {c}")
+
+    if not agl_computed:
+        agl_status = "incomplete"
+    elif escapes_agl:
+        agl_status = "counterexample"
+    elif indeterminados > 0:
+        agl_status = "indeterminate"
+    elif timed_out:
+        agl_status = "incomplete"
+    else:
+        agl_status = "certified"
+    agl_certified = (agl_status == "certified")
 
     print(f"\n  ESCAPES COSET: {len(escapes_coset)}")
     if agl_computed:
         print(f"  ESCAPES AGL: {len(escapes_agl)}")
         if indeterminados:
             print(f"  INDETERMINADOS: {indeterminados}")
-        if escapes_agl:
+        if agl_status == "counterexample":
             print("  ⚠ CONTRAEXEMPLOS GENUÍNOS")
-        else:
+        elif agl_certified:
             print("  ✓ Sem contraexemplos AGL")
+        elif agl_status == "indeterminate":
+            print(
+                f"  ⚠ Verificação AGL INCOMPLETA ({indeterminados} indeterminados — não certificado)"
+            )
+        else:
+            print(
+                "  ⚠ Verificação AGL INCOMPLETA (enumeração interrompida — não certificado)"
+            )
     else:
         print(f"  ESCAPES AGL: NÃO CALCULADO ({agl_error})")
 
@@ -571,6 +626,7 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
         "affine": n_aff,
         "degree2": len(sols) - n_aff,
         "timed_out": timed_out,
+        "bound_violations": bound_violations,
         "categorias": dict(stats_cat),
         "arf_stats": {f"rank{r}_arf{a}": v
                       for (r, a), v in arf_stats.items()},
@@ -578,6 +634,8 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
         "escapes_agl": len(escapes_agl) if agl_computed else None,
         "indeterminados": indeterminados,
         "agl_computed": agl_computed,
+        "agl_certified": agl_certified,
+        "agl_status": agl_status,
     }
 
 

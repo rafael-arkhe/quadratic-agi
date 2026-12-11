@@ -6,4 +6,6 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { path = "../arkhe-core" }
+arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

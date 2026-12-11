@@ -18,7 +18,10 @@ impl AfirVerifier {
             &receipt.inference_root,
         );
 
-        if !receipt.signer_public_key.verify(&payload, &receipt.signature) {
+        if !receipt
+            .signer_public_key
+            .verify(&payload, &receipt.signature)
+        {
             return Err(VerificationError::InvalidSignature);
         }
 

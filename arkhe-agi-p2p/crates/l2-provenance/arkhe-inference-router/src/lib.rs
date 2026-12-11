@@ -288,7 +288,12 @@ mod tests {
         let expected_root = receipt.inference_root;
 
         let env = router
-            .route_inference("sess-afir", in_d, out_d, AttestationProof::Afir(receipt.clone()))
+            .route_inference(
+                "sess-afir",
+                in_d,
+                out_d,
+                AttestationProof::Afir(receipt.clone()),
+            )
             .expect("valid AFiR receipt should route");
 
         assert_eq!(env.route, ProvenanceRoute::AfirDefault);
@@ -325,8 +330,16 @@ mod tests {
         // Wrong session_id (validly signed for a different session)
         let wrong_session = make_valid_afir_receipt(&router, "sess-other", in_d, out_d);
         assert!(matches!(
-            router.route_inference("sess-expected", in_d, out_d, AttestationProof::Afir(wrong_session)),
-            Err(RoutingError::AfirBindingMismatch { field: "session_id", .. })
+            router.route_inference(
+                "sess-expected",
+                in_d,
+                out_d,
+                AttestationProof::Afir(wrong_session)
+            ),
+            Err(RoutingError::AfirBindingMismatch {
+                field: "session_id",
+                ..
+            })
         ));
 
         // Wrong inference_root (validly signed for Digest32::ZERO)
@@ -340,8 +353,16 @@ mod tests {
             Digest32::ZERO,
         );
         assert!(matches!(
-            router.route_inference("sess-expected", in_d, out_d, AttestationProof::Afir(wrong_root)),
-            Err(RoutingError::AfirBindingMismatch { field: "inference_root", .. })
+            router.route_inference(
+                "sess-expected",
+                in_d,
+                out_d,
+                AttestationProof::Afir(wrong_root)
+            ),
+            Err(RoutingError::AfirBindingMismatch {
+                field: "inference_root",
+                ..
+            })
         ));
 
         assert_eq!(router.chain_len(), 0);

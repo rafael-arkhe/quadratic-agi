@@ -1,4 +1,4 @@
-use crate::WindingAccumulatorState;
+use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState};
 use arkhe_core::{hash_blake3, Digest32};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,7 +22,11 @@ pub enum RsiEvidenceError {
     #[error("invalid hex digest for {field}: {reason}")]
     InvalidDigest { field: &'static str, reason: String },
     #[error("step {step} has invalid step_index: expected {expected}, got {actual}")]
-    StepIndexMismatch { step: u64, expected: u64, actual: u64 },
+    StepIndexMismatch {
+        step: u64,
+        expected: u64,
+        actual: u64,
+    },
     #[error("step {step} metric_delta_hash mismatch")]
     MetricDeltaHashMismatch { step: u64 },
     #[error("step {step} delta_digest mismatch")]
@@ -30,7 +34,11 @@ pub enum RsiEvidenceError {
     #[error("step {step} previous_accumulator_hash mismatch")]
     PreviousAccumulatorHashMismatch { step: u64 },
     #[error("step {step} winding_index mismatch: expected {expected}, got {actual}")]
-    WindingIndexMismatch { step: u64, expected: u64, actual: u64 },
+    WindingIndexMismatch {
+        step: u64,
+        expected: u64,
+        actual: u64,
+    },
     #[error("step {step} accumulator_hash mismatch")]
     AccumulatorHashMismatch { step: u64 },
     #[error("step {step} state transition verification failed")]
@@ -102,8 +110,8 @@ impl RsiStepDeltaPayload {
             purity_e6: self.purity_e6,
             visibility_e6: self.visibility_e6,
         };
-        let bytes =
-            serde_json::to_vec(&metrics).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+        let bytes = serde_json::to_vec(&metrics)
+            .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
         Ok(hash_blake3(&bytes))
     }
 }
@@ -186,8 +194,8 @@ pub fn compute_nostr_state_digest(content: &RsiNostrContent) -> Result<Digest32,
         version: &content.version,
         visibility_e6: scale_metric(content.visibility)?,
     };
-    let bytes =
-        serde_json::to_vec(&canonical).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
     Ok(hash_blake3(&bytes))
 }
 
@@ -209,7 +217,12 @@ pub fn verify_rsi_evidence_bundle(
         return Err(RsiEvidenceError::EmptySteps);
     }
 
-    let mut acc = WindingAccumulatorState::new(bundle.quasi_periodic_modulus);
+    let mut acc = WindingAccumulatorState::try_new(
+        bundle.quasi_periodic_modulus,
+        bundle.steps.len().max(1),
+        ConvergenceBounds::default(),
+    )
+    .map_err(|_| RsiEvidenceError::InvalidModulus)?;
     let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
 
     for (idx, record) in bundle.steps.iter().enumerate() {
@@ -253,8 +266,10 @@ pub fn verify_rsi_evidence_bundle(
         concatenated_delta_digests.extend_from_slice(computed_delta_digest.as_bytes());
 
         // Verify previous accumulator hash matches current state
-        let declared_prev_hash =
-            parse_digest("previous_accumulator_hash", &record.previous_accumulator_hash)?;
+        let declared_prev_hash = parse_digest(
+            "previous_accumulator_hash",
+            &record.previous_accumulator_hash,
+        )?;
         if declared_prev_hash != acc.accumulator_hash {
             return Err(RsiEvidenceError::PreviousAccumulatorHashMismatch {
                 step: expected_step,
@@ -262,7 +277,11 @@ pub fn verify_rsi_evidence_bundle(
         }
 
         let prev_hash = acc.accumulator_hash;
-        let next_hash = acc.wind_step(&canonical_delta);
+        let next_hash = acc
+            .wind_step(&canonical_delta, &StepMetrics::new(0, 0, 0))
+            .map_err(|_| RsiEvidenceError::StateTransitionVerificationFailed {
+                step: expected_step,
+            })?;
         if record.winding_index != acc.winding_index {
             return Err(RsiEvidenceError::WindingIndexMismatch {
                 step: expected_step,
@@ -278,12 +297,15 @@ pub fn verify_rsi_evidence_bundle(
             });
         }
 
-        if !acc.verify_state_transition(
-            &prev_hash,
-            &canonical_delta,
-            &next_hash,
-            record.winding_index,
-        ) {
+        if acc
+            .verify_state_transition(
+                &prev_hash,
+                &canonical_delta,
+                &next_hash,
+                record.winding_index,
+            )
+            .is_err()
+        {
             return Err(RsiEvidenceError::StateTransitionVerificationFailed {
                 step: expected_step,
             });

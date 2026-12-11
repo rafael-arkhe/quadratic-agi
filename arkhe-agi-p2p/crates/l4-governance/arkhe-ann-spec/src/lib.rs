@@ -3,6 +3,11 @@ use std::collections::VecDeque;
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 
+pub mod rsi_evidence;
+pub use rsi_evidence::{
+    verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, RSI_STEP_DELTA_SCHEMA_VERSION,
+};
+
 /// Fixed-point scaling factor (10^6, micro-units) used for deterministic
 /// integer-only convergence metrics and bounds (AKG-CBOR-v1 / INV-ARKHE-01).
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
@@ -232,9 +237,9 @@ impl WindingAccumulatorState {
         self.validate()?;
         self.convergence_bounds.validate_metrics(metrics)?;
 
-        let next_index =
-            Self::next_winding_index(self.winding_index, self.quasi_periodic_modulus)?;
-        let next_hash = Self::compute_transition_hash(&self.accumulator_hash, next_index, state_delta);
+        let next_index = Self::next_winding_index(self.winding_index, self.quasi_periodic_modulus)?;
+        let next_hash =
+            Self::compute_transition_hash(&self.accumulator_hash, next_index, state_delta);
 
         self.winding_index = next_index;
         self.accumulator_hash = next_hash;
@@ -309,7 +314,8 @@ impl WindingAccumulatorState {
             if &self.invariant_roots[pos] == previous_hash {
                 matched_previous = true;
                 let steps_back = (len - 2 - pos) as u128;
-                let expected_step = ((head_mod + modulus - (steps_back % modulus)) % modulus) as u64;
+                let expected_step =
+                    ((head_mod + modulus - (steps_back % modulus)) % modulus) as u64;
                 if step == expected_step
                     && computed == *expected_hash
                     && *expected_hash == self.invariant_roots[pos + 1]
@@ -406,7 +412,9 @@ mod tests {
             WindingAccumulatorState::try_new(u64::MAX, 8, ConvergenceBounds::default()).unwrap();
         state.winding_index = u64::MAX;
 
-        let h = state.wind_step(b"max-index-delta", &valid_metrics()).unwrap();
+        let h = state
+            .wind_step(b"max-index-delta", &valid_metrics())
+            .unwrap();
         // ((2^64 - 1) + 1) % (2^64 - 1) == 1
         assert_eq!(state.winding_index, 1);
         assert_eq!(state.accumulator_hash, h);
@@ -461,8 +469,7 @@ mod tests {
         assert_eq!(state.invariant_roots[1], h3);
         assert_eq!(state.invariant_roots[2], h4);
 
-        let expected_checkpoint =
-            WindingAccumulatorState::fold_checkpoint(&Digest32::ZERO, &h1);
+        let expected_checkpoint = WindingAccumulatorState::fold_checkpoint(&Digest32::ZERO, &h1);
         assert_eq!(state.checkpoint_root, expected_checkpoint);
 
         // Retained transitions still verify.
@@ -484,8 +491,7 @@ mod tests {
 
         // Forged previous_hash with matching BLAKE3 digest must be rejected.
         let forged_prev = arkhe_core::hash_blake3(b"attacker-root");
-        let forged_next =
-            WindingAccumulatorState::compute_transition_hash(&forged_prev, 3, b"d3");
+        let forged_next = WindingAccumulatorState::compute_transition_hash(&forged_prev, 3, b"d3");
         assert_eq!(
             state.verify_state_transition(&forged_prev, b"d3", &forged_next, 3),
             Err(AnnSpecError::UnknownPreviousHash)
@@ -529,10 +535,10 @@ mod tests {
     #[test]
     fn test_convergence_violations_leave_state_unchanged() {
         let bounds = ConvergenceBounds::try_new(
-            50 * FIXED_POINT_SCALE,  // max weight norm = 50.0
-            0,                       // strict non-increasing loss
-            FIXED_POINT_SCALE,       // min entropy = 1.0
-            10 * FIXED_POINT_SCALE,  // max entropy = 10.0
+            50 * FIXED_POINT_SCALE, // max weight norm = 50.0
+            0,                      // strict non-increasing loss
+            FIXED_POINT_SCALE,      // min entropy = 1.0
+            10 * FIXED_POINT_SCALE, // max entropy = 10.0
         )
         .unwrap();
         let mut state = WindingAccumulatorState::try_new(100, 8, bounds).unwrap();
@@ -661,4 +667,3 @@ mod tests {
         assert_eq!(from_cbor.validate(), Ok(()));
     }
 }
-
