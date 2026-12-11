@@ -1,80 +1,75 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use serde::{Deserialize, Serialize};
 
-/// Simulated ML-DSA-65 (FIPS 204 post-quantum signature structure).
-/// ML-DSA-65 signature length in production is ~3309 bytes, or compressed/profiled.
-/// Encapsulates public key (1952 bytes profile) and signature
-/// while guaranteeing exact deterministic binding to input messages and public keys.
+/// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
+const ML_DSA_CONTEXT: &[u8] = &[];
+
+/// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlDsa65Signature {
     pub sig_bytes: Vec<u8>,
 }
 
+/// ML-DSA-65 (FIPS 204) post-quantum public key (1952 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlDsa65PublicKey {
     pub key_bytes: Vec<u8>,
 }
 
+/// ML-DSA-65 (FIPS 204) keypair.
+///
+/// Retains `fips204::ml_dsa_65::PrivateKey`, which derives `ZeroizeOnDrop` so
+/// secret key material is automatically scrubbed when dropped.
 pub struct MlDsa65KeyPair {
     pub public: MlDsa65PublicKey,
-    pub private: Vec<u8>,
+    private: ml_dsa_65::PrivateKey,
 }
 
 impl MlDsa65KeyPair {
     pub fn generate() -> Self {
-        let mut priv_bytes = vec![0u8; 64];
-        let mut pub_bytes = vec![0u8; 32];
-        let mut rng = OsRng;
-        rand::RngCore::fill_bytes(&mut rng, &mut priv_bytes);
-        rand::RngCore::fill_bytes(&mut rng, &mut pub_bytes);
+        let (pk, sk) = ml_dsa_65::try_keygen()
+            .expect("FIPS 204 ML-DSA-65 key generation failed");
 
         Self {
-            public: MlDsa65PublicKey { key_bytes: pub_bytes },
-            private: priv_bytes,
+            public: MlDsa65PublicKey {
+                key_bytes: pk.into_bytes().to_vec(),
+            },
+            private: sk,
         }
     }
 
     pub fn sign(&self, message: &[u8]) -> MlDsa65Signature {
-        // Deterministic post-quantum mock profile using blake3 domain derivation
-        let mut data = Vec::new();
-        data.extend_from_slice(&self.private);
-        data.extend_from_slice(b":ML-DSA-65-FIPS204:");
-        data.extend_from_slice(message);
-        let digest = arkhe_core::hash_blake3(&data);
-
-        let msg_digest = arkhe_core::hash_blake3(message);
-
-        let mut sig_bytes = Vec::new();
-        sig_bytes.extend_from_slice(b"ML-DSA-65:");
-        sig_bytes.extend_from_slice(digest.as_bytes());
-        sig_bytes.extend_from_slice(msg_digest.as_bytes());
-        sig_bytes.extend_from_slice(&self.public.key_bytes);
-        MlDsa65Signature { sig_bytes }
+        let sig = self
+            .private
+            .try_sign(message, ML_DSA_CONTEXT)
+            .expect("FIPS 204 ML-DSA-65 signing failed");
+        MlDsa65Signature {
+            sig_bytes: sig.to_vec(),
+        }
     }
 }
 
 impl MlDsa65PublicKey {
     pub fn verify(&self, message: &[u8], signature: &MlDsa65Signature) -> bool {
-        if !signature.sig_bytes.starts_with(b"ML-DSA-65:") {
+        let Ok(pk_bytes): Result<[u8; ml_dsa_65::PK_LEN], _> =
+            self.key_bytes.as_slice().try_into()
+        else {
             return false;
-        }
-        // Total expected prefix = 10 ("ML-DSA-65:") + 32 (priv/msg hash) + 32 (msg_digest) + pubkey len
-        let prefix_len = 10 + 32 + 32;
-        if signature.sig_bytes.len() < prefix_len + self.key_bytes.len() {
-            return false;
-        }
+        };
 
-        // Verify msg_digest matches input message
-        let expected_msg_digest = arkhe_core::hash_blake3(message);
-        let actual_msg_digest = &signature.sig_bytes[10 + 32..10 + 32 + 32];
-        if actual_msg_digest != expected_msg_digest.as_bytes() {
+        let Ok(sig_bytes): Result<[u8; ml_dsa_65::SIG_LEN], _> =
+            signature.sig_bytes.as_slice().try_into()
+        else {
             return false;
-        }
+        };
 
-        // Check key binding
-        let pubkey_part = &signature.sig_bytes[prefix_len..];
-        pubkey_part == self.key_bytes.as_slice()
+        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes) else {
+            return false;
+        };
+
+        pk.verify(message, &sig_bytes, ML_DSA_CONTEXT)
     }
 }
 
@@ -146,14 +141,98 @@ pub enum CryptoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::OsRng;
 
     #[test]
     fn test_mldsa65_flow() {
         let keypair = MlDsa65KeyPair::generate();
+        assert_eq!(keypair.public.key_bytes.len(), ml_dsa_65::PK_LEN);
+        assert_eq!(keypair.public.key_bytes.len(), 1952);
+
         let msg = b"arkhe inference receipt";
         let sig = keypair.sign(msg);
+        assert_eq!(sig.sig_bytes.len(), ml_dsa_65::SIG_LEN);
+        assert_eq!(sig.sig_bytes.len(), 3309);
+
         assert!(keypair.public.verify(msg, &sig));
         assert!(!keypair.public.verify(b"different msg", &sig));
+    }
+
+    #[test]
+    fn test_mldsa65_rejects_public_key_only_forgery() {
+        let keypair = MlDsa65KeyPair::generate();
+        let msg = b"forged arkhe receipt";
+
+        // Attempt 1: legacy mock signature format using only public key + message digest
+        let msg_digest = arkhe_core::hash_blake3(msg);
+        let mut legacy_forged = Vec::new();
+        legacy_forged.extend_from_slice(b"ML-DSA-65:");
+        legacy_forged.extend_from_slice(&[0xAB; 32]);
+        legacy_forged.extend_from_slice(msg_digest.as_bytes());
+        legacy_forged.extend_from_slice(&keypair.public.key_bytes);
+        let legacy_sig = MlDsa65Signature {
+            sig_bytes: legacy_forged,
+        };
+        assert!(!keypair.public.verify(msg, &legacy_sig));
+
+        // Attempt 2: exact 3309-byte forged signature constructed without private key
+        let mut exact_len_forged = vec![0u8; ml_dsa_65::SIG_LEN];
+        exact_len_forged[..10].copy_from_slice(b"ML-DSA-65:");
+        exact_len_forged[42..74].copy_from_slice(msg_digest.as_bytes());
+        exact_len_forged[74..74 + ml_dsa_65::PK_LEN].copy_from_slice(&keypair.public.key_bytes);
+        let exact_len_sig = MlDsa65Signature {
+            sig_bytes: exact_len_forged,
+        };
+        assert!(!keypair.public.verify(msg, &exact_len_sig));
+    }
+
+    #[test]
+    fn test_mldsa65_rejects_tampered_signature_and_wrong_key() {
+        let keypair = MlDsa65KeyPair::generate();
+        let other_keypair = MlDsa65KeyPair::generate();
+        let msg = b"authentic arkhe message";
+        let sig = keypair.sign(msg);
+
+        // Wrong public key
+        assert!(!other_keypair.public.verify(msg, &sig));
+
+        // Tampered signature byte
+        let mut tampered = sig.clone();
+        tampered.sig_bytes[0] ^= 0xFF;
+        assert!(!keypair.public.verify(msg, &tampered));
+    }
+
+    #[test]
+    fn test_mldsa65_rejects_invalid_lengths() {
+        let keypair = MlDsa65KeyPair::generate();
+        let msg = b"length check message";
+        let sig = keypair.sign(msg);
+
+        // Short and long signatures
+        let short_sig = MlDsa65Signature {
+            sig_bytes: sig.sig_bytes[..ml_dsa_65::SIG_LEN - 1].to_vec(),
+        };
+        assert!(!keypair.public.verify(msg, &short_sig));
+
+        let mut long_bytes = sig.sig_bytes.clone();
+        long_bytes.push(0x00);
+        let long_sig = MlDsa65Signature {
+            sig_bytes: long_bytes,
+        };
+        assert!(!keypair.public.verify(msg, &long_sig));
+
+        // Short (legacy 32-byte) and long public keys
+        let short_pk = MlDsa65PublicKey {
+            key_bytes: vec![0x11; 32],
+        };
+        assert!(!short_pk.verify(msg, &sig));
+
+        let mut long_pk_bytes = keypair.public.key_bytes.clone();
+        long_pk_bytes.push(0x00);
+        let long_pk = MlDsa65PublicKey {
+            key_bytes: long_pk_bytes,
+        };
+        assert!(!long_pk.verify(msg, &sig));
     }
 
     #[test]
@@ -166,5 +245,9 @@ mod tests {
         let hybrid = DistributedHybridSignature::sign(&pqc_key, &ed_key, msg);
         assert!(hybrid.verify(msg).is_ok());
         assert!(hybrid.verify(b"corrupted").is_err());
+
+        let mut tampered_pqc = hybrid.clone();
+        tampered_pqc.strongbox_pqc_sig.sig_bytes[0] ^= 0xFF;
+        assert!(tampered_pqc.verify(msg).is_err());
     }
 }
