@@ -8,6 +8,6 @@ pub use afir_retrieval::{
     source_fingerprint, verify as verify_retrieval, verify_delivery, Error as RetrievalError,
     Expectation as RetrievalExpectation, Receipt as RetrievalReceipt, Request as RetrievalRequest,
 };
-pub use receipt::AfirReceipt;
+pub use receipt::{AfirReceipt, ReceiptError};
 pub use signer::AfirSigner;
-pub use verifier::AfirVerifier;
+pub use verifier::{AfirVerifier, VerificationError};

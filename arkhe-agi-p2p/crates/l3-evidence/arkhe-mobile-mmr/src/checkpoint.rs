@@ -110,5 +110,21 @@ mod tests {
         let mut tampered = cp.clone();
         tampered.checkpoint_seq = 2;
         assert!(tampered.verify(&trust_root).is_err());
+
+        // Mismatched StrongBox PQC key fails closed
+        let other_pqc = MlDsa65KeyPair::generate();
+        let wrong_pqc_root = CheckpointTrustRoot {
+            trusted_strongbox_pqc_keys: vec![other_pqc.public],
+            trusted_tee_ed25519_keys: vec![ed_key.verifying_key().to_bytes()],
+        };
+        assert!(cp.verify(&wrong_pqc_root).is_err());
+
+        // Mismatched TEE Ed25519 key fails closed
+        let other_ed = SigningKey::generate(&mut rng);
+        let wrong_ed_root = CheckpointTrustRoot {
+            trusted_strongbox_pqc_keys: vec![pqc_key.public],
+            trusted_tee_ed25519_keys: vec![other_ed.verifying_key().to_bytes()],
+        };
+        assert!(cp.verify(&wrong_ed_root).is_err());
     }
 }

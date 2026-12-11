@@ -108,7 +108,7 @@ impl OfflineBundleVerifier {
 
         // 4. Verify AFiR receipt against pinned AFiR keys; fail closed if required by policy
         let afir_provenance_valid = if let Some(ref receipt) = bundle.afir_receipt {
-            AfirVerifier::verify_with_trusted_keys(receipt, &trust_root.trusted_afir_keys).is_ok()
+            AfirVerifier::verify_offline(receipt, &trust_root.trusted_afir_keys).is_ok()
                 && receipt.output_digest == bundle.wer.output_digest
         } else {
             !trust_root.require_afir_provenance
@@ -157,14 +157,18 @@ mod tests {
         let afir_key = MlDsa65KeyPair::generate();
         let afir_pub = afir_key.public.clone();
         let signer = AfirSigner::new(afir_key);
-        let receipt = signer.issue_receipt(
-            "sess-1",
-            1,
-            "bafk2-blake3-llama",
-            input_d,
-            output_d,
-            arkhe_core::hash_blake3(b"root"),
-        );
+        let receipt = signer
+            .issue_receipt(
+                "sess-1",
+                1,
+                1770000000,
+                [0x2A; 16],
+                "bafk2-blake3-llama",
+                input_d,
+                output_d,
+                arkhe_core::hash_blake3(b"root"),
+            )
+            .unwrap();
 
         let wer = MobileWER {
             version: MOBILE_WER_VERSION,
@@ -265,5 +269,46 @@ mod tests {
             OfflineBundleVerifier::verify_bundle(&zero_leaves_bundle, &trust_root);
         assert!(!zero_leaves_report.overall_valid);
         assert!(!zero_leaves_report.mmr_inclusion_valid);
+
+        // Self-signed AFiR receipt from an untrusted worker key MUST be rejected
+        let attacker_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let attacker_receipt = attacker_signer
+            .issue_receipt(
+                "sess-1",
+                1,
+                1770000000,
+                [0x3B; 16],
+                "bafk2-blake3-llama",
+                input_d,
+                output_d,
+                arkhe_core::hash_blake3(b"root"),
+            )
+            .unwrap();
+        let mut untrusted_afir_bundle = bundle.clone();
+        untrusted_afir_bundle.afir_receipt = Some(attacker_receipt);
+        let untrusted_afir_report =
+            OfflineBundleVerifier::verify_bundle(&untrusted_afir_bundle, &trust_root);
+        assert!(!untrusted_afir_report.overall_valid);
+        assert!(!untrusted_afir_report.afir_provenance_valid);
+
+        // Zero-nonce AFiR receipt MUST be rejected
+        let mut zero_nonce_bundle = bundle.clone();
+        zero_nonce_bundle.afir_receipt.as_mut().unwrap().nonce = [0u8; 16];
+        let zero_nonce_report =
+            OfflineBundleVerifier::verify_bundle(&zero_nonce_bundle, &trust_root);
+        assert!(!zero_nonce_report.overall_valid);
+        assert!(!zero_nonce_report.afir_provenance_valid);
+
+        // Mismatched checkpoint keys MUST be rejected
+        let other_keystore = StrongBoxKeyStore::init_keystore();
+        let wrong_checkpoint_root = OfflineTrustRoot::strict(
+            vec![other_keystore.strongbox_pqc().public.clone()],
+            vec![other_keystore.tee_ed25519().verifying_key().to_bytes()],
+            trust_root.trusted_afir_keys.clone(),
+        );
+        let wrong_ckpt_report =
+            OfflineBundleVerifier::verify_bundle(&bundle, &wrong_checkpoint_root);
+        assert!(!wrong_ckpt_report.overall_valid);
+        assert!(!wrong_ckpt_report.checkpoint_signature_valid);
     }
 }

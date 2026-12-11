@@ -151,37 +151,46 @@ fn test_invariant_i03_invalid_signature_rejected() {
 
     let signer_honest = AfirSigner::new(keypair_honest);
     let signer_adversary = AfirSigner::new(keypair_adversary);
+    let trusted_keys = vec![signer_honest.public_key().clone()];
 
     let input_d = arkhe_core::hash_blake3(b"prompt_query");
     let output_d = arkhe_core::hash_blake3(b"inference_output");
     let spice_root = arkhe_core::hash_blake3(b"spice_root");
 
-    let mut receipt: AfirReceipt = signer_honest.issue_receipt(
-        "session-001",
-        1,
-        "bafk2-weights-model",
-        input_d,
-        output_d,
-        spice_root,
-    );
+    let mut receipt: AfirReceipt = signer_honest
+        .issue_receipt(
+            "session-001",
+            1,
+            1770000000,
+            [0x10; 16],
+            "bafk2-weights-model",
+            input_d,
+            output_d,
+            spice_root,
+        )
+        .unwrap();
 
     // Honest receipt verifies
-    assert!(AfirVerifier::verify_offline(&receipt).is_ok());
+    assert!(AfirVerifier::verify_offline(&receipt, &trusted_keys).is_ok());
 
     // Adversary replaces signature with signature from another key
-    let forged_receipt = signer_adversary.issue_receipt(
-        "session-001",
-        1,
-        "bafk2-weights-model",
-        input_d,
-        output_d,
-        spice_root,
-    );
+    let forged_receipt = signer_adversary
+        .issue_receipt(
+            "session-001",
+            1,
+            1770000000,
+            [0x10; 16],
+            "bafk2-weights-model",
+            input_d,
+            output_d,
+            spice_root,
+        )
+        .unwrap();
     receipt.signature = forged_receipt.signature;
 
     // Fail-closed verification: must reject
     assert!(
-        AfirVerifier::verify_offline(&receipt).is_err(),
+        AfirVerifier::verify_offline(&receipt, &trusted_keys).is_err(),
         "Invariant I-03 VIOLATION: Tampered/forged signature was accepted!"
     );
 }
@@ -192,17 +201,20 @@ fn test_invariant_i03_invalid_signature_rejected() {
 fn test_invariant_i03_nonce_replay_rejected() {
     struct ReceiptStreamTracker {
         seen_nonces: HashSet<(String, u64)>,
+        trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>,
     }
 
     impl ReceiptStreamTracker {
-        fn new() -> Self {
+        fn new(trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>) -> Self {
             Self {
                 seen_nonces: HashSet::new(),
+                trusted_keys,
             }
         }
 
         fn register_receipt(&mut self, receipt: &AfirReceipt) -> Result<(), &'static str> {
-            AfirVerifier::verify_offline(receipt).map_err(|_| "Invalid signature")?;
+            AfirVerifier::verify_offline(receipt, &self.trusted_keys)
+                .map_err(|_| "Invalid signature")?;
             let key = (receipt.session_id.clone(), receipt.sequence_number);
             if !self.seen_nonces.insert(key) {
                 return Err("Invariant I-03 VIOLATION: Nonce replay detected!");
@@ -217,16 +229,20 @@ fn test_invariant_i03_nonce_replay_rejected() {
         serde_json::from_str(&fixture_raw).expect("parse sample_receipt.json");
     assert_eq!(fixture.version, 1);
 
-    let mut tracker = ReceiptStreamTracker::new();
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let r1 = signer.issue_receipt(
-        &fixture.session_id,
-        fixture.sequence_number,
-        &fixture.model_weights_cid,
-        decode_digest32(&fixture.input_digest),
-        decode_digest32(&fixture.output_digest),
-        decode_digest32(&fixture.inference_root),
-    );
+    let mut tracker = ReceiptStreamTracker::new(vec![signer.public_key().clone()]);
+    let r1 = signer
+        .issue_receipt(
+            &fixture.session_id,
+            fixture.sequence_number,
+            1770000000,
+            [0x11; 16],
+            &fixture.model_weights_cid,
+            decode_digest32(&fixture.input_digest),
+            decode_digest32(&fixture.output_digest),
+            decode_digest32(&fixture.inference_root),
+        )
+        .unwrap();
 
     assert!(tracker.register_receipt(&r1).is_ok());
 
@@ -476,6 +492,7 @@ fn test_invariant_i07_human_governance_constitution_protected() {
 fn test_invariant_i08_reward_requires_verified_proof() {
     struct RewardSettlementEngine {
         channel: PaymentChannel,
+        trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>,
     }
 
     impl RewardSettlementEngine {
@@ -485,7 +502,7 @@ fn test_invariant_i08_reward_requires_verified_proof() {
             expected_output: &Digest32,
             amount: u64,
         ) -> Result<u64, &'static str> {
-            AfirVerifier::verify_offline(receipt)
+            AfirVerifier::verify_offline(receipt, &self.trusted_keys)
                 .map_err(|_| "Invariant I-08: Invalid receipt signature")?;
             if receipt.output_digest != *expected_output {
                 return Err("Invariant I-08: Output digest mismatch");
@@ -498,16 +515,29 @@ fn test_invariant_i08_reward_requires_verified_proof() {
         }
     }
 
-    let channel = PaymentChannel::new("escrow".into(), "worker_node".into(), 1000);
-    let mut engine = RewardSettlementEngine { channel };
-
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+    let channel = PaymentChannel::new("escrow".into(), "worker_node".into(), 1000);
+    let mut engine = RewardSettlementEngine {
+        channel,
+        trusted_keys: vec![signer.public_key().clone()],
+    };
+
     let in_d = arkhe_core::hash_blake3(b"prompt");
     let out_d = arkhe_core::hash_blake3(b"expected_result");
     let root = arkhe_core::hash_blake3(b"root");
 
-    let mut tampered_receipt =
-        signer.issue_receipt("sess-reward-test", 1, "weights", in_d, out_d, root);
+    let mut tampered_receipt = signer
+        .issue_receipt(
+            "sess-reward-test",
+            1,
+            1770000000,
+            [0x12; 16],
+            "weights",
+            in_d,
+            out_d,
+            root,
+        )
+        .unwrap();
     tampered_receipt.output_digest = arkhe_core::hash_blake3(b"fake_output");
 
     let res = engine.claim_reward_with_receipt(&tampered_receipt, &out_d, 250);

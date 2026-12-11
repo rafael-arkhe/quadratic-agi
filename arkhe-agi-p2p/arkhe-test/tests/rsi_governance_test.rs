@@ -168,14 +168,18 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     }
 
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let receipt = signer.issue_receipt(
-        "rsi-v3.3-sharp-seed42",
-        acc.winding_index,
-        "arkhe-rsi-v3.3-sharp",
-        acc.invariant_roots[0],
-        *acc.invariant_roots.back().unwrap(),
-        rollback_state.mmr.compute_bagged_peak(),
-    );
+    let receipt = signer
+        .issue_receipt(
+            "rsi-v3.3-sharp-seed42",
+            acc.winding_index,
+            1770000000,
+            [0x02; 16],
+            "arkhe-rsi-v3.3-sharp",
+            acc.invariant_roots[0],
+            *acc.invariant_roots.back().unwrap(),
+            rollback_state.mmr.compute_bagged_peak(),
+        )
+        .unwrap();
     rollback_state.receipts.push(receipt);
 
     let checkpoint = SealedCheckpoint::create_and_seal(

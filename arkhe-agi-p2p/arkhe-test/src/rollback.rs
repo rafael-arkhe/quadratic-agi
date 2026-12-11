@@ -110,7 +110,9 @@ mod tests {
         state.mmr.append_leaf(l3);
 
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let receipt = signer.issue_receipt("sess-1", 1, "weights-v2", l1, l2, l3);
+        let receipt = signer
+            .issue_receipt("sess-1", 1, 1770000000, [0x01; 16], "weights-v2", l1, l2, l3)
+            .unwrap();
         state.receipts.push(receipt);
 
         let checkpoint = SealedCheckpoint::create_and_seal(

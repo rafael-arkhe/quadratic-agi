@@ -1,6 +1,7 @@
 use arkhe_afir::verifier::{AfirVerifier, VerificationError as AfirVerificationError};
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
+use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_spice::{
     InferenceChain, TeeQuote, TeeQuoteVerifier, TeeVerificationError, VerifiedTeeAttestation,
     ZkmlError, ZkmlProof, ZkmlVerifier,
@@ -66,6 +67,7 @@ pub struct SemanticInferenceRouter {
     chain: InferenceChain,
     tee_verifier: TeeQuoteVerifier,
     zkml_verifier: ZkmlVerifier,
+    trusted_afir_keys: Vec<MlDsa65PublicKey>,
 }
 
 impl SemanticInferenceRouter {
@@ -74,6 +76,7 @@ impl SemanticInferenceRouter {
             chain: InferenceChain::new(),
             tee_verifier: TeeQuoteVerifier::strict_default(),
             zkml_verifier: ZkmlVerifier::new(),
+            trusted_afir_keys: Vec::new(),
         }
     }
 
@@ -82,7 +85,13 @@ impl SemanticInferenceRouter {
             chain: InferenceChain::new(),
             tee_verifier,
             zkml_verifier,
+            trusted_afir_keys: Vec::new(),
         }
+    }
+
+    pub fn with_trusted_afir_keys(mut self, trusted_afir_keys: Vec<MlDsa65PublicKey>) -> Self {
+        self.trusted_afir_keys = trusted_afir_keys;
+        self
     }
 
     /// Computes the candidate `inference_root` for the next step without mutating
@@ -92,13 +101,14 @@ impl SemanticInferenceRouter {
     }
 
     fn verify_afir_bindings(
+        &self,
         receipt: &AfirReceipt,
         session_id: &str,
         input_digest: &Digest32,
         output_digest: &Digest32,
         candidate_root: &Digest32,
     ) -> Result<(), RoutingError> {
-        AfirVerifier::verify_offline(receipt)?;
+        AfirVerifier::verify_offline(receipt, &self.trusted_afir_keys)?;
 
         if receipt.session_id != session_id {
             return Err(RoutingError::AfirBindingMismatch {
@@ -144,7 +154,7 @@ impl SemanticInferenceRouter {
 
         let (route, verified_artifact) = match proof {
             AttestationProof::Afir(receipt) => {
-                Self::verify_afir_bindings(
+                self.verify_afir_bindings(
                     &receipt,
                     session_id,
                     &input_digest,
@@ -196,7 +206,7 @@ impl SemanticInferenceRouter {
 
         let (route, verified_artifact) = match proof {
             AttestationProof::Afir(receipt) => {
-                Self::verify_afir_bindings(
+                self.verify_afir_bindings(
                     &receipt,
                     session_id,
                     &input_digest,
@@ -261,30 +271,39 @@ mod tests {
     use arkhe_crypto::MlDsa65KeyPair;
     use arkhe_spice::{ZkmlBackend, INTEL_TDX_VENDOR};
 
+    const TEST_TS: u64 = 1_770_000_000;
+    const TEST_NONCE: [u8; 16] = [0x11; 16];
+
     fn make_valid_afir_receipt(
         router: &SemanticInferenceRouter,
+        signer: &AfirSigner,
         session_id: &str,
         in_d: Digest32,
         out_d: Digest32,
     ) -> AfirReceipt {
-        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
         let candidate_root = router.preview_next_root(in_d, out_d);
-        signer.issue_receipt(
-            session_id,
-            1,
-            "bafk2-blake3-llama3-weights",
-            in_d,
-            out_d,
-            candidate_root,
-        )
+        signer
+            .issue_receipt(
+                session_id,
+                1,
+                TEST_TS,
+                TEST_NONCE,
+                "bafk2-blake3-llama3-weights",
+                in_d,
+                out_d,
+                candidate_root,
+            )
+            .expect("valid receipt")
     }
 
     #[test]
     fn routes_verified_afir_receipt_and_attaches_artifact() {
-        let mut router = SemanticInferenceRouter::new();
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let mut router =
+            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
-        let receipt = make_valid_afir_receipt(&router, "sess-afir", in_d, out_d);
+        let receipt = make_valid_afir_receipt(&router, &signer, "sess-afir", in_d, out_d);
         let expected_root = receipt.inference_root;
 
         let env = router
@@ -305,11 +324,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tampered_afir_receipt_without_mutating_chain() {
-        let mut router = SemanticInferenceRouter::new();
+    fn rejects_untrusted_afir_receipt_without_mutating_chain() {
+        let trusted_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let untrusted_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let mut router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![trusted_signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
-        let mut tampered = make_valid_afir_receipt(&router, "sess-1", in_d, out_d);
+        let untrusted = make_valid_afir_receipt(&router, &untrusted_signer, "sess-1", in_d, out_d);
+
+        let err = router
+            .route_inference("sess-1", in_d, out_d, AttestationProof::Afir(untrusted))
+            .expect_err("untrusted AFiR receipt must fail");
+
+        assert!(matches!(
+            err,
+            RoutingError::AfirVerification(AfirVerificationError::UntrustedSigner)
+        ));
+        assert_eq!(router.chain_len(), 0);
+    }
+
+    #[test]
+    fn rejects_tampered_afir_receipt_without_mutating_chain() {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let mut router =
+            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
+        let in_d = arkhe_core::hash_blake3(b"prompt");
+        let out_d = arkhe_core::hash_blake3(b"completion");
+        let mut tampered = make_valid_afir_receipt(&router, &signer, "sess-1", in_d, out_d);
         tampered.output_digest = arkhe_core::hash_blake3(b"tampered");
 
         let err = router
@@ -323,12 +365,14 @@ mod tests {
 
     #[test]
     fn rejects_afir_binding_mismatches_without_mutating_chain() {
-        let mut router = SemanticInferenceRouter::new();
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let mut router =
+            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
 
         // Wrong session_id (validly signed for a different session)
-        let wrong_session = make_valid_afir_receipt(&router, "sess-other", in_d, out_d);
+        let wrong_session = make_valid_afir_receipt(&router, &signer, "sess-other", in_d, out_d);
         assert!(matches!(
             router.route_inference(
                 "sess-expected",
@@ -343,15 +387,18 @@ mod tests {
         ));
 
         // Wrong inference_root (validly signed for Digest32::ZERO)
-        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let wrong_root = signer.issue_receipt(
-            "sess-expected",
-            1,
-            "bafk2-weights",
-            in_d,
-            out_d,
-            Digest32::ZERO,
-        );
+        let wrong_root = signer
+            .issue_receipt(
+                "sess-expected",
+                1,
+                TEST_TS,
+                TEST_NONCE,
+                "bafk2-weights",
+                in_d,
+                out_d,
+                Digest32::ZERO,
+            )
+            .unwrap();
         assert!(matches!(
             router.route_inference(
                 "sess-expected",
