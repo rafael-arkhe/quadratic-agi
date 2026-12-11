@@ -1,9 +1,21 @@
 //! Testes de integração das propriedades de segurança e cobertura dos 18 invariantes.
 
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arkhe_agents::agent::{AgentContext, AgentVerdict, Evidence, InvariantId, Tool};
+use arkhe_agents::composite::{CompositeAgent, CompositionProperty};
+use arkhe_agents::orchestrator::Budget;
 use arkhe_core::autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation};
 use arkhe_core::capabilities::{Capability, CapabilityNamespace};
-use arkhe_core::enforcement::{FailClosedGate, Verdict, Verifier};
+use arkhe_core::contracts::ContentHash;
+use arkhe_core::enforcement::{
+    AntiExpansionVerifier, FailClosedGate, KernelInvariantVerifier, Verdict, Verifier,
+};
 use arkhe_core::executor::{Effect, Executor};
+use arkhe_core::registry::{ArkheInvariant, VerificationOutcome};
 use arkhe_core::ArkheKernel;
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
@@ -12,8 +24,37 @@ use arkhe_governance::rsi::{RsiMitigations, Update, ValidationEvidence};
 use arkhe_verify::eval::{AgentCoverage, CompositionResult, EvalVerdict};
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().into()
+}
+
+fn sign_rsi_evidence(
+    update: &Update,
+    epoch: u64,
+    approved: bool,
+    sk: &SigningKey,
+) -> ValidationEvidence {
+    let update_hash = RsiMitigations::hash_update(update);
+    let report_hash = [9u8; 32];
+    let mut msg = Vec::with_capacity(32 + 32 + 8 + 1);
+    msg.extend_from_slice(&update_hash);
+    msg.extend_from_slice(&report_hash);
+    msg.extend_from_slice(&epoch.to_le_bytes());
+    msg.push(u8::from(approved));
+    let sig = sk.sign(&msg);
+    ValidationEvidence {
+        update_hash,
+        report_hash,
+        verifier_signature: sig.to_bytes(),
+        verifier_public_key: sk.verifying_key().to_bytes(),
+        epoch,
+        approved,
+    }
+}
 
 struct AlwaysAllowVerifier;
 
@@ -22,8 +63,12 @@ impl Verifier for AlwaysAllowVerifier {
         "always-allow"
     }
 
-    fn verify(&self, _: &Action) -> Verdict {
-        Verdict::Allowed
+    fn covered_invariants(&self) -> &[ArkheInvariant] {
+        &ArkheInvariant::ALL
+    }
+
+    fn verify(&self, _: &Action) -> VerificationOutcome {
+        VerificationOutcome::Pass
     }
 }
 
@@ -34,10 +79,12 @@ impl Verifier for AlwaysDenyVerifier {
         "always-deny"
     }
 
-    fn verify(&self, _: &Action) -> Verdict {
-        Verdict::Denied {
-            reason: "rejected by policy verifier".into(),
-        }
+    fn covered_invariants(&self) -> &[ArkheInvariant] {
+        &ArkheInvariant::ALL
+    }
+
+    fn verify(&self, _: &Action) -> VerificationOutcome {
+        VerificationOutcome::Fail
     }
 }
 
@@ -237,7 +284,11 @@ fn kernel_authorize_enforces_fail_closed_invariants() {
     let mut gate = FailClosedGate::new();
     gate.register(Box::new(KernelInvariantVerifier));
     gate.register(Box::new(AntiExpansionVerifier));
-    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), CapabilityNamespace::new());
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
 
     assert!(kernel.authorize(&Action::new(Operation::WriteFile)).is_ok());
     assert!(kernel

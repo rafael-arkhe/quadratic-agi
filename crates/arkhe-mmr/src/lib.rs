@@ -32,6 +32,8 @@ pub const DOMAIN_BAG: u8 = 0x02;
 pub enum MmrError {
     /// Requested leaf index is out of bounds.
     IndexOutOfBounds { index: usize, len: usize },
+    /// Requested consistency proof range is invalid (`old_size > new_size`).
+    InvalidConsistencyRange { old_size: u64, new_size: u64 },
 }
 
 impl fmt::Display for MmrError {
@@ -41,6 +43,12 @@ impl fmt::Display for MmrError {
                 write!(
                     f,
                     "leaf index {index} out of bounds for MMR of length {len}"
+                )
+            }
+            Self::InvalidConsistencyRange { old_size, new_size } => {
+                write!(
+                    f,
+                    "invalid consistency range: old_size ({old_size}) > new_size ({new_size})"
                 )
             }
         }
@@ -138,6 +146,27 @@ impl InclusionProof {
     pub fn hashes_hex(&self) -> Vec<String> {
         self.hashes.iter().map(hex::encode).collect()
     }
+}
+
+/// Portable, offline-verifiable `AKG-MMR-v1` append-only consistency proof.
+///
+/// Proves that an MMR of size `new_size` (`new_root`) is a strict append-only
+/// extension of an earlier MMR state of size `old_size` (`old_root`), without
+/// requiring access to the full MMR state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsistencyProof {
+    /// Normative profile identifier. Must be `"AKG-MMR-v1"`.
+    pub profile: String,
+    /// Number of leaves in the earlier MMR state.
+    pub old_size: u64,
+    /// Number of leaves in the newer MMR state (`old_size <= new_size`).
+    pub new_size: u64,
+    /// Mountain peaks of the earlier MMR state, ordered left-to-right.
+    pub old_peaks: Vec<[u8; 32]>,
+    /// Right-sibling subtree roots required to merge old peaks into the covering new mountain.
+    pub right_siblings: Vec<[u8; 32]>,
+    /// Peaks of new mountains strictly to the right of the mountain covering `old_size - 1`.
+    pub new_right_peaks: Vec<[u8; 32]>,
 }
 
 /// Append-only `AKG-MMR-v1` Merkle Mountain Range.
@@ -293,6 +322,190 @@ impl Mmr {
             directions,
         })
     }
+
+    /// Locates the root hash of the complete power-of-two subtree covering
+    /// `[target_start, target_start + 2^target_h)` in O(log N) time.
+    fn subtree_root(&self, target_start: u64, target_h: u32) -> [u8; 32] {
+        let mut leaf_start = 0u64;
+        for &(node_offset, height) in &self.mountains {
+            let mountain_leaves = 1u64 << height;
+            if target_start >= leaf_start && target_start < leaf_start + mountain_leaves {
+                let mut offset = node_offset;
+                let local = target_start - leaf_start;
+                for h in (target_h + 1..=height).rev() {
+                    let child_nodes = (1usize << h) - 1;
+                    let go_right = ((local >> (h - 1)) & 1) == 1;
+                    if go_right {
+                        offset += child_nodes;
+                    }
+                }
+                let subtree_nodes = (1usize << (target_h + 1)) - 1;
+                return self.nodes[offset + subtree_nodes - 1];
+            }
+            leaf_start += mountain_leaves;
+        }
+        unreachable!("target_start must lie within active MMR mountains");
+    }
+
+    /// Generates an O(log N) portable `AKG-MMR-v1` consistency proof showing that the current
+    /// MMR (`self.len()`) is a strict append-only extension of the prefix of length `old_size`.
+    pub fn generate_consistency_proof(
+        &self,
+        old_size: usize,
+    ) -> Result<ConsistencyProof, MmrError> {
+        let old_size_u64 = old_size as u64;
+        if old_size_u64 > self.leaf_count {
+            return Err(MmrError::InvalidConsistencyRange {
+                old_size: old_size_u64,
+                new_size: self.leaf_count,
+            });
+        }
+
+        if old_size_u64 == 0 {
+            return Ok(ConsistencyProof {
+                profile: PROFILE_ID.to_string(),
+                old_size: 0,
+                new_size: self.leaf_count,
+                old_peaks: Vec::new(),
+                right_siblings: Vec::new(),
+                new_right_peaks: self.peaks(),
+            });
+        }
+
+        let old_layout = mountain_layout(old_size_u64);
+        let old_peaks: Vec<[u8; 32]> = old_layout
+            .iter()
+            .map(|&(start, _, h)| self.subtree_root(start, h))
+            .collect();
+
+        let new_layout = mountain_layout(self.leaf_count);
+        let last_old_leaf = old_size_u64 - 1;
+        let j_star = new_layout
+            .iter()
+            .position(|&(start, size, _)| last_old_leaf >= start && last_old_leaf < start + size)
+            .expect("old_size - 1 must belong to a mountain in new_layout");
+        let (m_start, _, m_height) = new_layout[j_star];
+
+        let r = old_layout
+            .iter()
+            .position(|&(start, _, _)| start >= m_start)
+            .expect("at least one old peak must lie inside covering new mountain");
+
+        let mut right_siblings = Vec::new();
+        let mut left_idx = old_layout.len() - 1;
+        let mut cur_start = old_layout[left_idx].0;
+        let mut cur_h = old_layout[left_idx].2;
+
+        while cur_h < m_height {
+            if left_idx > r && old_layout[left_idx - 1].2 == cur_h {
+                left_idx -= 1;
+                cur_start = old_layout[left_idx].0;
+            } else {
+                let sibling_start = cur_start + (1u64 << cur_h);
+                right_siblings.push(self.subtree_root(sibling_start, cur_h));
+            }
+            cur_h += 1;
+        }
+
+        let all_new_peaks = self.peaks();
+        let new_right_peaks = all_new_peaks[(j_star + 1)..].to_vec();
+
+        Ok(ConsistencyProof {
+            profile: PROFILE_ID.to_string(),
+            old_size: old_size_u64,
+            new_size: self.leaf_count,
+            old_peaks,
+            right_siblings,
+            new_right_peaks,
+        })
+    }
+}
+
+/// Verifies a portable `AKG-MMR-v1` consistency proof offline against `old_root` and `new_root`.
+pub fn verify_consistency_proof(
+    old_root: &[u8; 32],
+    new_root: &[u8; 32],
+    proof: &ConsistencyProof,
+) -> bool {
+    if proof.profile != PROFILE_ID || proof.old_size > proof.new_size {
+        return false;
+    }
+
+    if proof.old_size == 0 {
+        if *old_root != empty_root()
+            || !proof.old_peaks.is_empty()
+            || !proof.right_siblings.is_empty()
+        {
+            return false;
+        }
+        let new_layout = mountain_layout(proof.new_size);
+        if proof.new_right_peaks.len() != new_layout.len() {
+            return false;
+        }
+        return bag_peaks(proof.new_size, &proof.new_right_peaks) == *new_root;
+    }
+
+    let old_layout = mountain_layout(proof.old_size);
+    if proof.old_peaks.len() != old_layout.len() {
+        return false;
+    }
+    if bag_peaks(proof.old_size, &proof.old_peaks) != *old_root {
+        return false;
+    }
+
+    let new_layout = mountain_layout(proof.new_size);
+    let last_old_leaf = proof.old_size - 1;
+    let Some(j_star) = new_layout
+        .iter()
+        .position(|&(start, size, _)| last_old_leaf >= start && last_old_leaf < start + size)
+    else {
+        return false;
+    };
+    let (m_start, _, m_height) = new_layout[j_star];
+
+    let Some(r) = old_layout
+        .iter()
+        .position(|&(start, _, _)| start >= m_start)
+    else {
+        return false;
+    };
+    if r != j_star {
+        return false;
+    }
+
+    let mut left_idx = old_layout.len() - 1;
+    let mut current = proof.old_peaks[left_idx];
+    let mut cur_h = old_layout[left_idx].2;
+    let mut sib_iter = proof.right_siblings.iter();
+
+    while cur_h < m_height {
+        if left_idx > r && old_layout[left_idx - 1].2 == cur_h {
+            left_idx -= 1;
+            current = node_hash(&proof.old_peaks[left_idx], &current);
+        } else {
+            let Some(right_sib) = sib_iter.next() else {
+                return false;
+            };
+            current = node_hash(&current, right_sib);
+        }
+        cur_h += 1;
+    }
+
+    if left_idx != r || sib_iter.next().is_some() {
+        return false;
+    }
+
+    let expected_right_peaks = new_layout.len() - 1 - j_star;
+    if proof.new_right_peaks.len() != expected_right_peaks {
+        return false;
+    }
+
+    let mut reconstructed_new_peaks = Vec::with_capacity(new_layout.len());
+    reconstructed_new_peaks.extend_from_slice(&proof.old_peaks[..r]);
+    reconstructed_new_peaks.push(current);
+    reconstructed_new_peaks.extend_from_slice(&proof.new_right_peaks);
+
+    bag_peaks(proof.new_size, &reconstructed_new_peaks) == *new_root
 }
 
 /// Verifies an `AKG-MMR-v1` inclusion proof for a raw 32-byte `leaf` against `expected_root`.
@@ -536,5 +749,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exhaustive_consistency_proofs_all_pairs_up_to_20() {
+        let all_leaves = make_seq_leaves(20);
+        let mut roots = Vec::with_capacity(21);
+        let mut mmr = Mmr::new();
+        roots.push(mmr.root());
+        for leaf in &all_leaves {
+            mmr.append(*leaf);
+            roots.push(mmr.root());
+        }
+
+        for new_size in 0..=20 {
+            let new_mmr = Mmr::from_leaves(&all_leaves[..new_size]);
+            assert_eq!(new_mmr.root(), roots[new_size]);
+
+            // Out-of-bounds old_size must fail
+            assert!(new_mmr.generate_consistency_proof(new_size + 1).is_err());
+
+            for old_size in 0..=new_size {
+                let proof = new_mmr
+                    .generate_consistency_proof(old_size)
+                    .expect("valid consistency proof");
+                assert!(
+                    verify_consistency_proof(&roots[old_size], &roots[new_size], &proof),
+                    "valid consistency proof failed for old_size={old_size}, new_size={new_size}"
+                );
+
+                // Tampered old root must fail
+                let mut bad_old = roots[old_size];
+                bad_old[0] ^= 0x01;
+                assert!(!verify_consistency_proof(
+                    &bad_old,
+                    &roots[new_size],
+                    &proof
+                ));
+
+                // Tampered new root must fail
+                let mut bad_new = roots[new_size];
+                bad_new[31] ^= 0x01;
+                assert!(!verify_consistency_proof(
+                    &roots[old_size],
+                    &bad_new,
+                    &proof
+                ));
+
+                // Tampered profile must fail
+                let mut bad_profile = proof.clone();
+                bad_profile.profile = "LEGACY".into();
+                assert!(!verify_consistency_proof(
+                    &roots[old_size],
+                    &roots[new_size],
+                    &bad_profile
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn consistency_proof_rejects_forked_history_and_trailing_siblings() {
+        let leaves_a = make_seq_leaves(7);
+        let mut leaves_b = leaves_a.clone();
+        leaves_b[1][0] ^= 0xFF; // Mutate historical leaf 1
+
+        let old_mmr = Mmr::from_leaves(&leaves_a[..4]);
+        let forked_mmr = Mmr::from_leaves(&leaves_b);
+        let forked_proof = forked_mmr.generate_consistency_proof(4).unwrap();
+
+        // Proof from forked history cannot verify against honest old_root!
+        assert!(!verify_consistency_proof(
+            &old_mmr.root(),
+            &forked_mmr.root(),
+            &forked_proof
+        ));
+
+        // Trailing unused right sibling must be rejected (fail-closed)
+        let honest_mmr = Mmr::from_leaves(&leaves_a);
+        let mut bloated = honest_mmr.generate_consistency_proof(4).unwrap();
+        bloated.right_siblings.push([0xAA; 32]);
+        assert!(!verify_consistency_proof(
+            &old_mmr.root(),
+            &honest_mmr.root(),
+            &bloated
+        ));
     }
 }

@@ -325,3 +325,42 @@ fn run_golden_vectors() {
         "Expected 5 MMR golden vectors (MMR-001..MMR-007)"
     );
 }
+
+#[test]
+fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
+    let vectors = load_golden_vectors();
+    let mut snapshots: Vec<(usize, [u8; 32])> = Vec::new();
+    let mut full_leaves: Vec<[u8; 32]> = Vec::new();
+
+    for v in &vectors.vectors {
+        if v.component == "WormGraph MMR" {
+            let leaves: Vec<[u8; 32]> = v.input["leaves"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| decode_hex_32(s.as_str().unwrap()))
+                .collect();
+            let root = decode_hex_32(v.expected_output["root_hash_hex"].as_str().unwrap());
+            if leaves.len() > full_leaves.len() {
+                full_leaves = leaves.clone();
+            }
+            snapshots.push((leaves.len(), root));
+        }
+    }
+
+    let mut graph = WormGraph::new();
+    for leaf in &full_leaves {
+        graph.append_leaf(*leaf);
+    }
+    let final_root = graph.root();
+
+    for &(old_size, old_root) in &snapshots {
+        let proof = graph
+            .generate_consistency_proof(old_size)
+            .expect("consistency proof for golden prefix");
+        assert!(
+            WormGraph::verify_consistency_proof(&old_root, &final_root, &proof),
+            "offline consistency proof failed for golden prefix size={old_size}"
+        );
+    }
+}

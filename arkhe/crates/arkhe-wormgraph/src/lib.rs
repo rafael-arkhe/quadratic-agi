@@ -4,7 +4,7 @@
 //! pode reescrever a cadeia inteira. Deteção de reescrita requer
 //! âncora externa (log de transparência).
 
-pub use arkhe_mmr::{InclusionProof, Mmr, MmrError, PROFILE_ID};
+pub use arkhe_mmr::{ConsistencyProof, InclusionProof, Mmr, MmrError, PROFILE_ID};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {
@@ -70,6 +70,23 @@ impl WormGraph {
     /// Verifies an `AKG-MMR-v1` inclusion proof for `leaf` against `expected_root`.
     pub fn verify_proof(leaf: &[u8; 32], proof: &InclusionProof, expected_root: &[u8; 32]) -> bool {
         arkhe_mmr::verify_inclusion_proof(leaf, proof, expected_root)
+    }
+
+    /// Generates an O(log N) portable `AKG-MMR-v1` consistency proof from `old_size` to `self.len()`.
+    pub fn generate_consistency_proof(
+        &self,
+        old_size: usize,
+    ) -> Result<ConsistencyProof, MmrError> {
+        self.mmr.generate_consistency_proof(old_size)
+    }
+
+    /// Verifies an `AKG-MMR-v1` consistency proof offline against `old_root` and `new_root`.
+    pub fn verify_consistency_proof(
+        old_root: &[u8; 32],
+        new_root: &[u8; 32],
+        proof: &ConsistencyProof,
+    ) -> bool {
+        arkhe_mmr::verify_consistency_proof(old_root, new_root, proof)
     }
 
     pub fn verify_chain(&self) -> bool {
@@ -163,5 +180,36 @@ mod tests {
         let mut target = [0u8; 32];
         target[31] = 3;
         assert!(WormGraph::verify_proof(&target, &proof, &core.root()));
+    }
+
+    #[test]
+    fn empty_tree_and_offline_consistency_proofs() {
+        let mut g = WormGraph::new();
+        assert!(g.is_empty());
+        let empty_root = g.root();
+        assert_eq!(empty_root, *blake3::hash(b"").as_bytes());
+        assert!(g.generate_proof(0).is_err());
+
+        let mut snapshots = vec![(0usize, empty_root)];
+        for i in 1u64..=9 {
+            g.append(format!("event-{i}").into_bytes(), i * 10);
+            snapshots.push((g.len(), g.root()));
+        }
+
+        let final_root = g.root();
+        for &(old_size, old_root) in &snapshots {
+            let proof = g.generate_consistency_proof(old_size).unwrap();
+            assert!(WormGraph::verify_consistency_proof(
+                &old_root,
+                &final_root,
+                &proof
+            ));
+
+            let mut bad_root = final_root;
+            bad_root[0] ^= 0xFF;
+            assert!(!WormGraph::verify_consistency_proof(
+                &old_root, &bad_root, &proof
+            ));
+        }
     }
 }

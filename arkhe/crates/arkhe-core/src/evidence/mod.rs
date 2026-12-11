@@ -10,6 +10,8 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{self, CborValue};
+use crate::contracts::{CanonicalError, ContentHash};
+use crate::digest::ContentAddressed;
 
 /// Exact RFC-0002 Appendix B.1 Domain Separators (normative bytes).
 pub const DOMAIN_INTENT: &[u8] = b"AKG:INTENT:v1\0";
@@ -266,11 +268,13 @@ impl AttestationRecord {
             );
         }
         canonical::encode(&CborValue::Map(map))
+            .expect("AttestationRecord contains only valid Text and Unsigned CBOR values")
     }
 
     /// Encodes the unsigned payload (always excluding `record_hash`) to RFC 8949 canonical CBOR.
     pub fn to_unsigned_canonical_cbor(&self) -> Vec<u8> {
         canonical::encode(&self.to_unsigned_cbor_value())
+            .expect("AttestationRecord contains only valid Text and Unsigned CBOR values")
     }
 
     /// Computes the domain-separated BLAKE3-256 digest of the unsigned canonical CBOR payload.
@@ -326,6 +330,17 @@ impl AttestationRecord {
     }
 }
 
+impl ContentAddressed for AttestationRecord {
+    fn content_domain(&self) -> &'static [u8] {
+        DOMAIN_ATTESTATION
+    }
+
+    fn content_digest(&self) -> Result<ContentHash, CanonicalError> {
+        let payload = canonical::encode(&self.to_unsigned_cbor_value())?;
+        Ok(ContentHash(domain_blake3(DOMAIN_ATTESTATION, &payload)))
+    }
+}
+
 /// Converts a `serde_json::Value` to a `CborValue` under AKG-CBOR-v1 rules (no floats; null omitted if caller strips).
 pub fn json_to_cbor_value(val: &serde_json::Value) -> Result<CborValue, EvidenceError> {
     match val {
@@ -368,10 +383,10 @@ pub fn canonical_sort_items(
     items: &[CborValue],
     reject_duplicates: bool,
 ) -> Result<Vec<CborValue>, EvidenceError> {
-    let mut encoded: Vec<(Vec<u8>, CborValue)> = items
-        .iter()
-        .map(|item| (canonical::encode(item), item.clone()))
-        .collect();
+    let mut encoded: Vec<(Vec<u8>, CborValue)> = Vec::with_capacity(items.len());
+    for item in items {
+        encoded.push((canonical::encode(item)?, item.clone()));
+    }
     encoded.sort_by(|a, b| a.0.cmp(&b.0));
 
     if reject_duplicates {
@@ -434,7 +449,7 @@ pub fn canonicalize_rfc0002_object(
         }
     }
 
-    let cbor_bytes = canonical::encode(&cbor);
+    let cbor_bytes = canonical::encode(&cbor)?;
     // Round-trip verify strict canonical decoding
     canonical::decode(&cbor_bytes)?;
     let digest = domain_blake3(domain, &cbor_bytes);
@@ -718,5 +733,62 @@ mod tests {
             Some(std::slice::from_ref(&pq_pk))
         ));
         assert!(!verify_mldsa65(&pq_pk, &msg, &pq_sig, Some(&[])));
+    }
+
+    #[test]
+    fn inv_arkhe_13_evidence_maintains_stable_identity_while_sufficiency_is_contextual() {
+        use crate::digest::EvidenceRef;
+
+        let rec = AttestationRecord {
+            name: "verifier-v1".into(),
+            item_count: 5,
+            falsifier_count: 5,
+            status: "verified".into(),
+            artifact_hash: "deadbeef".into(),
+            tree_commit: "abc123".into(),
+            counterexamples_executed: 12,
+            counterexamples_survived: 0,
+            counterexamples_equivalent: 0,
+            record_hash: None,
+        };
+
+        // Content-addressed identity is identical whether `record_hash` is populated or not.
+        let mut rec_with_hash = rec.clone();
+        rec_with_hash.record_hash = Some("external-annotation".into());
+
+        let ref_a = EvidenceRef::from_addressed(&rec).unwrap();
+        let ref_b = EvidenceRef::from_addressed(&rec_with_hash).unwrap();
+        assert_eq!(ref_a, ref_b);
+        assert_eq!(ref_a.digest.0, rec.compute_digest());
+
+        // Sufficiency is contextual: the same verification record is sufficient under a matching
+        // environment and insufficient when evaluated under a different required environment.
+        let base_record = serde_json::json!({
+            "intent_digest": "intent-1",
+            "verifier_principal": "verifier-a",
+            "environment": "linux-x86_64",
+            "issued_at": 1000
+        });
+        let sufficient_ctx = serde_json::json!({
+            "verification_record": base_record,
+            "required_environment": "linux-x86_64",
+            "freshness_min_issued_at": 900,
+            "expect_sufficiency_check": true
+        });
+        let insufficient_ctx = serde_json::json!({
+            "verification_record": base_record,
+            "required_environment": "linux-aarch64",
+            "freshness_min_issued_at": 900,
+            "expect_sufficiency_check": true
+        });
+
+        assert_eq!(
+            evaluate_rfc0002_conformance(&sufficient_ctx).unwrap(),
+            "EVIDENCE_SUFFICIENT"
+        );
+        assert_eq!(
+            evaluate_rfc0002_conformance(&insufficient_ctx).unwrap(),
+            "RECORD_INSUFFICIENT"
+        );
     }
 }

@@ -1,4 +1,8 @@
 use std::collections::BTreeMap;
+use std::fmt;
+
+mod serializer;
+pub use serializer::{to_cbor_value, to_vec};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CborValue {
@@ -22,6 +26,33 @@ pub enum Error {
     NotShortestEncoding,
     NonCanonicalMapOrder,
     TrailingBytes,
+    Serialization(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ResourceLimitExceeded => write!(f, "CBOR decoder resource limit exceeded"),
+            Self::UnexpectedEof => write!(f, "unexpected end of CBOR input"),
+            Self::InvalidEncoding => write!(f, "invalid canonical CBOR encoding"),
+            Self::ForbiddenType => write!(f, "forbidden CBOR type in AKG-CBOR-v1"),
+            Self::DuplicateKey => write!(f, "duplicate map key in CBOR map"),
+            Self::NotShortestEncoding => write!(f, "non-shortest CBOR integer/length encoding"),
+            Self::NonCanonicalMapOrder => {
+                write!(f, "CBOR map keys violate RFC 8949 §4.2.1 bytewise order")
+            }
+            Self::TrailingBytes => write!(f, "trailing bytes after canonical CBOR item"),
+            Self::Serialization(msg) => write!(f, "CBOR serialization error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl serde::ser::Error for Error {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self::Serialization(msg.to_string())
+    }
 }
 
 pub struct DecoderConfig {
@@ -44,18 +75,21 @@ impl Default for DecoderConfig {
     }
 }
 
-pub fn encode(value: &CborValue) -> Vec<u8> {
+pub fn encode(value: &CborValue) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
-    encode_value(value, &mut out);
-    out
+    encode_value(value, &mut out)?;
+    Ok(out)
 }
 
-fn encode_value(value: &CborValue, out: &mut Vec<u8>) {
+fn encode_value(value: &CborValue, out: &mut Vec<u8>) -> Result<(), Error> {
     match value {
         CborValue::Unsigned(v) => encode_type_and_val(0, *v, out),
         CborValue::Negative(v) => {
-            let encoded = (-1 - *v) as u64;
-            encode_type_and_val(1, encoded, out)
+            if *v >= 0 {
+                return Err(Error::InvalidEncoding);
+            }
+            let encoded = (-1i128 - (*v as i128)) as u64;
+            encode_type_and_val(1, encoded, out);
         }
         CborValue::Bytes(v) => {
             encode_type_and_val(2, v.len() as u64, out);
@@ -68,31 +102,29 @@ fn encode_value(value: &CborValue, out: &mut Vec<u8>) {
         CborValue::Array(arr) => {
             encode_type_and_val(4, arr.len() as u64, out);
             for item in arr {
-                encode_value(item, out);
+                encode_value(item, out)?;
             }
         }
         CborValue::Map(map) => {
             encode_type_and_val(5, map.len() as u64, out);
 
-            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = map
-                .iter()
-                .map(|(k, v)| {
-                    let mut ek = Vec::new();
-                    let mut ev = Vec::new();
-                    encode_value(k, &mut ek);
-                    encode_value(v, &mut ev);
-                    (ek, ev)
-                })
-                .collect();
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let mut ek = Vec::new();
+                let mut ev = Vec::new();
+                encode_value(k, &mut ek)?;
+                encode_value(v, &mut ev)?;
+                entries.push((ek, ev));
+            }
 
-            entries.sort_by(|a, b| {
-                let len_cmp = a.0.len().cmp(&b.0.len());
-                if len_cmp == std::cmp::Ordering::Equal {
-                    a.0.cmp(&b.0)
-                } else {
-                    len_cmp
+            // RFC 8949 §4.2.1: bytewise lexicographical order of encoded keys.
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for pair in entries.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err(Error::DuplicateKey);
                 }
-            });
+            }
 
             for (ek, ev) in entries {
                 out.extend_from_slice(&ek);
@@ -109,6 +141,7 @@ fn encode_value(value: &CborValue, out: &mut Vec<u8>) {
             out.push(0b111_00000 | 22);
         }
     }
+    Ok(())
 }
 
 fn encode_type_and_val(major: u8, val: u64, out: &mut Vec<u8>) {
@@ -244,17 +277,11 @@ impl<'a> Decoder<'a> {
                     let key_bytes = self.data[key_start..key_end].to_vec();
 
                     if let Some(ref last) = last_key_encoded {
-                        let len_cmp = last.len().cmp(&key_bytes.len());
-                        let cmp = if len_cmp == std::cmp::Ordering::Equal {
-                            last.cmp(&key_bytes)
-                        } else {
-                            len_cmp
-                        };
-
-                        match cmp {
+                        // RFC 8949 §4.2.1: keys MUST be strictly increasing in bytewise lexicographical order.
+                        match last.cmp(&key_bytes) {
                             std::cmp::Ordering::Greater => return Err(Error::NonCanonicalMapOrder),
                             std::cmp::Ordering::Equal => return Err(Error::DuplicateKey),
-                            _ => {}
+                            std::cmp::Ordering::Less => {}
                         }
                     }
 
@@ -323,11 +350,12 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], Error> {
-        if self.pos + len > self.data.len() {
+        let end = self.pos.checked_add(len).ok_or(Error::UnexpectedEof)?;
+        if end > self.data.len() {
             return Err(Error::UnexpectedEof);
         }
-        let b = &self.data[self.pos..self.pos + len];
-        self.pos += len;
+        let b = &self.data[self.pos..end];
+        self.pos = end;
         self.remaining_byte_budget = self
             .remaining_byte_budget
             .checked_sub(len as u64)
@@ -371,6 +399,109 @@ pub fn decode(data: &[u8]) -> Result<CborValue, Error> {
     decoder.decode()
 }
 
-pub fn canonicalize(value: &CborValue) -> Vec<u8> {
+pub fn canonicalize(value: &CborValue) -> Result<Vec<u8>, Error> {
     encode(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_rejects_non_negative_in_negative_variant() {
+        assert_eq!(encode(&CborValue::Negative(0)), Err(Error::InvalidEncoding));
+        assert_eq!(encode(&CborValue::Negative(1)), Err(Error::InvalidEncoding));
+        assert_eq!(
+            encode(&CborValue::Negative(i64::MAX)),
+            Err(Error::InvalidEncoding)
+        );
+    }
+
+    #[test]
+    fn negative_boundary_values_roundtrip() {
+        for v in [-1i64, -24, -25, -256, -65536, i64::MIN] {
+            let encoded = encode(&CborValue::Negative(v)).expect("valid negative integer");
+            let decoded = decode(&encoded).expect("valid negative CBOR must decode");
+            assert_eq!(decoded, CborValue::Negative(v));
+        }
+    }
+
+    #[test]
+    fn rfc8949_bytewise_map_key_ordering() {
+        // RFC 8949 §4.2.1 example:
+        // Unsigned(1000) -> 0x19 0x03 0xe8 (3 bytes, starts with 0x19)
+        // Negative(-1)   -> 0x20           (1 byte, starts with 0x20)
+        // Text("a")      -> 0x61 0x61      (2 bytes, starts with 0x61)
+        // RFC 8949 bytewise order: 0x1903e8 < 0x20 < 0x6161
+        // (RFC 7049 length-first would wrongly order: 0x20, 0x6161, 0x1903e8)
+        let mut map = BTreeMap::new();
+        map.insert(CborValue::Text("a".into()), CborValue::Unsigned(3));
+        map.insert(CborValue::Negative(-1), CborValue::Unsigned(2));
+        map.insert(CborValue::Unsigned(1000), CborValue::Unsigned(1));
+
+        let encoded = encode(&CborValue::Map(map.clone())).expect("encode map");
+        let expected: Vec<u8> = vec![
+            0xa3, // map(3)
+            0x19, 0x03, 0xe8, 0x01, // 1000: 1
+            0x20, 0x02, // -1: 2
+            0x61, b'a', 0x03, // "a": 3
+        ];
+        assert_eq!(encoded, expected);
+        assert_eq!(decode(&encoded).unwrap(), CborValue::Map(map));
+
+        // RFC 7049 length-first order MUST be rejected by the decoder!
+        let rfc7049_ordered: Vec<u8> = vec![
+            0xa3, // map(3)
+            0x20, 0x02, // -1: 2 (len 1)
+            0x61, b'a', 0x03, // "a": 3 (len 2)
+            0x19, 0x03, 0xe8, 0x01, // 1000: 1 (len 3)
+        ];
+        assert_eq!(decode(&rfc7049_ordered), Err(Error::NonCanonicalMapOrder));
+    }
+
+    #[test]
+    fn decoder_rejects_floats_tags_indefinite_non_shortest_and_trailing() {
+        // Float64 (MT 7, additional 27)
+        let float64 = vec![0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(decode(&float64), Err(Error::ForbiddenType));
+
+        // Float32 (MT 7, additional 26)
+        let float32 = vec![0xfa, 0x3f, 0x80, 0x00, 0x00];
+        assert_eq!(decode(&float32), Err(Error::ForbiddenType));
+
+        // Tag (MT 6)
+        let tagged = vec![0xc0, 0x60];
+        assert_eq!(decode(&tagged), Err(Error::ForbiddenType));
+
+        // Indefinite-length array
+        let indef_arr = vec![0x9f, 0xff];
+        assert_eq!(decode(&indef_arr), Err(Error::InvalidEncoding));
+
+        // Non-shortest encoding for unsigned 1 (0x18 0x01 instead of 0x01)
+        let non_shortest = vec![0x18, 0x01];
+        assert_eq!(decode(&non_shortest), Err(Error::NotShortestEncoding));
+
+        // Duplicate map keys
+        let dup_map = vec![0xa2, 0x01, 0x00, 0x01, 0x01];
+        assert_eq!(decode(&dup_map), Err(Error::DuplicateKey));
+
+        // Trailing bytes
+        let trailing = vec![0x01, 0x02];
+        assert_eq!(decode(&trailing), Err(Error::TrailingBytes));
+
+        // Negative integer out of i64 range (val = i64::MAX + 1 = 0x8000_0000_0000_0000)
+        let neg_oob = vec![0x3b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(decode(&neg_oob), Err(Error::InvalidEncoding));
+    }
+
+    #[test]
+    fn native_serializer_rejects_floats_and_encodes_bytes_as_mt2() {
+        assert_eq!(to_vec(&1.5f64), Err(Error::ForbiddenType));
+        assert_eq!(to_vec(&1.5f32), Err(Error::ForbiddenType));
+
+        let val = to_cbor_value(&-42i64).unwrap();
+        assert_eq!(val, CborValue::Negative(-42));
+        let bytes = to_vec(&-42i64).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), CborValue::Negative(-42));
+    }
 }

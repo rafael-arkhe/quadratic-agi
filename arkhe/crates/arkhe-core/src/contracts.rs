@@ -1,9 +1,96 @@
-use crate::canonical::{canonicalize, CborValue};
-use serde::{Deserialize, Serialize};
+use std::fmt;
 
-/// Identificador de Conteúdo criptográfico de 32 bytes (BLAKE3)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+use crate::canonical;
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Erro estruturado de codificação/decodificação canônica `AKG-CBOR-v1`.
+pub type CanonicalError = canonical::Error;
+
+/// Identificador de Conteúdo criptográfico de 32 bytes (BLAKE3).
+/// Serializado em `AKG-CBOR-v1` como byte string (Major Type 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContentHash(pub [u8; 32]);
+
+impl Serialize for ContentHash {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentHash {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentHashVisitor;
+
+        impl<'de> Visitor<'de> for ContentHashVisitor {
+            type Value = ContentHash;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a 32-byte ContentHash")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                let arr: [u8; 32] = v
+                    .try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &self))?;
+                Ok(ContentHash(arr))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut arr = [0u8; 32];
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                }
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(33, &self));
+                }
+                Ok(ContentHash(arr))
+            }
+        }
+
+        deserializer.deserialize_bytes(ContentHashVisitor)
+    }
+}
+
+mod cbor_bytes {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte string or sequence of bytes")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(BytesVisitor)
+    }
+}
 
 impl ContentHash {
     /// Calcula o digest BLAKE3 canônico de 32 bytes sobre `data`.
@@ -17,11 +104,12 @@ impl ContentHash {
 pub struct DID(pub String);
 
 /// Intenção de Trabalho Canônica
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkIntent {
     pub requested_by: DID,
     pub intent_type: String,
     pub target: ContentHash,
+    #[serde(with = "cbor_bytes")]
     pub parameters: Vec<u8>,
     pub context: Vec<ContentHash>,
     pub request_identity: ContentHash,
@@ -30,25 +118,23 @@ pub struct WorkIntent {
 
 impl WorkIntent {
     /// Calcula o digest canônico da intenção usando BLAKE3 sobre AKG-CBOR-v1
-    pub fn intent_digest(&self) -> ContentHash {
-        let canonical_bytes =
-            to_vec_canonical(self).expect("Falha ao serializar WorkIntent em AKG-CBOR-v1");
+    pub fn intent_digest(&self) -> Result<ContentHash, CanonicalError> {
+        let canonical_bytes = to_vec_canonical(self)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"arkhe:intent:v1");
         hasher.update(&canonical_bytes);
-        ContentHash(*hasher.finalize().as_bytes())
+        Ok(ContentHash(*hasher.finalize().as_bytes()))
     }
 
     /// Deriva o OperationId para garantia de idempotência via serialização CBOR canônica do tipo de intenção
-    pub fn operation_id(&self) -> ContentHash {
-        let intent_type_cbor = to_vec_canonical(&self.intent_type)
-            .expect("Falha ao serializar intent_type em AKG-CBOR-v1");
+    pub fn operation_id(&self) -> Result<ContentHash, CanonicalError> {
+        let intent_type_cbor = to_vec_canonical(&self.intent_type)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"arkhe:operation:v1");
         hasher.update(&intent_type_cbor);
         hasher.update(self.target.0.as_slice());
         hasher.update(self.request_identity.0.as_slice());
-        ContentHash(*hasher.finalize().as_bytes())
+        Ok(ContentHash(*hasher.finalize().as_bytes()))
     }
 }
 
@@ -139,48 +225,8 @@ impl MMRProfile {
     }
 }
 
-pub fn to_vec_canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    let json_bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-
-    // Simplistic translation from json to CborValue to be canonicalized
-    // In a full implementation, `arkhe_cbor` would be provided directly
-    // This provides a fallback that utilizes `crate::canonical::canonicalize` which guarantees AKG-CBOR-v1 determinism.
-    fn json_to_cbor(val: serde_json::Value) -> Result<CborValue, String> {
-        match val {
-            serde_json::Value::Null => Ok(CborValue::Null),
-            serde_json::Value::Bool(b) => Ok(CborValue::Bool(b)),
-            serde_json::Value::Number(n) => {
-                if let Some(u) = n.as_u64() {
-                    Ok(CborValue::Unsigned(u))
-                } else if let Some(i) = n.as_i64() {
-                    Ok(CborValue::Negative(i))
-                } else {
-                    Err("Floats not allowed in AKG-CBOR-v1".to_string())
-                }
-            }
-            serde_json::Value::String(s) => Ok(CborValue::Text(s)),
-            serde_json::Value::Array(arr) => {
-                let mut out = Vec::new();
-                for v in arr {
-                    out.push(json_to_cbor(v)?);
-                }
-                Ok(CborValue::Array(out))
-            }
-            serde_json::Value::Object(obj) => {
-                let mut map = std::collections::BTreeMap::new();
-                for (k, v) in obj {
-                    map.insert(CborValue::Text(k), json_to_cbor(v)?);
-                }
-                Ok(CborValue::Map(map))
-            }
-        }
-    }
-
-    let json_val: serde_json::Value =
-        serde_json::from_slice(&json_bytes).map_err(|e| e.to_string())?;
-    let cbor_val = json_to_cbor(json_val)?;
-
-    Ok(canonicalize(&cbor_val))
+pub fn to_vec_canonical<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, CanonicalError> {
+    canonical::to_vec(value)
 }
 
 #[cfg(test)]
@@ -228,5 +274,77 @@ mod tests {
                 0xbb, 0x9c, 0x0f, 0xa6,
             ]
         );
+    }
+
+    #[test]
+    fn work_intent_serializes_binary_fields_as_major_type_2_and_roundtrips() {
+        use crate::canonical::{self, CborValue};
+
+        let target = ContentHash::blake3(b"target-artifact");
+        let ctx_0 = ContentHash::blake3(b"ctx-0");
+        let ctx_1 = ContentHash::blake3(b"ctx-1");
+        let req_id = ContentHash::blake3(b"req-id");
+        let params = vec![0xde, 0xad, 0xbe, 0xef];
+
+        let intent = WorkIntent {
+            requested_by: DID("did:arkhe:agent-1".into()),
+            intent_type: "patch.verify".into(),
+            target,
+            parameters: params.clone(),
+            context: vec![ctx_0, ctx_1],
+            request_identity: req_id,
+            created_at: 1_733_875_200,
+        };
+
+        let encoded = to_vec_canonical(&intent).expect("WorkIntent must serialize canonically");
+        let decoded = canonical::decode(&encoded).expect("WorkIntent CBOR must decode strictly");
+
+        // Re-encoding decoded value must yield bit-for-bit identical canonical bytes.
+        let reencoded = canonical::encode(&decoded).expect("re-encode must succeed");
+        assert_eq!(encoded, reencoded);
+
+        let CborValue::Map(map) = decoded else {
+            panic!("WorkIntent must encode as a CBOR map");
+        };
+
+        assert_eq!(
+            map.get(&CborValue::Text("target".into())),
+            Some(&CborValue::Bytes(target.0.to_vec()))
+        );
+        assert_eq!(
+            map.get(&CborValue::Text("parameters".into())),
+            Some(&CborValue::Bytes(params))
+        );
+        assert_eq!(
+            map.get(&CborValue::Text("request_identity".into())),
+            Some(&CborValue::Bytes(req_id.0.to_vec()))
+        );
+        assert_eq!(
+            map.get(&CborValue::Text("context".into())),
+            Some(&CborValue::Array(vec![
+                CborValue::Bytes(ctx_0.0.to_vec()),
+                CborValue::Bytes(ctx_1.0.to_vec()),
+            ]))
+        );
+
+        let d1 = intent.intent_digest().expect("intent_digest");
+        let d2 = intent.intent_digest().expect("intent_digest deterministic");
+        assert_eq!(d1, d2);
+
+        let op1 = intent.operation_id().expect("operation_id");
+        let op2 = intent.operation_id().expect("operation_id deterministic");
+        assert_eq!(op1, op2);
+        assert_ne!(d1, op1);
+    }
+
+    #[test]
+    fn to_vec_canonical_rejects_floats_without_panic() {
+        #[derive(Serialize)]
+        struct WithFloat {
+            score: f64,
+        }
+
+        let err = to_vec_canonical(&WithFloat { score: 0.99 }).unwrap_err();
+        assert_eq!(err, CanonicalError::ForbiddenType);
     }
 }
