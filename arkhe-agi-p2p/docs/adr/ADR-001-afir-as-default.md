@@ -4,7 +4,7 @@
 A proveniência de inferência em redes P2P tradicionalmente requer ZKML (computacionalmente proibitivo para mobile, ~1000x overhead) ou TEE (dependência estrita do fabricante como Intel/AMD).
 
 ## Decisão
-Adotar o perfil AFiR (ML-DSA-65, FIPS 204) como padrão. Ele é TEE-free, introduz apenas ~0.785 ms de overhead por fragmento e gera recibos de 384 bytes estruturalmente compatíveis com o IETF SPICE.
+Adotar o perfil AFiR (ML-DSA-65, FIPS 204) como padrão. Ele é TEE-free, introduz apenas ~0.785 ms de overhead por fragmento e gera assinaturas ML-DSA-65 de 3309 bytes em recibos estruturalmente compatíveis com o IETF SPICE.
 
 ## Consequências
 - Verificação rápida e viável em dispositivos móveis.
