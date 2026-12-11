@@ -1,10 +1,10 @@
 use arkhe_afir::afir_retrieval::{
     payment_nonce, request_hash, response_hash, sign, sign_delivery, source_fingerprint,
     verify, verify_delivery, Error, Expectation, Receipt, Request,
-    CREDENTIAL_KEYS, PAYLOAD_LEN, PROFILE_MLDSA65, SALT_LEN,
-    VERSION,
+    CONTEXT, CREDENTIAL_KEYS, PAYLOAD_LEN, PROFILE_MLDSA65, PUBLIC_KEY_LEN, SALT_LEN,
+    SIGNATURE_LEN, SIGNED_LEN, VERSION,
 };
-use arkhe_crypto::MlDsa65KeyPair;
+use arkhe_crypto::{MlDsa65KeyPair, MlDsa65PublicKey};
 
 #[test]
 fn test_payload_layout_is_byte_exact() {
@@ -258,4 +258,85 @@ fn test_delivery_receipt_and_payment_nonce() {
         verify(&signed_delivery, &keypair.public, &expect),
         Err(Error::Signature)
     );
+}
+
+#[test]
+fn test_fips204_lengths_and_forgery_rejection() {
+    let keypair = MlDsa65KeyPair::generate();
+    assert_eq!(keypair.public.key_bytes.len(), PUBLIC_KEY_LEN);
+
+    let receipt = Receipt {
+        policy_id: [0x12; 16],
+        source_fp: [0x34; 32],
+        request_hash: [0x56; 32],
+        response_hash: [0x78; 32],
+        http_status: 200,
+        session_nonce: [0x9a; 16],
+        timestamp: 1793577800,
+    };
+
+    let signed = sign(&receipt, &keypair);
+    assert_eq!(signed.len(), SIGNED_LEN);
+    assert_eq!(signed.len() - PAYLOAD_LEN, SIGNATURE_LEN);
+
+    let expect = Expectation::default();
+    assert_eq!(verify(&signed, &keypair.public, &expect), Ok(receipt));
+
+    // 1. Tampered signature byte must fail with Error::Signature
+    let mut tampered = signed.clone();
+    tampered[PAYLOAD_LEN] ^= 0xFF;
+    assert_eq!(
+        verify(&tampered, &keypair.public, &expect),
+        Err(Error::Signature)
+    );
+
+    // 2. Public-key-only forgery (exact SIGNED_LEN) must fail with Error::Signature
+    let payload = receipt.payload();
+    let mut msg_with_context = Vec::with_capacity(CONTEXT.len() + payload.len());
+    msg_with_context.extend_from_slice(CONTEXT);
+    msg_with_context.extend_from_slice(&payload);
+    let msg_digest = arkhe_core::hash_blake3(&msg_with_context);
+
+    let mut forged_sig = vec![0u8; SIGNATURE_LEN];
+    forged_sig[..10].copy_from_slice(b"ML-DSA-65:");
+    forged_sig[42..74].copy_from_slice(msg_digest.as_bytes());
+    forged_sig[74..74 + PUBLIC_KEY_LEN].copy_from_slice(&keypair.public.key_bytes);
+
+    let mut forged_signed = Vec::with_capacity(SIGNED_LEN);
+    forged_signed.extend_from_slice(&payload);
+    forged_signed.extend_from_slice(&forged_sig);
+    assert_eq!(forged_signed.len(), SIGNED_LEN);
+    assert_eq!(
+        verify(&forged_signed, &keypair.public, &expect),
+        Err(Error::Signature)
+    );
+
+    // 3. Invalid signed buffer lengths (payload only, truncated, oversized) -> Error::Length
+    assert_eq!(
+        verify(&signed[..PAYLOAD_LEN], &keypair.public, &expect),
+        Err(Error::Length)
+    );
+    assert_eq!(
+        verify(&signed[..SIGNED_LEN - 1], &keypair.public, &expect),
+        Err(Error::Length)
+    );
+    let mut oversized = signed.clone();
+    oversized.push(0x00);
+    assert_eq!(
+        verify(&oversized, &keypair.public, &expect),
+        Err(Error::Length)
+    );
+
+    // 4. Invalid public key length (e.g. legacy 32-byte key) -> Error::PublicKey
+    let short_pk = MlDsa65PublicKey {
+        key_bytes: vec![0x42; 32],
+    };
+    assert_eq!(verify(&signed, &short_pk, &expect), Err(Error::PublicKey));
+
+    let mut long_pk_bytes = keypair.public.key_bytes.clone();
+    long_pk_bytes.push(0x00);
+    let long_pk = MlDsa65PublicKey {
+        key_bytes: long_pk_bytes,
+    };
+    assert_eq!(verify(&signed, &long_pk, &expect), Err(Error::PublicKey));
 }

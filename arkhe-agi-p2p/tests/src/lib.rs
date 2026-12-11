@@ -6,3 +6,6 @@ pub mod l2_to_l3_binding;
 
 #[path = "../e2e/offline_verification.rs"]
 pub mod offline_verification;
+
+#[path = "../e2e/l4_rsi_convergence.rs"]
+pub mod l4_rsi_convergence;
