@@ -1,0 +1,24 @@
+name: pt-BR Governance
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ptbr-guard:
+    name: pt-BR Governance & i18n Audit
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ptbr-guard.yml@baeb55ebf2b53442e873baff4751910d67be2eda # ptbr-guard-v1.0.0
+    with:
+      baseline_path: .github/ptbr-baseline.json
+      artifact_name: ptbr-governance-report-quadratic-agi
