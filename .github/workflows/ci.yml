@@ -7,6 +7,22 @@ on:
   pull_request:
 
 jobs:
+  i18n_catalogs:
+    name: Validate i18n Catalogs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate i18n catalog parity and PT-BR glossary
+        run: node scripts/check_i18n_catalogs.mjs
+
   verify_golden_vectors:
     name: Verify Golden Vectors Reproducibility
     runs-on: ubuntu-latest

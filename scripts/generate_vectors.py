@@ -7,6 +7,11 @@ import sys
 
 import blake3
 
+try:
+    from scripts.arkhe_l10n import t, t_fmt
+except ImportError:
+    from arkhe_l10n import t, t_fmt
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VECTORS_PATH = REPO_ROOT / "tests" / "golden_vectors.json"
 
@@ -15,7 +20,7 @@ DEFAULT_VECTORS_PATH = REPO_ROOT / "tests" / "golden_vectors.json"
 
 def _encode_major_and_arg(major: int, val: int) -> bytes:
     if val < 0:
-        raise ValueError("CBOR argument must be non-negative")
+        raise ValueError(t("vectors.error.CBOR_NEGATIVE_ARG"))
     mt = major << 5
     if val < 24:
         return bytes([mt | val])
@@ -27,7 +32,7 @@ def _encode_major_and_arg(major: int, val: int) -> bytes:
         return bytes([mt | 26]) + struct.pack(">I", val)
     if val <= 0xFFFFFFFFFFFFFFFF:
         return bytes([mt | 27]) + struct.pack(">Q", val)
-    raise ValueError(f"CBOR integer out of 64-bit range: {val}")
+    raise ValueError(t_fmt("vectors.error.CBOR_INT_OVERFLOW", val=val))
 
 
 def encode_canonical_cbor(value) -> bytes:
@@ -47,7 +52,7 @@ def encode_canonical_cbor(value) -> bytes:
             return _encode_major_and_arg(0, value)
         return _encode_major_and_arg(1, -1 - value)
     if isinstance(value, float):
-        raise ValueError("Floats are forbidden in AKG-CBOR-v1")
+        raise ValueError(t("vectors.error.CBOR_FLOAT_FORBIDDEN"))
     if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
         return _encode_major_and_arg(2, len(raw)) + raw
@@ -70,7 +75,9 @@ def encode_canonical_cbor(value) -> bytes:
             parts.append(ek)
             parts.append(ev)
         return b"".join(parts)
-    raise TypeError(f"Unsupported type for AKG-CBOR-v1 encoding: {type(value).__name__}")
+    raise TypeError(
+        t_fmt("vectors.error.CBOR_UNSUPPORTED_TYPE", type_name=type(value).__name__)
+    )
 
 
 def leaf_hash(leaf_data: bytes) -> bytes:
@@ -321,24 +328,24 @@ def render_golden_vectors() -> str:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Deterministic generator and drift checker for Arkhe golden vectors."
+        description=t("vectors.cli.description")
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--check",
         action="store_true",
-        help="Verify that the target golden_vectors.json matches generated output.",
+        help=t("vectors.cli.help.check"),
     )
     mode.add_argument(
         "--write",
         action="store_true",
-        help="Write deterministic golden vectors directly to the target path.",
+        help=t("vectors.cli.help.write"),
     )
     parser.add_argument(
         "--target",
         type=Path,
         default=DEFAULT_VECTORS_PATH,
-        help="Path to golden_vectors.json (default: tests/golden_vectors.json).",
+        help=t("vectors.cli.help.target"),
     )
     args = parser.parse_args(argv)
 
@@ -346,7 +353,10 @@ def main(argv=None) -> int:
 
     if args.check:
         if not args.target.exists():
-            print(f"ERROR: Missing golden vectors file: {args.target}", file=sys.stderr)
+            print(
+                t_fmt("vectors.error.VECTORS_FILE_MISSING", path=args.target),
+                file=sys.stderr,
+            )
             return 1
         actual = args.target.read_text(encoding="utf-8")
         if actual != rendered:
