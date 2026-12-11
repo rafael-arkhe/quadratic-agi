@@ -517,10 +517,23 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
     escapes_agl = []
     escapes_coset = []
     indeterminados = 0
+    bound_violations = 0
     agl_computed = True
     agl_error = None
 
     for idx, sol in enumerate(sols):
+        a = sol["a"]
+        aij = sol["aij"]
+        if any(
+            abs(a[i]) + sum(
+                abs(aij.get((min(i, j), max(i, j)), 0))
+                for j in range(k)
+                if j != i
+            ) > 4
+            for i in range(k)
+        ):
+            bound_violations += 1
+
         if all(v == 0 for v in sol["aij"].values()):
             stats_cat["affine"] += 1
             continue
@@ -613,6 +626,7 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
         "affine": n_aff,
         "degree2": len(sols) - n_aff,
         "timed_out": timed_out,
+        "bound_violations": bound_violations,
         "categorias": dict(stats_cat),
         "arf_stats": {f"rank{r}_arf{a}": v
                       for (r, a), v in arf_stats.items()},
