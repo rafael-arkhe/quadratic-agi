@@ -17,11 +17,11 @@ q-agi threat
 # Exposição Bitcoin
 q-agi exposure
 
-# Avaliar uma atestação
-q-agi gate --status verified --assumptions 4 --falsifiers 4
+# Executar falsificadores e emitir atestação verificável
+q-agi verify --attestation-out attestation.json
 
-# Executar falsificadores
-q-agi verify
+# Avaliar uma atestação serializada
+q-agi gate --attestation-file attestation.json
 ```
 
 ## Princípio

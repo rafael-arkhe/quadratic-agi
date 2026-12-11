@@ -1,14 +1,16 @@
 from dataclasses import dataclass
+from typing import Optional
 from arkhe_attestation import Attestation, evaluate
 
 
-@dataclass
+@dataclass(frozen=True)
 class VerifierAttestation(Attestation):
     @classmethod
     def from_domain(cls, name, invariant_count, falsifier_count,
                     status, verifier_hash, tree_commit,
                     mutants_executed=0, mutants_survived=0,
-                    mutants_equivalent=0):
+                    mutants_equivalent=0,
+                    record_hash: Optional[str] = None):
         return cls(
             name=name,
             item_count=invariant_count,
@@ -19,6 +21,7 @@ class VerifierAttestation(Attestation):
             counterexamples_executed=mutants_executed,
             counterexamples_survived=mutants_survived,
             counterexamples_equivalent=mutants_equivalent,
+            record_hash=record_hash,
         )
 
 
