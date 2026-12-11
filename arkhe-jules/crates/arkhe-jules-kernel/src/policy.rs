@@ -15,7 +15,9 @@ pub enum EvidenceKindRequirement {
         binding: Binding,
     },
     Verification,
-    Approval { min_signers: usize },
+    Approval {
+        min_signers: usize,
+    },
 }
 
 #[derive(Debug, Clone)]

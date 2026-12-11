@@ -11,8 +11,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VECTORS_PATH = REPO_ROOT / "tests" / "golden_vectors.json"
 
 
-def blake3_hash(data: bytes) -> bytes:
-    return blake3.blake3(data).digest()
 
 
 def _encode_major_and_arg(major: int, val: int) -> bytes:
@@ -89,10 +87,11 @@ def bag_hash(size: int, right_peak: bytes, left_acc: bytes) -> bytes:
 
 
 def mmr_peaks(leaves):
-    peaks = []
     n = len(leaves)
     if n == 0:
         return []
+    hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
+    return [perfect_tree_root(hashed[start:start + size]) for start, size, _ in mountain_layout(n)]
 
     current_idx = 0
     p = 1
@@ -130,36 +129,21 @@ def mmr_root(leaves):
 
     if len(peaks) == 1:
         return peaks[0]
-
     acc = peaks[-1]
     for i in range(len(peaks) - 2, -1, -1):
         acc = bag_hash(len(leaves), acc, peaks[i])
-
     return acc
 
 
 def mmr_inclusion_proof(leaves, target_index):
     n = len(leaves)
-    p = 1
-    while p <= n:
-        p *= 2
-    p //= 2
-
-    current_idx = 0
-    temp_n = n
-    peaks_info = []
-    while p > 0:
-        if temp_n >= p:
-            peaks_info.append((current_idx, p))
-            current_idx += p
-            temp_n -= p
-        p //= 2
+    layout = mountain_layout(n)
 
     target_peak_idx = -1
     target_start = -1
     target_size = -1
-    for i, (start_idx, size) in enumerate(peaks_info):
-        if target_index >= start_idx and target_index < start_idx + size:
+    for i, (start_idx, size, _) in enumerate(layout):
+        if start_idx <= target_index < start_idx + size:
             target_peak_idx = i
             target_start = start_idx
             target_size = size
@@ -246,6 +230,9 @@ def generate_golden_vectors():
     for size in [1, 3, 4, 5, 7]:
         leaves = [str(i + 1).zfill(64) for i in range(size)]
 
+    # Inclusion proofs covering power-of-two (1, 2, 4, 8) and non-power-of-two (3, 5, 7) trees
+    for size in [1, 2, 3, 4, 5, 7, 8]:
+        leaves = seq_leaves(size)
         target_index = min(2, size - 1)
         if target_index < 0:
             target_index = 0
