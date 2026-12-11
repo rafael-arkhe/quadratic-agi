@@ -1,87 +1,88 @@
 import os
 import re
+import unicodedata
 
 ai_roadmap_raw = """
-├── 01 Linux & Systems Fundamentals
-│ ├── Linux, Bash, Python & Git
-│ ├── Processes, Memory, CPU & GPU Basics
-│ └── Networking, DNS, TLS & Load Balancing
+├── 01 Fundamentos de Linux e Sistemas
+│ ├── Linux, Bash, Python e Git
+│ ├── Processos, Memória, CPU e Noções de GPU
+│ └── Redes, DNS, TLS e Balanceamento de Carga
 │
-├── 02 AI & LLM Fundamentals
-│ ├── LLMs, Transformers, Tokens & Embeddings
-│ ├── Training vs Inference
-│ └── Model Sizes, Context Windows & GPU Requirements
+├── 02 Fundamentos de IA e LLMs
+│ ├── LLMs, Transformers, Tokens e Embeddings
+│ ├── Treinamento vs Inferência
+│ └── Tamanhos de Modelo, Janelas de Contexto e Requisitos de GPU
 │
-├── 03 GPU Infrastructure
-│ ├── NVIDIA GPUs, CUDA & GPU Drivers
-│ ├── VRAM, GPU Utilization & Memory Bandwidth
-│ └── GPU Monitoring, Scheduling & Capacity Planning
+├── 03 Infraestrutura de GPU
+│ ├── GPUs NVIDIA, CUDA e Drivers de GPU
+│ ├── VRAM, Utilização de GPU e Largura de Banda de Memória
+│ └── Monitoramento de GPU, Agendamento e Planejamento de Capacidade
 │
-├── 04 Containers for AI Workloads
-│ ├── Docker, Container Images & Registries
+├── 04 Contêineres para Cargas de Trabalho de IA
+│ ├── Docker, Imagens de Contêiner e Registros
 │ ├── NVIDIA Container Toolkit
-│ └── GPU-Enabled Containers & Runtime Configuration
+│ └── Contêineres com GPU e Configuração de Runtime
 │
-├── 05 Kubernetes for AI
-│ ├── GPU Nodes, Device Plugins & Resource Requests
-│ ├── Node Pools, Taints, Tolerations & Scheduling
-│ └── Kueue, KubeRay & Distributed AI Workloads
+├── 05 Kubernetes para IA
+│ ├── Nós de GPU, Device Plugins e Requisições de Recursos
+│ ├── Node Pools, Taints, Tolerations e Agendamento
+│ └── Kueue, KubeRay e Cargas de Trabalho Distribuídas de IA
 │
-├── 06 Cloud AI Infrastructure
-│ ├── AWS, Azure & GCP GPU Instances
-│ ├── VPCs, IAM, Private Networking & Storage
-│ └── GPU Clusters, Autoscaling & High Availability
+├── 06 Infraestrutura de IA em Nuvem
+│ ├── Instâncias de GPU na AWS, Azure e GCP
+│ ├── VPCs, IAM, Redes Privadas e Armazenamento
+│ └── Clusters de GPU, Autoescalonamento e Alta Disponibilidade
 │
-├── 07 LLM Serving & Inference
-│ ├── Deploy Models with vLLM or NVIDIA Triton
-│ ├── APIs, Batching, Streaming & Model Endpoints
-│ └── Scaling, Load Balancing & Health Checks
+├── 07 Serving e Inferência de LLMs
+│ ├── Implantação de Modelos com vLLM ou NVIDIA Triton
+│ ├── APIs, Batching, Streaming e Endpoints de Modelos
+│ └── Escalonamento, Balanceamento de Carga e Health Checks
 │
-├── 08 AI Infrastructure as Code
-│ ├── Terraform for GPU Infrastructure
-│ ├── Ansible for Host & GPU Configuration
-│ └── Reusable Modules, Secrets & Environment Management
+├── 08 Infraestrutura de IA como Código
+│ ├── Terraform para Infraestrutura de GPU
+│ ├── Ansible para Configuração de Hosts e GPUs
+│ └── Módulos Reutilizáveis, Segredos e Gestão de Ambientes
 │
-├── 09 CI/CD for AI Systems
-│ ├── GitHub Actions, Jenkins & GitOps
-│ ├── Automated Model Deployment & Image Builds
-│ └── Versioning, Rollbacks & Release Strategies
+├── 09 CI/CD para Sistemas de IA
+│ ├── GitHub Actions, Jenkins e GitOps
+│ ├── Implantação Automatizada de Modelos e Builds de Imagens
+│ └── Versionamento, Rollbacks e Estratégias de Release
 │
-├── 10 AI Platform Engineering
-│ ├── Self-Service AI Environments
-│ ├── Model APIs, Developer Portals & Shared Services
-│ └── Multi-Tenancy, Resource Quotas & Isolation
+├── 10 Engenharia de Plataforma de IA
+│ ├── Ambientes de IA de Autoatendimento
+│ ├── APIs de Modelos, Portais de Desenvolvedores e Serviços Compartilhados
+│ └── Multi-Tenancy, Cotas de Recursos e Isolamento
 │
-├── 11 AI Observability & SRE
-│ ├── Prometheus, Grafana & OpenTelemetry
-│ ├── GPU Metrics, Latency, Throughput & Token Usage
-│ └── SLOs, Alerting, Incident Response & Capacity Planning
+├── 11 Observabilidade de IA e SRE
+│ ├── Prometheus, Grafana e OpenTelemetry
+│ ├── Métricas de GPU, Latência, Vazão e Uso de Tokens
+│ └── SLOs, Alertas, Resposta a Incidentes e Planejamento de Capacidade
 │
-├── 12 AI Security & FinOps
-│ ├── IAM, Secrets, Network Policies & Model Access
-│ ├── Container Security, Supply Chain & Data Protection
-│ └── GPU Cost Optimization, Quotas & Scale-to-Zero
+├── 12 Segurança de IA e FinOps
+│ ├── IAM, Segredos, Políticas de Rede e Acesso a Modelos
+│ ├── Segurança de Contêineres, Cadeia de Suprimentos e Proteção de Dados
+│ └── Otimização de Custos de GPU, Cotas e Scale-to-Zero
 │
-└── 13 Hands-On Projects
-├── Deploy an LLM API using Docker and vLLM
-├── Run GPU Workloads on Kubernetes
-├── Build an AI Infrastructure CI/CD Pipeline
-└── Deploy a Monitored, Secure & Cost-Optimized AI Platform
+└── 13 Projetos Práticos
+├── Implantar uma API de LLM usando Docker e vLLM
+├── Executar Cargas de Trabalho de GPU no Kubernetes
+├── Construir um Pipeline CI/CD de Infraestrutura de IA
+└── Implantar uma Plataforma de IA Monitorada, Segura e Otimizada em Custos
 """
 
 git_roadmap_raw = """
-├── 01. GIT FOUNDATIONS
-│   ├── What Is Git?
-│   ├── Why Version Control Matters
+├── 01. FUNDAMENTOS DO GIT
+│   ├── O que é o Git?
+│   ├── Por que o Controle de Versão Importa
 │   ├── Git vs GitHub vs GitLab
-│   ├── Distributed Version Control
-│   ├── Installing Git
-│   ├── Configuring Git
-│   ├── Git Configuration Levels
-│   ├── Git Help & Documentation
-│   └── Understanding Git Repositories
+│   ├── Controle de Versão Distribuído
+│   ├── Instalando o Git
+│   ├── Configurando o Git
+│   ├── Níveis de Configuração do Git
+│   ├── Ajuda e Documentação do Git
+│   └── Entendendo Repositórios Git
 │
-├── 02. GIT BASICS
+├── 02. BÁSICO DO GIT
 │   ├── git init
 │   ├── git clone
 │   ├── git status
@@ -90,119 +91,119 @@ git_roadmap_raw = """
 │   ├── git log
 │   ├── git diff
 │   ├── git show
-│   └── The Git Workflow
+│   └── O Fluxo de Trabalho do Git
 │
-├── 03. TRACKING CHANGES
-│   ├── Working Directory
-│   ├── Staging Area
-│   ├── Git Repository
-│   ├── Tracking Files
-│   ├── Untracked Files
-│   ├── Modified Files
-│   ├── Staged Changes
-│   ├── Ignoring Files with .gitignore
-│   └── Viewing File History
+├── 03. RASTREANDO ALTERAÇÕES
+│   ├── Diretório de Trabalho
+│   ├── Área de Stage (Staging Area)
+│   ├── Repositório Git
+│   ├── Rastreando Arquivos
+│   ├── Arquivos Não Rastreados
+│   ├── Arquivos Modificados
+│   ├── Alterações em Stage
+│   ├── Ignorando Arquivos com .gitignore
+│   └── Visualizando o Histórico de Arquivos
 │
-├── 04. COMMITS & HISTORY
-│   ├── Writing Good Commit Messages
-│   ├── Atomic Commits
-│   ├── Commit Hashes
-│   ├── Viewing Commit History
+├── 04. COMMITS E HISTÓRICO
+│   ├── Escrevendo Boas Mensagens de Commit
+│   ├── Commits Atômicos
+│   ├── Hashes de Commit
+│   ├── Visualizando o Histórico de Commits
 │   ├── git commit --amend
 │   ├── git reset
 │   ├── git revert
 │   ├── git restore
-│   └── Recovering Lost Changes
+│   └── Recuperando Alterações Perdidas
 │
-├── 05. BRANCHING
-│   ├── What Are Branches?
+├── 05. BRANCHING (RAMIFICAÇÃO)
+│   ├── O que são Branches?
 │   ├── git branch
 │   ├── git switch
 │   ├── git checkout
-│   ├── Creating Branches
-│   ├── Renaming Branches
-│   ├── Deleting Branches
-│   ├── HEAD & References
-│   └── Detached HEAD State
+│   ├── Criando Branches
+│   ├── Renomeando Branches
+│   ├── Excluindo Branches
+│   ├── HEAD e Referências
+│   └── Estado Detached HEAD
 │
-├── 06. MERGING & CONFLICTS
+├── 06. MERGE E CONFLITOS
 │   ├── git merge
-│   ├── Fast-Forward Merges
-│   ├── Three-Way Merges
-│   ├── Merge Conflicts
-│   ├── Resolving Conflicts
-│   ├── Merge Strategies
-│   ├── Aborting a Merge
+│   ├── Merges Fast-Forward
+│   ├── Merges de Três Vias (Three-Way)
+│   ├── Conflitos de Merge
+│   ├── Resolvendo Conflitos
+│   ├── Estratégias de Merge
+│   ├── Abortando um Merge
 │   ├── Merge vs Rebase
-│   └── Keeping Branches in Sync
+│   └── Mantendo Branches Sincronizadas
 │
-├── 07. REMOTE REPOSITORIES
-│   ├── What Are Remote Repositories?
+├── 07. REPOSITÓRIOS REMOTOS
+│   ├── O que são Repositórios Remotos?
 │   ├── git remote
 │   ├── git fetch
 │   ├── git pull
 │   ├── git push
-│   ├── Adding Remote Origins
-│   ├── Upstream Branches
-│   ├── Tracking Remote Branches
-│   └── Handling Push Rejections
+│   ├── Adicionando Origens Remotas
+│   ├── Branches Upstream
+│   ├── Rastreando Branches Remotas
+│   └── Lidando com Rejeições de Push
 │
-├── 08. GITHUB & COLLABORATION
-│   ├── Creating a GitHub Repository
-│   ├── Connecting Local & Remote Repositories
-│   ├── Forking Repositories
-│   ├── Cloning Projects
+├── 08. GITHUB E COLABORAÇÃO
+│   ├── Criando um Repositório no GitHub
+│   ├── Conectando Repositórios Locais e Remotos
+│   ├── Fazendo Fork de Repositórios
+│   ├── Clonando Projetos
 │   ├── Pull Requests
-│   ├── Code Reviews
-│   ├── Issues & Discussions
-│   ├── Resolving Review Feedback
-│   └── Contributing to Open Source
+│   ├── Revisões de Código (Code Reviews)
+│   ├── Issues e Discussões
+│   ├── Resolvendo Feedback de Revisão
+│   └── Contribuindo para Open Source
 │
-├── 09. REBASING & ADVANCED HISTORY
+├── 09. REBASE E HISTÓRICO AVANÇADO
 │   ├── git rebase
-│   ├── Interactive Rebasing
-│   ├── Squashing Commits
-│   ├── Reordering Commits
-│   ├── Editing Commit Messages
-│   ├── Cherry-Picking Commits
-│   ├── Rebasing vs Merging
-│   ├── Rebase Conflicts
-│   └── Safe History Rewriting
+│   ├── Rebase Interativo
+│   ├── Agrupando Commits (Squash)
+│   ├── Reordenando Commits
+│   ├── Editando Mensagens de Commit
+│   ├── Selecionando Commits (Cherry-Pick)
+│   ├── Rebase vs Merge
+│   ├── Conflitos de Rebase
+│   └── Reescrita Segura de Histórico
 │
-├── 10. STASHING & TEMPORARY CHANGES
+├── 10. STASH E ALTERAÇÕES TEMPORÁRIAS
 │   ├── git stash
 │   ├── git stash push
 │   ├── git stash list
 │   ├── git stash apply
 │   ├── git stash pop
-│   ├── Naming Stashes
-│   ├── Stashing Untracked Files
-│   ├── Managing Multiple Stashes
-│   └── Recovering Stashed Changes
+│   ├── Nomeando Stashes
+│   ├── Guardando Arquivos Não Rastreados no Stash
+│   ├── Gerenciando Múltiplos Stashes
+│   └── Recuperando Alterações do Stash
 │
-├── 11. TAGS & RELEASES
-│   ├── What Are Git Tags?
-│   ├── Lightweight Tags
-│   ├── Annotated Tags
+├── 11. TAGS E RELEASES
+│   ├── O que são Tags no Git?
+│   ├── Tags Leves (Lightweight)
+│   ├── Tags Anotadas (Annotated)
 │   ├── git tag
 │   ├── git push --tags
-│   ├── Semantic Versioning
-│   ├── Creating Release Tags
-│   ├── Checking Out Tags
-│   └── Release Management
+│   ├── Versionamento Semântico
+│   ├── Criando Tags de Release
+│   ├── Fazendo Checkout de Tags
+│   └── Gestão de Releases
 │
-├── 12. GIT INTERNALS
-│   ├── Git Objects
+├── 12. INTERNOS DO GIT
+│   ├── Objetos do Git
 │   ├── Blobs
-│   ├── Trees
+│   ├── Árvores (Trees)
 │   ├── Commits
-│   ├── Annotated Tag Objects
-│   ├── The .git Directory
-│   ├── Object Database
-│   ├── References & Reflogs
-│   └── Content-Addressable Storage
+│   ├── Objetos de Tag Anotada
+│   ├── O Diretório .git
+│   ├── Banco de Dados de Objetos
+│   ├── Referências e Reflogs
+│   └── Armazenamento Endereçável por Conteúdo
 │
-├── 13. ADVANCED GIT TOOLS
+├── 13. FERRAMENTAS AVANÇADAS DO GIT
 │   ├── git reflog
 │   ├── git bisect
 │   ├── git blame
@@ -213,148 +214,158 @@ git_roadmap_raw = """
 │   ├── git fsck
 │   └── git filter-repo
 │
-├── 14. GIT WORKFLOWS
-│   ├── Centralized Workflow
-│   ├── Feature Branch Workflow
+├── 14. FLUXOS DE TRABALHO NO GIT
+│   ├── Fluxo Centralizado
+│   ├── Fluxo de Feature Branch
 │   ├── Git Flow
-│   ├── Trunk-Based Development
-│   ├── Forking Workflow
-│   ├── Pull Request Workflow
-│   ├── Release Branches
-│   ├── Hotfix Branches
-│   └── Choosing the Right Workflow
+│   ├── Desenvolvimento Baseado em Trunk
+│   ├── Fluxo de Forking
+│   ├── Fluxo de Pull Request
+│   ├── Branches de Release
+│   ├── Branches de Hotfix
+│   └── Escolhendo o Fluxo Certo
 │
-├── 15. GIT SECURITY
-│   ├── SSH Authentication
-│   ├── HTTPS Authentication
-│   ├── Personal Access Tokens
-│   ├── Git Credential Management
-│   ├── Preventing Secret Leaks
-│   ├── Removing Exposed Secrets
-│   ├── Signed Commits
-│   ├── Commit Signature Verification
-│   └── Repository Access Controls
+├── 15. SEGURANÇA NO GIT
+│   ├── Autenticação SSH
+│   ├── Autenticação HTTPS
+│   ├── Tokens de Acesso Pessoal (PAT)
+│   ├── Gerenciamento de Credenciais do Git
+│   ├── Prevenindo Vazamento de Segredos
+│   ├── Removendo Segredos Expostos
+│   ├── Commits Assinados
+│   ├── Verificação de Assinatura de Commits
+│   └── Controles de Acesso a Repositórios
 │
-├── 16. GIT AUTOMATION & CI/CD
+├── 16. AUTOMAÇÃO E CI/CD NO GIT
 │   ├── Git Hooks
-│   ├── Pre-Commit Hooks
-│   ├── Commit Message Hooks
+│   ├── Hooks de Pre-Commit
+│   ├── Hooks de Mensagem de Commit
 │   ├── GitHub Actions
 │   ├── GitLab CI/CD
-│   ├── Automated Testing
-│   ├── Build Automation
-│   ├── Deployment Workflows
-│   └── Automated Release Pipelines
+│   ├── Testes Automatizados
+│   ├── Automação de Build
+│   ├── Fluxos de Implantação
+│   └── Pipelines Automatizados de Release
 │
-├── 17. LARGE PROJECTS & MONOREPOS
-│   ├── Git Monorepos
-│   ├── Managing Large Repositories
+├── 17. PROJETOS GRANDES E MONOREPOS
+│   ├── Monorepos em Git
+│   ├── Gerenciando Repositórios Grandes
 │   ├── Git LFS
-│   ├── Git Submodules
-│   ├── Git Subtrees
+│   ├── Submódulos Git
+│   ├── Subárvores Git (Subtrees)
 │   ├── Sparse Checkout
-│   ├── Shallow Clones
-│   ├── Repository Optimization
-│   └── Monorepo Collaboration
+│   ├── Clones Rasos (Shallow Clones)
+│   ├── Otimização de Repositórios
+│   └── Colaboração em Monorepo
 │
-├── 18. TEAM COLLABORATION & BEST PRACTICES
-│   ├── Branch Naming Conventions
-│   ├── Commit Message Conventions
+├── 18. COLABORAÇÃO EM EQUIPE E BOAS PRÁTICAS
+│   ├── Convenções de Nomenclatura de Branches
+│   ├── Convenções de Mensagens de Commit
 │   ├── Conventional Commits
-│   ├── Small & Focused Commits
-│   ├── Keeping Pull Requests Small
-│   ├── Code Review Best Practices
-│   ├── Resolving Collaboration Conflicts
-│   ├── Protecting Main Branches
-│   └── Maintaining Clean History
+│   ├── Commits Pequenos e Focados
+│   ├── Mantendo Pull Requests Pequenos
+│   ├── Boas Práticas de Revisão de Código
+│   ├── Resolvendo Conflitos de Colaboração
+│   ├── Protegendo Branches Principais
+│   └── Mantendo o Histórico Limpo
 │
-├── 19. TROUBLESHOOTING & RECOVERY
-│   ├── Undoing the Last Commit
-│   ├── Recovering Deleted Files
-│   ├── Fixing Detached HEAD
-│   ├── Resolving Merge Conflicts
-│   ├── Fixing Diverged Branches
-│   ├── Recovering Lost Commits
-│   ├── Fixing Authentication Errors
-│   ├── Repairing Corrupted Repositories
-│   └── Recovering from Incorrect Resets
+├── 19. SOLUÇÃO DE PROBLEMAS E RECUPERAÇÃO
+│   ├── Desfazendo o Último Commit
+│   ├── Recuperando Arquivos Excluídos
+│   ├── Corrigindo Detached HEAD
+│   ├── Resolvendo Conflitos de Merge
+│   ├── Corrigindo Branches Divergentes
+│   ├── Recuperando Commits Perdidos
+│   ├── Corrigindo Erros de Autenticação
+│   ├── Reparando Repositórios Corrompidos
+│   └── Recuperando de Resets Incorretos
 │
-└── 20. PRACTICAL GIT PROJECTS
-├── Personal Git Repository
-├── Feature Branch Workflow
-├── Team Collaboration Simulation
-├── Open Source Contribution
-├── Merge Conflict Resolution Lab
-├── Interactive Rebase Practice
-├── Git Hooks Automation Tool
-├── Git-Based CI/CD Pipeline
-├── Monorepo Management Project
-├── Automated Release Workflow
-└── Complete Team Git Workflow
+└── 20. PROJETOS PRÁTICOS DE GIT
+├── Repositório Git Pessoal
+├── Fluxo de Feature Branch
+├── Simulação de Colaboração em Equipe
+├── Contribuição Open Source
+├── Laboratório de Resolução de Conflitos de Merge
+├── Prática de Rebase Interativo
+├── Ferramenta de Automação com Git Hooks
+├── Pipeline CI/CD Baseado em Git
+├── Projeto de Gestão de Monorepo
+├── Fluxo Automatizado de Release
+└── Fluxo Completo de Git em Equipe
 """
 
+ROADMAP_TITLES = {
+    "ai_infrastructure": "Infraestrutura de IA",
+    "git_roadmap": "Roteiro de Git",
+}
+
+
 def sanitize_dirname(name):
-    # Remove leading dots/numbers and space, replace invalid chars with underscores
-    name = re.sub(r'^[0-9\.\s]+', '', name)
-    name = re.sub(r'[^a-zA-Z0-9]', '_', name)
-    name = re.sub(r'_+', '_', name).strip('_')
+    # Remove números/pontos iniciais, normaliza acentos e substitui caracteres inválidos por sublinhado
+    name = re.sub(r"^[0-9\.\s]+", "", name)
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    name = re.sub(r"[^a-zA-Z0-9]", "_", name)
+    name = re.sub(r"_+", "_", name).strip("_")
     return name.lower()
+
 
 def create_structure(base_dir, raw_text):
     os.makedirs(base_dir, exist_ok=True)
-    with open(os.path.join(base_dir, "README.md"), "w") as f:
-        f.write(f"# {base_dir.replace('_', ' ').title()}\n\n")
+    title = ROADMAP_TITLES.get(base_dir, base_dir.replace("_", " ").title())
+    with open(os.path.join(base_dir, "README.md"), "w", encoding="utf-8") as f:
+        f.write(f"# {title}\n\n")
 
     current_module_dir = None
 
-    for line in raw_text.strip().split('\n'):
+    for line in raw_text.strip().split("\n"):
         line = line.strip()
-        if not line or line == '│':
+        if not line or line == "│":
             continue
 
-        # Check if it's a top level module
-        if '├──' in line and not line.startswith('│'):
-            module_name = line.split('├──')[1].strip()
+        # Verifica se é um módulo de nível superior
+        if "├──" in line and not line.startswith("│"):
+            module_name = line.split("├──")[1].strip()
             if not module_name:
-                 continue
+                continue
             dir_name = sanitize_dirname(module_name)
             current_module_dir = os.path.join(base_dir, dir_name)
             os.makedirs(current_module_dir, exist_ok=True)
-            with open(os.path.join(current_module_dir, "README.md"), "w") as f:
+            with open(os.path.join(current_module_dir, "README.md"), "w", encoding="utf-8") as f:
                 f.write(f"# {module_name}\n\n")
 
-        elif '└──' in line and not line.startswith('│') and not line.startswith('├──'):
-            module_name = line.split('└──')[1].strip()
+        elif "└──" in line and not line.startswith("│") and not line.startswith("├──"):
+            module_name = line.split("└──")[1].strip()
             if not module_name:
-                 continue
+                continue
             dir_name = sanitize_dirname(module_name)
             current_module_dir = os.path.join(base_dir, dir_name)
             os.makedirs(current_module_dir, exist_ok=True)
-            with open(os.path.join(current_module_dir, "README.md"), "w") as f:
+            with open(os.path.join(current_module_dir, "README.md"), "w", encoding="utf-8") as f:
                 f.write(f"# {module_name}\n\n")
 
-        # Check if it's a submodule
-        elif '├──' in line and (line.startswith('│') or line.startswith('├──')):
+        # Verifica se é um submódulo
+        elif "├──" in line and (line.startswith("│") or line.startswith("├──")):
             if current_module_dir:
-                sub_name = line.split('├──')[1].strip()
+                sub_name = line.split("├──")[1].strip()
                 if not sub_name:
-                     continue
+                    continue
                 sub_dir = os.path.join(current_module_dir, sanitize_dirname(sub_name))
                 os.makedirs(sub_dir, exist_ok=True)
-                with open(os.path.join(sub_dir, "README.md"), "w") as f:
+                with open(os.path.join(sub_dir, "README.md"), "w", encoding="utf-8") as f:
                     f.write(f"# {sub_name}\n\n")
 
-        elif '└──' in line and (line.startswith('│') or line.startswith('├──')):
+        elif "└──" in line and (line.startswith("│") or line.startswith("├──")):
             if current_module_dir:
-                sub_name = line.split('└──')[1].strip()
+                sub_name = line.split("└──")[1].strip()
                 if not sub_name:
-                     continue
+                    continue
                 sub_dir = os.path.join(current_module_dir, sanitize_dirname(sub_name))
                 os.makedirs(sub_dir, exist_ok=True)
-                with open(os.path.join(sub_dir, "README.md"), "w") as f:
+                with open(os.path.join(sub_dir, "README.md"), "w", encoding="utf-8") as f:
                     f.write(f"# {sub_name}\n\n")
 
-create_structure("ai_infrastructure", ai_roadmap_raw)
-create_structure("git_roadmap", git_roadmap_raw)
 
-print("Directory structure generated.")
+if __name__ == "__main__":
+    create_structure("ai_infrastructure", ai_roadmap_raw)
+    create_structure("git_roadmap", git_roadmap_raw)
+    print("Estrutura de diretórios gerada.")
