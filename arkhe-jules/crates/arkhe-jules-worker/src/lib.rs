@@ -1,4 +1,5 @@
 use arkhe_jules_core::{cbor, ContentHash, Timestamp, WorkerExecutionRecord};
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
 pub const JULES_MODULE_ID: &str = "jules-adapter-v1";
@@ -14,7 +15,12 @@ pub struct JulesTestResult {
 
 impl From<arkhe_jules_client::activity::TestResult> for JulesTestResult {
     fn from(t: arkhe_jules_client::activity::TestResult) -> Self {
-        Self { command: t.command, stdout: t.stdout, stderr: t.stderr, exit_code: t.exit_code }
+        Self {
+            command: t.command,
+            stdout: t.stdout,
+            stderr: t.stderr,
+            exit_code: t.exit_code,
+        }
     }
 }
 
@@ -82,6 +88,7 @@ impl JulesWorkerRecord {
         &self,
         operation_id: ContentHash,
         tests: &[JulesTestResult],
+        signing_key: &SigningKey,
     ) -> Result<WorkerExecutionRecord, arkhe_jules_core::ArkheError> {
         let self_check = if tests.is_empty() {
             arkhe_jules_core::SelfCheckResult::Skipped
@@ -91,7 +98,7 @@ impl JulesWorkerRecord {
             arkhe_jules_core::SelfCheckResult::Fail
         };
 
-        WorkerExecutionRecord {
+        let mut wer = WorkerExecutionRecord {
             prev_hash: None,
             module_id: JULES_MODULE_ID.into(),
             module_version: JULES_MODULE_VERSION.into(),
@@ -103,6 +110,9 @@ impl JulesWorkerRecord {
             signature: None,
             record_hash: ContentHash::ZERO,
         }
-        .finalized()
+        .finalized()?;
+        let sig = signing_key.sign(wer.record_hash.as_bytes());
+        wer.signature = Some(sig.to_bytes().to_vec());
+        Ok(wer)
     }
 }

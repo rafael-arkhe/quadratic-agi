@@ -7,11 +7,13 @@
 
 ARG DEBIAN_SNAPSHOT=20261031T000000Z
 ARG SOURCE_DATE_EPOCH=1787836800
+ARG GIT_REVISION=unknown
+ARG IMAGE_CREATED=2026-08-27T13:20:00Z
 
 # -----------------------------------------------------------------------------
 # Stage 1: rootfs base (Debian snapshot pinado)
 # -----------------------------------------------------------------------------
-FROM debian:trixie AS rootfs
+FROM debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS rootfs
 
 ARG DEBIAN_SNAPSHOT
 ARG SOURCE_DATE_EPOCH
@@ -24,7 +26,8 @@ ENV LC_ALL=C.UTF-8
 ENV LANG=C.UTF-8
 
 # Snapshot imutável (nunca deb.debian.org)
-RUN echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie main" \
+RUN rm -f /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list && \
+    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie main" \
     > /etc/apt/sources.list && \
     echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie-updates main" \
     >> /etc/apt/sources.list && \
@@ -71,11 +74,14 @@ RUN mkdir -p /etc/systemd && \
 EOF
 
 # UKI: kernel + initramfs + cmdline (o digest composefs é injectado no build)
-RUN mkdir -p /usr/lib/modules/$(ls /usr/lib/modules | head -1)/ && \
+RUN KVER="$(ls -1 /usr/lib/modules | head -n 1)" && \
+    test -n "${KVER}" && \
+    mkdir -p "/usr/lib/modules/${KVER}" && \
     dracut --force --no-hostonly \
+      --kver "${KVER}" \
       --add "composefs systemd" \
       --omit "nfs cifs iscsi" \
-      /usr/lib/modules/$(ls /usr/lib/modules | head -1)/initramfs.img
+      "/usr/lib/modules/${KVER}/initramfs.img"
 
 # Limpeza de artefactos não reprodutíveis
 RUN find / -xdev -name '*.pyc' -delete 2>/dev/null || true && \
@@ -94,13 +100,16 @@ COPY --from=rootfs / /target
 # Gera a UKI com o digest composefs pinado na cmdline.
 # O bootc container ukify calcula o digest do composefs e gera a UKI.
 # A assinatura Secure Boot é feita fora do container (CI com chave).
-RUN bootc container ukify \
+RUN KVER="$(ls -1 /target/usr/lib/modules | head -n 1)" && \
+    test -n "${KVER}" && \
+    mkdir -p /target/EFI/Linux && \
+    bootc container ukify \
         --rootfs /target \
         --karg "rw" \
         --karg "console=ttyS0" \
         --karg "systemd.show_status=1" \
         -- \
-        --output /target/EFI/Linux/arkhe-$(uname -r).efi \
+        --output "/target/EFI/Linux/arkhe-${KVER}.efi" \
         --json pretty
 
 # Lint fail-closed
@@ -112,9 +121,17 @@ RUN bootc container lint --fatal-warnings
 FROM rootfs
 
 ARG SOURCE_DATE_EPOCH
+ARG GIT_REVISION=unknown
+ARG IMAGE_CREATED=2026-08-27T13:20:00Z
 
-# Copia a UKI selada
-COPY --from=uki-builder /target/EFI/Linux/*.efi /usr/lib/modules/$(ls /usr/lib/modules | head -1)/uki.efi
+# Copia a UKI selada para staging e instala no directório real do kernel
+COPY --from=uki-builder /target/EFI/Linux/ /tmp/uki-staging/
+RUN KVER="$(ls -1 /usr/lib/modules | head -n 1)" && \
+    test -n "${KVER}" && \
+    UKI_SRC="$(find /tmp/uki-staging -maxdepth 1 -type f -name '*.efi' | head -n 1)" && \
+    test -n "${UKI_SRC}" && \
+    install -Dm0644 "${UKI_SRC}" "/usr/lib/modules/${KVER}/uki.efi" && \
+    rm -rf /tmp/uki-staging
 
 # Configuração de bootc (composefs backend)
 RUN mkdir -p /usr/lib/bootc && \
@@ -137,8 +154,8 @@ LABEL org.opencontainers.image.title="arkheos" \
       org.opencontainers.image.version="0.1.0" \
       org.opencontainers.image.source="https://github.com/arkhe-os/arkhe" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
-      org.opencontainers.image.revision="${SOURCE_DATE_EPOCH}" \
-      org.opencontainers.image.created="${SOURCE_DATE_EPOCH}"
+      org.opencontainers.image.revision="${GIT_REVISION}" \
+      org.opencontainers.image.created="${IMAGE_CREATED}"
 
 # Entrada (bootc não usa CMD, mas é boa prática)
 CMD ["/sbin/init"]

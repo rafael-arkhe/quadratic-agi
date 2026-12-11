@@ -1,2 +1,2 @@
 pub mod mmr;
-pub use mmr::Mmr;
+pub use mmr::{InclusionProof, Mmr, MmrError, PROFILE_ID};

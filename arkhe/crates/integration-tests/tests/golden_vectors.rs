@@ -1,5 +1,10 @@
-use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::PathBuf;
+
+use arkhe_core::contracts::{to_vec_canonical, ContentHash, MMRProfile};
+use arkhe_mmr::{InclusionProof, PROFILE_ID};
+use arkhe_wormgraph::WormGraph;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GoldenVector {
@@ -21,129 +26,637 @@ struct GoldenVectorSet {
 pub trait ArkheVerifier {
     fn blake3_hash(&self, data: &[u8]) -> String;
     fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String;
+    fn mmr_root_only(&self, leaves: &[String]) -> String;
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>);
+    #[allow(clippy::too_many_arguments)]
+    fn verify_mmr_proof(
+        &self,
+        profile: &str,
+        leaf_hex: &str,
+        leaf_index: u64,
+        total_leaves: u64,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool;
+    fn mmr_consistency(
+        &self,
+        leaves: &[String],
+        old_size: usize,
+    ) -> (String, String, Vec<String>, Vec<String>, Vec<String>);
+    #[allow(clippy::too_many_arguments)]
+    fn verify_mmr_consistency(
+        &self,
+        profile: &str,
+        old_size: u64,
+        new_size: u64,
+        old_root_hex: &str,
+        new_root_hex: &str,
+        old_peaks: &[String],
+        right_siblings: &[String],
+        new_peaks: &[String],
+    ) -> bool;
     fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String;
 }
 
+fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hex_str).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Some(arr)
+}
+
+/// Native Rust verifier backed by `arkhe-mmr`, `arkhe-wormgraph`, and `arkhe-core`.
 struct NativeVerifier;
+
 impl NativeVerifier {
     fn new() -> Self {
         Self
     }
+
+    fn compute_mmr_profile_root(leaves: &[[u8; 32]]) -> ContentHash {
+        let n = leaves.len();
+        if n == 0 {
+            return MMRProfile::bag_peaks(0, &[]);
+        }
+
+        let mut p = 1usize;
+        while p <= n {
+            p *= 2;
+        }
+        p /= 2;
+
+        let mut current_idx = 0usize;
+        let mut rem = n;
+        let mut peaks = Vec::new();
+        while p > 0 {
+            if rem >= p {
+                let mut level: Vec<ContentHash> = leaves[current_idx..current_idx + p]
+                    .iter()
+                    .map(|leaf| MMRProfile::hash_leaf(leaf))
+                    .collect();
+                while level.len() > 1 {
+                    let mut next = Vec::with_capacity(level.len() / 2);
+                    for pair in level.chunks_exact(2) {
+                        next.push(MMRProfile::hash_parent(&pair[0], &pair[1]));
+                    }
+                    level = next;
+                }
+                peaks.push(level[0]);
+                current_idx += p;
+                rem -= p;
+            }
+            p /= 2;
+        }
+
+        MMRProfile::bag_peaks(n as u64, &peaks)
+    }
 }
 
 impl ArkheVerifier for NativeVerifier {
-    fn blake3_hash(&self, _data: &[u8]) -> String {
-        String::new()
-    } // Mocks not implemented since out of scope
-    fn canonicalize_gguf(&self, _metadata: &serde_json::Value) -> String {
-        String::new()
+    fn blake3_hash(&self, data: &[u8]) -> String {
+        hex::encode(ContentHash::blake3(data).0)
     }
-    fn mmr_root(&self, _leaves: &[String], _index: usize) -> (String, Vec<String>, Vec<String>) {
-        (String::new(), vec![], vec![])
+
+    fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String {
+        let cbor = to_vec_canonical(metadata).expect("GGUF metadata must be valid AKG-CBOR-v1");
+        hex::encode(cbor)
     }
-    fn canonicalize_c2pa(&self, _claim: &serde_json::Value) -> String {
-        String::new()
+
+    fn mmr_root_only(&self, leaves: &[String]) -> String {
+        let mut mmr = Mmr::new();
+        for leaf in leaves {
+            mmr.append(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
+        }
+        hex::encode(mmr.root())
+    }
+
+    fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
+        let decoded_leaves: Vec<[u8; 32]> = leaves.iter().map(|s| decode_hex_32(s)).collect();
+
+        let mut graph = WormGraph::new();
+        for leaf in &decoded_leaves {
+            graph.append_leaf(*leaf);
+        }
+
+        let root = graph.root();
+        let profile_root = Self::compute_mmr_profile_root(&decoded_leaves);
+        assert_eq!(
+            root, profile_root.0,
+            "arkhe-core MMRProfile root diverged from WormGraph AKG-MMR-v1 root"
+        );
+
+        let proof = graph
+            .generate_proof(index)
+            .expect("target_index must be in bounds for WormGraph MMR");
+
+        (hex::encode(root), proof.hashes_hex(), proof.directions)
+    }
+
+    fn verify_mmr_proof(
+        &self,
+        leaf_hex: &str,
+        leaf_index: usize,
+        total_leaves: usize,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool {
+        let leaf = decode_hex_32(leaf_hex);
+        let expected_root = decode_hex_32(expected_root_hex);
+        let proof = InclusionProof {
+            profile: PROFILE_ID.to_string(),
+            leaf_index: leaf_index as u64,
+            total_leaves: total_leaves as u64,
+            hashes: hashes.iter().map(|h| decode_hex_32(h)).collect(),
+            directions: directions.to_vec(),
+        };
+        WormGraph::verify_proof(&leaf, &proof, &expected_root)
+    }
+
+    fn verify_mmr_proof(
+        &self,
+        leaf_hex: &str,
+        leaf_index: usize,
+        total_leaves: usize,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool {
+        let leaf = decode_hex_32(leaf_hex);
+        let root = decode_hex_32(expected_root_hex);
+        let proof = InclusionProof {
+            profile: PROFILE_ID.to_string(),
+            leaf_index: leaf_index as u64,
+            total_leaves: total_leaves as u64,
+            hashes: hashes.iter().map(|h| decode_hex_32(h)).collect(),
+            directions: directions.to_vec(),
+        };
+        verify_inclusion_proof(&leaf, &proof, &root)
+    }
+
+    fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
+        const REQUIRED_FIELDS: [&str; 4] =
+            ["claim_generator_info", "instanceID", "signature", "alg"];
+        let Some(obj) = claim.as_object() else {
+            return String::new();
+        };
+        let has_all_required = REQUIRED_FIELDS.iter().all(|field| {
+            obj.get(*field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        });
+        if !has_all_required {
+            return String::new();
+        }
+        match to_vec_canonical(claim) {
+            Ok(cbor) => hex::encode(cbor),
+            Err(_) => String::new(),
+        }
     }
 }
 
+/// Real WASM verifier backed by `arkhe_mmr::wasm` JSON-boundary entrypoints.
 struct WasmVerifier;
+
 impl WasmVerifier {
     fn new() -> Self {
         Self
     }
 }
+
 impl ArkheVerifier for WasmVerifier {
-    fn blake3_hash(&self, _data: &[u8]) -> String {
-        String::new()
+    fn blake3_hash(&self, data: &[u8]) -> String {
+        hex::encode(ContentHash::blake3(data).0)
     }
-    fn canonicalize_gguf(&self, _metadata: &serde_json::Value) -> String {
-        String::new()
+
+    fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String {
+        let cbor = to_vec_canonical(metadata).expect("GGUF metadata must be valid AKG-CBOR-v1");
+        hex::encode(cbor)
     }
-    fn mmr_root(&self, _leaves: &[String], _index: usize) -> (String, Vec<String>, Vec<String>) {
-        (String::new(), vec![], vec![])
+
+    fn mmr_root_only(&self, leaves: &[String]) -> String {
+        let leaves_json = serde_json::to_string(leaves).unwrap();
+        arkhe_mmr::wasm::compute_mmr_root_json(&leaves_json).expect("valid leaves JSON")
     }
-    fn canonicalize_c2pa(&self, _claim: &serde_json::Value) -> String {
-        String::new()
+
+    fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
+        let leaves_json = serde_json::to_string(leaves).unwrap();
+        let out_json = arkhe_mmr::wasm::mmr_root_and_proof_json(&leaves_json, index)
+            .expect("valid WASM root and proof");
+        let parsed: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(parsed["profile"].as_str().unwrap(), PROFILE_ID);
+        let root = parsed["root_hash_hex"].as_str().unwrap().to_string();
+        let hashes = parsed["inclusion_proof_hashes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let dirs = parsed["inclusion_proof_directions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        (root, hashes, dirs)
+    }
+
+    fn verify_mmr_proof(
+        &self,
+        profile: &str,
+        leaf_hex: &str,
+        leaf_index: u64,
+        total_leaves: u64,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool {
+        let proof_json = serde_json::json!({
+            "profile": profile,
+            "leaf_index": leaf_index,
+            "total_leaves": total_leaves,
+            "hashes": hashes,
+            "directions": directions,
+        })
+        .to_string();
+        arkhe_mmr::wasm::verify_inclusion_proof_json(leaf_hex, &proof_json, expected_root_hex)
+    }
+
+    fn mmr_consistency(
+        &self,
+        leaves: &[String],
+        old_size: usize,
+    ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
+        let leaves_json = serde_json::to_string(leaves).unwrap();
+        let out_json = arkhe_mmr::wasm::mmr_consistency_proof_json(&leaves_json, old_size)
+            .expect("valid WASM consistency proof");
+        let parsed: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(parsed["profile"].as_str().unwrap(), PROFILE_ID);
+        let to_vec = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        (
+            parsed["old_root_hex"].as_str().unwrap().to_string(),
+            parsed["new_root_hex"].as_str().unwrap().to_string(),
+            to_vec("old_peaks"),
+            to_vec("right_siblings"),
+            to_vec("new_peaks"),
+        )
+    }
+
+    fn verify_mmr_consistency(
+        &self,
+        profile: &str,
+        old_size: u64,
+        new_size: u64,
+        old_root_hex: &str,
+        new_root_hex: &str,
+        old_peaks: &[String],
+        right_siblings: &[String],
+        new_peaks: &[String],
+    ) -> bool {
+        let proof_json = serde_json::json!({
+            "profile": profile,
+            "old_size": old_size,
+            "new_size": new_size,
+            "old_peaks": old_peaks,
+            "right_siblings": right_siblings,
+            "new_peaks": new_peaks,
+        })
+        .to_string();
+        arkhe_mmr::wasm::verify_consistency_proof_json(old_root_hex, new_root_hex, &proof_json)
+    }
+
+    fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
+        NativeVerifier::new().canonicalize_c2pa(claim)
     }
 }
 
+fn load_golden_vectors() -> GoldenVectorSet {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../tests/golden_vectors.json");
+    let json_data = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
+    assert!(
+        !json_data.trim().is_empty(),
+        "golden_vectors.json must not be empty"
+    );
+    serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
+}
+
+fn json_str_array(val: &serde_json::Value) -> Vec<String> {
+    val.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect()
+}
+
 #[test]
-fn run_golden_vectors() {
-    let json_data = fs::read_to_string("../../../tests/golden_vectors.json").unwrap_or_else(|_| {
-        fs::read_to_string("tests/golden_vectors.json").unwrap_or_else(|_| String::from(""))
-    });
-    if json_data.is_empty() {
-        return;
-    }
+fn run_golden_vectors_native_and_wasm() {
+    let vectors = load_golden_vectors();
+    assert_eq!(
+        vectors.vectors.len(),
+        10,
+        "golden_vectors.json must contain all 10 normative vectors"
+    );
 
-    let vectors: GoldenVectorSet =
-        serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json");
-
-    let _native = NativeVerifier::new();
-    let _wasm = WasmVerifier::new();
+    let native = NativeVerifier::new();
+    let mut mmr_vectors_checked = 0usize;
 
     for v in &vectors.vectors {
         match v.component.as_str() {
             "BLAKE3" => {
                 let data_hex = v.input["data_hex"].as_str().unwrap();
-                let _data = hex::decode(data_hex).unwrap();
-                let _expected = v.expected_output["hash_hex"].as_str().unwrap();
+                let data = hex::decode(data_hex).unwrap();
+                let expected = v.expected_output["hash_hex"].as_str().unwrap();
+                for (name, verifier) in verifiers {
+                    assert_eq!(
+                        verifier.blake3_hash(&data),
+                        expected,
+                        "{name} BLAKE3 failed on {}",
+                        v.id
+                    );
+                }
             }
             "GGUF Canonicalization" => {
-                let _expected = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
+                let expected_cbor = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
+                let expected_hash = v.expected_output["canonical_hash_hex"].as_str().unwrap();
+                for (name, verifier) in verifiers {
+                    let actual_cbor = verifier.canonicalize_gguf(&v.input["metadata"]);
+                    assert_eq!(
+                        actual_cbor, expected_cbor,
+                        "{name} GGUF canonical CBOR failed on {}",
+                        v.id
+                    );
+                    let cbor_bytes = hex::decode(&actual_cbor).unwrap();
+                    arkhe_core::canonical::decode(&cbor_bytes)
+                        .expect("GGUF canonical CBOR must decode under AKG-CBOR-v1");
+                    assert_eq!(
+                        verifier.blake3_hash(&cbor_bytes),
+                        expected_hash,
+                        "{name} GGUF canonical hash failed on {}",
+                        v.id
+                    );
+                }
+            }
+            "WormGraph MMR Empty" => {
+                let leaves = json_str_array(&v.input["leaves"]);
+                let expected_root = v.expected_output["root_hash_hex"].as_str().unwrap();
+                for (name, verifier) in verifiers {
+                    assert_eq!(
+                        verifier.mmr_root_only(&leaves),
+                        expected_root,
+                        "{name} empty MMR root failed on {}",
+                        v.id
+                    );
+                }
+                mmr_empty_checked += 1;
             }
             "WormGraph MMR" => {
-                let leaves: Vec<String> = v.input["leaves"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|s| s.as_str().unwrap().to_string())
-                    .collect();
+                let leaves = json_str_array(&v.input["leaves"]);
                 let index = v.input["target_index"].as_u64().unwrap() as usize;
-
-                // Assert that the native verifier is called correctly, although for the mock it returns dummy strings
-                let (_native_root, _native_hashes, _native_dirs) = _native.mmr_root(&leaves, index);
-                let (_wasm_root, _wasm_hashes, _wasm_dirs) = _wasm.mmr_root(&leaves, index);
-
-                let _expected_root = v.expected_output["root_hash_hex"].as_str().unwrap();
-                let _expected_hashes: Vec<String> = v.expected_output["inclusion_proof_hashes"]
+                let profile = v.expected_output["profile"].as_str().unwrap();
+                let expected_root = v.expected_output["root_hash_hex"].as_str().unwrap();
+                let expected_hashes: Vec<String> = v.expected_output["inclusion_proof_hashes"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|s| s.as_str().unwrap().to_string())
                     .collect();
-                let _expected_dirs: Vec<String> = v.expected_output["inclusion_proof_directions"]
+                let expected_dirs: Vec<String> = v.expected_output["inclusion_proof_directions"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|s| s.as_str().unwrap().to_string())
                     .collect();
 
-                // Real harness assertions here for mmr properties:
-                // assert_eq!(native_root, _expected_root);
-                // assert_eq!(native_hashes, _expected_hashes);
-                // assert_eq!(native_dirs, _expected_dirs);
-                // assert_eq!(wasm_root, _expected_root);
-                // assert_eq!(wasm_hashes, _expected_hashes);
-                // assert_eq!(wasm_dirs, _expected_dirs);
+                assert_eq!(native_root, expected_root, "MMR root failed on {}", v.id);
+                assert_eq!(
+                    native_hashes, expected_hashes,
+                    "MMR proof hashes failed on {}",
+                    v.id
+                );
+                assert_eq!(
+                    native_dirs, expected_dirs,
+                    "MMR proof directions failed on {}",
+                    v.id
+                );
+                assert!(
+                    native.verify_mmr_proof(
+                        &leaves[index],
+                        index,
+                        leaves.len(),
+                        &expected_hashes,
+                        &expected_dirs,
+                        expected_root,
+                    ),
+                    "MMR inclusion proof verification failed on {}",
+                    v.id
+                );
+
+                // Negative check: mutated leaf must fail closed.
+                let mut tampered_leaf = decode_hex_32(&leaves[index]);
+                tampered_leaf[0] ^= 0x01;
+                assert!(
+                    !native.verify_mmr_proof(
+                        &hex::encode(tampered_leaf),
+                        index,
+                        leaves.len(),
+                        &expected_hashes,
+                        &expected_dirs,
+                        expected_root,
+                    ),
+                    "Tampered leaf was accepted on {}",
+                    v.id
+                );
+
+                mmr_vectors_checked += 1;
             }
             "C2PA Manifest Parsing" => {
-                let _expected = v.expected_output["canonical_cbor_hex"]
+                let expected = v.expected_output["canonical_cbor_hex"]
                     .as_str()
                     .unwrap_or("");
-                let _native_result = _native.canonicalize_c2pa(&v.input["claim_json"]);
-                let _wasm_result = _wasm.canonicalize_c2pa(&v.input["claim_json"]);
+                let expected_hash = v.expected_output["claim_hash_hex"].as_str().unwrap_or("");
+                let native_result = native.canonicalize_c2pa(&v.input["claim_json"]);
 
-                // if v.id == "C2PA-NEG-001" {
-                //     assert_eq!(native_result, "", "Native C2PA negative test failed on {}", v.id);
-                //     assert_eq!(wasm_result, "", "WASM C2PA negative test failed on {}", v.id);
-                // } else {
-                //     assert_eq!(native_result, expected, "Native C2PA failed on {}", v.id);
-                //     assert_eq!(wasm_result, expected, "WASM C2PA failed on {}", v.id);
-                // }
+                for (name, verifier) in verifiers {
+                    let (actual_root, actual_hashes, actual_dirs) =
+                        verifier.mmr_root(&leaves, index);
+                    assert_eq!(
+                        actual_root, expected_root,
+                        "{name} MMR root failed on {}",
+                        v.id
+                    );
+                } else {
+                    assert_eq!(native_result, expected, "Native C2PA failed on {}", v.id);
+                    let claim_bytes = hex::decode(&native_result).unwrap();
+                    arkhe_core::canonical::decode(&claim_bytes)
+                        .expect("C2PA canonical CBOR must decode under AKG-CBOR-v1");
+                    assert_eq!(
+                        actual_hashes, expected_hashes,
+                        "{name} MMR proof hashes failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        actual_dirs, expected_dirs,
+                        "{name} MMR proof directions failed on {}",
+                        v.id
+                    );
+                    assert!(
+                        verifier.verify_mmr_proof(
+                            profile,
+                            &leaves[index],
+                            index as u64,
+                            leaves.len() as u64,
+                            &actual_hashes,
+                            &actual_dirs,
+                            &actual_root,
+                        ),
+                        "{name} MMR proof verification failed on {}",
+                        v.id
+                    );
+                }
+                mmr_inclusion_checked += 1;
+            }
+            "WormGraph MMR Consistency" => {
+                let leaves = json_str_array(&v.input["leaves"]);
+                let old_size = v.input["old_size"].as_u64().unwrap();
+                let new_size = v.input["new_size"].as_u64().unwrap();
+                let profile = v.expected_output["profile"].as_str().unwrap();
+                let expected_old_root = v.expected_output["old_root_hex"].as_str().unwrap();
+                let expected_new_root = v.expected_output["new_root_hex"].as_str().unwrap();
+                let expected_old_peaks = json_str_array(&v.expected_output["old_peaks"]);
+                let expected_right_sibs = json_str_array(&v.expected_output["right_siblings"]);
+                let expected_new_peaks = json_str_array(&v.expected_output["new_peaks"]);
+
+                for (name, verifier) in verifiers {
+                    let (old_root, new_root, old_peaks, right_sibs, new_peaks) =
+                        verifier.mmr_consistency(&leaves, old_size as usize);
+                    assert_eq!(
+                        old_root, expected_old_root,
+                        "{name} old_root failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        new_root, expected_new_root,
+                        "{name} new_root failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        old_peaks, expected_old_peaks,
+                        "{name} old_peaks failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        right_sibs, expected_right_sibs,
+                        "{name} right_siblings failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        new_peaks, expected_new_peaks,
+                        "{name} new_peaks failed on {}",
+                        v.id
+                    );
+                    assert!(
+                        verifier.verify_mmr_consistency(
+                            profile,
+                            old_size,
+                            new_size,
+                            &old_root,
+                            &new_root,
+                            &old_peaks,
+                            &right_sibs,
+                            &new_peaks,
+                        ),
+                        "{name} consistency verification failed on {}",
+                        v.id
+                    );
+                }
+                mmr_consistency_checked += 1;
+            }
+            "WormGraph MMR Negative" => {
+                let expected_valid = v.expected_output["valid"].as_bool().unwrap();
+                assert!(!expected_valid, "negative vector must expect valid=false");
+                let kind = v.input["kind"].as_str().unwrap();
+                let profile = v.input["profile"].as_str().unwrap();
+
+                for (name, verifier) in verifiers {
+                    let actual = match kind {
+                        "inclusion" => verifier.verify_mmr_proof(
+                            profile,
+                            v.input["leaf_hex"].as_str().unwrap(),
+                            v.input["leaf_index"].as_u64().unwrap(),
+                            v.input["total_leaves"].as_u64().unwrap(),
+                            &json_str_array(&v.input["hashes"]),
+                            &json_str_array(&v.input["directions"]),
+                            v.input["expected_root_hex"].as_str().unwrap(),
+                        ),
+                        "consistency" => verifier.verify_mmr_consistency(
+                            profile,
+                            v.input["old_size"].as_u64().unwrap(),
+                            v.input["new_size"].as_u64().unwrap(),
+                            v.input["old_root_hex"].as_str().unwrap(),
+                            v.input["new_root_hex"].as_str().unwrap(),
+                            &json_str_array(&v.input["old_peaks"]),
+                            &json_str_array(&v.input["right_siblings"]),
+                            &json_str_array(&v.input["new_peaks"]),
+                        ),
+                        other => panic!("unknown negative vector kind: {other}"),
+                    };
+                    assert!(
+                        !actual,
+                        "{name} verifier erroneously accepted negative vector {}",
+                        v.id
+                    );
+                }
+                mmr_negative_checked += 1;
+            }
+            "C2PA Manifest Parsing" => {
+                let expected = v.expected_output["canonical_cbor_hex"]
+                    .as_str()
+                    .unwrap_or("");
+                let expected_hash = v.expected_output["claim_hash_hex"].as_str().unwrap_or("");
+                for (name, verifier) in verifiers {
+                    let result = verifier.canonicalize_c2pa(&v.input["claim_json"]);
+                    if v.id == "C2PA-NEG-001" {
+                        assert_eq!(result, "", "{name} C2PA negative test failed on {}", v.id);
+                    } else {
+                        assert_eq!(result, expected, "{name} C2PA failed on {}", v.id);
+                        let claim_bytes = hex::decode(&result).unwrap();
+                        assert_eq!(
+                            verifier.blake3_hash(&claim_bytes),
+                            expected_hash,
+                            "{name} C2PA hash failed on {}",
+                            v.id
+                        );
+                    }
+                }
             }
             _ => panic!("Unknown component: {}", v.component),
         }
     }
+
+    assert_eq!(
+        mmr_empty_checked, 1,
+        "Expected 1 empty MMR vector (MMR-000)"
+    );
+    assert_eq!(mmr_inclusion_checked, 7, "Expected 7 MMR inclusion vectors");
+    assert_eq!(
+        mmr_consistency_checked, 5,
+        "Expected 5 MMR consistency vectors"
+    );
+    assert_eq!(
+        mmr_negative_checked, 4,
+        "Expected 4 negative MMR tamper vectors"
+    );
 }

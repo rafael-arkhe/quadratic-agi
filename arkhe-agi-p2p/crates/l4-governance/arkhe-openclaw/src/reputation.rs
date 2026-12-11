@@ -50,6 +50,10 @@ impl AgentReputationTracker {
         }
     }
 
+    pub fn get(&self, agent_id: &str) -> Option<&AgentReputation> {
+        self.reputations.get(agent_id)
+    }
+
     pub fn get_or_register(&mut self, agent_id: &str) -> &mut AgentReputation {
         self.reputations
             .entry(agent_id.to_string())

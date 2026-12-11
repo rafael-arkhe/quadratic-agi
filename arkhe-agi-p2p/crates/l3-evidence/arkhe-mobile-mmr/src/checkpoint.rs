@@ -1,8 +1,15 @@
 use crate::mmr::LocalMmr;
 use arkhe_core::Digest32;
-use arkhe_crypto::{DistributedHybridSignature, MlDsa65KeyPair};
+use arkhe_crypto::{DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
+
+/// External trust root pinning allowed StrongBox ML-DSA-65 and TEE Ed25519 keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CheckpointTrustRoot {
+    pub trusted_strongbox_pqc_keys: Vec<MlDsa65PublicKey>,
+    pub trusted_tee_ed25519_keys: Vec<[u8; 32]>,
+}
 
 /// Checkpoint of the local MMR signed with distributed hybrid keys:
 /// - StrongBox handles ML-DSA-65 (Android 17 KeyMint)
@@ -25,7 +32,8 @@ impl SealedCheckpoint {
         ed_key: &SigningKey,
     ) -> Self {
         let bagged_peak_hash = mmr.compute_bagged_peak();
-        let payload = Self::signing_payload(checkpoint_seq, mmr.len(), &bagged_peak_hash, sealed_at);
+        let payload =
+            Self::signing_payload(checkpoint_seq, mmr.len(), &bagged_peak_hash, sealed_at);
         let distributed_sig = DistributedHybridSignature::sign(pqc_key, ed_key, &payload);
 
         Self {
@@ -52,7 +60,7 @@ impl SealedCheckpoint {
         data
     }
 
-    pub fn verify(&self) -> Result<(), CheckpointError> {
+    pub fn verify(&self, trust_root: &CheckpointTrustRoot) -> Result<(), CheckpointError> {
         let payload = Self::signing_payload(
             self.checkpoint_seq,
             self.total_leaves,
@@ -60,7 +68,11 @@ impl SealedCheckpoint {
             self.sealed_at,
         );
         self.distributed_sig
-            .verify(&payload)
+            .verify_against(
+                &payload,
+                &trust_root.trusted_strongbox_pqc_keys,
+                &trust_root.trusted_tee_ed25519_keys,
+            )
             .map_err(|e| CheckpointError::Crypto(e.to_string()))
     }
 }
@@ -86,10 +98,17 @@ mod tests {
         let ed_key = SigningKey::generate(&mut rng);
 
         let cp = SealedCheckpoint::create_and_seal(1, &mmr, 1770000000, &pqc_key, &ed_key);
-        assert!(cp.verify().is_ok());
+        let trust_root = CheckpointTrustRoot {
+            trusted_strongbox_pqc_keys: vec![pqc_key.public.clone()],
+            trusted_tee_ed25519_keys: vec![ed_key.verifying_key().to_bytes()],
+        };
+        assert!(cp.verify(&trust_root).is_ok());
+
+        // Untrusted / empty trust root fails closed
+        assert!(cp.verify(&CheckpointTrustRoot::default()).is_err());
 
         let mut tampered = cp.clone();
         tampered.checkpoint_seq = 2;
-        assert!(tampered.verify().is_err());
+        assert!(tampered.verify(&trust_root).is_err());
     }
 }

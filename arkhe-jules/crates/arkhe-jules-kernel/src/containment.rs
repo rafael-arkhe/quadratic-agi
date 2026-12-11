@@ -1,25 +1,118 @@
-use crate::evidence::{Evidence, EvidenceStore};
-use crate::policy::{Binding, EvidenceKindRequirement, PolicyEvaluator};
+use crate::evidence::{
+    approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
+    KeyVerificationError, TrustedKeyRegistry,
+};
+use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
 use arkhe_jules_core::{ContentHash, WorkIntent, WorkerExecutionRecord};
+use arkhe_jules_journal::{
+    FileJournal, InMemoryJournal, JournalEntry, JournalError, Status as JournalEntryStatus,
+};
+use std::collections::HashSet;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalStatus {
     New,
-    RetryIdempotent,
+    Pending,
+    Completed,
+    Failed,
+    ManualReconciliationRequired,
     Conflict,
 }
 
-#[derive(Debug, Clone)]
-pub struct JournalConfirmation {
-    pub operation_id: ContentHash,
-    pub parameters_digest: ContentHash,
-    pub status: JournalStatus,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalLookup {
+    Missing,
+    Admitted {
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        status: JournalStatus,
+    },
+    Conflict,
+    Error(String),
+}
+
+pub trait JournalStore: Send + Sync {
+    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup;
+}
+
+impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
+    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
+        (**self).lookup(operation_id)
+    }
+}
+
+fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> JournalLookup {
+    match result {
+        Err(err) => JournalLookup::Error(err.to_string()),
+        Ok(None) => JournalLookup::Missing,
+        Ok(Some(entry)) if entry.conflicted => JournalLookup::Conflict,
+        Ok(Some(entry)) => {
+            let status = match entry.status {
+                JournalEntryStatus::Pending => JournalStatus::New,
+                JournalEntryStatus::Completed => JournalStatus::Completed,
+                JournalEntryStatus::Failed => JournalStatus::Failed,
+                JournalEntryStatus::ManualReconciliationRequired => {
+                    JournalStatus::ManualReconciliationRequired
+                }
+            };
+            JournalLookup::Admitted {
+                operation_id: entry.operation_id,
+                parameters_digest: entry.parameters_digest,
+                status,
+            }
+        }
+    }
+}
+
+impl JournalStore for InMemoryJournal {
+    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
+        lookup_from_entry(self.get_entry(operation_id))
+    }
+}
+
+impl JournalStore for FileJournal {
+    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
+        lookup_from_entry(self.get_entry(operation_id))
+    }
+}
+
+/// Sealed permit returned exclusively by `ContainmentGate::authorize_dispatch`.
+/// Private fields prevent external callers from forging a dispatch permit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchPermit {
+    operation_id: ContentHash,
+    parameters_digest: ContentHash,
+    policy_digest: ContentHash,
+    pre_dispatch_evidence_refs: Vec<ContentHash>,
+}
+
+impl DispatchPermit {
+    pub fn operation_id(&self) -> ContentHash {
+        self.operation_id
+    }
+
+    pub fn parameters_digest(&self) -> ContentHash {
+        self.parameters_digest
+    }
+
+    pub fn policy_digest(&self) -> ContentHash {
+        self.policy_digest
+    }
+
+    pub fn evidence_refs(&self) -> &[ContentHash] {
+        &self.pre_dispatch_evidence_refs
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
-    Allow { evidence_refs: Vec<ContentHash>, policy_digest: ContentHash },
+    Permit(DispatchPermit),
+    Allow {
+        evidence_refs: Vec<ContentHash>,
+        policy_digest: ContentHash,
+    },
     Reject(ContainmentRejection),
 }
 
@@ -27,64 +120,205 @@ pub enum GateDecision {
 pub enum ContainmentRejection {
     #[error("policy evaluation failed: {0}")]
     Policy(String),
+    #[error("policy digest mismatch: expected {expected}, found {found}")]
+    PolicyDigestMismatch {
+        expected: ContentHash,
+        found: ContentHash,
+    },
+    #[error("policy returned empty required evidence — failing closed")]
+    EmptyRequiredEvidence,
     #[error("no WorkerExecutionRecord provided")]
     MissingWorkerExecutionRecord,
     #[error("evidence hash mismatch: required {required}, found {found}")]
-    EvidenceHashMismatch { required: ContentHash, found: ContentHash },
+    EvidenceHashMismatch {
+        required: ContentHash,
+        found: ContentHash,
+    },
     #[error("record hash invalid: declared {declared}, computed {computed}")]
-    RecordHashInvalid { declared: ContentHash, computed: ContentHash },
+    RecordHashInvalid {
+        declared: ContentHash,
+        computed: ContentHash,
+    },
     #[error("module '{module}' not in allowed set")]
     ModuleNotAllowed { module: String },
     #[error("operation {operation:?} not in allowed set")]
-    OperationNotAllowed { operation: arkhe_jules_core::CognitiveOperation },
+    OperationNotAllowed {
+        operation: arkhe_jules_core::CognitiveOperation,
+    },
     #[error("evidence {hash} not found in store")]
     MissingEvidence { hash: ContentHash },
     #[error("unsupported evidence kind — failing closed")]
     UnsupportedEvidenceKind,
+    #[error("journal entry missing for operation")]
+    JournalOperationMissing,
     #[error("journal conflict: same OperationId with different parameters")]
     JournalConflict,
     #[error("journal confirmation does not match intent (operation_id mismatch)")]
     JournalOperationIdMismatch,
     #[error("journal parameters_digest does not match intent")]
     JournalParametersMismatch,
-    #[error("intent binding missing: operation_id not in record inputs")]
+    #[error("journal entry is already in flight")]
+    JournalInFlight,
+    #[error("journal entry is already completed")]
+    JournalAlreadyCompleted,
+    #[error("journal entry has a prior failure")]
+    JournalPriorFailure,
+    #[error("journal entry requires manual reconciliation")]
+    JournalManualReconciliationRequired,
+    #[error("journal storage error: {0}")]
+    JournalError(String),
+    #[error("dispatch permit does not match intent or policy")]
+    InvalidDispatchPermit,
+    #[error("intent binding missing: operation_id not bound in evidence")]
     IntentBindingMissing,
     #[error("self-check failed")]
     SelfCheckFailed,
+    #[error("missing cryptographic signature")]
+    MissingSignature,
+    #[error("untrusted signer '{key_id}' not in key registry")]
+    UntrustedSigner { key_id: String },
+    #[error("invalid Ed25519 signature from signer '{key_id}'")]
+    InvalidSignature { key_id: String },
+    #[error("verification evidence reports verified=false")]
+    VerificationFailed,
+    #[error("insufficient unique verified approvals: required {required}, found {found}")]
+    InsufficientApprovals { required: usize, found: usize },
+}
+
+impl From<KeyVerificationError> for ContainmentRejection {
+    fn from(err: KeyVerificationError) -> Self {
+        match err {
+            KeyVerificationError::MissingSignature => ContainmentRejection::MissingSignature,
+            KeyVerificationError::UntrustedSigner { key_id } => {
+                ContainmentRejection::UntrustedSigner { key_id }
+            }
+            KeyVerificationError::InvalidSignature { key_id } => {
+                ContainmentRejection::InvalidSignature { key_id }
+            }
+        }
+    }
 }
 
 pub struct ContainmentGate {
     pub policy_digest: ContentHash,
     pub policy: Box<dyn PolicyEvaluator>,
-    pub evidence: Box<dyn EvidenceStore>,
+    pub evidence: Arc<dyn EvidenceStore>,
+    pub journal: Arc<dyn JournalStore>,
+    pub keys: TrustedKeyRegistry,
 }
 
 impl ContainmentGate {
-    pub fn authorize(
-        &self,
-        intent: &WorkIntent,
-        record: Option<&WorkerExecutionRecord>,
-        journal: &JournalConfirmation,
-    ) -> GateDecision {
-        match journal.status {
-            JournalStatus::Conflict => {
-                return GateDecision::Reject(ContainmentRejection::JournalConflict);
-            }
-            JournalStatus::New | JournalStatus::RetryIdempotent => {}
-        }
-        if journal.operation_id != intent.operation_id() {
-            return GateDecision::Reject(ContainmentRejection::JournalOperationIdMismatch);
-        }
-        if journal.parameters_digest != intent.parameters_digest() {
-            return GateDecision::Reject(ContainmentRejection::JournalParametersMismatch);
+    /// Phase 1: Pre-dispatch authorization.
+    /// Queries `JournalStore` directly, checks `policy_digest`, enforces non-empty pre-dispatch
+    /// evidence requirements with full Ed25519 signature and intent binding checks, and returns
+    /// a sealed `DispatchPermit` on success.
+    pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
+        if let Err(rejection) = self.verify_journal(intent) {
+            return GateDecision::Reject(rejection);
         }
 
-        let required = match self.policy.required_evidence(intent, &self.policy_digest) {
-            Ok(r) => r,
-            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
+        let evidence_refs = match self.verify_phase(intent, GatePhase::PreDispatch, None) {
+            Ok(refs) => refs,
+            Err(rejection) => return GateDecision::Reject(rejection),
         };
 
-        let mut evidence_refs = Vec::new();
+        GateDecision::Permit(DispatchPermit {
+            operation_id: intent.operation_id(),
+            parameters_digest: intent.parameters_digest(),
+            policy_digest: self.policy_digest,
+            pre_dispatch_evidence_refs: evidence_refs,
+        })
+    }
+
+    /// Phase 2: Post-execution commit verification.
+    /// Requires a sealed `DispatchPermit` matching `intent` and `policy_digest`, re-checks
+    /// `JournalStore`, evaluates `PostExecution` policy requirements, and cryptographically
+    /// verifies the `WorkerExecutionRecord` and any additional evidence before allowing commit.
+    pub fn verify_execution(
+        &self,
+        intent: &WorkIntent,
+        permit: &DispatchPermit,
+        record: Option<&WorkerExecutionRecord>,
+    ) -> GateDecision {
+        if permit.operation_id != intent.operation_id()
+            || permit.parameters_digest != intent.parameters_digest()
+            || permit.policy_digest != self.policy_digest
+        {
+            return GateDecision::Reject(ContainmentRejection::InvalidDispatchPermit);
+        }
+
+        if let Err(rejection) = self.verify_journal(intent) {
+            return GateDecision::Reject(rejection);
+        }
+
+        let post_refs = match self.verify_phase(intent, GatePhase::PostExecution, record) {
+            Ok(refs) => refs,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
+
+        let mut evidence_refs = permit.pre_dispatch_evidence_refs.clone();
+        evidence_refs.extend(post_refs);
+
+        GateDecision::Allow {
+            evidence_refs,
+            policy_digest: self.policy_digest,
+        }
+    }
+
+    fn verify_journal(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection> {
+        let op_id = intent.operation_id();
+        match self.journal.lookup(&op_id) {
+            JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
+            JournalLookup::Conflict => Err(ContainmentRejection::JournalConflict),
+            JournalLookup::Error(msg) => Err(ContainmentRejection::JournalError(msg)),
+            JournalLookup::Admitted { operation_id, parameters_digest, status } => {
+                match status {
+                    JournalStatus::New => {}
+                    JournalStatus::Pending => return Err(ContainmentRejection::JournalInFlight),
+                    JournalStatus::Completed => {
+                        return Err(ContainmentRejection::JournalAlreadyCompleted)
+                    }
+                    JournalStatus::Failed => return Err(ContainmentRejection::JournalPriorFailure),
+                    JournalStatus::ManualReconciliationRequired => {
+                        return Err(ContainmentRejection::JournalManualReconciliationRequired)
+                    }
+                    JournalStatus::Conflict => return Err(ContainmentRejection::JournalConflict),
+                }
+                if operation_id != op_id {
+                    return Err(ContainmentRejection::JournalOperationIdMismatch);
+                }
+                if parameters_digest != intent.parameters_digest() {
+                    return Err(ContainmentRejection::JournalParametersMismatch);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn verify_phase(
+        &self,
+        intent: &WorkIntent,
+        phase: GatePhase,
+        record: Option<&WorkerExecutionRecord>,
+    ) -> Result<Vec<ContentHash>, ContainmentRejection> {
+        let evaluator_digest = self.policy.policy_digest();
+        if evaluator_digest != self.policy_digest {
+            return Err(ContainmentRejection::PolicyDigestMismatch {
+                expected: self.policy_digest,
+                found: evaluator_digest,
+            });
+        }
+
+        let required = self
+            .policy
+            .required_evidence(intent, &self.policy_digest, phase)
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+
+        if required.is_empty() {
+            return Err(ContainmentRejection::EmptyRequiredEvidence);
+        }
+
+        let mut evidence_refs = Vec::with_capacity(required.len());
 
         for req in required {
             match req.evidence_kind {
@@ -93,128 +327,212 @@ impl ContainmentGate {
                     allowed_operations,
                     binding,
                 } => {
-                    let r = match record {
-                        Some(r) => r,
-                        None => {
-                            return GateDecision::Reject(
-                                ContainmentRejection::MissingWorkerExecutionRecord,
-                            )
-                        }
-                    };
+                    let r = record.ok_or(ContainmentRejection::MissingWorkerExecutionRecord)?;
 
-                    let computed = match r.compute_hash() {
-                        Ok(h) => h,
-                        Err(_) => {
-                            return GateDecision::Reject(ContainmentRejection::RecordHashInvalid {
+                    let computed =
+                        r.compute_hash()
+                            .map_err(|_| ContainmentRejection::RecordHashInvalid {
                                 declared: r.record_hash,
                                 computed: ContentHash::ZERO,
-                            })
-                        }
-                    };
+                            })?;
                     if computed != r.record_hash {
-                        return GateDecision::Reject(ContainmentRejection::RecordHashInvalid {
+                        return Err(ContainmentRejection::RecordHashInvalid {
                             declared: r.record_hash,
                             computed,
                         });
                     }
 
-                    if r.record_hash != req.evidence_hash {
-                        return GateDecision::Reject(ContainmentRejection::EvidenceHashMismatch {
-                            required: req.evidence_hash,
-                            found: r.record_hash,
-                        });
+                    if let Some(expected_hash) = req.evidence_hash {
+                        if r.record_hash != expected_hash {
+                            return Err(ContainmentRejection::EvidenceHashMismatch {
+                                required: expected_hash,
+                                found: r.record_hash,
+                            });
+                        }
                     }
 
-                    let stored = match self.evidence.get(&req.evidence_hash) {
-                        Some(Evidence::WorkerExecution(s)) => s.clone(),
-                        Some(_) => {
-                            return GateDecision::Reject(
-                                ContainmentRejection::UnsupportedEvidenceKind,
-                            )
-                        }
+                    let lookup_hash = req.evidence_hash.unwrap_or(r.record_hash);
+                    let stored = match self.evidence.get(&lookup_hash) {
+                        Some(Evidence::WorkerExecution(s)) => s,
+                        Some(_) => return Err(ContainmentRejection::UnsupportedEvidenceKind),
                         None => {
-                            return GateDecision::Reject(ContainmentRejection::MissingEvidence {
-                                hash: req.evidence_hash,
-                            })
+                            return Err(ContainmentRejection::MissingEvidence { hash: lookup_hash })
                         }
                     };
 
-                    if stored.record_hash != req.evidence_hash {
-                        return GateDecision::Reject(ContainmentRejection::EvidenceHashMismatch {
-                            required: req.evidence_hash,
+                    let stored_computed = stored.compute_hash().map_err(|_| {
+                        ContainmentRejection::RecordHashInvalid {
+                            declared: stored.record_hash,
+                            computed: ContentHash::ZERO,
+                        }
+                    })?;
+                    if stored_computed != stored.record_hash {
+                        return Err(ContainmentRejection::RecordHashInvalid {
+                            declared: stored.record_hash,
+                            computed: stored_computed,
+                        });
+                    }
+
+                    if stored.record_hash != lookup_hash || stored.record_hash != r.record_hash {
+                        return Err(ContainmentRejection::EvidenceHashMismatch {
+                            required: lookup_hash,
                             found: stored.record_hash,
                         });
                     }
 
+                    if stored.signature != r.signature {
+                        return Err(ContainmentRejection::InvalidSignature {
+                            key_id: stored.module_id.clone(),
+                        });
+                    }
+
+                    let sig_bytes = stored
+                        .signature
+                        .as_deref()
+                        .ok_or(ContainmentRejection::MissingSignature)?;
+                    self.keys.verify_strict(
+                        &stored.module_id,
+                        stored.record_hash.as_bytes(),
+                        sig_bytes,
+                    )?;
+
                     if stored.self_check != arkhe_jules_core::SelfCheckResult::Pass {
-                        return GateDecision::Reject(ContainmentRejection::SelfCheckFailed);
+                        return Err(ContainmentRejection::SelfCheckFailed);
                     }
 
                     match binding {
                         Binding::OperationId => {
                             if !stored.inputs.contains(&intent.operation_id()) {
-                                return GateDecision::Reject(
-                                    ContainmentRejection::IntentBindingMissing,
-                                );
+                                return Err(ContainmentRejection::IntentBindingMissing);
                             }
                         }
                         Binding::AnalysisRecord => {
-                            let required_analysis = match intent.analysis_record() {
-                                Some(h) => h,
-                                None => {
-                                    return GateDecision::Reject(
-                                        ContainmentRejection::IntentBindingMissing,
-                                    )
-                                }
-                            };
+                            let required_analysis = intent
+                                .analysis_record()
+                                .ok_or(ContainmentRejection::IntentBindingMissing)?;
                             if stored.record_hash != required_analysis {
-                                return GateDecision::Reject(
-                                    ContainmentRejection::IntentBindingMissing,
-                                );
+                                return Err(ContainmentRejection::IntentBindingMissing);
                             }
                         }
                     }
 
                     if !allowed_modules.iter().any(|m| m == &stored.module_id) {
-                        return GateDecision::Reject(ContainmentRejection::ModuleNotAllowed {
-                            module: stored.module_id.clone(),
+                        return Err(ContainmentRejection::ModuleNotAllowed {
+                            module: stored.module_id,
                         });
                     }
                     if !allowed_operations.contains(&stored.operation) {
-                        return GateDecision::Reject(ContainmentRejection::OperationNotAllowed {
+                        return Err(ContainmentRejection::OperationNotAllowed {
                             operation: stored.operation,
                         });
                     }
 
-                    evidence_refs.push(req.evidence_hash);
+                    evidence_refs.push(lookup_hash);
                 }
                 EvidenceKindRequirement::Verification => {
-                    match self.evidence.get(&req.evidence_hash) {
-                        Some(Evidence::Verification { verified: true, .. }) => {
-                            evidence_refs.push(req.evidence_hash);
+                    let req_hash = req.evidence_hash.ok_or_else(|| {
+                        ContainmentRejection::Policy(
+                            "evidence_hash required for Verification".into(),
+                        )
+                    })?;
+                    let (record_hash, operation_id, verified, signer_key_id, signature) = match self
+                        .evidence
+                        .get(&req_hash)
+                    {
+                        Some(Evidence::Verification {
+                            record_hash,
+                            operation_id,
+                            verified,
+                            signer_key_id,
+                            signature,
+                        }) => (
+                            record_hash,
+                            operation_id,
+                            verified,
+                            signer_key_id,
+                            signature,
+                        ),
+                        Some(_) => return Err(ContainmentRejection::UnsupportedEvidenceKind),
+                        None => {
+                            return Err(ContainmentRejection::MissingEvidence { hash: req_hash })
                         }
-                        _ => {
-                            return GateDecision::Reject(ContainmentRejection::MissingEvidence {
-                                hash: req.evidence_hash,
-                            })
-                        }
+                    };
+
+                    if record_hash != req_hash {
+                        return Err(ContainmentRejection::EvidenceHashMismatch {
+                            required: req_hash,
+                            found: record_hash,
+                        });
                     }
+                    if operation_id != intent.operation_id() {
+                        return Err(ContainmentRejection::IntentBindingMissing);
+                    }
+                    if !verified {
+                        return Err(ContainmentRejection::VerificationFailed);
+                    }
+
+                    let payload =
+                        verification_signing_payload(&record_hash, &operation_id, verified);
+                    self.keys
+                        .verify_strict(&signer_key_id, payload.as_bytes(), &signature)?;
+
+                    evidence_refs.push(req_hash);
                 }
                 EvidenceKindRequirement::Approval { min_signers } => {
-                    match self.evidence.get(&req.evidence_hash) {
-                        Some(Evidence::Approval { signers, .. }) if signers >= min_signers => {
-                            evidence_refs.push(req.evidence_hash);
-                        }
-                        _ => {
-                            return GateDecision::Reject(ContainmentRejection::MissingEvidence {
-                                hash: req.evidence_hash,
-                            })
-                        }
+                    if min_signers == 0 {
+                        return Err(ContainmentRejection::Policy(
+                            "min_signers must be at least 1".into(),
+                        ));
                     }
+                    let req_hash = req.evidence_hash.ok_or_else(|| {
+                        ContainmentRejection::Policy("evidence_hash required for Approval".into())
+                    })?;
+                    let (record_hash, operation_id, approvals) = match self.evidence.get(&req_hash)
+                    {
+                        Some(Evidence::Approval {
+                            record_hash,
+                            operation_id,
+                            approvals,
+                        }) => (record_hash, operation_id, approvals),
+                        Some(_) => return Err(ContainmentRejection::UnsupportedEvidenceKind),
+                        None => {
+                            return Err(ContainmentRejection::MissingEvidence { hash: req_hash })
+                        }
+                    };
+
+                    if record_hash != req_hash {
+                        return Err(ContainmentRejection::EvidenceHashMismatch {
+                            required: req_hash,
+                            found: record_hash,
+                        });
+                    }
+                    if operation_id != intent.operation_id() {
+                        return Err(ContainmentRejection::IntentBindingMissing);
+                    }
+                    if approvals.is_empty() {
+                        return Err(ContainmentRejection::MissingSignature);
+                    }
+
+                    let payload = approval_signing_payload(&record_hash, &operation_id);
+                    let mut verified_signers = HashSet::new();
+                    for att in &approvals {
+                        self.keys
+                            .verify_strict(&att.key_id, payload.as_bytes(), &att.signature)?;
+                        verified_signers.insert(att.key_id.as_str());
+                    }
+
+                    if verified_signers.len() < min_signers {
+                        return Err(ContainmentRejection::InsufficientApprovals {
+                            required: min_signers,
+                            found: verified_signers.len(),
+                        });
+                    }
+
+                    evidence_refs.push(req_hash);
                 }
             }
         }
 
-        GateDecision::Allow { evidence_refs, policy_digest: self.policy_digest }
+        Ok(evidence_refs)
     }
 }

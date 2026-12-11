@@ -14,6 +14,9 @@ arkhe-jules-worker = { workspace = true }
 arkhe-jules-journal = { workspace = true }
 arkhe-jules-wormgraph = { workspace = true }
 arkhe-jules-kernel = { workspace = true }
+arkhe-jules-router = { workspace = true }
+ed25519-dalek = { workspace = true }
+uuid = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }

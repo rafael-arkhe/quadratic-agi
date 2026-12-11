@@ -276,26 +276,16 @@ pub struct Expectation<'a> {
 }
 
 /// Signs a retrieval receipt using an ML-DSA-65 keypair under `CONTEXT`.
-pub fn sign(
-    receipt: &Receipt,
-    keypair: &MlDsa65KeyPair,
-) -> Vec<u8> {
+pub fn sign(receipt: &Receipt, keypair: &MlDsa65KeyPair) -> Vec<u8> {
     sign_under(CONTEXT, receipt, keypair)
 }
 
 /// Signs a delivery receipt using an ML-DSA-65 keypair under `DELIVERY_CONTEXT`.
-pub fn sign_delivery(
-    receipt: &Receipt,
-    keypair: &MlDsa65KeyPair,
-) -> Vec<u8> {
+pub fn sign_delivery(receipt: &Receipt, keypair: &MlDsa65KeyPair) -> Vec<u8> {
     sign_under(DELIVERY_CONTEXT, receipt, keypair)
 }
 
-fn sign_under(
-    context: &[u8],
-    receipt: &Receipt,
-    keypair: &MlDsa65KeyPair,
-) -> Vec<u8> {
+fn sign_under(context: &[u8], receipt: &Receipt, keypair: &MlDsa65KeyPair) -> Vec<u8> {
     let payload = receipt.payload();
     let mut msg_with_context = Vec::with_capacity(context.len() + payload.len());
     msg_with_context.extend_from_slice(context);
@@ -335,14 +325,23 @@ fn verify_under(
     public_key: &MlDsa65PublicKey,
     expect: &Expectation<'_>,
 ) -> Result<Receipt, Error> {
-    if signed.len() < PAYLOAD_LEN {
+    if signed.len() != SIGNED_LEN {
         return Err(Error::Length);
     }
-    let payload: &[u8; PAYLOAD_LEN] = signed[..PAYLOAD_LEN].try_into().map_err(|_| Error::Length)?;
+    if public_key.key_bytes.len() != PUBLIC_KEY_LEN {
+        return Err(Error::PublicKey);
+    }
+    let payload: &[u8; PAYLOAD_LEN] = signed[..PAYLOAD_LEN]
+        .try_into()
+        .map_err(|_| Error::Length)?;
     let receipt = Receipt::decode_payload(payload)?;
 
+    if public_key.key_bytes.len() != PUBLIC_KEY_LEN {
+        return Err(Error::PublicKey);
+    }
+
     let sig_bytes = &signed[PAYLOAD_LEN..];
-    if sig_bytes.is_empty() {
+    if sig_bytes.len() != SIGNATURE_LEN {
         return Err(Error::Signature);
     }
     let signature = MlDsa65Signature {

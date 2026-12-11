@@ -1,23 +1,135 @@
 use arkhe_jules_core::{ContentHash, WorkerExecutionRecord};
+use ed25519_dalek::{Signature, VerifyingKey};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerAttestation {
+    pub key_id: String,
+    pub signature: Vec<u8>,
+}
 
 #[derive(Debug, Clone)]
 pub enum Evidence {
     WorkerExecution(WorkerExecutionRecord),
-    Verification { record_hash: ContentHash, verified: bool },
-    Approval { record_hash: ContentHash, signers: usize },
+    Verification {
+        record_hash: ContentHash,
+        operation_id: ContentHash,
+        verified: bool,
+        signer_key_id: String,
+        signature: Vec<u8>,
+    },
+    Approval {
+        record_hash: ContentHash,
+        operation_id: ContentHash,
+        approvals: Vec<SignerAttestation>,
+    },
+}
+
+/// Canonical domain-separated signing payload for `Evidence::Verification`.
+pub fn verification_signing_payload(
+    record_hash: &ContentHash,
+    operation_id: &ContentHash,
+    verified: bool,
+) -> ContentHash {
+    let verified_byte = [u8::from(verified)];
+    ContentHash::domain(
+        "ARKHE/JULES/VERIFICATION/v1",
+        &[
+            record_hash.as_bytes(),
+            operation_id.as_bytes(),
+            &verified_byte,
+        ],
+    )
+}
+
+/// Canonical domain-separated signing payload for `Evidence::Approval`.
+pub fn approval_signing_payload(
+    record_hash: &ContentHash,
+    operation_id: &ContentHash,
+) -> ContentHash {
+    ContentHash::domain(
+        "ARKHE/JULES/APPROVAL/SIG/v1",
+        &[record_hash.as_bytes(), operation_id.as_bytes()],
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyVerificationError {
+    MissingSignature,
+    UntrustedSigner { key_id: String },
+    InvalidSignature { key_id: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrustedKeyRegistry {
+    keys: HashMap<String, VerifyingKey>,
+}
+
+impl TrustedKeyRegistry {
+    pub fn new() -> Self {
+        Self {
+            keys: HashMap::new(),
+        }
+    }
+
+    pub fn register(&mut self, key_id: impl Into<String>, verifying_key: VerifyingKey) {
+        self.keys.insert(key_id.into(), verifying_key);
+    }
+
+    pub fn get(&self, key_id: &str) -> Option<&VerifyingKey> {
+        self.keys.get(key_id)
+    }
+
+    pub fn verify_strict(
+        &self,
+        key_id: &str,
+        message: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<(), KeyVerificationError> {
+        if signature_bytes.is_empty() {
+            return Err(KeyVerificationError::MissingSignature);
+        }
+        let verifying_key =
+            self.keys
+                .get(key_id)
+                .ok_or_else(|| KeyVerificationError::UntrustedSigner {
+                    key_id: key_id.to_string(),
+                })?;
+        let sig_array: [u8; 64] =
+            signature_bytes
+                .try_into()
+                .map_err(|_| KeyVerificationError::InvalidSignature {
+                    key_id: key_id.to_string(),
+                })?;
+        let signature = Signature::from_bytes(&sig_array);
+        verifying_key
+            .verify_strict(message, &signature)
+            .map_err(|_| KeyVerificationError::InvalidSignature {
+                key_id: key_id.to_string(),
+            })
+    }
 }
 
 pub trait EvidenceStore: Send + Sync {
     fn get(&self, hash: &ContentHash) -> Option<Evidence>;
 }
 
+impl<T: EvidenceStore + ?Sized> EvidenceStore for Arc<T> {
+    fn get(&self, hash: &ContentHash) -> Option<Evidence> {
+        (**self).get(hash)
+    }
+}
+
 pub struct InMemoryEvidenceStore {
-    inner: std::sync::Mutex<std::collections::HashMap<ContentHash, Evidence>>,
+    inner: std::sync::Mutex<HashMap<ContentHash, Evidence>>,
 }
 
 impl InMemoryEvidenceStore {
     pub fn new() -> Self {
-        Self { inner: std::sync::Mutex::new(std::collections::HashMap::new()) }
+        Self {
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn insert(&self, hash: ContentHash, ev: Evidence) {
@@ -26,7 +138,9 @@ impl InMemoryEvidenceStore {
 }
 
 impl Default for InMemoryEvidenceStore {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EvidenceStore for InMemoryEvidenceStore {

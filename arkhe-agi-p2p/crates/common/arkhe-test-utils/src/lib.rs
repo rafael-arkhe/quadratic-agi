@@ -17,8 +17,10 @@ impl TestDeviceIdentity {
         let mut rng = OsRng;
         let ed_key = SigningKey::generate(&mut rng);
         let pqc_key = MlDsa65KeyPair::generate();
-        let attestation_blob = format!("TITAN-M2-ATTESTATION-BOOT-RECORD-FOR-{}", device_id).into_bytes();
-        let app_measurement = hash_blake3(format!("APK-SHA256-MEASUREMENT-FOR-{}", device_id).as_bytes());
+        let attestation_blob =
+            format!("TITAN-M2-ATTESTATION-BOOT-RECORD-FOR-{}", device_id).into_bytes();
+        let app_measurement =
+            hash_blake3(format!("APK-SHA256-MEASUREMENT-FOR-{}", device_id).as_bytes());
 
         Self {
             device_id: device_id.to_string(),

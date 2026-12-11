@@ -1,0 +1,21 @@
+[package]
+name = "arkhe-mmr"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Shared no_std normative AKG-MMR-v2 Merkle Mountain Range implementation with O(log N) inclusion, consistency proofs, and WASM verifier"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["std"]
+std = ["blake3/std", "serde/std", "hex/std"]
+wasm = ["std", "dep:wasm-bindgen", "dep:serde_json"]
+
+[dependencies]
+blake3 = { version = "1", default-features = false }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }

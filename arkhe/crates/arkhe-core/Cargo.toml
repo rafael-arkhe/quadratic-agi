@@ -6,9 +6,12 @@ edition.workspace = true
 [dependencies]
 arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 blake3 = "1.8.7"
+ed25519-dalek.workspace = true
+fips204.workspace = true
+hex.workspace = true
+rand.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 serde_derive = "1.0.229"
 serde_json = "1.0.154"
 
 [dev-dependencies]
-hex.workspace = true

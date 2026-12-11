@@ -1,4 +1,19 @@
-from .contract import Attestation, GateDecision
+from .contract import (
+    Attestation,
+    GateDecision,
+    canonicalize_rfc0002_object,
+    evaluate_rfc0002_conformance,
+    generate_ed25519_keypair,
+    generate_mldsa65_keypair,
+)
 from .evaluator import evaluate
 
-__all__ = ["Attestation", "GateDecision", "evaluate"]
+__all__ = [
+    "Attestation",
+    "GateDecision",
+    "canonicalize_rfc0002_object",
+    "evaluate",
+    "evaluate_rfc0002_conformance",
+    "generate_ed25519_keypair",
+    "generate_mldsa65_keypair",
+]

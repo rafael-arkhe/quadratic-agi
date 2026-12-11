@@ -1,6 +1,6 @@
-use crate::receipt::AfirReceipt;
+use crate::receipt::{AfirReceipt, AFIR_RECEIPT_VERSION};
 use arkhe_core::Digest32;
-use arkhe_crypto::MlDsa65KeyPair;
+use arkhe_crypto::{MlDsa65KeyPair, MlDsa65PublicKey};
 
 pub struct AfirSigner {
     keypair: MlDsa65KeyPair,
@@ -9,6 +9,10 @@ pub struct AfirSigner {
 impl AfirSigner {
     pub fn new(keypair: MlDsa65KeyPair) -> Self {
         Self { keypair }
+    }
+
+    pub fn public_key(&self) -> &MlDsa65PublicKey {
+        &self.keypair.public
     }
 
     pub fn issue_receipt(
@@ -31,7 +35,7 @@ impl AfirSigner {
         let signature = self.keypair.sign(&payload);
 
         AfirReceipt {
-            version: 1,
+            version: AFIR_RECEIPT_VERSION,
             session_id: session_id.to_string(),
             sequence_number,
             model_weights_cid: model_weights_cid.to_string(),

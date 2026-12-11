@@ -1,6 +1,12 @@
 use arkhe_jules_core::{ContentHash, WorkIntent};
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatePhase {
+    PreDispatch,
+    PostExecution,
+}
+
 #[derive(Debug, Clone)]
 pub enum EvidenceKindRequirement {
     WorkerExecution {
@@ -9,7 +15,9 @@ pub enum EvidenceKindRequirement {
         binding: Binding,
     },
     Verification,
-    Approval { min_signers: usize },
+    Approval {
+        min_signers: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -25,7 +33,11 @@ pub enum Binding {
 #[derive(Debug, Clone)]
 pub struct RequiredEvidence {
     pub evidence_kind: EvidenceKindRequirement,
-    pub evidence_hash: ContentHash,
+    /// Exact required evidence hash when deterministically known from the intent and policy.
+    /// Required (`Some`) for `Approval`, `Verification`, and pinned `WorkerExecution`.
+    /// May be `None` for dynamic post-execution `WorkerExecution` records verified via
+    /// canonical `compute_hash()`, store lookup, signature, and intent binding.
+    pub evidence_hash: Option<ContentHash>,
 }
 
 #[derive(Debug, Error)]
@@ -37,9 +49,12 @@ pub enum PolicyError {
 }
 
 pub trait PolicyEvaluator: Send + Sync {
+    fn policy_digest(&self) -> ContentHash;
+
     fn required_evidence(
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
+        phase: GatePhase,
     ) -> Result<Vec<RequiredEvidence>, PolicyError>;
 }

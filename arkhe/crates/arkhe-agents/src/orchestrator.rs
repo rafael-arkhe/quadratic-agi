@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arkhe_wormgraph::{
     spawn_ephemeral_isolated_client, EvidentialError, EvidentialLogClient, FailClosedErrorClient,
@@ -15,9 +14,22 @@ pub struct Budget {
 }
 
 impl Budget {
-    pub fn has_for(&self, _tool: Tool) -> bool {
-        // Dummy implementation for now
-        true
+    /// Fail-closed: retorna `true` apenas se houver orçamento global (> 0)
+    /// e orçamento explícito (> 0) alocado para `tool`.
+    pub fn has_for(&self, tool: Tool) -> bool {
+        self.has_remaining(tool, Duration::ZERO, Duration::ZERO)
+    }
+
+    /// Verifica se ainda existe orçamento disponível para `tool` dado o tempo
+    /// total já consumido e o tempo já consumido pela ferramenta.
+    pub fn has_remaining(&self, tool: Tool, total_spent: Duration, tool_spent: Duration) -> bool {
+        if self.max_wall_time.is_zero() || total_spent >= self.max_wall_time {
+            return false;
+        }
+        let Some(tool_limit) = self.per_archetype.get(&tool) else {
+            return false;
+        };
+        !tool_limit.is_zero() && tool_spent < *tool_limit
     }
 }
 
@@ -86,13 +98,24 @@ impl AgentOrchestrator {
         let mut sorted = fresh_agents;
         sorted.sort_by_key(|a| std::cmp::Reverse(a.severity()));
 
-        // 3. Execution with budget
+        // 3. Execution with real wall-time and per-tool budget accounting
         let mut verdicts = Vec::new();
+        let mut total_spent = Duration::ZERO;
+        let mut spent_per_tool: HashMap<Tool, Duration> = HashMap::new();
+
         for agent in sorted {
-            if !self.budget.has_for(agent.primary_tool()) {
+            let tool = agent.primary_tool();
+            let tool_spent = spent_per_tool.get(&tool).copied().unwrap_or(Duration::ZERO);
+            if !self.budget.has_remaining(tool, total_spent, tool_spent) {
                 continue;
             }
-            verdicts.push(agent.evaluate(ctx));
+            let started = Instant::now();
+            let verdict = agent.evaluate(ctx);
+            let elapsed = started.elapsed();
+            total_spent = total_spent.saturating_add(elapsed);
+            let entry = spent_per_tool.entry(tool).or_insert(Duration::ZERO);
+            *entry = entry.saturating_add(elapsed);
+            verdicts.push(verdict);
         }
 
         // 4. Composition M7
@@ -118,5 +141,44 @@ impl AgentOrchestrator {
 
     pub fn run(&self, ctx: &AgentContext, now: u64) -> Result<OrchestratorReport, EvidentialError> {
         self.try_run(ctx, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_has_for_enforces_wall_time_and_per_tool_limits() {
+        let mut per_archetype = HashMap::new();
+        per_archetype.insert(Tool::Foundry, Duration::from_secs(5));
+        per_archetype.insert(Tool::Echidna, Duration::ZERO);
+
+        let budget = Budget {
+            max_wall_time: Duration::from_secs(10),
+            per_archetype,
+        };
+
+        assert!(budget.has_for(Tool::Foundry));
+        assert!(!budget.has_for(Tool::Echidna));
+        assert!(!budget.has_for(Tool::Halmos));
+
+        assert!(!budget.has_remaining(Tool::Foundry, Duration::from_secs(10), Duration::ZERO));
+        assert!(!budget.has_remaining(
+            Tool::Foundry,
+            Duration::from_secs(1),
+            Duration::from_secs(5)
+        ));
+        assert!(budget.has_remaining(
+            Tool::Foundry,
+            Duration::from_secs(1),
+            Duration::from_secs(4)
+        ));
+
+        let zero_wall = Budget {
+            max_wall_time: Duration::ZERO,
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(5))]),
+        };
+        assert!(!zero_wall.has_for(Tool::Foundry));
     }
 }

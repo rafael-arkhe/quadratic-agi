@@ -1,53 +1,199 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-# Checks if jq is installed
-if ! command -v jq &> /dev/null; then
-    echo "jq could not be found. Please install it to verify T0.json."
+HASHES_ONLY=0
+
+usage() {
+    cat <<'EOF'
+Usage: verify_t0.sh [--hashes-only] [-h|--help]
+
+Verifies the Arkhe T0 manifest (T0.json):
+  1. Validates T0.json schema, non-empty artifacts, and >= 1 normative: true entry.
+  2. Verifies SHA-256 digests of all listed artifacts (safe for paths with spaces).
+  3. Unless --hashes-only is passed, verifies signatures.sigstore_bundle with
+     cosign verify-blob and signatures.git_commit with git verify-commit.
+
+Options:
+  --hashes-only   Verify manifest schema and file SHA-256 hashes only (skips
+                  cosign and git commit signature verification with a warning).
+  -h, --help      Show this help message and exit.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --hashes-only)
+            HASHES_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "❌ Unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+# Check required hash/JSON tools
+if ! command -v jq >/dev/null 2>&1; then
+    echo "❌ jq could not be found. Please install jq to verify T0.json." >&2
+    exit 1
+fi
+
+if ! command -v sha256sum >/dev/null 2>&1; then
+    echo "❌ sha256sum could not be found. Please install coreutils to verify T0.json." >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK_DIR="${T0_DIR:-$SCRIPT_DIR}"
+cd "$WORK_DIR"
+
+if [ ! -f "T0.json" ]; then
+    echo "❌ T0.json not found in $WORK_DIR." >&2
+    exit 1
+fi
+
+echo "Validating T0.json manifest schema..."
+
+# Fail closed on invalid JSON, empty artifacts, invalid artifact entries,
+# zero normative: true entries, or missing signatures metadata.
+if ! jq -e '
+    type == "object" and
+    (.artifacts | type == "array" and length > 0) and
+    ([.artifacts[] | (
+        type == "object" and
+        (.path | type == "string" and length > 0) and
+        (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
+        (.normative | type == "boolean")
+    )] | all) and
+    ([.artifacts[] | select(.normative == true)] | length > 0) and
+    (.signatures | type == "object") and
+    (.signatures.git_commit | type == "string" and length > 0) and
+    (.signatures.sigstore_bundle | type == "string" and length > 0)
+' T0.json >/dev/null 2>&1; then
+    echo "❌ Invalid T0.json manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, and signatures metadata." >&2
     exit 1
 fi
 
 echo "Verifying T0.json file hashes..."
 
-cd "$(dirname "$0")"
-
-if [ ! -f "T0.json" ]; then
-    echo "T0.json not found."
-    exit 1
-fi
-
-# Read artifacts from T0.json and check hashes
 FAILED=0
-while read -r path expected_sha256; do
-    # Skip if file does not exist (this is an error)
+CHECKED=0
+while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
+    CHECKED=$((CHECKED + 1))
+
     if [ ! -f "$path" ]; then
-        echo "❌ File missing: $path"
+        echo "❌ File missing: $path" >&2
         FAILED=1
         continue
     fi
 
-    # Calculate actual hash (lowercase hex)
-    ACTUAL_HASH=$(sha256sum "$path" | awk '{print $1}')
+    ACTUAL_HASH="$(sha256sum -- "$path" | awk '{print $1}')"
 
     if [ "$ACTUAL_HASH" = "$expected_sha256" ]; then
         echo "✅ OK: $path"
     else
-        echo "❌ Hash mismatch for $path"
-        echo "   Expected: $expected_sha256"
-        echo "   Actual:   $ACTUAL_HASH"
+        echo "❌ Hash mismatch for $path" >&2
+        echo "   Expected: $expected_sha256" >&2
+        echo "   Actual:   $ACTUAL_HASH" >&2
         FAILED=1
     fi
-done < <(jq -r '.artifacts[] | "\(.path) \(.sha256)"' T0.json)
+done < <(jq -j '.artifacts[] | .path, "\u0000", .sha256, "\u0000"' T0.json)
 
-if [ $FAILED -ne 0 ]; then
-    echo "Verification FAILED."
+if [ "$CHECKED" -eq 0 ]; then
+    echo "❌ No artifacts were verified from T0.json." >&2
     exit 1
-else
-    echo "All file hashes verify successfully."
 fi
 
-# Optional: Output instructions for cosign and git verification
+if [ "$FAILED" -ne 0 ]; then
+    echo "❌ File hash verification FAILED." >&2
+    exit 1
+fi
+
+echo "✅ All $CHECKED file hashes verified successfully."
+
+if [ "$HASHES_ONLY" -eq 1 ]; then
+    echo "⚠️  WARNING: --hashes-only specified; skipping cosign bundle and git commit signature verification." >&2
+    exit 0
+fi
+
 echo ""
-echo "To complete verification, you must also run:"
-echo "  cosign verify-blob --bundle T0.json.bundle T0.json"
-echo "  git verify-commit HEAD (or the specific T0 tag)"
+echo "Verifying T0.json cryptographic signatures..."
+
+GIT_COMMIT="$(jq -er '.signatures.git_commit' T0.json)"
+SIGSTORE_BUNDLE="$(jq -er '.signatures.sigstore_bundle' T0.json)"
+COSIGN_PUBLIC_KEY="$(jq -r '.signatures.cosign_public_key // empty' T0.json)"
+CERT_IDENTITY="$(jq -r '.signatures.certificate_identity // empty' T0.json)"
+CERT_OIDC_ISSUER="$(jq -r '.signatures.certificate_oidc_issuer // empty' T0.json)"
+GIT_ALLOWED_SIGNERS="$(jq -r '.signatures.git_allowed_signers // empty' T0.json)"
+
+# Reject PENDING or malformed commit SHAs
+if [ "$GIT_COMMIT" = "PENDING" ] || [[ ! "$GIT_COMMIT" =~ ^[0-9a-f]{40,64}$ ]]; then
+    echo "❌ Invalid or pending signatures.git_commit: '$GIT_COMMIT' (must be a full lowercase hex commit SHA)." >&2
+    exit 1
+fi
+
+# Require sigstore bundle file on disk
+if [ ! -s "$SIGSTORE_BUNDLE" ]; then
+    echo "❌ Missing or empty Sigstore bundle: $SIGSTORE_BUNDLE" >&2
+    exit 1
+fi
+
+# Verify Cosign blob signature
+if ! command -v cosign >/dev/null 2>&1; then
+    echo "❌ cosign could not be found. Install cosign to verify $SIGSTORE_BUNDLE, or pass --hashes-only for offline hash-only checks." >&2
+    exit 1
+fi
+
+if [ -n "$COSIGN_PUBLIC_KEY" ]; then
+    if [ ! -s "$COSIGN_PUBLIC_KEY" ]; then
+        echo "❌ Missing or empty cosign public key: $COSIGN_PUBLIC_KEY" >&2
+        exit 1
+    fi
+    if jq -e '.rekorBundle != null' "$SIGSTORE_BUNDLE" >/dev/null 2>&1; then
+        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" T0.json
+    else
+        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" --offline --insecure-ignore-tlog T0.json
+    fi
+elif [ -n "$CERT_IDENTITY" ] && [ -n "$CERT_OIDC_ISSUER" ]; then
+    cosign verify-blob \
+        --bundle "$SIGSTORE_BUNDLE" \
+        --certificate-identity "$CERT_IDENTITY" \
+        --certificate-oidc-issuer "$CERT_OIDC_ISSUER" \
+        T0.json
+else
+    echo "❌ T0.json must specify either signatures.cosign_public_key or both signatures.certificate_identity and signatures.certificate_oidc_issuer." >&2
+    exit 1
+fi
+
+echo "✅ Cosign bundle verified: $SIGSTORE_BUNDLE"
+
+# Verify Git commit signature
+if ! command -v git >/dev/null 2>&1; then
+    echo "❌ git could not be found. Install git to verify signatures.git_commit, or pass --hashes-only for offline hash-only checks." >&2
+    exit 1
+fi
+
+if ! git cat-file -e "${GIT_COMMIT}^{commit}" 2>/dev/null; then
+    echo "❌ Commit $GIT_COMMIT not found in local git history. Use a full clone (fetch-depth: 0) before verifying." >&2
+    exit 1
+fi
+
+if [ -n "$GIT_ALLOWED_SIGNERS" ]; then
+    if [ ! -s "$GIT_ALLOWED_SIGNERS" ]; then
+        echo "❌ Missing or empty git allowed signers file: $GIT_ALLOWED_SIGNERS" >&2
+        exit 1
+    fi
+    ALLOWED_SIGNERS_ABS="$(cd "$(dirname "$GIT_ALLOWED_SIGNERS")" && pwd)/$(basename "$GIT_ALLOWED_SIGNERS")"
+    git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=${ALLOWED_SIGNERS_ABS}" verify-commit "$GIT_COMMIT"
+else
+    git verify-commit "$GIT_COMMIT"
+fi
+
+echo "✅ Git commit signature verified: $GIT_COMMIT"
+echo "✅ T0 verification PASSED."

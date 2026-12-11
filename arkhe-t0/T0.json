@@ -3,13 +3,12 @@
   "t0_date": "2026-10-31T00:00:00Z",
   "scope": {
     "normative": [
-      "specs/",
-      "criteria/",
-      "method/"
+      "../spec/",
+      "../arkhe/docs/MATURITY-CRITERIA.md"
     ],
     "descriptive": [
-      "CHANGELOG.md",
-      "golden_vectors/"
+      "README.md",
+      "non-claims.md"
     ],
     "excluded": [
       "implementations/",
@@ -31,6 +30,27 @@
       "tau": "LEMMA",
       "normative": false,
       "note": "lista do que T0 não afirma"
+    },
+    {
+      "path": "../spec/arkhe-file-extensions-v1.md",
+      "sha256": "81de56bc219492dc76403a7d0ef2999122ac88b4b58558829b370b23e58f8381",
+      "tau": "LEMMA",
+      "normative": true,
+      "note": "especificação normativa de extensões e formatos Arkhe (AKG-EXT-v1)"
+    },
+    {
+      "path": "../spec/mmr-profile-v1.md",
+      "sha256": "726cbbc3fcc83f119e4da52510622ffa2d5511d232100c8db200eb37388f6f8a",
+      "tau": "THEOREM",
+      "normative": true,
+      "note": "perfil normativo Arkhe MMR v1 (AKG-MMR-v1)"
+    },
+    {
+      "path": "../arkhe/docs/MATURITY-CRITERIA.md",
+      "sha256": "538cf4deded0e8a755a4f51e215772b8ee0111cde4942c36abbc4703c61472f5",
+      "tau": "LEMMA",
+      "normative": true,
+      "note": "critérios normativos de classificação de maturidade τ"
     }
   ],
   "claims": [
@@ -62,8 +82,10 @@
     "refuted_versions_included": true
   },
   "signatures": {
-    "git_commit": "PENDING",
-    "sigstore_bundle": "T0.json.bundle"
+    "git_commit": "9a951b9c732fc9b5054b894a1c2c121efbd6ec42",
+    "git_allowed_signers": "allowed_signers",
+    "sigstore_bundle": "T0.json.bundle",
+    "cosign_public_key": "cosign.pub"
   },
   "amendment_policy": {
     "t0_immutable": true,
