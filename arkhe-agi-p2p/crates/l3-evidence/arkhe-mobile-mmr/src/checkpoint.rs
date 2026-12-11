@@ -79,7 +79,7 @@ impl SealedCheckpoint {
 
 #[derive(thiserror::Error, Debug)]
 pub enum CheckpointError {
-    #[error("Checkpoint cryptographic verification error: {0}")]
+    #[error("Erro na verificação criptográfica do checkpoint: {0}")]
     Crypto(String),
 }
 

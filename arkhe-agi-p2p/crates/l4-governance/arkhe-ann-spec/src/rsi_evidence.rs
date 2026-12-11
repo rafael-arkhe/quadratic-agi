@@ -11,43 +11,43 @@ pub const METRIC_SCALE: f64 = 1_000_000.0;
 
 #[derive(Error, Debug, PartialEq, Eq)]
 pub enum RsiEvidenceError {
-    #[error("unsupported schema version: expected {expected}, got {actual}")]
+    #[error("versão de esquema não suportada: esperado {expected}, obtido {actual}")]
     UnsupportedSchemaVersion { expected: String, actual: String },
-    #[error("invalid quasi_periodic_modulus: must be > 0")]
+    #[error("quasi_periodic_modulus inválido: deve ser > 0")]
     InvalidModulus,
-    #[error("evidence bundle contains no step records")]
+    #[error("o pacote de evidências não contém registros de passo")]
     EmptySteps,
-    #[error("canonical serialization error: {0}")]
+    #[error("erro de serialização canônica: {0}")]
     Serialization(String),
-    #[error("invalid hex digest for {field}: {reason}")]
+    #[error("resumo hexadecimal inválido para {field}: {reason}")]
     InvalidDigest { field: &'static str, reason: String },
-    #[error("step {step} has invalid step_index: expected {expected}, got {actual}")]
+    #[error("o passo {step} tem step_index inválido: esperado {expected}, obtido {actual}")]
     StepIndexMismatch {
         step: u64,
         expected: u64,
         actual: u64,
     },
-    #[error("step {step} metric_delta_hash mismatch")]
+    #[error("divergência de metric_delta_hash no passo {step}")]
     MetricDeltaHashMismatch { step: u64 },
-    #[error("step {step} delta_digest mismatch")]
+    #[error("divergência de delta_digest no passo {step}")]
     DeltaDigestMismatch { step: u64 },
-    #[error("step {step} previous_accumulator_hash mismatch")]
+    #[error("divergência de previous_accumulator_hash no passo {step}")]
     PreviousAccumulatorHashMismatch { step: u64 },
-    #[error("step {step} winding_index mismatch: expected {expected}, got {actual}")]
+    #[error("divergência de winding_index no passo {step}: esperado {expected}, obtido {actual}")]
     WindingIndexMismatch {
         step: u64,
         expected: u64,
         actual: u64,
     },
-    #[error("step {step} accumulator_hash mismatch")]
+    #[error("divergência de accumulator_hash no passo {step}")]
     AccumulatorHashMismatch { step: u64 },
-    #[error("step {step} state transition verification failed")]
+    #[error("falha na verificação de transição de estado no passo {step}")]
     StateTransitionVerificationFailed { step: u64 },
-    #[error("bundle final_accumulator_hash mismatch")]
+    #[error("divergência de final_accumulator_hash no pacote")]
     FinalAccumulatorHashMismatch,
-    #[error("invalid nostr_event kind: expected 39000, got {0}")]
+    #[error("tipo de nostr_event inválido: esperado 39000, obtido {0}")]
     InvalidNostrKind(u64),
-    #[error("unsigned or schema-invalid nostr telemetry: {0}")]
+    #[error("telemetria nostr não assinada ou inválida segundo o esquema: {0}")]
     UnsignedOrUnboundTelemetry(String),
 }
 

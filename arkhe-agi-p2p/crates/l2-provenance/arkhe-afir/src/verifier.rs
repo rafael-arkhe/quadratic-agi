@@ -52,15 +52,15 @@ impl AfirVerifier {
 
 #[derive(thiserror::Error, Debug)]
 pub enum VerificationError {
-    #[error("Unsupported AFiR version: {0}")]
+    #[error("Versão AFiR não suportada: {0}")]
     UnsupportedVersion(u8),
-    #[error("AFiR receipt nonce must not be all zeros")]
+    #[error("O nonce do recibo AFiR não pode ser composto apenas por zeros")]
     ZeroNonce,
-    #[error("Invalid ML-DSA-65 signature on AFiR receipt")]
+    #[error("Assinatura ML-DSA-65 inválida no recibo AFiR")]
     InvalidSignature,
-    #[error("AFiR receipt signer key is not in trusted keys")]
+    #[error("A chave signatária do recibo AFiR não está nas chaves confiáveis")]
     UntrustedSigner,
-    #[error("Invalid AFiR receipt payload framing: {0}")]
+    #[error("Enquadramento de payload inválido no recibo AFiR: {0}")]
     InvalidPayload(#[from] ReceiptError),
 }
 

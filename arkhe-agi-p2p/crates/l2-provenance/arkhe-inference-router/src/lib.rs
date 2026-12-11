@@ -46,20 +46,20 @@ pub struct RoutedInferenceEnvelope {
 /// Fail-closed errors returned when proof verification or binding checks fail.
 #[derive(Debug, Error)]
 pub enum RoutingError {
-    #[error("AFiR receipt verification failed: {0}")]
+    #[error("Falha na verificação do recibo AFiR: {0}")]
     AfirVerification(#[from] AfirVerificationError),
 
-    #[error("AFiR receipt binding mismatch on `{field}`: expected {expected}, got {actual}")]
+    #[error("Divergência de vínculo no recibo AFiR em `{field}`: esperado {expected}, recebido {actual}")]
     AfirBindingMismatch {
         field: &'static str,
         expected: String,
         actual: String,
     },
 
-    #[error("TEE quote verification failed: {0}")]
+    #[error("Falha na verificação da cotação TEE: {0}")]
     TeeVerification(#[from] TeeVerificationError),
 
-    #[error("ZKML proof verification failed: {0}")]
+    #[error("Falha na verificação da prova ZKML: {0}")]
     ZkmlVerification(#[from] ZkmlError),
 }
 

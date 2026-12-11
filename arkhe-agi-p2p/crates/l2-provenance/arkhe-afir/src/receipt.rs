@@ -8,9 +8,9 @@ pub const AFIR_RECEIPT_VERSION: u8 = 2;
 /// Errors returned while constructing or framing an [`AfirReceipt`].
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ReceiptError {
-    #[error("AFiR receipt nonce must not be all zeros")]
+    #[error("O nonce do recibo AFiR não pode ser composto apenas por zeros")]
     ZeroNonce,
-    #[error("AFiR receipt field `{field}` exceeds maximum u32 length")]
+    #[error("O campo `{field}` do recibo AFiR excede o comprimento máximo u32")]
     FieldTooLong { field: &'static str },
 }
 

@@ -7,11 +7,11 @@ pub const MOBILE_WER_VERSION: u8 = 2;
 
 #[derive(thiserror::Error, Debug)]
 pub enum WerError {
-    #[error("Unsupported MobileWER version: {0}")]
+    #[error("Versão MobileWER não suportada: {0}")]
     UnsupportedVersion(u8),
-    #[error("Failed to canonically encode MobileAction: {0}")]
+    #[error("Falha ao codificar MobileAction de forma canônica: {0}")]
     CanonicalEncoding(String),
-    #[error("Field length exceeds u32::MAX")]
+    #[error("Comprimento do campo excede u32::MAX")]
     LengthOverflow,
 }
 

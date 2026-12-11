@@ -49,27 +49,27 @@ fn finalize_root(leaf_count: u64, merkle_root: &Digest32) -> Digest32 {
 /// Typed errors returned when validating an [`InferenceChain`] or its Merkle inclusion proofs.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InferenceChainError {
-    #[error("inference chain is empty")]
+    #[error("a cadeia de inferência está vazia")]
     EmptyChain,
 
-    #[error("non-sequential step index: expected {expected}, got {actual}")]
+    #[error("índice de passo não sequencial: esperado {expected}, obtido {actual}")]
     StepIndexMismatch { expected: u64, actual: u64 },
 
-    #[error("step {step_index} hash mismatch: expected {expected}, got {actual}")]
+    #[error("divergência de hash no passo {step_index}: esperado {expected}, obtido {actual}")]
     StepHashMismatch {
         step_index: u64,
         expected: Digest32,
         actual: Digest32,
     },
 
-    #[error("Merkle root mismatch: expected {expected}, got {actual}")]
+    #[error("divergência na raiz Merkle: esperado {expected}, obtido {actual}")]
     RootMismatch {
         expected: Digest32,
         actual: Digest32,
     },
 
     #[error(
-        "step continuity broken at step {step_index}: previous output {previous_output} != current input {current_input}"
+        "continuidade quebrada no passo {step_index}: saída anterior {previous_output} != entrada atual {current_input}"
     )]
     ContinuityBroken {
         step_index: u64,
@@ -77,10 +77,10 @@ pub enum InferenceChainError {
         current_input: Digest32,
     },
 
-    #[error("step index {step_index} is out of bounds for chain of length {chain_len}")]
+    #[error("índice de passo {step_index} fora dos limites para cadeia de tamanho {chain_len}")]
     StepIndexOutOfBounds { step_index: u64, chain_len: u64 },
 
-    #[error("invalid Merkle inclusion proof: {reason}")]
+    #[error("prova de inclusão Merkle inválida: {reason}")]
     InvalidProof { reason: String },
 }
 
