@@ -244,7 +244,7 @@ impl SemanticInferenceRouter {
     }
 
     pub fn chain_len(&self) -> usize {
-        self.chain.steps.len()
+        self.chain.len()
     }
 }
 
