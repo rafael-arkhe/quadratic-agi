@@ -29,6 +29,7 @@ authors = ["Arkhe Project Contributors"]
 license = "Apache-2.0"
 
 [workspace.dependencies]
+arkhe-mmr = { path = "../crates/arkhe-mmr" }
 arkhe-core = { path = "crates/common/arkhe-core" }
 arkhe-crypto = { path = "crates/common/arkhe-crypto" }
 arkhe-test-utils = { path = "crates/common/arkhe-test-utils" }

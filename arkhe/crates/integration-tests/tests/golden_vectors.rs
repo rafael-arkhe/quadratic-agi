@@ -25,7 +25,24 @@ pub trait ArkheVerifier {
     fn blake3_hash(&self, data: &[u8]) -> String;
     fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String;
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>);
+    fn verify_mmr_proof(
+        &self,
+        leaf_hex: &str,
+        leaf_index: usize,
+        total_leaves: usize,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool;
     fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String;
+}
+
+fn decode_hex_32(hex_str: &str) -> [u8; 32] {
+    let bytes = hex::decode(hex_str).expect("valid hex");
+    assert_eq!(bytes.len(), 32, "expected 32-byte hex digest");
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    arr
 }
 
 struct NativeVerifier;
@@ -315,4 +332,9 @@ fn run_golden_vectors() {
             _ => panic!("Unknown component: {}", v.component),
         }
     }
+
+    assert_eq!(
+        mmr_vectors_checked, 5,
+        "Expected 5 MMR golden vectors (MMR-001..MMR-007)"
+    );
 }

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-mmr.workspace = true
 arkhe-core.workspace = true
 arkhe-crypto.workspace = true
 arkhe-mobile-wer.workspace = true
