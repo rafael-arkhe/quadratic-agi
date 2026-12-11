@@ -115,7 +115,10 @@ mod tests {
         let tests = vec![passing_test()];
         let record = sample_record(&tests);
         let router = ReviewRouter::new(ReviewPolicy::default());
-        assert_eq!(router.decide(&record, &tests), ReviewDecision::ReviewRequired);
+        assert_eq!(
+            router.decide(&record, &tests),
+            ReviewDecision::ReviewRequired
+        );
     }
 
     #[test]
@@ -137,7 +140,10 @@ mod tests {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
-        assert_eq!(router.decide(&record, &tests), ReviewDecision::ReviewRequired);
+        assert_eq!(
+            router.decide(&record, &tests),
+            ReviewDecision::ReviewRequired
+        );
     }
 
     #[test]
@@ -157,7 +163,10 @@ mod tests {
             max_failed_tests_for_review: 1,
             reject_on_any_failure: true,
         });
-        assert_eq!(router.decide(&record, &tests), ReviewDecision::ReviewRequired);
+        assert_eq!(
+            router.decide(&record, &tests),
+            ReviewDecision::ReviewRequired
+        );
     }
 
     #[test]
@@ -169,7 +178,10 @@ mod tests {
             max_failed_tests_for_review: 0,
             reject_on_any_failure: false,
         });
-        assert_eq!(router.decide(&record, &tests), ReviewDecision::ReviewRequired);
+        assert_eq!(
+            router.decide(&record, &tests),
+            ReviewDecision::ReviewRequired
+        );
     }
 
     #[test]
@@ -194,14 +206,23 @@ mod tests {
 
         let mut empty_session = sample_record(&tests);
         empty_session.session_id.clear();
-        assert_eq!(router.decide(&empty_session, &tests), ReviewDecision::AutoReject);
+        assert_eq!(
+            router.decide(&empty_session, &tests),
+            ReviewDecision::AutoReject
+        );
 
         let mut zero_record_hash = sample_record(&tests);
         zero_record_hash.record_hash = ContentHash::ZERO;
-        assert_eq!(router.decide(&zero_record_hash, &tests), ReviewDecision::AutoReject);
+        assert_eq!(
+            router.decide(&zero_record_hash, &tests),
+            ReviewDecision::AutoReject
+        );
 
         let mut zero_diff = sample_record(&tests);
         zero_diff.diff_digest = ContentHash::ZERO;
-        assert_eq!(router.decide(&zero_diff, &tests), ReviewDecision::AutoReject);
+        assert_eq!(
+            router.decide(&zero_diff, &tests),
+            ReviewDecision::AutoReject
+        );
     }
 }

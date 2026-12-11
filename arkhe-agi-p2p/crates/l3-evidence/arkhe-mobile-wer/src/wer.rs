@@ -96,7 +96,9 @@ mod tests {
 
         // Evidence refs length prefix changes hash when refs added
         let mut with_ref = wer;
-        with_ref.evidence_refs.push(arkhe_core::hash_blake3(b"ref1"));
+        with_ref
+            .evidence_refs
+            .push(arkhe_core::hash_blake3(b"ref1"));
         assert_ne!(h1, with_ref.compute_hash().unwrap());
     }
 }

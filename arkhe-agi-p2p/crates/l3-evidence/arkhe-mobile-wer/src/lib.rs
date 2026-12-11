@@ -1,7 +1,7 @@
-pub mod wer;
 pub mod action;
 pub mod attestation;
+pub mod wer;
 
-pub use wer::{MobileWER, WerError, MOBILE_WER_VERSION};
 pub use action::MobileAction;
-pub use attestation::{TitanM2AttestationBinding, AttestationData};
+pub use attestation::{AttestationData, TitanM2AttestationBinding};
+pub use wer::{MobileWER, WerError, MOBILE_WER_VERSION};

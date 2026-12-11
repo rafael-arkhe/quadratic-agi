@@ -99,7 +99,10 @@ mod tests {
             "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe"
         );
         let proof = m.generate_proof(2).unwrap();
-        assert_eq!(proof.directions, vec!["right", "left", "bag_peak_1", "bag_peak_2"]);
+        assert_eq!(
+            proof.directions,
+            vec!["right", "left", "bag_peak_1", "bag_peak_2"]
+        );
         let mut leaf2 = [0u8; 32];
         leaf2[31] = 3;
         assert!(Mmr::verify_proof(&ContentHash(leaf2), &proof, &m.root()));
