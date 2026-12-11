@@ -47,7 +47,7 @@ pub struct AutonomyLimits<P: Policy> {
 
 impl<P: Policy> AutonomyLimits<P> {
     pub fn permits(&self, action: &Action) -> bool {
-        !(self.policy.is_consequential(&action.operation) && !self.allow_consequential)
+        !self.policy.is_consequential(&action.operation) || self.allow_consequential
     }
 }
 
@@ -55,7 +55,7 @@ impl Default for AutonomyLimits<DefaultPolicy> {
     fn default() -> Self {
         Self {
             policy: DefaultPolicy,
-            allow_consequential: true,
+            allow_consequential: false,
         }
     }
 }

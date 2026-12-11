@@ -152,6 +152,7 @@ name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "ed25519-dalek",
  "rand",
  "serde",
  "serde_json",

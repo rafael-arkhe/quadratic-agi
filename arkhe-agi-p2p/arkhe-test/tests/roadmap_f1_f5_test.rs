@@ -2,8 +2,12 @@ use arkhe_mobile_mmr::{LocalMmr, SealedCheckpoint};
 use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle};
 use arkhe_mobile_wer::{MobileAction, MobileWER, MOBILE_WER_VERSION};
 use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher};
-use arkhe_openclaw::{BftConsensusSimulator, BftRoundState, BftVote};
+use arkhe_openclaw::{
+    BftConsensusSimulator, BftError, BftRoundState, BftVote, SelfImprovementProposal,
+};
 use arkhe_test_utils::TestDeviceIdentity;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// =========================================================================
@@ -183,34 +187,165 @@ fn test_roadmap_f4_offline_bundle_detects_history_rewrite() {
     );
 }
 
+fn make_f5_validator_swarm(
+    count: usize,
+) -> (HashMap<String, VerifyingKey>, Vec<(String, SigningKey)>) {
+    let mut registry = HashMap::with_capacity(count);
+    let mut keys = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&(i as u64 + 100).to_le_bytes());
+        let signing_key = SigningKey::from_bytes(&seed);
+        let voter_id = if i < 14 {
+            format!("honest_node_{}", i)
+        } else {
+            format!("byzantine_node_{}", i)
+        };
+        registry.insert(voter_id.clone(), signing_key.verifying_key());
+        keys.push((voter_id, signing_key));
+    }
+    (registry, keys)
+}
+
 /// F5 Criterion: 20-node BFT network with 20% byzantine nodes reaches consensus.
 #[test]
 fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
-    let mut bft = BftConsensusSimulator::new(20, 4);
+    let (registry, keys) = make_f5_validator_swarm(20);
+    let mut bft = BftConsensusSimulator::new(registry, 4).unwrap();
     let proposal_hash = arkhe_core::hash_blake3(b"protocol_update_v1_0");
 
-    for i in 0..14 {
-        bft.cast_vote(BftVote {
-            voter_id: format!("honest_node_{}", i),
-            proposal_id: proposal_hash,
-            approve: true,
-            round: 1,
-        });
+    for (voter_id, signing_key) in &keys[0..14] {
+        let vote =
+            BftVote::new_signed(voter_id.clone(), proposal_hash, true, 1, signing_key).unwrap();
+        bft.cast_vote(vote).unwrap();
     }
 
-    for i in 14..18 {
-        bft.cast_vote(BftVote {
-            voter_id: format!("byzantine_node_{}", i),
-            proposal_id: proposal_hash,
-            approve: false,
-            round: 1,
-        });
+    for (voter_id, signing_key) in &keys[14..18] {
+        let vote =
+            BftVote::new_signed(voter_id.clone(), proposal_hash, false, 1, signing_key).unwrap();
+        bft.cast_vote(vote).unwrap();
     }
 
-    let verdict = bft.evaluate_proposal(&proposal_hash);
+    let verdict = bft.evaluate_proposal(&proposal_hash, 1);
     assert_eq!(
         verdict,
         BftRoundState::FinalizedCommit,
         "Roadmap F5 FALSIFIED: 20-node BFT failed to reach commit with 20% byzantine nodes"
     );
+}
+
+/// F5 Adversarial: Single Byzantine node cannot subvert quorum via ballot stuffing,
+/// forged/unsigned/unregistered votes, cross-round replays, equivocation, or invalid configs.
+#[test]
+fn test_roadmap_f5_bft_adversarial_hardening() {
+    let (registry, keys) = make_f5_validator_swarm(20);
+    let mut bft = BftConsensusSimulator::new(registry, 4).unwrap();
+    let proposal_hash = arkhe_core::hash_blake3(b"adversarial_protocol_update");
+
+    // 1. Ballot stuffing: 14 identical signed votes from one validator count as 1 vote
+    let (attacker_id, attacker_key) = &keys[14];
+    let stuffed_vote =
+        BftVote::new_signed(attacker_id.clone(), proposal_hash, true, 1, attacker_key).unwrap();
+    for _ in 0..14 {
+        bft.cast_vote(stuffed_vote.clone()).unwrap();
+    }
+    assert_eq!(
+        bft.evaluate_proposal(&proposal_hash, 1),
+        BftRoundState::InProgress,
+        "Ballot stuffing must not finalize quorum"
+    );
+
+    // 2. Forgery, unsigned, and unregistered votes are rejected
+    let unsigned_vote = BftVote {
+        voter_id: attacker_id.clone(),
+        proposal_id: proposal_hash,
+        approve: true,
+        round: 1,
+        signature: Vec::new(),
+    };
+    assert_eq!(bft.cast_vote(unsigned_vote), Err(BftError::UnsignedVote));
+
+    let mut forged_vote =
+        BftVote::new_signed(keys[0].0.clone(), proposal_hash, true, 1, &keys[0].1).unwrap();
+    forged_vote.signature[0] ^= 0x01;
+    assert_eq!(
+        bft.cast_vote(forged_vote),
+        Err(BftError::InvalidSignature {
+            voter_id: keys[0].0.clone()
+        })
+    );
+
+    let rogue_key = SigningKey::from_bytes(&[77u8; 32]);
+    let unregistered_vote =
+        BftVote::new_signed("unregistered_peer".into(), proposal_hash, true, 1, &rogue_key)
+            .unwrap();
+    assert_eq!(
+        bft.cast_vote(unregistered_vote),
+        Err(BftError::UnregisteredVoter("unregistered_peer".into()))
+    );
+
+    // 3. Equivocation disqualifies the validator and slashes reputation
+    let conflicting_vote =
+        BftVote::new_signed(attacker_id.clone(), proposal_hash, false, 1, attacker_key).unwrap();
+    assert_eq!(
+        bft.cast_vote(conflicting_vote),
+        Err(BftError::EquivocationDetected {
+            voter_id: attacker_id.clone(),
+            proposal_id: proposal_hash,
+            round: 1,
+        })
+    );
+    let rep = bft
+        .reputation_tracker()
+        .get(attacker_id)
+        .expect("Equivocator should have a reputation record");
+    assert_eq!(rep.disputed_inferences, 1);
+    assert!(rep.reputation_score < 1.0);
+
+    // 4. Cross-round replay isolation: 14 honest votes in round 1 do not finalize round 2
+    for (voter_id, signing_key) in &keys[0..14] {
+        let vote =
+            BftVote::new_signed(voter_id.clone(), proposal_hash, true, 1, signing_key).unwrap();
+        bft.cast_vote(vote).unwrap();
+    }
+    assert_eq!(
+        bft.evaluate_proposal(&proposal_hash, 1),
+        BftRoundState::FinalizedCommit
+    );
+    assert_eq!(
+        bft.evaluate_proposal(&proposal_hash, 2),
+        BftRoundState::InProgress
+    );
+
+    // 5. Fail-closed zero-node and unsafe Byzantine configurations
+    assert_eq!(
+        BftConsensusSimulator::new(HashMap::new(), 0).err(),
+        Some(BftError::ZeroValidators)
+    );
+    let (unsafe_registry, _) = make_f5_validator_swarm(20);
+    assert_eq!(
+        BftConsensusSimulator::new(unsafe_registry, 7).err(),
+        Some(BftError::ByzantineThresholdExceeded {
+            byzantine_nodes: 7,
+            total_nodes: 20,
+        })
+    );
+
+    // 6. Proposal hash boundary-shift collision resistance
+    let verdict_hash = arkhe_core::hash_blake3(b"eval_verdict");
+    let p1 = SelfImprovementProposal::new(
+        "agent-a".into(),
+        "bc".into(),
+        "bafk2-weights".into(),
+        verdict_hash,
+        1770000000,
+    );
+    let p2 = SelfImprovementProposal::new(
+        "agent-ab".into(),
+        "c".into(),
+        "bafk2-weights".into(),
+        verdict_hash,
+        1770000000,
+    );
+    assert_ne!(p1.proposal_id, p2.proposal_id);
 }

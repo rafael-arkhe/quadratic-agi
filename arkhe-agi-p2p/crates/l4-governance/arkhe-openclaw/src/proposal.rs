@@ -19,6 +19,17 @@ pub enum ProposalVerdict {
     RequiresHumanQuorum,
 }
 
+const PROPOSAL_HASH_DOMAIN: &str = "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v1";
+
+#[derive(Serialize)]
+struct ProposalHashPayload<'a> {
+    proposer_id: &'a str,
+    description: &'a str,
+    new_weights_cid: &'a str,
+    eval_verdict_hash: &'a Digest32,
+    submitted_at: u64,
+}
+
 impl SelfImprovementProposal {
     pub fn new(
         proposer_id: String,
@@ -27,13 +38,16 @@ impl SelfImprovementProposal {
         eval_verdict_hash: Digest32,
         submitted_at: u64,
     ) -> Self {
-        let mut data = Vec::new();
-        data.extend_from_slice(proposer_id.as_bytes());
-        data.extend_from_slice(description.as_bytes());
-        data.extend_from_slice(new_weights_cid.as_bytes());
-        data.extend_from_slice(eval_verdict_hash.as_bytes());
-        data.extend_from_slice(&submitted_at.to_be_bytes());
-        let proposal_id = arkhe_core::hash_blake3(&data);
+        let payload = ProposalHashPayload {
+            proposer_id: &proposer_id,
+            description: &description,
+            new_weights_cid: &new_weights_cid,
+            eval_verdict_hash: &eval_verdict_hash,
+            submitted_at,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .expect("canonical CBOR serialization of proposal fields cannot fail");
+        let proposal_id = arkhe_core::hash_domain(PROPOSAL_HASH_DOMAIN, &encoded);
 
         Self {
             proposal_id,
@@ -60,5 +74,57 @@ mod tests {
             1770000000,
         );
         assert_ne!(prop.proposal_id, Digest32::ZERO);
+    }
+
+    #[test]
+    fn test_proposal_hash_resists_boundary_shifts() {
+        let verdict = arkhe_core::hash_blake3(b"verdict");
+
+        let prop_a = SelfImprovementProposal::new(
+            "agent-a".into(),
+            "bc".into(),
+            "cid-1".into(),
+            verdict,
+            1770000000,
+        );
+        let prop_b = SelfImprovementProposal::new(
+            "agent-ab".into(),
+            "c".into(),
+            "cid-1".into(),
+            verdict,
+            1770000000,
+        );
+        assert_ne!(
+            prop_a.proposal_id, prop_b.proposal_id,
+            "Shifted proposer_id/description boundaries must produce distinct proposal_ids"
+        );
+
+        let prop_c = SelfImprovementProposal::new(
+            "agent-a".into(),
+            "desc-x".into(),
+            "yz".into(),
+            verdict,
+            1770000000,
+        );
+        let prop_d = SelfImprovementProposal::new(
+            "agent-a".into(),
+            "desc-xy".into(),
+            "z".into(),
+            verdict,
+            1770000000,
+        );
+        assert_ne!(
+            prop_c.proposal_id, prop_d.proposal_id,
+            "Shifted description/new_weights_cid boundaries must produce distinct proposal_ids"
+        );
+
+        let prop_a_repeat = SelfImprovementProposal::new(
+            "agent-a".into(),
+            "bc".into(),
+            "cid-1".into(),
+            verdict,
+            1770000000,
+        );
+        assert_eq!(prop_a.proposal_id, prop_a_repeat.proposal_id);
     }
 }
