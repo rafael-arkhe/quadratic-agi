@@ -45,27 +45,27 @@ pub const CREDENTIAL_KEYS: [&str; 4] = ["token", "apikey", "api_key", "access_to
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("signed receipt must be {SIGNED_LEN} bytes")]
+    #[error("o recibo assinado deve ter {SIGNED_LEN} bytes")]
     Length,
-    #[error("unsupported receipt version")]
+    #[error("versão de recibo não suportada")]
     Version,
-    #[error("unsupported receipt profile")]
+    #[error("perfil de recibo não suportado")]
     Profile,
-    #[error("http_status is outside 100..=599")]
+    #[error("http_status está fora do intervalo 100..=599")]
     Status,
-    #[error("session_nonce must not be all zero")]
+    #[error("session_nonce não pode ser todo composto por zeros")]
     Nonce,
-    #[error("invalid ML-DSA-65 public key")]
+    #[error("chave pública ML-DSA-65 inválida")]
     PublicKey,
-    #[error("invalid ML-DSA-65 signature")]
+    #[error("assinatura ML-DSA-65 inválida")]
     Signature,
-    #[error("request carries a credential in its query")]
+    #[error("a requisição contém credencial nos parâmetros de consulta")]
     Credential,
-    #[error("request is not in canonical form")]
+    #[error("a requisição não está em forma canônica")]
     RequestForm,
-    #[error("blinding salt is missing or all zero")]
+    #[error("sal de ofuscação ausente ou composto apenas por zeros")]
     Salt,
-    #[error("receipt does not match host expectation: {0}")]
+    #[error("o recibo não corresponde à expectativa do host: {0}")]
     Mismatch(&'static str),
 }
 

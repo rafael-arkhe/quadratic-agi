@@ -63,9 +63,9 @@ pub struct StreamingSettlement {
 
 #[derive(thiserror::Error, Debug)]
 pub enum ChannelError {
-    #[error("Channel is closed")]
+    #[error("O canal está fechado")]
     ChannelClosed,
-    #[error("Insufficient funds in channel")]
+    #[error("Saldo insuficiente no canal")]
     InsufficientFunds,
 }
 
