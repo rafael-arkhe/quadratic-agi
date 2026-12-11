@@ -49,6 +49,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mmr"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+]
+
+[[package]]
 name = "arkhe-verify"
 version = "0.1.0"
 dependencies = [
@@ -62,7 +71,8 @@ dependencies = [
 name = "arkhe-wormgraph"
 version = "0.1.0"
 dependencies = [
- "sha2",
+ "arkhe-mmr",
+ "blake3",
 ]
 
 [[package]]
@@ -273,6 +283,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-crypto",
  "arkhe-governance",
+ "arkhe-mmr",
  "arkhe-verify",
  "arkhe-wormgraph",
  "ed25519-dalek",

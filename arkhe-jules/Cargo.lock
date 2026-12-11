@@ -163,7 +163,17 @@ name = "arkhe-jules-wormgraph"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
+ "arkhe-mmr",
+ "hex",
+]
+
+[[package]]
+name = "arkhe-mmr"
+version = "0.1.0"
+dependencies = [
  "blake3",
+ "hex",
+ "serde",
 ]
 
 [[package]]

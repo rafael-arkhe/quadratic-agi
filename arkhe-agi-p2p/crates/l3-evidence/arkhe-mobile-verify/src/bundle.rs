@@ -37,8 +37,10 @@ impl OfflineBundleVerifier {
         let wer_hash = bundle.wer.compute_hash();
 
         // 1. Verify MMR inclusion against checkpoint bagged peak
-        let mmr_inclusion_valid = LocalMmr::verify_inclusion(&wer_hash, &bundle.mmr_proof)
-            && bundle.mmr_proof.bagged_peak_hash == bundle.sealed_checkpoint.bagged_peak_hash;
+        let mmr_inclusion_valid = bundle.mmr_proof.profile == arkhe_mobile_mmr::PROFILE_ID
+            && LocalMmr::verify_inclusion(&wer_hash, &bundle.mmr_proof)
+            && bundle.mmr_proof.bagged_peak_hash == bundle.sealed_checkpoint.bagged_peak_hash
+            && bundle.mmr_proof.total_leaves == bundle.sealed_checkpoint.total_leaves;
 
         // 2. Verify checkpoint signature (StrongBox ML-DSA + TEE Ed25519)
         let checkpoint_signature_valid = bundle.sealed_checkpoint.verify().is_ok();

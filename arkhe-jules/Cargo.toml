@@ -13,6 +13,7 @@ members = [
 ]
 
 [workspace.dependencies]
+arkhe-mmr = { path = "../crates/arkhe-mmr" }
 arkhe-jules-core = { path = "crates/arkhe-jules-core" }
 arkhe-jules-client = { path = "crates/arkhe-jules-client" }
 arkhe-jules-worker = { path = "crates/arkhe-jules-worker" }

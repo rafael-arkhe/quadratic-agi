@@ -5,12 +5,15 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "build:wasm": "cargo build --manifest-path ../../../crates/arkhe-mmr/Cargo.toml --target wasm32-unknown-unknown --features wasm --release && wasm-bindgen --target nodejs --out-dir wasm ../../../crates/arkhe-mmr/target/wasm32-unknown-unknown/release/arkhe_mmr.wasm",
+    "test": "node --test test/verify-mmr.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^0.6.0"
   },
   "devDependencies": {
+    "@types/node": "^20.11.0",
     "typescript": "^5.4.0"
   }
 }

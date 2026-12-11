@@ -1,10 +1,10 @@
-//! Grafo de auditoria causal append-only.
+//! Grafo de auditoria causal append-only sobre `AKG-MMR-v1` (`arkhe-mmr`).
 //!
 //! LIMITAÇÃO: sem assinatura nem âncora externa, quem tem escrita
 //! pode reescrever a cadeia inteira. Deteção de reescrita requer
 //! âncora externa (log de transparência).
 
-use sha2::{Digest, Sha256};
+pub use arkhe_mmr::{InclusionProof, Mmr, MmrError, PROFILE_ID};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {
@@ -16,13 +16,18 @@ pub struct AuditNode {
 
 pub struct WormGraph {
     nodes: Vec<AuditNode>,
+    mmr: Mmr,
 }
 
 impl WormGraph {
     pub fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            mmr: Mmr::new(),
+        }
     }
 
+    /// Appends a causal audit record and inserts its `BLAKE3` `record_hash` into the `AKG-MMR-v1` MMR.
     pub fn append(&mut self, payload: Vec<u8>, timestamp: u64) -> [u8; 32] {
         let parent = self.nodes.last().map(|n| n.record_hash);
         let record_hash = Self::compute_hash(parent, &payload, timestamp);
@@ -32,11 +37,44 @@ impl WormGraph {
             payload,
             timestamp,
         });
+        self.mmr.append(record_hash);
         record_hash
+    }
+
+    /// Appends a raw 32-byte leaf directly to the underlying `AKG-MMR-v1` MMR and returns the new root.
+    pub fn append_leaf(&mut self, leaf: [u8; 32]) -> [u8; 32] {
+        self.mmr.append(leaf);
+        self.mmr.root()
+    }
+
+    /// Returns the current `AKG-MMR-v1` bagged root hash.
+    pub fn root(&self) -> [u8; 32] {
+        self.mmr.root()
+    }
+
+    /// Returns the number of leaves committed in the MMR.
+    pub fn len(&self) -> usize {
+        self.mmr.len()
+    }
+
+    /// Returns `true` if no leaves have been committed.
+    pub fn is_empty(&self) -> bool {
+        self.mmr.is_empty()
+    }
+
+    /// Generates an O(log N) `AKG-MMR-v1` inclusion proof for `leaf_index`.
+    pub fn generate_proof(&self, leaf_index: usize) -> Result<InclusionProof, MmrError> {
+        self.mmr.generate_proof(leaf_index)
+    }
+
+    /// Verifies an `AKG-MMR-v1` inclusion proof for `leaf` against `expected_root`.
+    pub fn verify_proof(leaf: &[u8; 32], proof: &InclusionProof, expected_root: &[u8; 32]) -> bool {
+        arkhe_mmr::verify_inclusion_proof(leaf, proof, expected_root)
     }
 
     pub fn verify_chain(&self) -> bool {
         let mut expected_parent: Option<[u8; 32]> = None;
+        let mut rebuilt = Mmr::new();
         for node in &self.nodes {
             if node.parent_hash != expected_parent {
                 return false;
@@ -45,21 +83,22 @@ impl WormGraph {
             if computed != node.record_hash {
                 return false;
             }
+            rebuilt.append(node.record_hash);
             expected_parent = Some(node.record_hash);
         }
-        true
+        rebuilt.root() == self.mmr.root()
     }
 
     fn compute_hash(parent: Option<[u8; 32]>, payload: &[u8], timestamp: u64) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update([u8::from(parent.is_some())]);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&[u8::from(parent.is_some())]);
         if let Some(p) = parent {
-            hasher.update(p);
+            hasher.update(&p);
         }
-        hasher.update((payload.len() as u64).to_le_bytes());
+        hasher.update(&(payload.len() as u64).to_le_bytes());
         hasher.update(payload);
-        hasher.update(timestamp.to_le_bytes());
-        hasher.finalize().into()
+        hasher.update(&timestamp.to_le_bytes());
+        *hasher.finalize().as_bytes()
     }
 
     #[cfg(test)]
@@ -81,9 +120,15 @@ mod tests {
     #[test]
     fn valid_chain_passes() {
         let mut g = WormGraph::new();
-        g.append(b"a".to_vec(), 1);
-        g.append(b"b".to_vec(), 2);
+        let h0 = g.append(b"a".to_vec(), 1);
+        let h1 = g.append(b"b".to_vec(), 2);
         assert!(g.verify_chain());
+
+        let root = g.root();
+        let p0 = g.generate_proof(0).unwrap();
+        let p1 = g.generate_proof(1).unwrap();
+        assert!(WormGraph::verify_proof(&h0, &p0, &root));
+        assert!(WormGraph::verify_proof(&h1, &p1, &root));
     }
 
     #[test]
@@ -101,5 +146,22 @@ mod tests {
         g.append(b"a".to_vec(), 1);
         g.nodes_mut()[0].record_hash[0] ^= 0xFF;
         assert!(!g.verify_chain());
+    }
+
+    #[test]
+    fn direct_leaves_match_arkhe_mmr_root() {
+        let mut g = WormGraph::new();
+        let mut core = Mmr::new();
+        for i in 1u8..=7 {
+            let mut leaf = [0u8; 32];
+            leaf[31] = i;
+            g.append_leaf(leaf);
+            core.append(leaf);
+        }
+        assert_eq!(g.root(), core.root());
+        let proof = g.generate_proof(2).unwrap();
+        let mut target = [0u8; 32];
+        target[31] = 3;
+        assert!(WormGraph::verify_proof(&target, &proof, &core.root()));
     }
 }

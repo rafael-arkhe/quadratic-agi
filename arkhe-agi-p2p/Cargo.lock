@@ -83,11 +83,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mmr"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+]
+
+[[package]]
 name = "arkhe-mobile-mmr"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
+ "arkhe-mmr",
  "arkhe-mobile-wer",
  "ed25519-dalek",
  "rand",
