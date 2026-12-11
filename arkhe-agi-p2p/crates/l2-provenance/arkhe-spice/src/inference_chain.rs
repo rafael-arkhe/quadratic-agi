@@ -44,12 +44,34 @@ impl InferenceChain {
         self.compute_root()
     }
 
+    /// Computes the candidate Merkle root that would result from appending
+    /// `(input_digest, output_digest)` as the next step, without mutating `self.steps`.
+    pub fn preview_append_root(
+        &self,
+        input_digest: Digest32,
+        output_digest: Digest32,
+    ) -> Digest32 {
+        let index = self.steps.len();
+        let candidate = InferenceStepNode::new(index, input_digest, output_digest);
+        let mut hashes: Vec<Digest32> = Vec::with_capacity(self.steps.len() + 1);
+        hashes.extend(self.steps.iter().map(|s| s.step_hash));
+        hashes.push(candidate.step_hash);
+        Self::compute_root_from_hashes(hashes)
+    }
+
     pub fn compute_root(&self) -> Digest32 {
         if self.steps.is_empty() {
             return Digest32::ZERO;
         }
+        let hashes: Vec<Digest32> = self.steps.iter().map(|s| s.step_hash).collect();
+        Self::compute_root_from_hashes(hashes)
+    }
 
-        let mut current_hashes: Vec<Digest32> = self.steps.iter().map(|s| s.step_hash).collect();
+    fn compute_root_from_hashes(mut current_hashes: Vec<Digest32>) -> Digest32 {
+        if current_hashes.is_empty() {
+            return Digest32::ZERO;
+        }
+
         while current_hashes.len() > 1 {
             let mut next_level = Vec::new();
             for chunk in current_hashes.chunks(2) {
@@ -78,12 +100,18 @@ mod tests {
         let mut chain = InferenceChain::new();
         let in1 = arkhe_core::hash_blake3(b"token1");
         let out1 = arkhe_core::hash_blake3(b"token2");
+        let preview1 = chain.preview_append_root(in1, out1);
+        assert!(chain.steps.is_empty(), "preview must not mutate chain");
         let root1 = chain.append_step(in1, out1);
+        assert_eq!(preview1, root1);
         assert_ne!(root1, Digest32::ZERO);
 
         let in2 = out1;
         let out2 = arkhe_core::hash_blake3(b"token3");
+        let preview2 = chain.preview_append_root(in2, out2);
+        assert_eq!(chain.steps.len(), 1);
         let root2 = chain.append_step(in2, out2);
+        assert_eq!(preview2, root2);
         assert_ne!(root1, root2);
         assert_eq!(chain.compute_root(), root2);
     }
