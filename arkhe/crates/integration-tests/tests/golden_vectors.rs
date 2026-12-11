@@ -1,8 +1,10 @@
-use arkhe_mmr::{verify_inclusion_proof, InclusionProof, Mmr, PROFILE_ID};
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+
+use arkhe_core::contracts::{to_vec_canonical, ContentHash};
+use arkhe_mmr::{verify_inclusion_proof, InclusionProof, Mmr, PROFILE_ID};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GoldenVector {
@@ -46,6 +48,7 @@ fn decode_hex_32(hex_str: &str) -> [u8; 32] {
 }
 
 struct NativeVerifier;
+
 impl NativeVerifier {
     fn new() -> Self {
         Self
@@ -53,12 +56,15 @@ impl NativeVerifier {
 }
 
 impl ArkheVerifier for NativeVerifier {
-    fn blake3_hash(&self, _data: &[u8]) -> String {
-        String::new()
+    fn blake3_hash(&self, data: &[u8]) -> String {
+        hex::encode(ContentHash::blake3(data).0)
     }
-    fn canonicalize_gguf(&self, _metadata: &serde_json::Value) -> String {
-        String::new()
+
+    fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String {
+        let cbor = to_vec_canonical(metadata).expect("GGUF metadata must be valid AKG-CBOR-v1");
+        hex::encode(cbor)
     }
+
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
         let mut mmr = Mmr::new();
         for leaf_hex in leaves {
@@ -70,6 +76,7 @@ impl ArkheVerifier for NativeVerifier {
             .expect("valid target_index for golden vector");
         (root, proof.hashes_hex(), proof.directions)
     }
+
     fn verify_mmr_proof(
         &self,
         leaf_hex: &str,
@@ -90,8 +97,25 @@ impl ArkheVerifier for NativeVerifier {
         };
         verify_inclusion_proof(&leaf, &proof, &root)
     }
-    fn canonicalize_c2pa(&self, _claim: &serde_json::Value) -> String {
-        String::new()
+
+    fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
+        const REQUIRED_FIELDS: [&str; 4] =
+            ["claim_generator_info", "instanceID", "signature", "alg"];
+        let Some(obj) = claim.as_object() else {
+            return String::new();
+        };
+        let has_all_required = REQUIRED_FIELDS.iter().all(|field| {
+            obj.get(*field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        });
+        if !has_all_required {
+            return String::new();
+        }
+        match to_vec_canonical(claim) {
+            Ok(cbor) => hex::encode(cbor),
+            Err(_) => String::new(),
+        }
     }
 }
 
@@ -195,15 +219,25 @@ process.stdout.write(ok ? "true" : "false");
     }
 }
 
+fn load_golden_vectors() -> GoldenVectorSet {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../tests/golden_vectors.json");
+    let json_data = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
+    assert!(
+        !json_data.is_empty(),
+        "golden_vectors.json must not be empty"
+    );
+    serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
+}
+
 #[test]
 fn run_golden_vectors() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let vectors_path = manifest_dir.join("../../../tests/golden_vectors.json");
-    let json_data = fs::read_to_string(&vectors_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", vectors_path.display()));
-
-    let vectors: GoldenVectorSet =
-        serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json");
+    let vectors = load_golden_vectors();
+    assert!(
+        !vectors.vectors.is_empty(),
+        "golden_vectors.json must contain at least one vector"
+    );
 
     let native = NativeVerifier::new();
     let wasm = WasmVerifier::new();
@@ -213,11 +247,33 @@ fn run_golden_vectors() {
         match v.component.as_str() {
             "BLAKE3" => {
                 let data_hex = v.input["data_hex"].as_str().unwrap();
-                let _data = hex::decode(data_hex).unwrap();
-                let _expected = v.expected_output["hash_hex"].as_str().unwrap();
+                let data = hex::decode(data_hex).unwrap();
+                let expected = v.expected_output["hash_hex"].as_str().unwrap();
+                assert_eq!(
+                    native.blake3_hash(&data),
+                    expected,
+                    "BLAKE3 failed on {}",
+                    v.id
+                );
             }
             "GGUF Canonicalization" => {
-                let _expected = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
+                let expected_cbor = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
+                let expected_hash = v.expected_output["canonical_hash_hex"].as_str().unwrap();
+                let actual_cbor = native.canonicalize_gguf(&v.input["metadata"]);
+                assert_eq!(
+                    actual_cbor, expected_cbor,
+                    "GGUF canonical CBOR failed on {}",
+                    v.id
+                );
+                let cbor_bytes = hex::decode(&actual_cbor).unwrap();
+                arkhe_core::canonical::decode(&cbor_bytes)
+                    .expect("GGUF canonical CBOR must decode under AKG-CBOR-v1");
+                assert_eq!(
+                    native.blake3_hash(&cbor_bytes),
+                    expected_hash,
+                    "GGUF canonical hash failed on {}",
+                    v.id
+                );
             }
             "WormGraph MMR" => {
                 let leaves: Vec<String> = v.input["leaves"]
@@ -326,11 +382,28 @@ fn run_golden_vectors() {
                 mmr_vectors_checked += 1;
             }
             "C2PA Manifest Parsing" => {
-                let _expected = v.expected_output["canonical_cbor_hex"]
+                let expected = v.expected_output["canonical_cbor_hex"]
                     .as_str()
                     .unwrap_or("");
-                let _native_result = native.canonicalize_c2pa(&v.input["claim_json"]);
-                let _wasm_result = wasm.canonicalize_c2pa(&v.input["claim_json"]);
+                let expected_hash = v.expected_output["claim_hash_hex"].as_str().unwrap_or("");
+                let native_result = native.canonicalize_c2pa(&v.input["claim_json"]);
+
+                if v.id == "C2PA-NEG-001" {
+                    assert_eq!(
+                        native_result, "",
+                        "Native C2PA negative test failed on {}",
+                        v.id
+                    );
+                } else {
+                    assert_eq!(native_result, expected, "Native C2PA failed on {}", v.id);
+                    let claim_bytes = hex::decode(&native_result).unwrap();
+                    assert_eq!(
+                        native.blake3_hash(&claim_bytes),
+                        expected_hash,
+                        "Native C2PA hash failed on {}",
+                        v.id
+                    );
+                }
             }
             _ => panic!("Unknown component: {}", v.component),
         }

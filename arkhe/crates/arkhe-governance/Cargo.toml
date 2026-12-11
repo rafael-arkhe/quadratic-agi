@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+arkhe-core = { path = "../arkhe-core" }
 sha2.workspace = true
 ed25519-dalek.workspace = true
 
