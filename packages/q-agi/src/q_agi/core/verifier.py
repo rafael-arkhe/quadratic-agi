@@ -7,8 +7,10 @@ Adaptado do quadratic-agi:
   - A ausência de falsificador é registada, não escondida.
 """
 
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Set
+
+from .epistemic import Assumption, VerificationStatus
 
 
 @dataclass
@@ -33,60 +35,141 @@ class AssumptionVerifier:
     Executa falsificadores contra suposições.
 
     O estado final de uma suposição é:
-      - VERIFIED: todos os falsificadores executados, todos passaram.
-      - PARTIAL: alguns falsificadores executados, outros ausentes.
-      - CONJECTURE: nenhum falsificador executável.
-      - FALSIFIED: pelo menos um falsificador mostrou que é falso.
+      - VERIFIED: todos os falsificadores distintos declarados/registados
+        executaram e o resultado mais recente de cada um passou.
+      - PARTIAL: existem falsificadores executáveis registados, nenhum falhou,
+        mas faltam falsificadores por executar ou implementar.
+      - CONJECTURE: nenhum falsificador executável registado.
+      - FALSIFIED: o resultado mais recente de pelo menos um falsificador
+        mostrou que é falso.
     """
 
     def __init__(self):
         self.falsifiers: Dict[str, List[Falsifier]] = {}
+        self.declared_falsifiers: Dict[str, List[str]] = {}
         self.results: List[VerifierResult] = []
+        self._latest: Dict[str, Dict[str, VerifierResult]] = {}
+
+    def declare_assumption(
+        self,
+        assumption: str,
+        expected_falsifiers: Sequence[str] = (),
+    ) -> None:
+        """Declara uma suposição e os nomes dos seus falsificadores esperados."""
+        if not assumption or not assumption.strip():
+            raise ValueError("Nome da suposição não pode ser vazio")
+        existing = self.declared_falsifiers.setdefault(assumption, [])
+        for name in expected_falsifiers:
+            if name not in existing:
+                existing.append(name)
+
+    def register_assumption(self, assumption: Assumption) -> None:
+        """Declara uma Assumption no verificador com os seus falsificadores."""
+        self.declare_assumption(assumption.name, assumption.falsifiers)
 
     def register(self, falsifier: Falsifier) -> None:
-        self.falsifiers.setdefault(falsifier.assumption, []).append(falsifier)
+        if not falsifier.assumption or not falsifier.assumption.strip():
+            raise ValueError("Nome da suposição do falsificador não pode ser vazio")
+        if not falsifier.name or not falsifier.name.strip():
+            raise ValueError("Nome do falsificador não pode ser vazio")
+        existing = self.falsifiers.setdefault(falsifier.assumption, [])
+        if any(f.name == falsifier.name for f in existing):
+            raise ValueError(
+                f"Falsificador duplicado '{falsifier.name}' para a suposição "
+                f"'{falsifier.assumption}'"
+            )
+        existing.append(falsifier)
+        self.declare_assumption(falsifier.assumption, [falsifier.name])
 
-    def run(self, assumption: str) -> List[VerifierResult]:
-        results = []
-        for f in self.falsifiers.get(assumption, []):
+    def run(
+        self,
+        assumption: str,
+        falsifier_name: Optional[str] = None,
+    ) -> List[VerifierResult]:
+        registered = self.falsifiers.get(assumption, [])
+        if falsifier_name is not None:
+            targets = [f for f in registered if f.name == falsifier_name]
+            if not targets:
+                raise KeyError(
+                    f"Falsificador '{falsifier_name}' não registado para "
+                    f"a suposição '{assumption}'"
+                )
+        else:
+            targets = registered
+
+        results: List[VerifierResult] = []
+        for f in targets:
             try:
-                survived = f.fn()
-                results.append(VerifierResult(
+                survived = bool(f.fn())
+                res = VerifierResult(
                     assumption=assumption,
                     survived=survived,
                     falsifier=f.name,
-                ))
+                )
             except Exception as e:
-                results.append(VerifierResult(
+                res = VerifierResult(
                     assumption=assumption,
                     survived=False,
                     falsifier=f.name,
                     error=str(e),
-                ))
+                )
+            results.append(res)
+            self._latest.setdefault(assumption, {})[f.name] = res
         self.results.extend(results)
         return results
 
-    def status(self, assumption: str) -> str:
+    def run_all(self) -> Dict[str, List[VerifierResult]]:
+        """Executa todos os falsificadores registados para todas as suposições."""
+        all_assumptions = sorted(
+            set(self.falsifiers.keys()) | set(self.declared_falsifiers.keys())
+        )
+        return {a: self.run(a) for a in all_assumptions}
+
+    def _expected_falsifier_names(self, assumption: str) -> Set[str]:
+        declared = set(self.declared_falsifiers.get(assumption, []))
+        registered = {f.name for f in self.falsifiers.get(assumption, [])}
+        return declared | registered
+
+    def _latest_results_for(self, assumption: str) -> Dict[str, VerifierResult]:
+        registered_names = {f.name for f in self.falsifiers.get(assumption, [])}
+        latest: Dict[str, VerifierResult] = {}
+        for r in self.results:
+            if r.assumption == assumption and r.falsifier in registered_names:
+                latest[r.falsifier] = r
+        return latest
+
+    def status(self, assumption: str) -> VerificationStatus:
         """Determina o estado epistémico de uma suposição."""
-        fs = self.falsifiers.get(assumption, [])
-        if not fs:
-            return "conjecture"
-        rs = [r for r in self.results if r.assumption == assumption]
-        if any(not r.survived for r in rs):
-            return "falsified"
-        if len(rs) < len(fs):
-            return "partial"
-        return "verified"
+        registered = self.falsifiers.get(assumption, [])
+        if not registered:
+            return VerificationStatus.CONJECTURE
+
+        expected = self._expected_falsifier_names(assumption)
+        latest = self._latest_results_for(assumption)
+
+        if any(not r.survived for r in latest.values()):
+            return VerificationStatus.FALSIFIED
+        if not expected.issubset(latest.keys()):
+            return VerificationStatus.PARTIAL
+        return VerificationStatus.VERIFIED
 
     def report(self) -> dict:
-        assumptions = set(self.falsifiers.keys())
-        return {
-            a: {
-                "status": self.status(a),
-                "falsifiers_registered": len(self.falsifiers.get(a, [])),
-                "falsifiers_run": len(
-                    [r for r in self.results if r.assumption == a]
-                ),
+        assumptions = sorted(
+            set(self.falsifiers.keys()) | set(self.declared_falsifiers.keys())
+        )
+        report_data = {}
+        for a in assumptions:
+            expected = self._expected_falsifier_names(a)
+            registered = [f.name for f in self.falsifiers.get(a, [])]
+            latest = self._latest_results_for(a)
+            missing = sorted(expected - set(registered))
+            report_data[a] = {
+                "status": self.status(a).value,
+                "falsifiers_declared": len(expected),
+                "falsifiers_registered": len(registered),
+                "falsifiers_run": len(latest),
+                "falsifiers_passed": sum(1 for r in latest.values() if r.survived),
+                "falsifiers_failed": sum(1 for r in latest.values() if not r.survived),
+                "missing_falsifiers": missing,
             }
-            for a in assumptions
-        }
+        return report_data

@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use arkhe_core::contracts::{to_vec_canonical, ContentHash};
-use arkhe_mmr::{verify_inclusion_proof, InclusionProof, PROFILE_ID};
+use arkhe_core::contracts::{to_vec_canonical, ContentHash, MMRProfile};
+use arkhe_mmr::{InclusionProof, PROFILE_ID};
+use arkhe_wormgraph::WormGraph;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,35 +54,12 @@ impl NativeVerifier {
         Self
     }
 
-    fn leaf_hash(leaf_data: &[u8]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(1 + leaf_data.len());
-        buf.push(0x00);
-        buf.extend_from_slice(leaf_data);
-        ContentHash::blake3(&buf).0
-    }
-
-    fn node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(1 + 32 + 32);
-        buf.push(0x01);
-        buf.extend_from_slice(left);
-        buf.extend_from_slice(right);
-        ContentHash::blake3(&buf).0
-    }
-
-    fn bag_hash(size: u64, right_peak: &[u8; 32], left_acc: &[u8; 32]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(1 + 8 + 32 + 32);
-        buf.push(0x02);
-        buf.extend_from_slice(&size.to_le_bytes());
-        buf.extend_from_slice(right_peak);
-        buf.extend_from_slice(left_acc);
-        ContentHash::blake3(&buf).0
-    }
-
-    fn peaks_layout(n: usize) -> Vec<(usize, usize)> {
-        let mut peaks = Vec::new();
+    fn compute_mmr_profile_root(leaves: &[[u8; 32]]) -> ContentHash {
+        let n = leaves.len();
         if n == 0 {
-            return peaks;
+            return MMRProfile::bag_peaks(0, &[]);
         }
+
         let mut p = 1usize;
         while p <= n {
             p *= 2;
@@ -90,36 +68,28 @@ impl NativeVerifier {
 
         let mut current_idx = 0usize;
         let mut rem = n;
+        let mut peaks = Vec::new();
         while p > 0 {
             if rem >= p {
-                peaks.push((current_idx, p));
+                let mut level: Vec<ContentHash> = leaves[current_idx..current_idx + p]
+                    .iter()
+                    .map(|leaf| MMRProfile::hash_leaf(leaf))
+                    .collect();
+                while level.len() > 1 {
+                    let mut next = Vec::with_capacity(level.len() / 2);
+                    for pair in level.chunks_exact(2) {
+                        next.push(MMRProfile::hash_parent(&pair[0], &pair[1]));
+                    }
+                    level = next;
+                }
+                peaks.push(level[0]);
                 current_idx += p;
                 rem -= p;
             }
             p /= 2;
         }
-        peaks
-    }
 
-    fn peak_hashes(leaves: &[String], layout: &[(usize, usize)]) -> Vec<[u8; 32]> {
-        let mut out = Vec::with_capacity(layout.len());
-        for &(start_idx, size) in layout {
-            let mut level: Vec<[u8; 32]> = (start_idx..start_idx + size)
-                .map(|i| {
-                    let raw = hex::decode(&leaves[i]).expect("valid leaf hex");
-                    Self::leaf_hash(&raw)
-                })
-                .collect();
-            while level.len() > 1 {
-                let mut next = Vec::with_capacity(level.len() / 2);
-                for pair in level.as_chunks::<2>().0 {
-                    next.push(Self::node_hash(&pair[0], &pair[1]));
-                }
-                level = next;
-            }
-            out.push(level[0]);
-        }
-        out
+        MMRProfile::bag_peaks(n as u64, &peaks)
     }
 }
 
@@ -134,64 +104,25 @@ impl ArkheVerifier for NativeVerifier {
     }
 
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
-        let n = leaves.len();
-        let layout = Self::peaks_layout(n);
-        let peaks = Self::peak_hashes(leaves, &layout);
+        let decoded_leaves: Vec<[u8; 32]> = leaves.iter().map(|s| decode_hex_32(s)).collect();
 
-        let root = if peaks.is_empty() {
-            ContentHash::blake3(b"").0
-        } else if peaks.len() == 1 {
-            peaks[0]
-        } else {
-            let mut acc = *peaks.last().unwrap();
-            for peak in peaks[..peaks.len() - 1].iter().rev() {
-                acc = Self::bag_hash(n as u64, &acc, peak);
-            }
-            acc
-        };
-
-        let (target_peak_idx, &(target_start, target_size)) = layout
-            .iter()
-            .enumerate()
-            .find(|&(_, &(start, size))| index >= start && index < start + size)
-            .expect("target_index out of bounds");
-
-        let mut proof_hashes = Vec::new();
-        let mut proof_directions = Vec::new();
-
-        let mut level: Vec<[u8; 32]> = (target_start..target_start + target_size)
-            .map(|i| {
-                let raw = hex::decode(&leaves[i]).expect("valid leaf hex");
-                Self::leaf_hash(&raw)
-            })
-            .collect();
-        let mut current_pos = index - target_start;
-
-        while level.len() > 1 {
-            let sibling_pos = current_pos ^ 1;
-            proof_hashes.push(hex::encode(level[sibling_pos]));
-            if current_pos.is_multiple_of(2) {
-                proof_directions.push("right".to_string());
-            } else {
-                proof_directions.push("left".to_string());
-            }
-
-            let mut next = Vec::with_capacity(level.len() / 2);
-            for pair in level.as_chunks::<2>().0 {
-                next.push(Self::node_hash(&pair[0], &pair[1]));
-            }
-            level = next;
-            current_pos /= 2;
+        let mut graph = WormGraph::new();
+        for leaf in &decoded_leaves {
+            graph.append_leaf(*leaf);
         }
 
-        for (i, peak) in peaks.iter().enumerate() {
-            if i != target_peak_idx {
-                proof_hashes.push(hex::encode(peak));
-                proof_directions.push(format!("bag_peak_{i}"));
-            }
-        }
+        let root = graph.root();
+        let profile_root = Self::compute_mmr_profile_root(&decoded_leaves);
+        assert_eq!(
+            root, profile_root.0,
+            "arkhe-core MMRProfile root diverged from WormGraph AKG-MMR-v1 root"
+        );
 
-        (hex::encode(root), proof_hashes, proof_directions)
+        let proof = graph
+            .generate_proof(index)
+            .expect("target_index must be in bounds for WormGraph MMR");
+
+        (hex::encode(root), proof.hashes_hex(), proof.directions)
     }
 
     fn verify_mmr_proof(
@@ -204,7 +135,7 @@ impl ArkheVerifier for NativeVerifier {
         expected_root_hex: &str,
     ) -> bool {
         let leaf = decode_hex_32(leaf_hex);
-        let root = decode_hex_32(expected_root_hex);
+        let expected_root = decode_hex_32(expected_root_hex);
         let proof = InclusionProof {
             profile: PROFILE_ID.to_string(),
             leaf_index: leaf_index as u64,
@@ -212,7 +143,7 @@ impl ArkheVerifier for NativeVerifier {
             hashes: hashes.iter().map(|h| decode_hex_32(h)).collect(),
             directions: directions.to_vec(),
         };
-        verify_inclusion_proof(&leaf, &proof, &root)
+        WormGraph::verify_proof(&leaf, &proof, &expected_root)
     }
 
     fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
@@ -242,7 +173,7 @@ fn load_golden_vectors() -> GoldenVectorSet {
     let json_data = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
     assert!(
-        !json_data.is_empty(),
+        !json_data.trim().is_empty(),
         "golden_vectors.json must not be empty"
     );
     serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
@@ -251,9 +182,10 @@ fn load_golden_vectors() -> GoldenVectorSet {
 #[test]
 fn run_golden_vectors() {
     let vectors = load_golden_vectors();
-    assert!(
-        !vectors.vectors.is_empty(),
-        "golden_vectors.json must contain at least one vector"
+    assert_eq!(
+        vectors.vectors.len(),
+        10,
+        "golden_vectors.json must contain all 10 normative vectors"
     );
 
     let native = NativeVerifier::new();
@@ -332,11 +264,27 @@ fn run_golden_vectors() {
                         &leaves[index],
                         index,
                         leaves.len(),
-                        &native_hashes,
-                        &native_dirs,
+                        &expected_hashes,
+                        &expected_dirs,
                         expected_root,
                     ),
-                    "Native MMR proof verification failed on {}",
+                    "MMR inclusion proof verification failed on {}",
+                    v.id
+                );
+
+                // Negative check: mutated leaf must fail closed.
+                let mut tampered_leaf = decode_hex_32(&leaves[index]);
+                tampered_leaf[0] ^= 0x01;
+                assert!(
+                    !native.verify_mmr_proof(
+                        &hex::encode(tampered_leaf),
+                        index,
+                        leaves.len(),
+                        &expected_hashes,
+                        &expected_dirs,
+                        expected_root,
+                    ),
+                    "Tampered leaf was accepted on {}",
                     v.id
                 );
                 mmr_vectors_checked += 1;
@@ -357,6 +305,8 @@ fn run_golden_vectors() {
                 } else {
                     assert_eq!(native_result, expected, "Native C2PA failed on {}", v.id);
                     let claim_bytes = hex::decode(&native_result).unwrap();
+                    arkhe_core::canonical::decode(&claim_bytes)
+                        .expect("C2PA canonical CBOR must decode under AKG-CBOR-v1");
                     assert_eq!(
                         native.blake3_hash(&claim_bytes),
                         expected_hash,

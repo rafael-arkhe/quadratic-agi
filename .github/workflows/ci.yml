@@ -7,6 +7,23 @@ on:
   pull_request:
 
 jobs:
+  verify_golden_vectors:
+    name: Verify Golden Vectors Reproducibility
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dev dependencies
+        run: uv sync --frozen --only-group dev --no-install-workspace
+
+      - name: Check golden vectors for drift
+        run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+
   rust-workspace:
     name: Rust (${{ matrix.workspace }})
     runs-on: ubuntu-latest
@@ -45,6 +62,10 @@ jobs:
 
       - name: Build workspace
         run: cargo build --locked --workspace
+
+      - name: Run golden vector verification suite
+        if: matrix.workspace == 'arkhe'
+        run: cargo test --locked -p integration-tests --test golden_vectors
 
       - name: Run tests
         run: cargo test --locked --workspace
