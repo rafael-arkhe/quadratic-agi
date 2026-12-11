@@ -1,0 +1,74 @@
+name: Golden Vectors
+
+on:
+  push:
+    paths:
+      - "tests/golden_vectors.json"
+      - "scripts/generate_vectors.py"
+      - "arkhe/**"
+      - "crates/arkhe-mmr/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/golden-vectors.yml"
+  pull_request:
+    paths:
+      - "tests/golden_vectors.json"
+      - "scripts/generate_vectors.py"
+      - "arkhe/**"
+      - "crates/arkhe-mmr/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/golden-vectors.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check-generator:
+    name: Check Golden Vector Generator Drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dev dependencies
+        run: uv sync --frozen --only-group dev --no-install-workspace
+
+      - name: Verify golden_vectors.json matches generator output
+        run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+
+  verify-rust-harness:
+    name: Verify Native Rust Golden Vector Harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: arkhe
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: arkhe
+
+      - name: Run golden vector test harness
+        run: cargo test -p integration-tests --test golden_vectors

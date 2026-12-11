@@ -266,7 +266,7 @@ def generate_golden_vectors():
         )
 
     c2pa_claim = {
-        "claim_generator_info": "Arkhe/1.0",
+        "claim_generator_info": [{"name": "Arkhe", "version": "1.0"}],
         "instanceID": "urn:uuid:dummy",
         "signature": "sig_dummy",
         "alg": "sha256",

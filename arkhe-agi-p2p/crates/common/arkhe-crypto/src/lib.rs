@@ -3,6 +3,12 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use serde::{Deserialize, Serialize};
 
+/// Byte length of a FIPS 204 ML-DSA-65 public key.
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
+
+/// Byte length of a FIPS 204 ML-DSA-65 signature.
+pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+
 /// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
 const ML_DSA_CONTEXT: &[u8] = &[];
 

@@ -100,7 +100,7 @@ impl NativeVerifier {
                     .collect();
                 while level.len() > 1 {
                     let mut next = Vec::with_capacity(level.len() / 2);
-                    for pair in level.chunks_exact(2) {
+                    for pair in level.as_chunks::<2>().0 {
                         next.push(MMRProfile::hash_parent(&pair[0], &pair[1]));
                     }
                     level = next;
@@ -199,17 +199,34 @@ impl ArkheVerifier for NativeVerifier {
     }
 
     fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
-        const REQUIRED_FIELDS: [&str; 4] =
-            ["claim_generator_info", "instanceID", "signature", "alg"];
+        const REQUIRED_STRING_FIELDS: [&str; 3] = ["instanceID", "signature", "alg"];
         let Some(obj) = claim.as_object() else {
             return String::new();
         };
-        let has_all_required = REQUIRED_FIELDS.iter().all(|field| {
+        let has_valid_generator_info = obj
+            .get("claim_generator_info")
+            .and_then(|v| v.as_array())
+            .is_some_and(|entries| {
+                !entries.is_empty()
+                    && entries.iter().all(|entry| {
+                        entry.as_object().is_some_and(|map| {
+                            let has_name = map
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            let version_valid = map
+                                .get("version")
+                                .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+                            has_name && version_valid
+                        })
+                    })
+            });
+        let has_all_string_fields = REQUIRED_STRING_FIELDS.iter().all(|field| {
             obj.get(*field)
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.is_empty())
         });
-        if !has_all_required {
+        if !has_valid_generator_info || !has_all_string_fields {
             return String::new();
         }
         match to_vec_canonical(claim) {
@@ -658,5 +675,21 @@ fn run_golden_vectors_native_and_wasm() {
     assert_eq!(
         mmr_negative_checked, 4,
         "Expected 4 negative MMR tamper vectors"
+    );
+}
+
+#[test]
+fn c2pa_rejects_non_array_claim_generator_info() {
+    let native = NativeVerifier::new();
+    let legacy_claim = serde_json::json!({
+        "claim_generator_info": "Arkhe/1.0",
+        "instanceID": "urn:uuid:dummy",
+        "signature": "sig_dummy",
+        "alg": "sha256"
+    });
+    assert_eq!(
+        native.canonicalize_c2pa(&legacy_claim),
+        "",
+        "C2PA 2.3 requires claim_generator_info to be a non-empty array of objects"
     );
 }
