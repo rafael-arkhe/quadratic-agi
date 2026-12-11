@@ -85,9 +85,10 @@ impl OfflineBundleVerifier {
             Err(_) => (Digest32::ZERO, false),
         };
 
-        // 1. Verify MMR inclusion against checkpoint bagged peak
-        let mmr_inclusion_valid = bundle.mmr_proof.profile == arkhe_mobile_mmr::PROFILE_ID
-            && LocalMmr::verify_inclusion(&wer_hash, &bundle.mmr_proof)
+        // 1. Verify MMR inclusion against checkpoint bagged peak (strictly validated, never panics)
+        let mmr_inclusion_valid = wer_hash_valid
+            && bundle.mmr_proof.profile == arkhe_mobile_mmr::PROFILE_ID
+            && LocalMmr::verify_inclusion_checked(&wer_hash, &bundle.mmr_proof).is_ok()
             && bundle.mmr_proof.bagged_peak_hash == bundle.sealed_checkpoint.bagged_peak_hash
             && bundle.mmr_proof.total_leaves == bundle.sealed_checkpoint.total_leaves;
 
@@ -229,5 +230,39 @@ mod tests {
         let strict_no_afir_report = OfflineBundleVerifier::verify_bundle(&no_afir_bundle, &trust_root);
         assert!(!strict_no_afir_report.overall_valid);
         assert!(!strict_no_afir_report.afir_provenance_valid);
+
+        // Forged out-of-bounds leaf_index MUST NOT panic and MUST fail closed
+        let mut forged_index_bundle = bundle.clone();
+        forged_index_bundle.mmr_proof.leaf_index = usize::MAX;
+        let forged_index_report =
+            OfflineBundleVerifier::verify_bundle(&forged_index_bundle, &trust_root);
+        assert!(!forged_index_report.overall_valid);
+        assert!(!forged_index_report.mmr_inclusion_valid);
+
+        // Forged oversized siblings/directions MUST NOT panic and MUST fail closed
+        let mut forged_siblings_bundle = bundle.clone();
+        forged_siblings_bundle.mmr_proof.siblings = vec![Digest32::ZERO; 512];
+        forged_siblings_bundle.mmr_proof.directions = vec!["right".into(); 512];
+        let forged_siblings_report =
+            OfflineBundleVerifier::verify_bundle(&forged_siblings_bundle, &trust_root);
+        assert!(!forged_siblings_report.overall_valid);
+        assert!(!forged_siblings_report.mmr_inclusion_valid);
+
+        // Mismatched siblings vs directions length MUST NOT panic and MUST fail closed
+        let mut mismatched_len_bundle = bundle.clone();
+        mismatched_len_bundle.mmr_proof.siblings = vec![Digest32::ZERO; 3];
+        mismatched_len_bundle.mmr_proof.directions = vec![];
+        let mismatched_len_report =
+            OfflineBundleVerifier::verify_bundle(&mismatched_len_bundle, &trust_root);
+        assert!(!mismatched_len_report.overall_valid);
+        assert!(!mismatched_len_report.mmr_inclusion_valid);
+
+        // Zero total_leaves MUST NOT panic and MUST fail closed
+        let mut zero_leaves_bundle = bundle.clone();
+        zero_leaves_bundle.mmr_proof.total_leaves = 0;
+        let zero_leaves_report =
+            OfflineBundleVerifier::verify_bundle(&zero_leaves_bundle, &trust_root);
+        assert!(!zero_leaves_report.overall_valid);
+        assert!(!zero_leaves_report.mmr_inclusion_valid);
     }
 }

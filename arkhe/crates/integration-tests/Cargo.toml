@@ -9,7 +9,7 @@ arkhe-core = { path = "../arkhe-core" }
 arkhe-verify = { path = "../arkhe-verify" }
 arkhe-crypto = { path = "../arkhe-crypto" }
 arkhe-governance = { path = "../arkhe-governance" }
-arkhe-mmr.workspace = true
+arkhe-mmr = { path = "../../../crates/arkhe-mmr", features = ["wasm"] }
 arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 rand.workspace = true
 ed25519-dalek.workspace = true
