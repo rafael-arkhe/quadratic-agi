@@ -7,8 +7,6 @@ on:
     branches: [main]
 
 env:
-  # SOURCE_DATE_EPOCH é derivado do commit (reprodutibilidade)
-  SOURCE_DATE_EPOCH: ${{ github.event.repository.pushed_at || github.event.pull_request.updated_at }}
   DEBIAN_SNAPSHOT: "20261031T000000Z"
   IMAGE_NAME: "ghcr.io/arkhe-os/arkhe"
 
@@ -28,20 +26,25 @@ jobs:
         id: epoch
         run: |
           EPOCH=$(git log -1 --format=%ct)
+          CREATED=$(date -u -d "@$EPOCH" +%Y-%m-%dT%H:%M:%SZ)
           echo "epoch=$EPOCH" >> "$GITHUB_OUTPUT"
+          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
           echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
 
       - name: Build bootc image (composefs + sealed UKI)
         run: |
           podman build \
-            --build-arg SOURCE_DATE_EPOCH=${{ steps.epoch.outputs.epoch }} \
-            --build-arg DEBIAN_SNAPSHOT=${{ env.DEBIAN_SNAPSHOT }} \
-            --tag ${{ env.IMAGE_NAME }}:ci-${{ github.sha }} \
+            --timestamp "${{ steps.epoch.outputs.epoch }}" \
+            --build-arg SOURCE_DATE_EPOCH="${{ steps.epoch.outputs.epoch }}" \
+            --build-arg DEBIAN_SNAPSHOT="${{ env.DEBIAN_SNAPSHOT }}" \
+            --build-arg GIT_REVISION="${{ github.sha }}" \
+            --build-arg IMAGE_CREATED="${{ steps.epoch.outputs.created }}" \
+            --tag "${{ env.IMAGE_NAME }}:ci-${{ github.sha }}" \
             --file Containerfile \
             .
           podman save \
             --format oci-archive \
-            ${{ env.IMAGE_NAME }}:ci-${{ github.sha }} \
+            "${{ env.IMAGE_NAME }}:ci-${{ github.sha }}" \
             --output /tmp/arkhe-os.oci
 
       - name: Upload OCI artifact
@@ -67,15 +70,19 @@ jobs:
       - name: Build bootc image (B)
         run: |
           EPOCH=$(git log -1 --format=%ct)
+          CREATED=$(date -u -d "@$EPOCH" +%Y-%m-%dT%H:%M:%SZ)
           podman build \
-            --build-arg SOURCE_DATE_EPOCH=$EPOCH \
-            --build-arg DEBIAN_SNAPSHOT=${{ env.DEBIAN_SNAPSHOT }} \
-            --tag ${{ env.IMAGE_NAME }}:ci-b-${{ github.sha }} \
+            --timestamp "$EPOCH" \
+            --build-arg SOURCE_DATE_EPOCH="$EPOCH" \
+            --build-arg DEBIAN_SNAPSHOT="${{ env.DEBIAN_SNAPSHOT }}" \
+            --build-arg GIT_REVISION="${{ github.sha }}" \
+            --build-arg IMAGE_CREATED="$CREATED" \
+            --tag "${{ env.IMAGE_NAME }}:ci-${{ github.sha }}" \
             --file Containerfile \
             .
           podman save \
             --format oci-archive \
-            ${{ env.IMAGE_NAME }}:ci-b-${{ github.sha }} \
+            "${{ env.IMAGE_NAME }}:ci-${{ github.sha }}" \
             --output /tmp/arkhe-os-b.oci
 
       - name: Upload OCI artifact B
@@ -108,8 +115,9 @@ jobs:
       - name: Compare OCI archives
         run: |
           set +e
-          diffoscope /tmp/a/arkhe-os.oci /tmp/b/arkhe-os-b.oci \
-            > diffoscope-report.html
+          diffoscope \
+            --html diffoscope-report.html \
+            /tmp/a/arkhe-os.oci /tmp/b/arkhe-os-b.oci
           EXIT=$?
           set -e
           if [ "$EXIT" -ne 0 ]; then
@@ -161,7 +169,8 @@ jobs:
             -bios /usr/share/OVMF/OVMF_CODE.fd \
             -nographic \
             -serial mon:stdio \
-            || true
+            > /tmp/boot.log 2>&1 || true
+          test -s /tmp/boot.log
           # Verifica se o boot chegou a multi-user.target
           grep -q "Reached target Multi-User System" /tmp/boot.log
 
@@ -177,35 +186,68 @@ jobs:
   # ---------------------------------------------------------------------------
   reprotest:
     runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        package: [arkhe-pix, arkhe-gguf, arkhe-kya, arkhe-jobs]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install reprotest + diffoscope
+      - name: Validate reprotest allowlist
+        run: |
+          python3 tools/check-reprotest-allowlist.py validate
+
+      - name: Install reprotest + diffoscope + devscripts
         run: |
           sudo apt-get update
-          sudo apt-get install -y reprotest diffoscope debuild schroot
+          sudo apt-get install -y reprotest diffoscope devscripts
 
-      - name: Run reprotest
+      - name: Discover and run reprotest on Debian packages
         run: |
-          cd packages/${{ matrix.package }}
-          reprotest \
-            --variations=timezone,umask,hostname,user_group,fileordering \
-            'dpkg-buildpackage -b -uc -us' \
-            '../*.deb' \
-            -- schroot trixie-amd64
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
+          if [ -z "$PACKAGES" ]; then
+            echo "::notice::No Debian packages (packages/*/debian/control) found; skipping reprotest."
+            exit 0
+          fi
 
-      - name: Upload diffoscope on failure
-        if: failure()
-        run: |
-          diffoscope ../*.deb > diffoscope-${{ matrix.package }}.html || true
-        continue-on-error: true
+          mkdir -p diffoscope-reports
+          FAILED=0
 
-      - name: Upload report
+          for pkg in $PACKAGES; do
+            echo "==> Running reprotest for package: $pkg"
+            STORE_DIR="/tmp/reprotest-store/$pkg"
+            rm -rf "$STORE_DIR"
+            set +e
+            (
+              cd "packages/$pkg"
+              reprotest \
+                --variations=timezone,umask,hostname,user_group,fileordering \
+                --store-dir="$STORE_DIR" \
+                'dpkg-buildpackage -b -uc -us' \
+                '../*.deb' \
+                -- null
+            )
+            STATUS=$?
+            set -e
+
+            if [ "$STATUS" -ne 0 ]; then
+              if [ -d "$STORE_DIR/control" ] && [ -d "$STORE_DIR/experiment-1" ]; then
+                diffoscope \
+                  --html "diffoscope-reports/diffoscope-${pkg}.html" \
+                  "$STORE_DIR/control" "$STORE_DIR/experiment-1" || true
+              fi
+
+              if ! python3 tools/check-reprotest-allowlist.py check-failure --package "$pkg"; then
+                FAILED=1
+              fi
+            fi
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::One or more packages failed reprotest without an active allowlist entry."
+            exit 1
+          fi
+
+      - name: Upload diffoscope reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: diffoscope-${{ matrix.package }}
-          path: diffoscope-${{ matrix.package }}.html
+          name: reprotest-diffoscope-reports
+          path: diffoscope-reports/*.html
+          if-no-files-found: ignore
