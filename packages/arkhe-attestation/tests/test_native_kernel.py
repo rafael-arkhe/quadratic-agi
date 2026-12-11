@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from arkhe_attestation import (
@@ -9,7 +11,7 @@ from arkhe_attestation import (
 
 
 def _sample_attestation() -> Attestation:
-    return Attestation(
+    base = Attestation(
         name="governance-verifier",
         item_count=4,
         falsifier_count=4,
@@ -20,6 +22,7 @@ def _sample_attestation() -> Attestation:
         counterexamples_survived=0,
         counterexamples_equivalent=0,
     )
+    return replace(base, record_hash=base.compute_record_hash())
 
 
 def test_attestation_canonical_cbor_roundtrip_and_digest():

@@ -1,17 +1,18 @@
 from dataclasses import dataclass
+import hashlib
 import json
 from typing import Optional, Sequence
 
 from . import _native
 
 
-@dataclass
+@dataclass(frozen=True)
 class GateDecision:
     allowed: bool
     reason: str = ""
 
 
-@dataclass
+@dataclass(frozen=True)
 class Attestation:
     """
     Contrato base para atestações verificáveis.
@@ -30,6 +31,26 @@ class Attestation:
     counterexamples_survived: int = 0
     counterexamples_equivalent: int = 0
     record_hash: Optional[str] = None
+
+    def compute_record_hash(self) -> str:
+        payload = {
+            "name": self.name,
+            "item_count": self.item_count,
+            "falsifier_count": self.falsifier_count,
+            "status": self.status,
+            "artifact_hash": self.artifact_hash,
+            "tree_commit": self.tree_commit,
+            "counterexamples_executed": self.counterexamples_executed,
+            "counterexamples_survived": self.counterexamples_survived,
+            "counterexamples_equivalent": self.counterexamples_equivalent,
+        }
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
 
     def to_canonical_cbor(self) -> bytes:
         return _native.encode_attestation_cbor(
