@@ -118,7 +118,7 @@ pub fn to_canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, CoreError> 
     let cval =
         ciborium::Value::serialized(value).map_err(|e| CoreError::Serialization(e.to_string()))?;
     let canonical_val = ciborium_to_canonical(cval)?;
-    Ok(canonical::encode(&canonical_val))
+    canonical::encode(&canonical_val).map_err(|e| CoreError::Serialization(format!("{:?}", e)))
 }
 
 pub fn from_canonical_cbor<T: for<'a> Deserialize<'a>>(bytes: &[u8]) -> Result<T, CoreError> {

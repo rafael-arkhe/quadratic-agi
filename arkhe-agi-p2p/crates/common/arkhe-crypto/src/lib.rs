@@ -12,9 +12,6 @@ pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 /// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
 const ML_DSA_CONTEXT: &[u8] = &[];
 
-/// Length in bytes of a FIPS 204 ML-DSA-65 signature.
-pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
-
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlDsa65Signature {
