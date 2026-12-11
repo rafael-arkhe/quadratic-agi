@@ -45,3 +45,21 @@ jobs:
         run: |
           cargo install cargo-nextest --locked
           cargo nextest run --workspace || cargo test --workspace
+
+  build_and_test_p2p:
+    name: Build and Test arkhe-agi-p2p Workspace
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: arkhe-agi-p2p
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace tests
+        run: cargo test --workspace

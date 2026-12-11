@@ -3,6 +3,7 @@
 pub mod artifact;
 pub mod canonical;
 pub mod contracts;
+pub mod evidence;
 
 pub mod autonomy;
 pub mod capabilities;

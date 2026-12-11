@@ -1,14 +1,19 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "arkhe-attestation"
 version = "0.1.0"
-description = "Contrato genérico de atestação (camada base)"
+description = "Contrato genérico de atestação com kernel criptográfico nativo em Rust (PyO3)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest"]
+
+[tool.maturin]
+python-source = "src"
+module-name = "arkhe_attestation._native"
+features = ["pyo3/extension-module"]

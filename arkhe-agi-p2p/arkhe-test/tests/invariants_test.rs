@@ -3,8 +3,8 @@ use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_hyperspace_sdk::payment::PaymentChannel;
 use arkhe_mobile_mmr::{LocalMmr, SealedCheckpoint};
-use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineVerificationBundle};
-use arkhe_mobile_wer::{MobileAction, MobileWER, TitanM2AttestationBinding};
+use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle};
+use arkhe_mobile_wer::{MobileAction, MobileWER, TitanM2AttestationBinding, MOBILE_WER_VERSION};
 use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher, ModelWeightChunk, TransformerBlockChunker};
 use arkhe_openclaw::{proposal::ProposalVerdict, SelfImprovementProposal};
 use arkhe_test::chaos::AdversarialMutator;
@@ -205,7 +205,7 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
     let dev_hash = dev.compute_device_attestation_hash();
 
     let wer = MobileWER {
-        version: 1,
+        version: MOBILE_WER_VERSION,
         device_attestation_hash: dev_hash,
         app_id: dev.app_measurement,
         action: MobileAction::InferenceExecution {
@@ -220,7 +220,7 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
     };
 
     let mut mmr = LocalMmr::new();
-    let idx = mmr.append_leaf(wer.compute_hash());
+    let idx = mmr.append_leaf(wer.compute_hash().unwrap());
     let proof = mmr.generate_inclusion_proof(idx).unwrap();
     let checkpoint = SealedCheckpoint::create_and_seal(
         1,
@@ -240,14 +240,20 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
         app_measurement: dev.app_measurement,
     };
 
-    let report_honest = OfflineBundleVerifier::verify_bundle(&bundle);
+    let trust_root = OfflineTrustRoot::without_required_afir(
+        vec![dev.strongbox_pqc_key.public.clone()],
+        vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
+        vec![],
+    );
+
+    let report_honest = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     assert!(report_honest.overall_valid);
 
     // Adversary modifies wer output_digest
     let mut forged_bundle = bundle.clone();
     forged_bundle.wer.output_digest = arkhe_core::hash_blake3(b"forged");
 
-    let report_forged = OfflineBundleVerifier::verify_bundle(&forged_bundle);
+    let report_forged = OfflineBundleVerifier::verify_bundle(&forged_bundle, &trust_root);
     assert!(
         !report_forged.overall_valid,
         "Invariant I-05 VIOLATION: Offline audit accepted forged bundle!"
@@ -404,7 +410,7 @@ fn test_invariant_i09_chain_agnostic_offline_verification() {
     let dev_hash = dev.compute_device_attestation_hash();
 
     let wer = MobileWER {
-        version: 1,
+        version: MOBILE_WER_VERSION,
         device_attestation_hash: dev_hash,
         app_id: dev.app_measurement,
         action: MobileAction::InferenceExecution {
@@ -419,7 +425,7 @@ fn test_invariant_i09_chain_agnostic_offline_verification() {
     };
 
     let mut mmr = LocalMmr::new();
-    let idx = mmr.append_leaf(wer.compute_hash());
+    let idx = mmr.append_leaf(wer.compute_hash().unwrap());
     let proof = mmr.generate_inclusion_proof(idx).unwrap();
     let checkpoint = SealedCheckpoint::create_and_seal(
         1,
@@ -439,7 +445,13 @@ fn test_invariant_i09_chain_agnostic_offline_verification() {
         app_measurement: dev.app_measurement,
     };
 
-    let report = OfflineBundleVerifier::verify_bundle(&bundle);
+    let trust_root = OfflineTrustRoot::without_required_afir(
+        vec![dev.strongbox_pqc_key.public.clone()],
+        vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
+        vec![],
+    );
+
+    let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     assert!(
         report.overall_valid,
         "Invariant I-09 VIOLATION: Evidence verification failed without chain connection!"

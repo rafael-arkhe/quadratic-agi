@@ -100,19 +100,36 @@ impl DistributedHybridSignature {
         }
     }
 
-    pub fn verify(&self, message: &[u8]) -> Result<(), CryptoError> {
-        // 1. Verify StrongBox ML-DSA signature
+    /// Verifies both signatures strictly against externally pinned trust roots.
+    pub fn verify_against(
+        &self,
+        message: &[u8],
+        trusted_pqc_keys: &[MlDsa65PublicKey],
+        trusted_ed25519_keys: &[[u8; 32]],
+    ) -> Result<(), CryptoError> {
+        if trusted_pqc_keys.is_empty() || trusted_ed25519_keys.is_empty() {
+            return Err(CryptoError::UntrustedKey);
+        }
+
+        if !trusted_pqc_keys.contains(&self.strongbox_pqc_pubkey) {
+            return Err(CryptoError::UntrustedKey);
+        }
+
+        if self.tee_ed25519_pubkey.len() != 32 || self.tee_ed25519_sig.len() != 64 {
+            return Err(CryptoError::InvalidEd25519KeyLength);
+        }
+        let mut pk_bytes = [0u8; 32];
+        pk_bytes.copy_from_slice(&self.tee_ed25519_pubkey);
+        if !trusted_ed25519_keys.contains(&pk_bytes) {
+            return Err(CryptoError::UntrustedKey);
+        }
+
+        // 1. Verify StrongBox ML-DSA-65 signature (FIPS 204)
         if !self.strongbox_pqc_pubkey.verify(message, &self.strongbox_pqc_sig) {
             return Err(CryptoError::InvalidPqcSignature);
         }
 
-        // 2. Verify TEE Ed25519 signature
-        if self.tee_ed25519_pubkey.len() != 32 || self.tee_ed25519_sig.len() != 64 {
-            return Err(CryptoError::InvalidEd25519KeyLength);
-        }
-
-        let mut pk_bytes = [0u8; 32];
-        pk_bytes.copy_from_slice(&self.tee_ed25519_pubkey);
+        // 2. Verify TEE Ed25519 signature strictly
         let verifying_key = VerifyingKey::from_bytes(&pk_bytes)
             .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
 
@@ -121,7 +138,7 @@ impl DistributedHybridSignature {
         let signature = Signature::from_bytes(&sig_bytes);
 
         verifying_key
-            .verify(message, &signature)
+            .verify_strict(message, &signature)
             .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
 
         Ok(())
@@ -136,6 +153,8 @@ pub enum CryptoError {
     InvalidEd25519KeyLength,
     #[error("Ed25519 error: {0}")]
     Ed25519(String),
+    #[error("Embedded public key is not present in trusted root")]
+    UntrustedKey,
 }
 
 #[cfg(test)]
@@ -144,7 +163,7 @@ mod tests {
     use rand::rngs::OsRng;
 
     #[test]
-    fn test_mldsa65_flow() {
+    fn test_mldsa65_flow_and_lengths() {
         let keypair = MlDsa65KeyPair::generate();
         assert_eq!(keypair.public.key_bytes.len(), ml_dsa_65::PK_LEN);
         assert_eq!(keypair.public.key_bytes.len(), 1952);
