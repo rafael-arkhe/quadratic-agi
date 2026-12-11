@@ -93,3 +93,20 @@ def test_timed_out_flag_semantics():
     )
     assert timed_out is False
     assert len(sols) == 1107
+
+
+def test_audit_emits_bound_violations(monkeypatch):
+    import quadratic_agi.core.quadratic_audit_v7 as audit_mod
+
+    valid_sol = {"a0": 0, "a": [4, 0, 0], "aij": {(0, 1): 0, (0, 2): 0, (1, 2): 0}}
+    violating_sol = {"a0": 0, "a": [5, 0, 0], "aij": {(0, 1): 0, (0, 2): 0, (1, 2): 0}}
+
+    monkeypatch.setattr(audit_mod, "HAS_ORTOOLS", True)
+    monkeypatch.setattr(
+        audit_mod,
+        "enumerate_quadratic_h",
+        lambda *args, **kwargs: ([valid_sol, violating_sol], False),
+    )
+
+    result = audit_mod.audit(3, timeout=10, verbose=False)
+    assert result["bound_violations"] == 1

@@ -1,5 +1,19 @@
 name: Integration
 on:
+  pull_request:
+    paths:
+      - "packages/quadratic-agi/**"
+      - "packages/q-agi/**"
+      - "tools/cross_verification/**"
+      - "uv.lock"
+      - ".github/workflows/integration.yml"
+  push:
+    paths:
+      - "packages/quadratic-agi/**"
+      - "packages/q-agi/**"
+      - "tools/cross_verification/**"
+      - "uv.lock"
+      - ".github/workflows/integration.yml"
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
@@ -9,10 +23,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
-      - run: pip install -e packages/arkhe-attestation
-      - run: pip install -e packages/quadratic-agi
-      - run: pip install -e packages/q-agi
-      - run: pip install -e tools/cross_verification[dev]
-      - run: pytest tools/cross_verification/tests/ -v
+      - run: uv run --frozen pytest tools/cross_verification/tests/ -v
