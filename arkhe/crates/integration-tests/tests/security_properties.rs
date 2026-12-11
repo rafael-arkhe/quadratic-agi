@@ -1,15 +1,44 @@
 //! Testes de integração das propriedades de segurança.
 
-use arkhe_core::autonomy::{Action, Operation};
+use arkhe_core::autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation};
 use arkhe_core::capabilities::{Capability, CapabilityNamespace};
-use arkhe_core::enforcement::{FailClosedGate, Verdict};
-use arkhe_core::executor::{AuthorizedAction, Effect, Executor};
+use arkhe_core::enforcement::{FailClosedGate, Verdict, Verifier};
+use arkhe_core::executor::{Effect, Executor};
+use arkhe_core::ArkheKernel;
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
 use arkhe_crypto::nonce_store::InMemoryNonceStore;
 use arkhe_governance::rsi::{RsiMitigations, Update, ValidationEvidence};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+struct AlwaysAllowVerifier;
+
+impl Verifier for AlwaysAllowVerifier {
+    fn name(&self) -> &str {
+        "always-allow"
+    }
+
+    fn verify(&self, _: &Action) -> Verdict {
+        Verdict::Allowed
+    }
+}
+
+struct AlwaysDenyVerifier;
+
+impl Verifier for AlwaysDenyVerifier {
+    fn name(&self) -> &str {
+        "always-deny"
+    }
+
+    fn verify(&self, _: &Action) -> Verdict {
+        Verdict::Denied {
+            reason: "rejected by policy verifier".into(),
+        }
+    }
+}
 
 #[test]
 fn empty_gate_denies() {
@@ -26,12 +55,90 @@ fn executor_requires_authorized_action() {
             Ok(())
         }
     }
-    let exec = Executor::new(Noop);
-    let auth = AuthorizedAction {
-        action: Action::new(Operation::WriteFile),
-        capabilities: CapabilityNamespace::new(),
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
     };
+    let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
+    let auth = kernel
+        .authorize(&Action::new(Operation::WriteFile))
+        .expect("kernel should authorize consequential action when explicitly enabled");
+
+    let exec = Executor::new(Noop);
     assert!(exec.run(auth, &Capability("write".into())).is_err());
+}
+
+#[test]
+fn kernel_default_autonomy_limits_are_fail_closed() {
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("write".into()));
+
+    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), caps);
+
+    for op in [
+        Operation::WriteFile,
+        Operation::NetworkCall,
+        Operation::ModelUpdate,
+        Operation::Replicate,
+    ] {
+        assert!(matches!(
+            kernel.authorize(&Action::new(op)),
+            Err(Verdict::Denied { .. })
+        ));
+    }
+
+    assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
+    assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());
+}
+
+#[test]
+fn kernel_denies_when_gate_rejects_action() {
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysDenyVerifier));
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("read".into()));
+
+    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), caps);
+    assert!(matches!(
+        kernel.authorize(&Action::new(Operation::ReadFile)),
+        Err(Verdict::Denied { .. })
+    ));
+}
+
+#[test]
+fn kernel_authorized_action_executes_effect() {
+    struct CountingEffect(Arc<AtomicUsize>);
+    impl Effect for CountingEffect {
+        fn apply(&self, _: &Action) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("write".into()));
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::new(gate, limits, caps);
+
+    let auth = kernel
+        .authorize(&Action::new(Operation::WriteFile))
+        .expect("consequential action should be authorized when explicitly allowed");
+    assert_eq!(auth.action(), &Action::new(Operation::WriteFile));
+    assert!(auth.capabilities().has(&Capability("write".into())));
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let exec = Executor::new(CountingEffect(Arc::clone(&counter)));
+    assert!(exec.run(auth, &Capability("write".into())).is_ok());
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[test]
