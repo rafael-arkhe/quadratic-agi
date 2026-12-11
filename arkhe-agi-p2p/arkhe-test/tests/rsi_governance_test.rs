@@ -1,15 +1,14 @@
 use arkhe_afir::AfirSigner;
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, WindingAccumulatorState,
-    RSI_STEP_DELTA_SCHEMA_VERSION,
+    verify_rsi_evidence_bundle, ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
+    StepMetrics, WindingAccumulatorState, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
 
-const REAL_RSI_FIXTURE: &str =
-    include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+const REAL_RSI_FIXTURE: &str = include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
 
 fn load_fixture() -> RsiEvidenceBundle {
     serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical RSI evidence fixture JSON")
@@ -35,7 +34,12 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     );
 
     // 2. Direct manual replay through WindingAccumulatorState::wind_step + verify_state_transition
-    let mut manual_acc = WindingAccumulatorState::new(bundle.quasi_periodic_modulus);
+    let mut manual_acc = WindingAccumulatorState::try_new(
+        bundle.quasi_periodic_modulus,
+        bundle.steps.len().max(1),
+        ConvergenceBounds::default(),
+    )
+    .expect("valid accumulator state");
     for record in &bundle.steps {
         let canonical_bytes = record
             .payload
@@ -44,16 +48,20 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
         let prev_hash = manual_acc.accumulator_hash;
         assert_eq!(prev_hash.to_hex(), record.previous_accumulator_hash);
 
-        let next_hash = manual_acc.wind_step(&canonical_bytes);
+        let next_hash = manual_acc
+            .wind_step(&canonical_bytes, &StepMetrics::new(0, 0, 0))
+            .expect("wind_step must succeed");
         assert_eq!(next_hash.to_hex(), record.accumulator_hash);
         assert_eq!(manual_acc.winding_index, record.winding_index);
         assert!(
-            manual_acc.verify_state_transition(
-                &prev_hash,
-                &canonical_bytes,
-                &next_hash,
-                record.winding_index,
-            ),
+            manual_acc
+                .verify_state_transition(
+                    &prev_hash,
+                    &canonical_bytes,
+                    &next_hash,
+                    record.winding_index,
+                )
+                .is_ok(),
             "verify_state_transition failed at step {}",
             record.payload.step_index
         );
@@ -126,14 +134,23 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
 
     // 7. Direct WindingAccumulatorState::verify_state_transition rejects tampered delta bytes
     let bundle = load_fixture();
-    let mut acc = WindingAccumulatorState::new(bundle.quasi_periodic_modulus);
+    let mut acc = WindingAccumulatorState::try_new(
+        bundle.quasi_periodic_modulus,
+        bundle.steps.len().max(1),
+        ConvergenceBounds::default(),
+    )
+    .expect("valid accumulator state");
     let step0 = &bundle.steps[0];
     let delta0 = step0.payload.to_canonical_json_bytes().unwrap();
     let h0 = acc.accumulator_hash;
-    let h1 = acc.wind_step(&delta0);
+    let h1 = acc
+        .wind_step(&delta0, &StepMetrics::new(0, 0, 0))
+        .expect("wind_step must succeed");
     let mut corrupted_delta = delta0.clone();
     corrupted_delta[0] ^= 0x01;
-    assert!(!acc.verify_state_transition(&h0, &corrupted_delta, &h1, step0.winding_index));
+    assert!(acc
+        .verify_state_transition(&h0, &corrupted_delta, &h1, step0.winding_index)
+        .is_err());
 }
 
 /// Invariant I-T05 + L4 Winding Accumulator:
@@ -156,7 +173,7 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
         acc.winding_index,
         "arkhe-rsi-v3.3-sharp",
         acc.invariant_roots[0],
-        *acc.invariant_roots.last().unwrap(),
+        *acc.invariant_roots.back().unwrap(),
         rollback_state.mmr.compute_bagged_peak(),
     );
     rollback_state.receipts.push(receipt);
@@ -174,9 +191,8 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     let expected_final_root = Digest32::from_hex(&bundle.final_accumulator_hash).unwrap();
 
     // Safe rollback from 3.3.0 -> 3.1.0 preserves all MMR leaves, receipts, and sealed checkpoints
-    let rolled_back =
-        RollbackSimulator::execute_rollback("3.1.0", rollback_state.clone(), false)
-            .expect("safe rollback must succeed");
+    let rolled_back = RollbackSimulator::execute_rollback("3.1.0", rollback_state.clone(), false)
+        .expect("safe rollback must succeed");
     assert_eq!(rolled_back.version, "3.1.0");
     assert_eq!(rolled_back.mmr.len(), acc.invariant_roots.len());
     assert_eq!(rolled_back.mmr.compute_bagged_peak(), initial_peak);

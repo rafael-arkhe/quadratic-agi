@@ -9,7 +9,6 @@ use std::path::Path;
 ///
 /// Rule:
 /// flag ∉ {signature check, hash check, MMR append-only, role separation}
-
 pub const FORBIDDEN_SECURITY_GATES: &[&str] = &[
     "signature_check",
     "hash_check",
@@ -36,8 +35,8 @@ impl FeatureFlagPolicyChecker {
 
     /// Validates a TOML configuration string against invariant I-T06.
     pub fn validate_toml_str(toml_str: &str) -> Result<FeatureFlagConfig, FlagPolicyError> {
-        let config: FeatureFlagConfig = toml::from_str(toml_str)
-            .map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
+        let config: FeatureFlagConfig =
+            toml::from_str(toml_str).map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
 
         Self::validate_config(&config)?;
         Ok(config)
@@ -68,7 +67,9 @@ impl FeatureFlagPolicyChecker {
     /// Evaluates if a given flag can be safely toggled
     pub fn is_flag_allowed_to_disable(flag_name: &str) -> bool {
         let lower = flag_name.to_lowercase();
-        !FORBIDDEN_SECURITY_GATES.iter().any(|&gate| lower.contains(gate))
+        !FORBIDDEN_SECURITY_GATES
+            .iter()
+            .any(|&gate| lower.contains(gate))
     }
 }
 

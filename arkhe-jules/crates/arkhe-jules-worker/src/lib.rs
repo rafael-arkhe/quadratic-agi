@@ -15,7 +15,12 @@ pub struct JulesTestResult {
 
 impl From<arkhe_jules_client::activity::TestResult> for JulesTestResult {
     fn from(t: arkhe_jules_client::activity::TestResult) -> Self {
-        Self { command: t.command, stdout: t.stdout, stderr: t.stderr, exit_code: t.exit_code }
+        Self {
+            command: t.command,
+            stdout: t.stdout,
+            stderr: t.stderr,
+            exit_code: t.exit_code,
+        }
     }
 }
 

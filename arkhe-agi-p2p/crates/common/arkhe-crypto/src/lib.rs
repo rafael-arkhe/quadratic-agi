@@ -12,6 +12,9 @@ pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 /// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
 const ML_DSA_CONTEXT: &[u8] = &[];
 
+/// Length in bytes of a FIPS 204 ML-DSA-65 signature.
+pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlDsa65Signature {
@@ -35,8 +38,7 @@ pub struct MlDsa65KeyPair {
 
 impl MlDsa65KeyPair {
     pub fn generate() -> Self {
-        let (pk, sk) = ml_dsa_65::try_keygen()
-            .expect("FIPS 204 ML-DSA-65 key generation failed");
+        let (pk, sk) = ml_dsa_65::try_keygen().expect("FIPS 204 ML-DSA-65 key generation failed");
 
         Self {
             public: MlDsa65PublicKey {
@@ -59,8 +61,7 @@ impl MlDsa65KeyPair {
 
 impl MlDsa65PublicKey {
     pub fn verify(&self, message: &[u8], signature: &MlDsa65Signature) -> bool {
-        let Ok(pk_bytes): Result<[u8; ml_dsa_65::PK_LEN], _> =
-            self.key_bytes.as_slice().try_into()
+        let Ok(pk_bytes): Result<[u8; ml_dsa_65::PK_LEN], _> = self.key_bytes.as_slice().try_into()
         else {
             return false;
         };
@@ -90,11 +91,7 @@ pub struct DistributedHybridSignature {
 }
 
 impl DistributedHybridSignature {
-    pub fn sign(
-        pqc_key: &MlDsa65KeyPair,
-        ed_key: &SigningKey,
-        message: &[u8],
-    ) -> Self {
+    pub fn sign(pqc_key: &MlDsa65KeyPair, ed_key: &SigningKey, message: &[u8]) -> Self {
         let pqc_sig = pqc_key.sign(message);
         let ed_sig = ed_key.sign(message);
 
@@ -131,13 +128,16 @@ impl DistributedHybridSignature {
         }
 
         // 1. Verify StrongBox ML-DSA-65 signature (FIPS 204)
-        if !self.strongbox_pqc_pubkey.verify(message, &self.strongbox_pqc_sig) {
+        if !self
+            .strongbox_pqc_pubkey
+            .verify(message, &self.strongbox_pqc_sig)
+        {
             return Err(CryptoError::InvalidPqcSignature);
         }
 
         // 2. Verify TEE Ed25519 signature strictly
-        let verifying_key = VerifyingKey::from_bytes(&pk_bytes)
-            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&pk_bytes).map_err(|e| CryptoError::Ed25519(e.to_string()))?;
 
         let mut sig_bytes = [0u8; 64];
         sig_bytes.copy_from_slice(&self.tee_ed25519_sig);
@@ -268,9 +268,11 @@ mod tests {
         let msg = b"checkpoint:merkle-mountain-range-peak-hash";
 
         let hybrid = DistributedHybridSignature::sign(&pqc_key, &ed_key, msg);
-        let trusted_pqc = vec![pqc_key.public.clone()];
-        let trusted_ed = vec![ed_key.verifying_key().to_bytes()];
-        assert!(hybrid.verify_against(msg, &trusted_pqc, &trusted_ed).is_ok());
+        let trusted_pqc = [pqc_key.public.clone()];
+        let trusted_ed = [ed_key.verifying_key().to_bytes()];
+        assert!(hybrid
+            .verify_against(msg, &trusted_pqc, &trusted_ed)
+            .is_ok());
         assert!(hybrid
             .verify_against(b"corrupted", &trusted_pqc, &trusted_ed)
             .is_err());
