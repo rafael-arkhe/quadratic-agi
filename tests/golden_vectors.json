@@ -1,8 +1,7 @@
 {
   "$schema": "https://arkhe.dev/schemas/golden-vectors-v1.json",
   "version": "AKG-CBOR-v1",
-  "generated_by": "generate_vectors.py (independent python stdlib-only implementation)",
-  "generated_at": "2026-10-17T11:11:44Z",
+  "generated_by": "scripts/generate_vectors.py",
   "vectors": [
     {
       "id": "BLAKE3-001",

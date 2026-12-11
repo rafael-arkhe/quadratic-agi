@@ -1,31 +1,92 @@
+import argparse
+import difflib
 import json
+from pathlib import Path
 import struct
-from datetime import datetime, timezone
 import sys
-import subprocess
 
-def install_and_import(package):
-    try:
-        import blake3
-    except ImportError:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "blake3"])
-        import blake3
-    return blake3
+import blake3
 
-blake3 = install_and_import("blake3")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_VECTORS_PATH = REPO_ROOT / "tests" / "golden_vectors.json"
+
 
 def blake3_hash(data: bytes) -> bytes:
     return blake3.blake3(data).digest()
 
+
+def _encode_major_and_arg(major: int, val: int) -> bytes:
+    if val < 0:
+        raise ValueError("CBOR argument must be non-negative")
+    mt = major << 5
+    if val < 24:
+        return bytes([mt | val])
+    if val <= 0xFF:
+        return bytes([mt | 24, val])
+    if val <= 0xFFFF:
+        return bytes([mt | 25]) + struct.pack(">H", val)
+    if val <= 0xFFFFFFFF:
+        return bytes([mt | 26]) + struct.pack(">I", val)
+    if val <= 0xFFFFFFFFFFFFFFFF:
+        return bytes([mt | 27]) + struct.pack(">Q", val)
+    raise ValueError(f"CBOR integer out of 64-bit range: {val}")
+
+
+def encode_canonical_cbor(value) -> bytes:
+    """Deterministic RFC 8949 / AKG-CBOR-v1 canonical CBOR encoder.
+
+    Follows AKG-CBOR-v1 rules:
+    - Shortest-form integer and length encodings (RFC 8949 §4.2.1).
+    - Length-first, then bytewise lexicographical map key ordering.
+    - Floating-point values are forbidden.
+    """
+    if value is None:
+        return b"\xf6"
+    if isinstance(value, bool):
+        return b"\xf5" if value else b"\xf4"
+    if isinstance(value, int):
+        if value >= 0:
+            return _encode_major_and_arg(0, value)
+        return _encode_major_and_arg(1, -1 - value)
+    if isinstance(value, float):
+        raise ValueError("Floats are forbidden in AKG-CBOR-v1")
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        return _encode_major_and_arg(2, len(raw)) + raw
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+        return _encode_major_and_arg(3, len(encoded)) + encoded
+    if isinstance(value, (list, tuple)):
+        parts = [_encode_major_and_arg(4, len(value))]
+        for item in value:
+            parts.append(encode_canonical_cbor(item))
+        return b"".join(parts)
+    if isinstance(value, dict):
+        encoded_entries = [
+            (encode_canonical_cbor(k), encode_canonical_cbor(v))
+            for k, v in value.items()
+        ]
+        encoded_entries.sort(key=lambda pair: (len(pair[0]), pair[0]))
+        parts = [_encode_major_and_arg(5, len(encoded_entries))]
+        for ek, ev in encoded_entries:
+            parts.append(ek)
+            parts.append(ev)
+        return b"".join(parts)
+    raise TypeError(f"Unsupported type for AKG-CBOR-v1 encoding: {type(value).__name__}")
+
+
 def leaf_hash(leaf_data: bytes) -> bytes:
-    return blake3_hash(b'\x00' + leaf_data)
+    return blake3_hash(b"\x00" + leaf_data)
+
 
 def node_hash(left: bytes, right: bytes) -> bytes:
-    return blake3_hash(b'\x01' + left + right)
+    return blake3_hash(b"\x01" + left + right)
+
 
 def bag_hash(size: int, right_peak: bytes, left_acc: bytes) -> bytes:
-    size_prefix = struct.pack('<Q', size)
-    return blake3_hash(b'\x02' + size_prefix + right_peak + left_acc)
+    size_prefix = struct.pack("<Q", size)
+    return blake3_hash(b"\x02" + size_prefix + right_peak + left_acc)
+
 
 def mmr_peaks(leaves):
     peaks = []
@@ -48,29 +109,34 @@ def mmr_peaks(leaves):
 
     peak_hashes = []
     for start_idx, size in peaks:
-        level_hashes = [leaf_hash(bytes.fromhex(leaves[i])) for i in range(start_idx, start_idx + size)]
+        level_hashes = [
+            leaf_hash(bytes.fromhex(leaves[i]))
+            for i in range(start_idx, start_idx + size)
+        ]
         while len(level_hashes) > 1:
             next_level = []
             for i in range(0, len(level_hashes), 2):
-                next_level.append(node_hash(level_hashes[i], level_hashes[i+1]))
+                next_level.append(node_hash(level_hashes[i], level_hashes[i + 1]))
             level_hashes = next_level
         peak_hashes.append(level_hashes[0])
 
     return peak_hashes
 
+
 def mmr_root(leaves):
     peaks = mmr_peaks(leaves)
     if not peaks:
-        return blake3_hash(b'')
+        return blake3_hash(b"")
 
     if len(peaks) == 1:
         return peaks[0]
 
     acc = peaks[-1]
-    for i in range(len(peaks)-2, -1, -1):
+    for i in range(len(peaks) - 2, -1, -1):
         acc = bag_hash(len(leaves), acc, peaks[i])
 
     return acc
+
 
 def mmr_inclusion_proof(leaves, target_index):
     n = len(leaves)
@@ -102,7 +168,10 @@ def mmr_inclusion_proof(leaves, target_index):
     proof_hashes = []
     proof_directions = []
 
-    level_hashes = [leaf_hash(bytes.fromhex(leaves[i])) for i in range(target_start, target_start + target_size)]
+    level_hashes = [
+        leaf_hash(bytes.fromhex(leaves[i]))
+        for i in range(target_start, target_start + target_size)
+    ]
     current_pos = target_index - target_start
 
     while len(level_hashes) > 1:
@@ -115,7 +184,7 @@ def mmr_inclusion_proof(leaves, target_index):
 
         next_level = []
         for i in range(0, len(level_hashes), 2):
-            next_level.append(node_hash(level_hashes[i], level_hashes[i+1]))
+            next_level.append(node_hash(level_hashes[i], level_hashes[i + 1]))
 
         level_hashes = next_level
         current_pos //= 2
@@ -128,122 +197,190 @@ def mmr_inclusion_proof(leaves, target_index):
 
     return proof_hashes, proof_directions
 
+
 def generate_golden_vectors():
     vectors = []
 
-    vectors.append({
-        "id": "BLAKE3-001",
-        "component": "BLAKE3",
-        "normative_source": "BLAKE3 Official Test Vectors (empty input)",
-        "description": "BLAKE3 hash of empty input (32-byte output)",
-        "input": {"data_hex": "", "domain": "none"},
-        "expected_output": {"hash_hex": blake3_hash(b"").hex()}
-    })
-
-    vectors.append({
-        "id": "BLAKE3-002",
-        "component": "BLAKE3",
-        "normative_source": "BLAKE3 Official Test Vectors (input 'abc')",
-        "description": "BLAKE3 hash of ASCII 'abc'",
-        "input": {"data_hex": "616263", "domain": "none"},
-        "expected_output": {"hash_hex": blake3_hash(b"abc").hex()}
-    })
-
-    cbor_hex = "a3676c6963656e7365634d49546c617263686974656374757265656c6c616d616e636f6e746578745f6c656e677468191000"
-    vectors.append({
-        "id": "GGUF-CANON-001",
-        "component": "GGUF Canonicalization",
-        "normative_source": "AKG-CBOR-v1 (RFC 8949 §4.2.1)",
-        "description": "Canonical CBOR encoding of GGUF metadata map",
-        "input": {
-            "metadata": {
-                "architecture": "llama",
-                "context_length": 4096,
-                "license": "MIT"
-            }
-        },
-        "expected_output": {
-            "canonical_cbor_hex": cbor_hex,
-            "canonical_hash_hex": blake3_hash(bytes.fromhex(cbor_hex)).hex()
+    vectors.append(
+        {
+            "id": "BLAKE3-001",
+            "component": "BLAKE3",
+            "normative_source": "BLAKE3 Official Test Vectors (empty input)",
+            "description": "BLAKE3 hash of empty input (32-byte output)",
+            "input": {"data_hex": "", "domain": "none"},
+            "expected_output": {"hash_hex": blake3_hash(b"").hex()},
         }
-    })
+    )
+
+    vectors.append(
+        {
+            "id": "BLAKE3-002",
+            "component": "BLAKE3",
+            "normative_source": "BLAKE3 Official Test Vectors (input 'abc')",
+            "description": "BLAKE3 hash of ASCII 'abc'",
+            "input": {"data_hex": "616263", "domain": "none"},
+            "expected_output": {"hash_hex": blake3_hash(b"abc").hex()},
+        }
+    )
+
+    gguf_metadata = {
+        "architecture": "llama",
+        "context_length": 4096,
+        "license": "MIT",
+    }
+    gguf_cbor_bytes = encode_canonical_cbor(gguf_metadata)
+    vectors.append(
+        {
+            "id": "GGUF-CANON-001",
+            "component": "GGUF Canonicalization",
+            "normative_source": "AKG-CBOR-v1 (RFC 8949 §4.2.1)",
+            "description": "Canonical CBOR encoding of GGUF metadata map",
+            "input": {"metadata": gguf_metadata},
+            "expected_output": {
+                "canonical_cbor_hex": gguf_cbor_bytes.hex(),
+                "canonical_hash_hex": blake3_hash(gguf_cbor_bytes).hex(),
+            },
+        }
+    )
 
     for size in [1, 3, 4, 5, 7]:
-        leaves = [str(i+1).zfill(64) for i in range(size)]
+        leaves = [str(i + 1).zfill(64) for i in range(size)]
 
         target_index = min(2, size - 1)
-        if target_index < 0: target_index = 0
+        if target_index < 0:
+            target_index = 0
 
         root = mmr_root(leaves)
         proof_hashes, proof_directions = mmr_inclusion_proof(leaves, target_index)
 
-        vectors.append({
-            "id": f"MMR-{size:03d}",
-            "component": "WormGraph MMR",
-            "normative_source": "RFC 6962 + Arkhe Domain Separation",
-            "description": f"Merkle Mountain Range of {size} leaves, inclusion proof for leaf index {target_index}",
+        vectors.append(
+            {
+                "id": f"MMR-{size:03d}",
+                "component": "WormGraph MMR",
+                "normative_source": "RFC 6962 + Arkhe Domain Separation",
+                "description": (
+                    f"Merkle Mountain Range of {size} leaves, "
+                    f"inclusion proof for leaf index {target_index}"
+                ),
+                "input": {
+                    "leaves": leaves,
+                    "target_index": target_index,
+                    "hash_function": "BLAKE3",
+                    "leaf_prefix": "00",
+                    "node_prefix": "01",
+                    "bag_prefix": "02",
+                },
+                "expected_output": {
+                    "root_hash_hex": root.hex(),
+                    "inclusion_proof_hashes": proof_hashes,
+                    "inclusion_proof_directions": proof_directions,
+                },
+            }
+        )
+
+    c2pa_claim = {
+        "claim_generator_info": "Arkhe/1.0",
+        "instanceID": "urn:uuid:dummy",
+        "signature": "sig_dummy",
+        "alg": "sha256",
+    }
+    c2pa_cbor_bytes = encode_canonical_cbor(c2pa_claim)
+    vectors.append(
+        {
+            "id": "C2PA-001",
+            "component": "C2PA Manifest Parsing",
+            "normative_source": "C2PA Spec 2.3 (Claim Canonicalization)",
+            "description": "Extraction and canonicalization of C2PA claim-map-v2 fields",
+            "input": {"claim_json": c2pa_claim},
+            "expected_output": {
+                "canonical_cbor_hex": c2pa_cbor_bytes.hex(),
+                "claim_hash_hex": blake3_hash(c2pa_cbor_bytes).hex(),
+            },
+        }
+    )
+
+    vectors.append(
+        {
+            "id": "C2PA-NEG-001",
+            "component": "C2PA Manifest Parsing",
+            "normative_source": "C2PA Spec 2.3 (Claim Canonicalization)",
+            "description": "Malformed C2PA claim missing required fields, should be rejected",
             "input": {
-                "leaves": leaves,
-                "target_index": target_index,
-                "hash_function": "BLAKE3",
-                "leaf_prefix": "00",
-                "node_prefix": "01",
-                "bag_prefix": "02"
+                "claim_json": {
+                    "claim_generator": "Arkhe/1.0",
+                    "title": "test_asset.jpg",
+                    "format": "image/jpeg",
+                    "alg": "Ed25519",
+                }
             },
             "expected_output": {
-                "root_hash_hex": root.hex(),
-                "inclusion_proof_hashes": proof_hashes,
-                "inclusion_proof_directions": proof_directions
-            }
-        })
-
-    c2pa_cbor_hex = "a463616c6766736861323536697369676e6174757265697369675f64756d6d796a696e7374616e636549446e75726e3a757569643a64756d6d7974636c61696d5f67656e657261746f725f696e666f6941726b68652f312e30"
-    vectors.append({
-        "id": "C2PA-001",
-        "component": "C2PA Manifest Parsing",
-        "normative_source": "C2PA Spec 2.3 (Claim Canonicalization)",
-        "description": "Extraction and canonicalization of C2PA claim-map-v2 fields",
-        "input": {
-            "claim_json": {
-                "claim_generator_info": "Arkhe/1.0",
-                "instanceID": "urn:uuid:dummy",
-                "signature": "sig_dummy",
-                "alg": "sha256"
-            }
-        },
-        "expected_output": {
-            "canonical_cbor_hex": c2pa_cbor_hex,
-            "claim_hash_hex": blake3_hash(bytes.fromhex(c2pa_cbor_hex)).hex()
+                "canonical_cbor_hex": "",
+                "claim_hash_hex": "",
+            },
         }
-    })
-
-    vectors.append({
-        "id": "C2PA-NEG-001",
-        "component": "C2PA Manifest Parsing",
-        "normative_source": "C2PA Spec 2.3 (Claim Canonicalization)",
-        "description": "Malformed C2PA claim missing required fields, should be rejected",
-        "input": {
-            "claim_json": {
-                "claim_generator": "Arkhe/1.0",
-                "title": "test_asset.jpg",
-                "format": "image/jpeg",
-                "alg": "Ed25519"
-            }
-        },
-        "expected_output": {
-            "canonical_cbor_hex": "",
-            "claim_hash_hex": ""
-        }
-    })
+    )
 
     return {
         "$schema": "https://arkhe.dev/schemas/golden-vectors-v1.json",
         "version": "AKG-CBOR-v1",
-        "generated_by": "hand-authored-contract",
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "vectors": vectors
+        "generated_by": "scripts/generate_vectors.py",
+        "vectors": vectors,
     }
 
+
+def render_golden_vectors() -> str:
+    return json.dumps(generate_golden_vectors(), indent=2) + "\n"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Deterministic generator and drift checker for Arkhe golden vectors."
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify that the target golden_vectors.json matches generated output.",
+    )
+    mode.add_argument(
+        "--write",
+        action="store_true",
+        help="Write deterministic golden vectors directly to the target path.",
+    )
+    parser.add_argument(
+        "--target",
+        type=Path,
+        default=DEFAULT_VECTORS_PATH,
+        help="Path to golden_vectors.json (default: tests/golden_vectors.json).",
+    )
+    args = parser.parse_args(argv)
+
+    rendered = render_golden_vectors()
+
+    if args.check:
+        if not args.target.exists():
+            print(f"ERROR: Missing golden vectors file: {args.target}", file=sys.stderr)
+            return 1
+        actual = args.target.read_text(encoding="utf-8")
+        if actual != rendered:
+            diff = difflib.unified_diff(
+                actual.splitlines(keepends=True),
+                rendered.splitlines(keepends=True),
+                fromfile=str(args.target),
+                tofile="generated",
+            )
+            sys.stderr.writelines(diff)
+            return 1
+        return 0
+
+    if args.write:
+        args.target.parent.mkdir(parents=True, exist_ok=True)
+        args.target.write_text(rendered, encoding="utf-8")
+        return 0
+
+    sys.stdout.write(rendered)
+    return 0
+
+
 if __name__ == "__main__":
-    vectors = generate_golden_vectors()
-    print(json.dumps(vectors, indent=2))
+    raise SystemExit(main())
