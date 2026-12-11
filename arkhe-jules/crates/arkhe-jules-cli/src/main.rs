@@ -3,7 +3,7 @@ use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     CognitiveOperation, ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
 };
-use arkhe_jules_journal::{AdmissionResult, InMemoryJournal};
+use arkhe_jules_journal::{AdmissionResult, FileJournal};
 use arkhe_jules_kernel::{
     Binding, ContainmentGate, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
     GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
@@ -13,6 +13,7 @@ use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord, JULES_MODULE_ID};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -44,6 +45,9 @@ enum Cmd {
         /// Optional hex-encoded 32-byte Ed25519 signing seed for the local worker key.
         #[arg(long)]
         worker_signing_key: Option<String>,
+        /// Path to the durable local operation journal file.
+        #[arg(long, default_value = ".arkhe-jules-journal.json")]
+        journal_path: PathBuf,
     },
     /// Mostra o perfil MMR de uma sequência de hashes.
     Mmr {
@@ -171,6 +175,7 @@ async fn main() -> Result<()> {
             approval_pubkey,
             approval_signature,
             worker_signing_key,
+            journal_path,
         } => {
             let parameters_bytes = serde_json::to_vec(&serde_json::json!({
                 "repo": repo,
@@ -194,11 +199,24 @@ async fn main() -> Result<()> {
             let params_digest = intent.parameters_digest();
             let policy_digest = ContentHash::hash(b"v1");
 
-            let journal = Arc::new(InMemoryJournal::new());
-            match journal.admit_operation(op_id, params_digest) {
-                AdmissionResult::New | AdmissionResult::RetryIdempotent { .. } => {}
+            let journal = Arc::new(FileJournal::open(&journal_path)?);
+            match journal.admit_operation(op_id, params_digest)? {
+                AdmissionResult::New => {}
+                AdmissionResult::AlreadyCompleted { response, .. } => {
+                    println!("{}", String::from_utf8_lossy(&response));
+                    return Ok(());
+                }
+                AdmissionResult::InFlight { .. } => {
+                    anyhow::bail!("operation {op_id} is already in flight");
+                }
+                AdmissionResult::PriorFailure { .. } => {
+                    anyhow::bail!("operation {op_id} previously failed");
+                }
+                AdmissionResult::ManualReconciliationRequired { .. } => {
+                    anyhow::bail!("operation {op_id} requires manual reconciliation");
+                }
                 AdmissionResult::Conflict { .. } => {
-                    anyhow::bail!("operation journal conflict");
+                    anyhow::bail!("operation journal conflict for {op_id}");
                 }
             }
 
@@ -243,24 +261,49 @@ async fn main() -> Result<()> {
             let permit = match gate.authorize_dispatch(&intent) {
                 GateDecision::Permit(permit) => permit,
                 GateDecision::Reject(r) => {
-                    journal.mark_failed(op_id);
+                    journal.mark_failed(op_id)?;
                     anyhow::bail!("pre-dispatch gate rejected: {r}");
                 }
                 GateDecision::Allow { .. } => {
-                    journal.mark_failed(op_id);
+                    journal.mark_failed(op_id)?;
                     anyhow::bail!("unexpected Allow decision during pre-dispatch phase");
                 }
             };
 
-            let api_key = std::env::var("JULES_API_KEY")?;
+            let api_key = match std::env::var("JULES_API_KEY") {
+                Ok(key) => key,
+                Err(err) => {
+                    journal.mark_failed(op_id)?;
+                    return Err(err.into());
+                }
+            };
             let client = JulesClient::new(api_key);
 
-            let session =
-                dispatch_permitted_session(&client, &permit, &prompt, &repo, &branch).await?;
+            let session = match dispatch_permitted_session(&client, &permit, &prompt, &repo, &branch)
+                .await
+            {
+                Ok(session) => session,
+                Err(err) => {
+                    journal.mark_failed(op_id)?;
+                    return Err(err);
+                }
+            };
             tracing::info!(session = %session.name, "sessão criada");
-            let completed = client.wait_for_completion(&session.name, 120).await?;
-            let (diff, diff_source) = client.extract_diff(&completed, &session.name).await?;
-            let activities = client.get_activities(&session.name).await?;
+            let remote_result = async {
+                let completed = client.wait_for_completion(&session.name, 120).await?;
+                let (diff, diff_source) = client.extract_diff(&completed, &session.name).await?;
+                let activities = client.get_activities(&session.name).await?;
+                Ok::<_, anyhow::Error>((completed, diff, diff_source, activities))
+            }
+            .await;
+
+            let (completed, diff, diff_source, activities) = match remote_result {
+                Ok(res) => res,
+                Err(err) => {
+                    journal.mark_manual_reconciliation(op_id)?;
+                    return Err(err);
+                }
+            };
             let tests: Vec<JulesTestResult> = JulesClient::extract_test_results(&activities)
                 .into_iter()
                 .map(Into::into)
@@ -292,11 +335,11 @@ async fn main() -> Result<()> {
             match gate.verify_execution(&intent, &permit, Some(&wer)) {
                 GateDecision::Allow { .. } => {}
                 GateDecision::Reject(r) => {
-                    journal.mark_failed(op_id);
+                    journal.mark_failed(op_id)?;
                     anyhow::bail!("post-execution gate rejected: {r}");
                 }
                 GateDecision::Permit(_) => {
-                    journal.mark_failed(op_id);
+                    journal.mark_failed(op_id)?;
                     anyhow::bail!("unexpected Permit decision during post-execution phase");
                 }
             }
@@ -307,7 +350,7 @@ async fn main() -> Result<()> {
             tracing::info!(?review_decision, "review decision");
 
             if review_decision == ReviewDecision::AutoReject {
-                journal.mark_failed(op_id);
+                journal.mark_failed(op_id)?;
                 anyhow::bail!("review router rejected execution result");
             }
 
@@ -319,7 +362,7 @@ async fn main() -> Result<()> {
                 "wer": wer,
                 "mmr_root": mmr.root(),
             }))?;
-            journal.mark_completed(op_id, response.clone());
+            journal.mark_completed(op_id, response.clone())?;
             println!("{}", String::from_utf8_lossy(&response));
         }
         Cmd::Mmr { hashes } => {
@@ -337,6 +380,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_jules_journal::InMemoryJournal;
     use arkhe_jules_kernel::{approval_signing_payload, ContainmentRejection};
     use ed25519_dalek::Signer;
 
@@ -378,7 +422,7 @@ mod tests {
         let params_digest = intent.parameters_digest();
 
         let journal = Arc::new(InMemoryJournal::new());
-        journal.admit_operation(op_id, params_digest);
+        journal.admit_operation(op_id, params_digest).unwrap();
 
         let approver = SigningKey::from_bytes(&[7u8; 32]);
         let worker_key = SigningKey::from_bytes(&[9u8; 32]);
@@ -446,5 +490,42 @@ mod tests {
             gate.verify_execution(&intent, &permit, Some(&wer)),
             GateDecision::Allow { .. }
         ));
+    }
+
+    #[test]
+    fn cli_run_parses_default_and_custom_journal_path() {
+        let default_cli = Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix bug",
+        ])
+        .unwrap();
+        match default_cli.cmd {
+            Cmd::Run { journal_path, .. } => {
+                assert_eq!(journal_path, PathBuf::from(".arkhe-jules-journal.json"));
+            }
+            _ => panic!("expected Cmd::Run"),
+        }
+
+        let custom_cli = Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix bug",
+            "--journal-path",
+            "/tmp/custom-journal.json",
+        ])
+        .unwrap();
+        match custom_cli.cmd {
+            Cmd::Run { journal_path, .. } => {
+                assert_eq!(journal_path, PathBuf::from("/tmp/custom-journal.json"));
+            }
+            _ => panic!("expected Cmd::Run"),
+        }
     }
 }
