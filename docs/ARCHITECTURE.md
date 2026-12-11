@@ -125,17 +125,30 @@ Congelamento público formal de especificações e metodologia:
 
 ## 4. Invariantes do Sistema (Fail-Closed Guarantees)
 
-O ecossistema Arkhe opera sob os invariantes centralizados em `arkhe-core::registry`:
+O ecossistema Arkhe opera sob os 18 invariantes constitucionais tipados e centralizados em `arkhe-core::registry::ArkheInvariant`, alinhados com a [RFC-0003 / ADR-016](../arkhe-git/rfcs/0003-epistemic-economic-separation/README.md):
 
-1. **INV-ARKHE-01 a INV-ARKHE-10 (TCB & Epistemic Boundaries)**:
-   - A autoridade de execução reside exclusivamente no Kernel (código Rust determinístico). A cognição e redes neurais são consideradas não confiáveis por padrão.
-   - Decisões de contenção (`VerificationOutcome`) são discretas: `Pass`, `Fail`, `Inconclusive`. Proibido o uso de valores de confiança flutuantes (`f64`).
-2. **INV-ARKHE-11 a INV-ARKHE-13 (Kernel Confinement)**:
-   - Nenhuma transação pode ser autorizada sem confirmação de idempotência emitida pelo `OperationJournal`.
-   - Modificações de código exigem a presença comprovada de um `WorkerExecutionRecord` assinado com hash de testes passando (`SelfCheckResult::Pass`).
-3. **INV-ARKHE-14 a INV-ARKHE-18 (Autonomy & Hard Gates)**:
-   - Reparos de bugs e correções de segurança exigem verificação independente externa.
-   - Proibição absoluta de atenuação silenciosa de restrições de segurança ou expansão não supervisionada de privilégios.
+1. **INV-ARKHE-01 a INV-ARKHE-06 (TCB & Epistemic Boundaries)**:
+   - **INV-ARKHE-01 (Deterministic Kernel Authority)**: A autoridade de execução reside exclusivamente no Kernel (código Rust determinístico). A cognição e redes neurais são consideradas não confiáveis por padrão.
+   - **INV-ARKHE-02 (Discrete Verification Outcomes)**: Decisões de contenção (`VerificationOutcome`) são estritamente discretas: `Pass`, `Fail`, `Inconclusive`. Proibido o uso de pontuações contínuas flutuantes (`f64`) em decisões de autorização.
+   - **INV-ARKHE-03 (Fail-Closed By Default)**: Ausência de verificadores configurados, falta de cobertura para invariantes obrigatórios ou qualquer resultado `Fail` / `Inconclusive` bloqueiam a ação.
+   - **INV-ARKHE-04 (Explicit Capability Isolation)**: A execução de efeitos exige um `AuthorizedAction` com a capacidade explícita requerida; autoridade ambiente é proibida.
+   - **INV-ARKHE-05 (Observation-Proof-Decision Separation)**: `Observação ≠ Prova ≠ Decisão Política`; medições brutas não substituem evidência verificada.
+   - **INV-ARKHE-06 (Canonical Content-Addressed Hashing)**: Intenções, payloads e provas utilizam codificação determinística `AKG-CBOR-v1` e digests `BLAKE3` com separação de domínios.
+2. **INV-ARKHE-07 a INV-ARKHE-10 (Kernel Confinement)**:
+   - **INV-ARKHE-07 (Journal Idempotency Confinement)**: Nenhuma transação ou atualização consequencial pode ser autorizada sem confirmação de idempotência contra replay (`OperationJournal` / registro de evidências consumidas).
+   - **INV-ARKHE-08 (Signed Worker Execution Record Confinement)**: Modificações de código ou estado exigem a presença comprovada de um `WorkerExecutionRecord` assinado com verificação de testes passando (`SelfCheckResult::Pass`).
+   - **INV-ARKHE-09 (Package-to-Hash Cryptographic Binding)**: Todo artefato, pacote de pesos ou payload de atualização deve corresponder integralmente ao seu hash criptográfico declarado antes da ativação.
+   - **INV-ARKHE-10 (Bounded Epoch & Temporal Freshness)**: Evidências de verificação, desafios e agentes de invariantes devem estar dentro da janela temporal/época válida; atestações expiradas ou futuras são rejeitadas.
+3. **INV-ARKHE-11 a INV-ARKHE-13 (Epistemic-Economic Separation — RFC-0003 / ADR-016)**:
+   - **INV-ARKHE-11 (Non-Substitutability of Economic and Epistemic Security)**: `EconomicSecurity` e `EpistemicValidity` são não-substituíveis (`EconomicBond ≠ Evidence ≠ VerificationOutcome ≠ EconomicDecision`).
+   - **INV-ARKHE-12 (Compensation Independence)**: A remuneração do verificador não determina a validade de um `VerificationRecord`, e uma verificação válida não cria automaticamente direito económico.
+   - **INV-ARKHE-13 (Evidence Is Persistently Referenceable)**: Evidência content-addressed mantém identidade estável por referência; a sua suficiência deve ser reavaliada no contexto corrente.
+4. **INV-ARKHE-14 a INV-ARKHE-18 (Autonomy & Hard Gates)**:
+   - **INV-ARKHE-14 (Independent Repair Verification)**: Reparos de bugs, promoções e atualizações constitucionais exigem verificação independente externa (incluindo quórum de verificadores distintos para mudanças constitucionais).
+   - **INV-ARKHE-15 (No Guardrail Self-Weakening)**: Reparos ou adaptações não podem atenuar silenciosamente o guardrail ou a política que os rejeitou.
+   - **INV-ARKHE-16 (Deterministic Enforcement Dominates Confidence)**: Pontuações de confiança ou heurísticas nunca sobrepõem hard gates determinísticos.
+   - **INV-ARKHE-17 (Bounded Adaptation)**: A autoridade adaptativa deve permanecer estritamente dentro do envelope constitucional.
+   - **INV-ARKHE-18 (Autonomous Capability Expansion Is Forbidden)**: Expansão autônoma de privilégios ou auto-replicação não supervisionada é estritamente proibida.
 
 ---
 

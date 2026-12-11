@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dev-dependencies]
+arkhe-agents = { path = "../arkhe-agents" }
 arkhe-core = { path = "../arkhe-core" }
 arkhe-verify = { path = "../arkhe-verify" }
 arkhe-crypto = { path = "../arkhe-crypto" }
@@ -11,6 +12,7 @@ arkhe-governance = { path = "../arkhe-governance" }
 arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 rand.workspace = true
 ed25519-dalek.workspace = true
+sha2.workspace = true
 
 [dependencies]
 hex.workspace = true
