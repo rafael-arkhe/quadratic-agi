@@ -201,15 +201,20 @@
       "description": "Extraction and canonicalization of C2PA claim-map-v2 fields",
       "input": {
         "claim_json": {
-          "claim_generator_info": "Arkhe/1.0",
+          "claim_generator_info": [
+            {
+              "name": "Arkhe",
+              "version": "1.0"
+            }
+          ],
           "instanceID": "urn:uuid:dummy",
           "signature": "sig_dummy",
           "alg": "sha256"
         }
       },
       "expected_output": {
-        "canonical_cbor_hex": "a463616c6766736861323536697369676e6174757265697369675f64756d6d796a696e7374616e636549446e75726e3a757569643a64756d6d7974636c61696d5f67656e657261746f725f696e666f6941726b68652f312e30",
-        "claim_hash_hex": "f882a6d9ffe8387247eaa5f1197c13c113447e54fa76c894c51681b24fc5b552"
+        "canonical_cbor_hex": "a463616c6766736861323536697369676e6174757265697369675f64756d6d796a696e7374616e636549446e75726e3a757569643a64756d6d7974636c61696d5f67656e657261746f725f696e666f81a2646e616d656541726b68656776657273696f6e63312e30",
+        "claim_hash_hex": "3d0295b5dd75dc0d496b6f07fbe5b746841368f2c499e532e7eba5e6ab95f0b5"
       }
     },
     {

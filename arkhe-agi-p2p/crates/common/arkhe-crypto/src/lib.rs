@@ -1,7 +1,13 @@
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use serde::{Deserialize, Serialize};
+
+/// Byte length of a FIPS 204 ML-DSA-65 public key.
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
+
+/// Byte length of a FIPS 204 ML-DSA-65 signature.
+pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
 /// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
 const ML_DSA_CONTEXT: &[u8] = &[];
@@ -262,11 +268,17 @@ mod tests {
         let msg = b"checkpoint:merkle-mountain-range-peak-hash";
 
         let hybrid = DistributedHybridSignature::sign(&pqc_key, &ed_key, msg);
-        assert!(hybrid.verify(msg).is_ok());
-        assert!(hybrid.verify(b"corrupted").is_err());
+        let trusted_pqc = vec![pqc_key.public.clone()];
+        let trusted_ed = vec![ed_key.verifying_key().to_bytes()];
+        assert!(hybrid.verify_against(msg, &trusted_pqc, &trusted_ed).is_ok());
+        assert!(hybrid
+            .verify_against(b"corrupted", &trusted_pqc, &trusted_ed)
+            .is_err());
 
         let mut tampered_pqc = hybrid.clone();
         tampered_pqc.strongbox_pqc_sig.sig_bytes[0] ^= 0xFF;
-        assert!(tampered_pqc.verify(msg).is_err());
+        assert!(tampered_pqc
+            .verify_against(msg, &trusted_pqc, &trusted_ed)
+            .is_err());
     }
 }
