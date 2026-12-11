@@ -2,7 +2,7 @@ use arkhe_jules_core::{
     CognitiveOperation, ContentHash, ContextEntry, ContextKind, Did, RequestIdentity,
     SelfCheckResult, Timestamp, WorkIntent, WorkIntentType, WorkerExecutionRecord,
 };
-use arkhe_jules_journal::InMemoryJournal;
+use arkhe_jules_journal::{FileJournal, InMemoryJournal};
 use arkhe_jules_kernel::{
     approval_signing_payload, verification_signing_payload, Binding, ContainmentGate,
     ContainmentRejection, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
@@ -120,7 +120,7 @@ impl Fixture {
         let policy_digest = ContentHash::hash(b"policy-v1");
         let intent = make_intent(b"{\"prompt\":\"fix bug\"}");
         let journal = Arc::new(InMemoryJournal::new());
-        journal.admit_operation(intent.operation_id(), intent.parameters_digest());
+        journal.admit_operation(intent.operation_id(), intent.parameters_digest()).unwrap();
 
         let approver1_key = SigningKey::from_bytes(&[1u8; 32]);
         let approver2_key = SigningKey::from_bytes(&[2u8; 32]);
@@ -369,7 +369,9 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
 
     // Parameters mismatch in journal
     let mismatch_journal = Arc::new(InMemoryJournal::new());
-    mismatch_journal.admit_operation(fx.intent.operation_id(), ContentHash::hash(b"other-params"));
+    mismatch_journal
+        .admit_operation(fx.intent.operation_id(), ContentHash::hash(b"other-params"))
+        .unwrap();
     let gate_mismatch = ContainmentGate {
         policy_digest: fx.policy_digest,
         policy: Box::new(TestPolicy {
@@ -390,7 +392,9 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
     );
 
     // Journal conflict triggered by second admission with different params
-    mismatch_journal.admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest());
+    mismatch_journal
+        .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
+        .unwrap();
     assert_eq!(
         gate_mismatch.authorize_dispatch(&fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalConflict)
@@ -423,8 +427,10 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
 
     // Failed journal status
     let failed_journal = Arc::new(InMemoryJournal::new());
-    failed_journal.admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest());
-    failed_journal.mark_failed(fx.intent.operation_id());
+    failed_journal
+        .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
+        .unwrap();
+    failed_journal.mark_failed(fx.intent.operation_id()).unwrap();
     let gate_failed = ContainmentGate {
         policy_digest: fx.policy_digest,
         policy: Box::new(TestPolicy {
@@ -441,7 +447,7 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
     };
     assert_eq!(
         gate_failed.authorize_dispatch(&fx.intent),
-        GateDecision::Reject(ContainmentRejection::JournalStatusInvalid)
+        GateDecision::Reject(ContainmentRejection::JournalPriorFailure)
     );
 }
 
@@ -1023,4 +1029,141 @@ fn verifies_and_rejects_approval_evidence_paths() {
         gate.authorize_dispatch(&fx.intent),
         GateDecision::Permit(_)
     ));
+}
+
+#[test]
+fn rejects_every_non_new_journal_status_and_journal_error() {
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+
+    let cases = [
+        (JournalStatus::Pending, ContainmentRejection::JournalInFlight),
+        (JournalStatus::Completed, ContainmentRejection::JournalAlreadyCompleted),
+        (JournalStatus::Failed, ContainmentRejection::JournalPriorFailure),
+        (
+            JournalStatus::ManualReconciliationRequired,
+            ContainmentRejection::JournalManualReconciliationRequired,
+        ),
+        (JournalStatus::Conflict, ContainmentRejection::JournalConflict),
+    ];
+
+    for (status, expected_rejection) in cases {
+        let store = Arc::new(StaticJournalStore(JournalLookup::Admitted {
+            operation_id: fx.intent.operation_id(),
+            parameters_digest: fx.intent.parameters_digest(),
+            status,
+        }));
+        let gate = ContainmentGate {
+            policy_digest: fx.policy_digest,
+            policy: Box::new(TestPolicy {
+                digest: fx.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                    evidence_hash: Some(fx.approval_hash),
+                }],
+                post_reqs: vec![],
+            }),
+            evidence: fx.store.clone(),
+            journal: store,
+            keys: fx.keys.clone(),
+        };
+        assert_eq!(
+            gate.authorize_dispatch(&fx.intent),
+            GateDecision::Reject(expected_rejection),
+            "expected rejection for JournalStatus::{status:?}"
+        );
+    }
+
+    // JournalLookup::Error fails closed
+    let err_store =
+        Arc::new(StaticJournalStore(JournalLookup::Error("journal lock poisoned".into())));
+    let err_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: err_store,
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        err_gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalError("journal lock poisoned".into()))
+    );
+}
+
+#[test]
+fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+
+    let path = std::env::temp_dir().join(format!(
+        "arkhe-jules-kernel-file-journal-test-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    let file_journal = Arc::new(FileJournal::open(&path).unwrap());
+    file_journal
+        .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
+        .unwrap();
+
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        evidence: fx.store.clone(),
+        journal: file_journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    let permit = match gate.authorize_dispatch(&fx.intent) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected Permit, got {other:?}"),
+    };
+
+    // Once completed, gate rejects both dispatch and post-execution verification
+    file_journal.mark_completed(fx.intent.operation_id(), b"done".to_vec()).unwrap();
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
+    );
+    let wer = fx.make_signed_wer();
+    fx.store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
+    );
+
+    // ManualReconciliationRequired is also rejected
+    let mut manual_intent = make_intent(b"{\"prompt\":\"manual\"}");
+    manual_intent.request_identity = RequestIdentity(ContentHash::hash(b"req-manual"));
+    file_journal
+        .admit_operation(manual_intent.operation_id(), manual_intent.parameters_digest())
+        .unwrap();
+    file_journal.mark_manual_reconciliation(manual_intent.operation_id()).unwrap();
+    assert_eq!(
+        gate.authorize_dispatch(&manual_intent),
+        GateDecision::Reject(ContainmentRejection::JournalManualReconciliationRequired)
+    );
+
+    let _ = std::fs::remove_file(&path);
 }

@@ -138,3 +138,44 @@ def test_coercion_gradient():
     order = [CoercionLevel.NONE, CoercionLevel.MILD,
              CoercionLevel.HIGH, CoercionLevel.CONFISCATORY]
     assert order.index(pacts.coercion) < order.index(hourglass.coercion)
+
+
+@pytest.mark.parametrize("status", ["partial", "conjecture", "falsified"])
+def test_mitigation_not_adoptable_for_any_non_verified_status(status):
+    from q_agi.core.mitigations import Assumption, Mitigation, VerificationStatus
+
+    m = Mitigation(
+        name="test_mitigation",
+        description="teste estrito de adoptable",
+        assumptions=[
+            Assumption(name="a_ok", claim="ok", status=VerificationStatus.VERIFIED),
+            Assumption(name="a_block", claim="block", status=status),
+        ],
+    )
+    assert m.adoptable is False
+    assert [a.name for a in m.critical_assumptions()] == ["a_block"]
+
+
+def test_mitigation_adoptable_only_when_all_verified():
+    from q_agi.core.mitigations import Assumption, Mitigation, VerificationStatus
+
+    empty_m = Mitigation(name="empty", description="sem suposições", assumptions=[])
+    assert empty_m.adoptable is False
+
+    verified_m = Mitigation(
+        name="verified_m",
+        description="todas verificadas",
+        assumptions=[
+            Assumption(name="a1", claim="c1", status=VerificationStatus.VERIFIED),
+            Assumption(name="a2", claim="c2", status="verified"),
+        ],
+    )
+    assert verified_m.adoptable is True
+    assert verified_m.critical_assumptions() == []
+
+
+def test_mitigation_assumption_rejects_typo_status():
+    from q_agi.core.mitigations import Assumption
+
+    with pytest.raises(ValueError, match="Estado epistémico inválido"):
+        Assumption(name="a1", claim="c1", status="verifed")

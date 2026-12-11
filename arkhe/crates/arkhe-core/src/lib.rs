@@ -83,7 +83,11 @@ mod tests {
             "always-allowed"
         }
         fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[ArkheInvariant::InvArkhe01]
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
         }
         fn verify(&self, _: &Action) -> VerificationOutcome {
             VerificationOutcome::Pass
@@ -96,7 +100,11 @@ mod tests {
             "always-denied"
         }
         fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[ArkheInvariant::InvArkhe01]
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
         }
         fn verify(&self, _: &Action) -> VerificationOutcome {
             VerificationOutcome::Fail
@@ -109,7 +117,11 @@ mod tests {
             "never-evaluated"
         }
         fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[ArkheInvariant::InvArkhe01]
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
         }
         fn verify(&self, _: &Action) -> VerificationOutcome {
             VerificationOutcome::Inconclusive
@@ -193,7 +205,7 @@ mod tests {
         );
         assert!(matches!(
             denied_kernel.authorize(&Action::new(Operation::Test)),
-            Err(Verdict::Denied { ref reason }) if reason == "verifier always-denied failed"
+            Err(Verdict::Denied { ref reason }) if reason.contains("always-denied")
         ));
 
         let mut unevaluated_gate = FailClosedGate::new();

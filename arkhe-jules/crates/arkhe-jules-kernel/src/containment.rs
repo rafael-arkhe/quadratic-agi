@@ -4,7 +4,9 @@ use crate::evidence::{
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
 use arkhe_jules_core::{ContentHash, WorkIntent, WorkerExecutionRecord};
-use arkhe_jules_journal::{InMemoryJournal, Status as JournalEntryStatus};
+use arkhe_jules_journal::{
+    FileJournal, InMemoryJournal, JournalEntry, JournalError, Status as JournalEntryStatus,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 use thiserror::Error;
@@ -12,9 +14,11 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalStatus {
     New,
-    RetryIdempotent,
-    Conflict,
+    Pending,
+    Completed,
     Failed,
+    ManualReconciliationRequired,
+    Conflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +30,7 @@ pub enum JournalLookup {
         status: JournalStatus,
     },
     Conflict,
+    Error(String),
 }
 
 pub trait JournalStore: Send + Sync {
@@ -38,25 +43,38 @@ impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
     }
 }
 
-impl JournalStore for InMemoryJournal {
-    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
-        match self.get_entry(operation_id) {
-            None => JournalLookup::Missing,
-            Some(entry) if entry.conflicted => JournalLookup::Conflict,
-            Some(entry) => {
-                let status = match entry.status {
-                    JournalEntryStatus::Pending => JournalStatus::New,
-                    JournalEntryStatus::Completed => JournalStatus::RetryIdempotent,
-                    JournalEntryStatus::Failed
-                    | JournalEntryStatus::ManualReconciliationRequired => JournalStatus::Failed,
-                };
-                JournalLookup::Admitted {
-                    operation_id: entry.operation_id,
-                    parameters_digest: entry.parameters_digest,
-                    status,
+fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> JournalLookup {
+    match result {
+        Err(err) => JournalLookup::Error(err.to_string()),
+        Ok(None) => JournalLookup::Missing,
+        Ok(Some(entry)) if entry.conflicted => JournalLookup::Conflict,
+        Ok(Some(entry)) => {
+            let status = match entry.status {
+                JournalEntryStatus::Pending => JournalStatus::New,
+                JournalEntryStatus::Completed => JournalStatus::Completed,
+                JournalEntryStatus::Failed => JournalStatus::Failed,
+                JournalEntryStatus::ManualReconciliationRequired => {
+                    JournalStatus::ManualReconciliationRequired
                 }
+            };
+            JournalLookup::Admitted {
+                operation_id: entry.operation_id,
+                parameters_digest: entry.parameters_digest,
+                status,
             }
         }
+    }
+}
+
+impl JournalStore for InMemoryJournal {
+    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
+        lookup_from_entry(self.get_entry(operation_id))
+    }
+}
+
+impl JournalStore for FileJournal {
+    fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
+        lookup_from_entry(self.get_entry(operation_id))
     }
 }
 
@@ -139,8 +157,16 @@ pub enum ContainmentRejection {
     JournalOperationIdMismatch,
     #[error("journal parameters_digest does not match intent")]
     JournalParametersMismatch,
-    #[error("journal entry is in a failed or non-executable state")]
-    JournalStatusInvalid,
+    #[error("journal entry is already in flight")]
+    JournalInFlight,
+    #[error("journal entry is already completed")]
+    JournalAlreadyCompleted,
+    #[error("journal entry has a prior failure")]
+    JournalPriorFailure,
+    #[error("journal entry requires manual reconciliation")]
+    JournalManualReconciliationRequired,
+    #[error("journal storage error: {0}")]
+    JournalError(String),
     #[error("dispatch permit does not match intent or policy")]
     InvalidDispatchPermit,
     #[error("intent binding missing: operation_id not bound in evidence")]
@@ -244,17 +270,19 @@ impl ContainmentGate {
         match self.journal.lookup(&op_id) {
             JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
             JournalLookup::Conflict => Err(ContainmentRejection::JournalConflict),
-            JournalLookup::Admitted {
-                operation_id,
-                parameters_digest,
-                status,
-            } => {
+            JournalLookup::Error(msg) => Err(ContainmentRejection::JournalError(msg)),
+            JournalLookup::Admitted { operation_id, parameters_digest, status } => {
                 match status {
-                    JournalStatus::Conflict => return Err(ContainmentRejection::JournalConflict),
-                    JournalStatus::Failed => {
-                        return Err(ContainmentRejection::JournalStatusInvalid)
+                    JournalStatus::New => {}
+                    JournalStatus::Pending => return Err(ContainmentRejection::JournalInFlight),
+                    JournalStatus::Completed => {
+                        return Err(ContainmentRejection::JournalAlreadyCompleted)
                     }
-                    JournalStatus::New | JournalStatus::RetryIdempotent => {}
+                    JournalStatus::Failed => return Err(ContainmentRejection::JournalPriorFailure),
+                    JournalStatus::ManualReconciliationRequired => {
+                        return Err(ContainmentRejection::JournalManualReconciliationRequired)
+                    }
+                    JournalStatus::Conflict => return Err(ContainmentRejection::JournalConflict),
                 }
                 if operation_id != op_id {
                     return Err(ContainmentRejection::JournalOperationIdMismatch);
