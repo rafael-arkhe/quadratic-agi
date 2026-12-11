@@ -1,5 +1,12 @@
 //! Executor obrigatório com capacidades vinculadas à ação autorizada.
 
+use std::sync::Arc;
+
+use arkhe_wormgraph::{
+    current_unix_timestamp, spawn_ephemeral_isolated_client, EvidentialLogClient,
+    FailClosedErrorClient,
+};
+
 use crate::autonomy::Action;
 use crate::capabilities::{Capability, CapabilityNamespace};
 
@@ -16,19 +23,63 @@ pub trait Effect: Send + Sync {
 
 pub struct Executor<E: Effect> {
     effect: E,
+    evidential_client: Arc<dyn EvidentialLogClient>,
 }
 
 impl<E: Effect> Executor<E> {
     pub fn new(effect: E) -> Self {
-        Self { effect }
+        let evidential_client = spawn_ephemeral_isolated_client()
+            .unwrap_or_else(|e| Arc::new(FailClosedErrorClient::new(e.to_string())));
+        Self::with_evidential_client(effect, evidential_client)
     }
 
-    /// Executa uma ação autorizada. Exige o token `AuthorizedAction`.
+    pub fn with_evidential_client(
+        effect: E,
+        evidential_client: Arc<dyn EvidentialLogClient>,
+    ) -> Self {
+        Self {
+            effect,
+            evidential_client,
+        }
+    }
+
+    pub fn evidential_client(&self) -> &Arc<dyn EvidentialLogClient> {
+        &self.evidential_client
+    }
+
+    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` e regista
+    /// intenção + resultado no daemon evidencial isolado em modo fail-closed
+    /// (nenhum efeito é aplicado se o registo evidencial falhar).
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
         if !auth.capabilities.has(required) {
             return Err(format!("capability {} not granted", required.0));
         }
-        self.effect.apply(&auth.action)
+
+        let intent_payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "executor.intent",
+            "operation": format!("{:?}", auth.action.operation),
+            "required_capability": required.0,
+        }))
+        .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
+
+        self.evidential_client
+            .append(intent_payload, current_unix_timestamp())
+            .map_err(|e| format!("evidential log failed closed before execution: {e}"))?;
+
+        let result = self.effect.apply(&auth.action);
+
+        let completion_payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "executor.completed",
+            "operation": format!("{:?}", auth.action.operation),
+            "ok": result.is_ok(),
+        }))
+        .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
+
+        self.evidential_client
+            .append(completion_payload, current_unix_timestamp())
+            .map_err(|e| format!("evidential log failed closed after execution: {e}"))?;
+
+        result
     }
 }
 

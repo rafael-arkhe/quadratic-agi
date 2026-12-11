@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dev-dependencies]
+arkhe-agents = { path = "../arkhe-agents" }
 arkhe-core = { path = "../arkhe-core" }
 arkhe-verify = { path = "../arkhe-verify" }
 arkhe-crypto = { path = "../arkhe-crypto" }
