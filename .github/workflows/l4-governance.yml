@@ -1,0 +1,54 @@
+name: L4 Governance Tests
+
+on:
+  push:
+    paths:
+      - "arkhe-agi-p2p/crates/common/**"
+      - "arkhe-agi-p2p/crates/l4-governance/**"
+      - "arkhe-agi-p2p/arkhe-test/**"
+      - "arkhe-agi-p2p/tests/**"
+      - "arkhe-agi-p2p/Cargo.toml"
+      - "arkhe-agi-p2p/Cargo.lock"
+      - ".github/workflows/l4-governance.yml"
+  pull_request:
+    paths:
+      - "arkhe-agi-p2p/crates/common/**"
+      - "arkhe-agi-p2p/crates/l4-governance/**"
+      - "arkhe-agi-p2p/arkhe-test/**"
+      - "arkhe-agi-p2p/tests/**"
+      - "arkhe-agi-p2p/Cargo.toml"
+      - "arkhe-agi-p2p/Cargo.lock"
+      - ".github/workflows/l4-governance.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test-l4:
+    name: Test L4 Governance Crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: arkhe-agi-p2p
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: arkhe-agi-p2p
+
+      - name: Test L4
+        run: cargo test -p arkhe-openclaw -p arkhe-ann-spec -p arkhe-test -p arkhe-tests

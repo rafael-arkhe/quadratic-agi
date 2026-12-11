@@ -412,7 +412,10 @@ mod tests {
             sim.cast_vote(vote).unwrap();
         }
 
-        assert_eq!(sim.evaluate_proposal(&prop, 1), BftRoundState::FinalizedCommit);
+        assert_eq!(
+            sim.evaluate_proposal(&prop, 1),
+            BftRoundState::FinalizedCommit
+        );
         assert_eq!(sim.evaluate_proposal(&prop, 2), BftRoundState::InProgress);
     }
 
@@ -427,7 +430,10 @@ mod tests {
             let vote = BftVote::new_signed(voter_id.clone(), prop, true, 1, signing_key).unwrap();
             sim.cast_vote(vote).unwrap();
         }
-        assert_eq!(sim.evaluate_proposal(&prop, 1), BftRoundState::FinalizedCommit);
+        assert_eq!(
+            sim.evaluate_proposal(&prop, 1),
+            BftRoundState::FinalizedCommit
+        );
 
         // Validator 0 equivocates by also submitting a reject vote in the same round
         let (equivocator_id, equivocator_key) = &keys[0];

@@ -35,20 +35,30 @@ def register_quadratic_falsifiers(
 
 def _check_k3():
     r = audit(3, timeout=120, verbose=False)
-    return (r["total"] == 1107 and r["affine"] == 33
-            and r["degree2"] == 1074)
+    if r is None or r.get("timed_out") is not False:
+        return False
+    return (
+        r.get("total") == 1107
+        and r.get("affine") == 33
+        and r.get("degree2") == 1074
+    )
 
 
 def _check_k4_escapes():
     r = audit(4, timeout=600, verbose=False)
-    return (r.get("escapes_coset") == 13256 and r.get("escapes_agl") == 4512)
+    if r is None or r.get("timed_out") is not False:
+        return False
+    return (
+        r.get("escapes_coset") == 13256
+        and r.get("escapes_agl") == 4512
+    )
 
 
 def _check_bound():
-    for k in (3, 4):
-        r = audit(k, timeout=120, verbose=False)
-        # bound_violations won't be returned by audit if it's 0 (or not there).
-        # We check if bound_violations is in the dict and if it is, it must be 0
-        if r.get("bound_violations", 0) != 0:
+    for k, timeout in ((3, 120), (4, 600)):
+        r = audit(k, timeout=timeout, verbose=False)
+        if r is None or r.get("timed_out") is not False:
+            return False
+        if "bound_violations" not in r or r["bound_violations"] != 0:
             return False
     return True
