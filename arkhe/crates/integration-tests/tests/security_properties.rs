@@ -1,19 +1,9 @@
 //! Testes de integração das propriedades de segurança e cobertura dos 18 invariantes.
 
-use std::collections::{BTreeSet, HashMap};
-use std::time::Duration;
-
-use arkhe_agents::agent::{AgentContext, AgentVerdict, Evidence, InvariantId, Tool};
-use arkhe_agents::composite::{CompositeAgent, CompositionProperty};
-use arkhe_agents::orchestrator::Budget;
-use arkhe_core::autonomy::{Action, AutonomyLimits, Operation};
+use arkhe_core::autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation};
 use arkhe_core::capabilities::{Capability, CapabilityNamespace};
-use arkhe_core::contracts::ContentHash;
-use arkhe_core::enforcement::{
-    AntiExpansionVerifier, FailClosedGate, KernelInvariantVerifier, Verdict, Verifier,
-};
-use arkhe_core::executor::{AuthorizedAction, Effect, Executor};
-use arkhe_core::registry::{ArkheInvariant, VerificationOutcome};
+use arkhe_core::enforcement::{FailClosedGate, Verdict, Verifier};
+use arkhe_core::executor::{Effect, Executor};
 use arkhe_core::ArkheKernel;
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
@@ -22,35 +12,32 @@ use arkhe_governance::rsi::{RsiMitigations, Update, ValidationEvidence};
 use arkhe_verify::eval::{AgentCoverage, CompositionResult, EvalVerdict};
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
-use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().into()
+struct AlwaysAllowVerifier;
+
+impl Verifier for AlwaysAllowVerifier {
+    fn name(&self) -> &str {
+        "always-allow"
+    }
+
+    fn verify(&self, _: &Action) -> Verdict {
+        Verdict::Allowed
+    }
 }
 
-fn sign_rsi_evidence(
-    update: &Update,
-    epoch: u64,
-    approved: bool,
-    sk: &SigningKey,
-) -> ValidationEvidence {
-    let update_hash = RsiMitigations::hash_update(update);
-    let report_hash = [9u8; 32];
-    let mut msg = Vec::with_capacity(32 + 32 + 8 + 1);
-    msg.extend_from_slice(&update_hash);
-    msg.extend_from_slice(&report_hash);
-    msg.extend_from_slice(&epoch.to_le_bytes());
-    msg.push(u8::from(approved));
-    let sig = sk.sign(&msg);
-    ValidationEvidence {
-        update_hash,
-        report_hash,
-        verifier_signature: sig.to_bytes(),
-        verifier_public_key: sk.verifying_key().to_bytes(),
-        epoch,
-        approved,
+struct AlwaysDenyVerifier;
+
+impl Verifier for AlwaysDenyVerifier {
+    fn name(&self) -> &str {
+        "always-deny"
+    }
+
+    fn verify(&self, _: &Action) -> Verdict {
+        Verdict::Denied {
+            reason: "rejected by policy verifier".into(),
+        }
     }
 }
 
@@ -69,12 +56,90 @@ fn executor_requires_authorized_action() {
             Ok(())
         }
     }
-    let exec = Executor::new(Noop);
-    let auth = AuthorizedAction {
-        action: Action::new(Operation::WriteFile),
-        capabilities: CapabilityNamespace::new(),
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
     };
+    let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
+    let auth = kernel
+        .authorize(&Action::new(Operation::WriteFile))
+        .expect("kernel should authorize consequential action when explicitly enabled");
+
+    let exec = Executor::new(Noop);
     assert!(exec.run(auth, &Capability("write".into())).is_err());
+}
+
+#[test]
+fn kernel_default_autonomy_limits_are_fail_closed() {
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("write".into()));
+
+    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), caps);
+
+    for op in [
+        Operation::WriteFile,
+        Operation::NetworkCall,
+        Operation::ModelUpdate,
+        Operation::Replicate,
+    ] {
+        assert!(matches!(
+            kernel.authorize(&Action::new(op)),
+            Err(Verdict::Denied { .. })
+        ));
+    }
+
+    assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
+    assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());
+}
+
+#[test]
+fn kernel_denies_when_gate_rejects_action() {
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysDenyVerifier));
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("read".into()));
+
+    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), caps);
+    assert!(matches!(
+        kernel.authorize(&Action::new(Operation::ReadFile)),
+        Err(Verdict::Denied { .. })
+    ));
+}
+
+#[test]
+fn kernel_authorized_action_executes_effect() {
+    struct CountingEffect(Arc<AtomicUsize>);
+    impl Effect for CountingEffect {
+        fn apply(&self, _: &Action) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("write".into()));
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::new(gate, limits, caps);
+
+    let auth = kernel
+        .authorize(&Action::new(Operation::WriteFile))
+        .expect("consequential action should be authorized when explicitly allowed");
+    assert_eq!(auth.action(), &Action::new(Operation::WriteFile));
+    assert!(auth.capabilities().has(&Capability("write".into())));
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let exec = Executor::new(CountingEffect(Arc::clone(&counter)));
+    assert!(exec.run(auth, &Capability("write".into())).is_ok());
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[test]

@@ -17,10 +17,19 @@ pub enum AdmissionResult {
     Conflict { operation_id: ContentHash },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub operation_id: ContentHash,
+    pub parameters_digest: ContentHash,
+    pub status: Status,
+    pub conflicted: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     parameters_digest: ContentHash,
     status: Status,
+    conflicted: bool,
     response: Option<Vec<u8>>,
 }
 
@@ -37,20 +46,34 @@ impl InMemoryJournal {
         parameters_digest: ContentHash,
     ) -> AdmissionResult {
         let mut g = self.inner.lock().unwrap();
-        match g.get(&operation_id) {
+        match g.get_mut(&operation_id) {
             None => {
                 g.insert(operation_id, Entry {
                     parameters_digest,
                     status: Status::Pending,
+                    conflicted: false,
                     response: None,
                 });
                 AdmissionResult::New
             }
+            Some(e) if e.conflicted => AdmissionResult::Conflict { operation_id },
             Some(e) if e.parameters_digest == parameters_digest => {
                 AdmissionResult::RetryIdempotent { operation_id, parameters_digest }
             }
-            Some(_) => AdmissionResult::Conflict { operation_id },
+            Some(e) => {
+                e.conflicted = true;
+                AdmissionResult::Conflict { operation_id }
+            }
         }
+    }
+
+    pub fn get_entry(&self, operation_id: &ContentHash) -> Option<JournalEntry> {
+        self.inner.lock().unwrap().get(operation_id).map(|e| JournalEntry {
+            operation_id: *operation_id,
+            parameters_digest: e.parameters_digest,
+            status: e.status,
+            conflicted: e.conflicted,
+        })
     }
 
     pub fn get_status(&self, operation_id: &ContentHash) -> Option<Status> {

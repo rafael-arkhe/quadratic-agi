@@ -55,7 +55,7 @@ impl Default for AutonomyLimits<DefaultPolicy> {
     fn default() -> Self {
         Self {
             policy: DefaultPolicy,
-            allow_consequential: true,
+            allow_consequential: false,
         }
     }
 }
