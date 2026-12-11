@@ -1,0 +1,12 @@
+# Baseline de dívida linguística pt-BR (contrato explícito).
+# Formato: <regra>:<caminho-relativo>
+# Regras: html-lang | pt-pt-file | pt-pt-term | doc-lang
+#
+# Não adicione novas entradas sem justificativa. Ao corrigir um arquivo listado,
+# remova a linha correspondente deste baseline para manter o CI verde.
+
+pt-pt-term:RUST_CRATES_EVALUATION.md
+pt-pt-term:WEB3_FONTS.md
+pt-pt-term:arkhe-git/rfcs/0003-epistemic-economic-separation/README.md
+pt-pt-term:arkhe-t0/README.md
+pt-pt-term:arkhe/docs/rfcs/ADR-018-journal-storage.md

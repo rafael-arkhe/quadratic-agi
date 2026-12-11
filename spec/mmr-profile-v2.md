@@ -1,69 +1,69 @@
-# Arkhe MMR Profile v2 (`AKG-MMR-v2`)
+# Perfil MMR Arkhe v2 (`AKG-MMR-v2`)
 
-**Status:** Normative (supersedes `spec/mmr-profile-v1.md`)
+**Status:** Normativo (substitui `spec/mmr-profile-v1.md`)
 
-This document defines the single canonical Merkle Mountain Range (MMR) specification shared across all Arkhe native, mobile, and WASM stacks (`arkhe-mmr`, `arkhe-wormgraph`, `arkhe-mobile-mmr`, `arkhe-mobile-verify`, `arkhe-jules-wormgraph`, `arkhe-verify-core`, and `arkhe-verify-wasm`).
+Este documento define a especificação canônica única de Merkle Mountain Range (MMR) compartilhada por todas as pilhas nativa, móvel e WASM do Arkhe (`arkhe-mmr`, `arkhe-wormgraph`, `arkhe-mobile-mmr`, `arkhe-mobile-verify`, `arkhe-jules-wormgraph`, `arkhe-verify-core` e `arkhe-verify-wasm`).
 
-## 1. Normative Parameters
+## 1. Parâmetros Normativos
 
-| Parameter | Normative Value | Rationale |
+| Parâmetro | Valor Normativo | Justificativa |
 | :--- | :--- | :--- |
-| **Profile ID** | `AKG-MMR-v2` | Explicit version tag carried in every serialized proof; verifiers MUST reject unknown or unversioned profiles. |
-| **Hash Function** | `BLAKE3` (32-byte digest) | High-throughput, deterministic, `no_std`-friendly across native, mobile, and WASM. |
-| **Leaf Domain Separation** | `LeafHash = BLAKE3(0x00 \|\| leaf)` | Prevents second-preimage confusion between leaves, internal nodes, and bagged peaks. |
-| **Node Domain Separation** | `NodeHash = BLAKE3(0x01 \|\| left \|\| right)` | Unambiguous binary tree internal node hashing. |
-| **Bagging Domain Separation** | `BagHash = BLAKE3(0x02 \|\| total_leaves_u64_le \|\| right_acc \|\| left_peak)` | Little-endian 8-byte `total_leaves` prefix prevents cross-size peak-bagging confusion. |
-| **Peak Ordering** | Left-to-right (largest power-of-two mountain to smallest) | Matches the binary decomposition of `total_leaves` from MSB to LSB. |
-| **Bagging Direction** | Right-to-left | Accumulator starts at the rightmost peak and folds leftward using `BagHash(total_leaves, acc, left_peak)`. |
-| **Single Peak** | Returned directly | When `total_leaves` is a power of two (1 peak), the root hash is that peak directly without applying `BagHash`. |
-| **Empty Tree** | `BLAKE3("")` = `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262` | Deterministic root when `total_leaves == 0`. |
-| **Index Convention** | 0-based leftmost leaf | Append-only semantics adding leaves on the right. |
+| **ID do Perfil** | `AKG-MMR-v2` | Tag explícita de versão transportada em toda prova serializada; verificadores DEVEM rejeitar perfis desconhecidos ou sem versão. |
+| **Função de Hash** | `BLAKE3` (digest de 32 bytes) | Alta vazão, determinística e compatível com `no_std` em ambientes nativo, móvel e WASM. |
+| **Separação de Domínio de Folha** | `LeafHash = BLAKE3(0x00 \|\| leaf)` | Evita confusão de segunda pré-imagem entre folhas, nós internos e picos empacotados. |
+| **Separação de Domínio de Nó** | `NodeHash = BLAKE3(0x01 \|\| left \|\| right)` | Hashing não ambíguo de nós internos de árvore binária. |
+| **Separação de Domínio de Bagging** | `BagHash = BLAKE3(0x02 \|\| total_leaves_u64_le \|\| right_acc \|\| left_peak)` | Prefixo little-endian de 8 bytes `total_leaves` evita confusão de empacotamento de picos entre tamanhos distintos. |
+| **Ordenação de Picos** | Esquerda para a direita (da maior montanha potência de dois até a menor) | Corresponde à decomposição binária de `total_leaves` do MSB ao LSB. |
+| **Direção do Bagging** | Direita para a esquerda | O acumulador inicia no pico mais à direita e dobra para a esquerda usando `BagHash(total_leaves, acc, left_peak)`. |
+| **Pico Único** | Retornado diretamente | Quando `total_leaves` é uma potência de dois (1 pico), o hash raiz é esse pico diretamente, sem aplicar `BagHash`. |
+| **Árvore Vazia** | `BLAKE3("")` = `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262` | Raiz determinística quando `total_leaves == 0`. |
+| **Convenção de Índice** | Folha mais à esquerda baseada em 0 | Semântica append-only adicionando folhas à direita. |
 
-## 2. O(log N) Inclusion Proof Format
+## 2. Formato de Prova de Inclusão O(log N)
 
-An inclusion proof attests that `leaf` exists at 0-based `leaf_index` in an MMR of size `total_leaves`:
+Uma prova de inclusão atesta que `leaf` existe no índice baseado em 0 `leaf_index` em uma MMR de tamanho `total_leaves`:
 
-- `profile`: MUST equal `"AKG-MMR-v2"`.
-- `leaf_index`: `u64`, MUST satisfy `leaf_index < total_leaves`.
-- `total_leaves`: `u64`, MUST satisfy `total_leaves > 0`.
-- `hashes`: `Vec<[u8; 32]>`, sibling hashes bottom-up inside the leaf's mountain followed by all other mountain peaks in left-to-right peak index order.
-- `directions`: `Vec<String>`, 1:1 with `hashes`:
-  - `"right"` / `"left"` for internal mountain siblings (determined uniquely by the bits of `leaf_index - mountain_start`).
-  - `"bag_peak_<i>"` for each other mountain peak `i != target_peak_idx`.
+- `profile`: DEVE ser igual a `"AKG-MMR-v2"`.
+- `leaf_index`: `u64`, DEVE satisfazer `leaf_index < total_leaves`.
+- `total_leaves`: `u64`, DEVE satisfazer `total_leaves > 0`.
+- `hashes`: `Vec<[u8; 32]>`, hashes irmãos de baixo para cima dentro da montanha da folha, seguidos por todos os demais picos das montanhas em ordem de índice da esquerda para a direita.
+- `directions`: `Vec<String>`, 1:1 com `hashes`:
+  - `"right"` / `"left"` para irmãos internos da montanha (determinados univocamente pelos bits de `leaf_index - mountain_start`).
+  - `"bag_peak_<i>"` para cada outro pico de montanha `i != target_peak_idx`.
 
-Proof length is strictly `target_height + (peak_count - 1) <= 2 * floor(log2(total_leaves)) = O(log N)`.
+O comprimento da prova é estritamente `target_height + (peak_count - 1) <= 2 * floor(log2(total_leaves)) = O(log N)`.
 
-## 3. O(log N) M-to-N Consistency Proof Format
+## 3. Formato de Prova de Consistência M-para-N O(log N)
 
-A consistency proof attests that an MMR of size `new_size` (`N`) with root `new_root` strictly extends an earlier MMR of size `old_size` (`M <= N`) with root `old_root` without modifying or deleting any of the first `M` leaves:
+Uma prova de consistência atesta que uma MMR de tamanho `new_size` (`N`) com raiz `new_root` estende estritamente uma MMR anterior de tamanho `old_size` (`M <= N`) com raiz `old_root` sem modificar nem remover nenhuma das primeiras `M` folhas:
 
-- `profile`: MUST equal `"AKG-MMR-v2"`.
+- `profile`: DEVE ser igual a `"AKG-MMR-v2"`.
 - `old_size`: `u64` (`M`).
-- `new_size`: `u64` (`N`), MUST satisfy `old_size <= new_size`.
-- `old_peaks`: `Vec<[u8; 32]>`, all peaks of size `M` left-to-right (empty if `M == 0` or `M == N`).
-- `right_siblings`: `Vec<[u8; 32]>`, right-sibling subtree hashes required to fold the trailing peaks of `M` into the enclosing mountain `Q_c` of `N`.
-- `new_peaks`: `Vec<[u8; 32]>`, trailing peaks of `N` strictly to the right of `Q_c` (or after common prefix peaks when `M`'s mountains are an exact prefix of `N`'s mountains).
+- `new_size`: `u64` (`N`), DEVE satisfazer `old_size <= new_size`.
+- `old_peaks`: `Vec<[u8; 32]>`, todos os picos de tamanho `M` da esquerda para a direita (vazio se `M == 0` ou `M == N`).
+- `right_siblings`: `Vec<[u8; 32]>`, hashes de subárvores irmãs à direita necessários para dobrar os picos finais de `M` na montanha envolvente `Q_c` de `N`.
+- `new_peaks`: `Vec<[u8; 32]>`, picos finais de `N` estritamente à direita de `Q_c` (ou após os picos de prefixo comum quando as montanhas de `M` formam um prefixo exato das montanhas de `N`).
 
-Verification rules:
-1. If `M == 0`: all three vectors MUST be empty, `old_root == empty_root()`, and if `N == 0`, `new_root == empty_root()`.
-2. If `M == N`: all three vectors MUST be empty and `old_root == new_root`.
-3. If `0 < M < N`:
-   - `old_peaks.len()` MUST equal `popcount(M)` and `bag_peaks(M, old_peaks) == old_root`.
-   - Common leading peaks `0..c` (identical `(start, size)` in `M` and `N`) are copied verbatim.
-   - If `c < popcount(M)`, the remaining `old_peaks[c..]` are folded bottom-up with `right_siblings` using `NodeHash` according to the unique bit geometry of `(M, N)` to reconstruct `Q_c`.
-   - Concatenating common peaks, optional reconstructed `Q_c`, and `new_peaks` MUST yield `popcount(N)` peaks whose `bag_peaks(N, ...)` equals `new_root`.
+Regras de verificação:
+1. Se `M == 0`: os três vetores DEVEM estar vazios, `old_root == empty_root()` e, se `N == 0`, `new_root == empty_root()`.
+2. Se `M == N`: os três vetores DEVEM estar vazios e `old_root == new_root`.
+3. Se `0 < M < N`:
+   - `old_peaks.len()` DEVE ser igual a `popcount(M)` e `bag_peaks(M, old_peaks) == old_root`.
+   - Picos iniciais comuns `0..c` (idênticos em `(start, size)` em `M` e `N`) são copiados literalmente.
+   - Se `c < popcount(M)`, os `old_peaks[c..]` restantes são dobrados de baixo para cima com `right_siblings` usando `NodeHash`, conforme a geometria binária única de `(M, N)`, para reconstruir `Q_c`.
+   - Concatenar picos comuns, o `Q_c` reconstruído opcional e `new_peaks` DEVE produzir `popcount(N)` picos cujo `bag_peaks(N, ...)` seja igual a `new_root`.
 
-Total proof size is at most `3 * (floor(log2(N)) + 1) = O(log N)` hashes.
+O tamanho total da prova é no máximo `3 * (floor(log2(N)) + 1) = O(log N)` hashes.
 
-## 4. Mandatory Input Validation (No-Panic Guarantee)
+## 4. Validação Obrigatória de Entrada (Garantia No-Panic)
 
-All verifiers MUST validate untrusted inputs before hashing and return typed errors (never panic):
-- Reject profiles other than `"AKG-MMR-v2"`.
-- Reject `total_leaves == 0` or `leaf_index >= total_leaves` on inclusion proofs.
-- Reject `old_size > new_size` on consistency proofs.
-- Enforce upper bounds on proof vector lengths (`<= 128` for inclusion proofs; `<= 64` per vector for consistency proofs).
-- Reject mismatched vector lengths, invalid direction strings, out-of-range or duplicate `bag_peak_<i>` indices, and any potential integer overflow.
+Todos os verificadores DEVEM validar entradas não confiáveis antes de calcular hashes e retornar erros tipados (nunca entrar em pânico):
+- Rejeitar perfis diferentes de `"AKG-MMR-v2"`.
+- Rejeitar `total_leaves == 0` ou `leaf_index >= total_leaves` em provas de inclusão.
+- Rejeitar `old_size > new_size` em provas de consistência.
+- Impor limites superiores ao comprimento dos vetores de prova (`<= 128` para provas de inclusão; `<= 64` por vetor para provas de consistência).
+- Rejeitar vetores com comprimentos incompatíveis, strings de direção inválidas, índices `bag_peak_<i>` fora do intervalo ou duplicados e qualquer potencial estouro de inteiro.
 
-## 5. ProfileRef Digest
+## 5. Digest de ProfileRef
 
 `BLAKE3("AKG-MMR-v2")` = `bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d`
