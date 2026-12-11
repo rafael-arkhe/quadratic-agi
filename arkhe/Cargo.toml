@@ -16,6 +16,8 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+arkhe-mmr = { path = "../crates/arkhe-mmr" }
+blake3 = "1"
 sha2 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 fips204 = "0.5"

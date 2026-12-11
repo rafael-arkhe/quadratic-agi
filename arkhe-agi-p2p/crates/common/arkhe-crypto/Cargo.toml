@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-arkhe-core.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
-rand.workspace = true
 sha2.workspace = true
 hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+arkhe-core.workspace = true
+rand.workspace = true

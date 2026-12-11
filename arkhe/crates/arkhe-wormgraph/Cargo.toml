@@ -4,4 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-sha2.workspace = true
+arkhe-mmr.workspace = true
+blake3.workspace = true

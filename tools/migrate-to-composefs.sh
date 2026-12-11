@@ -2,7 +2,7 @@
 # migrate-to-composefs.sh — Migração in-place de ostree para composefs no ArkheOS.
 #
 # Uso:
-#   sudo ./migrate-to-composefs.sh --target-image ghcr.io/arkhe-os/arkhe:stable
+#   sudo ./migrate-to-composefs.sh --target-image ghcr.io/arkhe-os/arkhe@sha256:<digest>
 #
 # O script NUNCA executa `bootc-migrate commit`. O commit é decisão do operador
 # após confirmar que o sistema arranca correctamente em composefs.
@@ -12,14 +12,16 @@ set -euo pipefail
 TARGET_IMAGE=""
 DRY_RUN=false
 FORCE=false
+ALLOW_UNPINNED_IMAGE=false
 
 usage() {
     cat <<EOF
-Uso: $0 --target-image <imagem> [--dry-run] [--force]
+Uso: $0 --target-image <imagem@sha256:digest> [--dry-run] [--force] [--allow-unpinned-image]
 
-  --target-image   Imagem OCI de destino (obrigatório)
-  --dry-run        Apenas verifica pré-condições, não migra
-  --force          Ignora verificação de espaço em disco (perigoso)
+  --target-image          Imagem OCI de destino pinada por @sha256:<digest> (obrigatório)
+  --dry-run               Apenas verifica pré-condições, não migra
+  --force                 Ignora verificação de espaço em disco (perigoso)
+  --allow-unpinned-image  Permite tags mutáveis sem @sha256: (inseguro)
 EOF
     exit 1
 }
@@ -27,9 +29,25 @@ EOF
 # --- Parse de argumentos ---
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --target-image) TARGET_IMAGE="$2"; shift 2 ;;
+        --target-image)
+            if [[ $# -lt 2 ]] || [[ -z "$2" ]] || [[ "$2" == -* ]]; then
+                echo "ERRO: --target-image requer um valor de imagem OCI" >&2
+                usage
+            fi
+            TARGET_IMAGE="$2"
+            shift 2
+            ;;
+        --target-image=*)
+            TARGET_IMAGE="${1#*=}"
+            if [[ -z "$TARGET_IMAGE" ]]; then
+                echo "ERRO: --target-image requer um valor de imagem OCI" >&2
+                usage
+            fi
+            shift
+            ;;
         --dry-run) DRY_RUN=true; shift ;;
         --force) FORCE=true; shift ;;
+        --allow-unpinned-image) ALLOW_UNPINNED_IMAGE=true; shift ;;
         -h|--help) usage ;;
         *) echo "Argumento desconhecido: $1" >&2; usage ;;
     esac
@@ -38,6 +56,15 @@ done
 if [[ -z "$TARGET_IMAGE" ]]; then
     echo "ERRO: --target-image é obrigatório" >&2
     usage
+fi
+
+if ! [[ "$TARGET_IMAGE" =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+    if [[ "$ALLOW_UNPINNED_IMAGE" != "true" ]]; then
+        echo "ERRO: --target-image deve incluir um digest imutável (@sha256:<64 hex>): '$TARGET_IMAGE'" >&2
+        echo "Use --allow-unpinned-image apenas se aceitar explicitamente uma tag mutável (inseguro)." >&2
+        exit 1
+    fi
+    echo "AVISO: --allow-unpinned-image activo; a usar referência mutável: $TARGET_IMAGE" >&2
 fi
 
 # --- Verificações de pré-condições ---

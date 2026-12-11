@@ -1,90 +1,49 @@
 use arkhe_jules_core::ContentHash;
+pub use arkhe_mmr::{InclusionProof, MmrError, PROFILE_ID};
 
-const DOMAIN_LEAF: u8 = 0x00;
-const DOMAIN_NODE: u8 = 0x01;
-const DOMAIN_ROOT: u8 = 0x02;
-const DOMAIN_BAG: u8 = 0x03;
-
-fn hash_leaf(leaf: &[u8; 32]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(&[DOMAIN_LEAF]);
-    h.update(leaf);
-    *h.finalize().as_bytes()
-}
-
-fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(&[DOMAIN_NODE]);
-    h.update(left);
-    h.update(right);
-    *h.finalize().as_bytes()
-}
-
-fn hash_bag(size: u64, acc: Option<&[u8; 32]>, p: &[u8; 32]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(&[DOMAIN_BAG]);
-    h.update(&size.to_be_bytes());
-    match acc {
-        None => { h.update(&[0x00]); },
-        Some(a) => {
-            h.update(&[0x01]);
-            h.update(a);
-        }
-    }
-    h.update(p);
-    *h.finalize().as_bytes()
-}
-
-fn hash_root(size: u64, bagged: &[u8; 32]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(&[DOMAIN_ROOT]);
-    h.update(&size.to_be_bytes());
-    h.update(bagged);
-    *h.finalize().as_bytes()
-}
-
+/// `AKG-MMR-v1` wrapper over `arkhe-mmr` preserving `ContentHash` ergonomics.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Mmr {
-    peaks: Vec<Option<[u8; 32]>>,
-    leaves: Vec<[u8; 32]>,
+    inner: arkhe_mmr::Mmr,
 }
 
 impl Mmr {
-    pub fn new() -> Self { Self { peaks: Vec::new(), leaves: Vec::new() } }
+    pub fn new() -> Self {
+        Self {
+            inner: arkhe_mmr::Mmr::new(),
+        }
+    }
 
     pub fn append(&mut self, leaf: ContentHash) -> ContentHash {
-        let mut current = hash_leaf(leaf.as_bytes());
-        let mut height = 0;
-        while height < self.peaks.len() && self.peaks[height].is_some() {
-            let left = self.peaks[height].take().unwrap();
-            current = hash_node(&left, &current);
-            height += 1;
-        }
-        if height >= self.peaks.len() {
-            self.peaks.resize(height + 1, None);
-        }
-        self.peaks[height] = Some(current);
-        self.leaves.push(*leaf.as_bytes());
+        self.inner.append(*leaf.as_bytes());
         self.root()
     }
 
     pub fn root(&self) -> ContentHash {
-        let size = self.leaves.len() as u64;
-        let mut acc: Option<[u8; 32]> = None;
-        for p in self.peaks.iter().flatten() {
-            acc = Some(hash_bag(size, acc.as_ref(), p));
-        }
-        ContentHash(match acc {
-            None => [0u8; 32],
-            Some(b) => hash_root(size, &b),
-        })
+        ContentHash(self.inner.root())
     }
 
-    pub fn len(&self) -> usize { self.leaves.len() }
-    pub fn is_empty(&self) -> bool { self.leaves.is_empty() }
-}
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
 
-impl Default for Mmr {
-    fn default() -> Self { Self::new() }
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Generates an O(log N) `AKG-MMR-v1` inclusion proof for `leaf_index`.
+    pub fn generate_proof(&self, leaf_index: usize) -> Result<InclusionProof, MmrError> {
+        self.inner.generate_proof(leaf_index)
+    }
+
+    /// Verifies an `AKG-MMR-v1` inclusion proof for `leaf` against `expected_root`.
+    pub fn verify_proof(
+        leaf: &ContentHash,
+        proof: &InclusionProof,
+        expected_root: &ContentHash,
+    ) -> bool {
+        arkhe_mmr::verify_inclusion_proof(leaf.as_bytes(), proof, expected_root.as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -94,17 +53,55 @@ mod tests {
     #[test]
     fn tamper_at_every_position() {
         for n in [3u8, 5, 7] {
-            let base: Vec<[u8; 32]> = (1..=n).map(|i| { let mut l=[0u8;32]; l[31]=i; l }).collect();
+            let base: Vec<[u8; 32]> = (1..=n)
+                .map(|i| {
+                    let mut l = [0u8; 32];
+                    l[31] = i;
+                    l
+                })
+                .collect();
             let mut m = Mmr::new();
-            for l in &base { m.append(ContentHash(*l)); }
+            for l in &base {
+                m.append(ContentHash(*l));
+            }
             let good = m.root();
             for pos in 0..base.len() {
+                let proof = m.generate_proof(pos).unwrap();
+                assert!(Mmr::verify_proof(&ContentHash(base[pos]), &proof, &good));
+
                 let mut altered = base.clone();
                 altered[pos][31] ^= 0xFF;
+                assert!(!Mmr::verify_proof(
+                    &ContentHash(altered[pos]),
+                    &proof,
+                    &good
+                ));
+
                 let mut m2 = Mmr::new();
-                for l in &altered { m2.append(ContentHash(*l)); }
+                for l in &altered {
+                    m2.append(ContentHash(*l));
+                }
                 assert_ne!(m2.root(), good, "n={n} tamper pos={pos}");
             }
         }
+    }
+
+    #[test]
+    fn matches_golden_vector_mmr_007() {
+        let mut m = Mmr::new();
+        for i in 1u8..=7 {
+            let mut leaf = [0u8; 32];
+            leaf[31] = i;
+            m.append(ContentHash(leaf));
+        }
+        assert_eq!(
+            hex::encode(m.root().as_bytes()),
+            "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe"
+        );
+        let proof = m.generate_proof(2).unwrap();
+        assert_eq!(proof.directions, vec!["right", "left", "bag_peak_1", "bag_peak_2"]);
+        let mut leaf2 = [0u8; 32];
+        leaf2[31] = 3;
+        assert!(Mmr::verify_proof(&ContentHash(leaf2), &proof, &m.root()));
     }
 }

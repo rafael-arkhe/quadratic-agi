@@ -45,10 +45,20 @@ dependencies = [
 name = "arkhe-governance"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "ed25519-dalek",
  "hex",
  "rand",
  "sha2",
+]
+
+[[package]]
+name = "arkhe-mmr"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
 ]
 
 [[package]]
@@ -65,7 +75,8 @@ dependencies = [
 name = "arkhe-wormgraph"
 version = "0.1.0"
 dependencies = [
- "sha2",
+ "arkhe-mmr",
+ "blake3",
 ]
 
 [[package]]
@@ -284,9 +295,11 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 name = "integration-tests"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agents",
  "arkhe-core",
  "arkhe-crypto",
  "arkhe-governance",
+ "arkhe-mmr",
  "arkhe-verify",
  "arkhe-wormgraph",
  "ed25519-dalek",
@@ -294,6 +307,7 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

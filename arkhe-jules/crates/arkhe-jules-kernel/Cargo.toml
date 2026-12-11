@@ -5,4 +5,6 @@ edition = "2021"
 
 [dependencies]
 arkhe-jules-core = { workspace = true }
+arkhe-jules-journal = { workspace = true }
+ed25519-dalek = { workspace = true }
 thiserror = { workspace = true }

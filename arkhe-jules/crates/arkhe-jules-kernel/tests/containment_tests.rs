@@ -1,0 +1,943 @@
+use arkhe_jules_core::{
+    CognitiveOperation, ContentHash, ContextEntry, ContextKind, Did, RequestIdentity,
+    SelfCheckResult, Timestamp, WorkIntent, WorkIntentType, WorkerExecutionRecord,
+};
+use arkhe_jules_journal::InMemoryJournal;
+use arkhe_jules_kernel::{
+    approval_signing_payload, verification_signing_payload, Binding, ContainmentGate,
+    ContainmentRejection, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
+    GatePhase, InMemoryEvidenceStore, JournalLookup, JournalStatus, JournalStore, PolicyError,
+    PolicyEvaluator, RequiredEvidence, SignerAttestation, TrustedKeyRegistry,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use std::sync::Arc;
+
+const WORKER_MODULE: &str = "jules-adapter-v1";
+const APPROVER_1: &str = "approver-1";
+const APPROVER_2: &str = "approver-2";
+const VERIFIER_1: &str = "verifier-1";
+
+fn make_intent(params: &[u8]) -> WorkIntent {
+    WorkIntent {
+        requested_by: Did("did:arkhe:tester".into()),
+        intent_type: WorkIntentType::RunJulesSession,
+        target: ContentHash::hash(b"owner/repo"),
+        parameters: params.to_vec(),
+        context: vec![],
+        request_identity: RequestIdentity(ContentHash::hash(b"req-1")),
+        created_at: Timestamp::from_secs(1_700_000_000),
+    }
+}
+
+fn approval_hash_for(intent: &WorkIntent, policy_digest: &ContentHash) -> ContentHash {
+    ContentHash::domain(
+        "TEST/APPROVAL/v1",
+        &[
+            intent.operation_id().as_bytes(),
+            intent.parameters_digest().as_bytes(),
+            policy_digest.as_bytes(),
+        ],
+    )
+}
+
+fn verification_hash_for(intent: &WorkIntent, policy_digest: &ContentHash) -> ContentHash {
+    ContentHash::domain(
+        "TEST/VERIFICATION/v1",
+        &[intent.operation_id().as_bytes(), policy_digest.as_bytes()],
+    )
+}
+
+struct TestPolicy {
+    digest: ContentHash,
+    pre_reqs: Vec<RequiredEvidence>,
+    post_reqs: Vec<RequiredEvidence>,
+}
+
+impl PolicyEvaluator for TestPolicy {
+    fn policy_digest(&self) -> ContentHash {
+        self.digest
+    }
+
+    fn required_evidence(
+        &self,
+        _intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        phase: GatePhase,
+    ) -> Result<Vec<RequiredEvidence>, PolicyError> {
+        if policy_digest != &self.digest {
+            return Err(PolicyError::DigestMismatch);
+        }
+        match phase {
+            GatePhase::PreDispatch => Ok(self.pre_reqs.clone()),
+            GatePhase::PostExecution => Ok(self.post_reqs.clone()),
+        }
+    }
+}
+
+struct ErrorPolicy {
+    digest: ContentHash,
+}
+
+impl PolicyEvaluator for ErrorPolicy {
+    fn policy_digest(&self) -> ContentHash {
+        self.digest
+    }
+
+    fn required_evidence(
+        &self,
+        _intent: &WorkIntent,
+        _policy_digest: &ContentHash,
+        _phase: GatePhase,
+    ) -> Result<Vec<RequiredEvidence>, PolicyError> {
+        Err(PolicyError::UnmappedIntent)
+    }
+}
+
+struct StaticJournalStore(JournalLookup);
+
+impl JournalStore for StaticJournalStore {
+    fn lookup(&self, _operation_id: &ContentHash) -> JournalLookup {
+        self.0.clone()
+    }
+}
+
+struct Fixture {
+    policy_digest: ContentHash,
+    intent: WorkIntent,
+    journal: Arc<InMemoryJournal>,
+    store: Arc<InMemoryEvidenceStore>,
+    approver1_key: SigningKey,
+    approver2_key: SigningKey,
+    verifier_key: SigningKey,
+    worker_key: SigningKey,
+    keys: TrustedKeyRegistry,
+    approval_hash: ContentHash,
+    verification_hash: ContentHash,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let policy_digest = ContentHash::hash(b"policy-v1");
+        let intent = make_intent(b"{\"prompt\":\"fix bug\"}");
+        let journal = Arc::new(InMemoryJournal::new());
+        journal.admit_operation(intent.operation_id(), intent.parameters_digest());
+
+        let approver1_key = SigningKey::from_bytes(&[1u8; 32]);
+        let approver2_key = SigningKey::from_bytes(&[2u8; 32]);
+        let verifier_key = SigningKey::from_bytes(&[3u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[4u8; 32]);
+
+        let mut keys = TrustedKeyRegistry::new();
+        keys.register(APPROVER_1, approver1_key.verifying_key());
+        keys.register(APPROVER_2, approver2_key.verifying_key());
+        keys.register(VERIFIER_1, verifier_key.verifying_key());
+        keys.register(WORKER_MODULE, worker_key.verifying_key());
+
+        let store = Arc::new(InMemoryEvidenceStore::new());
+        let approval_hash = approval_hash_for(&intent, &policy_digest);
+        let verification_hash = verification_hash_for(&intent, &policy_digest);
+
+        Self {
+            policy_digest,
+            intent,
+            journal,
+            store,
+            approver1_key,
+            approver2_key,
+            verifier_key,
+            worker_key,
+            keys,
+            approval_hash,
+            verification_hash,
+        }
+    }
+
+    fn insert_valid_approval(&self) {
+        let op_id = self.intent.operation_id();
+        let payload = approval_signing_payload(&self.approval_hash, &op_id);
+        let sig = self.approver1_key.sign(payload.as_bytes());
+        self.store.insert(
+            self.approval_hash,
+            Evidence::Approval {
+                record_hash: self.approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: APPROVER_1.into(),
+                    signature: sig.to_bytes().to_vec(),
+                }],
+            },
+        );
+    }
+
+    fn insert_valid_verification(&self) {
+        let op_id = self.intent.operation_id();
+        let payload = verification_signing_payload(&self.verification_hash, &op_id, true);
+        let sig = self.verifier_key.sign(payload.as_bytes());
+        self.store.insert(
+            self.verification_hash,
+            Evidence::Verification {
+                record_hash: self.verification_hash,
+                operation_id: op_id,
+                verified: true,
+                signer_key_id: VERIFIER_1.into(),
+                signature: sig.to_bytes().to_vec(),
+            },
+        );
+    }
+
+    fn make_signed_wer(&self) -> WorkerExecutionRecord {
+        let mut wer = WorkerExecutionRecord {
+            prev_hash: None,
+            module_id: WORKER_MODULE.into(),
+            module_version: "0.1.0".into(),
+            operation: CognitiveOperation::Decide,
+            inputs: vec![self.intent.operation_id()],
+            output: ContentHash::hash(b"output"),
+            self_check: SelfCheckResult::Pass,
+            completed_at: Timestamp::from_secs(1_700_000_010),
+            signature: None,
+            record_hash: ContentHash::ZERO,
+        }
+        .finalized()
+        .unwrap();
+        let sig = self.worker_key.sign(wer.record_hash.as_bytes());
+        wer.signature = Some(sig.to_bytes().to_vec());
+        wer
+    }
+
+    fn standard_gate(&self) -> ContainmentGate {
+        ContainmentGate {
+            policy_digest: self.policy_digest,
+            policy: Box::new(TestPolicy {
+                digest: self.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                    evidence_hash: Some(self.approval_hash),
+                }],
+                post_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                        allowed_modules: vec![WORKER_MODULE.into()],
+                        allowed_operations: vec![CognitiveOperation::Decide],
+                        binding: Binding::OperationId,
+                    },
+                    evidence_hash: None,
+                }],
+            }),
+            evidence: self.store.clone(),
+            journal: self.journal.clone(),
+            keys: self.keys.clone(),
+        }
+    }
+
+    fn issue_permit(&self, gate: &ContainmentGate) -> DispatchPermit {
+        self.insert_valid_approval();
+        match gate.authorize_dispatch(&self.intent) {
+            GateDecision::Permit(p) => p,
+            other => panic!("expected Permit, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn end_to_end_two_phase_authorization_succeeds() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+
+    let permit = fx.issue_permit(&gate);
+    assert_eq!(permit.operation_id(), fx.intent.operation_id());
+    assert_eq!(permit.parameters_digest(), fx.intent.parameters_digest());
+    assert_eq!(permit.policy_digest(), fx.policy_digest);
+    assert_eq!(permit.evidence_refs(), &[fx.approval_hash]);
+
+    let wer = fx.make_signed_wer();
+    fx.store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+    let decision = gate.verify_execution(&fx.intent, &permit, Some(&wer));
+    assert_eq!(
+        decision,
+        GateDecision::Allow {
+            evidence_refs: vec![fx.approval_hash, wer.record_hash],
+            policy_digest: fx.policy_digest,
+        }
+    );
+}
+
+#[test]
+fn rejects_empty_required_evidence_in_both_phases() {
+    let fx = Fixture::new();
+    let gate_empty_pre = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        gate_empty_pre.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence)
+    );
+
+    let gate_empty_post = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    let permit = fx.issue_permit(&gate_empty_post);
+    assert_eq!(
+        gate_empty_post.verify_execution(&fx.intent, &permit, None),
+        GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence)
+    );
+}
+
+#[test]
+fn rejects_policy_digest_mismatch_and_policy_error() {
+    let fx = Fixture::new();
+    let wrong_digest = ContentHash::hash(b"policy-v2");
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: wrong_digest,
+            pre_reqs: vec![],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
+            expected: fx.policy_digest,
+            found: wrong_digest,
+        })
+    );
+
+    let err_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(ErrorPolicy { digest: fx.policy_digest }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    assert!(matches!(
+        err_gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::Policy(_))
+    ));
+}
+
+#[test]
+fn rejects_journal_missing_conflict_mismatch_and_failed() {
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+
+    // Missing from journal
+    let empty_journal = Arc::new(InMemoryJournal::new());
+    let gate_missing = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: empty_journal,
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        gate_missing.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalOperationMissing)
+    );
+
+    // Parameters mismatch in journal
+    let mismatch_journal = Arc::new(InMemoryJournal::new());
+    mismatch_journal.admit_operation(fx.intent.operation_id(), ContentHash::hash(b"other-params"));
+    let gate_mismatch = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: mismatch_journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        gate_mismatch.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalParametersMismatch)
+    );
+
+    // Journal conflict triggered by second admission with different params
+    mismatch_journal.admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest());
+    assert_eq!(
+        gate_mismatch.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalConflict)
+    );
+
+    // OperationId mismatch returned by JournalStore
+    let bad_op_journal = Arc::new(StaticJournalStore(JournalLookup::Admitted {
+        operation_id: ContentHash::hash(b"wrong-op"),
+        parameters_digest: fx.intent.parameters_digest(),
+        status: JournalStatus::New,
+    }));
+    let gate_bad_op = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: bad_op_journal,
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        gate_bad_op.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalOperationIdMismatch)
+    );
+
+    // Failed journal status
+    let failed_journal = Arc::new(InMemoryJournal::new());
+    failed_journal.admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest());
+    failed_journal.mark_failed(fx.intent.operation_id());
+    let gate_failed = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: failed_journal,
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        gate_failed.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalStatusInvalid)
+    );
+}
+
+#[test]
+fn rejects_invalid_dispatch_permit_for_different_intent() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+    let permit = fx.issue_permit(&gate);
+
+    let other_intent = make_intent(b"{\"prompt\":\"different\"}");
+    let wer = fx.make_signed_wer();
+    assert_eq!(
+        gate.verify_execution(&other_intent, &permit, Some(&wer)),
+        GateDecision::Reject(ContainmentRejection::InvalidDispatchPermit)
+    );
+}
+
+#[test]
+fn rejects_worker_execution_record_tampering_and_signature_failures() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+    let permit = fx.issue_permit(&gate);
+
+    // Missing WorkerExecutionRecord
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, None),
+        GateDecision::Reject(ContainmentRejection::MissingWorkerExecutionRecord)
+    );
+
+    // Invalid record_hash (declared != computed)
+    let mut bad_hash = fx.make_signed_wer();
+    let computed = bad_hash.record_hash;
+    bad_hash.record_hash = ContentHash::hash(b"forged");
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&bad_hash)),
+        GateDecision::Reject(ContainmentRejection::RecordHashInvalid {
+            declared: bad_hash.record_hash,
+            computed,
+        })
+    );
+
+    // Missing from store
+    let not_stored = fx.make_signed_wer();
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&not_stored)),
+        GateDecision::Reject(ContainmentRejection::MissingEvidence { hash: not_stored.record_hash })
+    );
+
+    // Unsupported evidence kind in store
+    let wrong_kind_wer = fx.make_signed_wer();
+    fx.store.insert(
+        wrong_kind_wer.record_hash,
+        Evidence::Verification {
+            record_hash: wrong_kind_wer.record_hash,
+            operation_id: fx.intent.operation_id(),
+            verified: true,
+            signer_key_id: VERIFIER_1.into(),
+            signature: vec![0u8; 64],
+        },
+    );
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&wrong_kind_wer)),
+        GateDecision::Reject(ContainmentRejection::UnsupportedEvidenceKind)
+    );
+
+    // Missing signature
+    let mut unsigned = fx.make_signed_wer();
+    unsigned.signature = None;
+    fx.store.insert(unsigned.record_hash, Evidence::WorkerExecution(unsigned.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&unsigned)),
+        GateDecision::Reject(ContainmentRejection::MissingSignature)
+    );
+
+    // Invalid signature bytes
+    let mut bad_sig = fx.make_signed_wer();
+    bad_sig.signature = Some(vec![0xAA; 64]);
+    fx.store.insert(bad_sig.record_hash, Evidence::WorkerExecution(bad_sig.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&bad_sig)),
+        GateDecision::Reject(ContainmentRejection::InvalidSignature {
+            key_id: WORKER_MODULE.into(),
+        })
+    );
+
+    // Untrusted signer (module not in key registry)
+    let mut untrusted = WorkerExecutionRecord {
+        prev_hash: None,
+        module_id: "rogue-worker".into(),
+        module_version: "0.1.0".into(),
+        operation: CognitiveOperation::Decide,
+        inputs: vec![fx.intent.operation_id()],
+        output: ContentHash::hash(b"out"),
+        self_check: SelfCheckResult::Pass,
+        completed_at: Timestamp::from_secs(1_700_000_011),
+        signature: None,
+        record_hash: ContentHash::ZERO,
+    }
+    .finalized()
+    .unwrap();
+    let rogue_key = SigningKey::from_bytes(&[99u8; 32]);
+    untrusted.signature = Some(rogue_key.sign(untrusted.record_hash.as_bytes()).to_bytes().to_vec());
+    fx.store.insert(untrusted.record_hash, Evidence::WorkerExecution(untrusted.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&untrusted)),
+        GateDecision::Reject(ContainmentRejection::UntrustedSigner {
+            key_id: "rogue-worker".into(),
+        })
+    );
+
+    // Self-check failed
+    let mut failed_check = WorkerExecutionRecord {
+        prev_hash: None,
+        module_id: WORKER_MODULE.into(),
+        module_version: "0.1.0".into(),
+        operation: CognitiveOperation::Decide,
+        inputs: vec![fx.intent.operation_id()],
+        output: ContentHash::hash(b"out2"),
+        self_check: SelfCheckResult::Skipped,
+        completed_at: Timestamp::from_secs(1_700_000_012),
+        signature: None,
+        record_hash: ContentHash::ZERO,
+    }
+    .finalized()
+    .unwrap();
+    failed_check.signature =
+        Some(fx.worker_key.sign(failed_check.record_hash.as_bytes()).to_bytes().to_vec());
+    fx.store.insert(failed_check.record_hash, Evidence::WorkerExecution(failed_check.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&failed_check)),
+        GateDecision::Reject(ContainmentRejection::SelfCheckFailed)
+    );
+
+    // Intent binding missing (operation_id not in inputs)
+    let mut unbound = WorkerExecutionRecord {
+        prev_hash: None,
+        module_id: WORKER_MODULE.into(),
+        module_version: "0.1.0".into(),
+        operation: CognitiveOperation::Decide,
+        inputs: vec![ContentHash::hash(b"unrelated-op")],
+        output: ContentHash::hash(b"out3"),
+        self_check: SelfCheckResult::Pass,
+        completed_at: Timestamp::from_secs(1_700_000_013),
+        signature: None,
+        record_hash: ContentHash::ZERO,
+    }
+    .finalized()
+    .unwrap();
+    unbound.signature =
+        Some(fx.worker_key.sign(unbound.record_hash.as_bytes()).to_bytes().to_vec());
+    fx.store.insert(unbound.record_hash, Evidence::WorkerExecution(unbound.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&unbound)),
+        GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
+    );
+
+    // Operation not allowed
+    let mut wrong_op = WorkerExecutionRecord {
+        prev_hash: None,
+        module_id: WORKER_MODULE.into(),
+        module_version: "0.1.0".into(),
+        operation: CognitiveOperation::Perceive,
+        inputs: vec![fx.intent.operation_id()],
+        output: ContentHash::hash(b"out4"),
+        self_check: SelfCheckResult::Pass,
+        completed_at: Timestamp::from_secs(1_700_000_014),
+        signature: None,
+        record_hash: ContentHash::ZERO,
+    }
+    .finalized()
+    .unwrap();
+    wrong_op.signature =
+        Some(fx.worker_key.sign(wrong_op.record_hash.as_bytes()).to_bytes().to_vec());
+    fx.store.insert(wrong_op.record_hash, Evidence::WorkerExecution(wrong_op.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&wrong_op)),
+        GateDecision::Reject(ContainmentRejection::OperationNotAllowed {
+            operation: CognitiveOperation::Perceive,
+        })
+    );
+}
+
+#[test]
+fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() {
+    let mut fx = Fixture::new();
+    let other_mod_key = SigningKey::from_bytes(&[42u8; 32]);
+    fx.keys.register("other-module", other_mod_key.verifying_key());
+
+    let gate = fx.standard_gate();
+    let permit = fx.issue_permit(&gate);
+
+    // Module not allowed (key is trusted, but module_id is not in policy allowlist)
+    let mut other_mod_wer = WorkerExecutionRecord {
+        prev_hash: None,
+        module_id: "other-module".into(),
+        module_version: "0.1.0".into(),
+        operation: CognitiveOperation::Decide,
+        inputs: vec![fx.intent.operation_id()],
+        output: ContentHash::hash(b"out5"),
+        self_check: SelfCheckResult::Pass,
+        completed_at: Timestamp::from_secs(1_700_000_015),
+        signature: None,
+        record_hash: ContentHash::ZERO,
+    }
+    .finalized()
+    .unwrap();
+    other_mod_wer.signature =
+        Some(other_mod_key.sign(other_mod_wer.record_hash.as_bytes()).to_bytes().to_vec());
+    fx.store.insert(other_mod_wer.record_hash, Evidence::WorkerExecution(other_mod_wer.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&other_mod_wer)),
+        GateDecision::Reject(ContainmentRejection::ModuleNotAllowed {
+            module: "other-module".into(),
+        })
+    );
+
+    // Pinned evidence_hash mismatch
+    let pinned_hash = ContentHash::hash(b"expected-wer-hash");
+    let pinned_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::AnalysisRecord,
+                },
+                evidence_hash: Some(pinned_hash),
+            }],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    let wer = fx.make_signed_wer();
+    assert_eq!(
+        pinned_gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Reject(ContainmentRejection::EvidenceHashMismatch {
+            required: pinned_hash,
+            found: wer.record_hash,
+        })
+    );
+
+    // AnalysisRecord binding check (missing context entry -> IntentBindingMissing)
+    let analysis_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::AnalysisRecord,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    fx.store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    assert_eq!(
+        analysis_gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
+    );
+
+    // With matching AnalysisRecord context entry -> Allow
+    fx.intent.context.push(ContextEntry {
+        kind: ContextKind::AnalysisRecord,
+        hash: wer.record_hash,
+    });
+    assert!(matches!(
+        analysis_gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Allow { .. }
+    ));
+}
+
+#[test]
+fn verifies_and_rejects_verification_evidence_paths() {
+    let fx = Fixture::new();
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Verification,
+                evidence_hash: Some(fx.verification_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    // Missing verification
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::MissingEvidence { hash: fx.verification_hash })
+    );
+
+    // Record hash mismatch
+    fx.store.insert(
+        fx.verification_hash,
+        Evidence::Verification {
+            record_hash: ContentHash::hash(b"wrong-hash"),
+            operation_id: fx.intent.operation_id(),
+            verified: true,
+            signer_key_id: VERIFIER_1.into(),
+            signature: vec![1u8; 64],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::EvidenceHashMismatch {
+            required: fx.verification_hash,
+            found: ContentHash::hash(b"wrong-hash"),
+        })
+    );
+
+    // OperationId mismatch
+    fx.store.insert(
+        fx.verification_hash,
+        Evidence::Verification {
+            record_hash: fx.verification_hash,
+            operation_id: ContentHash::hash(b"other-op"),
+            verified: true,
+            signer_key_id: VERIFIER_1.into(),
+            signature: vec![1u8; 64],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
+    );
+
+    // verified = false
+    let op_id = fx.intent.operation_id();
+    let false_payload = verification_signing_payload(&fx.verification_hash, &op_id, false);
+    fx.store.insert(
+        fx.verification_hash,
+        Evidence::Verification {
+            record_hash: fx.verification_hash,
+            operation_id: op_id,
+            verified: false,
+            signer_key_id: VERIFIER_1.into(),
+            signature: fx.verifier_key.sign(false_payload.as_bytes()).to_bytes().to_vec(),
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::VerificationFailed)
+    );
+
+    // Missing signature
+    fx.store.insert(
+        fx.verification_hash,
+        Evidence::Verification {
+            record_hash: fx.verification_hash,
+            operation_id: op_id,
+            verified: true,
+            signer_key_id: VERIFIER_1.into(),
+            signature: vec![],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::MissingSignature)
+    );
+
+    // Invalid signature
+    fx.store.insert(
+        fx.verification_hash,
+        Evidence::Verification {
+            record_hash: fx.verification_hash,
+            operation_id: op_id,
+            verified: true,
+            signer_key_id: VERIFIER_1.into(),
+            signature: vec![0x55; 64],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::InvalidSignature { key_id: VERIFIER_1.into() })
+    );
+
+    // Valid signed verification succeeds
+    fx.insert_valid_verification();
+    assert!(matches!(gate.authorize_dispatch(&fx.intent), GateDecision::Permit(_)));
+}
+
+#[test]
+fn verifies_and_rejects_approval_evidence_paths() {
+    let fx = Fixture::new();
+    let op_id = fx.intent.operation_id();
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 2 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    // Wrong record_hash
+    fx.store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: ContentHash::hash(b"wrong"),
+            operation_id: op_id,
+            approvals: vec![],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::EvidenceHashMismatch {
+            required: fx.approval_hash,
+            found: ContentHash::hash(b"wrong"),
+        })
+    );
+
+    // Wrong operation_id
+    fx.store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: fx.approval_hash,
+            operation_id: ContentHash::hash(b"wrong-op"),
+            approvals: vec![],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
+    );
+
+    // Empty approvals -> MissingSignature
+    fx.store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: fx.approval_hash,
+            operation_id: op_id,
+            approvals: vec![],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::MissingSignature)
+    );
+
+    // Duplicate signer cannot satisfy min_signers = 2
+    let payload = approval_signing_payload(&fx.approval_hash, &op_id);
+    let sig1 = fx.approver1_key.sign(payload.as_bytes()).to_bytes().to_vec();
+    fx.store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: fx.approval_hash,
+            operation_id: op_id,
+            approvals: vec![
+                SignerAttestation { key_id: APPROVER_1.into(), signature: sig1.clone() },
+                SignerAttestation { key_id: APPROVER_1.into(), signature: sig1.clone() },
+            ],
+        },
+    );
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::InsufficientApprovals {
+            required: 2,
+            found: 1,
+        })
+    );
+
+    // Two distinct trusted signers succeed
+    let sig2 = fx.approver2_key.sign(payload.as_bytes()).to_bytes().to_vec();
+    fx.store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: fx.approval_hash,
+            operation_id: op_id,
+            approvals: vec![
+                SignerAttestation { key_id: APPROVER_1.into(), signature: sig1 },
+                SignerAttestation { key_id: APPROVER_2.into(), signature: sig2 },
+            ],
+        },
+    );
+    assert!(matches!(gate.authorize_dispatch(&fx.intent), GateDecision::Permit(_)));
+}

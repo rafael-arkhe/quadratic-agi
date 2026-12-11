@@ -5,4 +5,7 @@ edition = "2021"
 
 [dependencies]
 arkhe-jules-core = { workspace = true }
-blake3 = { workspace = true }
+arkhe-mmr = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }

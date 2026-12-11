@@ -20,9 +20,14 @@ pub use capabilities::{Capability, CapabilityNamespace};
 pub use contracts::{
     AuthorizationDecision, ContentHash, MMRProfile, WorkIntent, WorkerExecutionRecord, DID,
 };
-pub use enforcement::{FailClosedGate, Verdict, Verifier};
+pub use enforcement::{
+    applicable_invariants, AntiExpansionVerifier, FailClosedGate, KernelInvariantVerifier, Verdict,
+    Verifier,
+};
 pub use executor::{AuthorizedAction, Effect, Executor};
-pub use registry::{invariants, VerificationOutcome};
+pub use registry::{
+    ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
+};
 
 pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     gate: FailClosedGate,

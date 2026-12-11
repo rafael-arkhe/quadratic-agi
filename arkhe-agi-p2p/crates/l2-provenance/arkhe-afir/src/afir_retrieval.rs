@@ -344,9 +344,13 @@ fn verify_under(
     let payload: &[u8; PAYLOAD_LEN] = signed[..PAYLOAD_LEN].try_into().map_err(|_| Error::Length)?;
     let receipt = Receipt::decode_payload(payload)?;
 
+    if public_key.key_bytes.len() != PUBLIC_KEY_LEN {
+        return Err(Error::PublicKey);
+    }
+
     let sig_bytes = &signed[PAYLOAD_LEN..];
     if sig_bytes.len() != SIGNATURE_LEN {
-        return Err(Error::Length);
+        return Err(Error::Signature);
     }
     let signature = MlDsa65Signature {
         sig_bytes: sig_bytes.to_vec(),
