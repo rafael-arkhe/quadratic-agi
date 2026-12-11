@@ -82,8 +82,15 @@ mod tests {
         fn name(&self) -> &str {
             "always-allowed"
         }
-        fn verify(&self, _: &Action) -> Verdict {
-            Verdict::Allowed
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
+        }
+        fn verify(&self, _: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
         }
     }
 
@@ -92,10 +99,15 @@ mod tests {
         fn name(&self) -> &str {
             "always-denied"
         }
-        fn verify(&self, _: &Action) -> Verdict {
-            Verdict::Denied {
-                reason: "denied by verifier".into(),
-            }
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
+        }
+        fn verify(&self, _: &Action) -> VerificationOutcome {
+            VerificationOutcome::Fail
         }
     }
 
@@ -104,8 +116,15 @@ mod tests {
         fn name(&self) -> &str {
             "never-evaluated"
         }
-        fn verify(&self, _: &Action) -> Verdict {
-            Verdict::NotEvaluated
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
+        }
+        fn verify(&self, _: &Action) -> VerificationOutcome {
+            VerificationOutcome::Inconclusive
         }
     }
 
@@ -186,7 +205,7 @@ mod tests {
         );
         assert!(matches!(
             denied_kernel.authorize(&Action::new(Operation::Test)),
-            Err(Verdict::Denied { ref reason }) if reason == "denied by verifier"
+            Err(Verdict::Denied { ref reason }) if reason.contains("always-denied")
         ));
 
         let mut unevaluated_gate = FailClosedGate::new();
