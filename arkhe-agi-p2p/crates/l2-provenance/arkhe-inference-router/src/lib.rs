@@ -1,16 +1,37 @@
+use arkhe_afir::verifier::{AfirVerifier, VerificationError as AfirVerificationError};
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
-use arkhe_spice::InferenceChain;
+use arkhe_spice::{
+    InferenceChain, TeeQuote, TeeQuoteVerifier, TeeVerificationError, VerifiedTeeAttestation,
+    ZkmlError, ZkmlProof, ZkmlVerifier,
+};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProvenanceRoute {
     /// Default path: Post-quantum ML-DSA-65, TEE-free, ~0.785ms overhead
     AfirDefault,
-    /// Accelerated path with vendor TEE
+    /// Accelerated path with hardware Intel TDX attestation
     TeeAccelerated,
     /// High-assurance selective path with ZKML
     ZkmlCertified,
+}
+
+/// Typed attestation proof submitted to [`SemanticInferenceRouter::route_inference`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttestationProof {
+    Afir(AfirReceipt),
+    Tee(TeeQuote),
+    Zkml(ZkmlProof),
+}
+
+/// Verified proof artifact attached to [`RoutedInferenceEnvelope`] for downstream audit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerifiedProofArtifact {
+    Afir(AfirReceipt),
+    Tee(Box<VerifiedTeeAttestation>),
+    Zkml(ZkmlProof),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,44 +39,212 @@ pub struct RoutedInferenceEnvelope {
     pub route: ProvenanceRoute,
     pub session_id: String,
     pub inference_root: Digest32,
-    pub receipt: Option<AfirReceipt>,
+    pub proof: VerifiedProofArtifact,
+}
+
+/// Fail-closed errors returned when proof verification or binding checks fail.
+#[derive(Debug, Error)]
+pub enum RoutingError {
+    #[error("AFiR receipt verification failed: {0}")]
+    AfirVerification(#[from] AfirVerificationError),
+
+    #[error("AFiR receipt binding mismatch on `{field}`: expected {expected}, got {actual}")]
+    AfirBindingMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("TEE quote verification failed: {0}")]
+    TeeVerification(#[from] TeeVerificationError),
+
+    #[error("ZKML proof verification failed: {0}")]
+    ZkmlVerification(#[from] ZkmlError),
 }
 
 pub struct SemanticInferenceRouter {
     chain: InferenceChain,
+    tee_verifier: TeeQuoteVerifier,
+    zkml_verifier: ZkmlVerifier,
 }
 
 impl SemanticInferenceRouter {
     pub fn new() -> Self {
         Self {
             chain: InferenceChain::new(),
+            tee_verifier: TeeQuoteVerifier::strict_default(),
+            zkml_verifier: ZkmlVerifier::new(),
         }
     }
 
+    pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
+        Self {
+            chain: InferenceChain::new(),
+            tee_verifier,
+            zkml_verifier,
+        }
+    }
+
+    /// Computes the candidate `inference_root` for the next step without mutating
+    /// the underlying [`InferenceChain`].
+    pub fn preview_next_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
+        self.chain.preview_append_root(input_digest, output_digest)
+    }
+
+    fn verify_afir_bindings(
+        receipt: &AfirReceipt,
+        session_id: &str,
+        input_digest: &Digest32,
+        output_digest: &Digest32,
+        candidate_root: &Digest32,
+    ) -> Result<(), RoutingError> {
+        AfirVerifier::verify_offline(receipt)?;
+
+        if receipt.session_id != session_id {
+            return Err(RoutingError::AfirBindingMismatch {
+                field: "session_id",
+                expected: session_id.to_string(),
+                actual: receipt.session_id.clone(),
+            });
+        }
+        if receipt.input_digest != *input_digest {
+            return Err(RoutingError::AfirBindingMismatch {
+                field: "input_digest",
+                expected: format!("{input_digest:?}"),
+                actual: format!("{:?}", receipt.input_digest),
+            });
+        }
+        if receipt.output_digest != *output_digest {
+            return Err(RoutingError::AfirBindingMismatch {
+                field: "output_digest",
+                expected: format!("{output_digest:?}"),
+                actual: format!("{:?}", receipt.output_digest),
+            });
+        }
+        if receipt.inference_root != *candidate_root {
+            return Err(RoutingError::AfirBindingMismatch {
+                field: "inference_root",
+                expected: format!("{candidate_root:?}"),
+                actual: format!("{:?}", receipt.inference_root),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verify `proof` against the candidate `inference_root` and, only if verification
+    /// succeeds, append the step to `InferenceChain` and emit a [`RoutedInferenceEnvelope`].
     pub fn route_inference(
         &mut self,
         session_id: &str,
         input_digest: Digest32,
         output_digest: Digest32,
-        receipt: Option<AfirReceipt>,
-    ) -> RoutedInferenceEnvelope {
-        let inference_root = self.chain.append_step(input_digest, output_digest);
-        let route = if receipt.is_some() {
-            ProvenanceRoute::AfirDefault
-        } else {
-            ProvenanceRoute::TeeAccelerated
+        proof: AttestationProof,
+    ) -> Result<RoutedInferenceEnvelope, RoutingError> {
+        let candidate_root = self.chain.preview_append_root(input_digest, output_digest);
+
+        let (route, verified_artifact) = match proof {
+            AttestationProof::Afir(receipt) => {
+                Self::verify_afir_bindings(
+                    &receipt,
+                    session_id,
+                    &input_digest,
+                    &output_digest,
+                    &candidate_root,
+                )?;
+                (
+                    ProvenanceRoute::AfirDefault,
+                    VerifiedProofArtifact::Afir(receipt),
+                )
+            }
+            AttestationProof::Tee(quote) => {
+                let verified = self.tee_verifier.verify_quote(&quote, &candidate_root)?;
+                (
+                    ProvenanceRoute::TeeAccelerated,
+                    VerifiedProofArtifact::Tee(Box::new(verified)),
+                )
+            }
+            AttestationProof::Zkml(zkml_proof) => {
+                self.zkml_verifier
+                    .verify(&zkml_proof, &input_digest, &output_digest)?;
+                (
+                    ProvenanceRoute::ZkmlCertified,
+                    VerifiedProofArtifact::Zkml(zkml_proof),
+                )
+            }
         };
 
-        RoutedInferenceEnvelope {
+        let committed_root = self.chain.append_step(input_digest, output_digest);
+        debug_assert_eq!(committed_root, candidate_root);
+
+        Ok(RoutedInferenceEnvelope {
             route,
             session_id: session_id.to_string(),
-            inference_root,
-            receipt,
-        }
+            inference_root: committed_root,
+            proof: verified_artifact,
+        })
+    }
+
+    /// Async variant of [`Self::route_inference`] for callers running inside a Tokio runtime.
+    pub async fn route_inference_async(
+        &mut self,
+        session_id: &str,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        proof: AttestationProof,
+    ) -> Result<RoutedInferenceEnvelope, RoutingError> {
+        let candidate_root = self.chain.preview_append_root(input_digest, output_digest);
+
+        let (route, verified_artifact) = match proof {
+            AttestationProof::Afir(receipt) => {
+                Self::verify_afir_bindings(
+                    &receipt,
+                    session_id,
+                    &input_digest,
+                    &output_digest,
+                    &candidate_root,
+                )?;
+                (
+                    ProvenanceRoute::AfirDefault,
+                    VerifiedProofArtifact::Afir(receipt),
+                )
+            }
+            AttestationProof::Tee(quote) => {
+                let verified = self
+                    .tee_verifier
+                    .verify_quote_async(&quote, &candidate_root)
+                    .await?;
+                (
+                    ProvenanceRoute::TeeAccelerated,
+                    VerifiedProofArtifact::Tee(Box::new(verified)),
+                )
+            }
+            AttestationProof::Zkml(zkml_proof) => {
+                self.zkml_verifier
+                    .verify(&zkml_proof, &input_digest, &output_digest)?;
+                (
+                    ProvenanceRoute::ZkmlCertified,
+                    VerifiedProofArtifact::Zkml(zkml_proof),
+                )
+            }
+        };
+
+        let committed_root = self.chain.append_step(input_digest, output_digest);
+        debug_assert_eq!(committed_root, candidate_root);
+
+        Ok(RoutedInferenceEnvelope {
+            route,
+            session_id: session_id.to_string(),
+            inference_root: committed_root,
+            proof: verified_artifact,
+        })
     }
 
     pub fn current_inference_root(&self) -> Digest32 {
         self.chain.compute_root()
+    }
+
+    pub fn chain_len(&self) -> usize {
+        self.chain.steps.len()
     }
 }
 
@@ -68,14 +257,200 @@ impl Default for SemanticInferenceRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_afir::signer::AfirSigner;
+    use arkhe_crypto::MlDsa65KeyPair;
+    use arkhe_spice::{ZkmlBackend, INTEL_TDX_VENDOR};
+
+    fn make_valid_afir_receipt(
+        router: &SemanticInferenceRouter,
+        session_id: &str,
+        in_d: Digest32,
+        out_d: Digest32,
+    ) -> AfirReceipt {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let candidate_root = router.preview_next_root(in_d, out_d);
+        signer.issue_receipt(
+            session_id,
+            1,
+            "bafk2-blake3-llama3-weights",
+            in_d,
+            out_d,
+            candidate_root,
+        )
+    }
 
     #[test]
-    fn test_router() {
+    fn routes_verified_afir_receipt_and_attaches_artifact() {
+        let mut router = SemanticInferenceRouter::new();
+        let in_d = arkhe_core::hash_blake3(b"prompt");
+        let out_d = arkhe_core::hash_blake3(b"completion");
+        let receipt = make_valid_afir_receipt(&router, "sess-afir", in_d, out_d);
+        let expected_root = receipt.inference_root;
+
+        let env = router
+            .route_inference("sess-afir", in_d, out_d, AttestationProof::Afir(receipt.clone()))
+            .expect("valid AFiR receipt should route");
+
+        assert_eq!(env.route, ProvenanceRoute::AfirDefault);
+        assert_eq!(env.session_id, "sess-afir");
+        assert_eq!(env.inference_root, expected_root);
+        assert_eq!(env.proof, VerifiedProofArtifact::Afir(receipt));
+        assert_eq!(router.chain_len(), 1);
+        assert_eq!(router.current_inference_root(), expected_root);
+    }
+
+    #[test]
+    fn rejects_tampered_afir_receipt_without_mutating_chain() {
+        let mut router = SemanticInferenceRouter::new();
+        let in_d = arkhe_core::hash_blake3(b"prompt");
+        let out_d = arkhe_core::hash_blake3(b"completion");
+        let mut tampered = make_valid_afir_receipt(&router, "sess-1", in_d, out_d);
+        tampered.output_digest = arkhe_core::hash_blake3(b"tampered");
+
+        let err = router
+            .route_inference("sess-1", in_d, out_d, AttestationProof::Afir(tampered))
+            .expect_err("tampered AFiR receipt must fail");
+
+        assert!(matches!(err, RoutingError::AfirVerification(_)));
+        assert_eq!(router.chain_len(), 0);
+        assert_eq!(router.current_inference_root(), Digest32::ZERO);
+    }
+
+    #[test]
+    fn rejects_afir_binding_mismatches_without_mutating_chain() {
         let mut router = SemanticInferenceRouter::new();
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
-        let env = router.route_inference("sess-test", in_d, out_d, None);
-        assert_eq!(env.session_id, "sess-test");
-        assert_eq!(env.route, ProvenanceRoute::TeeAccelerated);
+
+        // Wrong session_id (validly signed for a different session)
+        let wrong_session = make_valid_afir_receipt(&router, "sess-other", in_d, out_d);
+        assert!(matches!(
+            router.route_inference("sess-expected", in_d, out_d, AttestationProof::Afir(wrong_session)),
+            Err(RoutingError::AfirBindingMismatch { field: "session_id", .. })
+        ));
+
+        // Wrong inference_root (validly signed for Digest32::ZERO)
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let wrong_root = signer.issue_receipt(
+            "sess-expected",
+            1,
+            "bafk2-weights",
+            in_d,
+            out_d,
+            Digest32::ZERO,
+        );
+        assert!(matches!(
+            router.route_inference("sess-expected", in_d, out_d, AttestationProof::Afir(wrong_root)),
+            Err(RoutingError::AfirBindingMismatch { field: "inference_root", .. })
+        ));
+
+        assert_eq!(router.chain_len(), 0);
+        assert_eq!(router.current_inference_root(), Digest32::ZERO);
+    }
+
+    #[test]
+    fn rejects_forged_tee_quotes_and_unsupported_vendors_without_mutating_chain() {
+        let mut router = SemanticInferenceRouter::new();
+        let in_d = arkhe_core::hash_blake3(b"in");
+        let out_d = arkhe_core::hash_blake3(b"out");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let sev_snp_stub = TeeQuote {
+            vendor: "AMD-SEV-SNP".into(),
+            enclave_measurement: Digest32::ZERO,
+            report_data: candidate_root,
+            raw_quote: b"forged-quote-stub".to_vec(),
+        };
+        assert!(matches!(
+            router.route_inference("sess-tee", in_d, out_d, AttestationProof::Tee(sev_snp_stub)),
+            Err(RoutingError::TeeVerification(
+                TeeVerificationError::UnsupportedVendor { .. }
+            ))
+        ));
+
+        let tdx_forged = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: Digest32::ZERO,
+            report_data: candidate_root,
+            raw_quote: b"not-a-valid-tdx-quote".to_vec(),
+        };
+        assert!(matches!(
+            router.route_inference("sess-tee", in_d, out_d, AttestationProof::Tee(tdx_forged)),
+            Err(RoutingError::TeeVerification(_))
+        ));
+
+        assert_eq!(router.chain_len(), 0);
+        assert_eq!(router.current_inference_root(), Digest32::ZERO);
+    }
+
+    #[test]
+    fn rejects_unimplemented_zkml_proofs_without_mutating_chain() {
+        let mut router = SemanticInferenceRouter::new();
+        let in_d = arkhe_core::hash_blake3(b"in");
+        let out_d = arkhe_core::hash_blake3(b"out");
+        let model_commit = arkhe_core::hash_blake3(b"model");
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(model_commit.as_bytes());
+        buf.extend_from_slice(in_d.as_bytes());
+        buf.extend_from_slice(out_d.as_bytes());
+        let forged_zkml = ZkmlProof {
+            proof_system: "Halo2-KZG".into(),
+            model_commitment: model_commit,
+            proof_bytes: arkhe_core::hash_blake3(&buf).as_bytes().to_vec(),
+        };
+
+        assert!(matches!(
+            router.route_inference("sess-zk", in_d, out_d, AttestationProof::Zkml(forged_zkml)),
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::UnimplementedProofSystem { .. }
+            ))
+        ));
+
+        assert_eq!(router.chain_len(), 0);
+        assert_eq!(router.current_inference_root(), Digest32::ZERO);
+    }
+
+    #[test]
+    fn routes_zkml_when_real_backend_accepts_and_attaches_proof() {
+        struct AcceptingBackend;
+        impl ZkmlBackend for AcceptingBackend {
+            fn verify(
+                &self,
+                _proof: &ZkmlProof,
+                _input_digest: &Digest32,
+                _output_digest: &Digest32,
+            ) -> Result<(), ZkmlError> {
+                Ok(())
+            }
+        }
+
+        let mut router = SemanticInferenceRouter::with_verifiers(
+            TeeQuoteVerifier::strict_default(),
+            ZkmlVerifier::with_backend(AcceptingBackend),
+        );
+        let in_d = arkhe_core::hash_blake3(b"in");
+        let out_d = arkhe_core::hash_blake3(b"out");
+        let expected_root = router.preview_next_root(in_d, out_d);
+
+        let zkml_proof = ZkmlProof {
+            proof_system: "Halo2-KZG".into(),
+            model_commitment: arkhe_core::hash_blake3(b"model"),
+            proof_bytes: vec![0xde, 0xad, 0xbe, 0xef],
+        };
+
+        let env = router
+            .route_inference(
+                "sess-zk-ok",
+                in_d,
+                out_d,
+                AttestationProof::Zkml(zkml_proof.clone()),
+            )
+            .expect("custom backend should accept");
+
+        assert_eq!(env.route, ProvenanceRoute::ZkmlCertified);
+        assert_eq!(env.inference_root, expected_root);
+        assert_eq!(env.proof, VerifiedProofArtifact::Zkml(zkml_proof));
+        assert_eq!(router.chain_len(), 1);
     }
 }

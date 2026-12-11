@@ -4,9 +4,8 @@ use crate::agent::{
 };
 use arkhe_core::contracts::ContentHash;
 
-// Dummy SHA256 helper for the sake of the archetype implementations
-fn dummy_sha256(_data: &[u8]) -> ContentHash {
-    ContentHash([0; 32])
+fn blake3_digest(data: &[u8]) -> ContentHash {
+    ContentHash::blake3(data)
 }
 
 // ---------------------------------------------------------
@@ -70,13 +69,13 @@ impl InvariantAgent for SignatureContextAgent {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Pre,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: "recipient in allowlist".into(),
                     actual: format!("{:?}", recipient),
                 },
                 evidence: vec![Evidence {
                     kind: "calldata",
-                    digest: dummy_sha256(ctx.calldata),
+                    digest: blake3_digest(ctx.calldata),
                 }],
                 tool_used: Tool::Manual,
                 severity: Severity::Critical,
@@ -88,7 +87,7 @@ impl InvariantAgent for SignatureContextAgent {
             invariant_id: self.id(),
             evidence: vec![Evidence {
                 kind: "calldata",
-                digest: dummy_sha256(ctx.calldata),
+                digest: blake3_digest(ctx.calldata),
             }],
             tool_used: Tool::Manual,
             evaluated_at: ctx.block_timestamp,
@@ -140,7 +139,7 @@ impl InvariantAgent for DvnThresholdAgent {
         // Mock extraction
         let value: u128 = 0; // In reality, extract from calldata
         let cfg_required_dvn_count = 1; // Mock config count
-        let cfg_digest = dummy_sha256(b"mock_config");
+        let cfg_digest = blake3_digest(b"mock_config");
 
         if value < self.route_threshold {
             return AgentVerdict::NotApplicable {
@@ -154,7 +153,7 @@ impl InvariantAgent for DvnThresholdAgent {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Post,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: format!("required_dvn_count >= {}", self.min_dvn_count),
                     actual: format!("required_dvn_count = {}", cfg_required_dvn_count),
                 },
@@ -222,14 +221,14 @@ impl InvariantAgent for GovernanceTimelockAgent {
         let sched = 100;
         let exec = 100; // Violates both min_delay and exact match
 
-        let power_digest = dummy_sha256(b"mock_voting_power");
+        let power_digest = blake3_digest(b"mock_voting_power");
 
         if exec < sched + self.min_delay {
             return AgentVerdict::Violated {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Temporal,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: format!("exec >= sched + {}", self.min_delay),
                     actual: format!("exec = {}, sched = {}", exec, sched),
                 },
@@ -245,7 +244,7 @@ impl InvariantAgent for GovernanceTimelockAgent {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Comp,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: "exec != sched".into(),
                     actual: format!("exec = sched = {}", exec),
                 },
@@ -324,7 +323,7 @@ impl InvariantAgent for AgentActionScopeAgent {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Pre,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: "target != *".into(),
                     actual: "target = *".into(),
                 },
@@ -340,7 +339,7 @@ impl InvariantAgent for AgentActionScopeAgent {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Post,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: format!("value_limit <= {}", self.max_value),
                     actual: format!("value_limit = {}", scope_value_limit),
                 },
@@ -403,7 +402,7 @@ impl InvariantAgent for HybridSignatureAgent {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Pre,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: "both signatures present".into(),
                     actual: "one signature missing".into(),
                 },
@@ -422,7 +421,7 @@ impl InvariantAgent for HybridSignatureAgent {
                 invariant_id: self.id(),
                 violation: Violation {
                     sub_invariant: SubInvariant::Step,
-                    poc_hash: dummy_sha256(ctx.calldata),
+                    poc_hash: blake3_digest(ctx.calldata),
                     expected: "both verify".into(),
                     actual: format!("classical={}, pqc={}", c_ok, p_ok),
                 },
@@ -437,6 +436,48 @@ impl InvariantAgent for HybridSignatureAgent {
             evidence: vec![],
             tool_used: Tool::Halmos,
             evaluated_at: ctx.block_timestamp,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Poc;
+
+    fn sample_falsifiers() -> FalsifierPair {
+        let poc = Poc {
+            input: vec![1, 2, 3],
+            pre_state: "init".into(),
+            action: "call".into(),
+            expected: "ok".into(),
+            poc_hash: blake3_digest(b"poc"),
+        };
+        FalsifierPair {
+            valid_poc: poc.clone(),
+            invalid_poc: poc,
+        }
+    }
+
+    #[test]
+    fn archetypes_emit_real_non_zero_blake3_digests() {
+        let target = [0xAA; 20];
+        let agent = SignatureContextAgent::new(sample_falsifiers(), vec![target], vec![target]);
+        let ctx = AgentContext {
+            chain_id: 1,
+            block_number: 1,
+            block_timestamp: 1_700_000_000,
+            target_address: target,
+            calldata: b"abc",
+            storage_snapshot: b"",
+        };
+        match agent.evaluate(&ctx) {
+            AgentVerdict::Clean { evidence, .. } => {
+                assert_eq!(evidence.len(), 1);
+                assert_ne!(evidence[0].digest.0, [0u8; 32]);
+                assert_eq!(evidence[0].digest, ContentHash::blake3(b"abc"));
+            }
+            _ => panic!("expected Clean verdict"),
         }
     }
 }

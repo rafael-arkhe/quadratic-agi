@@ -11,3 +11,13 @@ arkhe-spice.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[features]
+default = []
+pccs = ["arkhe-spice/pccs"]
+
+[dev-dependencies]
+arkhe-crypto.workspace = true
+arkhe-tee.workspace = true
+dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
