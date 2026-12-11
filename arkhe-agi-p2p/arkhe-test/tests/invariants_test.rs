@@ -8,8 +8,55 @@ use arkhe_mobile_wer::{MobileAction, MobileWER, TitanM2AttestationBinding, MOBIL
 use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher, ModelWeightChunk, TransformerBlockChunker};
 use arkhe_openclaw::{proposal::ProposalVerdict, SelfImprovementProposal};
 use arkhe_test::chaos::AdversarialMutator;
+use arkhe_test::{
+    FeatureFlagPolicyChecker, ReleasePolicyChecker, RollbackPolicyChecker, RollbackSimulator,
+    RollbackState,
+};
 use arkhe_test_utils::TestDeviceIdentity;
+use serde::Deserialize;
 use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn fixture_path(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
+}
+
+fn decode_digest32(hex_str: &str) -> Digest32 {
+    assert_eq!(hex_str.len(), 64, "fixture digest must be 64 hex chars (32 bytes)");
+    let mut arr = [0u8; 32];
+    for (i, slot) in arr.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16)
+            .expect("valid hex byte in fixture");
+    }
+    Digest32(arr)
+}
+
+#[derive(Deserialize)]
+struct SampleReceiptFixture {
+    version: u8,
+    session_id: String,
+    sequence_number: u64,
+    model_weights_cid: String,
+    input_digest: String,
+    output_digest: String,
+    inference_root: String,
+}
+
+#[derive(Deserialize)]
+struct SampleMmrProofFixture {
+    leaf_index: usize,
+    total_leaves: usize,
+    bagged_peak_hash: String,
+    siblings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SampleCheckpointFixture {
+    epoch: u64,
+    bagged_peak_hash: String,
+    timestamp: u64,
+}
 
 /// =========================================================================
 /// ARKHE-TEST: THE 10 MANDATORY INVARIANT ADVERSARIAL TESTS (I-01 TO I-10)
@@ -40,6 +87,23 @@ fn test_invariant_i01_corrupted_chunk_rejected() {
     assert!(
         !fetcher.verify_chunk(&valid_cid, &corrupted_payload),
         "Invariant I-01 VIOLATION: 1-byte corrupted chunk was accepted!"
+    );
+
+    // 3. Committed adversarial fraud fixture must also be rejected against honest CIDv1
+    let tampered_fixture = fs::read(fixture_path("vectors/fraud/tampered_chunk.bin"))
+        .expect("read committed vectors/fraud/tampered_chunk.bin fixture");
+    assert!(
+        !tampered_fixture.is_empty(),
+        "tampered_chunk.bin fixture must not be empty"
+    );
+    assert!(
+        !fetcher.verify_chunk(&valid_cid, &tampered_fixture),
+        "Invariant I-01 VIOLATION: Committed tampered_chunk.bin fixture was accepted for honest CID!"
+    );
+    assert_ne!(
+        CidV1::from_bytes(&tampered_fixture),
+        valid_cid,
+        "Tampered fixture CID must differ from honest chunk CID"
     );
 }
 
@@ -143,20 +207,26 @@ fn test_invariant_i03_nonce_replay_rejected() {
         }
     }
 
+    let fixture_raw = fs::read_to_string(fixture_path("vectors/afir/sample_receipt.json"))
+        .expect("read committed vectors/afir/sample_receipt.json fixture");
+    let fixture: SampleReceiptFixture =
+        serde_json::from_str(&fixture_raw).expect("parse sample_receipt.json");
+    assert_eq!(fixture.version, 1);
+
     let mut tracker = ReceiptStreamTracker::new();
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
     let r1 = signer.issue_receipt(
-        "sess-nonce-test",
-        100,
-        "weights",
-        arkhe_core::hash_blake3(b"in"),
-        arkhe_core::hash_blake3(b"out"),
-        arkhe_core::hash_blake3(b"root"),
+        &fixture.session_id,
+        fixture.sequence_number,
+        &fixture.model_weights_cid,
+        decode_digest32(&fixture.input_digest),
+        decode_digest32(&fixture.output_digest),
+        decode_digest32(&fixture.inference_root),
     );
 
     assert!(tracker.register_receipt(&r1).is_ok());
 
-    // Replay identical receipt (same session + sequence)
+    // Replay identical receipt (same session + sequence from committed fixture)
     let replay_res = tracker.register_receipt(&r1);
     assert!(
         replay_res.is_err(),
@@ -195,6 +265,28 @@ fn test_invariant_i04_mmr_append_only_removal_detected() {
         proof_w2.bagged_peak_hash != tampered_root,
         "Invariant I-04 VIOLATION: Tampered MMR state matched old proof root!"
     );
+
+    // Load committed MMR proof fixture and verify a forged/mismatched fixture proof fails closed
+    let proof_fixture_raw = fs::read_to_string(fixture_path("vectors/mmr/sample_proof.json"))
+        .expect("read committed vectors/mmr/sample_proof.json fixture");
+    let proof_fixture: SampleMmrProofFixture =
+        serde_json::from_str(&proof_fixture_raw).expect("parse sample_proof.json");
+    assert!(proof_fixture.leaf_index < proof_fixture.total_leaves);
+    assert!(!proof_fixture.siblings.is_empty());
+
+    let mut two_leaf_mmr = LocalMmr::new();
+    for i in 0..proof_fixture.total_leaves {
+        two_leaf_mmr.append_leaf(arkhe_core::hash_blake3(format!("fixture_leaf_{i}").as_bytes()));
+    }
+    let real_proof = two_leaf_mmr
+        .generate_inclusion_proof(proof_fixture.leaf_index)
+        .expect("valid proof for fixture leaf_index");
+    let mut forged_proof = real_proof.clone();
+    forged_proof.bagged_peak_hash = decode_digest32(&proof_fixture.bagged_peak_hash);
+    assert!(
+        !LocalMmr::verify_inclusion(&two_leaf_mmr.leaves[proof_fixture.leaf_index], &forged_proof),
+        "Invariant I-04 VIOLATION: Forged MMR fixture root was accepted!"
+    );
 }
 
 /// Invariant I-05: History rewrites are detectable by any third party, offline.
@@ -219,13 +311,22 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
         evidence_refs: vec![],
     };
 
+    let ckpt_fixture_raw =
+        fs::read_to_string(fixture_path("vectors/checkpoint/sample_checkpoint.json"))
+            .expect("read committed vectors/checkpoint/sample_checkpoint.json fixture");
+    let ckpt_fixture: SampleCheckpointFixture =
+        serde_json::from_str(&ckpt_fixture_raw).expect("parse sample_checkpoint.json");
+    assert!(ckpt_fixture.epoch >= 1);
+    assert!(ckpt_fixture.timestamp > 0);
+    let fixture_peak = decode_digest32(&ckpt_fixture.bagged_peak_hash);
+
     let mut mmr = LocalMmr::new();
     let idx = mmr.append_leaf(wer.compute_hash().unwrap());
     let proof = mmr.generate_inclusion_proof(idx).unwrap();
     let checkpoint = SealedCheckpoint::create_and_seal(
-        1,
+        ckpt_fixture.epoch,
         &mmr,
-        1770000000,
+        ckpt_fixture.timestamp,
         &dev.strongbox_pqc_key,
         &dev.tee_ed25519_key,
     );
@@ -259,6 +360,16 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
         "Invariant I-05 VIOLATION: Offline audit accepted forged bundle!"
     );
     assert!(!report_forged.mmr_inclusion_valid);
+
+    // Adversary substitutes checkpoint bagged_peak_hash from sample_checkpoint.json fixture
+    let mut forged_ckpt_bundle = bundle.clone();
+    forged_ckpt_bundle.sealed_checkpoint.bagged_peak_hash = fixture_peak;
+    let report_forged_ckpt =
+        OfflineBundleVerifier::verify_bundle(&forged_ckpt_bundle, &trust_root);
+    assert!(
+        !report_forged_ckpt.overall_valid,
+        "Invariant I-05 VIOLATION: Offline audit accepted tampered checkpoint peak hash!"
+    );
 }
 
 /// Invariant I-06: Evidence binds to an intact device, not just to a key.
@@ -507,4 +618,33 @@ fn test_invariant_i10_disjoint_worker_validator_roles() {
 
     assert!(registry.register_validator("node_beta").is_ok());
     assert!(registry.register_worker("node_beta").is_err());
+}
+
+/// Validates all committed policy files under policies/ (flags.toml, release.toml, rollback.toml)
+/// and verifies rollback execution honors policies/rollback.toml.
+#[test]
+fn test_committed_policy_files_enforced() {
+    let flags_cfg = FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
+        .expect("policies/flags.toml must pass I-T06");
+    assert!(!flags_cfg.features.is_empty());
+
+    let release_policy =
+        ReleasePolicyChecker::validate_toml_file(&fixture_path("policies/release.toml"))
+            .expect("policies/release.toml must satisfy release invariants");
+    assert!(release_policy.release.hermetic_build);
+    assert!(release_policy.release.signed_provenance_required);
+
+    let rollback_policy =
+        RollbackPolicyChecker::validate_toml_file(&fixture_path("policies/rollback.toml"))
+            .expect("policies/rollback.toml must satisfy I-T05 rollback invariants");
+    assert!(!rollback_policy.rollback.allow_mmr_rewrite);
+
+    let state = RollbackState::new(&release_policy.release.version);
+    let rolled = RollbackSimulator::execute_rollback(
+        "0.0.9",
+        state,
+        rollback_policy.rollback.allow_mmr_rewrite,
+    )
+    .expect("rollback with committed allow_mmr_rewrite=false must succeed");
+    assert_eq!(rolled.version, "0.0.9");
 }

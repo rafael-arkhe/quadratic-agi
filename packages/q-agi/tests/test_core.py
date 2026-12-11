@@ -1,16 +1,18 @@
+from dataclasses import FrozenInstanceError, asdict, replace
 import json
+
 import pytest
 from q_agi.cli import main as cli_main
 from q_agi.core.epistemic import Assumption, VerificationStatus
-from q_agi.core.quantum_threat import (
-    Assumption as QuantumAssumption,
-    ShorResourceModel,
-    VerificationStatus as QuantumVerificationStatus,
-)
 from q_agi.core.exposure import ExposureModel
 from q_agi.core.mitigations import (
     Assumption as MitigationAssumption,
     VerificationStatus as MitigationVerificationStatus,
+)
+from q_agi.core.quantum_threat import (
+    Assumption as QuantumAssumption,
+    ShorResourceModel,
+    VerificationStatus as QuantumVerificationStatus,
 )
 from q_agi.core.verifier import AssumptionVerifier, Falsifier
 from q_agi.train.attestation import AssumptionAttestation, evaluate_attestation
@@ -164,21 +166,34 @@ def test_gate_blocks_partial():
 
 
 def test_gate_allows_verified():
+    base = AssumptionAttestation.from_domain(
+        name="x", assumption_count=4, falsifier_count=4,
+        status="verified", model_hash="h", tree_commit="t",
+        counterexamples_executed=4,
+    )
+    att = replace(base, record_hash=base.compute_record_hash())
+    d = evaluate_attestation(att)
+    assert d.allowed is True
+    assert d.reason == "ok"
+
+
+def test_assumption_attestation_is_frozen():
     att = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=4,
         status="verified", model_hash="h", tree_commit="t",
         counterexamples_executed=4,
     )
-    d = evaluate_attestation(att)
-    assert d.allowed is True
+    with pytest.raises(FrozenInstanceError):
+        att.status = "partial"
 
 
 def test_gate_blocks_zero_counterexamples_executed():
-    att = AssumptionAttestation.from_domain(
+    base = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=4,
         status="verified", model_hash="h", tree_commit="t",
         counterexamples_executed=0,
     )
+    att = replace(base, record_hash=base.compute_record_hash())
     d = evaluate_attestation(att)
     assert d.allowed is False
 
@@ -205,37 +220,134 @@ def test_cli_gate_without_flags_runs_real_verification_and_fails_closed(capsys):
     assert len(att["artifact_hash"]) == 64
     assert att["tree_commit"] != "demo"
     assert len(att["tree_commit"]) >= 7
+    assert len(att["record_hash"]) == 64
 
 
-def test_cli_gate_with_attestation_file(tmp_path, capsys):
+def test_cli_verify_emits_signed_attestation_and_gate_fails_closed_for_partial(tmp_path, capsys):
+    att_file = tmp_path / "attestation.json"
+    rc_verify = cli_main(["verify", "--attestation-out", str(att_file)])
+    assert rc_verify == 0
+    capsys.readouterr()
+
+    payload = json.loads(att_file.read_text(encoding="utf-8"))
+    assert payload["artifact_hash"] != "demo"
+    assert payload["tree_commit"] != "demo"
+    assert len(payload["artifact_hash"]) == 64
+    assert len(payload["record_hash"]) == 64
+    assert payload["counterexamples_executed"] > 0
+    assert payload["status"] == "partial"
+
+    rc_gate = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc_gate == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["allowed"] is False
+
+
+def test_cli_gate_with_verified_attestation_file(tmp_path, capsys):
+    base = AssumptionAttestation.from_domain(
+        name="verified_model",
+        assumption_count=2,
+        falsifier_count=2,
+        status="verified",
+        model_hash="a" * 64,
+        tree_commit="b" * 40,
+        counterexamples_executed=2,
+        counterexamples_survived=0,
+        counterexamples_equivalent=0,
+    )
+    signed = replace(base, record_hash=base.compute_record_hash())
     valid_path = tmp_path / "valid.json"
-    valid_path.write_text(json.dumps({
-        "name": "verified_model",
-        "assumption_count": 2,
-        "falsifier_count": 2,
-        "status": "verified",
-        "model_hash": "a" * 64,
-        "tree_commit": "b" * 40,
-        "counterexamples_executed": 2,
-        "counterexamples_survived": 0,
-        "counterexamples_equivalent": 0,
-    }), encoding="utf-8")
-    rc = cli_main(["gate", "--attestation", str(valid_path)])
+    valid_path.write_text(json.dumps(asdict(signed)), encoding="utf-8")
+
+    rc = cli_main(["gate", "--attestation-file", str(valid_path)])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is True
+    assert out["reason"] == "ok"
 
+    # Also accept --attestation alias
+    rc_alias = cli_main(["gate", "--attestation", str(valid_path)])
+    assert rc_alias == 0
+    out_alias = json.loads(capsys.readouterr().out)
+    assert out_alias["allowed"] is True
+
+    empty = AssumptionAttestation.from_domain(
+        name="empty_model",
+        assumption_count=0,
+        falsifier_count=0,
+        status="verified",
+        model_hash=" ",
+        tree_commit=" ",
+        counterexamples_executed=0,
+    )
+    empty_signed = replace(empty, record_hash=empty.compute_record_hash())
     empty_path = tmp_path / "empty.json"
-    empty_path.write_text(json.dumps({
-        "name": "empty_model",
-        "assumption_count": 0,
-        "falsifier_count": 0,
-        "status": "verified",
-        "model_hash": " ",
-        "tree_commit": " ",
-        "counterexamples_executed": 0,
-    }), encoding="utf-8")
-    rc2 = cli_main(["gate", "--attestation", str(empty_path)])
+    empty_path.write_text(json.dumps(asdict(empty_signed)), encoding="utf-8")
+    rc2 = cli_main(["gate", "--attestation-file", str(empty_path)])
     assert rc2 == 1
     out2 = json.loads(capsys.readouterr().out)
     assert out2["allowed"] is False
+
+
+def test_cli_gate_rejects_tampered_attestation(tmp_path, capsys):
+    base = AssumptionAttestation.from_domain(
+        name="verified_model",
+        assumption_count=2,
+        falsifier_count=2,
+        status="verified",
+        model_hash="a" * 64,
+        tree_commit="b" * 40,
+        counterexamples_executed=2,
+    )
+    signed = replace(base, record_hash=base.compute_record_hash())
+    payload = asdict(signed)
+    payload["counterexamples_executed"] += 1
+
+    att_file = tmp_path / "tampered.json"
+    att_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rc = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["allowed"] is False
+    assert "record_hash" in out["reason"]
+
+
+def test_cli_gate_rejects_malformed_json(tmp_path, capsys):
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text("{not valid json", encoding="utf-8")
+
+    rc = cli_main(["gate", "--attestation-file", str(bad_file)])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["allowed"] is False
+
+
+def test_cli_gate_rejects_missing_fields(tmp_path, capsys):
+    att_file = tmp_path / "missing.json"
+    assert cli_main(["verify", "--attestation-out", str(att_file)]) == 0
+    capsys.readouterr()
+
+    payload = json.loads(att_file.read_text(encoding="utf-8"))
+    del payload["record_hash"]
+    att_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rc = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["allowed"] is False
+
+
+def test_cli_gate_rejects_boolean_count(tmp_path, capsys):
+    att_file = tmp_path / "bool.json"
+    assert cli_main(["verify", "--attestation-out", str(att_file)]) == 0
+    capsys.readouterr()
+
+    payload = json.loads(att_file.read_text(encoding="utf-8"))
+    payload["item_count"] = True
+    att_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    rc = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["allowed"] is False

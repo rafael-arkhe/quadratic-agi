@@ -7,6 +7,23 @@ on:
   pull_request:
 
 jobs:
+  verify_golden_vectors:
+    name: Verify Golden Vectors Reproducibility
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dev dependencies
+        run: uv sync --frozen --only-group dev --no-install-workspace
+
+      - name: Check golden vectors for drift
+        run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+
   build_and_test:
     name: Build and Test Rust Workspace
     runs-on: ubuntu-latest
@@ -17,7 +34,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -37,6 +54,9 @@ jobs:
 
       - name: Build workspace
         run: cargo build --locked --workspace
+
+      - name: Run golden vector verification suite
+        run: cargo test -p integration-tests --test golden_vectors
 
       - name: Run tests
         # We try to use cargo nextest if it's available, otherwise fallback to cargo test.
