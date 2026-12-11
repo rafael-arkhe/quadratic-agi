@@ -43,6 +43,7 @@ arkhe-mobile-mmr = { path = "crates/l3-evidence/arkhe-mobile-mmr" }
 arkhe-mobile-verify = { path = "crates/l3-evidence/arkhe-mobile-verify" }
 arkhe-openclaw = { path = "crates/l4-governance/arkhe-openclaw" }
 arkhe-ann-spec = { path = "crates/l4-governance/arkhe-ann-spec" }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "6fb43665cd3acf796888efdf3d5a683345006230", default-features = false }
 
 blake3 = "1.5"
 serde = { version = "1.0", features = ["derive"] }
