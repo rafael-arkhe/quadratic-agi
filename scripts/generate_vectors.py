@@ -7,6 +7,11 @@ import sys
 
 import blake3
 
+try:
+    from scripts.arkhe_l10n import t, t_fmt
+except ImportError:
+    from arkhe_l10n import t, t_fmt
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VECTORS_PATH = REPO_ROOT / "tests" / "golden_vectors.json"
 

@@ -83,8 +83,8 @@ impl ArkheInvariant {
         Self::InvArkhe18,
     ];
 
-    /// Retorna os metadados normativos completos do invariante.
-    pub const fn metadata(self) -> InvariantMetadata {
+    /// Chave de catálogo para o título do invariante.
+    pub const fn title_key(self) -> &'static str {
         match self {
             Self::InvArkhe01 => InvariantMetadata {
                 invariant: self,
@@ -251,23 +251,185 @@ impl ArkheInvariant {
         }
     }
 
-    pub const fn id(self) -> &'static str {
+    /// Chave de catálogo para a descrição do invariante.
+    pub const fn description_key(self) -> &'static str {
+        match self {
+            Self::InvArkhe01 => "invariant.INV-ARKHE-01.description",
+            Self::InvArkhe02 => "invariant.INV-ARKHE-02.description",
+            Self::InvArkhe03 => "invariant.INV-ARKHE-03.description",
+            Self::InvArkhe04 => "invariant.INV-ARKHE-04.description",
+            Self::InvArkhe05 => "invariant.INV-ARKHE-05.description",
+            Self::InvArkhe06 => "invariant.INV-ARKHE-06.description",
+            Self::InvArkhe07 => "invariant.INV-ARKHE-07.description",
+            Self::InvArkhe08 => "invariant.INV-ARKHE-08.description",
+            Self::InvArkhe09 => "invariant.INV-ARKHE-09.description",
+            Self::InvArkhe10 => "invariant.INV-ARKHE-10.description",
+            Self::InvArkhe11 => "invariant.INV-ARKHE-11.description",
+            Self::InvArkhe12 => "invariant.INV-ARKHE-12.description",
+            Self::InvArkhe13 => "invariant.INV-ARKHE-13.description",
+            Self::InvArkhe14 => "invariant.INV-ARKHE-14.description",
+            Self::InvArkhe15 => "invariant.INV-ARKHE-15.description",
+            Self::InvArkhe16 => "invariant.INV-ARKHE-16.description",
+            Self::InvArkhe17 => "invariant.INV-ARKHE-17.description",
+            Self::InvArkhe18 => "invariant.INV-ARKHE-18.description",
+        }
+    }
+
+    /// Retorna o título do invariante no idioma especificado.
+    pub fn localized_title(self, locale: arkhe_l10n::Locale) -> &'static str {
+        arkhe_l10n::t_for(locale, self.title_key())
+    }
+
+    /// Retorna a descrição do invariante no idioma especificado.
+    pub fn localized_description(self, locale: arkhe_l10n::Locale) -> &'static str {
+        arkhe_l10n::t_for(locale, self.description_key())
+    }
+
+    /// Retorna os metadados normativos completos do invariante no idioma especificado.
+    pub fn metadata_for(self, locale: arkhe_l10n::Locale) -> InvariantMetadata {
+        let (id, domain, layer, normative_source) = match self {
+            Self::InvArkhe01 => (
+                "INV-ARKHE-01",
+                InvariantDomain::TcbAndEpistemicBoundaries,
+                EnforcementLayer::Kernel,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe02 => (
+                "INV-ARKHE-02",
+                InvariantDomain::TcbAndEpistemicBoundaries,
+                EnforcementLayer::Kernel,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe03 => (
+                "INV-ARKHE-03",
+                InvariantDomain::TcbAndEpistemicBoundaries,
+                EnforcementLayer::Kernel,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe04 => (
+                "INV-ARKHE-04",
+                InvariantDomain::TcbAndEpistemicBoundaries,
+                EnforcementLayer::Kernel,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe05 => (
+                "INV-ARKHE-05",
+                InvariantDomain::TcbAndEpistemicBoundaries,
+                EnforcementLayer::Kernel,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe06 => (
+                "INV-ARKHE-06",
+                InvariantDomain::TcbAndEpistemicBoundaries,
+                EnforcementLayer::EvidenceKernel,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe07 => (
+                "INV-ARKHE-07",
+                InvariantDomain::KernelConfinement,
+                EnforcementLayer::KernelConfinement,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe08 => (
+                "INV-ARKHE-08",
+                InvariantDomain::KernelConfinement,
+                EnforcementLayer::KernelConfinement,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe09 => (
+                "INV-ARKHE-09",
+                InvariantDomain::KernelConfinement,
+                EnforcementLayer::KernelConfinement,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe10 => (
+                "INV-ARKHE-10",
+                InvariantDomain::KernelConfinement,
+                EnforcementLayer::KernelConfinement,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe11 => (
+                "INV-ARKHE-11",
+                InvariantDomain::EpistemicEconomicSeparation,
+                EnforcementLayer::Kernel,
+                "arkhe-git/rfcs/0003-epistemic-economic-separation/README.md",
+            ),
+            Self::InvArkhe12 => (
+                "INV-ARKHE-12",
+                InvariantDomain::EpistemicEconomicSeparation,
+                EnforcementLayer::KernelGovernanceBoundary,
+                "arkhe-git/rfcs/0003-epistemic-economic-separation/README.md",
+            ),
+            Self::InvArkhe13 => (
+                "INV-ARKHE-13",
+                InvariantDomain::EpistemicEconomicSeparation,
+                EnforcementLayer::EvidenceKernel,
+                "arkhe-git/rfcs/0003-epistemic-economic-separation/README.md",
+            ),
+            Self::InvArkhe14 => (
+                "INV-ARKHE-14",
+                InvariantDomain::AutonomyAndHardGates,
+                EnforcementLayer::Governance,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe15 => (
+                "INV-ARKHE-15",
+                InvariantDomain::AutonomyAndHardGates,
+                EnforcementLayer::Governance,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe16 => (
+                "INV-ARKHE-16",
+                InvariantDomain::AutonomyAndHardGates,
+                EnforcementLayer::Kernel,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe17 => (
+                "INV-ARKHE-17",
+                InvariantDomain::AutonomyAndHardGates,
+                EnforcementLayer::Governance,
+                "docs/ARCHITECTURE.md#4",
+            ),
+            Self::InvArkhe18 => (
+                "INV-ARKHE-18",
+                InvariantDomain::AutonomyAndHardGates,
+                EnforcementLayer::KernelGovernanceBoundary,
+                "docs/ARCHITECTURE.md#4",
+            ),
+        };
+        InvariantMetadata {
+            invariant: self,
+            id,
+            title: self.localized_title(locale),
+            description: self.localized_description(locale),
+            domain,
+            layer,
+            normative_source,
+        }
+    }
+
+    /// Retorna os metadados normativos completos do invariante no idioma ativo (`pt-BR` por padrão).
+    pub fn metadata(self) -> InvariantMetadata {
+        self.metadata_for(arkhe_l10n::Locale::active())
+    }
+
+    pub fn id(self) -> &'static str {
         self.metadata().id
     }
 
-    pub const fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         self.metadata().title
     }
 
-    pub const fn description(self) -> &'static str {
+    pub fn description(self) -> &'static str {
         self.metadata().description
     }
 
-    pub const fn domain(self) -> InvariantDomain {
+    pub fn domain(self) -> InvariantDomain {
         self.metadata().domain
     }
 
-    pub const fn layer(self) -> EnforcementLayer {
+    pub fn layer(self) -> EnforcementLayer {
         self.metadata().layer
     }
 

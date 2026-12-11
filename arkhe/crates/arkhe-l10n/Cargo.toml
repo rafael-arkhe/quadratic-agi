@@ -1,0 +1,8 @@
+[package]
+name = "arkhe-l10n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Catálogo i18n embutido em tempo de compilação com padrão pt-BR, suporte a en-US e resolução ARKHE_LANG -> LANG -> pt-BR"
+
+[dependencies]

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+arkhe-l10n = { path = "../arkhe-l10n" }
 arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 blake3 = "1.8.7"
 ed25519-dalek.workspace = true
