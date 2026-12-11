@@ -3,6 +3,7 @@
 pub mod artifact;
 pub mod canonical;
 pub mod contracts;
+pub mod digest;
 pub mod evidence;
 
 pub mod autonomy;
@@ -18,8 +19,10 @@ pub use artifact::{
 pub use autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation, Policy};
 pub use capabilities::{Capability, CapabilityNamespace};
 pub use contracts::{
-    AuthorizationDecision, ContentHash, MMRProfile, WorkIntent, WorkerExecutionRecord, DID,
+    AuthorizationDecision, CanonicalError, ContentHash, MMRProfile, WorkIntent,
+    WorkerExecutionRecord, DID,
 };
+pub use digest::{ContentAddressed, DigestError, EvidenceRef};
 pub use enforcement::{
     applicable_invariants, AntiExpansionVerifier, FailClosedGate, KernelInvariantVerifier, Verdict,
     Verifier,

@@ -207,4 +207,35 @@ mod tests {
         let cons = g.generate_consistency_proof(3).unwrap();
         assert!(WormGraph::verify_consistency(&root_3, &g.root(), &cons));
     }
+
+    #[test]
+    fn empty_tree_and_offline_consistency_proofs() {
+        let mut g = WormGraph::new();
+        assert!(g.is_empty());
+        let empty_root = g.root();
+        assert_eq!(empty_root, *blake3::hash(b"").as_bytes());
+        assert!(g.generate_proof(0).is_err());
+
+        let mut snapshots = vec![(0usize, empty_root)];
+        for i in 1u64..=9 {
+            g.append(format!("event-{i}").into_bytes(), i * 10);
+            snapshots.push((g.len(), g.root()));
+        }
+
+        let final_root = g.root();
+        for &(old_size, old_root) in &snapshots {
+            let proof = g.generate_consistency_proof(old_size).unwrap();
+            assert!(WormGraph::verify_consistency_proof(
+                &old_root,
+                &final_root,
+                &proof
+            ));
+
+            let mut bad_root = final_root;
+            bad_root[0] ^= 0xFF;
+            assert!(!WormGraph::verify_consistency_proof(
+                &old_root, &bad_root, &proof
+            ));
+        }
+    }
 }

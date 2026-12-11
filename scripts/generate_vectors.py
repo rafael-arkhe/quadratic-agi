@@ -35,7 +35,7 @@ def encode_canonical_cbor(value) -> bytes:
 
     Follows AKG-CBOR-v1 rules:
     - Shortest-form integer and length encodings (RFC 8949 §4.2.1).
-    - Length-first, then bytewise lexicographical map key ordering.
+    - Bytewise lexicographical map key ordering (RFC 8949 §4.2.1).
     - Floating-point values are forbidden.
     """
     if value is None:
@@ -64,7 +64,7 @@ def encode_canonical_cbor(value) -> bytes:
             (encode_canonical_cbor(k), encode_canonical_cbor(v))
             for k, v in value.items()
         ]
-        encoded_entries.sort(key=lambda pair: (len(pair[0]), pair[0]))
+        encoded_entries.sort(key=lambda pair: pair[0])
         parts = [_encode_major_and_arg(5, len(encoded_entries))]
         for ek, ev in encoded_entries:
             parts.append(ek)
