@@ -2,13 +2,17 @@ name: CI q-agi
 on:
   push:
     paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
+  pull_request:
+    paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
-      - run: pip install -e packages/arkhe-attestation
+      - run: pip install "maturin>=1.4,<2.0"
+      - run: pip install --no-build-isolation -e packages/arkhe-attestation
       - run: pip install -e packages/q-agi[dev]
       - run: pytest packages/q-agi/tests/

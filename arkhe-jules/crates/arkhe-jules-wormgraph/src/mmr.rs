@@ -37,7 +37,10 @@ impl Mmr {
     }
 
     /// Generates an O(log N) `AKG-MMR-v2` M-to-N consistency proof for `old_size`.
-    pub fn generate_consistency_proof(&self, old_size: usize) -> Result<ConsistencyProof, MmrError> {
+    pub fn generate_consistency_proof(
+        &self,
+        old_size: usize,
+    ) -> Result<ConsistencyProof, MmrError> {
         self.inner.generate_consistency_proof(old_size)
     }
 

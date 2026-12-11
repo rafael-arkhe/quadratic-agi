@@ -46,11 +46,7 @@ impl InferenceChain {
 
     /// Computes the candidate Merkle root that would result from appending
     /// `(input_digest, output_digest)` as the next step, without mutating `self.steps`.
-    pub fn preview_append_root(
-        &self,
-        input_digest: Digest32,
-        output_digest: Digest32,
-    ) -> Digest32 {
+    pub fn preview_append_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
         let index = self.steps.len();
         let candidate = InferenceStepNode::new(index, input_digest, output_digest);
         let mut hashes: Vec<Digest32> = Vec::with_capacity(self.steps.len() + 1);

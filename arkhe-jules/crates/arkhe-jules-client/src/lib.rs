@@ -16,7 +16,10 @@ pub struct JulesClient {
 
 impl JulesClient {
     pub fn new(api_key: String) -> Self {
-        Self { http: Client::new(), api_key }
+        Self {
+            http: Client::new(),
+            api_key,
+        }
     }
 
     pub async fn create_session(
@@ -30,7 +33,9 @@ impl JulesClient {
             title: Some("Arkhe session"),
             source_context: SourceContext {
                 source: format!("sources/github-{}", repo),
-                github_repo_context: GithubRepoContext { starting_branch: branch },
+                github_repo_context: GithubRepoContext {
+                    starting_branch: branch,
+                },
             },
             require_plan_approval: false,
             automation_mode: Some("AUTO_CREATE_PR"),
@@ -80,7 +85,10 @@ impl JulesClient {
         if let Some(outs) = &session.outputs {
             for o in outs {
                 if let SessionOutput::ChangeSet { change_set } = o {
-                    return Ok((change_set.git_patch.unidiff_patch.clone(), "session.outputs"));
+                    return Ok((
+                        change_set.git_patch.unidiff_patch.clone(),
+                        "session.outputs",
+                    ));
                 }
             }
         }
@@ -90,7 +98,10 @@ impl JulesClient {
             if let Some(arts) = &act.artifacts {
                 for art in arts {
                     if let Artifact::ChangeSet { change_set } = art {
-                        return Ok((change_set.git_patch.unidiff_patch.clone(), "activities.artifacts"));
+                        return Ok((
+                            change_set.git_patch.unidiff_patch.clone(),
+                            "activities.artifacts",
+                        ));
                     }
                 }
             }

@@ -1,7 +1,7 @@
 pub mod bft;
-pub mod reputation;
 pub mod proposal;
+pub mod reputation;
 
 pub use bft::{BftConsensusSimulator, BftError, BftRoundState, BftVote};
-pub use reputation::{AgentReputationTracker, AgentReputation};
-pub use proposal::{SelfImprovementProposal, ProposalVerdict};
+pub use proposal::{ProposalVerdict, SelfImprovementProposal};
+pub use reputation::{AgentReputation, AgentReputationTracker};

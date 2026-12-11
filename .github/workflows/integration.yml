@@ -3,12 +3,16 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
+  pull_request:
+    paths:
+      - "tools/cross_verification/**"
 jobs:
   cross:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - run: pip install -e packages/arkhe-attestation

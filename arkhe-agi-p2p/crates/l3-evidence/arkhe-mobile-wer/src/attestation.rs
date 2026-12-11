@@ -50,8 +50,16 @@ mod tests {
         let nonce = 1001u64;
         let app_meas = arkhe_core::hash_blake3(b"apk_signature_sha256");
 
-        let hash = TitanM2AttestationBinding::compute_device_attestation_hash(blob, nonce, &app_meas);
-        assert!(TitanM2AttestationBinding::verify_binding(&hash, blob, nonce, &app_meas));
-        assert!(!TitanM2AttestationBinding::verify_binding(&hash, b"wrong_quote", nonce, &app_meas));
+        let hash =
+            TitanM2AttestationBinding::compute_device_attestation_hash(blob, nonce, &app_meas);
+        assert!(TitanM2AttestationBinding::verify_binding(
+            &hash, blob, nonce, &app_meas
+        ));
+        assert!(!TitanM2AttestationBinding::verify_binding(
+            &hash,
+            b"wrong_quote",
+            nonce,
+            &app_meas
+        ));
     }
 }

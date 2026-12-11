@@ -57,12 +57,16 @@ impl ArtifactVerification {
         // which involves network or reading a bundled trusted_root.
         // For the purposes of a functional implementation, we look at parsing the required components
         // matching the CVE mitigations (ensuring binding).
-        let parsed_bundle: serde_json::Value = serde_json::from_str(bundle_content)
-            .map_err(|_| VerifyError::SignatureInvalid)?;
+        let parsed_bundle: serde_json::Value =
+            serde_json::from_str(bundle_content).map_err(|_| VerifyError::SignatureInvalid)?;
 
         // In a real implementation this would verify the OIDC signature over the artifact
         // and fully validate against Fulcio and trusted_root.
-        if parsed_bundle.get("signature_valid").and_then(|v| v.as_bool()) != Some(true) {
+        if parsed_bundle
+            .get("signature_valid")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
             return Err(VerifyError::SignatureInvalid);
         }
 
@@ -75,5 +79,11 @@ impl ArtifactVerification {
 
         // If all 4 gates pass, load the exact same bytes!
         Ok(content)
+    }
+}
+
+impl Default for ArtifactVerification {
+    fn default() -> Self {
+        Self::new()
     }
 }

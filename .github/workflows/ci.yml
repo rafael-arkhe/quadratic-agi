@@ -7,17 +7,42 @@ on:
   pull_request:
 
 jobs:
-  build_and_test:
-    name: Build and Test Rust Workspace
+  verify_golden_vectors:
+    name: Verify Golden Vectors Reproducibility
     runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        working-directory: arkhe
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dev dependencies
+        run: uv sync --frozen --only-group dev --no-install-workspace
+
+      - name: Check golden vectors for drift
+        run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+
+  build_and_test:
+    name: Build and Test Rust Workspace
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace:
+          - arkhe
+          - arkhe-agi-p2p
+          - arkhe-jules
+          - arkhe-linux/verify/arkhe-verify-host
+
+    defaults:
+      run:
+        working-directory: ${{ matrix.workspace }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -27,7 +52,7 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: arkhe
+          workspaces: ${{ matrix.workspace }}
 
       - name: Check formatting
         run: cargo fmt --check
@@ -38,21 +63,16 @@ jobs:
       - name: Build workspace
         run: cargo build --locked --workspace
 
+      - name: Run golden vector verification suite
+        run: cargo test -p integration-tests --test golden_vectors
+
       - name: Run tests
-        # We try to use cargo nextest if it's available, otherwise fallback to cargo test.
-        # But for CI simplicity without requiring nextest installation we just use cargo test as standard fallback.
-        # The criteria lists cargo nextest run, so we can install it:
-        run: |
-          cargo install cargo-nextest --locked
-          cargo nextest run --workspace || cargo test --workspace
+        run: cargo test --locked --workspace
 
-  build_and_test_p2p:
-    name: Build and Test arkhe-agi-p2p Workspace
+  verify-maturity:
+    name: Verify Maturity Claims
     runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        working-directory: arkhe-agi-p2p
+    needs: [rust-workspace]
 
     steps:
       - name: Checkout code
@@ -61,5 +81,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache arkhe-jules dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: arkhe-jules
+
+      - name: Verify arkhe-jules MATURITY.md claims
+        run: python3 scripts/verify_maturity.py

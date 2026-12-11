@@ -1,0 +1,43 @@
+name: CI Python Subsystems
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/agi-core/**"
+      - "causal-topological-blockchain/**"
+      - "pyproject.toml"
+      - ".github/workflows/ci-python.yml"
+  pull_request:
+    paths:
+      - "packages/agi-core/**"
+      - "causal-topological-blockchain/**"
+      - "pyproject.toml"
+      - ".github/workflows/ci-python.yml"
+
+jobs:
+  test:
+    name: Python (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: agi-core
+            package: packages/agi-core
+            tests: packages/agi-core/tests/
+          - name: causal-topological-blockchain
+            package: causal-topological-blockchain
+            tests: causal-topological-blockchain/tests/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install package and test dependencies
+        run: |
+          pip install pytest
+          pip install -e "${{ matrix.package }}"
+      - name: Run pytest
+        run: pytest "${{ matrix.tests }}" -v

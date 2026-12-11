@@ -227,7 +227,8 @@ mod tests {
         // Absent afir_receipt under strict provenance policy MUST fail closed
         let mut no_afir_bundle = bundle.clone();
         no_afir_bundle.afir_receipt = None;
-        let strict_no_afir_report = OfflineBundleVerifier::verify_bundle(&no_afir_bundle, &trust_root);
+        let strict_no_afir_report =
+            OfflineBundleVerifier::verify_bundle(&no_afir_bundle, &trust_root);
         assert!(!strict_no_afir_report.overall_valid);
         assert!(!strict_no_afir_report.afir_provenance_valid);
 

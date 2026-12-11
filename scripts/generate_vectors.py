@@ -4,9 +4,15 @@ Self-contained Python stdlib-only implementation (includes a pure-Python BLAKE3 
 implementation when the optional `blake3` package is not installed).
 """
 
+import argparse
+import difflib
 import json
+from pathlib import Path
 import struct
 import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_VECTORS_PATH = REPO_ROOT / "tests" / "golden_vectors.json"
 
 # --- Pure-Python BLAKE3 reference (RFC / official spec, 32-byte output) ---
 _IV = [
@@ -135,6 +141,67 @@ except ImportError:
 PROFILE_ID = "AKG-MMR-v2"
 
 
+
+def _encode_major_and_arg(major: int, val: int) -> bytes:
+    if val < 0:
+        raise ValueError("CBOR argument must be non-negative")
+    mt = major << 5
+    if val < 24:
+        return bytes([mt | val])
+    if val <= 0xFF:
+        return bytes([mt | 24, val])
+    if val <= 0xFFFF:
+        return bytes([mt | 25]) + struct.pack(">H", val)
+    if val <= 0xFFFFFFFF:
+        return bytes([mt | 26]) + struct.pack(">I", val)
+    if val <= 0xFFFFFFFFFFFFFFFF:
+        return bytes([mt | 27]) + struct.pack(">Q", val)
+    raise ValueError(f"CBOR integer out of 64-bit range: {val}")
+
+
+def encode_canonical_cbor(value) -> bytes:
+    """Deterministic RFC 8949 / AKG-CBOR-v1 canonical CBOR encoder.
+
+    Follows AKG-CBOR-v1 rules:
+    - Shortest-form integer and length encodings (RFC 8949 §4.2.1).
+    - Length-first, then bytewise lexicographical map key ordering.
+    - Floating-point values are forbidden.
+    """
+    if value is None:
+        return b"\xf6"
+    if isinstance(value, bool):
+        return b"\xf5" if value else b"\xf4"
+    if isinstance(value, int):
+        if value >= 0:
+            return _encode_major_and_arg(0, value)
+        return _encode_major_and_arg(1, -1 - value)
+    if isinstance(value, float):
+        raise ValueError("Floats are forbidden in AKG-CBOR-v1")
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        return _encode_major_and_arg(2, len(raw)) + raw
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+        return _encode_major_and_arg(3, len(encoded)) + encoded
+    if isinstance(value, (list, tuple)):
+        parts = [_encode_major_and_arg(4, len(value))]
+        for item in value:
+            parts.append(encode_canonical_cbor(item))
+        return b"".join(parts)
+    if isinstance(value, dict):
+        encoded_entries = [
+            (encode_canonical_cbor(k), encode_canonical_cbor(v))
+            for k, v in value.items()
+        ]
+        encoded_entries.sort(key=lambda pair: (len(pair[0]), pair[0]))
+        parts = [_encode_major_and_arg(5, len(encoded_entries))]
+        for ek, ev in encoded_entries:
+            parts.append(ek)
+            parts.append(ev)
+        return b"".join(parts)
+    raise TypeError(f"Unsupported type for AKG-CBOR-v1 encoding: {type(value).__name__}")
+
+
 def leaf_hash(leaf_data: bytes) -> bytes:
     return blake3_hash(b"\x00" + leaf_data)
 
@@ -146,7 +213,6 @@ def node_hash(left: bytes, right: bytes) -> bytes:
 def bag_hash(size: int, right_peak: bytes, left_acc: bytes) -> bytes:
     size_prefix = struct.pack("<Q", size)
     return blake3_hash(b"\x02" + size_prefix + right_peak + left_acc)
-
 
 def mountain_layout(n: int):
     layout = []
@@ -307,22 +373,21 @@ def generate_golden_vectors():
         "expected_output": {"hash_hex": blake3_hash(b"abc").hex()},
     })
 
-    cbor_hex = "a3676c6963656e7365634d49546c617263686974656374757265656c6c616d616e636f6e746578745f6c656e677468191000"
+    gguf_metadata = {
+        "architecture": "llama",
+        "context_length": 4096,
+        "license": "MIT",
+    }
+    gguf_cbor_bytes = encode_canonical_cbor(gguf_metadata)
     vectors.append({
         "id": "GGUF-CANON-001",
         "component": "GGUF Canonicalization",
         "normative_source": "AKG-CBOR-v1 (RFC 8949 §4.2.1)",
         "description": "Canonical CBOR encoding of GGUF metadata map",
-        "input": {
-            "metadata": {
-                "architecture": "llama",
-                "context_length": 4096,
-                "license": "MIT",
-            }
-        },
+        "input": {"metadata": gguf_metadata},
         "expected_output": {
-            "canonical_cbor_hex": cbor_hex,
-            "canonical_hash_hex": blake3_hash(bytes.fromhex(cbor_hex)).hex(),
+            "canonical_cbor_hex": gguf_cbor_bytes.hex(),
+            "canonical_hash_hex": blake3_hash(gguf_cbor_bytes).hex(),
         },
     })
 
@@ -478,23 +543,22 @@ def generate_golden_vectors():
         "expected_output": {"valid": False},
     })
 
-    c2pa_cbor_hex = "a463616c6766736861323536697369676e6174757265697369675f64756d6d796a696e7374616e636549446e75726e3a757569643a64756d6d7974636c61696d5f67656e657261746f725f696e666f6941726b68652f312e30"
+    c2pa_claim = {
+        "claim_generator_info": "Arkhe/1.0",
+        "instanceID": "urn:uuid:dummy",
+        "signature": "sig_dummy",
+        "alg": "sha256",
+    }
+    c2pa_cbor_bytes = encode_canonical_cbor(c2pa_claim)
     vectors.append({
         "id": "C2PA-001",
         "component": "C2PA Manifest Parsing",
         "normative_source": "C2PA Spec 2.3 (Claim Canonicalization)",
         "description": "Extraction and canonicalization of C2PA claim-map-v2 fields",
-        "input": {
-            "claim_json": {
-                "claim_generator_info": "Arkhe/1.0",
-                "instanceID": "urn:uuid:dummy",
-                "signature": "sig_dummy",
-                "alg": "sha256",
-            }
-        },
+        "input": {"claim_json": c2pa_claim},
         "expected_output": {
-            "canonical_cbor_hex": c2pa_cbor_hex,
-            "claim_hash_hex": blake3_hash(bytes.fromhex(c2pa_cbor_hex)).hex(),
+            "canonical_cbor_hex": c2pa_cbor_bytes.hex(),
+            "claim_hash_hex": blake3_hash(c2pa_cbor_bytes).hex(),
         },
     })
 
@@ -525,7 +589,59 @@ def generate_golden_vectors():
     }
 
 
+def render_golden_vectors() -> str:
+    return json.dumps(generate_golden_vectors(), indent=2) + "\n"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Deterministic generator and drift checker for Arkhe golden vectors."
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify that the target golden_vectors.json matches generated output.",
+    )
+    mode.add_argument(
+        "--write",
+        action="store_true",
+        help="Write deterministic golden vectors directly to the target path.",
+    )
+    parser.add_argument(
+        "--target",
+        type=Path,
+        default=DEFAULT_VECTORS_PATH,
+        help="Path to golden_vectors.json (default: tests/golden_vectors.json).",
+    )
+    args = parser.parse_args(argv)
+
+    rendered = render_golden_vectors()
+
+    if args.check:
+        if not args.target.exists():
+            print(f"ERROR: Missing golden vectors file: {args.target}", file=sys.stderr)
+            return 1
+        actual = args.target.read_text(encoding="utf-8")
+        if actual != rendered:
+            diff = difflib.unified_diff(
+                actual.splitlines(keepends=True),
+                rendered.splitlines(keepends=True),
+                fromfile=str(args.target),
+                tofile="generated",
+            )
+            sys.stderr.writelines(diff)
+            return 1
+        return 0
+
+    if args.write:
+        args.target.parent.mkdir(parents=True, exist_ok=True)
+        args.target.write_text(rendered, encoding="utf-8")
+        return 0
+
+    sys.stdout.write(rendered)
+    return 0
+
+
 if __name__ == "__main__":
-    data = generate_golden_vectors()
-    json.dump(data, sys.stdout, indent=2)
-    sys.stdout.write("\n")
+    raise SystemExit(main())
