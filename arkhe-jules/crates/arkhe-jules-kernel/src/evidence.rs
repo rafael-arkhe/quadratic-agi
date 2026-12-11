@@ -35,7 +35,11 @@ pub fn verification_signing_payload(
     let verified_byte = [u8::from(verified)];
     ContentHash::domain(
         "ARKHE/JULES/VERIFICATION/v1",
-        &[record_hash.as_bytes(), operation_id.as_bytes(), &verified_byte],
+        &[
+            record_hash.as_bytes(),
+            operation_id.as_bytes(),
+            &verified_byte,
+        ],
     )
 }
 
@@ -64,7 +68,9 @@ pub struct TrustedKeyRegistry {
 
 impl TrustedKeyRegistry {
     pub fn new() -> Self {
-        Self { keys: HashMap::new() }
+        Self {
+            keys: HashMap::new(),
+        }
     }
 
     pub fn register(&mut self, key_id: impl Into<String>, verifying_key: VerifyingKey) {
@@ -84,17 +90,24 @@ impl TrustedKeyRegistry {
         if signature_bytes.is_empty() {
             return Err(KeyVerificationError::MissingSignature);
         }
-        let verifying_key = self
-            .keys
-            .get(key_id)
-            .ok_or_else(|| KeyVerificationError::UntrustedSigner { key_id: key_id.to_string() })?;
-        let sig_array: [u8; 64] = signature_bytes
-            .try_into()
-            .map_err(|_| KeyVerificationError::InvalidSignature { key_id: key_id.to_string() })?;
+        let verifying_key =
+            self.keys
+                .get(key_id)
+                .ok_or_else(|| KeyVerificationError::UntrustedSigner {
+                    key_id: key_id.to_string(),
+                })?;
+        let sig_array: [u8; 64] =
+            signature_bytes
+                .try_into()
+                .map_err(|_| KeyVerificationError::InvalidSignature {
+                    key_id: key_id.to_string(),
+                })?;
         let signature = Signature::from_bytes(&sig_array);
         verifying_key
             .verify_strict(message, &signature)
-            .map_err(|_| KeyVerificationError::InvalidSignature { key_id: key_id.to_string() })
+            .map_err(|_| KeyVerificationError::InvalidSignature {
+                key_id: key_id.to_string(),
+            })
     }
 }
 
@@ -114,7 +127,9 @@ pub struct InMemoryEvidenceStore {
 
 impl InMemoryEvidenceStore {
     pub fn new() -> Self {
-        Self { inner: std::sync::Mutex::new(HashMap::new()) }
+        Self {
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn insert(&self, hash: ContentHash, ev: Evidence) {

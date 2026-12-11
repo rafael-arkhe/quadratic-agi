@@ -82,6 +82,7 @@ pub struct AgentContext<'a> {
 }
 
 /// Evaluation result — decomposable, with provenance (L8).
+#[derive(Debug)]
 pub enum AgentVerdict {
     Clean {
         invariant_id: InvariantId,

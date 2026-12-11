@@ -1,5 +1,5 @@
 [tool.uv.workspace]
-members = ["packages/*", "tools/cross_verification"]
+members = ["packages/*", "tools/cross_verification", "causal-topological-blockchain"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

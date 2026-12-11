@@ -1,5 +1,5 @@
-pub mod payment;
 pub mod consensus;
+pub mod payment;
 
+pub use consensus::{DagBlock, DagConsensusReader, MysticetiDagState};
 pub use payment::{PaymentChannel, StreamingSettlement};
-pub use consensus::{MysticetiDagState, DagBlock, DagConsensusReader};

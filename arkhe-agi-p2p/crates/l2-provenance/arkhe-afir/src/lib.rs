@@ -4,10 +4,9 @@ pub mod signer;
 pub mod verifier;
 
 pub use afir_retrieval::{
-    payment_nonce, request_hash, response_hash, sign as sign_retrieval,
-    sign_delivery, source_fingerprint, verify as verify_retrieval,
-    verify_delivery, Expectation as RetrievalExpectation, Receipt as RetrievalReceipt,
-    Request as RetrievalRequest, Error as RetrievalError,
+    payment_nonce, request_hash, response_hash, sign as sign_retrieval, sign_delivery,
+    source_fingerprint, verify as verify_retrieval, verify_delivery, Error as RetrievalError,
+    Expectation as RetrievalExpectation, Receipt as RetrievalReceipt, Request as RetrievalRequest,
 };
 pub use receipt::AfirReceipt;
 pub use signer::AfirSigner;

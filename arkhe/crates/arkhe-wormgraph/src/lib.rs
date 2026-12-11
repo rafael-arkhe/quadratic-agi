@@ -1,10 +1,28 @@
-//! Grafo de auditoria causal append-only sobre `AKG-MMR-v1` (`arkhe-mmr`).
+//! Grafo de auditoria causal append-only sobre `AKG-MMR-v2` (`arkhe-mmr`).
+//!
+//! Todos os hashes causais e provas de inclusão/consistência utilizam `BLAKE3`
+//! (`AKG-MMR-v2`), explicitamente separados de cadeias legadas `SHA-256`.
 //!
 //! LIMITAÇÃO: sem assinatura nem âncora externa, quem tem escrita
 //! pode reescrever a cadeia inteira. Deteção de reescrita requer
 //! âncora externa (log de transparência).
 
-pub use arkhe_mmr::{InclusionProof, Mmr, MmrError, PROFILE_ID};
+pub mod daemon;
+pub mod mmr;
+
+pub use arkhe_mmr::{
+    verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
+    verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
+    PROFILE_DIGEST_HEX, PROFILE_ID,
+};
+pub use daemon::{
+    current_unix_timestamp, spawn_ephemeral_isolated_client, spawn_isolated_daemon,
+    verify_records_against_anchor, EvidentialError, EvidentialLogClient, EvidentialReceipt,
+    EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient, FileCheckpointAnchor,
+    IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, SignedCheckpoint,
+    UnixEvidentialClient, GENESIS_HASH,
+};
+pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {
@@ -27,7 +45,7 @@ impl WormGraph {
         }
     }
 
-    /// Appends a causal audit record and inserts its `BLAKE3` `record_hash` into the `AKG-MMR-v1` MMR.
+    /// Appends a causal audit record and inserts its `BLAKE3` `record_hash` into the `AKG-MMR-v2` MMR.
     pub fn append(&mut self, payload: Vec<u8>, timestamp: u64) -> [u8; 32] {
         let parent = self.nodes.last().map(|n| n.record_hash);
         let record_hash = Self::compute_hash(parent, &payload, timestamp);
@@ -41,13 +59,13 @@ impl WormGraph {
         record_hash
     }
 
-    /// Appends a raw 32-byte leaf directly to the underlying `AKG-MMR-v1` MMR and returns the new root.
+    /// Appends a raw 32-byte leaf directly to the underlying `AKG-MMR-v2` MMR and returns the new root.
     pub fn append_leaf(&mut self, leaf: [u8; 32]) -> [u8; 32] {
         self.mmr.append(leaf);
         self.mmr.root()
     }
 
-    /// Returns the current `AKG-MMR-v1` bagged root hash.
+    /// Returns the current `AKG-MMR-v2` bagged root hash.
     pub fn root(&self) -> [u8; 32] {
         self.mmr.root()
     }
@@ -62,16 +80,35 @@ impl WormGraph {
         self.mmr.is_empty()
     }
 
-    /// Generates an O(log N) `AKG-MMR-v1` inclusion proof for `leaf_index`.
+    /// Generates an O(log N) `AKG-MMR-v2` inclusion proof for `leaf_index`.
     pub fn generate_proof(&self, leaf_index: usize) -> Result<InclusionProof, MmrError> {
         self.mmr.generate_proof(leaf_index)
     }
 
-    /// Verifies an `AKG-MMR-v1` inclusion proof for `leaf` against `expected_root`.
-    pub fn verify_proof(leaf: &[u8; 32], proof: &InclusionProof, expected_root: &[u8; 32]) -> bool {
-        arkhe_mmr::verify_inclusion_proof(leaf, proof, expected_root)
+    /// Generates an O(log N) `AKG-MMR-v2` M-to-N consistency proof showing that this MMR
+    /// strictly extends the prefix MMR of size `old_size`.
+    pub fn generate_consistency_proof(
+        &self,
+        old_size: usize,
+    ) -> Result<ConsistencyProof, MmrError> {
+        self.mmr.generate_consistency_proof(old_size)
     }
 
+    /// Verifies an `AKG-MMR-v2` inclusion proof for `leaf` against `expected_root`.
+    pub fn verify_proof(leaf: &[u8; 32], proof: &InclusionProof, expected_root: &[u8; 32]) -> bool {
+        verify_inclusion_proof(leaf, proof, expected_root)
+    }
+
+    /// Verifies an `AKG-MMR-v2` M-to-N consistency proof between `old_root` and `new_root`.
+    pub fn verify_consistency(
+        old_root: &[u8; 32],
+        new_root: &[u8; 32],
+        proof: &ConsistencyProof,
+    ) -> bool {
+        verify_consistency_proof(old_root, new_root, proof)
+    }
+
+    /// Verifies the `BLAKE3` causal hash chain and confirms it matches the `AKG-MMR-v2` root.
     pub fn verify_chain(&self) -> bool {
         let mut expected_parent: Option<[u8; 32]> = None;
         let mut rebuilt = Mmr::new();
@@ -118,17 +155,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn valid_chain_passes() {
+    fn valid_chain_passes_with_inclusion_and_consistency_proofs() {
         let mut g = WormGraph::new();
         let h0 = g.append(b"a".to_vec(), 1);
         let h1 = g.append(b"b".to_vec(), 2);
+        let h2 = g.append(b"c".to_vec(), 3);
+        let root_3 = g.root();
+
+        let h3 = g.append(b"d".to_vec(), 4);
+        let h4 = g.append(b"e".to_vec(), 5);
         assert!(g.verify_chain());
 
-        let root = g.root();
-        let p0 = g.generate_proof(0).unwrap();
-        let p1 = g.generate_proof(1).unwrap();
-        assert!(WormGraph::verify_proof(&h0, &p0, &root));
-        assert!(WormGraph::verify_proof(&h1, &p1, &root));
+        let root_5 = g.root();
+        for (idx, h) in [h0, h1, h2, h3, h4].iter().enumerate() {
+            let p = g.generate_proof(idx).unwrap();
+            assert_eq!(p.profile, PROFILE_ID);
+            assert!(WormGraph::verify_proof(h, &p, &root_5));
+        }
+
+        let cons = g.generate_consistency_proof(3).unwrap();
+        assert_eq!(cons.profile, PROFILE_ID);
+        assert!(WormGraph::verify_consistency(&root_3, &root_5, &cons));
     }
 
     #[test]
@@ -152,16 +199,23 @@ mod tests {
     fn direct_leaves_match_arkhe_mmr_root() {
         let mut g = WormGraph::new();
         let mut core = Mmr::new();
+        let mut root_3 = [0u8; 32];
         for i in 1u8..=7 {
             let mut leaf = [0u8; 32];
             leaf[31] = i;
             g.append_leaf(leaf);
             core.append(leaf);
+            if i == 3 {
+                root_3 = g.root();
+            }
         }
         assert_eq!(g.root(), core.root());
         let proof = g.generate_proof(2).unwrap();
         let mut target = [0u8; 32];
         target[31] = 3;
         assert!(WormGraph::verify_proof(&target, &proof, &core.root()));
+
+        let cons = g.generate_consistency_proof(3).unwrap();
+        assert!(WormGraph::verify_consistency(&root_3, &g.root(), &cons));
     }
 }

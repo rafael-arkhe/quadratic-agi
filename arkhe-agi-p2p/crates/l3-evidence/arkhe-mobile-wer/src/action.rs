@@ -8,9 +8,7 @@ pub enum MobileAction {
         token_count: u32,
     },
     /// Model layer/block fetched from P2P
-    WeightChunkFetched {
-        cid: String,
-    },
+    WeightChunkFetched { cid: String },
     /// Agent policy state transition or autonomous deliberation
     AgentDecision {
         policy_id: String,

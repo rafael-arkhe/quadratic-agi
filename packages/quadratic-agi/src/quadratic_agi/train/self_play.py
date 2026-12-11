@@ -8,10 +8,21 @@ from ..core.quadratic_audit_v7 import (
 )
 
 
-def run_self_play(k: int = 4, timeout: int = 60) -> List[Dict]:
-    sols, _ = enumerate_quadratic_h(
-        k, timeout=timeout, max_solutions=10000, verbose=False
+def run_self_play(
+    k: int = 4,
+    timeout: int = 60,
+    max_solutions: int = 1_000_000,
+    require_complete: bool = True,
+) -> List[Dict]:
+    sols, timed_out = enumerate_quadratic_h(
+        k, timeout=timeout, max_solutions=max_solutions, verbose=False
     )
+    if timed_out and require_complete:
+        raise RuntimeError(
+            f"Enumeração CP-SAT incompleta em run_self_play(k={k}): "
+            f"obtidas {len(sols)} soluções (timeout={timeout}s, "
+            f"max_solutions={max_solutions})."
+        )
     results = []
 
     for sol in sols:
