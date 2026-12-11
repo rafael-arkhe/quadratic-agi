@@ -133,6 +133,10 @@ name = "arkhe-jules-journal"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -178,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "arkhe-mmr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hex",

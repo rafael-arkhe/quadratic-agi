@@ -11,15 +11,15 @@ Criteria:
 
 | Component | State | Note |
 |:---|:---:|:---|
-| `core` | THEOREM | Passed build/tests/clippy |
-| `kernel` | THEOREM | Passed build/tests/clippy |
-| `journal` | THEOREM | Passed build/tests/clippy |
-| `wormgraph` | THEOREM | Passed build/tests/clippy |
-| `worker` | THEOREM | Passed build/tests/clippy |
-| `client` | THEOREM | Passed build/tests/clippy |
-| `router` | THEOREM | Passed build/tests/clippy |
-| `cli` | THEOREM | Passed build/tests/clippy |
-| `cost` | THEOREM | Passed build/tests/clippy |
+| `core` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
+| `kernel` | THEOREM | Passed build/tests/clippy in CI (9 tests) |
+| `journal` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
+| `wormgraph` | THEOREM | Passed build/tests/clippy in CI (2 tests) |
+| `worker` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
+| `client` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
+| `router` | THEOREM | Passed build/tests/clippy in CI (8 tests) |
+| `cli` | THEOREM | Passed build/tests/clippy in CI (2 tests) |
+| `cost` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
 | Durable Journal (PostgreSQL) | PENDING | Migration exists; PG implementation does not |
 | E2E against real Jules | PENDING | Needs `JULES_API_KEY` |
 | Auto reconciler | PENDING | `ManualReconciliationRequired` defined, no process |

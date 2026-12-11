@@ -104,19 +104,19 @@ fn ciborium_to_canonical(val: ciborium::Value) -> Result<canonical::CborValue, C
         }
         ciborium::Value::Bool(b) => Ok(canonical::CborValue::Bool(b)),
         ciborium::Value::Null => Ok(canonical::CborValue::Null),
-        ciborium::Value::Float(_) => {
-            Err(CoreError::Serialization("floating point values are forbidden in canonical CBOR".into()))
-        }
-        ciborium::Value::Tag(_, _) => {
-            Err(CoreError::Serialization("CBOR tags are forbidden in canonical CBOR".into()))
-        }
+        ciborium::Value::Float(_) => Err(CoreError::Serialization(
+            "floating point values are forbidden in canonical CBOR".into(),
+        )),
+        ciborium::Value::Tag(_, _) => Err(CoreError::Serialization(
+            "CBOR tags are forbidden in canonical CBOR".into(),
+        )),
         _ => Err(CoreError::Serialization("unsupported CBOR value".into())),
     }
 }
 
 pub fn to_canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, CoreError> {
-    let cval = ciborium::Value::serialized(value)
-        .map_err(|e| CoreError::Serialization(e.to_string()))?;
+    let cval =
+        ciborium::Value::serialized(value).map_err(|e| CoreError::Serialization(e.to_string()))?;
     let canonical_val = ciborium_to_canonical(cval)?;
     Ok(canonical::encode(&canonical_val))
 }
