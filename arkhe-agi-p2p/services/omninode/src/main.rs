@@ -1,5 +1,5 @@
-pub mod storage;
 pub mod server;
+pub mod storage;
 
 use server::OmniNodeServer;
 use storage::ChunkStorage;

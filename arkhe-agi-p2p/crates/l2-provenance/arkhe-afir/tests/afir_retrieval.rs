@@ -1,8 +1,7 @@
 use arkhe_afir::afir_retrieval::{
-    payment_nonce, request_hash, response_hash, sign, sign_delivery, source_fingerprint,
-    verify, verify_delivery, Error, Expectation, Receipt, Request,
-    CONTEXT, CREDENTIAL_KEYS, PAYLOAD_LEN, PROFILE_MLDSA65, PUBLIC_KEY_LEN, SALT_LEN,
-    SIGNATURE_LEN, SIGNED_LEN, VERSION,
+    payment_nonce, request_hash, response_hash, sign, sign_delivery, source_fingerprint, verify,
+    verify_delivery, Error, Expectation, Receipt, Request, CONTEXT, CREDENTIAL_KEYS, PAYLOAD_LEN,
+    PROFILE_MLDSA65, PUBLIC_KEY_LEN, SALT_LEN, SIGNATURE_LEN, SIGNED_LEN, VERSION,
 };
 use arkhe_crypto::{MlDsa65KeyPair, MlDsa65PublicKey};
 
@@ -139,7 +138,13 @@ fn test_refuse_credential_keys_and_non_canonical_paths() {
     }
 
     // Non-canonical paths (traversals, hash, query mark in path, not starting with /)
-    let invalid_paths = ["api/v1", "/api/../root", "/api/./v1", "/api#hash", "/api?query"];
+    let invalid_paths = [
+        "api/v1",
+        "/api/../root",
+        "/api/./v1",
+        "/api#hash",
+        "/api?query",
+    ];
     for p in invalid_paths {
         let req = Request {
             method: "GET",

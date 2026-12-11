@@ -1,10 +1,11 @@
 [tool.uv.workspace]
-members = ["packages/*", "tools/cross_verification"]
+members = ["packages/*", "tools/cross_verification", "causal-topological-blockchain"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 
 [dependency-groups]
 dev = [
+    "blake3>=1.0.0",
     "scipy>=1.15.3",
 ]

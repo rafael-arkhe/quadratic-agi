@@ -392,7 +392,8 @@ impl TeeQuoteVerifier {
 
         // Enforce domain-tagged `report_data` derivation (`BLAKE3("ARKHE-TEE" || inference_root)`).
         if !metadata.report_data_matches(expected_inference_root.as_bytes()) {
-            let expected = ReportData64::from(derive_report_data(expected_inference_root.as_bytes()));
+            let expected =
+                ReportData64::from(derive_report_data(expected_inference_root.as_bytes()));
             return Err(TeeVerificationError::Tdx(TeeError::ReportDataMismatch {
                 expected: expected.to_hex(),
                 observed: metadata.report_data.to_hex(),
@@ -694,10 +695,8 @@ mod tests {
 
         // Also test with a synthetic cached collateral file so execution reaches
         // `dcap_qvl::verify::verify` and fails cryptographically.
-        let cache_dir = std::env::temp_dir().join(format!(
-            "arkhe-spice-test-cache-{}",
-            std::process::id()
-        ));
+        let cache_dir =
+            std::env::temp_dir().join(format!("arkhe-spice-test-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
         std::fs::create_dir_all(&cache_dir).expect("create temp cache dir");
 
@@ -740,7 +739,9 @@ mod tests {
         };
         assert!(matches!(
             cached_verifier.verify_quote(&v4_quote, &root),
-            Err(TeeVerificationError::Tdx(TeeError::VerificationFailed { .. }))
+            Err(TeeVerificationError::Tdx(
+                TeeError::VerificationFailed { .. }
+            ))
         ));
 
         let v5_quote = TeeQuote {
@@ -751,7 +752,9 @@ mod tests {
         };
         assert!(matches!(
             cached_verifier.verify_quote(&v5_quote, &root),
-            Err(TeeVerificationError::Tdx(TeeError::VerificationFailed { .. }))
+            Err(TeeVerificationError::Tdx(
+                TeeError::VerificationFailed { .. }
+            ))
         ));
 
         let _ = std::fs::remove_dir_all(&cache_dir);
@@ -778,7 +781,9 @@ mod tests {
         };
         assert!(matches!(
             verifier.verify_quote(&quote_bad_rd, &root),
-            Err(TeeVerificationError::Tdx(TeeError::ReportDataMismatch { .. }))
+            Err(TeeVerificationError::Tdx(
+                TeeError::ReportDataMismatch { .. }
+            ))
         ));
 
         // Disallowed MRTD
@@ -826,9 +831,11 @@ mod tests {
         let metadata = parse_tdx_quote(&raw).expect("synthetic v4 parses");
 
         let mut config = TeeVerifierConfig::strict_default();
-        config.measurement_allowlist = TdxMeasurementAllowlist::new(vec![
-            AllowedTdxMeasurement::exact(Digest48::from(mr_td), rtmrs.map(Digest48::from)),
-        ]);
+        config.measurement_allowlist =
+            TdxMeasurementAllowlist::new(vec![AllowedTdxMeasurement::exact(
+                Digest48::from(mr_td),
+                rtmrs.map(Digest48::from),
+            )]);
 
         let fresh_ok = QuoteVerification {
             valid: true,

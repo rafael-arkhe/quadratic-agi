@@ -100,7 +100,8 @@ fn test_roadmap_f3_thousand_inferences_mmr_offline_consistency() {
 
     // Verify inclusion proof for an arbitrary sampled leaf (e.g. #777)
     let sample_idx = 777;
-    let target_leaf = arkhe_core::hash_blake3(format!("inference_record_{}", sample_idx).as_bytes());
+    let target_leaf =
+        arkhe_core::hash_blake3(format!("inference_record_{}", sample_idx).as_bytes());
     let proof = mmr.generate_inclusion_proof(sample_idx).expect("MMR proof");
 
     assert!(
@@ -276,9 +277,14 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     );
 
     let rogue_key = SigningKey::from_bytes(&[77u8; 32]);
-    let unregistered_vote =
-        BftVote::new_signed("unregistered_peer".into(), proposal_hash, true, 1, &rogue_key)
-            .unwrap();
+    let unregistered_vote = BftVote::new_signed(
+        "unregistered_peer".into(),
+        proposal_hash,
+        true,
+        1,
+        &rogue_key,
+    )
+    .unwrap();
     assert_eq!(
         bft.cast_vote(unregistered_vote),
         Err(BftError::UnregisteredVoter("unregistered_peer".into()))

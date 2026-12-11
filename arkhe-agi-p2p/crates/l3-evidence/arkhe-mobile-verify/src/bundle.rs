@@ -85,10 +85,10 @@ impl OfflineBundleVerifier {
             Err(_) => (Digest32::ZERO, false),
         };
 
-        // 1. Verify MMR inclusion against checkpoint bagged peak (strictly validated, never panics)
+        // 1. Verify MMR inclusion against checkpoint bagged peak
         let mmr_inclusion_valid = wer_hash_valid
             && bundle.mmr_proof.profile == arkhe_mobile_mmr::PROFILE_ID
-            && LocalMmr::verify_inclusion_checked(&wer_hash, &bundle.mmr_proof).is_ok()
+            && LocalMmr::verify_inclusion(&wer_hash, &bundle.mmr_proof)
             && bundle.mmr_proof.bagged_peak_hash == bundle.sealed_checkpoint.bagged_peak_hash
             && bundle.mmr_proof.total_leaves == bundle.sealed_checkpoint.total_leaves;
 
@@ -227,7 +227,8 @@ mod tests {
         // Absent afir_receipt under strict provenance policy MUST fail closed
         let mut no_afir_bundle = bundle.clone();
         no_afir_bundle.afir_receipt = None;
-        let strict_no_afir_report = OfflineBundleVerifier::verify_bundle(&no_afir_bundle, &trust_root);
+        let strict_no_afir_report =
+            OfflineBundleVerifier::verify_bundle(&no_afir_bundle, &trust_root);
         assert!(!strict_no_afir_report.overall_valid);
         assert!(!strict_no_afir_report.afir_provenance_valid);
 

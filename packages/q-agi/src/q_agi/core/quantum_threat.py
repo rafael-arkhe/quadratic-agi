@@ -11,27 +11,18 @@ Referências:
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, List
-from enum import Enum
+from typing import List, Optional
+
+from .epistemic import Assumption, VerificationStatus
+from .verifier import AssumptionVerifier, Falsifier
 
 
-class VerificationStatus(Enum):
-    VERIFIED = "verified"          # falsificador executado e passou
-    PARTIAL = "partial"            # alguns falsificadores faltam
-    CONJECTURE = "conjecture"      # nenhum falsificador executável
-    FALSIFIED = "falsified"        # falsificador mostrou que é falso
-
-
-@dataclass
-class Assumption:
-    """Uma suposição com estado epistémico explícito."""
-    name: str
-    claim: str
-    value: Optional[float] = None
-    unit: str = ""
-    status: VerificationStatus = VerificationStatus.CONJECTURE
-    falsifiers: List[str] = field(default_factory=list)
-    source: str = ""
+# Limiares alinhados às referências documentadas:
+#   - Google Quantum AI (2026): <= 1,200 logical qubits para ECDLP-256
+#   - ECDSA.Fail (2026): 1.15B logical qubit-gates (1.3M Toffoli × ~1,000)
+GOOGLE_2026_MAX_LOGICAL_QUBITS = 1200.0
+ECDSA_FAIL_2026_MIN_DEPTH = 1.15e9
+ECDSA_FAIL_2026_MAX_DEPTH = 2.0e9
 
 
 @dataclass
@@ -44,13 +35,15 @@ class ShorResourceModel:
       physical_per_logical: ratio de correcção de erros
       gate_time_ns: tempo por porta lógica (ns)
       depth: profundidade do circuito (portas)
+
+    O estado epistémico de cada suposição é derivado da execução real
+    dos falsificadores registados no AssumptionVerifier.
     """
     logical_qubits: Assumption = field(default_factory=lambda: Assumption(
         name="logical_qubits",
         claim="Qubits lógicos necessários para ECDLP-256",
         value=1200.0,
         unit="qubits",
-        status=VerificationStatus.PARTIAL,
         falsifiers=["qiskit_simulation", "resource_estimate_comparison"],
         source="Google Quantum AI (2026): <1,200 logical qubits",
     ))
@@ -59,7 +52,6 @@ class ShorResourceModel:
         claim="Qubits físicos por qubit lógico (surface code)",
         value=3000.0,
         unit="ratio",
-        status=VerificationStatus.CONJECTURE,
         falsifiers=[],
         source="Surface code estimates: 3,000–10,000",
     ))
@@ -68,7 +60,6 @@ class ShorResourceModel:
         claim="Tempo por porta lógica",
         value=100.0,
         unit="ns",
-        status=VerificationStatus.CONJECTURE,
         falsifiers=[],
         source="Superconducting: ~100ns; trapped-ion: ~1ms",
     ))
@@ -77,10 +68,76 @@ class ShorResourceModel:
         claim="Profundidade do circuito (portas lógicas)",
         value=1.5e9,
         unit="gates",
-        status=VerificationStatus.PARTIAL,
         falsifiers=["ecdsa_fail_baseline"],
         source="ECDSA.Fail (2026): 1.3M Toffoli gates × ~1,000",
     ))
+
+    def __post_init__(self) -> None:
+        self.verify()
+
+    def assumptions(self) -> List[Assumption]:
+        return [
+            self.logical_qubits,
+            self.physical_per_logical,
+            self.gate_time_ns,
+            self.depth,
+        ]
+
+    def build_verifier(
+        self,
+        verifier: Optional[AssumptionVerifier] = None,
+        prefix: str = "",
+    ) -> AssumptionVerifier:
+        """Regista as suposições e falsificadores executáveis do modelo Shor."""
+        v = verifier if verifier is not None else AssumptionVerifier()
+
+        def _key(name: str) -> str:
+            return f"{prefix}{name}" if prefix else name
+
+        for assumption in self.assumptions():
+            v.declare_assumption(_key(assumption.name), assumption.falsifiers)
+
+        # Falsificador executável alinhado a Google Quantum AI (2026): <= 1,200 qubits lógicos
+        # Nota: qiskit_simulation permanece declarado sem falsificador local executável,
+        # mantendo logical_qubits explicitamente em estado PARTIAL até haver simulação local.
+        if "resource_estimate_comparison" in self.logical_qubits.falsifiers:
+            v.register(Falsifier(
+                name="resource_estimate_comparison",
+                assumption=_key(self.logical_qubits.name),
+                fn=lambda: (
+                    self.logical_qubits.value is not None
+                    and 0.0 < self.logical_qubits.value <= GOOGLE_2026_MAX_LOGICAL_QUBITS
+                ),
+                description=(
+                    "Google Quantum AI (2026): estimativa de qubits lógicos "
+                    "para ECDLP-256 em (0, 1200]"
+                ),
+            ))
+
+        # Falsificador executável alinhado a ECDSA.Fail (2026): 1.15B–2.0B portas lógicas
+        if "ecdsa_fail_baseline" in self.depth.falsifiers:
+            v.register(Falsifier(
+                name="ecdsa_fail_baseline",
+                assumption=_key(self.depth.name),
+                fn=lambda: (
+                    self.depth.value is not None
+                    and ECDSA_FAIL_2026_MIN_DEPTH <= self.depth.value <= ECDSA_FAIL_2026_MAX_DEPTH
+                ),
+                description=(
+                    "ECDSA.Fail (2026): profundidade compatível com "
+                    "1.15B–2.0B portas lógicas"
+                ),
+            ))
+
+        return v
+
+    def verify(self) -> AssumptionVerifier:
+        """Executa os falsificadores registados e actualiza o estado de cada suposição."""
+        v = self.build_verifier()
+        v.run_all()
+        for assumption in self.assumptions():
+            assumption.status = v.status(assumption.name)
+        return v
 
     def physical_qubits(self) -> float:
         return self.logical_qubits.value * self.physical_per_logical.value
@@ -89,6 +146,7 @@ class ShorResourceModel:
         return self.depth.value * self.gate_time_ns.value * 1e-9
 
     def report(self) -> dict:
+        self.verify()
         return {
             "logical_qubits": self.logical_qubits.value,
             "physical_qubits": self.physical_qubits(),
@@ -102,11 +160,6 @@ class ShorResourceModel:
                     "falsifiers": a.falsifiers,
                     "source": a.source,
                 }
-                for a in [
-                    self.logical_qubits,
-                    self.physical_per_logical,
-                    self.gate_time_ns,
-                    self.depth,
-                ]
+                for a in self.assumptions()
             },
         }

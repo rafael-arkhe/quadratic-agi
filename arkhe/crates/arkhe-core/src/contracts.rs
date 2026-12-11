@@ -86,16 +86,15 @@ pub struct MMRProfile {
 }
 
 impl MMRProfile {
-    /// Calcula a hash do nó folha aplicando domain separation 0x00
-    pub fn hash_leaf(index: u64, data: &[u8]) -> ContentHash {
+    /// Calcula a hash do nó folha aplicando domain separation 0x00 (`AKG-MMR-v1`: `BLAKE3(0x00 || leaf)`).
+    pub fn hash_leaf(data: &[u8]) -> ContentHash {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[0x00]); // Domain Separator para folhas
-        hasher.update(&index.to_le_bytes());
         hasher.update(data);
         ContentHash(*hasher.finalize().as_bytes())
     }
 
-    /// Calcula o nó interno aplicando domain separation 0x01
+    /// Calcula o nó interno aplicando domain separation 0x01 (`AKG-MMR-v1`: `BLAKE3(0x01 || left || right)`).
     pub fn hash_parent(left: &ContentHash, right: &ContentHash) -> ContentHash {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[0x01]); // Domain Separator para nós internos
@@ -104,24 +103,39 @@ impl MMRProfile {
         ContentHash(*hasher.finalize().as_bytes())
     }
 
-    /// Realiza o ensacamento à direita (right-to-left bagging) prefixado pelo tamanho total de folhas
+    /// Calcula o hash de ensacamento aplicando domain separation 0x02 (`AKG-MMR-v1`: `BLAKE3(0x02 || leaf_count_u64_le || right_acc || left_peak)`).
+    pub fn bag_hash(
+        leaf_count: u64,
+        right_acc: &ContentHash,
+        left_peak: &ContentHash,
+    ) -> ContentHash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&[0x02]); // Domain Separator para bagging de picos
+        hasher.update(&leaf_count.to_le_bytes());
+        hasher.update(&right_acc.0);
+        hasher.update(&left_peak.0);
+        ContentHash(*hasher.finalize().as_bytes())
+    }
+
+    /// Realiza o ensacamento à direita (right-to-left bagging) conforme `AKG-MMR-v1`.
+    /// - 0 picos -> `BLAKE3("")`
+    /// - 1 pico -> retornado diretamente sem `bag_hash`
+    /// - >1 picos -> dobramento da direita para a esquerda usando `bag_hash`
     pub fn bag_peaks(leaf_count: u64, peaks: &[ContentHash]) -> ContentHash {
-        if peaks.is_empty() {
-            return ContentHash([0u8; 32]);
-        }
-        let mut iter = peaks.iter().rev();
-        let mut current = *iter.next().unwrap();
+        match peaks.len() {
+            0 => ContentHash::blake3(b""),
+            1 => peaks[0],
+            _ => {
+                let mut iter = peaks.iter().rev();
+                let mut current = *iter.next().unwrap();
 
-        for peak in iter {
-            current = Self::hash_parent(peak, &current);
-        }
+                for peak in iter {
+                    current = Self::bag_hash(leaf_count, &current, peak);
+                }
 
-        // Prefixa o cálculo final com a contagem total de folhas para evitar ataques de extensão
-        let mut final_hasher = blake3::Hasher::new();
-        final_hasher.update(b"arkhe:mmr:bagged_root:v1");
-        final_hasher.update(&leaf_count.to_le_bytes());
-        final_hasher.update(&current.0);
-        ContentHash(*final_hasher.finalize().as_bytes())
+                current
+            }
+        }
     }
 }
 
@@ -167,4 +181,52 @@ pub fn to_vec_canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let cbor_val = json_to_cbor(json_val)?;
 
     Ok(canonicalize(&cbor_val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmr_profile_empty_matches_blake3_empty() {
+        let root = MMRProfile::bag_peaks(0, &[]);
+        assert_eq!(root, ContentHash::blake3(b""));
+    }
+
+    #[test]
+    fn mmr_profile_single_peak_returned_directly() {
+        let mut leaf = [0u8; 32];
+        leaf[31] = 1;
+        let peak = MMRProfile::hash_leaf(&leaf);
+        let root = MMRProfile::bag_peaks(1, &[peak]);
+        assert_eq!(root, peak);
+        assert_eq!(
+            root.0,
+            [
+                0x60, 0x49, 0x9e, 0xb3, 0x80, 0xfe, 0xac, 0xa0, 0xc5, 0xb5, 0x38, 0x59, 0x82, 0xe2,
+                0x0a, 0xbe, 0x3b, 0x4b, 0x3e, 0xf7, 0xff, 0x50, 0x37, 0xdf, 0xad, 0x34, 0x4b, 0x5f,
+                0x8a, 0x80, 0x2c, 0x7b,
+            ]
+        );
+    }
+
+    #[test]
+    fn mmr_profile_three_leaves_bags_right_to_left() {
+        let make_leaf = |n: u8| {
+            let mut leaf = [0u8; 32];
+            leaf[31] = n;
+            MMRProfile::hash_leaf(&leaf)
+        };
+        let p0 = MMRProfile::hash_parent(&make_leaf(1), &make_leaf(2));
+        let p1 = make_leaf(3);
+        let root = MMRProfile::bag_peaks(3, &[p0, p1]);
+        assert_eq!(
+            root.0,
+            [
+                0xec, 0x10, 0xfc, 0xf9, 0x46, 0x42, 0xcc, 0xc8, 0xa3, 0x4d, 0x4c, 0xf2, 0x02, 0x38,
+                0xdf, 0x55, 0x2f, 0x64, 0x55, 0x13, 0xa0, 0xd0, 0xed, 0xeb, 0x9b, 0x5c, 0x22, 0x4d,
+                0xbb, 0x9c, 0x0f, 0xa6,
+            ]
+        );
+    }
 }

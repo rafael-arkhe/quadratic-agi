@@ -1,7 +1,7 @@
 use arkhe_verify_host::{ArtifactVerification, VerifyError};
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 use std::io::Write;
+use tempfile::NamedTempFile;
 
 fn setup_artifact(content: &[u8]) -> (NamedTempFile, String) {
     let mut file = NamedTempFile::new().unwrap();

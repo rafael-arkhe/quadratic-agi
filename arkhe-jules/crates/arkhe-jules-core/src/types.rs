@@ -6,11 +6,15 @@ use std::fmt;
 pub struct Did(pub String);
 
 impl Did {
-    pub fn new(s: impl Into<String>) -> Self { Self(s.into()) }
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
 }
 
 impl fmt::Display for Did {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}", self.0) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
 }
 
 /// Opaque nonce provided by the caller, stable across retries of the same logical operation.
@@ -32,5 +36,7 @@ impl Timestamp {
         // Legitimate use only in POC/test. In production, sourced from transparency log.
         Self(chrono::Utc::now().timestamp())
     }
-    pub fn from_secs(s: i64) -> Self { Self(s) }
+    pub fn from_secs(s: i64) -> Self {
+        Self(s)
+    }
 }
