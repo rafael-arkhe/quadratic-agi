@@ -141,7 +141,7 @@ O ecossistema Arkhe opera sob os 18 invariantes constitucionais tipados e centra
    - **INV-ARKHE-10 (Bounded Epoch & Temporal Freshness)**: Evidências de verificação, desafios e agentes de invariantes devem estar dentro da janela temporal/época válida; atestações expiradas ou futuras são rejeitadas.
 3. **INV-ARKHE-11 a INV-ARKHE-13 (Epistemic-Economic Separation — RFC-0003 / ADR-016)**:
    - **INV-ARKHE-11 (Non-Substitutability of Economic and Epistemic Security)**: `EconomicSecurity` e `EpistemicValidity` são não-substituíveis (`EconomicBond ≠ Evidence ≠ VerificationOutcome ≠ EconomicDecision`).
-   - **INV-ARKHE-12 (Compensation Independence)**: A remuneração do verificador não determina a validade de um `VerificationRecord`, e uma verificação válida não cria automaticamente direito económico.
+   - **INV-ARKHE-12 (Compensation Independence)**: A remuneração do verificador não determina a validade de um `VerificationRecord`, e uma verificação válida não cria automaticamente direito econômico.
    - **INV-ARKHE-13 (Evidence Is Persistently Referenceable)**: Evidência content-addressed mantém identidade estável por referência; a sua suficiência deve ser reavaliada no contexto corrente.
 4. **INV-ARKHE-14 a INV-ARKHE-18 (Autonomy & Hard Gates)**:
    - **INV-ARKHE-14 (Independent Repair Verification)**: Reparos de bugs, promoções e atualizações constitucionais exigem verificação independente externa (incluindo quórum de verificadores distintos para mudanças constitucionais).

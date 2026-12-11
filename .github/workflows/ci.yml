@@ -4,9 +4,20 @@ on:
   push:
     branches:
       - main
+      - create-quadratic-agi-repo-10910192364603196741
   pull_request:
 
 jobs:
+  ptbr-hygiene:
+    name: pt-BR Hygiene Baseline Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Run pt-BR hygiene checker
+        run: python3 tools/scripts/check_ptbr_hygiene.py
+
   verify_golden_vectors:
     name: Verify Golden Vectors Reproducibility
     runs-on: ubuntu-latest

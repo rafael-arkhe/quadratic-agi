@@ -10,13 +10,13 @@ A integração de crates Rust no ecossistema (através de bibliotecas como `matu
 
 1. **Enumeração CP-SAT e Cálculos Algébricos (`quadratic-agi`)**:
    - A enumeração de funções quadráticas Booleanas e a classificação de grafos podem ser aceleradas. No entanto, atualmente o `ortools` (que já é implementado nativamente em C++) lida com a parte pesada (CP-SAT), minimizando a necessidade imediata de Rust para o solver.
-   - Cálculos combinatórios, manipulação de bits (bitmasks) e formas canónicas AGL podem ser implementados em Rust para ganhos de velocidade durante a auditoria para `k >= 5`.
+   - Cálculos combinatórios, manipulação de bits (bitmasks) e formas canônicas AGL podem ser implementados em Rust para ganhos de velocidade durante a auditoria para `k >= 5`.
 
 2. **Criptografia e Equivalência Afim (`boolcrypt`)**:
    - O pacote `boolcrypt` utilizado para testar a equivalência afim é uma dependência pesada. Um crate Rust dedicado a criptografia booleana ou cálculos de equivalência afim otimizados poderia substituir esta dependência e acelerar o processo consideravelmente.
 
 3. **Verificação Rápida (`arkhe-attestation` / RLVR)**:
-   - A lógica de atestação (`VerifierAttestation`) e os registos append-only podem ser reimplementados em Rust (`arkhe-rlvr-verifier`) para garantir operações rápidas, fail-closed e thread-safe, com wrappers Python gerados via `PyO3`.
+   - A lógica de atestação (`VerifierAttestation`) e os registros append-only podem ser reimplementados em Rust (`arkhe-rlvr-verifier`) para garantir operações rápidas, fail-closed e thread-safe, com wrappers Python gerados via `PyO3`.
 
 ### Avaliação de Packages Python Atuais:
 

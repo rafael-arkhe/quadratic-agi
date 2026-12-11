@@ -17,7 +17,7 @@ de invariantes INV-BB-*.
 - Não substitui patente, trademark, ou proteção legal.
 
 ## Como verificar
-1. `sha256sum` de cada ficheiro contra T0.json.
+1. `sha256sum` de cada arquivo contra T0.json.
 2. `cosign verify-blob` contra T0.json.bundle.
 3. `git verify-commit` do commit assinado.
 
@@ -26,7 +26,7 @@ Quando alguém publicar algo parecido, a comparação é **campo a campo**, não
 
 | Campo | T0 (data) | Reivindicação (data) | Match? |
 |:---|:---|:---|:---|
-| Operação (o que é proposto) | `IntentBinding` com serialização canónica + campo a campo | "ligar intenção a execução" | Parcial — falta o mecanismo |
+| Operação (o que é proposto) | `IntentBinding` com serialização canônica + campo a campo | "ligar intenção a execução" | Parcial — falta o mecanismo |
 | Âmbito (a que se aplica) | Gate de execução de IA | Gate de execução de IA | Sim |
 | Evidência (o que sustenta) | Falsificador `tampered_amount_rejected` | Nenhum falsificador | Não |
 | Data | 2026-10-31 | Data da reivindicação | T0 anterior |
