@@ -5,7 +5,9 @@ use arkhe_hyperspace_sdk::payment::PaymentChannel;
 use arkhe_mobile_mmr::{LocalMmr, SealedCheckpoint};
 use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle};
 use arkhe_mobile_wer::{MobileAction, MobileWER, TitanM2AttestationBinding, MOBILE_WER_VERSION};
-use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher, ModelWeightChunk, TransformerBlockChunker};
+use arkhe_omninode_client::{
+    CidV1, ContentAddressedFetcher, MockLibp2pFetcher, ModelWeightChunk, TransformerBlockChunker,
+};
 use arkhe_openclaw::{proposal::ProposalVerdict, SelfImprovementProposal};
 use arkhe_test::chaos::AdversarialMutator;
 use arkhe_test_utils::TestDeviceIdentity;
@@ -130,7 +132,9 @@ fn test_invariant_i03_nonce_replay_rejected() {
 
     impl ReceiptStreamTracker {
         fn new() -> Self {
-            Self { seen_nonces: HashSet::new() }
+            Self {
+                seen_nonces: HashSet::new(),
+            }
         }
 
         fn register_receipt(&mut self, receipt: &AfirReceipt) -> Result<(), &'static str> {
@@ -348,7 +352,10 @@ fn test_invariant_i07_human_governance_constitution_protected() {
         res.is_err(),
         "Invariant I-07 VIOLATION: Autonomous proposal amended constitution!"
     );
-    assert_eq!(manager.constitution_hash, arkhe_core::hash_blake3(b"arkhe_constitution_v1"));
+    assert_eq!(
+        manager.constitution_hash,
+        arkhe_core::hash_blake3(b"arkhe_constitution_v1")
+    );
 }
 
 /// Invariant I-08: Rewards flow only against verified work.
@@ -367,11 +374,15 @@ fn test_invariant_i08_reward_requires_verified_proof() {
             expected_output: &Digest32,
             amount: u64,
         ) -> Result<u64, &'static str> {
-            AfirVerifier::verify_offline(receipt).map_err(|_| "Invariant I-08: Invalid receipt signature")?;
+            AfirVerifier::verify_offline(receipt)
+                .map_err(|_| "Invariant I-08: Invalid receipt signature")?;
             if receipt.output_digest != *expected_output {
                 return Err("Invariant I-08: Output digest mismatch");
             }
-            let settlement = self.channel.stream_payment(amount).map_err(|_| "Channel failure")?;
+            let settlement = self
+                .channel
+                .stream_payment(amount)
+                .map_err(|_| "Channel failure")?;
             Ok(settlement.cumulative_amount)
         }
     }
@@ -384,14 +395,8 @@ fn test_invariant_i08_reward_requires_verified_proof() {
     let out_d = arkhe_core::hash_blake3(b"expected_result");
     let root = arkhe_core::hash_blake3(b"root");
 
-    let mut tampered_receipt = signer.issue_receipt(
-        "sess-reward-test",
-        1,
-        "weights",
-        in_d,
-        out_d,
-        root,
-    );
+    let mut tampered_receipt =
+        signer.issue_receipt("sess-reward-test", 1, "weights", in_d, out_d, root);
     tampered_receipt.output_digest = arkhe_core::hash_blake3(b"fake_output");
 
     let res = engine.claim_reward_with_receipt(&tampered_receipt, &out_d, 250);

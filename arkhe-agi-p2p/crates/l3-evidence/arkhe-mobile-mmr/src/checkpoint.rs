@@ -32,7 +32,8 @@ impl SealedCheckpoint {
         ed_key: &SigningKey,
     ) -> Self {
         let bagged_peak_hash = mmr.compute_bagged_peak();
-        let payload = Self::signing_payload(checkpoint_seq, mmr.len(), &bagged_peak_hash, sealed_at);
+        let payload =
+            Self::signing_payload(checkpoint_seq, mmr.len(), &bagged_peak_hash, sealed_at);
         let distributed_sig = DistributedHybridSignature::sign(pqc_key, ed_key, &payload);
 
         Self {

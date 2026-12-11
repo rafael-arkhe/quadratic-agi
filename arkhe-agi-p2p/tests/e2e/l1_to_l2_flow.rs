@@ -1,6 +1,6 @@
 use arkhe_afir::{AfirReceipt, AfirSigner, AfirVerifier};
 use arkhe_crypto::MlDsa65KeyPair;
-use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher, TransformerBlockChunker};
+use arkhe_omninode_client::{ContentAddressedFetcher, MockLibp2pFetcher, TransformerBlockChunker};
 use arkhe_spice::InferenceChain;
 
 #[test]

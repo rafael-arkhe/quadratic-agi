@@ -7,7 +7,6 @@ use std::collections::HashMap;
 ///
 /// Rule:
 /// flag ∉ {signature check, hash check, MMR append-only, role separation}
-
 pub const FORBIDDEN_SECURITY_GATES: &[&str] = &[
     "signature_check",
     "hash_check",
@@ -27,8 +26,8 @@ pub struct FeatureFlagPolicyChecker;
 impl FeatureFlagPolicyChecker {
     /// Validates a TOML configuration string against invariant I-T06.
     pub fn validate_toml_str(toml_str: &str) -> Result<FeatureFlagConfig, FlagPolicyError> {
-        let config: FeatureFlagConfig = toml::from_str(toml_str)
-            .map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
+        let config: FeatureFlagConfig =
+            toml::from_str(toml_str).map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
 
         Self::validate_config(&config)?;
         Ok(config)
@@ -39,13 +38,16 @@ impl FeatureFlagPolicyChecker {
         for (flag_name, enabled) in &config.features {
             let lower = flag_name.to_lowercase();
             for &forbidden in FORBIDDEN_SECURITY_GATES {
-                if lower.contains(forbidden) {
-                    if !enabled || lower.contains("disable") || lower.contains("bypass") || lower.contains("skip") {
-                        return Err(FlagPolicyError::SecurityGateWeakened {
-                            flag: flag_name.clone(),
-                            gate: forbidden.to_string(),
-                        });
-                    }
+                if lower.contains(forbidden)
+                    && (!enabled
+                        || lower.contains("disable")
+                        || lower.contains("bypass")
+                        || lower.contains("skip"))
+                {
+                    return Err(FlagPolicyError::SecurityGateWeakened {
+                        flag: flag_name.clone(),
+                        gate: forbidden.to_string(),
+                    });
                 }
             }
         }
@@ -55,7 +57,9 @@ impl FeatureFlagPolicyChecker {
     /// Evaluates if a given flag can be safely toggled
     pub fn is_flag_allowed_to_disable(flag_name: &str) -> bool {
         let lower = flag_name.to_lowercase();
-        !FORBIDDEN_SECURITY_GATES.iter().any(|&gate| lower.contains(gate))
+        !FORBIDDEN_SECURITY_GATES
+            .iter()
+            .any(|&gate| lower.contains(gate))
     }
 }
 
@@ -108,13 +112,19 @@ mod tests {
         "disable_mmr_append_only" = true
         "#;
         let res2 = FeatureFlagPolicyChecker::validate_toml_str(invalid_toml_2);
-        assert!(matches!(res2, Err(FlagPolicyError::SecurityGateWeakened { .. })));
+        assert!(matches!(
+            res2,
+            Err(FlagPolicyError::SecurityGateWeakened { .. })
+        ));
 
         let invalid_toml_3 = r#"
         [features]
         "skip_hash_check" = true
         "#;
         let res3 = FeatureFlagPolicyChecker::validate_toml_str(invalid_toml_3);
-        assert!(matches!(res3, Err(FlagPolicyError::SecurityGateWeakened { .. })));
+        assert!(matches!(
+            res3,
+            Err(FlagPolicyError::SecurityGateWeakened { .. })
+        ));
     }
 }

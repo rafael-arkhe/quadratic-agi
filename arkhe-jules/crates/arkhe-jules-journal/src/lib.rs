@@ -13,8 +13,13 @@ pub enum Status {
 #[derive(Debug, Clone)]
 pub enum AdmissionResult {
     New,
-    RetryIdempotent { operation_id: ContentHash, parameters_digest: ContentHash },
-    Conflict { operation_id: ContentHash },
+    RetryIdempotent {
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+    },
+    Conflict {
+        operation_id: ContentHash,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +43,11 @@ pub struct InMemoryJournal {
 }
 
 impl InMemoryJournal {
-    pub fn new() -> Self { Self { inner: Mutex::new(HashMap::new()) } }
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
 
     pub fn admit_operation(
         &self,
@@ -48,17 +57,23 @@ impl InMemoryJournal {
         let mut g = self.inner.lock().unwrap();
         match g.get_mut(&operation_id) {
             None => {
-                g.insert(operation_id, Entry {
-                    parameters_digest,
-                    status: Status::Pending,
-                    conflicted: false,
-                    response: None,
-                });
+                g.insert(
+                    operation_id,
+                    Entry {
+                        parameters_digest,
+                        status: Status::Pending,
+                        conflicted: false,
+                        response: None,
+                    },
+                );
                 AdmissionResult::New
             }
             Some(e) if e.conflicted => AdmissionResult::Conflict { operation_id },
             Some(e) if e.parameters_digest == parameters_digest => {
-                AdmissionResult::RetryIdempotent { operation_id, parameters_digest }
+                AdmissionResult::RetryIdempotent {
+                    operation_id,
+                    parameters_digest,
+                }
             }
             Some(e) => {
                 e.conflicted = true;
@@ -68,20 +83,32 @@ impl InMemoryJournal {
     }
 
     pub fn get_entry(&self, operation_id: &ContentHash) -> Option<JournalEntry> {
-        self.inner.lock().unwrap().get(operation_id).map(|e| JournalEntry {
-            operation_id: *operation_id,
-            parameters_digest: e.parameters_digest,
-            status: e.status,
-            conflicted: e.conflicted,
-        })
+        self.inner
+            .lock()
+            .unwrap()
+            .get(operation_id)
+            .map(|e| JournalEntry {
+                operation_id: *operation_id,
+                parameters_digest: e.parameters_digest,
+                status: e.status,
+                conflicted: e.conflicted,
+            })
     }
 
     pub fn get_status(&self, operation_id: &ContentHash) -> Option<Status> {
-        self.inner.lock().unwrap().get(operation_id).map(|e| e.status)
+        self.inner
+            .lock()
+            .unwrap()
+            .get(operation_id)
+            .map(|e| e.status)
     }
 
     pub fn get_response(&self, operation_id: &ContentHash) -> Option<Vec<u8>> {
-        self.inner.lock().unwrap().get(operation_id).and_then(|e| e.response.clone())
+        self.inner
+            .lock()
+            .unwrap()
+            .get(operation_id)
+            .and_then(|e| e.response.clone())
     }
 
     pub fn mark_completed(&self, operation_id: ContentHash, response: Vec<u8>) {
@@ -101,5 +128,7 @@ impl InMemoryJournal {
 }
 
 impl Default for InMemoryJournal {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }

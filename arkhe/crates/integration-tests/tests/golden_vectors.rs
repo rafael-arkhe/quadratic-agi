@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use arkhe_core::contracts::{to_vec_canonical, ContentHash};
+use arkhe_mmr::{verify_inclusion_proof, InclusionProof, PROFILE_ID};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -193,6 +194,27 @@ impl ArkheVerifier for NativeVerifier {
         (hex::encode(root), proof_hashes, proof_directions)
     }
 
+    fn verify_mmr_proof(
+        &self,
+        leaf_hex: &str,
+        leaf_index: usize,
+        total_leaves: usize,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool {
+        let leaf = decode_hex_32(leaf_hex);
+        let root = decode_hex_32(expected_root_hex);
+        let proof = InclusionProof {
+            profile: PROFILE_ID.to_string(),
+            leaf_index: leaf_index as u64,
+            total_leaves: total_leaves as u64,
+            hashes: hashes.iter().map(|h| decode_hex_32(h)).collect(),
+            directions: directions.to_vec(),
+        };
+        verify_inclusion_proof(&leaf, &proof, &root)
+    }
+
     fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
         const REQUIRED_FIELDS: [&str; 4] =
             ["claim_generator_info", "instanceID", "signature", "alg"];
@@ -235,6 +257,7 @@ fn run_golden_vectors() {
     );
 
     let native = NativeVerifier::new();
+    let mut mmr_vectors_checked = 0usize;
 
     for v in &vectors.vectors {
         match v.component.as_str() {
@@ -304,6 +327,19 @@ fn run_golden_vectors() {
                     "MMR proof directions failed on {}",
                     v.id
                 );
+                assert!(
+                    native.verify_mmr_proof(
+                        &leaves[index],
+                        index,
+                        leaves.len(),
+                        &native_hashes,
+                        &native_dirs,
+                        expected_root,
+                    ),
+                    "Native MMR proof verification failed on {}",
+                    v.id
+                );
+                mmr_vectors_checked += 1;
             }
             "C2PA Manifest Parsing" => {
                 let expected = v.expected_output["canonical_cbor_hex"]

@@ -16,7 +16,11 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "arkhe-jules", version, about = "Arkhe kernel applied to Jules sessions")]
+#[command(
+    name = "arkhe-jules",
+    version,
+    about = "Arkhe kernel applied to Jules sessions"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -60,7 +64,11 @@ pub fn approval_evidence_hash(
 ) -> ContentHash {
     ContentHash::domain(
         "ARKHE/JULES/APPROVAL/v1",
-        &[operation_id.as_bytes(), parameters_digest.as_bytes(), policy_digest.as_bytes()],
+        &[
+            operation_id.as_bytes(),
+            parameters_digest.as_bytes(),
+            policy_digest.as_bytes(),
+        ],
     )
 }
 
@@ -272,7 +280,9 @@ async fn main() -> Result<()> {
                 .update_time
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt: chrono::DateTime<chrono::FixedOffset>| Timestamp::from_secs(dt.timestamp()))
+                .map(|dt: chrono::DateTime<chrono::FixedOffset>| {
+                    Timestamp::from_secs(dt.timestamp())
+                })
                 .unwrap_or_else(Timestamp::now);
 
             let record = JulesWorkerRecord::from_session(
@@ -399,7 +409,9 @@ mod tests {
         let approval_hash = approval_evidence_hash(&op_id, &params_digest, &policy_digest);
         assert_eq!(
             gate.authorize_dispatch(&intent),
-            GateDecision::Reject(ContainmentRejection::MissingEvidence { hash: approval_hash })
+            GateDecision::Reject(ContainmentRejection::MissingEvidence {
+                hash: approval_hash
+            })
         );
 
         // With signed pre-dispatch approval, gate issues a sealed DispatchPermit.
@@ -439,7 +451,9 @@ mod tests {
             op_id,
         )
         .unwrap();
-        let wer = record.as_worker_execution_record(op_id, &tests, &worker_key).unwrap();
+        let wer = record
+            .as_worker_execution_record(op_id, &tests, &worker_key)
+            .unwrap();
         store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
 
         assert!(matches!(

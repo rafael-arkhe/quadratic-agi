@@ -250,7 +250,8 @@ fn end_to_end_two_phase_authorization_succeeds() {
     assert_eq!(permit.evidence_refs(), &[fx.approval_hash]);
 
     let wer = fx.make_signed_wer();
-    fx.store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
 
     let decision = gate.verify_execution(&fx.intent, &permit, Some(&wer));
     assert_eq!(
@@ -327,7 +328,9 @@ fn rejects_policy_digest_mismatch_and_policy_error() {
 
     let err_gate = ContainmentGate {
         policy_digest: fx.policy_digest,
-        policy: Box::new(ErrorPolicy { digest: fx.policy_digest }),
+        policy: Box::new(ErrorPolicy {
+            digest: fx.policy_digest,
+        }),
         evidence: fx.store.clone(),
         journal: fx.journal.clone(),
         keys: fx.keys.clone(),
@@ -484,7 +487,9 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
     let not_stored = fx.make_signed_wer();
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&not_stored)),
-        GateDecision::Reject(ContainmentRejection::MissingEvidence { hash: not_stored.record_hash })
+        GateDecision::Reject(ContainmentRejection::MissingEvidence {
+            hash: not_stored.record_hash
+        })
     );
 
     // Unsupported evidence kind in store
@@ -507,7 +512,10 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
     // Missing signature
     let mut unsigned = fx.make_signed_wer();
     unsigned.signature = None;
-    fx.store.insert(unsigned.record_hash, Evidence::WorkerExecution(unsigned.clone()));
+    fx.store.insert(
+        unsigned.record_hash,
+        Evidence::WorkerExecution(unsigned.clone()),
+    );
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&unsigned)),
         GateDecision::Reject(ContainmentRejection::MissingSignature)
@@ -516,7 +524,10 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
     // Invalid signature bytes
     let mut bad_sig = fx.make_signed_wer();
     bad_sig.signature = Some(vec![0xAA; 64]);
-    fx.store.insert(bad_sig.record_hash, Evidence::WorkerExecution(bad_sig.clone()));
+    fx.store.insert(
+        bad_sig.record_hash,
+        Evidence::WorkerExecution(bad_sig.clone()),
+    );
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&bad_sig)),
         GateDecision::Reject(ContainmentRejection::InvalidSignature {
@@ -540,8 +551,16 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
     .finalized()
     .unwrap();
     let rogue_key = SigningKey::from_bytes(&[99u8; 32]);
-    untrusted.signature = Some(rogue_key.sign(untrusted.record_hash.as_bytes()).to_bytes().to_vec());
-    fx.store.insert(untrusted.record_hash, Evidence::WorkerExecution(untrusted.clone()));
+    untrusted.signature = Some(
+        rogue_key
+            .sign(untrusted.record_hash.as_bytes())
+            .to_bytes()
+            .to_vec(),
+    );
+    fx.store.insert(
+        untrusted.record_hash,
+        Evidence::WorkerExecution(untrusted.clone()),
+    );
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&untrusted)),
         GateDecision::Reject(ContainmentRejection::UntrustedSigner {
@@ -564,9 +583,16 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
     }
     .finalized()
     .unwrap();
-    failed_check.signature =
-        Some(fx.worker_key.sign(failed_check.record_hash.as_bytes()).to_bytes().to_vec());
-    fx.store.insert(failed_check.record_hash, Evidence::WorkerExecution(failed_check.clone()));
+    failed_check.signature = Some(
+        fx.worker_key
+            .sign(failed_check.record_hash.as_bytes())
+            .to_bytes()
+            .to_vec(),
+    );
+    fx.store.insert(
+        failed_check.record_hash,
+        Evidence::WorkerExecution(failed_check.clone()),
+    );
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&failed_check)),
         GateDecision::Reject(ContainmentRejection::SelfCheckFailed)
@@ -587,9 +613,16 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
     }
     .finalized()
     .unwrap();
-    unbound.signature =
-        Some(fx.worker_key.sign(unbound.record_hash.as_bytes()).to_bytes().to_vec());
-    fx.store.insert(unbound.record_hash, Evidence::WorkerExecution(unbound.clone()));
+    unbound.signature = Some(
+        fx.worker_key
+            .sign(unbound.record_hash.as_bytes())
+            .to_bytes()
+            .to_vec(),
+    );
+    fx.store.insert(
+        unbound.record_hash,
+        Evidence::WorkerExecution(unbound.clone()),
+    );
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&unbound)),
         GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
@@ -610,9 +643,16 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
     }
     .finalized()
     .unwrap();
-    wrong_op.signature =
-        Some(fx.worker_key.sign(wrong_op.record_hash.as_bytes()).to_bytes().to_vec());
-    fx.store.insert(wrong_op.record_hash, Evidence::WorkerExecution(wrong_op.clone()));
+    wrong_op.signature = Some(
+        fx.worker_key
+            .sign(wrong_op.record_hash.as_bytes())
+            .to_bytes()
+            .to_vec(),
+    );
+    fx.store.insert(
+        wrong_op.record_hash,
+        Evidence::WorkerExecution(wrong_op.clone()),
+    );
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&wrong_op)),
         GateDecision::Reject(ContainmentRejection::OperationNotAllowed {
@@ -625,7 +665,8 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
 fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() {
     let mut fx = Fixture::new();
     let other_mod_key = SigningKey::from_bytes(&[42u8; 32]);
-    fx.keys.register("other-module", other_mod_key.verifying_key());
+    fx.keys
+        .register("other-module", other_mod_key.verifying_key());
 
     let gate = fx.standard_gate();
     let permit = fx.issue_permit(&gate);
@@ -645,9 +686,16 @@ fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() 
     }
     .finalized()
     .unwrap();
-    other_mod_wer.signature =
-        Some(other_mod_key.sign(other_mod_wer.record_hash.as_bytes()).to_bytes().to_vec());
-    fx.store.insert(other_mod_wer.record_hash, Evidence::WorkerExecution(other_mod_wer.clone()));
+    other_mod_wer.signature = Some(
+        other_mod_key
+            .sign(other_mod_wer.record_hash.as_bytes())
+            .to_bytes()
+            .to_vec(),
+    );
+    fx.store.insert(
+        other_mod_wer.record_hash,
+        Evidence::WorkerExecution(other_mod_wer.clone()),
+    );
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&other_mod_wer)),
         GateDecision::Reject(ContainmentRejection::ModuleNotAllowed {
@@ -709,7 +757,8 @@ fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() 
         journal: fx.journal.clone(),
         keys: fx.keys.clone(),
     };
-    fx.store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
     assert_eq!(
         analysis_gate.verify_execution(&fx.intent, &permit, Some(&wer)),
         GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
@@ -747,7 +796,9 @@ fn verifies_and_rejects_verification_evidence_paths() {
     // Missing verification
     assert_eq!(
         gate.authorize_dispatch(&fx.intent),
-        GateDecision::Reject(ContainmentRejection::MissingEvidence { hash: fx.verification_hash })
+        GateDecision::Reject(ContainmentRejection::MissingEvidence {
+            hash: fx.verification_hash
+        })
     );
 
     // Record hash mismatch
@@ -795,7 +846,11 @@ fn verifies_and_rejects_verification_evidence_paths() {
             operation_id: op_id,
             verified: false,
             signer_key_id: VERIFIER_1.into(),
-            signature: fx.verifier_key.sign(false_payload.as_bytes()).to_bytes().to_vec(),
+            signature: fx
+                .verifier_key
+                .sign(false_payload.as_bytes())
+                .to_bytes()
+                .to_vec(),
         },
     );
     assert_eq!(
@@ -832,12 +887,17 @@ fn verifies_and_rejects_verification_evidence_paths() {
     );
     assert_eq!(
         gate.authorize_dispatch(&fx.intent),
-        GateDecision::Reject(ContainmentRejection::InvalidSignature { key_id: VERIFIER_1.into() })
+        GateDecision::Reject(ContainmentRejection::InvalidSignature {
+            key_id: VERIFIER_1.into()
+        })
     );
 
     // Valid signed verification succeeds
     fx.insert_valid_verification();
-    assert!(matches!(gate.authorize_dispatch(&fx.intent), GateDecision::Permit(_)));
+    assert!(matches!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Permit(_)
+    ));
 }
 
 #[test]
@@ -906,15 +966,25 @@ fn verifies_and_rejects_approval_evidence_paths() {
 
     // Duplicate signer cannot satisfy min_signers = 2
     let payload = approval_signing_payload(&fx.approval_hash, &op_id);
-    let sig1 = fx.approver1_key.sign(payload.as_bytes()).to_bytes().to_vec();
+    let sig1 = fx
+        .approver1_key
+        .sign(payload.as_bytes())
+        .to_bytes()
+        .to_vec();
     fx.store.insert(
         fx.approval_hash,
         Evidence::Approval {
             record_hash: fx.approval_hash,
             operation_id: op_id,
             approvals: vec![
-                SignerAttestation { key_id: APPROVER_1.into(), signature: sig1.clone() },
-                SignerAttestation { key_id: APPROVER_1.into(), signature: sig1.clone() },
+                SignerAttestation {
+                    key_id: APPROVER_1.into(),
+                    signature: sig1.clone(),
+                },
+                SignerAttestation {
+                    key_id: APPROVER_1.into(),
+                    signature: sig1.clone(),
+                },
             ],
         },
     );
@@ -927,17 +997,30 @@ fn verifies_and_rejects_approval_evidence_paths() {
     );
 
     // Two distinct trusted signers succeed
-    let sig2 = fx.approver2_key.sign(payload.as_bytes()).to_bytes().to_vec();
+    let sig2 = fx
+        .approver2_key
+        .sign(payload.as_bytes())
+        .to_bytes()
+        .to_vec();
     fx.store.insert(
         fx.approval_hash,
         Evidence::Approval {
             record_hash: fx.approval_hash,
             operation_id: op_id,
             approvals: vec![
-                SignerAttestation { key_id: APPROVER_1.into(), signature: sig1 },
-                SignerAttestation { key_id: APPROVER_2.into(), signature: sig2 },
+                SignerAttestation {
+                    key_id: APPROVER_1.into(),
+                    signature: sig1,
+                },
+                SignerAttestation {
+                    key_id: APPROVER_2.into(),
+                    signature: sig2,
+                },
             ],
         },
     );
-    assert!(matches!(gate.authorize_dispatch(&fx.intent), GateDecision::Permit(_)));
+    assert!(matches!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Permit(_)
+    ));
 }

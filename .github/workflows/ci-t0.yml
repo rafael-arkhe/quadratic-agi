@@ -1,0 +1,22 @@
+name: CI T0 Integrity
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "arkhe-t0/**"
+      - ".github/workflows/ci-t0.yml"
+  pull_request:
+    paths:
+      - "arkhe-t0/**"
+      - ".github/workflows/ci-t0.yml"
+
+jobs:
+  verify-t0:
+    name: Verify T0 Artifact Hashes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify T0.json SHA-256 hashes
+        run: bash arkhe-t0/verify_t0.sh

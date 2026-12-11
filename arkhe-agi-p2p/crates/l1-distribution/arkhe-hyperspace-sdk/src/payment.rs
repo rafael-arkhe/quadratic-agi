@@ -14,7 +14,8 @@ pub struct PaymentChannel {
 
 impl PaymentChannel {
     pub fn new(sender: String, recipient: String, deposit: u64) -> Self {
-        let channel_id = arkhe_core::hash_blake3(format!("{}:{}:{}", sender, recipient, deposit).as_bytes());
+        let channel_id =
+            arkhe_core::hash_blake3(format!("{}:{}:{}", sender, recipient, deposit).as_bytes());
         Self {
             channel_id,
             sender,

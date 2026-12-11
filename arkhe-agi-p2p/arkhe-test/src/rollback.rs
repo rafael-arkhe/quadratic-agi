@@ -56,10 +56,14 @@ impl RollbackSimulator {
 
         // Invariant check: Evidence must be intact
         if current_state.mmr.len() < initial_mmr_len {
-            return Err(RollbackError::MmrCorrupted("MMR leaves truncated during rollback".into()));
+            return Err(RollbackError::MmrCorrupted(
+                "MMR leaves truncated during rollback".into(),
+            ));
         }
         if current_state.mmr.compute_bagged_peak() != initial_peak {
-            return Err(RollbackError::MmrCorrupted("MMR bagged peak changed during rollback".into()));
+            return Err(RollbackError::MmrCorrupted(
+                "MMR bagged peak changed during rollback".into(),
+            ));
         }
         if current_state.receipts.len() != initial_receipts_count {
             return Err(RollbackError::ReceiptsCorrupted);
@@ -106,14 +110,7 @@ mod tests {
         state.mmr.append_leaf(l3);
 
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let receipt = signer.issue_receipt(
-            "sess-1",
-            1,
-            "weights-v2",
-            l1,
-            l2,
-            l3,
-        );
+        let receipt = signer.issue_receipt("sess-1", 1, "weights-v2", l1, l2, l3);
         state.receipts.push(receipt);
 
         let checkpoint = SealedCheckpoint::create_and_seal(

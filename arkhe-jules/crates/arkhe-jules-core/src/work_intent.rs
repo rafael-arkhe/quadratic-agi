@@ -29,7 +29,7 @@ pub struct WorkIntent {
     pub requested_by: Did,
     pub intent_type: WorkIntentType,
     pub target: ContentHash,
-    pub parameters: Vec<u8>,          // canonical parameters (DO NOT enter OperationId)
+    pub parameters: Vec<u8>, // canonical parameters (DO NOT enter OperationId)
     pub context: Vec<ContextEntry>,
     pub request_identity: RequestIdentity,
     pub created_at: Timestamp,
@@ -41,7 +41,11 @@ impl WorkIntent {
         let type_bytes = serde_json::to_vec(&self.intent_type).expect("serialize type");
         ContentHash::domain(
             "ARKHE/JULES/OPERATION/v1",
-            &[&type_bytes, self.target.as_bytes(), self.request_identity.0.as_bytes()],
+            &[
+                &type_bytes,
+                self.target.as_bytes(),
+                self.request_identity.0.as_bytes(),
+            ],
         )
     }
 

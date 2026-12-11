@@ -47,9 +47,8 @@ impl JournalStore for InMemoryJournal {
                 let status = match entry.status {
                     JournalEntryStatus::Pending => JournalStatus::New,
                     JournalEntryStatus::Completed => JournalStatus::RetryIdempotent,
-                    JournalEntryStatus::Failed | JournalEntryStatus::ManualReconciliationRequired => {
-                        JournalStatus::Failed
-                    }
+                    JournalEntryStatus::Failed
+                    | JournalEntryStatus::ManualReconciliationRequired => JournalStatus::Failed,
                 };
                 JournalLookup::Admitted {
                     operation_id: entry.operation_id,
@@ -92,7 +91,10 @@ impl DispatchPermit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
     Permit(DispatchPermit),
-    Allow { evidence_refs: Vec<ContentHash>, policy_digest: ContentHash },
+    Allow {
+        evidence_refs: Vec<ContentHash>,
+        policy_digest: ContentHash,
+    },
     Reject(ContainmentRejection),
 }
 
@@ -101,19 +103,30 @@ pub enum ContainmentRejection {
     #[error("policy evaluation failed: {0}")]
     Policy(String),
     #[error("policy digest mismatch: expected {expected}, found {found}")]
-    PolicyDigestMismatch { expected: ContentHash, found: ContentHash },
+    PolicyDigestMismatch {
+        expected: ContentHash,
+        found: ContentHash,
+    },
     #[error("policy returned empty required evidence — failing closed")]
     EmptyRequiredEvidence,
     #[error("no WorkerExecutionRecord provided")]
     MissingWorkerExecutionRecord,
     #[error("evidence hash mismatch: required {required}, found {found}")]
-    EvidenceHashMismatch { required: ContentHash, found: ContentHash },
+    EvidenceHashMismatch {
+        required: ContentHash,
+        found: ContentHash,
+    },
     #[error("record hash invalid: declared {declared}, computed {computed}")]
-    RecordHashInvalid { declared: ContentHash, computed: ContentHash },
+    RecordHashInvalid {
+        declared: ContentHash,
+        computed: ContentHash,
+    },
     #[error("module '{module}' not in allowed set")]
     ModuleNotAllowed { module: String },
     #[error("operation {operation:?} not in allowed set")]
-    OperationNotAllowed { operation: arkhe_jules_core::CognitiveOperation },
+    OperationNotAllowed {
+        operation: arkhe_jules_core::CognitiveOperation,
+    },
     #[error("evidence {hash} not found in store")]
     MissingEvidence { hash: ContentHash },
     #[error("unsupported evidence kind — failing closed")]
@@ -220,7 +233,10 @@ impl ContainmentGate {
         let mut evidence_refs = permit.pre_dispatch_evidence_refs.clone();
         evidence_refs.extend(post_refs);
 
-        GateDecision::Allow { evidence_refs, policy_digest: self.policy_digest }
+        GateDecision::Allow {
+            evidence_refs,
+            policy_digest: self.policy_digest,
+        }
     }
 
     fn verify_journal(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection> {
@@ -228,10 +244,16 @@ impl ContainmentGate {
         match self.journal.lookup(&op_id) {
             JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
             JournalLookup::Conflict => Err(ContainmentRejection::JournalConflict),
-            JournalLookup::Admitted { operation_id, parameters_digest, status } => {
+            JournalLookup::Admitted {
+                operation_id,
+                parameters_digest,
+                status,
+            } => {
                 match status {
                     JournalStatus::Conflict => return Err(ContainmentRejection::JournalConflict),
-                    JournalStatus::Failed => return Err(ContainmentRejection::JournalStatusInvalid),
+                    JournalStatus::Failed => {
+                        return Err(ContainmentRejection::JournalStatusInvalid)
+                    }
                     JournalStatus::New | JournalStatus::RetryIdempotent => {}
                 }
                 if operation_id != op_id {
@@ -279,12 +301,12 @@ impl ContainmentGate {
                 } => {
                     let r = record.ok_or(ContainmentRejection::MissingWorkerExecutionRecord)?;
 
-                    let computed = r.compute_hash().map_err(|_| {
-                        ContainmentRejection::RecordHashInvalid {
-                            declared: r.record_hash,
-                            computed: ContentHash::ZERO,
-                        }
-                    })?;
+                    let computed =
+                        r.compute_hash()
+                            .map_err(|_| ContainmentRejection::RecordHashInvalid {
+                                declared: r.record_hash,
+                                computed: ContentHash::ZERO,
+                            })?;
                     if computed != r.record_hash {
                         return Err(ContainmentRejection::RecordHashInvalid {
                             declared: r.record_hash,
@@ -385,20 +407,28 @@ impl ContainmentGate {
                             "evidence_hash required for Verification".into(),
                         )
                     })?;
-                    let (record_hash, operation_id, verified, signer_key_id, signature) =
-                        match self.evidence.get(&req_hash) {
-                            Some(Evidence::Verification {
-                                record_hash,
-                                operation_id,
-                                verified,
-                                signer_key_id,
-                                signature,
-                            }) => (record_hash, operation_id, verified, signer_key_id, signature),
-                            Some(_) => return Err(ContainmentRejection::UnsupportedEvidenceKind),
-                            None => {
-                                return Err(ContainmentRejection::MissingEvidence { hash: req_hash })
-                            }
-                        };
+                    let (record_hash, operation_id, verified, signer_key_id, signature) = match self
+                        .evidence
+                        .get(&req_hash)
+                    {
+                        Some(Evidence::Verification {
+                            record_hash,
+                            operation_id,
+                            verified,
+                            signer_key_id,
+                            signature,
+                        }) => (
+                            record_hash,
+                            operation_id,
+                            verified,
+                            signer_key_id,
+                            signature,
+                        ),
+                        Some(_) => return Err(ContainmentRejection::UnsupportedEvidenceKind),
+                        None => {
+                            return Err(ContainmentRejection::MissingEvidence { hash: req_hash })
+                        }
+                    };
 
                     if record_hash != req_hash {
                         return Err(ContainmentRejection::EvidenceHashMismatch {
@@ -415,7 +445,8 @@ impl ContainmentGate {
 
                     let payload =
                         verification_signing_payload(&record_hash, &operation_id, verified);
-                    self.keys.verify_strict(&signer_key_id, payload.as_bytes(), &signature)?;
+                    self.keys
+                        .verify_strict(&signer_key_id, payload.as_bytes(), &signature)?;
 
                     evidence_refs.push(req_hash);
                 }
@@ -430,9 +461,11 @@ impl ContainmentGate {
                     })?;
                     let (record_hash, operation_id, approvals) = match self.evidence.get(&req_hash)
                     {
-                        Some(Evidence::Approval { record_hash, operation_id, approvals }) => {
-                            (record_hash, operation_id, approvals)
-                        }
+                        Some(Evidence::Approval {
+                            record_hash,
+                            operation_id,
+                            approvals,
+                        }) => (record_hash, operation_id, approvals),
                         Some(_) => return Err(ContainmentRejection::UnsupportedEvidenceKind),
                         None => {
                             return Err(ContainmentRejection::MissingEvidence { hash: req_hash })
@@ -455,11 +488,8 @@ impl ContainmentGate {
                     let payload = approval_signing_payload(&record_hash, &operation_id);
                     let mut verified_signers = HashSet::new();
                     for att in &approvals {
-                        self.keys.verify_strict(
-                            &att.key_id,
-                            payload.as_bytes(),
-                            &att.signature,
-                        )?;
+                        self.keys
+                            .verify_strict(&att.key_id, payload.as_bytes(), &att.signature)?;
                         verified_signers.insert(att.key_id.as_str());
                     }
 
