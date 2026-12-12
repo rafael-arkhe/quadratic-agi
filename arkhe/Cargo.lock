@@ -94,6 +94,7 @@ dependencies = [
  "blake3",
  "fips204",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
