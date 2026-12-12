@@ -1,0 +1,31 @@
+name: Workflow Lint
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/workflow-lint-baseline.json"
+  push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
+    paths:
+      - ".github/workflows/**"
+      - ".github/workflow-lint-baseline.json"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-lint:
+    name: Validate GitHub Actions Workflows
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml@29817cd3688f3eef9da9d80f0a6ee8a71ca75b2c
+    with:
+      tools_ref: 29817cd3688f3eef9da9d80f0a6ee8a71ca75b2c
+      baseline_path: .github/workflow-lint-baseline.json
+      artifact_name: workflow-lint-report-quadratic-agi

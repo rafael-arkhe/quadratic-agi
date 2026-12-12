@@ -79,11 +79,7 @@ impl Verifier for AllowAllVerifier {
         "allow-all"
     }
     fn covered_invariants(&self) -> &[ArkheInvariant] {
-        &[
-            ArkheInvariant::InvArkhe01,
-            ArkheInvariant::InvArkhe02,
-            ArkheInvariant::InvArkhe03,
-        ]
+        &ArkheInvariant::ALL
     }
     fn verify(&self, _: &Action) -> VerificationOutcome {
         VerificationOutcome::Pass

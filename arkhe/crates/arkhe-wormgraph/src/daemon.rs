@@ -343,6 +343,7 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
     }
 }
 
+#[allow(clippy::len_without_is_empty)]
 pub trait EvidentialLogClient: Send + Sync {
     fn append(
         &self,
@@ -350,6 +351,9 @@ pub trait EvidentialLogClient: Send + Sync {
         timestamp: u64,
     ) -> Result<EvidentialReceipt, EvidentialError>;
     fn len(&self) -> Result<usize, EvidentialError>;
+    fn is_empty(&self) -> Result<bool, EvidentialError> {
+        Ok(self.len()? == 0)
+    }
     fn all_records(&self) -> Result<Vec<EvidentialRecord>, EvidentialError>;
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError>;
     fn consistency_proof(
@@ -744,7 +748,7 @@ impl IsolatedEvidentialDaemon {
                     signature_hex: hex::encode(sig),
                 };
 
-                let should_anchor = tree_size % state.anchor_every == 0;
+                let should_anchor = tree_size.is_multiple_of(state.anchor_every);
                 if should_anchor {
                     if let Err(e) = self.anchor.anchor_checkpoint(&checkpoint) {
                         state.mmr.pop();

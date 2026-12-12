@@ -5,6 +5,8 @@ on:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
       - "tools/cross_verification/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
+      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   push:
@@ -12,14 +14,17 @@ on:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
       - "tools/cross_verification/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
+      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
-  pull_request:
-    paths:
-      - "tools/cross_verification/**"
+
+permissions:
+  contents: read
+
 jobs:
   cross:
     runs-on: ubuntu-latest
@@ -29,4 +34,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
       - run: uv run --frozen pytest tools/cross_verification/tests/ -v

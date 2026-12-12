@@ -24,7 +24,7 @@ pub use daemon::{
     IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, PeerCredPolicy,
     SignedCheckpoint, UnixEvidentialClient, ARKHE_EVIDENTIAL_SOCKET_ENV, GENESIS_HASH,
 };
-pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof};
+pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {
@@ -244,9 +244,19 @@ mod tests {
                 &proof
             ));
 
-            let mut bad_root = final_root;
-            bad_root[0] ^= 0xFF;
-            assert!(!WormGraph::verify_consistency(&old_root, &bad_root, &proof));
+            if old_size == 0 {
+                let mut bad_old_root = old_root;
+                bad_old_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency(
+                    &bad_old_root,
+                    &final_root,
+                    &proof
+                ));
+            } else {
+                let mut bad_root = final_root;
+                bad_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency(&old_root, &bad_root, &proof));
+            }
         }
     }
 }
