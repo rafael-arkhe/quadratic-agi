@@ -20,3 +20,27 @@ python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Verificação Local do Arkhe AGI P2P (`.github/workflows/p2p-ci.yml`)
+
+Os jobs `rust-check` e `ts-check` em `.github/workflows/p2p-ci.yml` executam em modo estrito (*fail-closed*) dentro do diretório `arkhe-agi-p2p/`.
+
+### Workspace Rust (`rust-check`)
+
+```bash
+cd arkhe-agi-p2p
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace
+cargo test --workspace
+```
+
+### Workspace TypeScript (`ts-check`)
+
+```bash
+cd arkhe-agi-p2p
+pnpm install --no-frozen-lockfile
+pnpm run lint
+pnpm run build
+pnpm run test
+```

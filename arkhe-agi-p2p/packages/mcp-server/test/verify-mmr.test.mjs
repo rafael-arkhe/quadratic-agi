@@ -36,8 +36,8 @@ function flipFirstByteHex(hex) {
   return firstByte + hex.slice(2);
 }
 
-test("WASM verifier passes all 5 golden MMR vectors (MMR-001 through MMR-007)", async () => {
-  assert.equal(mmrVectors.length, 5);
+test("WASM verifier passes all 7 golden MMR vectors (MMR-001 through MMR-008)", async () => {
+  assert.equal(mmrVectors.length, 7);
 
   for (const v of mmrVectors) {
     const leaves = v.input.leaves;
