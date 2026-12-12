@@ -160,6 +160,7 @@ impl ArkheVerifier for NativeVerifier {
         let proof = wg
             .generate_consistency_proof(old_size)
             .expect("valid consistency range");
+        assert_eq!(proof.profile, PROFILE_ID);
         (
             hex::encode(old_root),
             hex::encode(new_root),
@@ -401,14 +402,15 @@ fn json_str_array(val: &serde_json::Value) -> Vec<String> {
 #[test]
 fn run_golden_vectors_native_and_wasm() {
     let vectors = load_golden_vectors();
-    assert!(
-        !vectors.vectors.is_empty(),
-        "golden_vectors.json must contain at least one vector"
+    assert_eq!(
+        vectors.vectors.len(),
+        22,
+        "golden_vectors.json must contain all 22 normative vectors"
     );
 
     let native = NativeVerifier::new();
     let wasm = WasmVerifier::new();
-    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("native", &native), ("wasm", &wasm)];
+    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("Native", &native), ("WASM", &wasm)];
 
     let mut mmr_empty_checked = 0usize;
     let mut mmr_inclusion_checked = 0usize;
@@ -472,6 +474,10 @@ fn run_golden_vectors_native_and_wasm() {
                 let expected_hashes = json_str_array(&v.expected_output["inclusion_proof_hashes"]);
                 let expected_dirs =
                     json_str_array(&v.expected_output["inclusion_proof_directions"]);
+                let mut tampered_leaf =
+                    decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
+                tampered_leaf[0] ^= 0x01;
+                let tampered_leaf_hex = hex::encode(tampered_leaf);
 
                 for (name, verifier) in verifiers {
                     let (actual_root, actual_hashes, actual_dirs) =
@@ -502,6 +508,20 @@ fn run_golden_vectors_native_and_wasm() {
                             &actual_root,
                         ),
                         "{name} MMR proof verification failed on {}",
+                        v.id
+                    );
+                    // Negative check: mutated leaf must fail closed.
+                    assert!(
+                        !verifier.verify_mmr_proof(
+                            profile,
+                            &tampered_leaf_hex,
+                            index as u64,
+                            leaves.len() as u64,
+                            &actual_hashes,
+                            &actual_dirs,
+                            &actual_root,
+                        ),
+                        "{name} verifier accepted tampered leaf on {}",
                         v.id
                     );
                 }
@@ -612,6 +632,8 @@ fn run_golden_vectors_native_and_wasm() {
                     } else {
                         assert_eq!(result, expected, "{name} C2PA failed on {}", v.id);
                         let claim_bytes = hex::decode(&result).unwrap();
+                        arkhe_core::canonical::decode(&claim_bytes)
+                            .expect("C2PA canonical CBOR must decode under AKG-CBOR-v1");
                         assert_eq!(
                             verifier.blake3_hash(&claim_bytes),
                             expected_hash,
