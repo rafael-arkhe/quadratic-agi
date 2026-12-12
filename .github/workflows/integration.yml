@@ -20,6 +20,10 @@ on:
   pull_request:
     paths:
       - "tools/cross_verification/**"
+
+permissions:
+  contents: read
+
 jobs:
   cross:
     runs-on: ubuntu-latest
