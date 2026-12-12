@@ -6,7 +6,12 @@ edition = "2021"
 [dependencies]
 arkhe-jules-core = { workspace = true }
 arkhe-jules-client = { workspace = true }
+async-trait = { workspace = true }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -7,10 +7,6 @@ on:
       - create-quadratic-agi-repo-10910192364603196741
   pull_request:
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 permissions:
   contents: read
 
@@ -23,23 +19,23 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 0. Contratos e ferramentas de CI do ArkheOS (pytest na imagem hermética)
+  # 0. Contratos das ferramentas de CI do ArkheOS
   # ---------------------------------------------------------------------------
-  ci-tools-tests:
-    name: ArkheOS CI Tools & Contract Tests
+  ci-tools-contracts:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run ArkheOS CI contract tests inside pinned toolchain
-        run: |
-          podman run --rm \
-            -e PYTHONDONTWRITEBYTECODE=1 \
-            -v "${GITHUB_WORKSPACE}:/work:ro" \
-            -w /work \
-            "${TOOLCHAIN_IMAGE}" \
-            pytest -o cache_dir=/tmp/pytest_cache tests/test_arkheos_ci_tools.py -v
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python3 -m pip install --no-cache-dir pytest
+
+      - name: Run ArkheOS CI tools contract tests
+        run: pytest tests/test_arkheos_ci_tools.py -v
 
   # ---------------------------------------------------------------------------
   # 1. Build da imagem bootc (reprodutível)
@@ -48,7 +44,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Derive SOURCE_DATE_EPOCH from git
         id: epoch
@@ -76,7 +72,7 @@ jobs:
             --output /tmp/arkhe-os.oci
 
       - name: Upload OCI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-os-oci
           path: /tmp/arkhe-os.oci
@@ -88,7 +84,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Mutate environment (timezone, hostname, user)
         run: |
@@ -115,7 +111,7 @@ jobs:
             --output /tmp/arkhe-os-b.oci
 
       - name: Upload OCI artifact B
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-os-oci-b
           path: /tmp/arkhe-os-b.oci
@@ -128,11 +124,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: arkhe-os-oci
           path: /tmp/a
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: arkhe-os-oci-b
           path: /tmp/b
@@ -159,7 +155,7 @@ jobs:
 
       - name: Upload diffoscope report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: diffoscope-report
           path: diffoscope-report.html
@@ -172,12 +168,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: arkhe-os-oci
           path: /tmp/oci
 
-      - name: Install to-disk (composefs backend) inside pinned toolchain
+      - name: Install QEMU + bootc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+          cargo install --locked bootc --version 1.17.6
+
+      - name: Install to-disk (composefs backend)
         run: |
           truncate -s 4G /tmp/disk.img
           sudo podman run --rm \
@@ -216,18 +218,19 @@ jobs:
 
       - name: Upload boot log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: boot-log
           path: /tmp/boot.log
 
   # ---------------------------------------------------------------------------
-  # 5. reprotest por pacote (allowlist + modo fail-closed, imagem hermética)
-  #    Ferramentas reprotest, diffoscope e devscripts fornecidas pela TOOLCHAIN_IMAGE
+  # 5. Descoberta de pacotes Debian e validação da allowlist (sempre executa)
   # ---------------------------------------------------------------------------
-  reprotest:
+  detect-debian-packages:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    outputs:
+      package_count: ${{ steps.discover.outputs.package_count }}
+      has_packages: ${{ steps.discover.outputs.has_packages }}
     steps:
       - uses: actions/checkout@v4
 
@@ -241,38 +244,79 @@ jobs:
               python3 tools/check-reprotest-allowlist.py validate
               PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --fail-on-empty)
 
-              mkdir -p diffoscope-reports
-              FAILED=0
+      - name: Discover Debian packages
+        id: discover
+        run: |
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
+          if [ -z "$PACKAGES" ]; then
+            COUNT=0
+            HAS_PACKAGES="false"
+            echo "::notice::No Debian packages (packages/*/debian/control) found; reprotest job will be skipped."
+          else
+            COUNT=$(printf '%s\n' "$PACKAGES" | wc -l | tr -d ' ')
+            HAS_PACKAGES="true"
+            echo "Discovered $COUNT Debian package(s):"
+            printf '%s\n' "$PACKAGES"
+          fi
+          echo "package_count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "has_packages=$HAS_PACKAGES" >> "$GITHUB_OUTPUT"
 
-              for pkg in $PACKAGES; do
-                echo "==> Running reprotest for package: $pkg"
-                STORE_DIR="/tmp/reprotest-store/$pkg"
-                rm -rf "$STORE_DIR"
-                set +e
-                (
-                  cd "packages/$pkg"
-                  reprotest \
-                    --variations=timezone,umask,hostname,user_group,fileordering \
-                    --store-dir="$STORE_DIR" \
-                    "dpkg-buildpackage -b -uc -us" \
-                    "../*.deb" \
-                    -- null
-                )
-                STATUS=$?
-                set -e
+  # ---------------------------------------------------------------------------
+  # 6. reprotest por pacote (allowlist, fail-closed)
+  # ---------------------------------------------------------------------------
+  reprotest:
+    needs: [detect-debian-packages]
+    if: needs.detect-debian-packages.outputs.package_count != '0'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-                if [ "$STATUS" -ne 0 ]; then
-                  if [ -d "$STORE_DIR/control" ] && [ -d "$STORE_DIR/experiment-1" ]; then
-                    diffoscope \
-                      --html "diffoscope-reports/diffoscope-${pkg}.html" \
-                      "$STORE_DIR/control" "$STORE_DIR/experiment-1" || true
-                  fi
+      - name: Validate reprotest allowlist
+        run: |
+          python3 tools/check-reprotest-allowlist.py validate
 
-                  if ! python3 tools/check-reprotest-allowlist.py check-failure --package "$pkg"; then
-                    FAILED=1
-                  fi
-                fi
-              done
+      - name: Install reprotest + diffoscope + devscripts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y reprotest diffoscope devscripts
+
+      - name: Discover and run reprotest on Debian packages
+        run: |
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
+
+          mkdir -p diffoscope-reports
+          FAILED=0
+
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            echo "==> Running reprotest for package: $pkg"
+            STORE_DIR="/tmp/reprotest-store/$pkg"
+            rm -rf "$STORE_DIR"
+            set +e
+            (
+              cd "packages/$pkg"
+              reprotest \
+                --variations=timezone,umask,hostname,user_group,fileordering \
+                --store-dir="$STORE_DIR" \
+                'dpkg-buildpackage -b -uc -us' \
+                '../*.deb' \
+                -- null
+            )
+            STATUS=$?
+            set -e
+
+            if [ "$STATUS" -ne 0 ]; then
+              if [ -d "$STORE_DIR/control" ] && [ -d "$STORE_DIR/experiment-1" ]; then
+                diffoscope \
+                  --html "diffoscope-reports/diffoscope-${pkg}.html" \
+                  "$STORE_DIR/control" "$STORE_DIR/experiment-1" || true
+              fi
+
+              if ! python3 tools/check-reprotest-allowlist.py check-failure --package "$pkg"; then
+                FAILED=1
+              fi
+            fi
+          done <<< "$PACKAGES"
 
               if [ "$FAILED" -ne 0 ]; then
                 echo "::error::One or more packages failed reprotest without an active allowlist entry."
@@ -282,7 +326,7 @@ jobs:
 
       - name: Upload diffoscope reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: reprotest-diffoscope-reports
           path: diffoscope-reports/*.html

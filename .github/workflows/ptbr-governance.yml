@@ -18,8 +18,8 @@ permissions:
 jobs:
   ptbr-guard:
     name: pt-BR Governance & i18n Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ptbr-guard.yml@baeb55ebf2b53442e873baff4751910d67be2eda # ptbr-guard-v1.0.0
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ptbr-guard.yml@a2307af654441c689d0a59a5d6efc85c6dbf492d # ptbr-guard-v1.2.0
     with:
       baseline_path: .github/ptbr-baseline.json
+      config_path: .github/ptbr-guard.json
       artifact_name: ptbr-governance-report-quadratic-agi
-      exclude_paths: "docs/en"

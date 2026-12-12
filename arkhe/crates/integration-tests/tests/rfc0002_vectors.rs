@@ -1,9 +1,9 @@
 //! RFC-0002 Appendix B.1 (C01..C21) Conformance and Appendix B.2 (P01..P03) Parity tests.
 
 use arkhe_core::evidence::{
-    canonicalize_rfc0002_object, generate_ed25519_keypair, sign_ed25519, EvidenceVerifier,
-    TrustStore, DOMAIN_ASSESS, DOMAIN_ASSESS_SIG, DOMAIN_BRANCH, DOMAIN_BRANCH_SIG, DOMAIN_INTENT,
-    DOMAIN_INTENT_SIG, DOMAIN_VERIFY, DOMAIN_VERIFY_SIG,
+    canonicalize_rfc0002_object, evaluate_rfc0002_conformance, generate_ed25519_keypair,
+    sign_ed25519, EvidenceVerifier, TrustStore, DOMAIN_ASSESS, DOMAIN_ASSESS_SIG, DOMAIN_BRANCH,
+    DOMAIN_BRANCH_SIG, DOMAIN_INTENT, DOMAIN_INTENT_SIG, DOMAIN_VERIFY, DOMAIN_VERIFY_SIG,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -81,6 +81,14 @@ fn rfc0002_appendix_b1_conformance_vectors_c01_to_c21() {
             actual, expected,
             "conformance case {} failed: expected {}, got {}",
             id, expected, actual
+        );
+        let actual_via_verifier = verifier
+            .evaluate_rfc0002_conformance(&case["input"])
+            .unwrap_or_else(|e| panic!("case {} verifier failed to evaluate: {}", id, e));
+        assert_eq!(
+            actual_via_verifier, expected,
+            "verifier conformance case {} failed: expected {}, got {}",
+            id, expected, actual_via_verifier
         );
     }
 

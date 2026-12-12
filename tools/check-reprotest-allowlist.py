@@ -148,9 +148,9 @@ def main(argv: list[str] | None = None) -> int:
         "discover", help="Print discovered Debian package names under packages/"
     )
     discover_parser.add_argument(
-        "--fail-on-empty",
+        "--require-packages",
         action="store_true",
-        help="Exit with code 1 when zero Debian packages (packages/*/debian/control) are discovered",
+        help="Fail closed (non-zero exit) when no Debian packages are discovered",
     )
     check_parser = subparsers.add_parser(
         "check-failure",
@@ -165,15 +165,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "discover":
-        discovered = discover_debian_packages(args.packages_dir)
-        if not discovered and args.fail_on_empty:
+        packages = discover_debian_packages(args.packages_dir)
+        if not packages and args.require_packages:
             print(
-                f"ERROR: No Debian packages (packages/*/debian/control) discovered under "
-                f"'{args.packages_dir}'. Failing closed.",
+                f"ERROR: no Debian packages ({args.packages_dir}/*/debian/control) found.",
                 file=sys.stderr,
             )
             return 1
-        for pkg in discovered:
+        for pkg in packages:
             print(pkg)
         return 0
 

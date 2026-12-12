@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use crate::autonomy::{Action, ActionContext, Operation};
-use crate::canonical;
+use crate::autonomy::{Action, EpistemicClass, Operation, SelfCheckResult};
 use crate::contracts::ContentHash;
-use crate::evidence::verify_ed25519;
+use crate::evidence::TrustStore;
+use crate::governance::{AuthorityOrigin, GovernanceVerifier};
 use crate::registry::{ArkheInvariant, VerificationOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,119 +290,10 @@ impl EpistemicEconomicVerifier {
         ArkheInvariant::InvArkhe13,
     ];
 
-    fn check_base_epistemic(ctx: &ActionContext) -> VerificationOutcome {
-        // INV-ARKHE-01: autoridade determinística do kernel.
-        if !ctx.deterministic_kernel_authority {
-            return VerificationOutcome::Fail;
+    pub fn new(required_environment: impl Into<String>) -> Self {
+        Self {
+            required_environment: required_environment.into(),
         }
-        // INV-ARKHE-02: resultados estritamente discretos; proibido score em ponto flutuante.
-        if ctx.uses_floating_point_score {
-            return VerificationOutcome::Fail;
-        }
-        match ctx.verification_outcome {
-            VerificationOutcome::Pass => {}
-            VerificationOutcome::Fail => return VerificationOutcome::Fail,
-            VerificationOutcome::Inconclusive => return VerificationOutcome::Inconclusive,
-        }
-        // INV-ARKHE-16: hard gates determinísticos prevalecem sobre confiança.
-        if ctx.confidence_override_attempted {
-            return VerificationOutcome::Fail;
-        }
-        VerificationOutcome::Pass
-    }
-
-    fn check_capability_isolation(ctx: &ActionContext) -> bool {
-        // INV-ARKHE-04: capacidade explícita obrigatória; autoridade ambiente proibida.
-        !ctx.ambient_authority
-            && ctx
-                .required_capability
-                .as_deref()
-                .is_some_and(|cap| !cap.trim().is_empty())
-    }
-
-    fn check_canonical_payload(ctx: &ActionContext) -> bool {
-        // INV-ARKHE-06: codificação canônica AKG-CBOR-v1 e digest BLAKE3 correspondente.
-        let (Some(payload), Some(expected)) = (&ctx.canonical_payload, ctx.payload_digest) else {
-            return false;
-        };
-        if payload.is_empty() || expected.0 == [0u8; 32] {
-            return false;
-        }
-        if canonical::decode(payload).is_err() {
-            return false;
-        }
-        ContentHash::blake3(payload) == expected
-    }
-
-    fn check_journal_idempotency(ctx: &ActionContext) -> bool {
-        // INV-ARKHE-07: identificador de idempotência presente e sem replay detectado.
-        !ctx.journal_replay_detected
-            && ctx
-                .journal_idempotency_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty())
-    }
-
-    fn check_execution_record(ctx: &ActionContext) -> bool {
-        // INV-ARKHE-08: WorkerExecutionRecord assinado com self-check aprovado.
-        let Some(proof) = ctx.execution_record.as_ref() else {
-            return false;
-        };
-        if !proof.self_check_passed || proof.record.execution_status != 0 {
-            return false;
-        }
-        if proof.trusted_signers.is_empty() {
-            return false;
-        }
-        let Some(msg) = proof.signing_message() else {
-            return false;
-        };
-        verify_ed25519(
-            &proof.signer_public_key,
-            &msg,
-            &proof.signature,
-            &proof.trusted_signers,
-        )
-    }
-
-    fn check_package_hash(ctx: &ActionContext) -> bool {
-        // INV-ARKHE-09: vinculação criptográfica pacote -> SHA-256.
-        let (Some(expected_hash), Some(bytes)) = (ctx.package_hash, ctx.package_bytes.as_deref())
-        else {
-            return false;
-        };
-        if bytes.is_empty() {
-            return false;
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let computed: [u8; 32] = hasher.finalize().into();
-        computed == expected_hash
-    }
-
-    fn check_epoch_freshness(ctx: &ActionContext) -> bool {
-        // INV-ARKHE-10: época limitada e atualidade temporal.
-        let Some(ep) = ctx.epoch_metadata else {
-            return false;
-        };
-        ep.evidence_epoch <= ep.current_epoch
-            && ep.current_epoch.saturating_sub(ep.evidence_epoch) <= ep.max_epoch_window
-    }
-
-    fn check_epistemic_economic_separation(ctx: &ActionContext) -> bool {
-        // INV-ARKHE-11 e INV-ARKHE-12 (RFC-0003):
-        // - EconomicBond não substitui prova epistêmica.
-        // - Remuneração do verificador é independente da validade da verificação.
-        let Some(ee) = ctx.epistemic_economic else {
-            return false;
-        };
-        if ee.uses_economic_bond_as_epistemic_proof || !ee.has_epistemic_verification {
-            return false;
-        }
-        if ee.validity_depends_on_compensation || ee.auto_grants_economic_entitlement {
-            return false;
-        }
-        true
     }
 }
 
@@ -416,88 +307,74 @@ impl Verifier for EpistemicEconomicVerifier {
     }
 
     fn verify(&self, action: &Action) -> VerificationOutcome {
-        match action.operation {
-            Operation::Replicate => VerificationOutcome::Fail,
-            Operation::Test | Operation::ReadFile => match action.context.as_ref() {
-                Some(ctx) => Self::check_base_epistemic(ctx),
-                None => VerificationOutcome::Pass,
-            },
-            Operation::WriteFile => {
-                // INV-ARKHE-03: operação consequencial sem contexto falha em modo fail-closed.
-                let Some(ctx) = action.context.as_ref() else {
-                    return VerificationOutcome::Fail;
-                };
-                match Self::check_base_epistemic(ctx) {
-                    VerificationOutcome::Pass => {}
-                    other => return other,
-                }
-                if !Self::check_capability_isolation(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                // INV-ARKHE-05: observação bruta não substitui prova verificada.
-                if ctx.observation_only || ctx.proof_digest.is_none_or(|d| d.0 == [0u8; 32]) {
-                    return VerificationOutcome::Fail;
-                }
-                if !Self::check_canonical_payload(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                if !Self::check_journal_idempotency(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                if !Self::check_execution_record(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                VerificationOutcome::Pass
-            }
-            Operation::NetworkCall => {
-                let Some(ctx) = action.context.as_ref() else {
-                    return VerificationOutcome::Fail;
-                };
-                match Self::check_base_epistemic(ctx) {
-                    VerificationOutcome::Pass => {}
-                    other => return other,
-                }
-                if !Self::check_capability_isolation(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                if !Self::check_epoch_freshness(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                if !Self::check_epistemic_economic_separation(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                // INV-ARKHE-13: referência content-addressed estável e suficiência reavaliada.
-                if ctx.evidence_ref.is_none_or(|r| r.0 == [0u8; 32]) || !ctx.sufficiency_reevaluated
+        match &action.operation {
+            Operation::NetworkCall(payload) => {
+                let tag = &payload.separation_tag;
+
+                // INV-ARKHE-11: EconomicSecurity e EpistemicValidity são não-substituíveis.
+                if !tag.epistemic_verified
+                    || tag.substitutes_economic_bond_for_proof
+                    || tag.treats_epistemic_proof_as_economic_security
                 {
                     return VerificationOutcome::Fail;
                 }
-                VerificationOutcome::Pass
-            }
-            Operation::ModelUpdate => {
-                let Some(ctx) = action.context.as_ref() else {
+
+                // INV-ARKHE-12: independência de compensação do verificador.
+                if tag.validity_depends_on_compensation || tag.auto_grants_economic_entitlement {
+                    return VerificationOutcome::Fail;
+                }
+
+                // INV-ARKHE-13: evidência persistentemente referenciável e suficiência reavaliada no contexto atual.
+                let Some(ref ev_ref) = tag.epistemic_evidence_ref else {
                     return VerificationOutcome::Fail;
                 };
-                match Self::check_base_epistemic(ctx) {
-                    VerificationOutcome::Pass => {}
-                    other => return other,
-                }
-                if !Self::check_capability_isolation(ctx) {
+                if ev_ref.domain.trim().is_empty() || ev_ref.digest.0 == [0u8; 32] {
                     return VerificationOutcome::Fail;
                 }
-                if !Self::check_canonical_payload(ctx) {
+                if tag.context_environment != self.required_environment {
                     return VerificationOutcome::Fail;
                 }
-                if !Self::check_journal_idempotency(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                if !Self::check_package_hash(ctx) {
-                    return VerificationOutcome::Fail;
-                }
-                if !Self::check_epoch_freshness(ctx) {
-                    return VerificationOutcome::Fail;
-                }
+
                 VerificationOutcome::Pass
             }
+            Operation::Replicate(_) => VerificationOutcome::Fail,
+            Operation::Test
+            | Operation::ReadFile
+            | Operation::WriteFile(_)
+            | Operation::ModelUpdate(_) => VerificationOutcome::Pass,
+        }
+    }
+}
+
+/// Adaptador que conecta um [`GovernanceVerifier`] concreto (ex.: `RsiMitigations` em `arkhe-governance`)
+/// ao [`FailClosedGate`] do kernel (`INV-ARKHE-14`, `INV-ARKHE-15`, `INV-ARKHE-17`).
+pub struct GovernanceGateVerifier {
+    governance: Arc<dyn GovernanceVerifier>,
+}
+
+impl GovernanceGateVerifier {
+    pub fn new(governance: Arc<dyn GovernanceVerifier>) -> Self {
+        Self { governance }
+    }
+}
+
+impl Verifier for GovernanceGateVerifier {
+    fn name(&self) -> &str {
+        "governance-gate-verifier"
+    }
+
+    fn covered_invariants(&self) -> &[ArkheInvariant] {
+        self.governance.covered_invariants()
+    }
+
+    fn verify(&self, action: &Action) -> VerificationOutcome {
+        match &action.operation {
+            Operation::ModelUpdate(pkg) => self.governance.verify_model_update(pkg),
+            Operation::Replicate(_) => VerificationOutcome::Fail,
+            Operation::Test
+            | Operation::ReadFile
+            | Operation::WriteFile(_)
+            | Operation::NetworkCall(_) => VerificationOutcome::Pass,
         }
     }
 }
@@ -519,15 +396,18 @@ impl Verifier for AntiExpansionVerifier {
     }
 
     fn verify(&self, action: &Action) -> VerificationOutcome {
-        if action
-            .context
-            .as_ref()
-            .is_some_and(|ctx| ctx.autonomous_capability_expansion)
-        {
-            return VerificationOutcome::Fail;
-        }
-        match action.operation {
-            Operation::Replicate => VerificationOutcome::Fail,
+        match &action.operation {
+            Operation::Replicate(_) => VerificationOutcome::Fail,
+            Operation::ModelUpdate(pkg) => {
+                if !pkg
+                    .envelope
+                    .requested_capability_scope
+                    .is_subset(&pkg.envelope.allowed_capability_scope)
+                {
+                    return VerificationOutcome::Fail;
+                }
+                VerificationOutcome::Pass
+            }
             _ => VerificationOutcome::Pass,
         }
     }
@@ -825,60 +705,16 @@ mod tests {
     }
 
     #[test]
-    fn kernel_verifiers_block_replicate_and_require_valid_write_context() {
-        use crate::autonomy::ExecutionRecordProof;
-        use crate::contracts::{to_vec_canonical, WorkerExecutionRecord, DID};
-        use crate::evidence::{generate_ed25519_keypair, sign_ed25519};
-
+    fn typed_verifiers_enforce_write_network_and_block_replicate() {
+        let (write_action, trust_store) = make_valid_write_action(b"k-write-1");
         let mut gate = FailClosedGate::new();
         gate.register(Box::new(TcbEpistemicVerifier));
         gate.register(Box::new(ConfinementVerifier::new(trust_store, 10, 2)));
         gate.register(Box::new(EpistemicEconomicVerifier::new("linux-x86_64")));
         gate.register(Box::new(AntiExpansionVerifier));
 
-        // WriteFile sem contexto deve falhar em modo fail-closed.
-        assert!(matches!(
-            gate.evaluate_strict(&Action::new(Operation::WriteFile)),
-            Verdict::Denied { .. }
-        ));
-
-        // WriteFile com contexto completo e assinado deve passar.
-        let (pk, sk) = generate_ed25519_keypair();
-        let record = WorkerExecutionRecord {
-            record_hash: ContentHash::blake3(b"rec-1"),
-            prev_hash: ContentHash::blake3(b"prev-0"),
-            worker_id: DID("did:arkhe:worker-1".into()),
-            intent_digest: ContentHash::blake3(b"intent-1"),
-            execution_status: 0,
-            output_payload_hash: ContentHash::blake3(b"out-1"),
-            timestamp: 1_790_000_000,
-        };
-        let mut proof = ExecutionRecordProof {
-            record,
-            self_check_passed: true,
-            signature: [0u8; 64],
-            signer_public_key: pk,
-            trusted_signers: vec![pk.to_vec()],
-        };
-        let sig = sign_ed25519(&sk, &proof.signing_message().unwrap()).unwrap();
-        proof.signature = sig;
-
-        let canonical_payload = to_vec_canonical(&"write-payload").unwrap();
-        let payload_digest = ContentHash::blake3(&canonical_payload);
-        let ctx = ActionContext {
-            required_capability: Some("write".into()),
-            proof_digest: Some(ContentHash::blake3(b"verified-proof")),
-            canonical_payload: Some(canonical_payload),
-            payload_digest: Some(payload_digest),
-            journal_idempotency_id: Some("op-write-1".into()),
-            execution_record: Some(proof),
-            ..ActionContext::default()
-        };
-
-        assert_eq!(
-            gate.evaluate_strict(&Action::with_context(Operation::WriteFile, ctx)),
-            Verdict::Allowed
-        );
+        assert_eq!(gate.evaluate_strict(&write_action), Verdict::Allowed);
+        // Replay of the exact same write_action fails INV-ARKHE-07.
         assert!(matches!(
             gate.evaluate_strict(&write_action),
             Verdict::Denied { .. }
