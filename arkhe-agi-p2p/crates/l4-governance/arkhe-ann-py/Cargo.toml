@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-ann-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "arkhe_ann_py"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+arkhe-ann-spec.workspace = true
+arkhe-core.workspace = true
+pyo3 = { version = "0.23", features = [] }
+serde_json.workspace = true

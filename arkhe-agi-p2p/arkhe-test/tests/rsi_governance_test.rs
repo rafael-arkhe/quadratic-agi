@@ -37,7 +37,7 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     let mut manual_acc = WindingAccumulatorState::try_new(
         bundle.quasi_periodic_modulus,
         bundle.steps.len().max(1),
-        ConvergenceBounds::default(),
+        bundle.convergence_bounds,
     )
     .expect("valid accumulator state");
     for record in &bundle.steps {
@@ -48,8 +48,13 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
         let prev_hash = manual_acc.accumulator_hash;
         assert_eq!(prev_hash.to_hex(), record.previous_accumulator_hash);
 
+        let metrics = StepMetrics::new(
+            record.payload.weight_norm_e6 as u64,
+            record.payload.loss_delta_e6,
+            record.payload.entropy_e6 as u64,
+        );
         let next_hash = manual_acc
-            .wind_step(&canonical_bytes, &StepMetrics::new(0, 0, 0))
+            .wind_step(&canonical_bytes, &metrics)
             .expect("wind_step must succeed");
         assert_eq!(next_hash.to_hex(), record.accumulator_hash);
         assert_eq!(manual_acc.winding_index, record.winding_index);
@@ -109,16 +114,16 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
         })
     );
 
-    // 5. Legacy unsigned / unbound kind:39000 telemetry without digest fields is rejected
+    // 5. Tampered NIP-01 signature / tampered nostr content is rejected
     let mut unsigned_nostr = load_fixture();
-    unsigned_nostr.nostr_event.content.state_digest = None;
+    unsigned_nostr.nostr_event.sig = "00".repeat(64);
     assert!(matches!(
         verify_rsi_evidence_bundle(&unsigned_nostr),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
     let mut unbound_nostr = load_fixture();
-    unbound_nostr.nostr_event.content.accumulator_hash = None;
+    unbound_nostr.nostr_event.id = "00".repeat(32);
     assert!(matches!(
         verify_rsi_evidence_bundle(&unbound_nostr),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))

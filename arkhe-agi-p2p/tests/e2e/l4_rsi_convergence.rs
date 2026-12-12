@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
     use arkhe_ann_spec::{
-        verify_rsi_evidence_bundle, ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
-        StepMetrics, WindingAccumulatorState,
+        verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, StepMetrics,
+        WindingAccumulatorState,
     };
 
     const RSI_STEP_DELTA_FIXTURE: &str = include_str!("../fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -18,14 +18,19 @@ mod tests {
         let mut acc = WindingAccumulatorState::try_new(
             bundle.quasi_periodic_modulus,
             bundle.steps.len().max(1),
-            ConvergenceBounds::default(),
+            bundle.convergence_bounds,
         )
         .expect("valid accumulator state");
         for rec in &bundle.steps {
             let delta = rec.payload.to_canonical_json_bytes().unwrap();
             let prev = acc.accumulator_hash;
+            let metrics = StepMetrics::new(
+                rec.payload.weight_norm_e6 as u64,
+                rec.payload.loss_delta_e6,
+                rec.payload.entropy_e6 as u64,
+            );
             let next = acc
-                .wind_step(&delta, &StepMetrics::new(0, 0, 0))
+                .wind_step(&delta, &metrics)
                 .expect("wind_step must succeed");
             assert!(acc
                 .verify_state_transition(&prev, &delta, &next, rec.winding_index)
@@ -35,9 +40,9 @@ mod tests {
         assert_eq!(acc.accumulator_hash, verified.accumulator_hash);
         assert_eq!(acc.accumulator_hash.to_hex(), bundle.final_accumulator_hash);
 
-        // Tampering with final accumulator hash in nostr telemetry must fail closed
+        // Tampering with NIP-01 nostr signature must fail closed
         let mut tampered = bundle.clone();
-        tampered.nostr_event.content.accumulator_hash = Some("00".repeat(32));
+        tampered.nostr_event.sig = "00".repeat(64);
         assert!(matches!(
             verify_rsi_evidence_bundle(&tampered),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))

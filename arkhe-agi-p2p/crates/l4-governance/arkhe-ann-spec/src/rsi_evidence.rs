@@ -1,13 +1,23 @@
-use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState};
+use std::collections::HashSet;
+
+use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE};
 use arkhe_core::{hash_blake3, Digest32};
+use k256::schnorr::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Versioned canonical RSI step-delta schema identifier shared with `arkhe-rsi-jax`.
-pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v1";
+pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v2";
 
 /// Fixed-point scaling factor (1e6) used to avoid cross-language float formatting drift.
-pub const METRIC_SCALE: f64 = 1_000_000.0;
+pub const METRIC_SCALE: f64 = FIXED_POINT_SCALE as f64;
+
+/// Default maximum permitted fixed-point gradient norm (10_000 * 1e6).
+pub const DEFAULT_MAX_GRAD_NORM_FP: u64 = 10_000 * FIXED_POINT_SCALE;
+
+/// Canonical NIP-01 Nostr event kind for RSI telemetry bindings.
+pub const NOSTR_KIND_RSI_EVIDENCE: u64 = 39000;
 
 #[derive(Error, Debug, PartialEq, Eq)]
 pub enum RsiEvidenceError {
@@ -21,6 +31,12 @@ pub enum RsiEvidenceError {
     Serialization(String),
     #[error("resumo hexadecimal inválido para {field}: {reason}")]
     InvalidDigest { field: &'static str, reason: String },
+    #[error("violação de teto de política: {reason}")]
+    PolicyCeilingExceeded { reason: String },
+    #[error("violação de convergência no passo {step}: {reason}")]
+    ConvergenceViolation { step: u64, reason: String },
+    #[error("divergência de metadados no passo {step}: {reason}")]
+    StepMetadataMismatch { step: u64, reason: String },
     #[error("o passo {step} tem step_index inválido: esperado {expected}, obtido {actual}")]
     StepIndexMismatch {
         step: u64,
@@ -51,16 +67,18 @@ pub enum RsiEvidenceError {
     UnsignedOrUnboundTelemetry(String),
 }
 
-/// Canonical step-delta payload.
+/// Canonical v2 step-delta payload.
 ///
 /// Field declaration order is strictly lexicographical so `serde_json::to_vec`
 /// produces byte-for-byte identical UTF-8 JSON to Python's
 /// `json.dumps(..., sort_keys=True, separators=(",", ":"))`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiStepDeltaPayload {
     pub effective_rank_e6: i64,
     pub entropy_e6: i64,
     pub grad_norm_e6: i64,
+    pub loss_delta_e6: i64,
     pub loss_e6: i64,
     pub metric_delta_hash: String,
     pub mode: String,
@@ -71,6 +89,7 @@ pub struct RsiStepDeltaPayload {
     pub script_version: String,
     pub step_index: u64,
     pub visibility_e6: i64,
+    pub weight_norm_e6: i64,
 }
 
 #[derive(Serialize)]
@@ -78,18 +97,45 @@ struct CanonicalMetrics {
     effective_rank_e6: i64,
     entropy_e6: i64,
     grad_norm_e6: i64,
+    loss_delta_e6: i64,
     loss_e6: i64,
     purity_e6: i64,
     visibility_e6: i64,
+    weight_norm_e6: i64,
+}
+
+#[derive(Serialize)]
+struct CanonicalConvergenceBounds {
+    max_entropy_fp: u64,
+    max_loss_delta_fp: i64,
+    max_weight_norm_fp: u64,
+    min_entropy_fp: u64,
+}
+
+#[derive(Serialize)]
+struct CanonicalBundleHeader<'a> {
+    dim: u64,
+    mode: &'a str,
+    n_samples: u64,
+    optimizer: &'a str,
+    quasi_periodic_modulus: u64,
+    schema_version: &'a str,
+    script_version: &'a str,
+    seed: u64,
+    step_count: u64,
 }
 
 #[derive(Serialize)]
 struct CanonicalNostrState<'a> {
+    bundle_header_digest: &'a str,
     dim: u64,
     effective_rank_e6: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lambda_ratio_e6: Option<i64>,
     mode: &'a str,
     purity_e6: i64,
     s_measure_e6: i64,
+    timestamp: &'a str,
     version: &'a str,
     visibility_e6: i64,
 }
@@ -106,9 +152,11 @@ impl RsiStepDeltaPayload {
             effective_rank_e6: self.effective_rank_e6,
             entropy_e6: self.entropy_e6,
             grad_norm_e6: self.grad_norm_e6,
+            loss_delta_e6: self.loss_delta_e6,
             loss_e6: self.loss_e6,
             purity_e6: self.purity_e6,
             visibility_e6: self.visibility_e6,
+            weight_norm_e6: self.weight_norm_e6,
         };
         let bytes = serde_json::to_vec(&metrics)
             .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
@@ -117,6 +165,7 @@ impl RsiStepDeltaPayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiStepDeltaRecord {
     pub accumulator_hash: String,
     pub delta_digest: String,
@@ -129,6 +178,7 @@ pub struct RsiStepDeltaRecord {
 pub struct RsiNostrContent {
     #[serde(default)]
     pub accumulator_hash: Option<String>,
+    pub bundle_header_digest: String,
     #[serde(default)]
     pub delta_bundle_digest: Option<String>,
     pub dim: u64,
@@ -136,6 +186,8 @@ pub struct RsiNostrContent {
     #[serde(default)]
     pub lambda_ratio: Option<f64>,
     pub mode: String,
+    #[serde(default)]
+    pub policy_digest: Option<String>,
     pub purity: f64,
     pub s_measure: f64,
     #[serde(default)]
@@ -147,14 +199,22 @@ pub struct RsiNostrContent {
     pub visibility: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiNostrEvent {
-    pub content: RsiNostrContent,
+    pub content: String,
+    pub created_at: u64,
+    pub id: String,
     pub kind: u64,
+    pub pubkey: String,
+    pub sig: String,
+    pub tags: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiEvidenceBundle {
+    pub convergence_bounds: ConvergenceBounds,
     pub dim: u64,
     pub final_accumulator_hash: String,
     pub mode: String,
@@ -168,7 +228,17 @@ pub struct RsiEvidenceBundle {
     pub steps: Vec<RsiStepDeltaRecord>,
 }
 
+fn is_lowercase_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn parse_digest(field: &'static str, hex_str: &str) -> Result<Digest32, RsiEvidenceError> {
+    if !is_lowercase_hex(hex_str, 64) {
+        return Err(RsiEvidenceError::InvalidDigest {
+            field,
+            reason: "must be 64-char lowercase hex".to_string(),
+        });
+    }
     Digest32::from_hex(hex_str).map_err(|e| RsiEvidenceError::InvalidDigest {
         field,
         reason: e.to_string(),
@@ -178,19 +248,75 @@ fn parse_digest(field: &'static str, hex_str: &str) -> Result<Digest32, RsiEvide
 fn scale_metric(value: f64) -> Result<i64, RsiEvidenceError> {
     if !value.is_finite() {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "non-finite metric in nostr_event".to_string(),
+            "non_finite_nostr_metric".to_string(),
         ));
     }
-    Ok((value * METRIC_SCALE).round() as i64)
+    let scaled = (value * METRIC_SCALE).round_ties_even();
+    if !scaled.is_finite() || scaled < i64::MIN as f64 || scaled >= 9_223_372_036_854_775_808.0 {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr_metric_overflow".to_string(),
+        ));
+    }
+    Ok(scaled as i64)
 }
 
+/// Compute BLAKE3 digest over canonical `convergence_bounds` JSON (keys strictly sorted).
+pub fn compute_policy_digest(bounds: &ConvergenceBounds) -> Result<Digest32, RsiEvidenceError> {
+    let canonical = CanonicalConvergenceBounds {
+        max_entropy_fp: bounds.max_entropy_fp,
+        max_loss_delta_fp: bounds.max_loss_delta_fp,
+        max_weight_norm_fp: bounds.max_weight_norm_fp,
+        min_entropy_fp: bounds.min_entropy_fp,
+    };
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+    Ok(hash_blake3(&bytes))
+}
+
+/// Compute BLAKE3 digest authenticating top-level metadata in `RsiEvidenceBundle`.
+pub fn compute_bundle_header_digest(
+    bundle: &RsiEvidenceBundle,
+) -> Result<Digest32, RsiEvidenceError> {
+    let header = CanonicalBundleHeader {
+        dim: bundle.dim,
+        mode: &bundle.mode,
+        n_samples: bundle.n_samples,
+        optimizer: &bundle.optimizer,
+        quasi_periodic_modulus: bundle.quasi_periodic_modulus,
+        schema_version: &bundle.schema_version,
+        script_version: &bundle.script_version,
+        seed: bundle.seed,
+        step_count: bundle.steps.len() as u64,
+    };
+    let bytes =
+        serde_json::to_vec(&header).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+    Ok(hash_blake3(&bytes))
+}
+
+/// Compute deterministic BLAKE3 digest over canonical kind:39000 telemetry state.
 pub fn compute_nostr_state_digest(content: &RsiNostrContent) -> Result<Digest32, RsiEvidenceError> {
+    parse_digest(
+        "nostr_event.bundle_header_digest",
+        &content.bundle_header_digest,
+    )?;
+    if content.timestamp.trim().is_empty() {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "empty_nostr_timestamp".to_string(),
+        ));
+    }
+    let lambda_ratio_e6 = match content.lambda_ratio {
+        Some(v) => Some(scale_metric(v)?),
+        None => None,
+    };
     let canonical = CanonicalNostrState {
+        bundle_header_digest: &content.bundle_header_digest,
         dim: content.dim,
         effective_rank_e6: scale_metric(content.effective_rank)?,
+        lambda_ratio_e6,
         mode: &content.mode,
         purity_e6: scale_metric(content.purity)?,
         s_measure_e6: scale_metric(content.s_measure)?,
+        timestamp: &content.timestamp,
         version: &content.version,
         visibility_e6: scale_metric(content.visibility)?,
     };
@@ -199,16 +325,223 @@ pub fn compute_nostr_state_digest(content: &RsiNostrContent) -> Result<Digest32,
     Ok(hash_blake3(&bytes))
 }
 
-/// Replay a canonical RSI step-delta evidence bundle through `WindingAccumulatorState`,
-/// verifying every step digest, state transition, and `kind:39000` telemetry binding.
+fn compute_nip01_event_id(event: &RsiNostrEvent) -> Result<String, RsiEvidenceError> {
+    let payload = serde_json::json!([
+        0,
+        event.pubkey,
+        event.created_at,
+        event.kind,
+        event.tags,
+        event.content
+    ]);
+    let serialized =
+        serde_json::to_vec(&payload).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+    let digest = Sha256::digest(&serialized);
+    Ok(hex::encode(digest))
+}
+
+fn verify_bip340_signature(
+    event_id_hex: &str,
+    pubkey_hex: &str,
+    sig_hex: &str,
+) -> Result<(), RsiEvidenceError> {
+    if !is_lowercase_hex(event_id_hex, 64) {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "invalid_nostr_event_id".to_string(),
+        ));
+    }
+    if !is_lowercase_hex(pubkey_hex, 64) {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "invalid_nostr_pubkey".to_string(),
+        ));
+    }
+    if !is_lowercase_hex(sig_hex, 128) {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "invalid_nostr_signature".to_string(),
+        ));
+    }
+    let msg_bytes = hex::decode(event_id_hex).map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_event_id".to_string())
+    })?;
+    let pk_bytes = hex::decode(pubkey_hex).map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
+    })?;
+    let sig_bytes = hex::decode(sig_hex).map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_signature".to_string())
+    })?;
+
+    let verifying_key = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
+    })?;
+    let signature = Signature::try_from(sig_bytes.as_slice()).map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_signature".to_string())
+    })?;
+    verifying_key
+        .verify_prehash(&msg_bytes, &signature)
+        .map_err(|_| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_signature".to_string())
+        })
+}
+
+fn check_bounds_within_policy(
+    committed: &ConvergenceBounds,
+    policy_ceiling: &ConvergenceBounds,
+) -> Result<(), RsiEvidenceError> {
+    committed
+        .validate()
+        .map_err(|_| RsiEvidenceError::PolicyCeilingExceeded {
+            reason: "invalid_convergence_bounds".to_string(),
+        })?;
+    policy_ceiling
+        .validate()
+        .map_err(|_| RsiEvidenceError::PolicyCeilingExceeded {
+            reason: "invalid_policy_ceiling".to_string(),
+        })?;
+    if committed.max_weight_norm_fp > policy_ceiling.max_weight_norm_fp {
+        return Err(RsiEvidenceError::PolicyCeilingExceeded {
+            reason: "policy_ceiling_max_weight_norm_exceeded".to_string(),
+        });
+    }
+    if committed.max_loss_delta_fp > policy_ceiling.max_loss_delta_fp {
+        return Err(RsiEvidenceError::PolicyCeilingExceeded {
+            reason: "policy_ceiling_max_loss_delta_exceeded".to_string(),
+        });
+    }
+    if committed.min_entropy_fp < policy_ceiling.min_entropy_fp {
+        return Err(RsiEvidenceError::PolicyCeilingExceeded {
+            reason: "policy_ceiling_min_entropy_exceeded".to_string(),
+        });
+    }
+    if committed.max_entropy_fp > policy_ceiling.max_entropy_fp {
+        return Err(RsiEvidenceError::PolicyCeilingExceeded {
+            reason: "policy_ceiling_max_entropy_exceeded".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_step_physical_bounds(
+    payload: &RsiStepDeltaPayload,
+    dim: u64,
+    step: u64,
+    max_grad_norm_fp: u64,
+    prev_loss_e6: Option<i64>,
+    bounds: &ConvergenceBounds,
+) -> Result<(), RsiEvidenceError> {
+    let metric_scale_i64 = FIXED_POINT_SCALE as i64;
+    if payload.entropy_e6 < 0 {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "negative_entropy_e6".to_string(),
+        });
+    }
+    if payload.weight_norm_e6 < 0 {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "negative_weight_norm_e6".to_string(),
+        });
+    }
+    if payload.grad_norm_e6 < 0 {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "negative_grad_norm_e6".to_string(),
+        });
+    }
+    if (payload.grad_norm_e6 as u64) > max_grad_norm_fp {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "grad_norm_exceeds_max".to_string(),
+        });
+    }
+    if !(0..=metric_scale_i64).contains(&payload.purity_e6) {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "purity_out_of_bounds".to_string(),
+        });
+    }
+    if !(0..=metric_scale_i64).contains(&payload.visibility_e6) {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "visibility_out_of_bounds".to_string(),
+        });
+    }
+    let max_rank_e6 = (dim as i128) * (FIXED_POINT_SCALE as i128);
+    let rank_i128 = payload.effective_rank_e6 as i128;
+    if rank_i128 < 1 || rank_i128 > max_rank_e6 {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "effective_rank_out_of_bounds".to_string(),
+        });
+    }
+    if let Some(prev) = prev_loss_e6 {
+        let delta = (payload.loss_e6 as i128) - (prev as i128);
+        if delta > (bounds.max_loss_delta_fp as i128) + 1 {
+            return Err(RsiEvidenceError::ConvergenceViolation {
+                step,
+                reason: "consecutive_loss_delta_exceeds_max".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
+/// using the default policy ceiling and default `max_grad_norm_fp`.
 pub fn verify_rsi_evidence_bundle(
     bundle: &RsiEvidenceBundle,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    verify_rsi_evidence_bundle_with_policy(
+        bundle,
+        ConvergenceBounds::default(),
+        DEFAULT_MAX_GRAD_NORM_FP,
+        None,
+    )
+}
+
+/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
+/// enforcing committed convergence bounds against `policy_ceiling`, physical & gradient bounds,
+/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding.
+pub fn verify_rsi_evidence_bundle_with_policy(
+    bundle: &RsiEvidenceBundle,
+    policy_ceiling: ConvergenceBounds,
+    max_grad_norm_fp: u64,
+    trusted_pubkeys: Option<&[String]>,
+) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    let trusted_set: Option<HashSet<&str>> = match trusted_pubkeys {
+        None => None,
+        Some(keys) => {
+            if keys.is_empty() {
+                return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "empty_trusted_pubkeys".to_string(),
+                ));
+            }
+            let mut set = HashSet::with_capacity(keys.len());
+            for pk in keys {
+                if !is_lowercase_hex(pk, 64) {
+                    return Err(RsiEvidenceError::InvalidDigest {
+                        field: "trusted_pubkeys",
+                        reason: "must be 64-char lowercase hex".to_string(),
+                    });
+                }
+                set.insert(pk.as_str());
+            }
+            Some(set)
+        }
+    };
+
     if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
         return Err(RsiEvidenceError::UnsupportedSchemaVersion {
             expected: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
             actual: bundle.schema_version.clone(),
         });
+    }
+    if bundle.dim == 0 {
+        return Err(RsiEvidenceError::Serialization("invalid_dim".to_string()));
+    }
+    if bundle.n_samples == 0 {
+        return Err(RsiEvidenceError::Serialization(
+            "invalid_n_samples".to_string(),
+        ));
     }
     if bundle.quasi_periodic_modulus == 0 {
         return Err(RsiEvidenceError::InvalidModulus);
@@ -217,13 +550,16 @@ pub fn verify_rsi_evidence_bundle(
         return Err(RsiEvidenceError::EmptySteps);
     }
 
+    check_bounds_within_policy(&bundle.convergence_bounds, &policy_ceiling)?;
+
     let mut acc = WindingAccumulatorState::try_new(
         bundle.quasi_periodic_modulus,
         bundle.steps.len().max(1),
-        ConvergenceBounds::default(),
+        bundle.convergence_bounds,
     )
     .map_err(|_| RsiEvidenceError::InvalidModulus)?;
     let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
+    let mut prev_loss_e6: Option<i64> = None;
 
     for (idx, record) in bundle.steps.iter().enumerate() {
         let expected_step = (idx + 1) as u64;
@@ -231,6 +567,24 @@ pub fn verify_rsi_evidence_bundle(
             return Err(RsiEvidenceError::UnsupportedSchemaVersion {
                 expected: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
                 actual: record.payload.schema_version.clone(),
+            });
+        }
+        if record.payload.mode != bundle.mode {
+            return Err(RsiEvidenceError::StepMetadataMismatch {
+                step: expected_step,
+                reason: "step_mode_mismatch".to_string(),
+            });
+        }
+        if record.payload.optimizer != bundle.optimizer {
+            return Err(RsiEvidenceError::StepMetadataMismatch {
+                step: expected_step,
+                reason: "step_optimizer_mismatch".to_string(),
+            });
+        }
+        if record.payload.script_version != bundle.script_version {
+            return Err(RsiEvidenceError::StepMetadataMismatch {
+                step: expected_step,
+                reason: "step_script_version_mismatch".to_string(),
             });
         }
         if record.payload.step_index != expected_step {
@@ -243,6 +597,16 @@ pub fn verify_rsi_evidence_bundle(
 
         // Validate param_delta_hash format
         parse_digest("param_delta_hash", &record.payload.param_delta_hash)?;
+
+        // Validate integer-only physical bounds and consecutive loss delta
+        validate_step_physical_bounds(
+            &record.payload,
+            bundle.dim,
+            expected_step,
+            max_grad_norm_fp,
+            prev_loss_e6,
+            &bundle.convergence_bounds,
+        )?;
 
         // Verify metric_delta_hash matches scaled metrics
         let declared_metric_hash =
@@ -276,12 +640,18 @@ pub fn verify_rsi_evidence_bundle(
             });
         }
 
+        let metrics = StepMetrics::new(
+            record.payload.weight_norm_e6 as u64,
+            record.payload.loss_delta_e6,
+            record.payload.entropy_e6 as u64,
+        );
         let prev_hash = acc.accumulator_hash;
-        let next_hash = acc
-            .wind_step(&canonical_delta, &StepMetrics::new(0, 0, 0))
-            .map_err(|_| RsiEvidenceError::StateTransitionVerificationFailed {
+        let next_hash = acc.wind_step(&canonical_delta, &metrics).map_err(|_| {
+            RsiEvidenceError::ConvergenceViolation {
                 step: expected_step,
-            })?;
+                reason: "step_convergence_bounds_violated".to_string(),
+            }
+        })?;
         if record.winding_index != acc.winding_index {
             return Err(RsiEvidenceError::WindingIndexMismatch {
                 step: expected_step,
@@ -310,6 +680,7 @@ pub fn verify_rsi_evidence_bundle(
                 step: expected_step,
             });
         }
+        prev_loss_e6 = Some(record.payload.loss_e6);
     }
 
     let declared_final_hash =
@@ -318,44 +689,79 @@ pub fn verify_rsi_evidence_bundle(
         return Err(RsiEvidenceError::FinalAccumulatorHashMismatch);
     }
 
-    // Verify kind:39000 Nostr telemetry binding (reject unsigned/unbound payloads)
-    if bundle.nostr_event.kind != 39000 {
-        return Err(RsiEvidenceError::InvalidNostrKind(bundle.nostr_event.kind));
+    // Verify NIP-01 + BIP-340 kind:39000 Nostr telemetry binding
+    let nostr = &bundle.nostr_event;
+    if nostr.kind != NOSTR_KIND_RSI_EVIDENCE {
+        return Err(RsiEvidenceError::InvalidNostrKind(nostr.kind));
     }
-    let content = &bundle.nostr_event.content;
+    if let Some(allowed) = &trusted_set {
+        if !allowed.contains(nostr.pubkey.as_str()) {
+            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "untrusted_nostr_pubkey".to_string(),
+            ));
+        }
+    }
+    let expected_event_id = compute_nip01_event_id(nostr)?;
+    if nostr.id != expected_event_id {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr_event_id_mismatch".to_string(),
+        ));
+    }
+    verify_bip340_signature(&nostr.id, &nostr.pubkey, &nostr.sig)?;
+
+    let content: RsiNostrContent = serde_json::from_str(&nostr.content).map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_content_json".to_string())
+    })?;
+
     match content.schema_version.as_deref() {
         Some(v) if v == RSI_STEP_DELTA_SCHEMA_VERSION => {}
-        other => {
-            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
-                "missing or invalid nostr schema_version: {other:?}"
-            )));
+        _ => {
+            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "nostr_schema_version_mismatch".to_string(),
+            ));
         }
     }
 
     let declared_state_digest = content.state_digest.as_deref().ok_or_else(|| {
-        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr state_digest".to_string())
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing_nostr_state_digest".to_string())
     })?;
     let declared_state_digest = parse_digest("nostr_event.state_digest", declared_state_digest)?;
-    let computed_state_digest = compute_nostr_state_digest(content)?;
+    let computed_state_digest = compute_nostr_state_digest(&content)?;
     if declared_state_digest != computed_state_digest {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "nostr state_digest mismatch".to_string(),
+            "nostr_state_digest_mismatch".to_string(),
+        ));
+    }
+
+    if content.dim != bundle.dim {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr_dim_mismatch".to_string(),
+        ));
+    }
+    if content.mode != bundle.mode {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr_mode_mismatch".to_string(),
+        ));
+    }
+    if content.version != bundle.script_version {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr_version_mismatch".to_string(),
         ));
     }
 
     let declared_nostr_acc = content.accumulator_hash.as_deref().ok_or_else(|| {
-        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr accumulator_hash".to_string())
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing_nostr_accumulator_hash".to_string())
     })?;
     let declared_nostr_acc = parse_digest("nostr_event.accumulator_hash", declared_nostr_acc)?;
     if declared_nostr_acc != acc.accumulator_hash {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "nostr accumulator_hash does not match final accumulator hash".to_string(),
+            "nostr_accumulator_hash_mismatch".to_string(),
         ));
     }
 
     let declared_bundle_digest = content.delta_bundle_digest.as_deref().ok_or_else(|| {
         RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "missing nostr delta_bundle_digest".to_string(),
+            "missing_nostr_delta_bundle_digest".to_string(),
         )
     })?;
     let declared_bundle_digest =
@@ -363,7 +769,29 @@ pub fn verify_rsi_evidence_bundle(
     let computed_bundle_digest = hash_blake3(&concatenated_delta_digests);
     if declared_bundle_digest != computed_bundle_digest {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "nostr delta_bundle_digest mismatch".to_string(),
+            "nostr_delta_bundle_digest_mismatch".to_string(),
+        ));
+    }
+
+    let declared_policy_digest = content.policy_digest.as_deref().ok_or_else(|| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing_nostr_policy_digest".to_string())
+    })?;
+    let declared_policy_digest = parse_digest("nostr_event.policy_digest", declared_policy_digest)?;
+    let computed_policy_digest = compute_policy_digest(&bundle.convergence_bounds)?;
+    if declared_policy_digest != computed_policy_digest {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr_policy_digest_mismatch".to_string(),
+        ));
+    }
+
+    let declared_header_digest = parse_digest(
+        "nostr_event.bundle_header_digest",
+        &content.bundle_header_digest,
+    )?;
+    let computed_header_digest = compute_bundle_header_digest(bundle)?;
+    if declared_header_digest != computed_header_digest {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr_bundle_header_digest_mismatch".to_string(),
         ));
     }
 
