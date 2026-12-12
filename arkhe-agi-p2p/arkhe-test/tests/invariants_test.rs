@@ -509,8 +509,7 @@ fn test_invariant_i07_human_governance_constitution_protected() {
 fn test_invariant_i08_reward_requires_verified_proof() {
     struct RewardSettlementEngine {
         channel: PaymentChannel,
-        sender_signing_key: arkhe_crypto::Ed25519SigningKey,
-        last_verified_nonce: u64,
+        channel_signer: MlDsa65KeyPair,
         trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>,
     }
 
@@ -528,28 +527,23 @@ fn test_invariant_i08_reward_requires_verified_proof() {
             }
             let settlement = self
                 .channel
-                .stream_payment(amount, &self.sender_signing_key)
+                .stream_payment(amount, &self.channel_signer)
                 .map_err(|_| "Channel failure")?;
-            settlement
-                .verify(
-                    &self.channel.channel_id,
-                    &self.channel.sender_pubkey,
-                    self.last_verified_nonce,
-                )
-                .map_err(|_| "Settlement signature verification failed")?;
-            self.last_verified_nonce = settlement.nonce;
             Ok(settlement.cumulative_amount)
         }
     }
 
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let sender_signing_key = arkhe_crypto::Ed25519SigningKey::from_bytes(&[0x51u8; 32]);
-    let sender_pubkey = sender_signing_key.verifying_key().to_bytes();
-    let channel = PaymentChannel::new("escrow".into(), sender_pubkey, "worker_node".into(), 1000);
+    let channel_signer = MlDsa65KeyPair::generate();
+    let channel = PaymentChannel::new(
+        "escrow".into(),
+        channel_signer.public.clone(),
+        "worker_node".into(),
+        1000,
+    );
     let mut engine = RewardSettlementEngine {
         channel,
-        sender_signing_key,
-        last_verified_nonce: 0,
+        channel_signer,
         trusted_keys: vec![signer.public_key().clone()],
     };
 

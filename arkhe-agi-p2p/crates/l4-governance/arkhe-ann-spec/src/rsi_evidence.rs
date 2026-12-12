@@ -1,17 +1,15 @@
 use crate::{AnnSpecError, ConvergenceBounds, StepMetrics, WindingAccumulatorState};
 use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::{
-    sign_ed25519, verify_ed25519_against, Ed25519SigningKey, ED25519_PUBLIC_KEY_LEN,
-    ED25519_SIGNATURE_LEN,
+    verify_bip340_schnorr, TrustRootRegistry, BIP340_PUBLIC_KEY_LEN, BIP340_SIGNATURE_LEN,
 };
+use k256::schnorr::SigningKey as SchnorrSigningKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Versioned canonical RSI step-delta schema identifier shared with `arkhe-rsi-jax`.
 pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v2";
-
-/// Domain-separation tag for canonical Ed25519 signatures on `RsiNostrEvent`.
-pub const NOSTR_EVENT_SIGNING_DOMAIN: &str = "arkhe.rsi.nostr_event.ed25519.v1";
 
 /// Fixed-point scaling factor (1e6) used to avoid cross-language float formatting drift.
 pub const METRIC_SCALE: f64 = 1_000_000.0;
@@ -55,6 +53,10 @@ pub enum RsiEvidenceError {
     },
     #[error("divergência de accumulator_hash no passo {step}")]
     AccumulatorHashMismatch { step: u64 },
+    #[error("métrica inválida ou estouro aritmético no passo {step} (campo {field})")]
+    InvalidStepMetric { step: u64, field: &'static str },
+    #[error("limites de convergência violados no passo {step}")]
+    ConvergenceViolation { step: u64 },
     #[error("falha na verificação de transição de estado no passo {step}")]
     StateTransitionVerificationFailed { step: u64 },
     #[error("violação dos limites de convergência no passo {step}: {reason}")]
@@ -63,6 +65,12 @@ pub enum RsiEvidenceError {
     FinalAccumulatorHashMismatch,
     #[error("tipo de nostr_event inválido: esperado 39000, obtido {0}")]
     InvalidNostrKind(u64),
+    #[error("ID do evento Nostr NIP-01 inválido")]
+    InvalidNostrEventId,
+    #[error("chave pública Nostr não está presente na raiz confiável")]
+    UntrustedNostrPubkey,
+    #[error("assinatura BIP-340 Schnorr do evento Nostr inválida: {0}")]
+    InvalidNostrSignature(String),
     #[error("telemetria nostr não assinada ou inválida segundo o esquema: {0}")]
     UnsignedOrUnboundTelemetry(String),
 }
@@ -190,9 +198,9 @@ pub struct RsiNostrContent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsiNostrEvent {
-    pub content: RsiNostrContent,
-    #[serde(default)]
-    pub created_at: Option<u64>,
+    pub id: String,
+    pub pubkey: String,
+    pub created_at: u64,
     pub kind: u64,
     #[serde(default)]
     pub pubkey: Option<String>,
@@ -259,63 +267,87 @@ impl RsiNostrEvent {
         serde_json::to_vec(&canonical).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))
     }
 
-    /// Assina este evento `RsiNostrEvent` com Ed25519, preenchendo `created_at`, `pubkey` e `signature`.
-    pub fn sign(
-        &mut self,
-        signing_key: &Ed25519SigningKey,
+    /// Constructs and signs a canonical NIP-01 event using BIP-340 Schnorr.
+    pub fn sign_new(
+        signing_key: &SchnorrSigningKey,
         created_at: u64,
-    ) -> Result<(), RsiEvidenceError> {
-        self.created_at = Some(created_at);
-        self.pubkey = Some(hex::encode(signing_key.verifying_key().to_bytes()));
-        let signing_bytes = self.canonical_signing_bytes()?;
-        let sig = sign_ed25519(signing_key, &signing_bytes);
-        self.signature = Some(hex::encode(sig));
+        kind: u64,
+        tags: Vec<Vec<String>>,
+        content: &RsiNostrContent,
+        aux_rand: &[u8; 32],
+    ) -> Result<Self, RsiEvidenceError> {
+        let pubkey = hex::encode(signing_key.verifying_key().to_bytes());
+        let content_json = serde_json::to_string(content)
+            .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+        let mut event = Self {
+            id: String::new(),
+            pubkey,
+            created_at,
+            kind,
+            tags,
+            content: content_json,
+            sig: String::new(),
+        };
+        let event_id = event.compute_event_id()?;
+        let sig = signing_key
+            .sign_raw(&event_id, aux_rand)
+            .map_err(|e| RsiEvidenceError::InvalidNostrSignature(e.to_string()))?;
+        event.id = hex::encode(event_id);
+        event.sig = hex::encode(sig.to_bytes());
+        Ok(event)
+    }
+
+    /// Verifies the NIP-01 SHA-256 event ID, pinned x-only pubkey, and BIP-340 Schnorr signature.
+    pub fn verify_nip01(&self, trusted_pubkeys: &[[u8; 32]]) -> Result<(), RsiEvidenceError> {
+        if trusted_pubkeys.is_empty() {
+            return Err(RsiEvidenceError::UntrustedNostrPubkey);
+        }
+
+        let pubkey_bytes =
+            parse_fixed_lowercase_hex::<BIP340_PUBLIC_KEY_LEN>("nostr_event.pubkey", &self.pubkey)?;
+        if !trusted_pubkeys.contains(&pubkey_bytes) {
+            return Err(RsiEvidenceError::UntrustedNostrPubkey);
+        }
+
+        let declared_id = parse_fixed_lowercase_hex::<32>("nostr_event.id", &self.id)?;
+        let computed_id = self.compute_event_id()?;
+        if declared_id != computed_id {
+            return Err(RsiEvidenceError::InvalidNostrEventId);
+        }
+
+        let sig_bytes =
+            parse_fixed_lowercase_hex::<BIP340_SIGNATURE_LEN>("nostr_event.sig", &self.sig)?;
+        verify_bip340_schnorr(&pubkey_bytes, &computed_id, &sig_bytes)
+            .map_err(|e| RsiEvidenceError::InvalidNostrSignature(e.to_string()))?;
+
         Ok(())
     }
+}
 
-    /// Verifica a assinatura Ed25519 estrita deste evento contra as raízes confiáveis fixadas.
-    pub fn verify_signature(&self, trusted_pubkeys: &[[u8; 32]]) -> Result<(), RsiEvidenceError> {
-        if trusted_pubkeys.is_empty() {
-            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "trusted_pubkeys must not be empty".to_string(),
-            ));
-        }
-
-        let pubkey_hex = self.pubkey.as_deref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr pubkey".to_string())
-        })?;
-        let pubkey_raw = hex::decode(pubkey_hex).map_err(|e| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry(format!("invalid nostr pubkey hex: {e}"))
-        })?;
-        let pubkey_bytes: [u8; ED25519_PUBLIC_KEY_LEN] = pubkey_raw.try_into().map_err(|_| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "invalid nostr pubkey length: expected 32 bytes".to_string(),
-            )
-        })?;
-        if pubkey_hex != hex::encode(pubkey_bytes) {
-            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "non-canonical nostr pubkey hex encoding".to_string(),
-            ));
-        }
-
-        let sig_hex = self.signature.as_deref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr signature".to_string())
-        })?;
-        let sig_raw = hex::decode(sig_hex).map_err(|e| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
-                "invalid nostr signature hex: {e}"
-            ))
-        })?;
-        let sig_bytes: [u8; ED25519_SIGNATURE_LEN] = sig_raw.try_into().map_err(|_| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "invalid nostr signature length: expected 64 bytes".to_string(),
-            )
-        })?;
-
-        let signing_bytes = self.canonical_signing_bytes()?;
-        verify_ed25519_against(&pubkey_bytes, &signing_bytes, &sig_bytes, trusted_pubkeys)
-            .map_err(|e| RsiEvidenceError::UnsignedOrUnboundTelemetry(e.to_string()))
+fn parse_fixed_lowercase_hex<const N: usize>(
+    field: &'static str,
+    hex_str: &str,
+) -> Result<[u8; N], RsiEvidenceError> {
+    if hex_str.len() != N * 2
+        || !hex_str
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(RsiEvidenceError::InvalidDigest {
+            field,
+            reason: format!("expected {} lowercase hex characters", N * 2),
+        });
     }
+    let decoded = hex::decode(hex_str).map_err(|e| RsiEvidenceError::InvalidDigest {
+        field,
+        reason: e.to_string(),
+    })?;
+    decoded
+        .try_into()
+        .map_err(|_| RsiEvidenceError::InvalidDigest {
+            field,
+            reason: format!("expected {N} bytes"),
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -622,11 +654,13 @@ fn verify_rsi_evidence_bundle_internal(
         return Err(RsiEvidenceError::FinalAccumulatorHashMismatch);
     }
 
-    // Verify kind:39000 Nostr telemetry binding (reject unsigned/unbound payloads)
+    // Verify kind:39000 NIP-01 Nostr event ID, pinned pubkey, and BIP-340 Schnorr signature
     if bundle.nostr_event.kind != 39000 {
         return Err(RsiEvidenceError::InvalidNostrKind(bundle.nostr_event.kind));
     }
-    let content = &bundle.nostr_event.content;
+    bundle.nostr_event.verify_nip01(trusted_nostr_pubkeys)?;
+
+    let content = bundle.nostr_event.parse_content()?;
     match content.schema_version.as_deref() {
         Some(v) if v == RSI_STEP_DELTA_SCHEMA_VERSION => {}
         other => {
@@ -640,7 +674,7 @@ fn verify_rsi_evidence_bundle_internal(
         RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr state_digest".to_string())
     })?;
     let declared_state_digest = parse_digest("nostr_event.state_digest", declared_state_digest)?;
-    let computed_state_digest = compute_nostr_state_digest(content)?;
+    let computed_state_digest = compute_nostr_state_digest(&content)?;
     if declared_state_digest != computed_state_digest {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
             "nostr state_digest mismatch".to_string(),

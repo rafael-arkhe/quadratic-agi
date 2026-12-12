@@ -8,17 +8,20 @@ use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::{Ed25519SigningKey, MlDsa65KeyPair};
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
+use k256::schnorr::SigningKey as SchnorrSigningKey;
 
 const REAL_RSI_FIXTURE: &str = include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+const FIXTURE_PUBKEY_HEX: &str = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
 
 fn load_fixture() -> RsiEvidenceBundle {
     serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical RSI evidence fixture JSON")
 }
 
-fn fixture_trusted_pubkey() -> [u8; 32] {
-    Ed25519SigningKey::from_bytes(&[0x42u8; 32])
-        .verifying_key()
-        .to_bytes()
+fn fixture_pubkey() -> [u8; 32] {
+    hex::decode(FIXTURE_PUBKEY_HEX)
+        .expect("valid fixture pubkey hex")
+        .try_into()
+        .expect("32-byte x-only pubkey")
 }
 
 /// Verifies cross-repository byte-identical canonical JSON and BLAKE3 parity between
@@ -144,7 +147,9 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
 
     // 5. Legacy unsigned / unbound kind:39000 telemetry without digest, policy_digest, or signature is rejected
     let mut unsigned_nostr = load_fixture();
-    unsigned_nostr.nostr_event.content.state_digest = None;
+    let mut content = unsigned_nostr.nostr_event.parse_content().unwrap();
+    content.state_digest = None;
+    unsigned_nostr.nostr_event = resign_nostr_event(&unsigned_nostr.nostr_event, &content);
     assert!(matches!(
         verify_rsi_evidence_bundle_with_policy(&unsigned_nostr, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
@@ -164,8 +169,14 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
+    // 5b. Untrusted pubkey and forged Schnorr signature are rejected
+    let bundle = load_fixture();
+    assert_eq!(
+        verify_rsi_evidence_bundle(&bundle, bounds, &[[0x22; 32]]),
+        Err(RsiEvidenceError::UntrustedNostrPubkey)
+    );
     let mut forged_sig = load_fixture();
-    forged_sig.nostr_event.signature = Some("ab".repeat(64));
+    forged_sig.nostr_event.sig = "ab".repeat(64);
     assert!(matches!(
         verify_rsi_evidence_bundle_with_policy(&forged_sig, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))

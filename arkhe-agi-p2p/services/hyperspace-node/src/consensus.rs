@@ -1,5 +1,6 @@
+use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Authenticated peer endpoint in the Mysticeti DAG cluster.
 #[derive(Clone, Debug)]
@@ -147,11 +148,11 @@ impl MysticetiConsensusEngine {
 
     pub fn with_validators(
         node_id: String,
-        validators: HashMap<String, [u8; 32]>,
+        validators: BTreeMap<String, MlDsa65PublicKey>,
     ) -> Result<Self, ConsensusError> {
         Ok(Self {
             node_id,
-            dag: MysticetiDagState::with_validators(validators)?,
+            dag: MysticetiDagState::from_committee(validators)?,
         })
     }
 

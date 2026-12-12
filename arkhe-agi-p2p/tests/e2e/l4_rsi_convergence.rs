@@ -4,9 +4,12 @@ mod tests {
         verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
         RsiEvidenceError, WindingAccumulatorState, FIXED_POINT_SCALE,
     };
-    use arkhe_crypto::Ed25519SigningKey;
+    use arkhe_crypto::TrustRootRegistry;
+    use k256::schnorr::SigningKey as SchnorrSigningKey;
 
     const RSI_STEP_DELTA_FIXTURE: &str = include_str!("../fixtures/rsi_step_delta_v3_3_sharp.json");
+    const FIXTURE_PUBKEY_HEX: &str =
+        "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
 
     #[test]
     fn test_e2e_l4_rsi_step_delta_convergence_verification() {
@@ -44,9 +47,25 @@ mod tests {
             bundle.final_accumulator_hash
         );
 
-        // Tampering with final accumulator hash in nostr telemetry must fail closed
+        // Strict bounds (default max_weight_norm_fp = 100.0) must reject step 1 grad_norm (~3028.51)
+        assert_eq!(
+            verify_rsi_evidence_bundle(&bundle, ConvergenceBounds::default(), &[pubkey]),
+            Err(RsiEvidenceError::ConvergenceViolation { step: 1 })
+        );
+
+        // Tampering with final accumulator hash in nostr telemetry and re-signing must fail closed
         let mut tampered = bundle.clone();
-        tampered.nostr_event.content.accumulator_hash = Some("00".repeat(32));
+        let mut content = tampered.nostr_event.parse_content().unwrap();
+        content.accumulator_hash = Some("00".repeat(32));
+        tampered.nostr_event = RsiNostrEvent::sign_new(
+            &fixture_signing_key(),
+            tampered.nostr_event.created_at,
+            tampered.nostr_event.kind,
+            tampered.nostr_event.tags.clone(),
+            &content,
+            &[0u8; 32],
+        )
+        .unwrap();
         assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(&tampered, &policy, &[trusted_pubkey]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
