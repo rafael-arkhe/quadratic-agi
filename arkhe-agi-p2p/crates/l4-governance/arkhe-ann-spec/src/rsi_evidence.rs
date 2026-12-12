@@ -1,4 +1,4 @@
-use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState};
+use crate::{AnnSpecError, ConvergenceBounds, StepMetrics, WindingAccumulatorState};
 use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::{
     sign_ed25519, verify_ed25519_against, Ed25519SigningKey, ED25519_PUBLIC_KEY_LEN,
@@ -51,6 +51,8 @@ pub enum RsiEvidenceError {
     AccumulatorHashMismatch { step: u64 },
     #[error("falha na verificação de transição de estado no passo {step}")]
     StateTransitionVerificationFailed { step: u64 },
+    #[error("violação dos limites de convergência no passo {step}: {reason}")]
+    ConvergenceViolation { step: u64, reason: String },
     #[error("divergência de final_accumulator_hash no pacote")]
     FinalAccumulatorHashMismatch,
     #[error("tipo de nostr_event inválido: esperado 39000, obtido {0}")]
@@ -356,19 +358,58 @@ pub fn extract_step_metrics(
     previous_loss_e6: Option<i64>,
 ) -> Result<StepMetrics, RsiEvidenceError> {
     let step = payload.step_index;
-    let weight_norm_fp = u64::try_from(payload.grad_norm_e6)
-        .map_err(|_| RsiEvidenceError::StateTransitionVerificationFailed { step })?;
-    let entropy_fp = u64::try_from(payload.entropy_e6)
-        .map_err(|_| RsiEvidenceError::StateTransitionVerificationFailed { step })?;
+    if payload.grad_norm_e6 < 0 {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: format!("grad_norm_e6 negativo ({})", payload.grad_norm_e6),
+        });
+    }
+    if payload.entropy_e6 < 0 {
+        return Err(RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: format!("entropy_e6 negativo ({})", payload.entropy_e6),
+        });
+    }
     let loss_delta_fp = match previous_loss_e6 {
-        Some(prev_loss) => payload
-            .loss_e6
-            .checked_sub(prev_loss)
-            .ok_or(RsiEvidenceError::StateTransitionVerificationFailed { step })?,
         None => 0,
+        Some(prev) => payload.loss_e6.checked_sub(prev).ok_or_else(|| {
+            RsiEvidenceError::ConvergenceViolation {
+                step,
+                reason: "estouro aritmético ao calcular loss_delta_e6".to_string(),
+            }
+        })?,
     };
+    Ok(StepMetrics::new(
+        payload.grad_norm_e6 as u64,
+        loss_delta_fp,
+        payload.entropy_e6 as u64,
+    ))
+}
 
-    Ok(StepMetrics::new(weight_norm_fp, loss_delta_fp, entropy_fp))
+fn describe_convergence_breach(metrics: &StepMetrics, bounds: &ConvergenceBounds) -> String {
+    if metrics.weight_norm_fp > bounds.max_weight_norm_fp {
+        format!(
+            "grad_norm_e6 ({}) excede max_weight_norm_fp ({})",
+            metrics.weight_norm_fp, bounds.max_weight_norm_fp
+        )
+    } else if metrics.loss_delta_fp > bounds.max_loss_delta_fp {
+        format!(
+            "loss_delta_e6 ({}) excede max_loss_delta_fp ({})",
+            metrics.loss_delta_fp, bounds.max_loss_delta_fp
+        )
+    } else if metrics.entropy_fp < bounds.min_entropy_fp {
+        format!(
+            "entropy_e6 ({}) abaixo de min_entropy_fp ({})",
+            metrics.entropy_fp, bounds.min_entropy_fp
+        )
+    } else if metrics.entropy_fp > bounds.max_entropy_fp {
+        format!(
+            "entropy_e6 ({}) excede max_entropy_fp ({})",
+            metrics.entropy_fp, bounds.max_entropy_fp
+        )
+    } else {
+        "limites de convergência violados".to_string()
+    }
 }
 
 /// Replay a canonical RSI step-delta evidence bundle through `WindingAccumulatorState`
@@ -377,6 +418,24 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     bundle: &RsiEvidenceBundle,
     bounds: ConvergenceBounds,
     trusted_pubkeys: &[[u8; 32]],
+) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    verify_rsi_evidence_bundle_internal(bundle, &bounds, Some(trusted_pubkeys))
+}
+
+/// Replay a canonical RSI step-delta evidence bundle through `WindingAccumulatorState`
+/// enforcing caller-specified [`ConvergenceBounds`] on the real step metrics extracted
+/// from each [`RsiStepDeltaPayload`] without requiring Ed25519 trust roots.
+pub fn verify_rsi_evidence_bundle_with_bounds(
+    bundle: &RsiEvidenceBundle,
+    bounds: &ConvergenceBounds,
+) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    verify_rsi_evidence_bundle_internal(bundle, bounds, None)
+}
+
+fn verify_rsi_evidence_bundle_internal(
+    bundle: &RsiEvidenceBundle,
+    bounds: &ConvergenceBounds,
+    trusted_pubkeys: Option<&[[u8; 32]]>,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
     if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
         return Err(RsiEvidenceError::UnsupportedSchemaVersion {
@@ -392,12 +451,18 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     }
     bounds
         .validate()
-        .map_err(|_| RsiEvidenceError::StateTransitionVerificationFailed { step: 0 })?;
+        .map_err(|_| RsiEvidenceError::ConvergenceViolation {
+            step: 0,
+            reason: format!(
+                "min_entropy_fp ({}) excede max_entropy_fp ({})",
+                bounds.min_entropy_fp, bounds.max_entropy_fp
+            ),
+        })?;
 
     let mut acc = WindingAccumulatorState::try_new(
         bundle.quasi_periodic_modulus,
         bundle.steps.len().max(1),
-        bounds,
+        *bounds,
     )
     .map_err(|_| RsiEvidenceError::InvalidModulus)?;
     let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
@@ -455,14 +520,19 @@ pub fn verify_rsi_evidence_bundle_with_policy(
         }
 
         let step_metrics = extract_step_metrics(&record.payload, previous_loss_e6)?;
-        previous_loss_e6 = Some(record.payload.loss_e6);
-
         let prev_hash = acc.accumulator_hash;
-        let next_hash = acc
-            .wind_step(&canonical_delta, &step_metrics)
-            .map_err(|_| RsiEvidenceError::StateTransitionVerificationFailed {
-                step: expected_step,
-            })?;
+        let next_hash =
+            acc.wind_step(&canonical_delta, &step_metrics)
+                .map_err(|err| match err {
+                    AnnSpecError::ConvergenceViolation => RsiEvidenceError::ConvergenceViolation {
+                        step: expected_step,
+                        reason: describe_convergence_breach(&step_metrics, bounds),
+                    },
+                    _ => RsiEvidenceError::StateTransitionVerificationFailed {
+                        step: expected_step,
+                    },
+                })?;
+        previous_loss_e6 = Some(record.payload.loss_e6);
         if record.winding_index != acc.winding_index {
             return Err(RsiEvidenceError::WindingIndexMismatch {
                 step: expected_step,
@@ -549,7 +619,9 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     }
 
     // Verify strict Ed25519 signature over canonical serialized event bytes against pinned trust roots
-    bundle.nostr_event.verify_signature(trusted_pubkeys)?;
+    if let Some(pubkeys) = trusted_pubkeys {
+        bundle.nostr_event.verify_signature(pubkeys)?;
+    }
 
     Ok(acc)
 }
@@ -671,26 +743,26 @@ mod tests {
 
         // Negative grad_norm_e6 rejected
         payload.grad_norm_e6 = -1;
-        assert_eq!(
+        assert!(matches!(
             extract_step_metrics(&payload, None),
-            Err(RsiEvidenceError::StateTransitionVerificationFailed { step: 1 })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+        ));
         payload.grad_norm_e6 = 1_500_000;
 
         // Negative entropy_e6 rejected
         payload.entropy_e6 = -5;
-        assert_eq!(
+        assert!(matches!(
             extract_step_metrics(&payload, None),
-            Err(RsiEvidenceError::StateTransitionVerificationFailed { step: 1 })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+        ));
         payload.entropy_e6 = 500_000;
 
         // Checked subtraction overflow rejected
         payload.loss_e6 = i64::MIN;
-        assert_eq!(
+        assert!(matches!(
             extract_step_metrics(&payload, Some(1)),
-            Err(RsiEvidenceError::StateTransitionVerificationFailed { step: 1 })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+        ));
     }
 
     #[test]
@@ -725,10 +797,10 @@ mod tests {
             &[(11 * FIXED_POINT_SCALE as i64, 1_500_000, 1_000_000)],
             &sk,
         );
-        assert_eq!(
+        assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(&bad_grad, bounds, &[pk]),
-            Err(RsiEvidenceError::StateTransitionVerificationFailed { step: 1 })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+        ));
 
         // Out-of-bounds loss_e6 delta fails on step 2
         let bad_loss_delta = build_signed_bundle(
@@ -738,10 +810,10 @@ mod tests {
             ],
             &sk,
         );
-        assert_eq!(
+        assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(&bad_loss_delta, bounds, &[pk]),
-            Err(RsiEvidenceError::StateTransitionVerificationFailed { step: 2 })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 2, .. })
+        ));
 
         // Out-of-bounds entropy_e6 fails
         let bad_entropy = build_signed_bundle(
@@ -752,10 +824,10 @@ mod tests {
             )],
             &sk,
         );
-        assert_eq!(
+        assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(&bad_entropy, bounds, &[pk]),
-            Err(RsiEvidenceError::StateTransitionVerificationFailed { step: 1 })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+        ));
 
         // Unsigned Nostr event fails
         let mut unsigned = valid.clone();
