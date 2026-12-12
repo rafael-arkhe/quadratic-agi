@@ -17,7 +17,9 @@ pub enum ZkmlError {
     #[error("os bytes da prova ZKML estão vazios")]
     EmptyProof,
 
-    #[error("sistema de prova ZKML '{proof_system}' não está implementado; falhando de forma fechada")]
+    #[error(
+        "sistema de prova ZKML '{proof_system}' não está implementado; falhando de forma fechada"
+    )]
     UnimplementedProofSystem { proof_system: String },
 
     #[error("falha na verificação da prova ZKML: {reason}")]

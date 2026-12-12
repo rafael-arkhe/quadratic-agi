@@ -9,8 +9,8 @@
 
 pub use arkhe_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
-    verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
-    PROFILE_DIGEST_HEX, PROFILE_ID,
+    verify_inclusion_proof_bytes_checked, verify_inclusion_proof_checked, ConsistencyProof,
+    InclusionProof, Mmr, MmrError, PROFILE_DIGEST_HEX, PROFILE_ID,
 };
 
 #[derive(Debug, Clone)]

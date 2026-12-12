@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hmac
 import json
 from typing import Any, Optional, Sequence, TypeVar
@@ -10,14 +10,10 @@ except ImportError:
 
 SIG_ALG_MLDSA65 = "ml-dsa-65"
 SIG_ALG_ED25519 = "ed25519"
+SIGNATURE_ALGORITHM_MLDSA65 = SIG_ALG_MLDSA65
+SIGNATURE_ALGORITHM_ED25519 = SIG_ALG_ED25519
 
-
-def _require_native():
-    if _native is None:
-        raise RuntimeError("kernel nativo arkhe_attestation._native indisponível")
-    return _native
-
-SUPPORTED_SIGNATURE_ALGORITHMS = ("ed25519", "mldsa65")
+SUPPORTED_SIGNATURE_ALGORITHMS = ("ed25519", "mldsa65", "ml-dsa-65")
 SIGNED_ATTESTATION_SCHEMA = "arkhe.signed_attestation.v1"
 
 _ATTESTATION_FIELDS = (
@@ -35,8 +31,23 @@ _ATTESTATION_FIELDS = (
 
 _AttestationT = TypeVar("_AttestationT", bound="Attestation")
 
-SIGNATURE_ALGORITHM_MLDSA65 = "ml-dsa-65"
-SIGNATURE_ALGORITHM_ED25519 = "ed25519"
+
+def _require_native():
+    if _native is None:
+        raise RuntimeError("kernel nativo arkhe_attestation._native indisponível")
+    return _native
+
+
+def _normalize_algorithm(algorithm: str) -> str:
+    alg = algorithm.strip().lower()
+    if alg in ("mldsa65", "ml-dsa-65"):
+        return SIG_ALG_MLDSA65
+    if alg == "ed25519":
+        return SIG_ALG_ED25519
+    raise ValueError(
+        f"algoritmo de assinatura não suportado: {algorithm!r}. "
+        f"Use um de: {', '.join(SUPPORTED_SIGNATURE_ALGORITHMS)}"
+    )
 
 
 @dataclass(frozen=True)
@@ -54,6 +65,7 @@ class Attestation:
     for RFC 8949 canonical CBOR encoding, BLAKE3 domain-separated digests,
     and Ed25519 / FIPS 204 ML-DSA-65 signature verification.
     """
+
     name: str
     item_count: int
     falsifier_count: int
@@ -67,6 +79,10 @@ class Attestation:
     signature_algorithm: Optional[str] = None
     signer_public_key: Optional[bytes] = None
     signature: Optional[bytes] = None
+
+    @property
+    def public_key(self) -> Optional[bytes]:
+        return self.signer_public_key
 
     def compute_record_hash(self) -> str:
         return self.compute_digest()
@@ -144,6 +160,22 @@ class Attestation:
         native = _require_native()
         return native.sign_ed25519(secret_key, self.signing_message())
 
+    def with_ed25519_signature(
+        self: _AttestationT,
+        secret_key: bytes,
+        public_key: Optional[bytes] = None,
+    ) -> _AttestationT:
+        pk = derive_ed25519_public_key(secret_key) if public_key is None else public_key
+        digest = self.compute_digest()
+        sig = self.sign_ed25519(secret_key)
+        return replace(
+            self,
+            record_hash=digest,
+            signature_algorithm=SIG_ALG_ED25519,
+            signer_public_key=pk,
+            signature=sig,
+        )
+
     def verify_ed25519(
         self,
         public_key: bytes,
@@ -162,6 +194,21 @@ class Attestation:
         native = _require_native()
         return native.sign_mldsa65(secret_key, self.signing_message())
 
+    def with_mldsa65_signature(
+        self: _AttestationT,
+        public_key: bytes,
+        secret_key: bytes,
+    ) -> _AttestationT:
+        digest = self.compute_digest()
+        sig = self.sign_mldsa65(secret_key)
+        return replace(
+            self,
+            record_hash=digest,
+            signature_algorithm=SIG_ALG_MLDSA65,
+            signer_public_key=public_key,
+            signature=sig,
+        )
+
     def verify_mldsa65(
         self,
         public_key: bytes,
@@ -176,6 +223,29 @@ class Attestation:
             list(trusted_keys),
         )
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "item_count": self.item_count,
+            "falsifier_count": self.falsifier_count,
+            "status": self.status,
+            "artifact_hash": self.artifact_hash,
+            "tree_commit": self.tree_commit,
+            "counterexamples_executed": self.counterexamples_executed,
+            "counterexamples_survived": self.counterexamples_survived,
+            "counterexamples_equivalent": self.counterexamples_equivalent,
+            "record_hash": self.record_hash,
+            "signature_algorithm": self.signature_algorithm,
+            "signer_public_key": (
+                self.signer_public_key.hex()
+                if self.signer_public_key is not None
+                else None
+            ),
+            "signature": (
+                self.signature.hex() if self.signature is not None else None
+            ),
+        }
+
 
 @dataclass(frozen=True)
 class SignedAttestation:
@@ -185,6 +255,7 @@ class SignedAttestation:
     Vincula o payload `Attestation` ao seu digest BLAKE3 canônico (via CBOR
     nativo em Rust) e a uma assinatura Ed25519 ou FIPS 204 ML-DSA-65.
     """
+
     attestation: Attestation
     algorithm: str
     public_key: bytes
@@ -199,18 +270,14 @@ class SignedAttestation:
         public_key: bytes,
         secret_key: bytes,
     ) -> "SignedAttestation":
-        if algorithm not in SUPPORTED_SIGNATURE_ALGORITHMS:
-            raise ValueError(
-                f"algoritmo de assinatura não suportado: {algorithm!r}. "
-                f"Use um de: {', '.join(SUPPORTED_SIGNATURE_ALGORITHMS)}"
-            )
+        norm_alg = _normalize_algorithm(algorithm)
         if not isinstance(public_key, bytes) or not public_key:
             raise ValueError("public_key deve ser bytes não vazio")
         if not isinstance(secret_key, bytes) or not secret_key:
             raise ValueError("secret_key deve ser bytes não vazio")
 
         digest = attestation.compute_digest()
-        if algorithm == "ed25519":
+        if norm_alg == SIG_ALG_ED25519:
             signature = attestation.sign_ed25519(secret_key)
         else:
             signature = attestation.sign_mldsa65(secret_key)
@@ -222,6 +289,25 @@ class SignedAttestation:
             signature=signature,
             digest=digest,
         )
+
+    @classmethod
+    def sign_ed25519(
+        cls,
+        attestation: Attestation,
+        secret_key: bytes,
+        public_key: Optional[bytes] = None,
+    ) -> "SignedAttestation":
+        pk = derive_ed25519_public_key(secret_key) if public_key is None else public_key
+        return cls.sign(attestation, SIG_ALG_ED25519, pk, secret_key)
+
+    @classmethod
+    def sign_mldsa65(
+        cls,
+        attestation: Attestation,
+        secret_key: bytes,
+        public_key: bytes,
+    ) -> "SignedAttestation":
+        return cls.sign(attestation, SIG_ALG_MLDSA65, public_key, secret_key)
 
     def to_dict(self) -> dict[str, Any]:
         att = self.attestation
@@ -334,6 +420,10 @@ def generate_ed25519_keypair() -> tuple[bytes, bytes]:
     return _require_native().generate_ed25519_keypair()
 
 
+def derive_ed25519_public_key(secret_key: bytes) -> bytes:
+    return _require_native().derive_ed25519_public_key(secret_key)
+
+
 def generate_mldsa65_keypair() -> tuple[bytes, bytes]:
     return _require_native().generate_mldsa65_keypair()
 
@@ -342,5 +432,9 @@ def canonicalize_rfc0002_object(object_type: str, obj: dict) -> tuple[bytes, str
     return _require_native().canonicalize_rfc0002_object(object_type, json.dumps(obj))
 
 
-def evaluate_rfc0002_conformance(case_input: dict) -> str:
-    return _require_native().evaluate_rfc0002_conformance(json.dumps(case_input))
+def evaluate_rfc0002_conformance(
+    case_input: dict,
+    trusted_keys: Optional[Sequence[bytes]] = None,
+) -> str:
+    keys = [bytes(k) for k in trusted_keys] if trusted_keys is not None else None
+    return _require_native().evaluate_rfc0002_conformance(json.dumps(case_input), keys)
