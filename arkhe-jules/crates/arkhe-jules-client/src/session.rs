@@ -8,7 +8,7 @@ pub struct CreateSessionRequest<'a> {
     pub source_context: SourceContext<'a>,
     #[serde(rename = "requirePlanApproval")]
     pub require_plan_approval: bool,
-    #[serde(rename = "automationMode")]
+    #[serde(rename = "automationMode", skip_serializing_if = "Option::is_none")]
     pub automation_mode: Option<&'a str>,
 }
 
