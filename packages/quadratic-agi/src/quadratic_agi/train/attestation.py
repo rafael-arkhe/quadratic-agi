@@ -1,16 +1,27 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 from arkhe_attestation import Attestation, evaluate
 
 
 @dataclass(frozen=True)
 class VerifierAttestation(Attestation):
     @classmethod
-    def from_domain(cls, name, invariant_count, falsifier_count,
-                    status, verifier_hash, tree_commit,
-                    mutants_executed=0, mutants_survived=0,
-                    mutants_equivalent=0,
-                    record_hash: Optional[str] = None):
+    def from_domain(
+        cls,
+        name,
+        invariant_count,
+        falsifier_count,
+        status,
+        verifier_hash,
+        tree_commit,
+        mutants_executed=0,
+        mutants_survived=0,
+        mutants_equivalent=0,
+        record_hash: Optional[str] = None,
+        signature_algorithm: Optional[str] = None,
+        signer_public_key: Optional[bytes] = None,
+        signature: Optional[bytes] = None,
+    ):
         return cls(
             name=name,
             item_count=invariant_count,
@@ -22,8 +33,14 @@ class VerifierAttestation(Attestation):
             counterexamples_survived=mutants_survived,
             counterexamples_equivalent=mutants_equivalent,
             record_hash=record_hash,
+            signature_algorithm=signature_algorithm,
+            signer_public_key=signer_public_key,
+            signature=signature,
         )
 
 
-def evaluate_verifier(att: VerifierAttestation):
-    return evaluate(att)
+def evaluate_verifier(
+    att: VerifierAttestation,
+    trusted_keys: Sequence[bytes],
+):
+    return evaluate(att, trusted_keys=trusted_keys)
