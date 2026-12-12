@@ -53,21 +53,39 @@ def main(argv=None):
 
     if args.command == "audit":
         results = []
+        failed = False
         for k in args.k:
-            r = audit(
-                k,
-                timeout=args.timeout,
-                max_solutions=args.max_solutions,
-                verbose=not args.quiet,
-            )
-            if r is not None:
-                results.append(r)
+            try:
+                r = audit(
+                    k,
+                    timeout=args.timeout,
+                    max_solutions=args.max_solutions,
+                    verbose=not args.quiet,
+                )
+            except RuntimeError as exc:
+                print(
+                    f"[ERRO] Falha na auditoria para k={k}: {exc}",
+                    file=sys.stderr,
+                )
+                failed = True
+                continue
+
+            if r is None:
+                failed = True
+                continue
+
+            results.append(r)
+            if (
+                not r.get("agl_certified", False)
+                or r.get("bound_violations", 0) > 0
+            ):
+                failed = True
 
         if args.json:
             with open(args.json, "w", encoding="utf-8") as f:
                 json.dump(results, f, indent=2)
             print(f"\nResultados exportados para {args.json}")
-        return 0
+        return 1 if failed else 0
 
     parser.print_help()
     return 1

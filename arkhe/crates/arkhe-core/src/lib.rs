@@ -33,7 +33,7 @@ pub use enforcement::{
     FailClosedGate, GovernanceGateVerifier, TcbEpistemicVerifier, Verdict, Verifier,
 };
 pub use evidence::{EvidenceVerifier, TrustStore, VerifiedRfc0002Record};
-pub use executor::{AuthorizedAction, Effect, Executor};
+pub use executor::{AuthorizedAction, Effect, Executor, GovernanceApprovalHook};
 pub use governance::{
     AuthorityOrigin, ConstitutionalEnvelope, GovernanceVerifier, GuardrailPolicyDelta,
     RsiUpdatePackage, RsiValidationEvidence,
@@ -422,5 +422,36 @@ mod tests {
         };
         let executor = Executor::with_evidential_client(effect, client);
         assert!(executor.run(auth, &Capability("write".into())).is_ok());
+    }
+
+    #[test]
+    fn kernel_strict_gate_denies_consequential_ops_with_only_default_verifiers() {
+        let mut gate = FailClosedGate::new();
+        gate.register(Box::new(TcbEpistemicVerifier));
+        gate.register(Box::new(AntiExpansionVerifier));
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("write".into()));
+        caps.grant(Capability("net".into()));
+        let limits = AutonomyLimits {
+            policy: DefaultPolicy,
+            allow_consequential: true,
+        };
+        let kernel = ArkheKernel::new(gate, limits, caps);
+
+        assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
+        assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());
+
+        let (write_action, _) = make_signed_write_action(b"missing-verifiers-1");
+        for action in [write_action, make_network_action(), make_replicate_action()] {
+            let verdict = kernel.authorize(&action);
+            assert!(
+                matches!(
+                    verdict,
+                    Err(Verdict::Denied { ref reason })
+                        if reason.contains("missing verifiers for required invariants")
+                ),
+                "expected fail-closed denial for missing invariants, got {verdict:?}"
+            );
+        }
     }
 }

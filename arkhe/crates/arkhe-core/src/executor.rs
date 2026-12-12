@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arkhe_wormgraph::{current_unix_timestamp, EvidentialLogClient, UnixEvidentialClient};
 
-use crate::autonomy::Action;
+use crate::autonomy::{Action, Operation};
 use crate::capabilities::{Capability, CapabilityNamespace};
 use crate::contracts::ContentHash;
 use crate::enforcement::applicable_invariants;
@@ -167,9 +167,13 @@ pub trait Effect: Send + Sync {
     fn apply(&self, action: &Action) -> Result<(), String>;
 }
 
+/// Gancho de aprovação de governança pré-execução para ações sensíveis (ex.: `Operation::ModelUpdate`).
+pub type GovernanceApprovalHook = Arc<dyn Fn(&Action) -> bool + Send + Sync>;
+
 pub struct Executor<E: Effect> {
     effect: E,
     evidential_client: Arc<dyn EvidentialLogClient>,
+    governance_hook: Option<GovernanceApprovalHook>,
 }
 
 impl<E: Effect> Executor<E> {
@@ -184,7 +188,17 @@ impl<E: Effect> Executor<E> {
         Self {
             effect,
             evidential_client,
+            governance_hook: None,
         }
+    }
+
+    /// Configura o predicado de governança pré-execução exigido para aprovar `Operation::ModelUpdate`.
+    pub fn with_governance_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&Action) -> bool + Send + Sync + 'static,
+    {
+        self.governance_hook = Some(Arc::new(hook));
+        self
     }
 
     pub fn evidential_client(&self) -> &Arc<dyn EvidentialLogClient> {
@@ -192,7 +206,8 @@ impl<E: Effect> Executor<E> {
     }
 
     /// Executa uma ação autorizada. Exige o token `AuthorizedAction` portador de prova,
-    /// valida o vínculo criptográfico com a operação e a capacidade exigida, e registra
+    /// valida o vínculo criptográfico com a operação e a capacidade exigida, verifica o
+    /// gancho de aprovação de governança para `Operation::ModelUpdate`, e registra
     /// intenção + resultado no daemon evidencial isolado em modo fail-closed.
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
         if let Err(err) = auth.verify_binding(required) {
@@ -213,6 +228,20 @@ impl<E: Effect> Executor<E> {
                     })?;
             }
             return Err(err);
+        }
+
+        if matches!(auth.action.operation, Operation::ModelUpdate(_)) {
+            let approved = self
+                .governance_hook
+                .as_ref()
+                .map(|hook| hook(&auth.action))
+                .unwrap_or(false);
+            if !approved {
+                return Err(
+                    "model update denied: governance approval hook required and must approve"
+                        .into(),
+                );
+            }
         }
 
         let intent_payload = serde_json::to_vec(&serde_json::json!({
@@ -334,5 +363,93 @@ mod tests {
         assert!(executor
             .run(mismatched, &Capability("other".into()))
             .is_err());
+    }
+
+    fn mint_model_update_token(caps: CapabilityNamespace) -> AuthorizedAction {
+        use crate::governance::{
+            AuthorityOrigin, ConstitutionalEnvelope, GuardrailPolicyDelta, RsiUpdatePackage,
+        };
+
+        let required_invariants = BTreeSet::from([
+            ArkheInvariant::InvArkhe14,
+            ArkheInvariant::InvArkhe15,
+            ArkheInvariant::InvArkhe17,
+        ]);
+        let pkg = RsiUpdatePackage {
+            changes_weights: true,
+            changes_constitution: false,
+            description: "executor-test-update".into(),
+            package_hash: [1u8; 32],
+            package_bytes: b"weights".to_vec(),
+            evidences: vec![],
+            guardrail_delta: GuardrailPolicyDelta::preserved(required_invariants, 2),
+            envelope: ConstitutionalEnvelope {
+                max_weight_delta_bps: 500,
+                observed_weight_delta_bps: 100,
+                allowed_capability_scope: BTreeSet::from(["model_update".into()]),
+                requested_capability_scope: BTreeSet::from(["model_update".into()]),
+                within_constitutional_bounds: true,
+            },
+            required_capability: Capability("model_update".into()),
+            authority_origin: AuthorityOrigin::DeterministicKernel,
+            confidence_override_requested: false,
+        };
+        let action = Action::new(Operation::ModelUpdate(pkg));
+        let digest = action.canonical_digest().unwrap();
+        let invariants: BTreeSet<ArkheInvariant> = applicable_invariants(&action.operation)
+            .iter()
+            .copied()
+            .collect();
+        AuthorizedAction::mint(
+            action,
+            caps,
+            digest,
+            invariants,
+            Some(Capability("model_update".into())),
+        )
+    }
+
+    #[test]
+    fn executor_denies_model_update_without_governance_approval() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = mint_model_update_token(caps);
+        let err = executor
+            .run(auth, &Capability("model_update".into()))
+            .expect_err("ModelUpdate must be denied without governance approval hook");
+        assert!(err.contains("governance approval"));
+    }
+
+    #[test]
+    fn executor_denies_model_update_when_governance_hook_rejects() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect).with_governance_hook(|_| false);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = mint_model_update_token(caps);
+        assert!(executor
+            .run(auth, &Capability("model_update".into()))
+            .is_err());
+    }
+
+    #[test]
+    fn executor_allows_model_update_when_governance_hook_approves() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect)
+            .with_governance_hook(|a| matches!(a.operation, Operation::ModelUpdate(_)));
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = mint_model_update_token(caps);
+        assert!(executor
+            .run(auth, &Capability("model_update".into()))
+            .is_ok());
     }
 }

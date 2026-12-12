@@ -13,6 +13,7 @@ arkhe-mmr = { path = "../../../crates/arkhe-mmr", features = ["wasm"] }
 arkhe-wormgraph = { path = "../arkhe-wormgraph", features = ["ephemeral-dev"] }
 rand.workspace = true
 ed25519-dalek.workspace = true
+fips204.workspace = true
 sha2.workspace = true
 
 [dependencies]

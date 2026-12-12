@@ -1218,4 +1218,74 @@ mod tests {
             "NEEDS_VERIFICATION"
         );
     }
+
+    #[test]
+    fn rfc0002_rejects_untrusted_self_signed_keys_and_unsigned_records() {
+        let (trusted_pk, _trusted_sk) = generate_ed25519_keypair();
+        let (untrusted_pk, untrusted_sk) = generate_ed25519_keypair();
+        let trusted = vec![trusted_pk.to_vec()];
+
+        let unsigned_record = serde_json::json!({
+            "intent_digest": "intent-1",
+            "verifier_principal": "verifier-a",
+            "result": "CERTIFIED",
+            "environment": "linux-x86_64",
+            "issued_at": 1000
+        });
+
+        // 1. Primary record without signature -> SIGNATURE_INVALID
+        let missing_sig_case = serde_json::json!({
+            "verification_record": unsigned_record
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&missing_sig_case, &trusted).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 2. Self-signed primary record with key absent from trusted_keys -> SIGNATURE_INVALID
+        let (_, _, sig_msg) =
+            canonicalize_rfc0002_object("VerificationRecord", &unsigned_record).unwrap();
+        let untrusted_sig = sign_ed25519(&untrusted_sk, &sig_msg).unwrap();
+        let mut self_signed_record = unsigned_record.clone();
+        self_signed_record["verifier_pubkey_hex"] = serde_json::json!(hex::encode(untrusted_pk));
+        self_signed_record["signature_hex"] = serde_json::json!(hex::encode(untrusted_sig));
+
+        let untrusted_case = serde_json::json!({
+            "verification_record": self_signed_record
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_case, &trusted).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 3. No trusted_keys supplied at all -> SIGNATURE_INVALID
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_case, &[]).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 4. Unsigned item in evidence_items is discarded (defaults to false) -> NEEDS_VERIFICATION
+        let unsigned_items_case = serde_json::json!({
+            "evidence_items": [
+                {
+                    "intent_digest": "intent-1",
+                    "verifier_principal": "verifier-a",
+                    "result": "CERTIFIED"
+                }
+            ]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&unsigned_items_case, &trusted).unwrap(),
+            "NEEDS_VERIFICATION"
+        );
+
+        // 5. Self-signed item with untrusted key in evidence_items is discarded -> NEEDS_VERIFICATION
+        let untrusted_items_case = serde_json::json!({
+            "evidence_items": [self_signed_record]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_items_case, &trusted).unwrap(),
+            "NEEDS_VERIFICATION"
+        );
+    }
 }

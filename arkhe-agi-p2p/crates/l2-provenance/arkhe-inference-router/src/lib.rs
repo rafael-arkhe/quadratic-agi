@@ -1,4 +1,9 @@
-use arkhe_afir::verifier::{AfirVerifier, VerificationError as AfirVerificationError};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use arkhe_afir::verifier::{
+    AfirReplayGuard, AfirVerifier, ReplayPolicy, VerificationError as AfirVerificationError,
+};
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65PublicKey;
@@ -68,6 +73,15 @@ pub struct SemanticInferenceRouter {
     tee_verifier: TeeQuoteVerifier,
     zkml_verifier: ZkmlVerifier,
     trusted_afir_keys: Vec<MlDsa65PublicKey>,
+    replay_guard: Option<AfirReplayGuard>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+fn system_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl SemanticInferenceRouter {
@@ -77,6 +91,8 @@ impl SemanticInferenceRouter {
             tee_verifier: TeeQuoteVerifier::strict_default(),
             zkml_verifier: ZkmlVerifier::new(),
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
         }
     }
 
@@ -86,11 +102,30 @@ impl SemanticInferenceRouter {
             tee_verifier,
             zkml_verifier,
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
         }
     }
 
     pub fn with_trusted_afir_keys(mut self, trusted_afir_keys: Vec<MlDsa65PublicKey>) -> Self {
         self.trusted_afir_keys = trusted_afir_keys;
+        self
+    }
+
+    /// Habilita proteção contra replay e validação de janela temporal para recibos AFiR.
+    pub fn with_replay_policy(mut self, policy: ReplayPolicy) -> Self {
+        self.replay_guard = Some(AfirReplayGuard::new(policy));
+        self
+    }
+
+    /// Habilita proteção contra replay usando uma fonte de relógio determinística (ideal para testes e auditoria).
+    pub fn with_replay_policy_and_clock(
+        mut self,
+        policy: ReplayPolicy,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.replay_guard = Some(AfirReplayGuard::new(policy));
+        self.clock = Arc::new(clock);
         self
     }
 
@@ -101,7 +136,7 @@ impl SemanticInferenceRouter {
     }
 
     fn verify_afir_bindings(
-        &self,
+        &mut self,
         receipt: &AfirReceipt,
         session_id: &str,
         input_digest: &Digest32,
@@ -137,6 +172,10 @@ impl SemanticInferenceRouter {
                 expected: format!("{candidate_root:?}"),
                 actual: format!("{:?}", receipt.inference_root),
             });
+        }
+        if let Some(ref mut guard) = self.replay_guard {
+            let now_secs = (self.clock)();
+            guard.check_and_record(receipt, now_secs)?;
         }
         Ok(())
     }
@@ -468,10 +507,20 @@ mod tests {
             proof_bytes: arkhe_core::hash_blake3(&buf).as_bytes().to_vec(),
         };
 
+        let res =
+            router.route_inference("sess-zk", in_d, out_d, AttestationProof::Zkml(forged_zkml));
+        #[cfg(not(feature = "zkml-halo2"))]
         assert!(matches!(
-            router.route_inference("sess-zk", in_d, out_d, AttestationProof::Zkml(forged_zkml)),
+            res,
             Err(RoutingError::ZkmlVerification(
                 ZkmlError::UnimplementedProofSystem { .. }
+            ))
+        ));
+        #[cfg(feature = "zkml-halo2")]
+        assert!(matches!(
+            res,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
             ))
         ));
 
