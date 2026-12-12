@@ -6,29 +6,14 @@ interface WasmMmrVerifier {
     proofJson: string,
     expectedRootHex: string
   ): boolean;
-  verify_consistency_proof_json?(
+  verify_consistency_proof_json(
     oldRootHex: string,
     newRootHex: string,
     proofJson: string
   ): boolean;
 }
 
-export const PROFILE_V2 = "AKG-MMR-v2";
-export const LEGACY_PROFILE_V1 = "AKG-MMR-v1";
-export const ALLOW_LEGACY_MMR_V1_ENV = "ARKHE_ALLOW_LEGACY_MMR_V1";
-export const LEGACY_MMR_V1_REMOVAL_DATE = "2027-06-30";
-
-export interface LegacyDeprecationWarning {
-  event: "mmr_legacy_profile_used";
-  level: "warn";
-  profile: typeof LEGACY_PROFILE_V1;
-  target_profile: typeof PROFILE_V2;
-  removal_date: string;
-  env_flag: typeof ALLOW_LEGACY_MMR_V1_ENV;
-  leaf_index?: unknown;
-  total_leaves?: unknown;
-  message: string;
-}
+const PROFILE_ID = "AKG-MMR-v2";
 
 let cachedWasm: WasmMmrVerifier | null = null;
 
@@ -125,32 +110,8 @@ export async function verifyMmrTool(
     const proof = parsed.mmr_proof as Record<string, unknown>;
     const checkpoint = parsed.sealed_checkpoint as Record<string, unknown>;
 
-    // Anti-downgrade: require explicit string profile on every proof.
-    if (typeof proof.profile !== "string" || proof.profile.length === 0) {
-      return { valid: false };
-    }
-
-    // Anti-mixing: if checkpoint carries a profile, it must match the proof profile.
-    if (
-      checkpoint.profile !== undefined &&
-      checkpoint.profile !== proof.profile
-    ) {
-      return { valid: false };
-    }
-
-    let proofForWasm: Record<string, unknown>;
-    if (proof.profile === PROFILE_V2) {
-      proofForWasm = proof;
-    } else if (proof.profile === LEGACY_PROFILE_V1) {
-      // Strict mode by default: reject AKG-MMR-v1 unless explicit deprecation env flag is active.
-      if (!isLegacyV1Enabled()) {
-        return { valid: false };
-      }
-      emitLegacyDeprecationWarning(proof);
-      // Read-only compatibility adapter: AKG-MMR-v1 shares the same BLAKE3 inclusion math
-      // as AKG-MMR-v2; delegate to the no-panic WASM verifier without mutating caller input.
-      proofForWasm = { ...proof, profile: PROFILE_V2 };
-    } else {
+    // Require explicit AKG-MMR-v2 profile versioning so legacy AKG-MMR-v1 or unversioned proofs are rejected cleanly.
+    if (proof.profile !== PROFILE_ID) {
       return { valid: false };
     }
 

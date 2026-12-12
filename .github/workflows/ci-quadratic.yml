@@ -4,6 +4,10 @@ on:
     paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**"]
   pull_request:
     paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**"]
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -11,8 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/arkhe-attestation
       - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: packages/quadratic-agi/pyproject.toml
       - run: pip install -e packages/arkhe-attestation
       - run: pip install -e "packages/quadratic-agi[dev]"
       - run: pytest packages/quadratic-agi/ -m "not very_slow"

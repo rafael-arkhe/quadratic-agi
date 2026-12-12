@@ -1,16 +1,34 @@
 from dataclasses import dataclass
-from typing import Optional
-from arkhe_attestation import Attestation, evaluate
+from typing import Optional, Sequence, Union
+
+from arkhe_attestation import (
+    SIGNATURE_ALGORITHM_ED25519,
+    SIGNATURE_ALGORITHM_MLDSA65,
+    Attestation,
+    SignedAttestation,
+    evaluate,
+)
 
 
 @dataclass(frozen=True)
 class VerifierAttestation(Attestation):
     @classmethod
-    def from_domain(cls, name, invariant_count, falsifier_count,
-                    status, verifier_hash, tree_commit,
-                    mutants_executed=0, mutants_survived=0,
-                    mutants_equivalent=0,
-                    record_hash: Optional[str] = None):
+    def from_domain(
+        cls,
+        name,
+        invariant_count,
+        falsifier_count,
+        status,
+        verifier_hash,
+        tree_commit,
+        mutants_executed=0,
+        mutants_survived=0,
+        mutants_equivalent=0,
+        record_hash: Optional[str] = None,
+        signature_algorithm: Optional[str] = None,
+        signer_public_key: Optional[bytes] = None,
+        signature: Optional[bytes] = None,
+    ):
         return cls(
             name=name,
             item_count=invariant_count,
@@ -22,8 +40,37 @@ class VerifierAttestation(Attestation):
             counterexamples_survived=mutants_survived,
             counterexamples_equivalent=mutants_equivalent,
             record_hash=record_hash,
+            signature_algorithm=signature_algorithm,
+            signer_public_key=signer_public_key,
+            signature=signature,
         )
 
+    def to_signed_mldsa65(
+        self, secret_key: bytes, public_key: bytes
+    ) -> SignedAttestation:
+        return SignedAttestation.sign_mldsa65(self, secret_key, public_key)
 
-def evaluate_verifier(att: VerifierAttestation):
-    return evaluate(att)
+    def to_signed_ed25519(
+        self, secret_key: bytes, public_key: bytes
+    ) -> SignedAttestation:
+        return SignedAttestation.sign_ed25519(self, secret_key, public_key)
+
+
+def sign_verifier_attestation(
+    att: VerifierAttestation,
+    secret_key: bytes,
+    public_key: bytes,
+    algorithm: str = SIGNATURE_ALGORITHM_MLDSA65,
+) -> SignedAttestation:
+    if algorithm == SIGNATURE_ALGORITHM_MLDSA65:
+        return SignedAttestation.sign_mldsa65(att, secret_key, public_key)
+    if algorithm == SIGNATURE_ALGORITHM_ED25519:
+        return SignedAttestation.sign_ed25519(att, secret_key, public_key)
+    raise ValueError(f"algoritmo de assinatura não suportado: {algorithm}")
+
+
+def evaluate_verifier(
+    att: Union[VerifierAttestation, SignedAttestation],
+    trusted_keys: Sequence[bytes],
+):
+    return evaluate(att, trusted_keys=trusted_keys)

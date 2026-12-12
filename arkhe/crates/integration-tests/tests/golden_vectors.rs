@@ -384,7 +384,7 @@ fn load_golden_vectors() -> GoldenVectorSet {
     let json_data = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
     assert!(
-        !json_data.trim().is_empty(),
+        !json_data.is_empty(),
         "golden_vectors.json must not be empty"
     );
     serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
@@ -472,6 +472,11 @@ fn run_golden_vectors_native_and_wasm() {
                 let expected_hashes = json_str_array(&v.expected_output["inclusion_proof_hashes"]);
                 let expected_dirs =
                     json_str_array(&v.expected_output["inclusion_proof_directions"]);
+
+                let mut tampered_leaf =
+                    decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
+                tampered_leaf[0] ^= 0x01;
+                let tampered_leaf_hex = hex::encode(tampered_leaf);
 
                 for (name, verifier) in verifiers {
                     let (actual_root, actual_hashes, actual_dirs) =

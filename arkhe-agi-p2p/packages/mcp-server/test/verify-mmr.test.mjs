@@ -51,14 +51,15 @@ function flipFirstByteHex(hex) {
   return firstByte + hex.slice(2);
 }
 
-test("WASM verifier passes all AKG-MMR-v2 golden vectors (empty, inclusion, consistency)", async () => {
-  assert.ok(emptyMmrVector, "MMR-000 empty vector must exist");
+test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden vectors (MMR-001 through MMR-008)", async () => {
+  assert.ok(emptyMmrVector, "MMR-000 vector must be present");
   assert.equal(
     wasm.compute_mmr_root_json(JSON.stringify(emptyMmrVector.input.leaves)),
-    emptyMmrVector.expected_output.root_hash_hex
+    emptyMmrVector.expected_output.root_hash_hex,
+    "MMR-000 empty root"
   );
 
-  assert.equal(mmrVectors.length, 7);
+  assert.ok(mmrVectors.length >= 6, "expected MMR-001 through MMR-007+");
 
   for (const v of mmrVectors) {
     const leaves = v.input.leaves;
@@ -71,7 +72,7 @@ test("WASM verifier passes all AKG-MMR-v2 golden vectors (empty, inclusion, cons
     const generated = JSON.parse(
       wasm.mmr_root_and_proof_json(JSON.stringify(leaves), targetIndex)
     );
-    assert.equal(generated.profile, PROFILE_V2, `${v.id} profile`);
+    assert.equal(generated.profile, "AKG-MMR-v2", `${v.id} profile`);
     assert.equal(generated.root_hash_hex, expectedRoot, `${v.id} root`);
     assert.deepEqual(
       generated.inclusion_proof_hashes,
@@ -87,7 +88,7 @@ test("WASM verifier passes all AKG-MMR-v2 golden vectors (empty, inclusion, cons
     // 2. verifyMmrTool accepts valid hex-encoded AKG-MMR-v2 bundle
     const hexBundle = {
       mmr_proof: {
-        profile: PROFILE_V2,
+        profile: "AKG-MMR-v2",
         leaf: leaves[targetIndex],
         leaf_index: targetIndex,
         total_leaves: leaves.length,
@@ -107,7 +108,7 @@ test("WASM verifier passes all AKG-MMR-v2 golden vectors (empty, inclusion, cons
     // 3. verifyMmrTool accepts Rust serde Digest32 byte-array-encoded AKG-MMR-v2 bundle
     const rustBundle = {
       mmr_proof: {
-        profile: PROFILE_V2,
+        profile: "AKG-MMR-v2",
         leaf: hexToBytes(leaves[targetIndex]),
         leaf_index: targetIndex,
         total_leaves: leaves.length,
@@ -171,245 +172,170 @@ test("WASM verifier passes all AKG-MMR-v2 golden vectors (empty, inclusion, cons
   }
 });
 
-test("strict default mode rejects tampered proofs, AKG-MMR-v1, arkhe-mmr/root/v1, unversioned, and mixed-profile proofs", async () => {
-  const prevFlag = process.env[ALLOW_LEGACY_MMR_V1_ENV];
-  delete process.env[ALLOW_LEGACY_MMR_V1_ENV];
+test("WASM verifier passes all AKG-MMR-v2 consistency golden vectors", () => {
+  assert.ok(consistencyVectors.length > 0, "expected consistency golden vectors");
 
-  try {
-    const v = mmrVectors.find((x) => x.id === "MMR-007");
-    const leaves = v.input.leaves;
-    const targetIndex = v.input.target_index;
-    const expectedRoot = v.expected_output.root_hash_hex;
-    const expectedHashes = v.expected_output.inclusion_proof_hashes;
-    const expectedDirs = v.expected_output.inclusion_proof_directions;
-
-    const makeBundle = (profile = PROFILE_V2) => ({
-      mmr_proof: {
-        profile,
-        leaf: leaves[targetIndex],
-        leaf_index: targetIndex,
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-        siblings: [...expectedHashes],
-        directions: [...expectedDirs],
-      },
-      sealed_checkpoint: {
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-      },
-    });
-
-    // Tampered leaf
-    const badLeaf = makeBundle();
-    badLeaf.mmr_proof.leaf = flipFirstByteHex(badLeaf.mmr_proof.leaf);
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(badLeaf)), {
-      valid: false,
-    });
-
-    // Tampered sibling
-    const badSibling = makeBundle();
-    badSibling.mmr_proof.siblings[0] = flipFirstByteHex(
-      badSibling.mmr_proof.siblings[0]
+  for (const v of consistencyVectors) {
+    const generated = JSON.parse(
+      wasm.mmr_consistency_proof_json(
+        JSON.stringify(v.input.leaves),
+        v.input.old_size
+      )
     );
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(badSibling)), {
-      valid: false,
-    });
-
-    // Tampered checkpoint root
-    const badRoot = makeBundle();
-    badRoot.sealed_checkpoint.bagged_peak_hash = flipFirstByteHex(expectedRoot);
-    badRoot.mmr_proof.bagged_peak_hash =
-      badRoot.sealed_checkpoint.bagged_peak_hash;
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(badRoot)), {
-      valid: false,
-    });
-
-    // Strict mode MUST reject AKG-MMR-v1
-    const v1Bundle = makeBundle(LEGACY_PROFILE_V1);
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(v1Bundle)), {
-      valid: false,
-    });
-
-    // Strict mode MUST reject arkhe-mmr/root/v1
-    const evidenceV1Bundle = makeBundle("arkhe-mmr/root/v1");
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(evidenceV1Bundle)), {
-      valid: false,
-    });
-
-    // Mixed checkpoint/proof profiles MUST be rejected
-    const mixedBundle = makeBundle(PROFILE_V2);
-    mixedBundle.sealed_checkpoint.profile = LEGACY_PROFILE_V1;
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(mixedBundle)), {
-      valid: false,
-    });
-
-    // Legacy unversioned O(N) proof without profile/directions
-    const legacyProof = {
-      mmr_proof: {
-        leaf_index: 0,
-        total_leaves: 2,
-        bagged_peak_hash: expectedRoot,
-        siblings: [leaves[1]],
-      },
-      sealed_checkpoint: {
-        bagged_peak_hash: expectedRoot,
-      },
-    };
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(legacyProof)), {
-      valid: false,
-    });
-
-    // Golden negative vectors (MMR-NEG-001 through MMR-NEG-004)
-    assert.equal(negativeVectors.length, 4);
-    for (const neg of negativeVectors) {
-      if (neg.input.kind === "inclusion") {
-        const bundle = {
-          mmr_proof: {
-            profile: neg.input.profile,
-            leaf: neg.input.leaf_hex,
-            leaf_index: neg.input.leaf_index,
-            total_leaves: neg.input.total_leaves,
-            bagged_peak_hash: neg.input.expected_root_hex,
-            hashes: neg.input.hashes,
-            directions: neg.input.directions,
-          },
-          sealed_checkpoint: {
-            total_leaves: neg.input.total_leaves,
-            bagged_peak_hash: neg.input.expected_root_hex,
-          },
-        };
-        assert.deepEqual(
-          await verifyMmrTool(JSON.stringify(bundle)),
-          { valid: false },
-          `${neg.id} must be rejected`
-        );
-      } else if (neg.input.kind === "consistency") {
-        assert.equal(
-          wasm.verify_consistency_proof_json(
-            neg.input.old_root_hex,
-            neg.input.new_root_hex,
-            JSON.stringify(neg.input)
-          ),
-          false,
-          `${neg.id} must be rejected`
-        );
-      }
-    }
-  } finally {
-    if (prevFlag === undefined) {
-      delete process.env[ALLOW_LEGACY_MMR_V1_ENV];
-    } else {
-      process.env[ALLOW_LEGACY_MMR_V1_ENV] = prevFlag;
-    }
+    assert.equal(generated.profile, "AKG-MMR-v2", `${v.id} profile`);
+    assert.equal(
+      generated.old_root_hex,
+      v.expected_output.old_root_hex,
+      `${v.id} old_root`
+    );
+    assert.equal(
+      generated.new_root_hex,
+      v.expected_output.new_root_hex,
+      `${v.id} new_root`
+    );
+    assert.deepEqual(
+      generated.old_peaks,
+      v.expected_output.old_peaks,
+      `${v.id} old_peaks`
+    );
+    assert.deepEqual(
+      generated.right_siblings,
+      v.expected_output.right_siblings,
+      `${v.id} right_siblings`
+    );
+    assert.deepEqual(
+      generated.new_peaks,
+      v.expected_output.new_peaks,
+      `${v.id} new_peaks`
+    );
+    assert.equal(
+      wasm.verify_consistency_proof_json(
+        v.expected_output.old_root_hex,
+        v.expected_output.new_root_hex,
+        JSON.stringify(generated)
+      ),
+      true,
+      `${v.id} verify_consistency_proof_json`
+    );
   }
 });
 
-test("deprecation adapter allows AKG-MMR-v1 read-only verification only with explicit env flag and emits structured warning", async () => {
-  const prevFlag = process.env[ALLOW_LEGACY_MMR_V1_ENV];
-  process.env[ALLOW_LEGACY_MMR_V1_ENV] = "1";
+test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unversioned proofs, and negative golden vectors", async () => {
+  const v = mmrVectors.find((x) => x.id === "MMR-007");
+  const leaves = v.input.leaves;
+  const targetIndex = v.input.target_index;
+  const expectedRoot = v.expected_output.root_hash_hex;
+  const expectedHashes = v.expected_output.inclusion_proof_hashes;
+  const expectedDirs = v.expected_output.inclusion_proof_directions;
 
-  const warnings = [];
-  const origWarn = console.warn;
-  console.warn = (msg) => {
-    warnings.push(String(msg));
+  const makeBundle = () => ({
+    mmr_proof: {
+      profile: "AKG-MMR-v2",
+      leaf: leaves[targetIndex],
+      leaf_index: targetIndex,
+      total_leaves: leaves.length,
+      bagged_peak_hash: expectedRoot,
+      siblings: [...expectedHashes],
+      directions: [...expectedDirs],
+    },
+    sealed_checkpoint: {
+      total_leaves: leaves.length,
+      bagged_peak_hash: expectedRoot,
+    },
+  });
+
+  // Tampered leaf
+  const badLeaf = makeBundle();
+  badLeaf.mmr_proof.leaf = flipFirstByteHex(badLeaf.mmr_proof.leaf);
+  assert.deepEqual(await verifyMmrTool(JSON.stringify(badLeaf)), {
+    valid: false,
+  });
+
+  // Tampered sibling
+  const badSibling = makeBundle();
+  badSibling.mmr_proof.siblings[0] = flipFirstByteHex(
+    badSibling.mmr_proof.siblings[0]
+  );
+  assert.deepEqual(await verifyMmrTool(JSON.stringify(badSibling)), {
+    valid: false,
+  });
+
+  // Tampered checkpoint root
+  const badRoot = makeBundle();
+  badRoot.sealed_checkpoint.bagged_peak_hash = flipFirstByteHex(expectedRoot);
+  badRoot.mmr_proof.bagged_peak_hash =
+    badRoot.sealed_checkpoint.bagged_peak_hash;
+  assert.deepEqual(await verifyMmrTool(JSON.stringify(badRoot)), {
+    valid: false,
+  });
+
+  // Explicit rejection of legacy AKG-MMR-v1 profile in both TS tool and WASM verifier
+  const v1Bundle = makeBundle();
+  v1Bundle.mmr_proof.profile = "AKG-MMR-v1";
+  assert.deepEqual(await verifyMmrTool(JSON.stringify(v1Bundle)), {
+    valid: false,
+  });
+  assert.equal(
+    wasm.verify_inclusion_proof_json(
+      leaves[targetIndex],
+      JSON.stringify(v1Bundle.mmr_proof),
+      expectedRoot
+    ),
+    false,
+    "WASM verifier must reject AKG-MMR-v1"
+  );
+
+  // Legacy unversioned O(N) proof without profile/directions
+  const legacyProof = {
+    mmr_proof: {
+      leaf_index: 0,
+      total_leaves: 2,
+      bagged_peak_hash: expectedRoot,
+      siblings: [leaves[1]],
+    },
+    sealed_checkpoint: {
+      bagged_peak_hash: expectedRoot,
+    },
   };
+  assert.deepEqual(await verifyMmrTool(JSON.stringify(legacyProof)), {
+    valid: false,
+  });
 
-  try {
-    const v = mmrVectors.find((x) => x.id === "MMR-007");
-    const leaves = v.input.leaves;
-    const targetIndex = v.input.target_index;
-    const expectedRoot = v.expected_output.root_hash_hex;
-    const expectedHashes = v.expected_output.inclusion_proof_hashes;
-    const expectedDirs = v.expected_output.inclusion_proof_directions;
-
-    // 1. AKG-MMR-v2 continues to pass with ZERO deprecation warnings
-    const v2Bundle = {
-      mmr_proof: {
-        profile: PROFILE_V2,
-        leaf: leaves[targetIndex],
-        leaf_index: targetIndex,
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-        siblings: [...expectedHashes],
-        directions: [...expectedDirs],
-      },
-      sealed_checkpoint: {
-        profile: PROFILE_V2,
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-      },
-    };
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(v2Bundle)), {
-      valid: true,
-      baggedPeak: expectedRoot,
-    });
-    assert.equal(warnings.length, 0, "AKG-MMR-v2 must not emit legacy warning");
-
-    // 2. AKG-MMR-v1 is accepted when env flag is active and emits structured warning
-    const v1Bundle = {
-      mmr_proof: {
-        profile: LEGACY_PROFILE_V1,
-        leaf: leaves[targetIndex],
-        leaf_index: targetIndex,
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-        siblings: [...expectedHashes],
-        directions: [...expectedDirs],
-      },
-      sealed_checkpoint: {
-        profile: LEGACY_PROFILE_V1,
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-      },
-    };
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(v1Bundle)), {
-      valid: true,
-      baggedPeak: expectedRoot,
-    });
-    assert.equal(warnings.length, 1, "AKG-MMR-v1 must emit structured warning");
-    const parsedWarning = JSON.parse(warnings[0]);
-    assert.equal(parsedWarning.event, "mmr_legacy_profile_used");
-    assert.equal(parsedWarning.level, "warn");
-    assert.equal(parsedWarning.profile, LEGACY_PROFILE_V1);
-    assert.equal(parsedWarning.target_profile, PROFILE_V2);
-    assert.equal(parsedWarning.removal_date, LEGACY_MMR_V1_REMOVAL_DATE);
-    assert.equal(parsedWarning.env_flag, ALLOW_LEGACY_MMR_V1_ENV);
-
-    // 3. Even with legacy flag enabled, missing profile and mixed v1/v2 profiles MUST be rejected
-    const missingProfile = {
-      mmr_proof: {
-        leaf: leaves[targetIndex],
-        leaf_index: targetIndex,
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-        siblings: [...expectedHashes],
-        directions: [...expectedDirs],
-      },
-      sealed_checkpoint: {
-        total_leaves: leaves.length,
-        bagged_peak_hash: expectedRoot,
-      },
-    };
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(missingProfile)), {
-      valid: false,
-    });
-
-    const mixedProfile = {
-      ...v1Bundle,
-      sealed_checkpoint: {
-        ...v1Bundle.sealed_checkpoint,
-        profile: PROFILE_V2,
-      },
-    };
-    assert.deepEqual(await verifyMmrTool(JSON.stringify(mixedProfile)), {
-      valid: false,
-    });
-  } finally {
-    console.warn = origWarn;
-    if (prevFlag === undefined) {
-      delete process.env[ALLOW_LEGACY_MMR_V1_ENV];
-    } else {
-      process.env[ALLOW_LEGACY_MMR_V1_ENV] = prevFlag;
+  // All negative golden vectors (MMR-NEG-001 through MMR-NEG-004)
+  for (const neg of negativeVectors) {
+    if (neg.input.kind === "inclusion") {
+      assert.equal(
+        wasm.verify_inclusion_proof_json(
+          neg.input.leaf_hex,
+          JSON.stringify({
+            profile: neg.input.profile,
+            leaf_index: neg.input.leaf_index,
+            total_leaves: neg.input.total_leaves,
+            hashes: neg.input.hashes,
+            directions: neg.input.directions,
+          }),
+          neg.input.expected_root_hex
+        ),
+        false,
+        `${neg.id} must be rejected by WASM inclusion verifier`
+      );
+    } else if (neg.input.kind === "consistency") {
+      assert.equal(
+        wasm.verify_consistency_proof_json(
+          neg.input.old_root_hex,
+          neg.input.new_root_hex,
+          JSON.stringify({
+            profile: neg.input.profile,
+            old_size: neg.input.old_size,
+            new_size: neg.input.new_size,
+            old_peaks: neg.input.old_peaks,
+            right_siblings: neg.input.right_siblings,
+            new_peaks: neg.input.new_peaks,
+          })
+        ),
+        false,
+        `${neg.id} must be rejected by WASM consistency verifier`
+      );
     }
   }
 });

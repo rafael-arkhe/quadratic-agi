@@ -44,6 +44,12 @@ jobs:
         with:
           workspaces: arkhe-agi-p2p
 
+      - name: Cargo Format Check
+        run: cargo fmt --all -- --check
+
+      - name: Cargo Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Cargo Check
         run: cargo check --workspace
 
@@ -77,9 +83,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
 
-      - name: Build MCP server
-        run: pnpm --filter @arkhe/mcp-server run build
+      - name: Build @arkhe/mcp-server
+        run: pnpm --filter @arkhe/mcp-server build
 
-      - name: Test MCP server (strict AKG-MMR-v2 and legacy v1 deprecation adapter)
+      - name: Test @arkhe/mcp-server
         run: pnpm --filter @arkhe/mcp-server test
-
