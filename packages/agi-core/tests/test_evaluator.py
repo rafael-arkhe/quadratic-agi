@@ -105,3 +105,35 @@ def test_evaluator_rejects_none_engine_and_float_threshold():
     engine = ConstraintEngine()
     with pytest.raises(TypeError):
         TrajectoryEvaluator(engine, threshold=0.5)  # type: ignore[call-arg]
+
+
+def test_constraint_engine_rejects_duplicate_names_on_init_and_add():
+    with pytest.raises(ValueError, match="Duplicate constraint name"):
+        ConstraintEngine(
+            [
+                MockConstraint("safety", VerificationOutcome.FAIL),
+                MockConstraint("safety", VerificationOutcome.PASS),
+            ]
+        )
+
+    engine = ConstraintEngine([MockConstraint("safety", VerificationOutcome.FAIL)])
+    with pytest.raises(ValueError, match="Duplicate constraint name"):
+        engine.add_constraint(MockConstraint("safety", VerificationOutcome.PASS))
+
+    assert len(engine.constraints) == 1
+    assert engine.verify_trajectory("traj", "obj") == {
+        "safety": VerificationOutcome.FAIL
+    }
+
+
+def test_constraint_engine_and_evaluator_attributes_are_sealed():
+    engine = ConstraintEngine([MockConstraint("safety", VerificationOutcome.PASS)])
+    evaluator = TrajectoryEvaluator(engine)
+
+    with pytest.raises(AttributeError):
+        evaluator.engine = ConstraintEngine()  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        evaluator.threshold = 0.0  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        engine.constraints = []  # type: ignore[misc]
+    assert isinstance(engine.constraints, tuple)

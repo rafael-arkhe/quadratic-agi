@@ -26,6 +26,8 @@ class TrajectoryEvaluator:
     Aggregates discrete outcomes from the MTF principles and makes a fail-closed verdict.
     """
 
+    __slots__ = ("_engine",)
+
     def __init__(self, engine: ConstraintEngine):
         if engine is None:
             raise ValueError("engine must not be None.")
