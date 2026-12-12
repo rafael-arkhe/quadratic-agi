@@ -23,6 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 rand.workspace = true
-ed25519-dalek.workspace = true
-hex.workspace = true
-k256.workspace = true
+[dev-dependencies]
+omninode-service = { path = "../services/omninode" }
+dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }

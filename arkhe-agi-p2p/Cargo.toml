@@ -15,6 +15,7 @@ members = [
     "crates/l3-evidence/arkhe-mobile-verify",
     "crates/l4-governance/arkhe-openclaw",
     "crates/l4-governance/arkhe-ann-spec",
+    "crates/l4-governance/arkhe-ann-py",
     "services/omninode",
     "services/hyperspace-node",
     "mobile/native",
