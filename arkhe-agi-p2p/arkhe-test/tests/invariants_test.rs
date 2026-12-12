@@ -64,12 +64,12 @@ struct SampleCheckpointFixture {
     timestamp: u64,
 }
 
-/// =========================================================================
-/// ARKHE-TEST: THE 10 MANDATORY INVARIANT ADVERSARIAL TESTS (I-01 TO I-10)
-///
-/// Principle: "Nenhuma funcionalidade entra em produção sem um teste que possa reprová-la."
-/// All security violations are fail-closed refusals, never warnings.
-/// =========================================================================
+// =========================================================================
+// ARKHE-TEST: THE 10 MANDATORY INVARIANT ADVERSARIAL TESTS (I-01 TO I-10)
+//
+// Principle: "Nenhuma funcionalidade entra em produção sem um teste que possa reprová-la."
+// All security violations are fail-closed refusals, never warnings.
+// =========================================================================
 
 /// Invariant I-01: Every chunk consumed matches its content address (BLAKE3 -> CIDv1);
 /// no byte-level substitution survives arrival.
