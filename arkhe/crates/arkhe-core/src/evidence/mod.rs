@@ -101,6 +101,21 @@ pub fn generate_ed25519_keypair() -> ([u8; ED25519_PUBLIC_KEY_LEN], [u8; ED25519
     (pk, sk.to_bytes())
 }
 
+/// Derives the 32-byte Ed25519 public key from a 32-byte secret key.
+pub fn derive_ed25519_public_key(
+    secret_key: &[u8],
+) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], EvidenceError> {
+    let sk_arr: [u8; ED25519_SECRET_KEY_LEN] =
+        secret_key
+            .try_into()
+            .map_err(|_| EvidenceError::InvalidKeyLength {
+                expected: ED25519_SECRET_KEY_LEN,
+                got: secret_key.len(),
+            })?;
+    let sk = SigningKey::from_bytes(&sk_arr);
+    Ok(sk.verifying_key().to_bytes())
+}
+
 /// Signs `message` with a 32-byte Ed25519 secret key.
 pub fn sign_ed25519(
     secret_key: &[u8],

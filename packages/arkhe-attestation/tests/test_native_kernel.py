@@ -68,7 +68,10 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
     assert len(sig) == 3309
 
     assert att.verify_mldsa65(pk, sig, trusted_keys=[pk]) is True
-    assert evaluate(att).allowed is True
+    assert evaluate(att).allowed is False
+    signed_att = att.with_mldsa65_signature(pk, sk)
+    assert evaluate(signed_att, trusted_keys=[pk]).allowed is True
+    assert evaluate(signed_att, trusted_keys=[other_pk]).allowed is False
 
     # Untrusted key rejected
     assert att.verify_mldsa65(pk, sig, trusted_keys=[]) is False

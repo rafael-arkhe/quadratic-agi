@@ -8,7 +8,7 @@ Adaptado do VerifierAttestation do quadratic-agi:
 """
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 from arkhe_attestation import Attestation, evaluate
 
 
@@ -20,7 +20,10 @@ class AssumptionAttestation(Attestation):
                     counterexamples_executed=0,
                     counterexamples_survived=0,
                     counterexamples_equivalent=0,
-                    record_hash: Optional[str] = None):
+                    record_hash: Optional[str] = None,
+                    signature_algorithm: Optional[str] = None,
+                    public_key: Optional[bytes] = None,
+                    signature: Optional[bytes] = None):
         return cls(
             name=name,
             item_count=assumption_count,
@@ -32,8 +35,14 @@ class AssumptionAttestation(Attestation):
             counterexamples_survived=counterexamples_survived,
             counterexamples_equivalent=counterexamples_equivalent,
             record_hash=record_hash,
+            signature_algorithm=signature_algorithm,
+            public_key=public_key,
+            signature=signature,
         )
 
 
-def evaluate_attestation(att: AssumptionAttestation):
-    return evaluate(att)
+def evaluate_attestation(
+    att: AssumptionAttestation,
+    trusted_keys: Optional[Sequence[bytes]] = None,
+):
+    return evaluate(att, trusted_keys=trusted_keys)
