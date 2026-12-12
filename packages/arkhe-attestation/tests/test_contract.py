@@ -94,12 +94,6 @@ def test_evaluate_rejects_survived_exceeding_executed():
         counterexamples_survived=3,
         counterexamples_equivalent=3,
     )
-    base.update(overrides)
-    return Attestation(**base)
-
-
-def test_evaluate_success():
-    att = _valid_attestation(item_count=1, falsifier_count=1, counterexamples_executed=1)
     dec = evaluate(att)
     assert dec.allowed is False
     assert "survived" in dec.reason

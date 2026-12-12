@@ -432,7 +432,7 @@ fn agents_composite_and_budget_are_fail_closed() {
 fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
     use arkhe_core::autonomy::AutonomyLimits;
     use arkhe_core::enforcement::Verifier;
-    use arkhe_core::ArkheKernel;
+    use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::FailClosedErrorClient;
     use std::sync::Arc;
 
@@ -475,9 +475,29 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
 
 #[test]
 fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fails() {
+    use arkhe_core::autonomy::{AutonomyLimits, DefaultPolicy};
+    use arkhe_core::enforcement::Verifier;
+    use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::FailClosedErrorClient;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    struct AllowAll;
+    impl Verifier for AllowAll {
+        fn name(&self) -> &str {
+            "allow-all"
+        }
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
+        }
+        fn verify(&self, _action: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
+        }
+    }
 
     struct CountingEffect(Arc<AtomicUsize>);
     impl Effect for CountingEffect {
@@ -613,7 +633,7 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::new(),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(5))]),
         },
         Arc::new(FailClosedErrorClient::new("daemon down")),
     );
@@ -626,9 +646,9 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
 
 #[test]
 fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
-    use arkhe_core::autonomy::AutonomyLimits;
+    use arkhe_core::autonomy::{AutonomyLimits, DefaultPolicy};
     use arkhe_core::enforcement::Verifier;
-    use arkhe_core::ArkheKernel;
+    use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::{
         spawn_isolated_daemon, verify_records_against_anchor, EvidentialLogClient,
         EvidentialRecord, ExternalCheckpointAnchor, FileCheckpointAnchor, GENESIS_HASH,
