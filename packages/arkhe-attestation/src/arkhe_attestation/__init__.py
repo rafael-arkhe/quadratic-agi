@@ -1,4 +1,6 @@
 from .contract import (
+    SIGNATURE_ALGORITHM_ED25519,
+    SIGNATURE_ALGORITHM_MLDSA65,
     Attestation,
     GateDecision,
     SIG_ALG_ED25519,

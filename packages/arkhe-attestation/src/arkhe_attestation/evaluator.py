@@ -254,3 +254,26 @@ def evaluate_signed(
         return GateDecision(False, f"assinatura {envelope.algorithm} inválida")
 
     return GateDecision(True, "ok")
+
+
+def evaluate(
+    att: Union[SignedAttestation, Attestation],
+    trusted_keys: Optional[Sequence[bytes]] = None,
+) -> GateDecision:
+    """
+    Gate principal fail-closed.
+
+    Aceita apenas `SignedAttestation` acompanhado de `trusted_keys` não vazio.
+    Qualquer `Attestation` sem envelope assinado é rejeitada em modo fail-closed.
+    """
+    if isinstance(att, SignedAttestation):
+        if trusted_keys is None:
+            return GateDecision(
+                False,
+                "trusted_keys obrigatório para avaliar SignedAttestation",
+            )
+        return evaluate_signed(att, trusted_keys)
+    return GateDecision(
+        False,
+        "assinatura criptográfica obrigatória; migre para SignedAttestation e evaluate_signed",
+    )

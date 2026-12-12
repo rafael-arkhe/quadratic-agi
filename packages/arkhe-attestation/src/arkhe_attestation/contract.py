@@ -35,6 +35,9 @@ _ATTESTATION_FIELDS = (
 
 _AttestationT = TypeVar("_AttestationT", bound="Attestation")
 
+SIGNATURE_ALGORITHM_MLDSA65 = "ml-dsa-65"
+SIGNATURE_ALGORITHM_ED25519 = "ed25519"
+
 
 @dataclass(frozen=True)
 class GateDecision:

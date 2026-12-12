@@ -1,6 +1,7 @@
-use arkhe_core::evidence::{
-    self, AttestationRecord,
-};
+use std::collections::BTreeMap;
+
+use arkhe_core::canonical::{self, CborValue};
+use arkhe_core::evidence::{self, AttestationRecord};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -156,9 +157,7 @@ fn attestation_signing_message<'py>(
 }
 
 #[pyfunction]
-fn generate_ed25519_keypair<'py>(
-    py: Python<'py>,
-) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+fn generate_ed25519_keypair<'py>(py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
     let (pk, sk) = evidence::generate_ed25519_keypair();
     (PyBytes::new(py, &pk), PyBytes::new(py, &sk))
 }
@@ -189,8 +188,8 @@ fn verify_ed25519(
 fn generate_mldsa65_keypair<'py>(
     py: Python<'py>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let (pk, sk) = evidence::generate_mldsa65_keypair()
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (pk, sk) =
+        evidence::generate_mldsa65_keypair().map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
 }
 
@@ -253,6 +252,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_mldsa65_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(sign_mldsa65, m)?)?;
     m.add_function(wrap_pyfunction!(verify_mldsa65, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_signed_attestation_cbor, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_signed_attestation_cbor, m)?)?;
     m.add_function(wrap_pyfunction!(canonicalize_rfc0002_object, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_rfc0002_conformance, m)?)?;
     Ok(())

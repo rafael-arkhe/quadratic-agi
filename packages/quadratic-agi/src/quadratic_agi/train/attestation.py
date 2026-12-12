@@ -38,6 +38,29 @@ class VerifierAttestation(Attestation):
             signature=signature,
         )
 
+    def to_signed_mldsa65(
+        self, secret_key: bytes, public_key: bytes
+    ) -> SignedAttestation:
+        return SignedAttestation.sign_mldsa65(self, secret_key, public_key)
+
+    def to_signed_ed25519(
+        self, secret_key: bytes, public_key: bytes
+    ) -> SignedAttestation:
+        return SignedAttestation.sign_ed25519(self, secret_key, public_key)
+
+
+def sign_verifier_attestation(
+    att: VerifierAttestation,
+    secret_key: bytes,
+    public_key: bytes,
+    algorithm: str = SIGNATURE_ALGORITHM_MLDSA65,
+) -> SignedAttestation:
+    if algorithm == SIGNATURE_ALGORITHM_MLDSA65:
+        return SignedAttestation.sign_mldsa65(att, secret_key, public_key)
+    if algorithm == SIGNATURE_ALGORITHM_ED25519:
+        return SignedAttestation.sign_ed25519(att, secret_key, public_key)
+    raise ValueError(f"algoritmo de assinatura não suportado: {algorithm}")
+
 
 def evaluate_verifier(
     att: VerifierAttestation,

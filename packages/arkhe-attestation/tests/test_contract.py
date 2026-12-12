@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError, replace
+import warnings
 
 import pytest
 
@@ -25,6 +26,7 @@ def _signed_attestation(algorithm: str = SIG_ALG_MLDSA65, **overrides):
         "counterexamples_executed": 10,
         "counterexamples_survived": 0,
         "counterexamples_equivalent": 0,
+        "record_hash": None,
     }
     record_hash_override = overrides.pop("record_hash", "__AUTO__")
     sig_alg_override = overrides.pop("signature_algorithm", "__AUTO__")
@@ -71,12 +73,17 @@ def test_evaluate_success_with_trusted_key(algorithm):
     assert att.compute_record_hash() == att.compute_digest()
     assert len(att.compute_record_hash()) == 64
 
+def test_evaluate_rejects_unsigned_attestation_even_with_valid_legacy_sha256():
+    base = _base_attestation()
+    with pytest.warns(DeprecationWarning):
+        legacy_hash = base.compute_record_hash()
+    att = replace(base, record_hash=legacy_hash)
 
 def test_attestation_and_decision_are_frozen():
     att, pk = _signed_attestation(algorithm=SIG_ALG_ED25519)
     dec = evaluate(att, trusted_keys=[pk])
     with pytest.raises(FrozenInstanceError):
-        att.status = "falsified"
+        env.digest_blake3 = "0" * 64
     with pytest.raises(FrozenInstanceError):
         dec.allowed = False
 
