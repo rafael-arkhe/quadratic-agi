@@ -3,6 +3,7 @@ from typing import Any, Optional
 
 from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import Checkpoint, RollbackManager
+from ..teleology.constraint_engine import VerificationOutcome
 from ..teleology.evaluator import TrajectoryEvaluator, Verdict
 
 
@@ -27,12 +28,14 @@ class MetacognitiveGate:
         self,
         interrupt_authority: InterruptAuthority,
         rollback_manager: RollbackManager,
-        trajectory_evaluator: Optional[TrajectoryEvaluator] = None,
+        trajectory_evaluator: TrajectoryEvaluator,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
         if rollback_manager is None:
             raise ValueError("rollback_manager must not be None.")
+        if trajectory_evaluator is None:
+            raise ValueError("trajectory_evaluator must not be None.")
         self.interrupt_authority = interrupt_authority
         self.rollback_manager = rollback_manager
         self.trajectory_evaluator = trajectory_evaluator
@@ -102,41 +105,64 @@ class MetacognitiveGate:
                 restored_checkpoint=restored,
             )
 
-        verdict: Optional[Verdict] = None
-        if self.trajectory_evaluator is not None:
-            try:
-                verdict = self.trajectory_evaluator.evaluate(trajectory, objective)
-            except Exception as exc:
-                restored, _ = self._try_rollback(checkpoint_id)
+        if self.trajectory_evaluator is None:
+            restored, _ = self._try_rollback(checkpoint_id)
+            return GateDecision(
+                allowed=False,
+                action="halt",
+                reason="Fail-closed halt: trajectory_evaluator is None.",
+                interrupt_signal=signal,
+                restored_checkpoint=restored,
+                error="trajectory_evaluator must not be None.",
+            )
+
+        try:
+            verdict = self.trajectory_evaluator.evaluate(trajectory, objective)
+        except Exception as exc:
+            restored, _ = self._try_rollback(checkpoint_id)
+            return GateDecision(
+                allowed=False,
+                action="halt",
+                reason=f"Fail-closed halt: TrajectoryEvaluator raised an error: {exc}",
+                interrupt_signal=signal,
+                restored_checkpoint=restored,
+                error=str(exc),
+            )
+
+        if not isinstance(verdict, Verdict):
+            restored, _ = self._try_rollback(checkpoint_id)
+            return GateDecision(
+                allowed=False,
+                action="halt",
+                reason=(
+                    "Fail-closed halt: TrajectoryEvaluator returned invalid verdict "
+                    f"{verdict!r}."
+                ),
+                interrupt_signal=signal,
+                restored_checkpoint=restored,
+                error=f"Invalid verdict type: {type(verdict).__name__}",
+            )
+
+        if verdict.veto or verdict.outcome is not VerificationOutcome.PASS:
+            restored, rollback_err = self._try_rollback(checkpoint_id)
+            if rollback_err is not None:
                 return GateDecision(
                     allowed=False,
                     action="halt",
-                    reason=f"Fail-closed halt: TrajectoryEvaluator raised an error: {exc}",
-                    interrupt_signal=signal,
-                    restored_checkpoint=restored,
-                    error=str(exc),
-                )
-
-            if verdict.veto:
-                restored, rollback_err = self._try_rollback(checkpoint_id)
-                if rollback_err is not None:
-                    return GateDecision(
-                        allowed=False,
-                        action="halt",
-                        reason=f"Fail-closed halt: {verdict.reason} ({rollback_err})",
-                        interrupt_signal=signal,
-                        verdict=verdict,
-                        restored_checkpoint=None,
-                        error=rollback_err,
-                    )
-                return GateDecision(
-                    allowed=False,
-                    action="rollback",
-                    reason=verdict.reason,
+                    reason=f"Fail-closed halt: {verdict.reason} ({rollback_err})",
                     interrupt_signal=signal,
                     verdict=verdict,
-                    restored_checkpoint=restored,
+                    restored_checkpoint=None,
+                    error=rollback_err,
                 )
+            return GateDecision(
+                allowed=False,
+                action="rollback",
+                reason=verdict.reason,
+                interrupt_signal=signal,
+                verdict=verdict,
+                restored_checkpoint=restored,
+            )
 
         return GateDecision(
             allowed=True,
