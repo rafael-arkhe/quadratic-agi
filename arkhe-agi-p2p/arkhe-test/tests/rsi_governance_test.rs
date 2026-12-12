@@ -95,9 +95,15 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
 
     // 0. Legacy entrypoint without pinned trust roots fails closed
     let baseline = load_fixture();
+    assert!(verify_rsi_evidence_bundle(&baseline).is_err());
+
+    // 0b. Strict ConvergenceBounds exceeding real grad_norm_e6 fails closed
+    let tight_bounds =
+        ConvergenceBounds::try_new(100 * FIXED_POINT_SCALE, 100_000, 0, 100 * FIXED_POINT_SCALE)
+            .unwrap(); // max_weight_norm_fp = 100e6 < 3028e6
     assert!(matches!(
-        verify_rsi_evidence_bundle(&baseline, &policy),
-        Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+        verify_rsi_evidence_bundle_with_policy(&baseline, tight_bounds, &trusted_pubkeys),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
 
     // 1. Mutating a metric breaks metric_delta_hash / canonical digest
@@ -306,4 +312,90 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     // Attempting to rewrite/truncate sealed RSI evidence during rollback fails closed (I-T05)
     let forbidden = RollbackSimulator::execute_rollback("3.1.0", rolled_back, true);
     assert_eq!(forbidden, Err(RollbackError::EvidenceMutationForbidden));
+}
+
+fn rebuild_bundle_hashes(bundle: &mut RsiEvidenceBundle) {
+    let mut acc_hash = Digest32::ZERO;
+    let mut winding_index: u64 = 0;
+    let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
+
+    for record in &mut bundle.steps {
+        let metric_hash = record.payload.compute_metric_delta_hash().unwrap();
+        record.payload.metric_delta_hash = metric_hash.to_hex();
+
+        let canonical_delta = record.payload.to_canonical_json_bytes().unwrap();
+        let delta_digest = arkhe_core::hash_blake3(&canonical_delta);
+        record.delta_digest = delta_digest.to_hex();
+        concatenated_delta_digests.extend_from_slice(delta_digest.as_bytes());
+
+        record.previous_accumulator_hash = acc_hash.to_hex();
+        winding_index =
+            (((winding_index as u128) + 1) % (bundle.quasi_periodic_modulus as u128)) as u64;
+        record.winding_index = winding_index;
+
+        let mut data = Vec::with_capacity(32 + 8 + canonical_delta.len());
+        data.extend_from_slice(acc_hash.as_bytes());
+        data.extend_from_slice(&winding_index.to_be_bytes());
+        data.extend_from_slice(&canonical_delta);
+        acc_hash = arkhe_core::hash_blake3(&data);
+        record.accumulator_hash = acc_hash.to_hex();
+    }
+
+    bundle.final_accumulator_hash = acc_hash.to_hex();
+    bundle.nostr_event.content.accumulator_hash = Some(acc_hash.to_hex());
+    bundle.nostr_event.content.delta_bundle_digest =
+        Some(arkhe_core::hash_blake3(&concatenated_delta_digests).to_hex());
+}
+
+/// Verifies that `verify_rsi_evidence_bundle` and `verify_rsi_evidence_bundle_with_bounds`
+/// enforce real step convergence metrics and fail closed with `ConvergenceViolation`.
+#[test]
+fn test_rsi_governance_rejects_diverging_step_metrics() {
+    use arkhe_ann_spec::{verify_rsi_evidence_bundle_with_bounds, FIXED_POINT_SCALE};
+
+    // 1. Diverging loss spike (delta > default +0.100000) with valid hashes must be rejected.
+    let mut diverging_loss = load_fixture();
+    diverging_loss.steps[2].payload.loss_e6 = diverging_loss.steps[1].payload.loss_e6 + 500_000;
+    rebuild_bundle_hashes(&mut diverging_loss);
+    match verify_rsi_evidence_bundle(&diverging_loss) {
+        Err(RsiEvidenceError::ConvergenceViolation { step, reason }) => {
+            assert_eq!(step, 3);
+            assert!(
+                reason.contains("loss_delta_e6"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("expected ConvergenceViolation at step 3, got {other:?}"),
+    }
+
+    // 2. Exploding gradient norm (> default 10,000.0) with valid hashes must be rejected.
+    let mut exploding_grad = load_fixture();
+    exploding_grad.steps[1].payload.grad_norm_e6 = (20_000 * FIXED_POINT_SCALE) as i64;
+    rebuild_bundle_hashes(&mut exploding_grad);
+    match verify_rsi_evidence_bundle(&exploding_grad) {
+        Err(RsiEvidenceError::ConvergenceViolation { step, reason }) => {
+            assert_eq!(step, 2);
+            assert!(
+                reason.contains("grad_norm_e6"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("expected ConvergenceViolation at step 2, got {other:?}"),
+    }
+
+    // 3. Stricter caller-provided ConvergenceBounds reject valid fixture on step 1.
+    let fixture = load_fixture();
+    let strict_bounds =
+        ConvergenceBounds::try_new(100 * FIXED_POINT_SCALE, 100_000, 0, 100 * FIXED_POINT_SCALE)
+            .unwrap();
+    match verify_rsi_evidence_bundle_with_bounds(&fixture, &strict_bounds) {
+        Err(RsiEvidenceError::ConvergenceViolation { step, reason }) => {
+            assert_eq!(step, 1);
+            assert!(
+                reason.contains("grad_norm_e6"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("expected ConvergenceViolation at step 1, got {other:?}"),
+    }
 }

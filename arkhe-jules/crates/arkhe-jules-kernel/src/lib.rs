@@ -8,7 +8,8 @@ pub use containment::{
 };
 pub use evidence::{
     approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
-    InMemoryEvidenceStore, KeyVerificationError, SignerAttestation, TrustedKeyRegistry,
+    InMemoryEvidenceStore, KeyVerificationError, SignerAttestation, SignerRole, TrustedKey,
+    TrustedKeyRegistry,
 };
 pub use policy::{
     Binding, EvidenceKindRequirement, GatePhase, PolicyError, PolicyEvaluator, RequiredEvidence,
