@@ -24,3 +24,5 @@ serde_json.workspace = true
 tokio.workspace = true
 rand.workspace = true
 ed25519-dalek.workspace = true
+hex.workspace = true
+k256.workspace = true

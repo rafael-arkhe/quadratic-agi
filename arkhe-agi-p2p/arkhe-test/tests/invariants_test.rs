@@ -500,6 +500,7 @@ fn test_invariant_i07_human_governance_constitution_protected() {
 fn test_invariant_i08_reward_requires_verified_proof() {
     struct RewardSettlementEngine {
         channel: PaymentChannel,
+        channel_signer: MlDsa65KeyPair,
         trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>,
     }
 
@@ -517,16 +518,23 @@ fn test_invariant_i08_reward_requires_verified_proof() {
             }
             let settlement = self
                 .channel
-                .stream_payment(amount)
+                .stream_payment(amount, &self.channel_signer)
                 .map_err(|_| "Channel failure")?;
             Ok(settlement.cumulative_amount)
         }
     }
 
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let channel = PaymentChannel::new("escrow".into(), "worker_node".into(), 1000);
+    let channel_signer = MlDsa65KeyPair::generate();
+    let channel = PaymentChannel::new(
+        "escrow".into(),
+        channel_signer.public.clone(),
+        "worker_node".into(),
+        1000,
+    );
     let mut engine = RewardSettlementEngine {
         channel,
+        channel_signer,
         trusted_keys: vec![signer.public_key().clone()],
     };
 
