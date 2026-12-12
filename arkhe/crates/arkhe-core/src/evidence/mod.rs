@@ -605,85 +605,59 @@ pub fn evaluate_rfc0002_conformance(
             }
         }
 
-        // C03: intent_digest mismatch against target intent
-        if let (Some(vr_intent), Some(target_intent)) = (
-            vr.get("intent_digest").and_then(|v| v.as_str()),
-            case_input
-                .get("target_intent_digest")
-                .and_then(|v| v.as_str()),
-        ) {
-            if vr_intent != target_intent {
-                return Ok("EVIDENCE_INVALID".into());
-            }
-        }
+impl TrustStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-        // C04: author == verifier principal -> REJECTED
-        if let (Some(author), Some(verifier)) = (
-            case_input.get("author_principal").and_then(|v| v.as_str()),
-            vr.get("verifier_principal").and_then(|v| v.as_str()),
-        ) {
-            if author == verifier {
-                return Ok("REJECTED".into());
-            }
-        }
-
-        // C05: environment materially different -> RECORD_INSUFFICIENT
-        if let (Some(vr_env), Some(req_env)) = (
-            vr.get("environment").and_then(|v| v.as_str()),
-            case_input
-                .get("required_environment")
-                .and_then(|v| v.as_str()),
-        ) {
-            if vr_env != req_env {
-                return Ok("RECORD_INSUFFICIENT".into());
-            }
-        }
-
-        // C06 / C07: freshness policy check (deterministic, no wall clock)
-        if let (Some(issued_at), Some(min_issued_at)) = (
-            vr.get("issued_at").and_then(|v| v.as_u64()),
-            case_input
-                .get("freshness_min_issued_at")
-                .and_then(|v| v.as_u64()),
-        ) {
-            if issued_at < min_issued_at {
-                return Ok("RECORD_INSUFFICIENT".into());
-            }
-            if case_input
-                .get("expect_sufficiency_check")
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                return Ok("EVIDENCE_SUFFICIENT".into());
-            }
-        }
-
-        // C17: frontier changed -> prior eligibility not inherited
-        if let (Some(vr_frontier), Some(current_frontier)) = (
-            vr.get("base_frontier_digest").and_then(|v| v.as_str()),
-            case_input
-                .get("current_frontier_digest")
-                .and_then(|v| v.as_str()),
-        ) {
-            if vr_frontier != current_frontier {
-                return Ok("NEEDS_TARGETED_REVERIFICATION".into());
-            }
-        }
-
-        // If only a standalone valid VerificationRecord check (C01)
-        if case_input.get("composition").is_none()
-            && case_input.get("ancestors").is_none()
-            && case_input.get("evidence_items").is_none()
-        {
-            return Ok("VALID".into());
+    pub fn from_ed25519_keys<I>(keys: I) -> Self
+    where
+        I: IntoIterator<Item = [u8; ED25519_PUBLIC_KEY_LEN]>,
+    {
+        Self {
+            ed25519_keys: keys.into_iter().collect(),
+            mldsa65_keys: BTreeSet::new(),
         }
     }
 
-    // 2. Multiple maximal common ancestors (C14)
-    if let Some(ancestors) = case_input.get("ancestors").and_then(|v| v.as_array()) {
-        if ancestors.len() > 1 {
-            return Ok("NEEDS_EXPLICIT_ORDER".into());
+    pub fn add_ed25519_key(&mut self, key: [u8; ED25519_PUBLIC_KEY_LEN]) {
+        self.ed25519_keys.insert(key);
+    }
+
+    pub fn add_ed25519_hex(&mut self, key_hex: &str) -> Result<(), EvidenceError> {
+        let bytes = hex::decode(key_hex)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        let arr: [u8; ED25519_PUBLIC_KEY_LEN] =
+            bytes
+                .try_into()
+                .map_err(|v: Vec<u8>| EvidenceError::InvalidKeyLength {
+                    expected: ED25519_PUBLIC_KEY_LEN,
+                    got: v.len(),
+                })?;
+        self.ed25519_keys.insert(arr);
+        Ok(())
+    }
+
+    pub fn add_mldsa65_key(&mut self, key: Vec<u8>) -> Result<(), EvidenceError> {
+        if key.len() != MLDSA65_PUBLIC_KEY_LEN {
+            return Err(EvidenceError::InvalidKeyLength {
+                expected: MLDSA65_PUBLIC_KEY_LEN,
+                got: key.len(),
+            });
         }
+        self.mldsa65_keys.insert(key);
+        Ok(())
+    }
+
+    pub fn contains_ed25519(&self, public_key: &[u8]) -> bool {
+        let Ok(arr): Result<[u8; ED25519_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
+            return false;
+        };
+        self.ed25519_keys.contains(&arr)
+    }
+
+    pub fn contains_mldsa65(&self, public_key: &[u8]) -> bool {
+        self.mldsa65_keys.contains(public_key)
     }
 
     // 3. Multiple competing evidence items (C20 / C21)
@@ -721,90 +695,302 @@ pub fn evaluate_rfc0002_conformance(
         if has_valid_certified {
             return Ok("ELIGIBLE".into());
         }
-        if has_valid_falsified {
-            return Ok("REJECTED".into());
-        }
-        return Ok("NEEDS_VERIFICATION".into());
+        verify_ed25519(public_key, message, signature, None)
     }
 
-    // 4. Composition & Footprint evaluation (C08..C13, C15..C16, C18..C19)
-    if let Some(comp) = case_input.get("composition") {
-        let mode = comp
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("production");
-        let evidence_kind = comp
-            .get("evidence_kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let evidence_tier = comp
-            .get("evidence_tier")
-            .and_then(|v| v.as_str())
-            .unwrap_or("standard");
+    pub fn verify_mldsa65(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        if !self.contains_mldsa65(public_key) {
+            return false;
+        }
+        verify_mldsa65(public_key, message, signature, None)
+    }
+}
 
-        // C16: bootstrap evidence in production -> REJECTED
-        if mode == "production" && evidence_tier == "bootstrap" {
-            return Ok("REJECTED".into());
+/// Registro de verificação assinado validado contra um [`TrustStore`] explícito.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRfc0002Record {
+    pub verifier_public_key: [u8; ED25519_PUBLIC_KEY_LEN],
+    pub digest: [u8; 32],
+    pub result: Option<String>,
+}
+
+/// Verificador tipado de evidências RFC-0002 vinculado a um [`TrustStore`] explícito.
+///
+/// Rejeita chaves não presentes no `TrustStore` e registros sem assinatura criptográfica.
+#[derive(Debug, Clone)]
+pub struct EvidenceVerifier {
+    trust_store: TrustStore,
+}
+
+impl EvidenceVerifier {
+    pub fn new(trust_store: TrustStore) -> Self {
+        Self { trust_store }
+    }
+
+    pub fn trust_store(&self) -> &TrustStore {
+        &self.trust_store
+    }
+
+    /// Valida assinatura Ed25519 e confiança da chave para um `VerificationRecord` RFC-0002.
+    /// Rejeita registros sem `signature_hex` ou `verifier_pubkey_hex` e chaves fora do `TrustStore`.
+    pub fn verify_rfc0002_record(
+        &self,
+        vr: &serde_json::Value,
+    ) -> Result<VerifiedRfc0002Record, EvidenceError> {
+        let sig_hex = vr
+            .get("signature_hex")
+            .and_then(|v| v.as_str())
+            .ok_or(EvidenceError::MissingField("signature_hex"))?;
+        let pk_hex = vr
+            .get("verifier_pubkey_hex")
+            .and_then(|v| v.as_str())
+            .ok_or(EvidenceError::MissingField("verifier_pubkey_hex"))?;
+
+        let sig = hex::decode(sig_hex)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        let pk =
+            hex::decode(pk_hex).map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+
+        let pk_arr: [u8; ED25519_PUBLIC_KEY_LEN] =
+            pk.try_into()
+                .map_err(|v: Vec<u8>| EvidenceError::InvalidKeyLength {
+                    expected: ED25519_PUBLIC_KEY_LEN,
+                    got: v.len(),
+                })?;
+        if sig.len() != ED25519_SIGNATURE_LEN {
+            return Err(EvidenceError::InvalidSignatureLength {
+                expected: ED25519_SIGNATURE_LEN,
+                got: sig.len(),
+            });
         }
 
-        // C09: footprint PARTIAL -> INCONCLUSIVE
-        if let Some(fp) = comp.get("footprint_completeness").and_then(|v| v.as_str()) {
-            match fp {
-                "PARTIAL" => return Ok("INCONCLUSIVE".into()),
-                "DECLARED_BY_AUTHOR" if mode == "production" => return Ok("INCONCLUSIVE".into()),
-                "COMPLETE" | "CONSERVATIVE"
-                    if comp.get("disjoint_footprint").and_then(|v| v.as_bool()) == Some(true) =>
-                {
-                    return Ok("COMPOSITION_PASS".into());
+        let (_, digest, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", vr)?;
+        if !self.trust_store.verify_ed25519(&pk_arr, &sig_msg, &sig) {
+            return Err(EvidenceError::InvalidCryptoMaterial(
+                "untrusted verifier key or invalid Ed25519 signature".into(),
+            ));
+        }
+
+        Ok(VerifiedRfc0002Record {
+            verifier_public_key: pk_arr,
+            digest,
+            result: vr
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
+        })
+    }
+
+    /// Avalia um caso de conformidade RFC-0002 Appendix B.1 (C01..C21) de forma determinística
+    /// usando o [`TrustStore`] explícito, rejeitando chaves não confiáveis e registros sem assinatura.
+    pub fn evaluate_rfc0002_conformance(
+        &self,
+        case_input: &serde_json::Value,
+    ) -> Result<String, EvidenceError> {
+        // 1. Verificação criptográfica obrigatória do VerificationRecord primário contra o TrustStore
+        if let Some(vr) = case_input.get("verification_record") {
+            match self.verify_rfc0002_record(vr) {
+                Ok(_) => {}
+                Err(
+                    EvidenceError::MissingField("signature_hex")
+                    | EvidenceError::MissingField("verifier_pubkey_hex")
+                    | EvidenceError::InvalidKeyLength { .. }
+                    | EvidenceError::InvalidSignatureLength { .. }
+                    | EvidenceError::InvalidCryptoMaterial(_),
+                ) => return Ok("SIGNATURE_INVALID".into()),
+                Err(e) => return Err(e),
+            }
+
+            // C03: intent_digest mismatch against target intent
+            if let (Some(vr_intent), Some(target_intent)) = (
+                vr.get("intent_digest").and_then(|v| v.as_str()),
+                case_input
+                    .get("target_intent_digest")
+                    .and_then(|v| v.as_str()),
+            ) {
+                if vr_intent != target_intent {
+                    return Ok("EVIDENCE_INVALID".into());
                 }
-                _ => {}
+            }
+
+            // C04: author == verifier principal -> REJECTED
+            if let (Some(author), Some(verifier)) = (
+                case_input.get("author_principal").and_then(|v| v.as_str()),
+                vr.get("verifier_principal").and_then(|v| v.as_str()),
+            ) {
+                if author == verifier {
+                    return Ok("REJECTED".into());
+                }
+            }
+
+            // C05: environment materially different -> RECORD_INSUFFICIENT
+            if let (Some(vr_env), Some(req_env)) = (
+                vr.get("environment").and_then(|v| v.as_str()),
+                case_input
+                    .get("required_environment")
+                    .and_then(|v| v.as_str()),
+            ) {
+                if vr_env != req_env {
+                    return Ok("RECORD_INSUFFICIENT".into());
+                }
+            }
+
+            // C06 / C07: freshness policy check (deterministic, no wall clock)
+            if let (Some(issued_at), Some(min_issued_at)) = (
+                vr.get("issued_at").and_then(|v| v.as_u64()),
+                case_input
+                    .get("freshness_min_issued_at")
+                    .and_then(|v| v.as_u64()),
+            ) {
+                if issued_at < min_issued_at {
+                    return Ok("RECORD_INSUFFICIENT".into());
+                }
+                if case_input
+                    .get("expect_sufficiency_check")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    return Ok("EVIDENCE_SUFFICIENT".into());
+                }
+            }
+
+            // C17: frontier changed -> prior eligibility not inherited
+            if let (Some(vr_frontier), Some(current_frontier)) = (
+                vr.get("base_frontier_digest").and_then(|v| v.as_str()),
+                case_input
+                    .get("current_frontier_digest")
+                    .and_then(|v| v.as_str()),
+            ) {
+                if vr_frontier != current_frontier {
+                    return Ok("NEEDS_TARGETED_REVERIFICATION".into());
+                }
+            }
+
+            // If only a standalone valid VerificationRecord check (C01)
+            if case_input.get("composition").is_none()
+                && case_input.get("ancestors").is_none()
+                && case_input.get("evidence_items").is_none()
+            {
+                return Ok("VALID".into());
             }
         }
 
-        // C11: observed disagreement -> BLOCKING
-        if evidence_kind == "OBSERVED_PAIRWISE_DISAGREEMENT" {
-            return Ok("BLOCKING".into());
-        }
-
-        // C10 / C15: observed agreement
-        if evidence_kind == "OBSERVED_PAIRWISE_AGREEMENT" {
-            if mode == "bootstrap" {
-                return Ok("POC_ELIGIBLE".into());
+        // 2. Multiple maximal common ancestors (C14)
+        if let Some(ancestors) = case_input.get("ancestors").and_then(|v| v.as_array()) {
+            if ancestors.len() > 1 {
+                return Ok("NEEDS_EXPLICIT_ORDER".into());
             }
-            return Ok("NEEDS_EXPLICIT_ORDER".into());
         }
 
-        // C12: semantic commutation certificate
-        if evidence_kind == "SEMANTIC_COMMUTATION" {
-            return Ok("COMPOSITION_PASS".into());
+        // 3. Multiple competing evidence items (C20 / C21) — assinatura obrigatória contra TrustStore
+        if let Some(items) = case_input.get("evidence_items").and_then(|v| v.as_array()) {
+            let mut has_valid_certified = false;
+            let mut has_valid_falsified = false;
+            for item in items {
+                let Ok(verified) = self.verify_rfc0002_record(item) else {
+                    // Itens sem assinatura, com chave fora do TrustStore ou assinatura inválida são descartados (fail-closed).
+                    continue;
+                };
+                match verified.result.as_deref() {
+                    Some("CERTIFIED") => has_valid_certified = true,
+                    Some("FALSIFIED") => has_valid_falsified = true,
+                    _ => {}
+                }
+            }
+            if has_valid_certified && has_valid_falsified {
+                return Ok("DISPUTED".into());
+            }
+            if has_valid_certified {
+                return Ok("ELIGIBLE".into());
+            }
+            if has_valid_falsified {
+                return Ok("REJECTED".into());
+            }
+            return Ok("NEEDS_VERIFICATION".into());
         }
 
-        // C13: explicit ordering
-        if evidence_kind == "EXPLICIT_ORDERING" {
-            return Ok("EXPLICIT_ORDER_ONLY".into());
-        }
+        // 4. Composition & Footprint evaluation (C08..C13, C15..C16, C18..C19)
+        if let Some(comp) = case_input.get("composition") {
+            let mode = comp
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("production");
+            let evidence_kind = comp
+                .get("evidence_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let evidence_tier = comp
+                .get("evidence_tier")
+                .and_then(|v| v.as_str())
+                .unwrap_or("standard");
 
-        // C18 / C19: higher-order closure pair coverage
-        if let (Some(pairs), Some(covered)) = (
-            comp.get("incomparable_pairs").and_then(|v| v.as_array()),
-            comp.get("covered_pairs").and_then(|v| v.as_array()),
-        ) {
-            let covered_set: BTreeSet<String> = covered
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            let all_covered = pairs
-                .iter()
-                .filter_map(|v| v.as_str())
-                .all(|p| covered_set.contains(p));
-            if all_covered {
+            // C16: bootstrap evidence in production -> REJECTED
+            if mode == "production" && evidence_tier == "bootstrap" {
+                return Ok("REJECTED".into());
+            }
+
+            // C09: footprint PARTIAL -> INCONCLUSIVE
+            if let Some(fp) = comp.get("footprint_completeness").and_then(|v| v.as_str()) {
+                match fp {
+                    "PARTIAL" => return Ok("INCONCLUSIVE".into()),
+                    "DECLARED_BY_AUTHOR" if mode == "production" => {
+                        return Ok("INCONCLUSIVE".into());
+                    }
+                    "COMPLETE" | "CONSERVATIVE"
+                        if comp.get("disjoint_footprint").and_then(|v| v.as_bool())
+                            == Some(true) =>
+                    {
+                        return Ok("COMPOSITION_PASS".into());
+                    }
+                    _ => {}
+                }
+            }
+
+            // C11: observed disagreement -> BLOCKING
+            if evidence_kind == "OBSERVED_PAIRWISE_DISAGREEMENT" {
+                return Ok("BLOCKING".into());
+            }
+
+            // C10 / C15: observed agreement
+            if evidence_kind == "OBSERVED_PAIRWISE_AGREEMENT" {
+                if mode == "bootstrap" {
+                    return Ok("POC_ELIGIBLE".into());
+                }
+                return Ok("NEEDS_EXPLICIT_ORDER".into());
+            }
+
+            // C12: semantic commutation certificate
+            if evidence_kind == "SEMANTIC_COMMUTATION" {
                 return Ok("COMPOSITION_PASS".into());
             }
-            return Ok("NEEDS_EXPLICIT_ORDER".into());
-        }
-    }
 
-    Ok("INCONCLUSIVE".into())
+            // C13: explicit ordering
+            if evidence_kind == "EXPLICIT_ORDERING" {
+                return Ok("EXPLICIT_ORDER_ONLY".into());
+            }
+
+            // C18 / C19: higher-order closure pair coverage
+            if let (Some(pairs), Some(covered)) = (
+                comp.get("incomparable_pairs").and_then(|v| v.as_array()),
+                comp.get("covered_pairs").and_then(|v| v.as_array()),
+            ) {
+                let covered_set: BTreeSet<String> = covered
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                let all_covered = pairs
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .all(|p| covered_set.contains(p));
+                if all_covered {
+                    return Ok("COMPOSITION_PASS".into());
+                }
+                return Ok("NEEDS_EXPLICIT_ORDER".into());
+            }
+        }
+
+        Ok("INCONCLUSIVE".into())
+    }
 }
 
 #[cfg(test)]

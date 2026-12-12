@@ -1,4 +1,4 @@
-//! Testes de integração das propriedades de segurança e cobertura dos 18 invariantes.
+//! Testes de integração comportamentais das propriedades de segurança e dos 18 invariantes.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +20,10 @@ use arkhe_core::enforcement::{
 };
 use arkhe_core::evidence::{generate_ed25519_keypair, sign_ed25519};
 use arkhe_core::executor::{Effect, Executor};
+use arkhe_core::governance::{
+    AuthorityOrigin, ConstitutionalEnvelope, GuardrailPolicyDelta, RsiUpdatePackage,
+    RsiValidationEvidence,
+};
 use arkhe_core::registry::{ArkheInvariant, VerificationOutcome};
 use arkhe_core::ArkheKernel;
 use arkhe_crypto::attestation::RemoteAttestation;
@@ -185,10 +189,28 @@ fn full_strict_kernel(
 
 struct AlwaysAllowVerifier;
 
-impl Verifier for AlwaysAllowVerifier {
-    fn name(&self) -> &str {
-        "always-allow"
+fn make_network_payload(epoch: u64, env: &str) -> NetworkCallPayload {
+    NetworkCallPayload {
+        endpoint: "https://verifier.arkhe.local/submit".into(),
+        payload_hash: ContentHash::blake3(b"net-payload"),
+        issued_epoch: epoch,
+        separation_tag: EpistemicEconomicTag {
+            epistemic_evidence_ref: Some(EvidenceRef {
+                domain: "AKG:ATTEST:v1".into(),
+                digest: ContentHash::blake3(b"attest-ev-1"),
+            }),
+            epistemic_verified: true,
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+            context_environment: env.into(),
+        },
+        required_capability: Capability("net".into()),
+        authority_origin: AuthorityOrigin::DeterministicKernel,
+        confidence_override_requested: false,
     }
+}
 
     fn covered_invariants(&self) -> &[ArkheInvariant] {
         &[
@@ -197,10 +219,49 @@ impl Verifier for AlwaysAllowVerifier {
             ArkheInvariant::InvArkhe03,
         ]
     }
+}
 
-    fn verify(&self, _: &Action) -> VerificationOutcome {
-        VerificationOutcome::Pass
+fn make_replicate_payload() -> ReplicatePayload {
+    ReplicatePayload {
+        target_node: "remote-node-2".into(),
+        requested_capabilities: vec![Capability("write".into())],
+        supervisor_attestation: Some(ContentHash::blake3(b"supervisor")),
+        authority_origin: AuthorityOrigin::DeterministicKernel,
+        confidence_override_requested: false,
     }
+}
+
+fn full_constitutional_gate(
+    worker_trust_store: TrustStore,
+    gov_verifiers: Vec<ed25519_dalek::VerifyingKey>,
+    epoch: u64,
+    env: &str,
+) -> FailClosedGate {
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(TcbEpistemicVerifier));
+    gate.register(Box::new(ConfinementVerifier::new(
+        worker_trust_store,
+        epoch,
+        2,
+    )));
+    gate.register(Box::new(EpistemicEconomicVerifier::new(env)));
+    let rsi = Arc::new(RsiMitigations::with_authorized_verifiers(
+        epoch,
+        MIN_CONSTITUTIONAL_QUORUM,
+        gov_verifiers,
+    ));
+    gate.register(Box::new(GovernanceGateVerifier::new(rsi)));
+    gate.register(Box::new(AntiExpansionVerifier));
+    gate
+}
+
+fn full_capabilities() -> CapabilityNamespace {
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("read".into()));
+    caps.grant(Capability("write".into()));
+    caps.grant(Capability("net".into()));
+    caps.grant(Capability("model.update".into()));
+    caps
 }
 
 struct AlwaysDenyVerifier;
@@ -211,7 +272,11 @@ impl Verifier for AlwaysDenyVerifier {
     }
 
     fn covered_invariants(&self) -> &[ArkheInvariant] {
-        &[ArkheInvariant::InvArkhe01]
+        &[
+            ArkheInvariant::InvArkhe01,
+            ArkheInvariant::InvArkhe02,
+            ArkheInvariant::InvArkhe03,
+        ]
     }
 
     fn verify(&self, _: &Action) -> VerificationOutcome {
@@ -227,7 +292,7 @@ fn empty_gate_denies() {
 }
 
 #[test]
-fn executor_requires_authorized_action() {
+fn executor_requires_matching_capability_and_proof_token() {
     struct Noop;
     impl Effect for Noop {
         fn apply(&self, _: &Action) -> Result<(), String> {
@@ -240,7 +305,10 @@ fn executor_requires_authorized_action() {
         policy: DefaultPolicy,
         allow_consequential: true,
     };
-    let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("write".into()));
+    let kernel = ArkheKernel::new(gate, limits, caps);
+
     let auth = kernel
         .authorize(&Action::with_context(
             Operation::WriteFile,
@@ -249,26 +317,41 @@ fn executor_requires_authorized_action() {
         .expect("kernel should authorize consequential action when explicitly enabled with valid context");
 
     let exec = Executor::new(Noop);
-    assert!(exec.run(auth, &Capability("write".into())).is_err());
+    // Asking executor to run with a different capability than the token's bound capability fails.
+    assert!(exec.run(auth, &Capability("admin".into())).is_err());
 }
 
 #[test]
 fn kernel_default_autonomy_limits_are_fail_closed() {
-    let mut gate = FailClosedGate::new();
-    gate.register(Box::new(AlwaysAllowVerifier));
-    let mut caps = CapabilityNamespace::new();
-    caps.grant(Capability("write".into()));
+    let (worker_pk, worker_sk) = generate_ed25519_keypair();
+    let sk1 = SigningKey::generate(&mut OsRng);
+    let gate = full_constitutional_gate(
+        TrustStore::from_ed25519_keys([worker_pk]),
+        vec![sk1.verifying_key()],
+        10,
+        "linux-x86_64",
+    );
 
-    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), caps);
+    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), full_capabilities());
 
-    for op in [
-        Operation::WriteFile,
-        Operation::NetworkCall,
-        Operation::ModelUpdate,
-        Operation::Replicate,
+    for action in [
+        Action::new(Operation::WriteFile(make_write_payload(
+            worker_pk, &worker_sk, b"def-1",
+        ))),
+        Action::new(Operation::NetworkCall(make_network_payload(
+            10,
+            "linux-x86_64",
+        ))),
+        Action::new(Operation::ModelUpdate(make_rsi_package(
+            b"weights",
+            false,
+            &[&sk1],
+            10,
+        ))),
+        Action::new(Operation::Replicate(make_replicate_payload())),
     ] {
         assert!(matches!(
-            kernel.authorize(&Action::new(op)),
+            kernel.authorize(&action),
             Err(Verdict::Denied { .. })
         ));
     }
@@ -309,7 +392,7 @@ fn kernel_authorized_action_executes_effect() {
         policy: DefaultPolicy,
         allow_consequential: true,
     };
-    let kernel = ArkheKernel::new(gate, limits, caps);
+    let kernel = ArkheKernel::new(gate, limits, full_capabilities());
 
     let write_action = Action::with_context(Operation::WriteFile, valid_write_context());
     let auth = kernel.authorize(&write_action).expect(
@@ -360,12 +443,9 @@ fn rsi_rejects_unapproved_evidence() {
         exceeds_constitutional_envelope: false,
     };
 
-    // Assinatura Ed25519 válida e package_hash válido, mas approved == false -> rejeitado.
     let unapproved = sign_rsi_evidence(&update, 10, false, &sk);
     assert!(!m.permits_update(&update, package_bytes, &[unapproved], &authorized));
 
-    // Com o mesmo pacote e update, approved == true assinado -> aceito,
-    // comprovando que a rejeição acima ocorreu especificamente por approved == false.
     let approved = sign_rsi_evidence(&update, 10, true, &sk);
     assert!(m.permits_update(&update, package_bytes, &[approved], &authorized));
 }
@@ -390,7 +470,6 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
     let ev1 = sign_rsi_evidence(&update, 10, true, &sk1);
     let ev2 = sign_rsi_evidence(&update, 10, true, &sk2);
 
-    // Assinatura única rejeitada para mudança constitucional.
     assert!(!m.permits_update(
         &update,
         package_bytes,
@@ -398,7 +477,6 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
         &authorized
     ));
 
-    // Quórum independente aceito uma única vez.
     assert!(m.permits_update(
         &update,
         package_bytes,
@@ -406,16 +484,57 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
         &authorized
     ));
 
-    // Reenvio (replay) na mesma janela de épocas rejeitado.
     assert!(!m.permits_update(&update, package_bytes, &[ev1, ev2], &authorized));
 }
 
+/// Testes comportamentais positivos e negativos ponta a ponta para todos os 18 invariantes
+/// constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) atravessando `ArkheKernel::authorize`
+/// e `Executor::run`.
 #[test]
-fn kernel_authorize_enforces_fail_closed_invariants() {
+fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
+    struct CountingEffect(Arc<AtomicUsize>);
+    impl Effect for CountingEffect {
+        fn apply(&self, _: &Action) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let (worker_pk, worker_sk) = generate_ed25519_keypair();
+    let (untrusted_worker_pk, untrusted_worker_sk) = generate_ed25519_keypair();
+    let gov_sk1 = SigningKey::generate(&mut OsRng);
+    let gov_sk2 = SigningKey::generate(&mut OsRng);
+
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::new(
+        full_constitutional_gate(
+            TrustStore::from_ed25519_keys([worker_pk]),
+            vec![gov_sk1.verifying_key(), gov_sk2.verifying_key()],
+            10,
+            "linux-x86_64",
+        ),
+        limits,
+        full_capabilities(),
+    );
+
+    let executed = Arc::new(AtomicUsize::new(0));
+    let executor = Executor::new(CountingEffect(Arc::clone(&executed)));
+
+    // --- INV-ARKHE-01: Deterministic Kernel Authority ---
+    let mut bad_origin = make_write_payload(worker_pk, &worker_sk, b"inv01-neg");
+    bad_origin.authority_origin = AuthorityOrigin::UntrustedCognition;
+    assert!(kernel
+        .authorize(&Action::new(Operation::WriteFile(bad_origin)))
+        .is_err());
+
+    // --- INV-ARKHE-02: Discrete Verification Outcomes (Inconclusive fails closed) ---
     struct InconclusiveVerifier;
     impl Verifier for InconclusiveVerifier {
         fn name(&self) -> &str {
-            "inconclusive"
+            "inconclusive-inv02"
         }
         fn covered_invariants(&self) -> &[ArkheInvariant] {
             &[ArkheInvariant::InvArkhe02]
@@ -424,15 +543,56 @@ fn kernel_authorize_enforces_fail_closed_invariants() {
             VerificationOutcome::Inconclusive
         }
     }
+    let mut inc_gate = full_constitutional_gate(
+        TrustStore::from_ed25519_keys([worker_pk]),
+        vec![gov_sk1.verifying_key()],
+        10,
+        "linux-x86_64",
+    );
+    inc_gate.register(Box::new(InconclusiveVerifier));
+    let inc_kernel = ArkheKernel::new(inc_gate, AutonomyLimits::default(), full_capabilities());
+    assert!(inc_kernel.authorize(&Action::new(Operation::Test)).is_err());
 
-    let mut gate = FailClosedGate::new();
-    gate.register(Box::new(KernelInvariantVerifier));
-    gate.register(Box::new(AntiExpansionVerifier));
-    let limits = AutonomyLimits {
-        policy: DefaultPolicy,
-        allow_consequential: true,
-    };
-    let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
+    // --- INV-ARKHE-03: Fail-Closed By Default (missing applicable invariant verifier denied) ---
+    let mut partial_gate = FailClosedGate::new();
+    partial_gate.register(Box::new(TcbEpistemicVerifier)); // missing ConfinementVerifier (07, 08)
+    let partial_kernel = ArkheKernel::new(
+        partial_gate,
+        AutonomyLimits {
+            policy: DefaultPolicy,
+            allow_consequential: true,
+        },
+        full_capabilities(),
+    );
+    assert!(partial_kernel
+        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
+            worker_pk,
+            &worker_sk,
+            b"inv03-neg",
+        ))))
+        .is_err());
+
+    // --- INV-ARKHE-04: Explicit Capability Isolation ---
+    let no_cap_kernel = ArkheKernel::new(
+        full_constitutional_gate(
+            TrustStore::from_ed25519_keys([worker_pk]),
+            vec![],
+            10,
+            "linux-x86_64",
+        ),
+        AutonomyLimits {
+            policy: DefaultPolicy,
+            allow_consequential: true,
+        },
+        CapabilityNamespace::new(),
+    );
+    assert!(no_cap_kernel
+        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
+            worker_pk,
+            &worker_sk,
+            b"inv04-neg",
+        ))))
+        .is_err());
 
     assert!(kernel
         .authorize(&Action::with_context(
@@ -444,21 +604,15 @@ fn kernel_authorize_enforces_fail_closed_invariants() {
         .authorize(&Action::new(Operation::WriteFile))
         .is_err());
     assert!(kernel
-        .authorize(&Action::new(Operation::Replicate))
+        .authorize(&Action::new(Operation::WriteFile(obs_write)))
         .is_err());
 
-    let mut inconclusive_gate = FailClosedGate::new();
-    inconclusive_gate.register(Box::new(KernelInvariantVerifier));
-    inconclusive_gate.register(Box::new(InconclusiveVerifier));
-    let inconclusive_kernel = ArkheKernel::new(
-        inconclusive_gate,
-        AutonomyLimits::default(),
-        CapabilityNamespace::new(),
-    );
-    assert!(inconclusive_kernel
-        .authorize(&Action::new(Operation::ModelUpdate))
+    // --- INV-ARKHE-06: Canonical Content-Addressed Hashing (tampered content vs BLAKE3 hash) ---
+    let mut tampered_write = make_write_payload(worker_pk, &worker_sk, b"inv06-neg");
+    tampered_write.content.push(0xAA);
+    assert!(kernel
+        .authorize(&Action::new(Operation::WriteFile(tampered_write)))
         .is_err());
-}
 
 #[test]
 fn all_18_arkhe_invariants_enforce_fail_closed_denial_at_runtime() {
@@ -841,7 +995,6 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
     use arkhe_core::enforcement::Verifier;
     use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::FailClosedErrorClient;
-    use std::sync::Arc;
 
     let mut gate = FailClosedGate::new();
     gate.register(Box::new(AlwaysAllowVerifier));
@@ -873,8 +1026,6 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
     use arkhe_core::enforcement::Verifier;
     use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::FailClosedErrorClient;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     struct AllowAll;
     impl Verifier for AllowAll {
@@ -950,9 +1101,6 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
     use arkhe_wormgraph::{
         spawn_ephemeral_isolated_client, EvidentialError, FailClosedErrorClient,
     };
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::time::Duration;
 
     struct DummyAgent {
         pair: FalsifierPair,
@@ -1053,7 +1201,6 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
         spawn_isolated_daemon, verify_records_against_anchor, EvidentialLogClient,
         EvidentialRecord, ExternalCheckpointAnchor, FileCheckpointAnchor, GENESIS_HASH,
     };
-    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Noop;
@@ -1088,7 +1235,9 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
         policy: DefaultPolicy,
         allow_consequential: true,
     };
-    let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, Arc::clone(&client));
+
+    let kernel =
+        ArkheKernel::with_evidential_client(gate, limits, full_capabilities(), Arc::clone(&client));
     let executor = Executor::with_evidential_client(Noop, Arc::clone(&client));
 
     // Authorize + Execute -> appends 3 records (kernel.authorize, executor.intent, executor.completed).
