@@ -217,3 +217,92 @@ def test_evaluate_rejects_tampered_record_hash():
     dec2 = evaluate(tampered_field, trusted_keys=[pk])
     assert dec2.allowed is False
     assert "record_hash" in dec2.reason
+
+
+@pytest.mark.parametrize(
+    "algorithm,keygen",
+    [
+        ("ed25519", generate_ed25519_keypair),
+        ("mldsa65", generate_mldsa65_keypair),
+    ],
+)
+def test_evaluate_signed_allows_valid_envelope_and_roundtrips(algorithm, keygen):
+    att = _valid_attestation()
+    pk, sk = keygen()
+    envelope = SignedAttestation.sign(att, algorithm=algorithm, public_key=pk, secret_key=sk)
+
+    with pytest.raises(FrozenInstanceError):
+        envelope.algorithm = "other"  # type: ignore[misc]
+
+    dec = evaluate_signed(envelope, trusted_keys=[pk])
+    assert dec == GateDecision(allowed=True, reason="ok")
+
+    restored = SignedAttestation.from_dict(envelope.to_dict())
+    assert restored == envelope
+    assert evaluate_signed(restored, trusted_keys=[pk]) == GateDecision(allowed=True, reason="ok")
+
+
+@pytest.mark.parametrize(
+    "algorithm,keygen",
+    [
+        ("ed25519", generate_ed25519_keypair),
+        ("mldsa65", generate_mldsa65_keypair),
+    ],
+)
+def test_evaluate_signed_rejects_forged_sha256_and_tampered_payload(algorithm, keygen):
+    att = _valid_attestation()
+    pk, sk = keygen()
+    envelope = SignedAttestation.sign(att, algorithm=algorithm, public_key=pk, secret_key=sk)
+
+    # Atacante altera o payload e recalcula SHA-256 record_hash e digest BLAKE3 sem a chave privada
+    forged_base = replace(att, counterexamples_executed=att.counterexamples_executed + 5)
+    forged_att = replace(forged_base, record_hash=forged_base.compute_record_hash())
+    forged_envelope = replace(
+        envelope,
+        attestation=forged_att,
+        digest=forged_att.compute_digest(),
+    )
+    dec = evaluate_signed(forged_envelope, trusted_keys=[pk])
+    assert dec.allowed is False
+    assert "assinatura" in dec.reason
+
+
+def test_evaluate_signed_rejects_tampered_digest():
+    att = _valid_attestation()
+    pk, sk = generate_ed25519_keypair()
+    envelope = SignedAttestation.sign(att, algorithm="ed25519", public_key=pk, secret_key=sk)
+
+    bad_digest = replace(envelope, digest="0" * 64)
+    dec = evaluate_signed(bad_digest, trusted_keys=[pk])
+    assert dec.allowed is False
+    assert "digest" in dec.reason
+
+
+def test_evaluate_signed_fails_closed_on_empty_trusted_keys_and_untrusted_signer():
+    att = _valid_attestation()
+    pk, sk = generate_ed25519_keypair()
+    other_pk, _ = generate_ed25519_keypair()
+    envelope = SignedAttestation.sign(att, algorithm="ed25519", public_key=pk, secret_key=sk)
+
+    dec_empty = evaluate_signed(envelope, trusted_keys=[])
+    assert dec_empty.allowed is False
+    assert "trusted_keys" in dec_empty.reason
+
+    dec_untrusted = evaluate_signed(envelope, trusted_keys=[other_pk])
+    assert dec_untrusted.allowed is False
+    assert "não confiável" in dec_untrusted.reason
+
+
+def test_evaluate_signed_fails_closed_on_unsupported_algorithm_and_unsigned():
+    att = _valid_attestation()
+    pk, sk = generate_ed25519_keypair()
+    envelope = SignedAttestation.sign(att, algorithm="ed25519", public_key=pk, secret_key=sk)
+
+    bad_algo = replace(envelope, algorithm="rsa-pss")
+    dec_algo = evaluate_signed(bad_algo, trusted_keys=[pk])
+    assert dec_algo.allowed is False
+    assert "algoritmo" in dec_algo.reason
+
+    dec_unsigned = evaluate_signed(att, trusted_keys=[pk])  # type: ignore[arg-type]
+    assert dec_unsigned.allowed is False
+    assert "SignedAttestation" in dec_unsigned.reason

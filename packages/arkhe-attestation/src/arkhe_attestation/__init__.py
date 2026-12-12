@@ -8,7 +8,7 @@ from .contract import (
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
 )
-from .evaluator import evaluate
+from .evaluator import evaluate, evaluate_signed
 
 __all__ = [
     "Attestation",
@@ -18,6 +18,7 @@ __all__ = [
     "canonicalize_rfc0002_object",
     "evaluate",
     "evaluate_rfc0002_conformance",
+    "evaluate_signed",
     "generate_ed25519_keypair",
     "generate_mldsa65_keypair",
 ]
