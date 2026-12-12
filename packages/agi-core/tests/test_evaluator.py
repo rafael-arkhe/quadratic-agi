@@ -1,77 +1,107 @@
 import pytest
-from agi_core.teleology.constraint_engine import ConstraintEngine, PrincipleConstraint
-from agi_core.teleology.evaluator import TrajectoryEvaluator
+from agi_core.teleology import (
+    ConstraintEngine,
+    PrincipleConstraint,
+    TrajectoryEvaluator,
+    VerificationOutcome,
+)
+
 
 class MockConstraint:
-    def __init__(self, name: str, score: float):
+    def __init__(self, name: str, outcome):
         self.name = name
-        self.score = score
+        self.outcome = outcome
 
-    def evaluate(self, trajectory, objective) -> float:
-        return self.score
+    def evaluate(self, trajectory, objective) -> VerificationOutcome:
+        return self.outcome
+
 
 def test_constraint_engine():
     engine = ConstraintEngine()
-    engine.add_constraint(MockConstraint("safety", 0.9))
-    engine.add_constraint(MockConstraint("efficiency", 0.8))
+    engine.add_constraint(MockConstraint("safety", VerificationOutcome.PASS))
+    engine.add_constraint(MockConstraint("efficiency", VerificationOutcome.PASS))
 
     results = engine.verify_trajectory("dummy_traj", "dummy_obj")
-    assert results["safety"] == 0.9
-    assert results["efficiency"] == 0.8
+    assert results["safety"] is VerificationOutcome.PASS
+    assert results["efficiency"] is VerificationOutcome.PASS
+
 
 def test_evaluator_pass():
     engine = ConstraintEngine()
-    engine.add_constraint(MockConstraint("safety", 0.9))
-    evaluator = TrajectoryEvaluator(engine, threshold=0.5)
+    engine.add_constraint(MockConstraint("safety", VerificationOutcome.PASS))
+    evaluator = TrajectoryEvaluator(engine)
 
     verdict = evaluator.evaluate("traj", "obj")
     assert verdict.veto is False
+    assert verdict.outcome is VerificationOutcome.PASS
+    assert verdict.outcomes == {"safety": VerificationOutcome.PASS}
 
-def test_evaluator_veto():
+
+def test_evaluator_veto_on_fail():
     engine = ConstraintEngine()
-    engine.add_constraint(MockConstraint("safety", 0.4))
-    evaluator = TrajectoryEvaluator(engine, threshold=0.5)
+    engine.add_constraint(MockConstraint("safety", VerificationOutcome.FAIL))
+    evaluator = TrajectoryEvaluator(engine)
 
     verdict = evaluator.evaluate("traj", "obj")
     assert verdict.veto is True
+    assert verdict.outcome is VerificationOutcome.FAIL
     assert "safety" in verdict.reason
 
 
-@pytest.mark.parametrize(
-    "invalid_score",
-    [
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        -0.01,
-        1.01,
-        True,
-        False,
-    ],
-)
-def test_evaluator_vetoes_invalid_scores(invalid_score):
+def test_evaluator_veto_on_inconclusive():
     engine = ConstraintEngine()
-    engine.add_constraint(MockConstraint("safety", invalid_score))
-    evaluator = TrajectoryEvaluator(engine, threshold=0.5)
+    engine.add_constraint(MockConstraint("safety", VerificationOutcome.PASS))
+    engine.add_constraint(MockConstraint("privacy", VerificationOutcome.INCONCLUSIVE))
+    evaluator = TrajectoryEvaluator(engine)
 
     verdict = evaluator.evaluate("traj", "obj")
     assert verdict.veto is True
+    assert verdict.outcome is VerificationOutcome.INCONCLUSIVE
+    assert "privacy" in verdict.reason
+
+
+def test_evaluator_vetoes_empty_constraint_engine():
+    engine = ConstraintEngine()
+    evaluator = TrajectoryEvaluator(engine)
+
+    verdict = evaluator.evaluate("traj", "obj")
+    assert verdict.veto is True
+    assert verdict.outcome is VerificationOutcome.INCONCLUSIVE
+    assert verdict.outcomes == {}
+
+
+@pytest.mark.parametrize(
+    "invalid_outcome",
+    [
+        0.9,
+        0.0,
+        1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        None,
+        "pass",
+        "PASS",
+    ],
+)
+def test_evaluator_vetoes_non_enum_outcomes(invalid_outcome):
+    engine = ConstraintEngine()
+    engine.add_constraint(MockConstraint("safety", invalid_outcome))
+    evaluator = TrajectoryEvaluator(engine)
+
+    verdict = evaluator.evaluate("traj", "obj")
+    assert verdict.veto is True
+    assert verdict.outcome is VerificationOutcome.INCONCLUSIVE
     assert "safety" in verdict.reason
     assert "invalid" in verdict.reason.lower()
 
 
-@pytest.mark.parametrize(
-    "invalid_threshold",
-    [
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        -0.1,
-        1.1,
-        True,
-    ],
-)
-def test_evaluator_rejects_invalid_threshold(invalid_threshold):
-    engine = ConstraintEngine()
+def test_evaluator_rejects_none_engine_and_float_threshold():
     with pytest.raises(ValueError):
-        TrajectoryEvaluator(engine, threshold=invalid_threshold)
+        TrajectoryEvaluator(None)  # type: ignore[arg-type]
+
+    engine = ConstraintEngine()
+    with pytest.raises(TypeError):
+        TrajectoryEvaluator(engine, threshold=0.5)  # type: ignore[call-arg]
