@@ -3,7 +3,7 @@ pub mod gate;
 pub mod proposal;
 pub mod reputation;
 
-pub use bft::{BftConsensusSimulator, BftError, BftRoundState, BftVote};
+pub use bft::{BftApprovalReceipt, BftConsensusSimulator, BftError, BftRoundState, BftVote};
 pub use gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
     HumanQuorumAttestation, ProposalScope,
