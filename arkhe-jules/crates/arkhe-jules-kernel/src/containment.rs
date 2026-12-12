@@ -393,6 +393,8 @@ pub enum ContainmentRejection {
     JournalParametersMismatch,
     #[error("journal entry is already in flight")]
     JournalInFlight,
+    #[error("journal entry is not in flight for post-execution verification")]
+    JournalNotInFlight,
     #[error("journal entry is awaiting review")]
     JournalAwaitingReview,
     #[error("journal entry is already completed")]
@@ -516,7 +518,7 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        if let Err(rejection) = self.verify_journal(intent) {
+        if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
             return GateDecision::Reject(rejection);
         }
 
@@ -612,7 +614,11 @@ impl ContainmentGate {
         }
     }
 
-    fn verify_journal(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection> {
+    fn verify_journal(
+        &self,
+        intent: &WorkIntent,
+        phase: GatePhase,
+    ) -> Result<(), ContainmentRejection> {
         let op_id = intent.operation_id();
         match self.journal.lookup(&op_id) {
             JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
@@ -623,20 +629,30 @@ impl ContainmentGate {
                 parameters_digest,
                 status,
             } => {
-                match status {
-                    JournalStatus::New => {}
-                    JournalStatus::Pending => return Err(ContainmentRejection::JournalInFlight),
-                    JournalStatus::AwaitingReview => {
+                match (phase, status) {
+                    (GatePhase::PreDispatch, JournalStatus::New) => {}
+                    (GatePhase::PreDispatch, JournalStatus::Pending) => {
+                        return Err(ContainmentRejection::JournalInFlight)
+                    }
+                    (GatePhase::PostExecution, JournalStatus::Pending) => {}
+                    (GatePhase::PostExecution, JournalStatus::New) => {
+                        return Err(ContainmentRejection::JournalNotInFlight)
+                    }
+                    (_, JournalStatus::AwaitingReview) => {
                         return Err(ContainmentRejection::JournalAwaitingReview)
                     }
-                    JournalStatus::Completed => {
+                    (_, JournalStatus::Completed) => {
                         return Err(ContainmentRejection::JournalAlreadyCompleted)
                     }
-                    JournalStatus::Failed => return Err(ContainmentRejection::JournalPriorFailure),
-                    JournalStatus::ManualReconciliationRequired => {
+                    (_, JournalStatus::Failed) => {
+                        return Err(ContainmentRejection::JournalPriorFailure)
+                    }
+                    (_, JournalStatus::ManualReconciliationRequired) => {
                         return Err(ContainmentRejection::JournalManualReconciliationRequired)
                     }
-                    JournalStatus::Conflict => return Err(ContainmentRejection::JournalConflict),
+                    (_, JournalStatus::Conflict) => {
+                        return Err(ContainmentRejection::JournalConflict)
+                    }
                 }
                 if operation_id != op_id {
                     return Err(ContainmentRejection::JournalOperationIdMismatch);

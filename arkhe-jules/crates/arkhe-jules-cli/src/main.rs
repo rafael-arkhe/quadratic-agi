@@ -1562,6 +1562,15 @@ mod tests {
         let _ = std::fs::remove_file(worker_key_path);
     }
 
+    #[test]
+    fn explicit_idempotency_key_pins_operation_id_across_different_prompts() {
+        let ts = Timestamp::from_secs(1_700_000_000);
+        let keyed_a = build_run_intent("owner/repo", "main", "prompt A", Some("ticket-123"), ts);
+        let keyed_b = build_run_intent("owner/repo", "main", "prompt B", Some("ticket-123"), ts);
+        assert_eq!(keyed_a.operation_id(), keyed_b.operation_id());
+        assert_ne!(keyed_a.parameters_digest(), keyed_b.parameters_digest());
+    }
+
     async fn spawn_mock_jules_server(
         responses: Vec<(&'static str, String)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {

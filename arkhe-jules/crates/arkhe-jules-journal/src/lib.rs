@@ -5,19 +5,25 @@ pub use sqlite::SqliteJournal;
 use arkhe_jules_core::ContentHash;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Error)]
 pub enum JournalError {
     #[error("journal lock poisoned")]
     LockPoisoned,
+    #[error("timed out acquiring journal lock at {} after {timeout_ms}ms", path.display())]
+    LockTimeout { path: PathBuf, timeout_ms: u64 },
     #[error("journal I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("journal serialization error: {0}")]
@@ -63,6 +69,34 @@ pub enum Status {
     Completed,
     Failed,
     ManualReconciliationRequired,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciliationMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+impl ReconciliationMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.session_name.is_none() && self.session_url.is_none() && self.failure_reason.is_none()
+    }
+
+    pub fn merge(&mut self, incoming: ReconciliationMetadata) {
+        if incoming.session_name.is_some() {
+            self.session_name = incoming.session_name;
+        }
+        if incoming.session_url.is_some() {
+            self.session_url = incoming.session_url;
+        }
+        if incoming.failure_reason.is_some() {
+            self.failure_reason = incoming.failure_reason;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +145,21 @@ pub struct JournalEntry {
     pub failure_reason: Option<String>,
     #[serde(default)]
     pub request_payload: Option<Vec<u8>>,
+}
+
+impl JournalEntry {
+    pub fn reconciliation(&self) -> Option<ReconciliationMetadata> {
+        let meta = ReconciliationMetadata {
+            session_name: self.session_name.clone(),
+            session_url: self.session_url.clone(),
+            failure_reason: self.failure_reason.clone(),
+        };
+        if meta.is_empty() {
+            None
+        } else {
+            Some(meta)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +240,26 @@ fn admit_in_map(
     }
 }
 
+fn is_valid_transition(from: Status, to: Status) -> bool {
+    matches!(
+        (from, to),
+        (
+            Status::Admitted,
+            Status::InFlight
+                | Status::AwaitingReview
+                | Status::Completed
+                | Status::Failed
+                | Status::ManualReconciliationRequired,
+        ) | (
+            Status::InFlight,
+            Status::AwaitingReview
+                | Status::Completed
+                | Status::Failed
+                | Status::ManualReconciliationRequired,
+        )
+    )
+}
+
 fn acquire_lease_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
@@ -252,12 +321,12 @@ fn transition_in_map(
     operation_id: ContentHash,
     target: Status,
     response: Option<Vec<u8>>,
+    metadata: Option<ReconciliationMetadata>,
 ) -> Result<(), JournalError> {
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    let allowed_source = matches!(entry.status, Status::Admitted | Status::InFlight);
-    if entry.conflicted || !allowed_source {
+    if entry.conflicted || !is_valid_transition(entry.status, target) {
         return Err(JournalError::InvalidTransition {
             operation_id,
             from: entry.status,
@@ -267,6 +336,40 @@ fn transition_in_map(
     entry.status = target;
     if let Some(resp) = response {
         entry.response = Some(resp);
+    }
+    if let Some(meta) = metadata {
+        if let Some(name) = meta.session_name {
+            entry.session_name = Some(name);
+        }
+        if let Some(url) = meta.session_url {
+            entry.session_url = Some(url);
+        }
+        if let Some(reason) = meta.failure_reason {
+            entry.failure_reason = Some(reason);
+        }
+    }
+    Ok(())
+}
+
+fn record_session_metadata_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    session_name: String,
+    session_url: Option<String>,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    if entry.conflicted || entry.status != Status::InFlight {
+        return Err(JournalError::InvalidTransition {
+            operation_id,
+            from: entry.status,
+            to: Status::InFlight,
+        });
+    }
+    entry.session_name = Some(session_name);
+    if let Some(url) = session_url {
+        entry.session_url = Some(url);
     }
     Ok(())
 }
@@ -330,18 +433,73 @@ impl InMemoryJournal {
         Ok(g.get(operation_id).and_then(|e| e.response.clone()))
     }
 
+    pub fn mark_in_flight(&self, operation_id: ContentHash) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        transition_in_map(&mut g, operation_id, Status::InFlight, None, None)
+    }
+
+    pub fn record_session_metadata(
+        &self,
+        operation_id: ContentHash,
+        session_name: String,
+        session_url: Option<String>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        record_session_metadata_in_map(&mut g, operation_id, session_name, session_url)
+    }
+
+    pub fn mark_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        transition_in_map(
+            &mut g,
+            operation_id,
+            Status::AwaitingReview,
+            Some(response),
+            None,
+        )
+    }
+
     pub fn mark_completed(
         &self,
         operation_id: ContentHash,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        transition_in_map(&mut g, operation_id, Status::Completed, Some(response))
+        transition_in_map(
+            &mut g,
+            operation_id,
+            Status::Completed,
+            Some(response),
+            None,
+        )
     }
 
     pub fn mark_failed(&self, operation_id: ContentHash) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        transition_in_map(&mut g, operation_id, Status::Failed, None)
+        transition_in_map(&mut g, operation_id, Status::Failed, None, None)
+    }
+
+    pub fn mark_failed_with_reason(
+        &self,
+        operation_id: ContentHash,
+        reason: impl Into<String>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        transition_in_map(
+            &mut g,
+            operation_id,
+            Status::Failed,
+            None,
+            Some(ReconciliationMetadata {
+                session_name: None,
+                session_url: None,
+                failure_reason: Some(reason.into()),
+            }),
+        )
     }
 
     pub fn mark_manual_reconciliation(
@@ -354,6 +512,22 @@ impl InMemoryJournal {
             operation_id,
             Status::ManualReconciliationRequired,
             None,
+            None,
+        )
+    }
+
+    pub fn mark_manual_reconciliation_with_metadata(
+        &self,
+        operation_id: ContentHash,
+        metadata: ReconciliationMetadata,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        transition_in_map(
+            &mut g,
+            operation_id,
+            Status::ManualReconciliationRequired,
+            None,
+            Some(metadata),
         )
     }
 
@@ -376,15 +550,6 @@ impl InMemoryJournal {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         resume_for_reconciliation_in_map(&mut g, operation_id, parameters_digest, lease_id)
     }
-
-    pub fn mark_awaiting_review(
-        &self,
-        operation_id: ContentHash,
-        response: Vec<u8>,
-    ) -> Result<(), JournalError> {
-        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        transition_in_map(&mut g, operation_id, Status::AwaitingReview, Some(response))
-    }
 }
 
 impl Default for InMemoryJournal {
@@ -393,46 +558,118 @@ impl Default for InMemoryJournal {
     }
 }
 
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+struct FileLockGuard {
+    file: File,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn load_entries_from_disk(path: &Path) -> Result<HashMap<ContentHash, Entry>, JournalError> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let raw: BTreeMap<String, Entry> = serde_json::from_slice(&bytes)?;
+            let mut map = HashMap::with_capacity(raw.len());
+            for (hex_key, entry) in raw {
+                let decoded = hex::decode(&hex_key).map_err(|e| {
+                    JournalError::Serialization(format!(
+                        "invalid hex operation_id '{hex_key}': {e}"
+                    ))
+                })?;
+                let hash_bytes: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
+                    JournalError::Serialization(format!(
+                        "operation_id '{hex_key}' must be 32 bytes, got {}",
+                        v.len()
+                    ))
+                })?;
+                map.insert(ContentHash(hash_bytes), entry);
+            }
+            Ok(map)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(JournalError::Io(err)),
+    }
+}
+
 pub struct FileJournal {
     path: PathBuf,
+    lock_path: PathBuf,
+    lock_timeout: Duration,
     inner: Mutex<HashMap<ContentHash, Entry>>,
 }
 
 impl FileJournal {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, JournalError> {
-        let path = path.into();
-        let entries = match fs::read(&path) {
-            Ok(bytes) => {
-                let raw: BTreeMap<String, Entry> = serde_json::from_slice(&bytes)?;
-                let mut map = HashMap::with_capacity(raw.len());
-                for (hex_key, entry) in raw {
-                    let decoded = hex::decode(&hex_key).map_err(|e| {
-                        JournalError::Serialization(format!(
-                            "invalid hex operation_id '{hex_key}': {e}"
-                        ))
-                    })?;
-                    let hash_bytes: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
-                        JournalError::Serialization(format!(
-                            "operation_id '{hex_key}' must be 32 bytes, got {}",
-                            v.len()
-                        ))
-                    })?;
-                    map.insert(ContentHash(hash_bytes), entry);
-                }
-                map
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => HashMap::new(),
-            Err(err) => return Err(JournalError::Io(err)),
-        };
+        Self::open_with_lock_timeout(path, DEFAULT_LOCK_TIMEOUT)
+    }
 
-        Ok(Self {
+    pub fn open_with_lock_timeout(
+        path: impl Into<PathBuf>,
+        lock_timeout: Duration,
+    ) -> Result<Self, JournalError> {
+        let path = path.into();
+        let lock_path = lock_path_for(&path);
+        let journal = Self {
             path,
-            inner: Mutex::new(entries),
-        })
+            lock_path,
+            lock_timeout,
+            inner: Mutex::new(HashMap::new()),
+        };
+        let _flock = journal.acquire_file_lock()?;
+        let entries = load_entries_from_disk(&journal.path)?;
+        *journal
+            .inner
+            .lock()
+            .map_err(|_| JournalError::LockPoisoned)? = entries;
+        Ok(journal)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    fn acquire_file_lock(&self) -> Result<FileLockGuard, JournalError> {
+        if let Some(parent) = self.lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.lock_path)?;
+
+        let deadline = Instant::now() + self.lock_timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(FileLockGuard { file }),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(JournalError::LockTimeout {
+                            path: self.lock_path.clone(),
+                            timeout_ms: self.lock_timeout.as_millis() as u64,
+                        });
+                    }
+                    std::thread::sleep(LOCK_RETRY_INTERVAL);
+                }
+                Err(TryLockError::Error(err)) => return Err(JournalError::Io(err)),
+            }
+        }
     }
 
     fn persist(&self, map: &HashMap<ContentHash, Entry>) -> Result<(), JournalError> {
@@ -478,49 +715,59 @@ impl FileJournal {
         write_result
     }
 
-    pub fn admit_operation(
+    fn with_locked_read<T>(
         &self,
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-    ) -> Result<AdmissionResult, JournalError> {
+        f: impl FnOnce(&HashMap<ContentHash, Entry>) -> T,
+    ) -> Result<T, JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let prev = g.get(&operation_id).cloned();
-        let (result, mutated) = admit_in_map(&mut g, operation_id, parameters_digest);
+        let _flock = self.acquire_file_lock()?;
+        *g = load_entries_from_disk(&self.path)?;
+        Ok(f(&g))
+    }
+
+    fn with_locked_write<T>(
+        &self,
+        f: impl FnOnce(&mut HashMap<ContentHash, Entry>) -> Result<(T, bool), JournalError>,
+    ) -> Result<T, JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let _flock = self.acquire_file_lock()?;
+        let loaded = load_entries_from_disk(&self.path)?;
+        *g = loaded;
+        let snapshot = g.clone();
+        let (result, mutated) = f(&mut g)?;
         if mutated {
             if let Err(err) = self.persist(&g) {
-                match prev {
-                    Some(old) => {
-                        g.insert(operation_id, old);
-                    }
-                    None => {
-                        g.remove(&operation_id);
-                    }
-                }
+                *g = snapshot;
                 return Err(err);
             }
         }
         Ok(result)
     }
 
+    pub fn admit_operation(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+    ) -> Result<AdmissionResult, JournalError> {
+        self.with_locked_write(|map| Ok(admit_in_map(map, operation_id, parameters_digest)))
+    }
+
     pub fn get_entry(
         &self,
         operation_id: &ContentHash,
     ) -> Result<Option<JournalEntry>, JournalError> {
-        let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        Ok(get_entry_in_map(&g, operation_id))
+        self.with_locked_read(|map| get_entry_in_map(map, operation_id))
     }
 
     pub fn get_status(&self, operation_id: &ContentHash) -> Result<Option<Status>, JournalError> {
-        let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        Ok(g.get(operation_id).map(|e| e.status))
+        self.with_locked_read(|map| map.get(operation_id).map(|e| e.status))
     }
 
     pub fn get_response(
         &self,
         operation_id: &ContentHash,
     ) -> Result<Option<Vec<u8>>, JournalError> {
-        let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        Ok(g.get(operation_id).and_then(|e| e.response.clone()))
+        self.with_locked_read(|map| map.get(operation_id).and_then(|e| e.response.clone()))
     }
 
     fn transition_and_persist(
@@ -528,17 +775,36 @@ impl FileJournal {
         operation_id: ContentHash,
         target: Status,
         response: Option<Vec<u8>>,
+        metadata: Option<ReconciliationMetadata>,
     ) -> Result<(), JournalError> {
-        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let prev = g.get(&operation_id).cloned();
-        transition_in_map(&mut g, operation_id, target, response)?;
-        if let Err(err) = self.persist(&g) {
-            if let Some(old) = prev {
-                g.insert(operation_id, old);
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.with_locked_write(|map| {
+            transition_in_map(map, operation_id, target, response, metadata)?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn mark_in_flight(&self, operation_id: ContentHash) -> Result<(), JournalError> {
+        self.transition_and_persist(operation_id, Status::InFlight, None, None)
+    }
+
+    pub fn record_session_metadata(
+        &self,
+        operation_id: ContentHash,
+        session_name: String,
+        session_url: Option<String>,
+    ) -> Result<(), JournalError> {
+        self.with_locked_write(|map| {
+            record_session_metadata_in_map(map, operation_id, session_name, session_url)?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn mark_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        self.transition_and_persist(operation_id, Status::AwaitingReview, Some(response), None)
     }
 
     pub fn mark_completed(
@@ -546,18 +812,53 @@ impl FileJournal {
         operation_id: ContentHash,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::Completed, Some(response))
+        self.transition_and_persist(operation_id, Status::Completed, Some(response), None)
     }
 
     pub fn mark_failed(&self, operation_id: ContentHash) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::Failed, None)
+        self.transition_and_persist(operation_id, Status::Failed, None, None)
+    }
+
+    pub fn mark_failed_with_reason(
+        &self,
+        operation_id: ContentHash,
+        reason: impl Into<String>,
+    ) -> Result<(), JournalError> {
+        self.transition_and_persist(
+            operation_id,
+            Status::Failed,
+            None,
+            Some(ReconciliationMetadata {
+                session_name: None,
+                session_url: None,
+                failure_reason: Some(reason.into()),
+            }),
+        )
     }
 
     pub fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
     ) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::ManualReconciliationRequired, None)
+        self.transition_and_persist(
+            operation_id,
+            Status::ManualReconciliationRequired,
+            None,
+            None,
+        )
+    }
+
+    pub fn mark_manual_reconciliation_with_metadata(
+        &self,
+        operation_id: ContentHash,
+        metadata: ReconciliationMetadata,
+    ) -> Result<(), JournalError> {
+        self.transition_and_persist(
+            operation_id,
+            Status::ManualReconciliationRequired,
+            None,
+            Some(metadata),
+        )
     }
 
     pub fn acquire_lease(
@@ -566,16 +867,10 @@ impl FileJournal {
         parameters_digest: ContentHash,
         lease_id: &str,
     ) -> Result<(), JournalError> {
-        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let prev = g.get(&operation_id).cloned();
-        acquire_lease_in_map(&mut g, operation_id, parameters_digest, lease_id)?;
-        if let Err(err) = self.persist(&g) {
-            if let Some(old) = prev {
-                g.insert(operation_id, old);
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.with_locked_write(|map| {
+            acquire_lease_in_map(map, operation_id, parameters_digest, lease_id)?;
+            Ok(((), true))
+        })
     }
 
     pub fn resume_for_reconciliation(
@@ -584,24 +879,10 @@ impl FileJournal {
         parameters_digest: ContentHash,
         lease_id: &str,
     ) -> Result<(), JournalError> {
-        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let prev = g.get(&operation_id).cloned();
-        resume_for_reconciliation_in_map(&mut g, operation_id, parameters_digest, lease_id)?;
-        if let Err(err) = self.persist(&g) {
-            if let Some(old) = prev {
-                g.insert(operation_id, old);
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    pub fn mark_awaiting_review(
-        &self,
-        operation_id: ContentHash,
-        response: Vec<u8>,
-    ) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::AwaitingReview, Some(response))
+        self.with_locked_write(|map| {
+            resume_for_reconciliation_in_map(map, operation_id, parameters_digest, lease_id)?;
+            Ok(((), true))
+        })
     }
 }
 
@@ -954,7 +1235,7 @@ mod tests {
         // Invalid hex key must also fail closed
         fs::write(
             &path,
-            br#"{"not-hex":{"parameters_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"status":"Pending","conflicted":false,"response":null}}"#,
+            br#"{"not-hex":{"parameters_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"status":"Admitted","conflicted":false,"response":null}}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -963,6 +1244,7 @@ mod tests {
         ));
 
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
     }
 
     #[test]
@@ -987,5 +1269,132 @@ mod tests {
             Err(JournalError::LockPoisoned)
         ));
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn distinct_states_and_reconciliation_metadata_persist_and_merge() {
+        let path = unique_temp_path("lifecycle-meta");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+
+        let params = ContentHash::hash(b"params");
+        let op_review = ContentHash::hash(b"op-review");
+        let op_reconcile = ContentHash::hash(b"op-reconcile");
+
+        let j1 = FileJournal::open(&path).unwrap();
+        let j2 = FileJournal::open(&path).unwrap();
+
+        // Admitted -> InFlight -> AwaitingReview
+        assert_eq!(
+            j1.admit_operation(op_review, params).unwrap(),
+            AdmissionResult::New
+        );
+        assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::Admitted));
+        j1.mark_in_flight(op_review).unwrap();
+        assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::InFlight));
+        j1.record_session_metadata(
+            op_review,
+            "sessions/review-1".into(),
+            Some("https://jules.example/sessions/review-1".into()),
+        )
+        .unwrap();
+        j1.mark_awaiting_review(op_review, b"{\"diff\":\"...\"}".to_vec())
+            .unwrap();
+        assert_eq!(
+            j2.admit_operation(op_review, params).unwrap(),
+            AdmissionResult::AwaitingReview {
+                operation_id: op_review,
+                parameters_digest: params,
+                response: b"{\"diff\":\"...\"}".to_vec(),
+            }
+        );
+        // AwaitingReview is terminal for automated transitions
+        assert!(matches!(
+            j1.mark_completed(op_review, b"done".to_vec()),
+            Err(JournalError::InvalidTransition {
+                from: Status::AwaitingReview,
+                to: Status::Completed,
+                ..
+            })
+        ));
+
+        // Admitted -> InFlight -> record session metadata -> ManualReconciliationRequired preserves session_name/url
+        assert_eq!(
+            j1.admit_operation(op_reconcile, params).unwrap(),
+            AdmissionResult::New
+        );
+        j1.mark_in_flight(op_reconcile).unwrap();
+        j1.record_session_metadata(
+            op_reconcile,
+            "sessions/rec-1".into(),
+            Some("https://jules.example/sessions/rec-1".into()),
+        )
+        .unwrap();
+        j1.mark_manual_reconciliation_with_metadata(
+            op_reconcile,
+            ReconciliationMetadata {
+                session_name: None,
+                session_url: None,
+                failure_reason: Some("poll timeout".into()),
+            },
+        )
+        .unwrap();
+
+        let entry = j2.get_entry(&op_reconcile).unwrap().unwrap();
+        assert_eq!(entry.status, Status::ManualReconciliationRequired);
+        assert_eq!(entry.session_name.as_deref(), Some("sessions/rec-1"));
+        assert_eq!(
+            entry.session_url.as_deref(),
+            Some("https://jules.example/sessions/rec-1")
+        );
+        assert_eq!(entry.failure_reason.as_deref(), Some("poll timeout"));
+        assert_eq!(
+            entry.reconciliation(),
+            Some(ReconciliationMetadata {
+                session_name: Some("sessions/rec-1".into()),
+                session_url: Some("https://jules.example/sessions/rec-1".into()),
+                failure_reason: Some("poll timeout".into()),
+            })
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn file_journal_lock_timeout_fails_closed() {
+        let path = unique_temp_path("lock-timeout");
+        let lock_path = lock_path_for(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        let err = FileJournal::open_with_lock_timeout(&path, Duration::from_millis(30));
+        assert!(matches!(err, Err(JournalError::LockTimeout { .. })));
+
+        holder.unlock().unwrap();
+        drop(holder);
+
+        let journal =
+            FileJournal::open_with_lock_timeout(&path, Duration::from_millis(200)).unwrap();
+        let op = ContentHash::hash(b"after-unlock");
+        assert_eq!(
+            journal
+                .admit_operation(op, ContentHash::hash(b"p"))
+                .unwrap(),
+            AdmissionResult::New
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
     }
 }
