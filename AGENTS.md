@@ -21,6 +21,19 @@ python3 tools/scripts/check_ptbr_hygiene.py
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
 
+## Validação Local de Workflows (`.github/workflows/**`)
+
+Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_workflows.py \
+  --repo-root . \
+  --require-actionlint \
+  --strict-files .github/workflows/<arquivo-modificado>.yml
+```
+
 ## Verificação em Camadas (`p2p-ci`)
 
 Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
