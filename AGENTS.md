@@ -19,4 +19,52 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+Workflow de CI: jobs `ptbr-hygiene` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
+
+## Guardrails de `pre-commit`
+
+Este repositório utiliza [`pre-commit`](https://pre-commit.com/) configurado em `.pre-commit-config.yaml` e validado pelo job `pre-commit-validate` em `.github/workflows/ci.yml`.
+
+```bash
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+pre-commit validate-config
+```
+
+## Comandos Locais de Lint, Formatação e Testes (Paridade com `.github/workflows/ci.yml` e `.github/workflows/ci-python.yml`)
+
+### Rust (`build_and_test`)
+
+Execute os comandos abaixo em cada um dos quatro workspaces Rust (`arkhe`, `arkhe-agi-p2p`, `arkhe-jules` e `arkhe-linux/verify/arkhe-verify-host`):
+
+```bash
+for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do
+  (
+    cd "$ws"
+    cargo fmt --check
+    cargo clippy --workspace -- -D warnings
+    cargo build --locked --workspace
+    cargo test --locked --workspace
+  )
+done
+```
+
+### Python (`verify_golden_vectors`, `verify-maturity` e `.github/workflows/ci-python.yml`)
+
+```bash
+uv sync --frozen --only-group dev --no-install-workspace
+uv run --offline --no-sync python scripts/generate_vectors.py --check
+python3 scripts/check_pt_br_locale.py
+python3 scripts/verify_maturity.py
+```
+
+Suítes Python de subsistemas (`.github/workflows/ci-python.yml`):
+
+```bash
+pip install pytest
+pip install -e packages/agi-core
+pytest packages/agi-core/tests/ -v
+pip install -e causal-topological-blockchain
+pytest causal-topological-blockchain/tests/ -v
+```
