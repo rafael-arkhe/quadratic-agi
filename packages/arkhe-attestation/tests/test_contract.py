@@ -186,7 +186,7 @@ def test_evaluate_rejects_survived_exceeding_executed():
         counterexamples_survived=3,
         counterexamples_equivalent=3,
     )
-    dec = evaluate(att, trusted_keys=[pk])
+    dec = evaluate(att)
     assert dec.allowed is False
     assert "survived" in dec.reason
 
