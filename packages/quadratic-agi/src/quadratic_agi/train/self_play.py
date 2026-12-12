@@ -178,11 +178,22 @@ def run_self_play(
     sols, timed_out = enumerate_quadratic_h(
         k, timeout=timeout, max_solutions=max_solutions, verbose=False
     )
-    if timed_out and require_complete:
-        raise RuntimeError(
-            f"Enumeração CP-SAT incompleta em run_self_play(k={k}): "
-            f"obtidas {len(sols)} soluções (timeout={timeout}s, "
-            f"max_solutions={max_solutions})."
+    active_solver = (
+        solver if solver is not None else TabularReinforcePolicy(seed=seed)
+    )
+    active_proposer = (
+        proposer
+        if proposer is not None
+        else TaskProposer(kinds=kinds, k_values=k_values, seed=seed)
+    )
+
+    trajectories: List[Dict[str, Any]] = []
+    batch: List[Dict[str, Any]] = []
+
+    for ep in range(episodes):
+        kind, k, proposer_score = active_proposer.select()
+        ep_rec = rollout_episode(
+            active_solver, active_env, kind=kind, k=k, greedy=False
         )
 
     results: List[Dict] = []

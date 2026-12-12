@@ -231,8 +231,22 @@ def _compute_rlvr_profile(
         error_recovery=VerificationOutcome.PASS,
     )
 
+KSchedule = Union[Sequence[int], Callable[[int, int], int]]
 
-def train_rlvr(
+
+def _resolve_k(k_schedule: KSchedule, episode: int, episodes: int) -> int:
+    if callable(k_schedule):
+        return int(k_schedule(episode, episodes))
+    if not k_schedule:
+        raise ValueError("k_schedule não pode ser vazio")
+    if episodes <= 1:
+        return int(k_schedule[-1])
+    progress = max(0.0, min(0.999999, episode / float(episodes)))
+    idx = int(progress * len(k_schedule))
+    return int(k_schedule[idx])
+
+
+def rollout_episode(
     policy: Policy,
     env: QuadraticEnv,
     episodes: int = 1000,
@@ -352,12 +366,11 @@ def train_rlvr(
             raise
         trajectories.append(
             {
-                "episode": ep,
-                "kind": kind,
+                "step": next_obs.get("step", len(steps_trace) + 1),
                 "observation": obs,
                 "action": action,
-                "reward": reward,
-                "info": info,
+                "reward": step_reward,
+                "done": done,
             }
         )
         ep_loss = max(0.0, 1.0 - float(reward))

@@ -295,9 +295,80 @@ class RandomPolicy(Policy):
     def __init__(self, seed: int = 0):
         super().__init__()
         self.rng = random.Random(seed)
+        self.inspect_prob = inspect_prob
+        self.updates = 0
 
     def act(self, observation: Dict[str, Any]) -> Any:
-        kind = observation.get("kind")
+        kind = str(observation.get("kind", ""))
+        tool_feedback = observation.get("tool_feedback") or {}
+        remaining_budget = int(observation.get("remaining_budget", 1))
+        primary_tool = PRIMARY_TOOL_BY_KIND.get(kind, "summary")
+
+        if (
+            not tool_feedback
+            and remaining_budget > 1
+            and self.rng.random() < self.inspect_prob
+        ):
+            return {"type": "inspect", "tool": primary_tool}
+
+        candidates = candidate_answers_for_kind(kind)
+        return {"type": "submit", "answer": self.rng.choice(candidates)}
+
+    def update(self, trajectories: List[Dict[str, Any]]) -> Dict[str, float]:
+        self.updates += 1
+        rewards = [float(t.get("reward", 0.0)) for t in trajectories]
+        mean_reward = sum(rewards) / len(rewards) if rewards else 0.0
+        return {
+            "updates": float(self.updates),
+            "mean_reward": mean_reward,
+        }
+
+
+class TabularReinforcePolicy(Policy):
+    """Política tabular REINFORCE com baseline EMA por tipo de tarefa (stdlib pura)."""
+
+    def __init__(
+        self,
+        learning_rate: float = 0.8,
+        baseline_decay: float = 0.85,
+        entropy_coef: float = 0.02,
+        inspect_init_logit: float = 2.0,
+        seed: int = 0,
+        greedy: bool = False,
+    ):
+        self.learning_rate = learning_rate
+        self.baseline_decay = baseline_decay
+        self.entropy_coef = entropy_coef
+        self.inspect_init_logit = inspect_init_logit
+        self.rng = random.Random(seed)
+        self.greedy = greedy
+        self.logits: Dict[Tuple[Any, ...], List[float]] = {}
+        self.baselines: Dict[str, float] = {}
+        self.update_steps = 0
+
+    def _extract_feedback(self, observation: Dict[str, Any]) -> Dict[str, Any]:
+        tool_feedback = observation.get("tool_feedback") or {}
+        kind = str(observation.get("kind", ""))
+        primary_tool = PRIMARY_TOOL_BY_KIND.get(kind, "summary")
+        if primary_tool in tool_feedback:
+            return tool_feedback[primary_tool]
+        if "summary" in tool_feedback:
+            return tool_feedback["summary"]
+        for val in tool_feedback.values():
+            if isinstance(val, dict):
+                return val
+        return {}
+
+    def _state_key(self, observation: Dict[str, Any]) -> Tuple[Any, ...]:
+        kind = str(observation.get("kind", ""))
+        k = observation.get("k")
+        remaining_budget = int(observation.get("remaining_budget", 1))
+        fb = self._extract_feedback(observation)
+
+        if not fb:
+            can_inspect = remaining_budget > 1
+            return (kind, "initial", k, can_inspect)
+
         if kind == "classify_graph":
             return {"tool": "submit", "answer": ("empty", [])}
         if kind == "compute_arf":

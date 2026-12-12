@@ -1,5 +1,7 @@
-from dataclasses import dataclass
-from typing import Optional, Sequence, Union
+from dataclasses import dataclass, replace
+import hashlib
+import json
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from arkhe_attestation import (
     SIGNATURE_ALGORITHM_ED25519,
