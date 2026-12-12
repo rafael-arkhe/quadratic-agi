@@ -1,4 +1,8 @@
+use crate::proposal::SelfImprovementProposal;
 use crate::reputation::AgentReputationTracker;
+use arkhe_ann_spec::{
+    RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
+};
 use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -31,6 +35,46 @@ pub enum BftError {
     },
     #[error("Erro de serialização CBOR canônica: {0}")]
     SerializationError(String),
+    #[error("Política de verificação RSI não configurada (falha fechada)")]
+    RsiPolicyNotConfigured,
+    #[error("Evidência RSI rejeitada pelo portão L4: {0}")]
+    RsiEvidenceRejected(#[from] RsiEvidenceError),
+    #[error("Proposta {0} não foi admitida pelo portão de evidências RSI")]
+    ProposalNotAdmitted(Digest32),
+}
+
+/// Reusable fail-closed L4 admission gate for RSI self-improvement proposals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RsiAdmissionGate {
+    policy: RsiVerificationPolicy,
+}
+
+impl RsiAdmissionGate {
+    /// Creates an admission gate with the given [`RsiVerificationPolicy`].
+    pub fn new(policy: RsiVerificationPolicy) -> Self {
+        Self { policy }
+    }
+
+    /// Creates a fail-closed admission gate with an empty trusted publisher pubkey set.
+    pub fn fail_closed_empty() -> Self {
+        Self {
+            policy: RsiVerificationPolicy::fail_closed_empty(),
+        }
+    }
+
+    pub fn policy(&self) -> &RsiVerificationPolicy {
+        &self.policy
+    }
+
+    /// Verifies an RSI evidence bundle and its cryptographic binding to `proposal`.
+    pub fn verify_and_admit(
+        &self,
+        proposal: &SelfImprovementProposal,
+        bundle: &RsiEvidenceBundle,
+    ) -> Result<WindingAccumulatorState, BftError> {
+        let acc = proposal.verify_rsi_evidence(bundle, &self.policy)?;
+        Ok(acc)
+    }
 }
 
 #[derive(Serialize)]
@@ -104,6 +148,8 @@ pub struct BftConsensusSimulator {
     votes: HashMap<VoteKey, BftVote>,
     equivocators: HashSet<VoteKey>,
     reputation: AgentReputationTracker,
+    rsi_gate: Option<RsiAdmissionGate>,
+    admitted_proposals: HashMap<Digest32, WindingAccumulatorState>,
 }
 
 impl BftConsensusSimulator {
@@ -145,7 +191,57 @@ impl BftConsensusSimulator {
             votes: HashMap::new(),
             equivocators: HashSet::new(),
             reputation: AgentReputationTracker::new(),
+            rsi_gate: None,
+            admitted_proposals: HashMap::new(),
         })
+    }
+
+    /// Initializes a BFT consensus simulator with an active fail-closed RSI admission policy.
+    ///
+    /// When configured, proposals must pass [`Self::register_rsi_proposal`] before any validator
+    /// can cast a vote on them.
+    pub fn new_with_rsi_policy(
+        validators: HashMap<String, VerifyingKey>,
+        byzantine_nodes: usize,
+        rsi_policy: RsiVerificationPolicy,
+    ) -> Result<Self, BftError> {
+        let mut sim = Self::new(validators, byzantine_nodes)?;
+        sim.rsi_gate = Some(RsiAdmissionGate::new(rsi_policy));
+        Ok(sim)
+    }
+
+    /// Configures or updates the RSI evidence verification policy on this simulator.
+    pub fn set_rsi_policy(&mut self, rsi_policy: RsiVerificationPolicy) {
+        self.rsi_gate = Some(RsiAdmissionGate::new(rsi_policy));
+    }
+
+    /// Verifies and admits a [`SelfImprovementProposal`] backed by a signed RSI evidence bundle.
+    ///
+    /// Fails closed if no RSI policy is configured, if `arkhe-ann-spec` rejects the bundle,
+    /// or if the proposal's bound fields do not match the verified evidence.
+    pub fn register_rsi_proposal(
+        &mut self,
+        proposal: &SelfImprovementProposal,
+        bundle: &RsiEvidenceBundle,
+    ) -> Result<&WindingAccumulatorState, BftError> {
+        let gate = self
+            .rsi_gate
+            .as_ref()
+            .ok_or(BftError::RsiPolicyNotConfigured)?;
+        let acc = gate.verify_and_admit(proposal, bundle)?;
+        self.admitted_proposals.insert(proposal.proposal_id, acc);
+        Ok(self
+            .admitted_proposals
+            .get(&proposal.proposal_id)
+            .expect("just inserted admitted proposal"))
+    }
+
+    pub fn is_proposal_admitted(&self, proposal_id: &Digest32) -> bool {
+        self.admitted_proposals.contains_key(proposal_id)
+    }
+
+    pub fn admitted_accumulator(&self, proposal_id: &Digest32) -> Option<&WindingAccumulatorState> {
+        self.admitted_proposals.get(proposal_id)
     }
 
     pub fn total_nodes(&self) -> usize {
@@ -173,9 +269,14 @@ impl BftConsensusSimulator {
             .contains(&(*proposal_id, round, voter_id.to_string()))
     }
 
-    /// Validates validator membership and Ed25519 signature, deduplicates identical replays,
-    /// and detects/slashes equivocation for conflicting votes in the same `(proposal_id, round)`.
+    /// Validates validator membership, RSI proposal admission (when configured), and Ed25519
+    /// signature, deduplicates identical replays, and detects/slashes equivocation for
+    /// conflicting votes in the same `(proposal_id, round)`.
     pub fn cast_vote(&mut self, vote: BftVote) -> Result<(), BftError> {
+        if self.rsi_gate.is_some() && !self.admitted_proposals.contains_key(&vote.proposal_id) {
+            return Err(BftError::ProposalNotAdmitted(vote.proposal_id));
+        }
+
         let verifying_key = self
             .validators
             .get(&vote.voter_id)

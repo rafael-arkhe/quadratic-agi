@@ -5,8 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-ann-spec.workspace = true
 arkhe-core.workspace = true
 arkhe-omninode-client.workspace = true
+arkhe-openclaw.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
