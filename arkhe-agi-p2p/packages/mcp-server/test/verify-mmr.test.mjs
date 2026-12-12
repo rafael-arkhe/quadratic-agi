@@ -9,7 +9,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 
-const { verifyMmrTool } = require("../dist/tools/verify-mmr.js");
+const {
+  verifyMmrTool,
+  PROFILE_V2,
+  LEGACY_PROFILE_V1,
+  ALLOW_LEGACY_MMR_V1_ENV,
+  LEGACY_MMR_V1_REMOVAL_DATE,
+} = require("../dist/tools/verify-mmr.js");
 const wasm = require("../wasm/arkhe_mmr.js");
 
 const goldenVectorsPath = path.resolve(
@@ -62,7 +68,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     const expectedHashes = v.expected_output.inclusion_proof_hashes;
     const expectedDirs = v.expected_output.inclusion_proof_directions;
 
-    // 1. Direct WASM root & proof generation matches golden vector
+    // 1. Direct WASM root & proof generation matches golden vector under AKG-MMR-v2
     const generated = JSON.parse(
       wasm.mmr_root_and_proof_json(JSON.stringify(leaves), targetIndex)
     );
@@ -91,6 +97,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
         directions: expectedDirs,
       },
       sealed_checkpoint: {
+        profile: PROFILE_V2,
         total_leaves: leaves.length,
         bagged_peak_hash: expectedRoot,
       },
@@ -116,6 +123,52 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     };
     const rustResult = await verifyMmrTool(JSON.stringify(rustBundle));
     assert.deepEqual(rustResult, { valid: true, baggedPeak: expectedRoot });
+  }
+
+  // 4. Consistency proof golden vectors
+  assert.ok(consistencyVectors.length >= 5);
+  for (const cv of consistencyVectors) {
+    const generated = JSON.parse(
+      wasm.mmr_consistency_proof_json(
+        JSON.stringify(cv.input.leaves),
+        cv.input.old_size
+      )
+    );
+    assert.equal(generated.profile, PROFILE_V2, `${cv.id} profile`);
+    assert.equal(
+      generated.old_root_hex,
+      cv.expected_output.old_root_hex,
+      `${cv.id} old_root`
+    );
+    assert.equal(
+      generated.new_root_hex,
+      cv.expected_output.new_root_hex,
+      `${cv.id} new_root`
+    );
+    assert.deepEqual(
+      generated.old_peaks,
+      cv.expected_output.old_peaks,
+      `${cv.id} old_peaks`
+    );
+    assert.deepEqual(
+      generated.right_siblings,
+      cv.expected_output.right_siblings,
+      `${cv.id} right_siblings`
+    );
+    assert.deepEqual(
+      generated.new_peaks,
+      cv.expected_output.new_peaks,
+      `${cv.id} new_peaks`
+    );
+    assert.equal(
+      wasm.verify_consistency_proof_json(
+        cv.expected_output.old_root_hex,
+        cv.expected_output.new_root_hex,
+        JSON.stringify(generated)
+      ),
+      true,
+      `${cv.id} verify`
+    );
   }
 });
 

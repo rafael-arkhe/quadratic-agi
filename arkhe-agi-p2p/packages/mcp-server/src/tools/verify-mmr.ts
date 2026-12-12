@@ -42,6 +42,30 @@ function loadWasmVerifier(): WasmMmrVerifier {
   return cachedWasm;
 }
 
+function isLegacyV1Enabled(): boolean {
+  const raw = process.env[ALLOW_LEGACY_MMR_V1_ENV];
+  if (!raw) {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
+}
+
+function emitLegacyDeprecationWarning(proof: Record<string, unknown>): void {
+  const warning: LegacyDeprecationWarning = {
+    event: "mmr_legacy_profile_used",
+    level: "warn",
+    profile: LEGACY_PROFILE_V1,
+    target_profile: PROFILE_V2,
+    removal_date: LEGACY_MMR_V1_REMOVAL_DATE,
+    env_flag: ALLOW_LEGACY_MMR_V1_ENV,
+    leaf_index: proof.leaf_index,
+    total_leaves: proof.total_leaves,
+    message: `Deprecated read-only ${LEGACY_PROFILE_V1} verification used; migrate to ${PROFILE_V2} before ${LEGACY_MMR_V1_REMOVAL_DATE}.`,
+  };
+  console.warn(JSON.stringify(warning));
+}
+
 function normalizeDigest32Hex(value: unknown): string | null {
   if (typeof value === "string") {
     if (/^[0-9a-fA-F]{64}$/.test(value)) {
@@ -83,8 +107,8 @@ export async function verifyMmrTool(
       return { valid: false };
     }
 
-    const proof = parsed.mmr_proof;
-    const checkpoint = parsed.sealed_checkpoint;
+    const proof = parsed.mmr_proof as Record<string, unknown>;
+    const checkpoint = parsed.sealed_checkpoint as Record<string, unknown>;
 
     // Require explicit AKG-MMR-v2 profile versioning so legacy AKG-MMR-v1 or unversioned proofs are rejected cleanly.
     if (proof.profile !== PROFILE_ID) {
@@ -132,7 +156,7 @@ export async function verifyMmrTool(
     const wasm = loadWasmVerifier();
     const isValid = wasm.verify_inclusion_proof_json(
       leafHex,
-      JSON.stringify(proof),
+      JSON.stringify(proofForWasm),
       expectedRootHex
     );
 
