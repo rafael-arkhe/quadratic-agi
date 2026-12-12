@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Generic, Optional, Tuple, TypeVar
 
 from ..core.registry import Registry, RestorableLayer
+from ..core.state_store import thaw_canonical
 from ..metacognition.gate import GateDecision, MetacognitiveGate
 from ..metacognition.interrupt import InterruptAuthority, MetacognitiveProfile
 from ..metacognition.rollback import Checkpoint, RollbackManager
@@ -77,7 +78,10 @@ class GuardedRuntime:
         cost_model: Optional[CostModel] = None,
         gate: Optional[MetacognitiveGate] = None,
     ) -> None:
-        self.registry = registry if registry is not None else Registry()
+        if rollback_manager is not None and registry is None:
+            self.registry = Registry(state_store=rollback_manager.state_store)
+        else:
+            self.registry = registry if registry is not None else Registry()
         if rollback_manager is not None:
             self.rollback_manager = rollback_manager
         else:
@@ -111,6 +115,7 @@ class GuardedRuntime:
         )
 
         self._snapshot_fns: Dict[str, Callable[[], Any]] = {}
+        self._restore_fns: Dict[str, Callable[[Any], None]] = {}
         self._checkpoint_seq: int = 0
         self.last_decision: Optional[GateDecision] = None
         self.last_checkpoint_id: Optional[str] = None
@@ -122,29 +127,40 @@ class GuardedRuntime:
         snapshot_fn: Optional[Callable[[], Any]] = None,
     ) -> None:
         """
-        Registers a RestorableLayer so RollbackManager can snapshot and restore it.
+        Registers a RestorableLayer so StateStore and RollbackManager can snapshot
+        and atomically restore it.
         """
         if not isinstance(layer, RestorableLayer):
             raise TypeError(
-                f"Layer '{name}' must implement RestorableLayer (restore_state)."
+                f"Layer '{name}' must implement RestorableLayer "
+                "(layer_name, bind_store, read_state)."
             )
 
         if snapshot_fn is None:
             candidate = getattr(layer, "snapshot_state", None)
-            if not callable(candidate):
-                raise TypeError(
-                    f"Layer '{name}' must provide a callable snapshot_state() "
-                    "or an explicit snapshot_fn."
-                )
-            snapshot_fn = candidate
+            if callable(candidate):
+                snapshot_fn = candidate
+            else:
+                snapshot_fn = layer.read_state
 
         self.registry.register(name, layer)
-        self._snapshot_fns[name] = snapshot_fn
+        if self.rollback_manager.state_store is not self.registry.state_store:
+            layer.bind_store(self.rollback_manager.state_store)
 
-        # If a custom RollbackManager without our Registry was injected, ensure
-        # rollback still invokes layer.restore_state via restore hook.
-        if self.rollback_manager._registry is not self.registry:
-            self.rollback_manager.register_restore_hook(name, layer.restore_state)
+        self._snapshot_fns[name] = snapshot_fn
+        restore_candidate = getattr(layer, "restore_state", None)
+        if callable(restore_candidate):
+            self._restore_fns[name] = restore_candidate
+
+    def _sync_restored_layers(
+        self, restored_checkpoint: Optional[Checkpoint]
+    ) -> None:
+        """Synchronizes mutable in-process layer adapters after atomic StateStore swap."""
+        if restored_checkpoint is None:
+            return
+        for name, restore_fn in self._restore_fns.items():
+            if name in restored_checkpoint.layer_states:
+                restore_fn(thaw_canonical(restored_checkpoint.layer_states[name]))
 
     def capture_layer_states(
         self, extra_states: Optional[Dict[str, Any]] = None
@@ -171,6 +187,9 @@ class GuardedRuntime:
             state_id = f"cp_{self._checkpoint_seq:06d}"
         states = self.capture_layer_states(extra_states=extra_states)
         self.rollback_manager.save_checkpoint(state_id, states)
+        self.rollback_manager.state_store.commit_snapshot(
+            state_id, states, require_bound=True
+        )
         self.last_checkpoint_id = state_id
         return state_id
 
@@ -200,6 +219,7 @@ class GuardedRuntime:
         if checkpoint_id is not None:
             try:
                 restored = self.rollback_manager.rollback(checkpoint_id)
+                self._sync_restored_layers(restored)
             except Exception as exc:
                 rollback_err = str(exc)
         full_reason = (
@@ -302,6 +322,7 @@ class GuardedRuntime:
         self.last_decision = decision
 
         if not decision.allowed:
+            self._sync_restored_layers(decision.restored_checkpoint)
             return GuardedStepResult(
                 result=result, decision=decision, checkpoint_id=cp_id, committed=False
             )
@@ -384,6 +405,7 @@ class GuardedRuntime:
         self.last_decision = decision
 
         if not decision.allowed:
+            self._sync_restored_layers(decision.restored_checkpoint)
             return GuardedStepResult(
                 result=None, decision=decision, checkpoint_id=cp_id, committed=False
             )

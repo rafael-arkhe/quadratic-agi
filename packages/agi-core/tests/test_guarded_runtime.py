@@ -13,8 +13,23 @@ from agi_core.teleology.evaluator import TrajectoryEvaluator
 
 
 class DummyLayer:
-    def __init__(self, value: int = 0) -> None:
+    def __init__(self, value: int = 0, layer_name: str = "dummy") -> None:
+        self._layer_name = layer_name
+        self._store = None
         self.value = value
+
+    @property
+    def layer_name(self) -> str:
+        return self._layer_name
+
+    def bind_store(self, store) -> None:
+        store.bind_layer(self._layer_name)
+        self._store = store
+
+    def read_state(self) -> dict:
+        if self._store is not None and self._store.active_snapshot is not None:
+            return self._store.get_layer_state(self._layer_name)
+        return self.snapshot_state()
 
     def snapshot_state(self) -> dict:
         return {"value": self.value}

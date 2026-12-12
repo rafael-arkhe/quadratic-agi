@@ -25,6 +25,22 @@ class Policy(ABC):
 
     def __init__(self) -> None:
         self.update_count: int = 0
+        self._layer_name: str = "policy"
+        self._state_store: Any = None
+
+    @property
+    def layer_name(self) -> str:
+        return getattr(self, "_layer_name", "policy")
+
+    def bind_store(self, store: Any) -> None:
+        store.bind_layer(self.layer_name)
+        self._state_store = store
+
+    def read_state(self) -> Any:
+        store = getattr(self, "_state_store", None)
+        if store is not None and store.active_snapshot is not None:
+            return store.get_layer_state(self.layer_name)
+        return self.snapshot_state()
 
     @abstractmethod
     def act(self, observation: Dict[str, Any]) -> Any:

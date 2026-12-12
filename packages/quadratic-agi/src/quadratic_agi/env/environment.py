@@ -161,9 +161,27 @@ class QuadraticEnv:
         self.error_count = 0
         self.recovery_count = 0
         self.telemetry_provider = telemetry_provider
+        self._layer_name = "env"
+        self._state_store: Any = None
 
         self.runtime = runtime if runtime is not None else GuardedRuntime()
         self.runtime.register_layer("env", self)
+
+    @property
+    def layer_name(self) -> str:
+        return self._layer_name
+
+    def bind_store(self, store: Any) -> None:
+        store.bind_layer(self._layer_name)
+        self._state_store = store
+
+    def read_state(self) -> Any:
+        if (
+            self._state_store is not None
+            and self._state_store.active_snapshot is not None
+        ):
+            return self._state_store.get_layer_state(self._layer_name)
+        return self.snapshot_state()
 
     def snapshot_state(self) -> Dict[str, Any]:
         """Returns a deterministic, JSON-serializable snapshot of environment state."""

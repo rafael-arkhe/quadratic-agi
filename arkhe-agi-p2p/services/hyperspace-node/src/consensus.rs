@@ -1,9 +1,10 @@
 use arkhe_core::Digest32;
-use arkhe_hyperspace_sdk::MysticetiDagState;
+use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_openclaw::{
     BftConsensusSimulator, BftRoundState, GovernanceExecutionGate, GovernanceExecutionPermit,
     GovernanceGateError, HumanQuorumAttestation, ProposalScope, SelfImprovementProposal,
 };
+use std::collections::HashMap;
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum ConsensusGovernanceError {
@@ -28,6 +29,18 @@ impl MysticetiConsensusEngine {
             governance_gate: None,
             applied_proposals: Vec::new(),
         }
+    }
+
+    pub fn with_validators(
+        node_id: String,
+        validators: HashMap<String, [u8; 32]>,
+    ) -> Result<Self, ConsensusError> {
+        Ok(Self {
+            node_id,
+            dag: MysticetiDagState::with_validators(validators)?,
+            governance_gate: None,
+            applied_proposals: Vec::new(),
+        })
     }
 
     pub fn with_governance_gate(node_id: String, governance_gate: GovernanceExecutionGate) -> Self {

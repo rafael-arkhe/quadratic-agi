@@ -500,6 +500,8 @@ fn test_invariant_i07_human_governance_constitution_protected() {
 fn test_invariant_i08_reward_requires_verified_proof() {
     struct RewardSettlementEngine {
         channel: PaymentChannel,
+        sender_signing_key: arkhe_crypto::Ed25519SigningKey,
+        last_verified_nonce: u64,
         trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>,
     }
 
@@ -517,16 +519,28 @@ fn test_invariant_i08_reward_requires_verified_proof() {
             }
             let settlement = self
                 .channel
-                .stream_payment(amount)
+                .stream_payment(amount, &self.sender_signing_key)
                 .map_err(|_| "Channel failure")?;
+            settlement
+                .verify(
+                    &self.channel.channel_id,
+                    &self.channel.sender_pubkey,
+                    self.last_verified_nonce,
+                )
+                .map_err(|_| "Settlement signature verification failed")?;
+            self.last_verified_nonce = settlement.nonce;
             Ok(settlement.cumulative_amount)
         }
     }
 
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let channel = PaymentChannel::new("escrow".into(), "worker_node".into(), 1000);
+    let sender_signing_key = arkhe_crypto::Ed25519SigningKey::from_bytes(&[0x51u8; 32]);
+    let sender_pubkey = sender_signing_key.verifying_key().to_bytes();
+    let channel = PaymentChannel::new("escrow".into(), sender_pubkey, "worker_node".into(), 1000);
     let mut engine = RewardSettlementEngine {
         channel,
+        sender_signing_key,
+        last_verified_nonce: 0,
         trusted_keys: vec![signer.public_key().clone()],
     };
 
@@ -814,17 +828,41 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
 /// Cross-language verification: verifies a canonical `RsiEvidenceBundle` emitted by
 /// Python `quadratic_agi.train.evidence::build_rsi_evidence_bundle` using Rust
-/// `arkhe_ann_spec::verify_rsi_evidence_bundle` and binds its digest to a governance proposal.
+/// `arkhe_ann_spec::verify_rsi_evidence_bundle_with_policy` and binds its digest to a governance proposal.
 #[test]
 fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
-    use arkhe_ann_spec::{verify_rsi_evidence_bundle, RsiEvidenceBundle};
+    use arkhe_ann_spec::{
+        verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_policy, ConvergenceBounds,
+        RsiEvidenceBundle, RsiEvidenceError, FIXED_POINT_SCALE,
+    };
+    use ed25519_dalek::SigningKey;
 
     let python_bundle_json = r#"{"dim":4,"final_accumulator_hash":"7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40","mode":"rlvr","n_samples":3,"nostr_event":{"content":{"accumulator_hash":"7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40","delta_bundle_digest":"0a5ef5a0dff12a3069c8d5b14a312dec65f11fb0504ddf698b32b93792f6e438","dim":4,"effective_rank":4.0,"lambda_ratio":null,"mode":"rlvr","purity":1.0,"s_measure":1.0,"schema_version":"arkhe.rsi.step_delta.v1","state_digest":"a7e095bb6b22eedcb9425fad2e84465e119d5ebac24a59806e7c35d48946b2d7","timestamp":"2026-01-01T00:00:00Z","version":"0.7.3","visibility":1.0},"kind":39000},"optimizer":"quadratic_rlvr","quasi_periodic_modulus":1024,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","seed":42,"steps":[{"accumulator_hash":"11435aaf6d08b3a7af2499a02d9d0472f98eb637215bd74049970e62d5a0d331","delta_digest":"f8dd2d82b1fea5349cc0ed07c8c64d7ab80c22ea5046959d032076a2366d0b40","payload":{"effective_rank_e6":4000000,"entropy_e6":100000,"grad_norm_e6":0,"loss_e6":0,"metric_delta_hash":"dfd036046de83157912c19930874a7774262e1872175c6abefd24900e6972315","mode":"rlvr","optimizer":"quadratic_rlvr","param_delta_hash":"0bfc015579dcdfd8f87955b0bb0a61769b53d938e0c96333b9af91eb90d27613","purity_e6":1000000,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","step_index":1,"visibility_e6":1000000},"previous_accumulator_hash":"0000000000000000000000000000000000000000000000000000000000000000","winding_index":1},{"accumulator_hash":"8544fd7c5c68f17843ae71ca2bea3539f4ccd94044d34a9427b59808bd916d21","delta_digest":"e45d809c395f507e6febcf133ae6b4a432f5c6de163fc3bef3b3e5b2f5cb22f5","payload":{"effective_rank_e6":4000000,"entropy_e6":500000,"grad_norm_e6":1000000,"loss_e6":1000000,"metric_delta_hash":"ccee27e0eb55fa0afee95efe5cc7849cd75f389c99a21be48b141dc7680cca11","mode":"rlvr","optimizer":"quadratic_rlvr","param_delta_hash":"4217370e33a5de5978c126b196554d4ea41cba996aba620e4b693372954f1316","purity_e6":500000,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","step_index":2,"visibility_e6":1000000},"previous_accumulator_hash":"11435aaf6d08b3a7af2499a02d9d0472f98eb637215bd74049970e62d5a0d331","winding_index":2},{"accumulator_hash":"7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40","delta_digest":"1f45c6b4d126cc43d639e42c8766987b256659c7e27b14a122ef3ff467fb9447","payload":{"effective_rank_e6":4000000,"entropy_e6":100000,"grad_norm_e6":0,"loss_e6":0,"metric_delta_hash":"dfd036046de83157912c19930874a7774262e1872175c6abefd24900e6972315","mode":"rlvr","optimizer":"quadratic_rlvr","param_delta_hash":"d906013df2b44f0029975dabea91f081446cbfdac4722f0b3288b6500c7af342","purity_e6":1000000,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","step_index":3,"visibility_e6":1000000},"previous_accumulator_hash":"8544fd7c5c68f17843ae71ca2bea3539f4ccd94044d34a9427b59808bd916d21","winding_index":3}]}"#;
 
-    let bundle: RsiEvidenceBundle =
+    let mut bundle: RsiEvidenceBundle =
         serde_json::from_str(python_bundle_json).expect("valid Python RsiEvidenceBundle JSON");
-    let acc = verify_rsi_evidence_bundle(&bundle)
-        .expect("Python-generated RsiEvidenceBundle must pass Rust verification");
+
+    // Unsigned telemetry must fail closed on the legacy entrypoint.
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&bundle),
+        Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+            | Err(RsiEvidenceError::StateTransitionVerificationFailed { .. })
+    ));
+
+    // Sign the Nostr telemetry event with a pinned Ed25519 key and verify under policy bounds.
+    let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    bundle.nostr_event.sign(&sk, 1_765_423_038).unwrap();
+
+    let bounds = ConvergenceBounds::try_new(
+        10 * FIXED_POINT_SCALE,
+        2 * FIXED_POINT_SCALE as i64,
+        0,
+        5 * FIXED_POINT_SCALE,
+    )
+    .unwrap();
+    let acc = verify_rsi_evidence_bundle_with_policy(&bundle, bounds, &[pk])
+        .expect("Python-generated RsiEvidenceBundle must pass signed policy verification");
 
     let expected_digest =
         Digest32::from_hex("7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40")
