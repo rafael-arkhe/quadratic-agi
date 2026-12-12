@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "ortools>=9.0",
     "arkhe-attestation>=0.1,<0.2",
+    "agi-core>=0.1,<0.2",
 ]
 
 [project.optional-dependencies]
@@ -33,3 +34,4 @@ markers = [
 
 [tool.uv.sources]
 arkhe-attestation = { workspace = true }
+agi-core = { workspace = true }

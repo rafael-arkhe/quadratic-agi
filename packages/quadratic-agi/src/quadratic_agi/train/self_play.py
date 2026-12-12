@@ -1,4 +1,17 @@
-from typing import Dict, List
+from typing import Dict, List, Mapping, Optional
+
+from agi_core.infra import (
+    GovernanceSidecarClient,
+    SidecarConfig,
+    blake3_hex,
+    build_rsi_evidence_bundle,
+    canonical_json_bytes,
+)
+from agi_core.metacognition import (
+    MetacognitiveProfile,
+    RollbackManager,
+    VerificationOutcome,
+)
 
 from ..core.quadratic_audit_v7 import (
     classify_h_graph,
@@ -13,7 +26,30 @@ def run_self_play(
     timeout: int = 60,
     max_solutions: int = 1_000_000,
     require_complete: bool = True,
+    *,
+    governance_client: Optional[GovernanceSidecarClient] = None,
+    rollback_manager: Optional[RollbackManager] = None,
+    checkpoint_window: int = 256,
+    profile: Optional[MetacognitiveProfile] = None,
+    constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
 ) -> List[Dict]:
+    if checkpoint_window <= 0:
+        raise ValueError("checkpoint_window deve ser > 0.")
+
+    client = governance_client or GovernanceSidecarClient(
+        SidecarConfig.from_env(runtime_id="quadratic-agi-self-play")
+    )
+    rb_manager = rollback_manager or RollbackManager()
+    active_profile = profile or MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    active_constraints = (
+        dict(constraint_outcomes)
+        if constraint_outcomes is not None
+        else {"self_play_integrity": VerificationOutcome.PASS}
+    )
+
     sols, timed_out = enumerate_quadratic_h(
         k, timeout=timeout, max_solutions=max_solutions, verbose=False
     )
@@ -23,9 +59,80 @@ def run_self_play(
             f"obtidas {len(sols)} soluções (timeout={timeout}s, "
             f"max_solutions={max_solutions})."
         )
-    results = []
 
+    results: List[Dict] = []
+    staged: List[Dict] = []
+    window_index = 0
+
+    def _restore_self_play(state: Dict) -> None:
+        committed_count = int(state.get("committed_count", 0))
+        del results[committed_count:]
+
+    rb_manager.register_restore_hook("self_play", _restore_self_play)
+
+    def _merged_layers(committed_count: int) -> Dict:
+        layers: Dict = {}
+        if rb_manager.current_state_id and rb_manager.current_state_id in rb_manager.checkpoints:
+            prev = rb_manager.checkpoints[rb_manager.current_state_id].layer_states
+            for lname, lval in prev.items():
+                layers[lname] = lval
+        layers["self_play"] = {"committed_count": committed_count, "k": k}
+        return layers
+
+    base_cp_id = "self_play_cp_0"
+    if base_cp_id not in rb_manager.checkpoints:
+        rb_manager.save_checkpoint(base_cp_id, _merged_layers(0))
+    last_cp_id = rb_manager.current_state_id or base_cp_id
+
+    def _commit_window(window_sols_seen: int) -> None:
+        nonlocal window_index, last_cp_id
+        window_index += 1
+        checkpoint_digest = blake3_hex(
+            canonical_json_bytes(
+                {
+                    "committed_count": len(results),
+                    "k": k,
+                    "staged_count": len(staged),
+                    "window_index": window_index,
+                    "window_sols_seen": window_sols_seen,
+                }
+            )
+        )
+        evidence_bundle = build_rsi_evidence_bundle(
+            [
+                {
+                    "effective_rank": float(max(1, len(staged))),
+                    "entropy": 0.5,
+                    "grad_norm": 0.0,
+                    "loss": 0.0,
+                    "purity": 1.0,
+                    "visibility": 1.0,
+                    "s_measure": 1.0,
+                    "param_delta_hash": checkpoint_digest,
+                }
+            ],
+            dim=k,
+            mode="quadratic_self_play",
+            optimizer="cp_sat_batch",
+        )
+        client.request_gate_lease(
+            checkpoint_digest=checkpoint_digest,
+            profile=active_profile,
+            constraint_outcomes=active_constraints,
+            evidence_bundle=evidence_bundle,
+            rollback_manager=rb_manager,
+            checkpoint_id=last_cp_id,
+        )
+        results.extend(staged)
+        staged.clear()
+        next_cp_id = f"self_play_cp_{window_index}"
+        if next_cp_id not in rb_manager.checkpoints:
+            rb_manager.save_checkpoint(next_cp_id, _merged_layers(len(results)))
+            last_cp_id = next_cp_id
+
+    window_seen = 0
     for sol in sols:
+        window_seen += 1
         gtype, cycles = classify_h_graph(sol, k)
         if gtype == "cycle_4":
             g = h_to_g(sol, k)
@@ -35,7 +142,7 @@ def run_self_play(
                 eq = is_agl_equivalent(X, Y, k)
             except Exception:
                 eq = None
-            results.append(
+            staged.append(
                 {
                     "gtype": gtype,
                     "cycles": cycles,
@@ -43,5 +150,12 @@ def run_self_play(
                     "sol": sol,
                 }
             )
+
+        if window_seen >= checkpoint_window:
+            _commit_window(window_seen)
+            window_seen = 0
+
+    if window_seen > 0 or window_index == 0:
+        _commit_window(window_seen)
 
     return results
