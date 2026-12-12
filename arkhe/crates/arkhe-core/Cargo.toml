@@ -16,3 +16,4 @@ serde_derive = "1.0.229"
 serde_json = "1.0.154"
 
 [dev-dependencies]
+arkhe-wormgraph = { path = "../arkhe-wormgraph", features = ["ephemeral-dev"] }
