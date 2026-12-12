@@ -199,7 +199,9 @@ dependencies = [
 name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
+ "arkhe-ann-spec",
  "arkhe-core",
+ "arkhe-crypto",
  "ed25519-dalek",
  "rand 0.8.8",
  "serde",
@@ -438,6 +440,12 @@ dependencies = [
  "tower-service",
  "tracing",
 ]
+
+[[package]]
+name = "base16ct"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
 
 [[package]]
 name = "base16ct"
@@ -1433,6 +1441,23 @@ dependencies = [
  "r-efi",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "governance-sidecar"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ann-spec",
+ "arkhe-core",
+ "arkhe-openclaw",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

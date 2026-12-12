@@ -31,5 +31,6 @@ jobs:
           cache-dependency-path: packages/quadratic-agi/pyproject.toml
       - run: cargo check --manifest-path arkhe/crates/arkhe-core/Cargo.toml
       - run: pip install -e packages/arkhe-attestation
-      - run: pip install --extra-index-url https://download.pytorch.org/whl/cpu -e "packages/quadratic-agi[dev,train]"
+      - run: pip install -e packages/agi-core
+      - run: pip install -e "packages/quadratic-agi[dev]"
       - run: pytest packages/quadratic-agi/ -m "not very_slow"

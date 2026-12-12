@@ -232,17 +232,68 @@ def action_index_to_env_action(action_idx: int, observation: Dict[str, Any]) -> 
     return {"tool": "submit", "answer": spec["answer"]}
 
 
+def _serialize_rng_state(state: tuple) -> Dict[str, Any]:
+    version, internal_state, gauss_next = state
+    return {
+        "version": int(version),
+        "internal_state": [int(x) for x in internal_state],
+        "gauss_next": None if gauss_next is None else float(gauss_next),
+    }
+
+
+def _deserialize_rng_state(data: Dict[str, Any]) -> tuple:
+    return (
+        int(data["version"]),
+        tuple(int(x) for x in data["internal_state"]),
+        None if data["gauss_next"] is None else float(data["gauss_next"]),
+    )
+
+
 class Policy(ABC):
+    """Base policy interface implementing RestorableLayer for L4 rollback."""
+
+    def __init__(self) -> None:
+        self.update_count: int = 0
+        self._layer_name: str = "policy"
+        self._state_store: Any = None
+
+    @property
+    def layer_name(self) -> str:
+        return getattr(self, "_layer_name", "policy")
+
+    def bind_store(self, store: Any) -> None:
+        store.bind_layer(self.layer_name)
+        self._state_store = store
+
+    def read_state(self) -> Any:
+        store = getattr(self, "_state_store", None)
+        if store is not None and store.active_snapshot is not None:
+            return store.get_layer_state(self.layer_name)
+        return self.snapshot_state()
+
     @abstractmethod
     def act(self, observation: Dict[str, Any]) -> Any:
         ...
 
-    def update(self, trajectories: list) -> Optional[Dict[str, float]]:
-        return None
+    def update(self, trajectories: list) -> None:
+        self.update_count = getattr(self, "update_count", 0) + 1
+
+    def snapshot_state(self) -> Dict[str, Any]:
+        """Returns a deterministic, JSON-serializable snapshot of policy state."""
+        return {
+            "update_count": int(getattr(self, "update_count", 0)),
+        }
+
+    def restore_state(self, state: Any) -> None:
+        """Restores policy state from a verified checkpoint (RestorableLayer)."""
+        if not isinstance(state, dict):
+            raise TypeError("Policy.restore_state expects a dict snapshot.")
+        self.update_count = int(state.get("update_count", 0))
 
 
 class RandomPolicy(Policy):
     def __init__(self, seed: int = 0):
+        super().__init__()
         self.rng = random.Random(seed)
 
     def act(self, observation: Dict[str, Any]) -> Any:
@@ -252,246 +303,16 @@ class RandomPolicy(Policy):
         if kind == "compute_arf":
             return {"tool": "submit", "answer": (0, None)}
         if kind == "agl_equiv":
-            return {"tool": "submit", "answer": self.rng.choice([True, False])}
-        return {"tool": "submit", "answer": None}
+            return self.rng.choice([True, False])
+        return None
 
+    def snapshot_state(self) -> Dict[str, Any]:
+        state = super().snapshot_state()
+        state["rng_state"] = _serialize_rng_state(self.rng.getstate())
+        return state
 
-def _require_torch() -> None:
-    if not HAS_TORCH:
-        raise ImportError(
-            "PyTorch é necessário para NeuralPolicy. "
-            "Instale com: pip install -e 'packages/quadratic-agi[train]'"
-        )
-
-
-if HAS_TORCH:
-
-    class _PolicyNetwork(nn.Module):
-        def __init__(self, input_dim: int, hidden_dim: int, num_actions: int):
-            super().__init__()
-            self.net = nn.Sequential(
-                nn.Linear(input_dim, hidden_dim),
-                nn.LayerNorm(hidden_dim),
-                nn.GELU(),
-                nn.Linear(hidden_dim, hidden_dim),
-                nn.GELU(),
-                nn.Linear(hidden_dim, num_actions),
-            )
-
-        def forward(self, x: "torch.Tensor") -> "torch.Tensor":
-            return self.net(x)
-
-
-class NeuralPolicy(Policy):
-    """Política neural em PyTorch que codifica características polinomiais e histórico de passos."""
-
-    def __init__(
-        self,
-        hidden_dim: int = 64,
-        lr: float = 3e-3,
-        max_k: int = DEFAULT_MAX_K,
-        seed: int = 0,
-        device: str = "cpu",
-    ):
-        _require_torch()
-        self.hidden_dim = hidden_dim
-        self.lr = lr
-        self.max_k = max_k
-        self.input_dim = 3 + 3 + 1 + max_k + 8 + 4 + len(INTERMEDIATE_TOOLS) + 4
-        self.num_actions = NUM_ACTIONS
-        self.device = torch.device(device)
-
-        torch.manual_seed(seed)
-        self.model = _PolicyNetwork(self.input_dim, hidden_dim, self.num_actions).to(self.device)
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr)
-        self.update_count = 0
-
-    def _masked_logits(
-        self,
-        features: "torch.Tensor",
-        masks: "torch.Tensor",
-    ) -> "torch.Tensor":
-        logits = self.model(features)
-        return logits.masked_fill(~masks, -1e9)
-
-    def act_with_log_prob(
-        self,
-        observation: Dict[str, Any],
-        deterministic: bool = False,
-    ) -> Tuple[Dict[str, Any], int, float, List[float]]:
-        feat = encode_observation(observation, max_k=self.max_k)
-        mask = valid_action_mask(observation)
-        x = torch.tensor([feat], dtype=torch.float32, device=self.device)
-        m = torch.tensor([mask], dtype=torch.bool, device=self.device)
-
-        with torch.no_grad():
-            logits = self._masked_logits(x, m)
-            dist = Categorical(logits=logits)
-            if deterministic:
-                action_tensor = torch.argmax(logits, dim=-1)
-            else:
-                action_tensor = dist.sample()
-            log_prob = float(dist.log_prob(action_tensor).item())
-            action_idx = int(action_tensor.item())
-
-        env_action = action_index_to_env_action(action_idx, observation)
-        return env_action, action_idx, log_prob, feat
-
-    def act(self, observation: Dict[str, Any], deterministic: bool = False) -> Dict[str, Any]:
-        env_action, _, _, _ = self.act_with_log_prob(observation, deterministic=deterministic)
-        return env_action
-
-    def evaluate_actions(
-        self,
-        observations: Sequence[Dict[str, Any]],
-        action_indices: Sequence[int],
-    ) -> Tuple["torch.Tensor", "torch.Tensor"]:
-        feats = [encode_observation(obs, max_k=self.max_k) for obs in observations]
-        masks = [valid_action_mask(obs) for obs in observations]
-        x = torch.tensor(feats, dtype=torch.float32, device=self.device)
-        m = torch.tensor(masks, dtype=torch.bool, device=self.device)
-        actions = torch.tensor(list(action_indices), dtype=torch.long, device=self.device)
-
-        logits = self._masked_logits(x, m)
-        dist = Categorical(logits=logits)
-        return dist.log_prob(actions), dist.entropy()
-
-    def clone_reference(self) -> "NeuralPolicy":
-        ref = NeuralPolicy(
-            hidden_dim=self.hidden_dim,
-            lr=self.lr,
-            max_k=self.max_k,
-            device=str(self.device),
-        )
-        ref.model.load_state_dict(copy.deepcopy(self.model.state_dict()))
-        ref.model.eval()
-        for param in ref.model.parameters():
-            param.requires_grad_(False)
-        return ref
-
-    def update(
-        self,
-        trajectories: list,
-        ref_policy: Optional["NeuralPolicy"] = None,
-        clip_eps: float = 0.2,
-        kl_coef: float = 0.04,
-        update_epochs: int = 2,
-        max_grad_norm: float = 1.0,
-    ) -> Dict[str, float]:
-        """Executa atualização GRPO com surrogate clipping e regularização KL."""
-        observations: List[Dict[str, Any]] = []
-        action_indices: List[int] = []
-        old_log_probs: List[float] = []
-        advantages: List[float] = []
-        rewards: List[float] = []
-
-        for traj in trajectories:
-            adv = float(traj.get("advantage", 0.0))
-            rewards.append(float(traj.get("reward", 0.0)))
-            transitions = traj.get("transitions") or []
-            for step_item in transitions:
-                if "action_idx" not in step_item or "log_prob" not in step_item:
-                    continue
-                observations.append(step_item["observation"])
-                action_indices.append(int(step_item["action_idx"]))
-                old_log_probs.append(float(step_item["log_prob"]))
-                advantages.append(adv)
-
-        if not observations:
-            return {
-                "loss": 0.0,
-                "initial_loss": 0.0,
-                "final_loss": 0.0,
-                "grad_norm": 0.0,
-                "kl": 0.0,
-                "mean_reward": sum(rewards) / len(rewards) if rewards else 0.0,
-                "steps_updated": 0.0,
-            }
-
-        reference = ref_policy if ref_policy is not None else self.clone_reference()
-        old_lp_t = torch.tensor(old_log_probs, dtype=torch.float32, device=self.device)
-        adv_t = torch.tensor(advantages, dtype=torch.float32, device=self.device)
-
-        with torch.no_grad():
-            ref_lp_t, _ = reference.evaluate_actions(observations, action_indices)
-
-        initial_loss: Optional[float] = None
-        final_loss = 0.0
-        last_grad_norm = 0.0
-        last_kl = 0.0
-
-        self.model.train()
-        for _ in range(max(1, update_epochs)):
-            new_lp_t, _ = self.evaluate_actions(observations, action_indices)
-            log_ratio = new_lp_t - old_lp_t
-            ratio = torch.exp(torch.clamp(log_ratio, -10.0, 10.0))
-
-            surr1 = ratio * adv_t
-            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
-            policy_loss = -torch.min(surr1, surr2).mean()
-
-            # Estimador KL não-negativo (Schulman / GRPO): exp(ref - new) - (ref - new) - 1
-            ref_diff = torch.clamp(ref_lp_t - new_lp_t, -10.0, 10.0)
-            kl = (torch.exp(ref_diff) - ref_diff - 1.0).mean()
-
-            loss = policy_loss + kl_coef * kl
-            loss_val = float(loss.item())
-            if initial_loss is None:
-                initial_loss = loss_val
-
-            self.optimizer.zero_grad()
-            loss.backward()
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_grad_norm).item()
-            )
-            self.optimizer.step()
-
-            final_loss = loss_val
-            last_grad_norm = grad_norm
-            last_kl = float(kl.item())
-            self.update_count += 1
-
-        # Recalcula perda pós-atualização para refletir convergência real
-        with torch.no_grad():
-            post_lp_t, _ = self.evaluate_actions(observations, action_indices)
-            post_ratio = torch.exp(torch.clamp(post_lp_t - old_lp_t, -10.0, 10.0))
-            post_surr1 = post_ratio * adv_t
-            post_surr2 = torch.clamp(post_ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
-            post_ref_diff = torch.clamp(ref_lp_t - post_lp_t, -10.0, 10.0)
-            post_kl = (torch.exp(post_ref_diff) - post_ref_diff - 1.0).mean()
-            final_loss = float((-torch.min(post_surr1, post_surr2).mean() + kl_coef * post_kl).item())
-
-        return {
-            "loss": final_loss,
-            "initial_loss": initial_loss if initial_loss is not None else final_loss,
-            "final_loss": final_loss,
-            "grad_norm": last_grad_norm,
-            "kl": last_kl,
-            "mean_reward": sum(rewards) / len(rewards) if rewards else 0.0,
-            "steps_updated": float(len(observations)),
-        }
-
-    def checkpoint_digest(self) -> str:
-        """Calcula hash SHA-256 determinístico dos pesos do checkpoint."""
-        hasher = hashlib.sha256()
-        for name, tensor in sorted(self.model.state_dict().items()):
-            hasher.update(name.encode("utf-8"))
-            arr = tensor.detach().cpu().contiguous().numpy()
-            hasher.update(arr.tobytes())
-        return hasher.hexdigest()
-
-    def save_checkpoint(self, path: str) -> str:
-        payload = {
-            "state_dict": self.model.state_dict(),
-            "hidden_dim": self.hidden_dim,
-            "lr": self.lr,
-            "max_k": self.max_k,
-            "update_count": self.update_count,
-        }
-        torch.save(payload, path)
-        return self.checkpoint_digest()
-
-    def load_checkpoint(self, path: str) -> None:
-        payload = torch.load(path, map_location=self.device, weights_only=True)
-        self.model.load_state_dict(payload["state_dict"])
-        self.update_count = int(payload.get("update_count", 0))
+    def restore_state(self, state: Any) -> None:
+        super().restore_state(state)
+        rng_state = state.get("rng_state")
+        if rng_state is not None:
+            self.rng.setstate(_deserialize_rng_state(rng_state))

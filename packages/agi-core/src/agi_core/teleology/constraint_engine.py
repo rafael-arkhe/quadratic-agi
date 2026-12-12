@@ -30,6 +30,8 @@ class ConstraintEngine:
     as boundaries for admissible trajectories.
     """
 
+    __slots__ = ("_constraints", "_constraint_names", "_sealed")
+
     def __init__(self, constraints: Optional[List[PrincipleConstraint]] = None):
         object.__setattr__(self, "_constraints", [])
         object.__setattr__(self, "_constraint_names", set())

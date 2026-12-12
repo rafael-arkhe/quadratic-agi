@@ -3,9 +3,8 @@ mod trust;
 use anyhow::Result;
 use arkhe_jules_client::{error::JulesError, session::Session, JulesClient};
 use arkhe_jules_core::{
-    canonical_session_parameters, canonical_session_parameters_digest, CognitiveOperation,
-    ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
-    WorkerExecutionRecord,
+    ApprovalSubmission, DaemonRequest, DaemonResponse, RunSessionRequest, RunSessionResult,
+    DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_journal::{AdmissionResult, SqliteJournal, Status as JournalEntryStatus};
 use arkhe_jules_kernel::{
@@ -30,7 +29,7 @@ use trust::{
 #[command(
     name = "arkhe-jules",
     version,
-    about = "Kernel Arkhe aplicado a sessões Jules com journal SQLite transacional"
+    about = "Cliente fino para o serviço privilegiado arkhe-jules-daemon"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Executa uma sessão Jules e produz um JulesWorkerRecord verificado.
+    /// Envia uma solicitação de sessão Jules ao arkhe-jules-daemon via socket Unix autenticado.
     Run {
         #[arg(long)]
         repo: String,
@@ -573,12 +572,11 @@ where
                 .mark_failed_with_reason(op_id, &format!("post-execution gate rejected: {r}"))?;
             anyhow::bail!("post-execution gate rejected: {r}");
         }
-        GateDecision::Permit(_) => {
-            journal.mark_failed_with_reason(
-                op_id,
-                "unexpected Permit decision during post-execution phase",
-            )?;
-            anyhow::bail!("unexpected Permit decision during post-execution phase");
+        (None, None) => vec![],
+        _ => {
+            anyhow::bail!(
+                "--approval-signer e --approval-signature devem ser informados em conjunto"
+            );
         }
     }
 
@@ -608,19 +606,13 @@ where
         approved_by: None,
         promotion_approval_hash: None,
     };
-    let response = serde_json::to_vec(&output)?;
 
-    match review_decision {
-        ReviewDecision::ReviewRequired => {
-            journal.mark_awaiting_review(op_id, response.clone())?;
-        }
-        ReviewDecision::AutoAccept => {
-            journal.mark_completed(op_id, response.clone())?;
-        }
-        ReviewDecision::AutoReject => unreachable!("handled above"),
-    }
-
-    Ok(response)
+    Ok(DaemonRequest::RunSession(RunSessionRequest {
+        repo,
+        branch,
+        prompt,
+        approvals,
+    }))
 }
 
 async fn execute_reconcile(
@@ -810,8 +802,12 @@ async fn execute_reconcile(
         }
     }
 
-    Ok(outcomes)
-}
+    let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
+        format!(
+            "falha ao conectar ao arkhe-jules-daemon em {}",
+            socket_path.display()
+        )
+    })?;
 
 fn execute_promote(
     operation_id_hex: &str,
@@ -823,31 +819,23 @@ fn execute_promote(
     let op_bytes = decode_fixed_hex::<32>(operation_id_hex, "operation_id")?;
     let op_id = ContentHash(op_bytes);
 
-    let journal = SqliteJournal::open(journal_path)?;
-    let entry = journal
-        .get_entry(&op_id)?
-        .ok_or_else(|| anyhow::anyhow!("operation {op_id} not found in journal"))?;
-    if entry.conflicted || entry.status != JournalEntryStatus::AwaitingReview {
+    let mut resp_len_buf = [0u8; 4];
+    stream.read_exact(&mut resp_len_buf).await?;
+    let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
+    if resp_len == 0 || resp_len > MAX_IPC_FRAME_BYTES {
         anyhow::bail!(
-            "operation {op_id} is not in AwaitingReview state (current status: {:?})",
-            entry.status
+            "tamanho da resposta IPC ({resp_len} bytes) fora do limite permitido ({MAX_IPC_FRAME_BYTES} bytes)"
         );
     }
 
-    let cached_bytes = journal
-        .get_response(&op_id)?
-        .ok_or_else(|| anyhow::anyhow!("operation {op_id} has no cached review payload"))?;
-    let mut output: StoredExecutionOutput = serde_json::from_slice(&cached_bytes)?;
-
-    if output.operation_id != op_id {
-        anyhow::bail!("cached output operation_id mismatch for {op_id}");
-    }
-    let computed_wer_hash = output.wer.compute_hash()?;
-    if computed_wer_hash != output.wer.record_hash {
-        anyhow::bail!("stored WorkerExecutionRecord hash integrity check failed");
-    }
-    if !output.wer.inputs.contains(&op_id) {
-        anyhow::bail!("stored WorkerExecutionRecord is not bound to operation {op_id}");
+    let mut resp_buf = vec![0u8; resp_len];
+    stream.read_exact(&mut resp_buf).await?;
+    let response: DaemonResponse = serde_json::from_slice(&resp_buf)?;
+    match response {
+        DaemonResponse::Ok(result) => Ok(*result),
+        DaemonResponse::Error { code, message } => {
+            anyhow::bail!("arkhe-jules-daemon rejeitou a solicitação [{code}]: {message}");
+        }
     }
 
     let sig_bytes = decode_fixed_hex::<64>(approval_signature_hex.trim(), "approval_signature")?;
@@ -963,7 +951,7 @@ async fn main() -> Result<()> {
             trust_bundle,
             approval_signer,
             approval_signature,
-            journal_path,
+            socket,
         } => {
             let trust_bundle_path = resolve_trust_bundle_path(trust_bundle.as_deref())?;
             let expected_bundle_digest = std::env::var(ENV_TRUST_BUNDLE_DIGEST).ok();
@@ -1202,39 +1190,21 @@ mod tests {
     }
 
     #[test]
-    fn different_prompts_on_same_branch_produce_distinct_operation_ids_without_conflict() {
-        let intent_a = build_run_intent(
+    fn cli_rejects_removed_approval_pubkey_and_worker_signing_key_flags() {
+        let with_pubkey = Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
             "owner/repo",
-            "main",
-            "fix memory leak",
-            None,
-            Timestamp::from_secs(1_700_000_000),
+            "--prompt",
+            "fix bug",
+            "--approval-pubkey",
+            "00".repeat(32).as_str(),
+        ]);
+        assert!(
+            with_pubkey.is_err(),
+            "--approval-pubkey must be removed from CLI"
         );
-        let intent_b = build_run_intent(
-            "owner/repo",
-            "main",
-            "add retry backoff",
-            None,
-            Timestamp::from_secs(1_700_000_001),
-        );
-        assert_ne!(intent_a.operation_id(), intent_b.operation_id());
-
-        let db_path = unique_db_path("distinct-prompts");
-        let journal = SqliteJournal::open(&db_path).unwrap();
-        assert_eq!(
-            journal
-                .admit_operation(intent_a.operation_id(), intent_a.parameters_digest())
-                .unwrap(),
-            AdmissionResult::New
-        );
-        assert_eq!(
-            journal
-                .admit_operation(intent_b.operation_id(), intent_b.parameters_digest())
-                .unwrap(),
-            AdmissionResult::New
-        );
-        let _ = std::fs::remove_file(&db_path);
-    }
 
     #[test]
     fn cli_run_parses_trust_bundle_and_rejects_removed_key_flags() {
@@ -1259,11 +1229,16 @@ mod tests {
             _ => panic!("expected Cmd::Run"),
         }
 
-        let custom_cli = Cli::try_parse_from([
+    #[test]
+    fn cli_run_parses_thin_client_arguments_and_socket_path() {
+        let sig_hex = "ab".repeat(64);
+        let parsed = Cli::try_parse_from([
             "arkhe-jules",
             "run",
             "--repo",
             "owner/repo",
+            "--branch",
+            "develop",
             "--prompt",
             "fix bug",
             "--trust-bundle",
@@ -1274,7 +1249,8 @@ mod tests {
             "job-42",
         ])
         .unwrap();
-        match custom_cli.cmd {
+
+        match parsed.cmd {
             Cmd::Run {
                 journal_path,
                 trust_bundle,
@@ -1586,6 +1562,15 @@ mod tests {
         let _ = std::fs::remove_file(worker_key_path);
     }
 
+    #[test]
+    fn explicit_idempotency_key_pins_operation_id_across_different_prompts() {
+        let ts = Timestamp::from_secs(1_700_000_000);
+        let keyed_a = build_run_intent("owner/repo", "main", "prompt A", Some("ticket-123"), ts);
+        let keyed_b = build_run_intent("owner/repo", "main", "prompt B", Some("ticket-123"), ts);
+        assert_eq!(keyed_a.operation_id(), keyed_b.operation_id());
+        assert_ne!(keyed_a.parameters_digest(), keyed_b.parameters_digest());
+    }
+
     async fn spawn_mock_jules_server(
         responses: Vec<(&'static str, String)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -1701,7 +1686,6 @@ mod tests {
             false,
             1,
         )
-        .await
         .unwrap_err();
         assert!(run_err.to_string().contains("503") || run_err.to_string().contains("http"));
 
@@ -1897,6 +1881,5 @@ mod tests {
             journal.get_status(&op_id).unwrap(),
             Some(JournalEntryStatus::ManualReconciliationRequired)
         );
-        let _ = std::fs::remove_file(&db_path);
     }
 }

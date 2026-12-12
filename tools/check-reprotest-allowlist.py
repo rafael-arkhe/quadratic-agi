@@ -144,8 +144,13 @@ def main(argv: list[str] | None = None) -> int:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("validate", help="Validate reprotest-allowlist.toml")
-    subparsers.add_parser(
+    discover_parser = subparsers.add_parser(
         "discover", help="Print discovered Debian package names under packages/"
+    )
+    discover_parser.add_argument(
+        "--require-packages",
+        action="store_true",
+        help="Fail closed (non-zero exit) when no Debian packages are discovered",
     )
     check_parser = subparsers.add_parser(
         "check-failure",
@@ -160,7 +165,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "discover":
-        for pkg in discover_debian_packages(args.packages_dir):
+        packages = discover_debian_packages(args.packages_dir)
+        if not packages and args.require_packages:
+            print(
+                f"ERROR: no Debian packages ({args.packages_dir}/*/debian/control) found.",
+                file=sys.stderr,
+            )
+            return 1
+        for pkg in packages:
             print(pkg)
         return 0
 

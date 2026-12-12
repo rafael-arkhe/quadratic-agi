@@ -1,3 +1,4 @@
+import copy
 from types import MappingProxyType
 import pytest
 
@@ -89,6 +90,10 @@ def test_gate_blocks_runtime_reassignment_and_halts_if_forcibly_cleared():
     # Normal runtime reassignment is rejected
     with pytest.raises(AttributeError):
         gate.trajectory_evaluator = None  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        gate.interrupt_authority = InterruptAuthority()  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        gate.rollback_manager = RollbackManager()  # type: ignore[misc]
 
     # Even if forcibly bypassed via object.__setattr__, gate still halts fail-closed
     object.__setattr__(gate, "_trajectory_evaluator", None)
@@ -145,6 +150,52 @@ def test_gate_rolls_back_bound_layers_atomically_on_interrupt():
     assert memory.read_state() == MappingProxyType({"step": 1})
     assert planner.read_state() == MappingProxyType({"goal": "safe"})
     assert store.active_digest == decision.restored_checkpoint.digest
+
+
+def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
+    live_state = {"memory": {"step": 2}, "planner": {"goal": "drifted"}}
+    restored_calls = []
+
+    def restore_memory(state):
+        live_state["memory"] = state
+        restored_calls.append("memory")
+
+    def restore_planner(state):
+        live_state["planner"] = state
+        restored_calls.append("planner")
+
+    rollback_manager = RollbackManager(
+        restore_hooks={"memory": restore_memory, "planner": restore_planner},
+        capture_hooks={
+            "memory": lambda: copy.deepcopy(live_state["memory"]),
+            "planner": lambda: copy.deepcopy(live_state["planner"]),
+        },
+    )
+    rollback_manager.save_checkpoint(
+        "cp_safe", {"memory": {"step": 1}, "planner": {"goal": "safe"}}
+    )
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        ),
+        trajectory={"step": 2},
+        objective="safe-task",
+    )
+
+    assert decision.allowed is False
+    assert decision.action == "rollback"
+    assert decision.restored_checkpoint is not None
+    assert decision.restored_checkpoint.state_id == "cp_safe"
+    assert live_state == {"memory": {"step": 1}, "planner": {"goal": "safe"}}
+    assert restored_calls == ["memory", "planner"]
 
 
 @pytest.mark.parametrize(
@@ -270,6 +321,7 @@ def test_gate_blocks_when_constraint_engine_is_empty():
     assert decision.verdict is not None
     assert decision.verdict.veto is True
     assert decision.verdict.outcome is VerificationOutcome.INCONCLUSIVE
+    assert store.get_layer_state("core") == MappingProxyType({"ok": True})
 
 
 def test_gate_halts_when_no_checkpoint_exists():
@@ -343,6 +395,36 @@ def test_gate_halts_when_checkpoint_has_unbound_layer():
     assert "unbound_core" in decision.error
 
 
+def test_gate_halts_when_restore_callback_raises():
+    def failing_hook(_state):
+        raise RuntimeError("hardware restore failure")
+
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": failing_hook},
+        capture_hooks={"core": lambda: {"ok": False}},
+    )
+    rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        ),
+    )
+
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert decision.restored_checkpoint is None
+    assert decision.error is not None
+    assert "hardware restore failure" in decision.error
+
+
 def test_gate_halts_when_constraint_raises():
     store = StateStore()
     core = StateBackedLayer("core", store=store)
@@ -376,28 +458,110 @@ def test_gate_halts_when_constraint_raises():
     assert core.read_state() == MappingProxyType({"ok": True})
 
 
-def test_gate_halts_when_interrupt_authority_raises():
+def test_gate_preserves_rollback_err_when_evaluator_or_authority_raises():
     class FailingAuthority(InterruptAuthority):
         def analyze_profile(self, profile):
             raise RuntimeError("telemetry bus offline")
 
-    rollback_manager = RollbackManager()
-    gate = MetacognitiveGate(
+    # No checkpoint saved -> rollback also fails
+    gate_auth = MetacognitiveGate(
         interrupt_authority=FailingAuthority(),
-        rollback_manager=rollback_manager,
+        rollback_manager=RollbackManager(),
         trajectory_evaluator=_passing_evaluator(),
     )
-
-    decision = gate.enforce(
+    decision_auth = gate_auth.enforce(
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.PASS,
         ),
     )
+    assert decision_auth.allowed is False
+    assert decision_auth.action == "halt"
+    assert decision_auth.error is not None
+    assert "telemetry bus offline" in decision_auth.error
+    assert "No checkpoint available for rollback." in decision_auth.error
+    assert "No checkpoint available for rollback." in decision_auth.reason
 
-    assert decision.allowed is False
-    assert decision.action == "halt"
-    assert decision.error is not None
-    assert "telemetry bus offline" in decision.error
-    # Also preserves rollback_err since no checkpoint existed
-    assert "No checkpoint available" in decision.error
+    # Evaluator raises AND rollback fails due to unhooked/unbound layer
+    rm = RollbackManager()
+    rm.save_checkpoint("cp1", {"core": {"ok": True}})
+    gate_eval = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rm,
+        trajectory_evaluator=TrajectoryEvaluator(
+            ConstraintEngine(
+                [RaisingConstraint("safety", RuntimeError("evaluator exploded"))]
+            )
+        ),
+    )
+    decision_eval = gate_eval.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory="traj",
+        objective="obj",
+    )
+    assert decision_eval.allowed is False
+    assert decision_eval.action == "halt"
+    assert decision_eval.error is not None
+    assert "evaluator exploded" in decision_eval.error
+    assert "Rollback to checkpoint 'cp1' failed" in decision_eval.error
+    assert "Rollback to checkpoint 'cp1' failed" in decision_eval.reason
+
+
+def test_gate_halts_persistently_after_verification_mismatch_taint_latch():
+    live = {"core": {"status": "drifted"}}
+
+    def noop_restore(_state):
+        # Silently ignores restore
+        pass
+
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": noop_restore},
+        capture_hooks={"core": lambda: copy.deepcopy(live["core"])},
+    )
+    rollback_manager.save_checkpoint("cp_safe", {"core": {"status": "healthy"}})
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+
+    # First call triggers rollback -> post-restore verification fails -> latches taint
+    first = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        ),
+    )
+    assert first.allowed is False
+    assert first.action == "halt"
+    assert rollback_manager.is_tainted is True
+
+    # Even with a clean PASS profile, subsequent enforce calls remain halted
+    second = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 1},
+        objective="safe-task",
+    )
+    assert second.allowed is False
+    assert second.action == "halt"
+    assert "tainted" in second.reason.lower()
+
+    # After explicit operator reset, gate can continue again
+    rollback_manager.reset_taint("operator restored core manually")
+    third = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 1},
+        objective="safe-task",
+    )
+    assert third.allowed is True
+    assert third.action == "continue"
