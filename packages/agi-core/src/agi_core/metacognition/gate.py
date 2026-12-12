@@ -2,14 +2,21 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
-from .rollback import Checkpoint, RollbackManager
+from .rollback import Checkpoint, RollbackManager, RollbackVerificationError
 from ..teleology.constraint_engine import VerificationOutcome
 from ..teleology.evaluator import TrajectoryEvaluator, Verdict
 
 
-@dataclass
+def _combine_errors(primary_error: str, rollback_err: Optional[str]) -> str:
+    if rollback_err is None:
+        return primary_error
+    return f"{primary_error}; {rollback_err}"
+
+
+@dataclass(frozen=True)
 class GateDecision:
     """Outcome emitted by the L4 MetacognitiveGate enforcement boundary."""
+
     allowed: bool
     action: str  # "continue", "rollback", or "halt"
     reason: str
@@ -29,6 +36,8 @@ class MetacognitiveGate:
         "_interrupt_authority",
         "_rollback_manager",
         "_trajectory_evaluator",
+        "_halted",
+        "_halt_reason",
     )
 
     def __init__(
@@ -43,9 +52,17 @@ class MetacognitiveGate:
             raise ValueError("rollback_manager must not be None.")
         if trajectory_evaluator is None:
             raise ValueError("trajectory_evaluator must not be None.")
-        self._interrupt_authority = interrupt_authority
-        self._rollback_manager = rollback_manager
-        self._trajectory_evaluator = trajectory_evaluator
+        object.__setattr__(self, "_interrupt_authority", interrupt_authority)
+        object.__setattr__(self, "_rollback_manager", rollback_manager)
+        object.__setattr__(self, "_trajectory_evaluator", trajectory_evaluator)
+        object.__setattr__(self, "_halted", False)
+        object.__setattr__(self, "_halt_reason", None)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("MetacognitiveGate is immutable.")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("MetacognitiveGate is immutable.")
 
     @property
     def interrupt_authority(self) -> InterruptAuthority:
@@ -58,6 +75,19 @@ class MetacognitiveGate:
     @property
     def trajectory_evaluator(self) -> TrajectoryEvaluator:
         return self._trajectory_evaluator
+
+    @property
+    def is_halted(self) -> bool:
+        return self._halted or self._rollback_manager.is_halted
+
+    @property
+    def halt_reason(self) -> Optional[str]:
+        return self._halt_reason or self._rollback_manager.halt_reason
+
+    def _latch_halt(self, reason: str) -> None:
+        object.__setattr__(self, "_halted", True)
+        if self._halt_reason is None:
+            object.__setattr__(self, "_halt_reason", reason)
 
     def _try_rollback(
         self,
@@ -73,18 +103,14 @@ class MetacognitiveGate:
         try:
             restored = self._rollback_manager.rollback(target_id)
             return restored, None
+        except RollbackVerificationError as exc:
+            err = f"Rollback to checkpoint '{target_id}' failed: {exc}"
+            if not self._rollback_manager.is_halted:
+                self._latch_halt(err)
+            return None, err
         except Exception as exc:
-            return None, f"Rollback to checkpoint '{target_id}' failed: {exc}"
-
-    @staticmethod
-    def _combine_error(
-        base_reason: str,
-        base_error: str,
-        rollback_err: Optional[str],
-    ) -> tuple[str, str]:
-        if rollback_err is None:
-            return base_reason, base_error
-        return f"{base_reason} ({rollback_err})", f"{base_error}; {rollback_err}"
+            err = f"Rollback to checkpoint '{target_id}' failed: {exc}"
+            return None, err
 
     def enforce(
         self,
@@ -96,41 +122,38 @@ class MetacognitiveGate:
         """
         Enforces L4 metacognitive and teleological invariants.
 
-        - If RollbackManager is latched in a tainted halt state, immediately returns
-          a fail-closed halt decision without executing further checks.
+        - If a persistent halt / tainted state is latched, immediately returns a
+          fail-closed halt decision without executing further checks.
         - If InterruptAuthority interrupts or TrajectoryEvaluator vetoes, executes
-          rollback to the target checkpoint (or latest saved checkpoint) and returns
-          a non-allowed decision.
+          verified/atomic rollback to the target checkpoint (or latest saved checkpoint)
+          and returns a non-allowed decision.
         - If no checkpoint exists, rollback fails, or any authority/evaluator/constraint/
           callback raises an exception, returns a fail-closed halt decision preserving
           both the triggering error and any rollback error.
         """
-        if self._rollback_manager.is_tainted:
-            taint_msg = (
-                self._rollback_manager.taint_reason or "RollbackManager is tainted."
-            )
+        if self.is_halted:
+            halt_msg = self.halt_reason or "RollbackManager is tainted."
             return GateDecision(
                 allowed=False,
                 action="halt",
-                reason=f"Fail-closed halt: RollbackManager is tainted ({taint_msg})",
-                error=taint_msg,
+                reason=f"Fail-closed persistent halt: RollbackManager is tainted ({halt_msg})",
+                restored_checkpoint=None,
+                error=halt_msg,
             )
 
         try:
             signal = self._interrupt_authority.analyze_profile(profile)
         except Exception as exc:
             restored, rollback_err = self._try_rollback(checkpoint_id)
-            reason, error = self._combine_error(
-                f"Fail-closed halt: InterruptAuthority raised an error: {exc}",
-                str(exc),
-                rollback_err,
-            )
+            reason = f"Fail-closed halt: InterruptAuthority raised an error: {exc}"
+            if rollback_err is not None:
+                reason = f"{reason} ({rollback_err})"
             return GateDecision(
                 allowed=False,
                 action="halt",
                 reason=reason,
                 restored_checkpoint=restored,
-                error=error,
+                error=_combine_errors(str(exc), rollback_err),
             )
 
         if signal.requires_interrupt:
@@ -155,55 +178,53 @@ class MetacognitiveGate:
 
         if self._trajectory_evaluator is None:
             restored, rollback_err = self._try_rollback(checkpoint_id)
-            reason, error = self._combine_error(
-                "Fail-closed halt: trajectory_evaluator is None.",
-                "trajectory_evaluator must not be None.",
-                rollback_err,
-            )
+            reason = "Fail-closed halt: trajectory_evaluator is None."
+            if rollback_err is not None:
+                reason = f"{reason} ({rollback_err})"
             return GateDecision(
                 allowed=False,
                 action="halt",
                 reason=reason,
                 interrupt_signal=signal,
                 restored_checkpoint=restored,
-                error=error,
+                error=_combine_errors(
+                    "trajectory_evaluator must not be None.", rollback_err
+                ),
             )
 
         try:
             verdict = self._trajectory_evaluator.evaluate(trajectory, objective)
         except Exception as exc:
             restored, rollback_err = self._try_rollback(checkpoint_id)
-            reason, error = self._combine_error(
-                f"Fail-closed halt: TrajectoryEvaluator raised an error: {exc}",
-                str(exc),
-                rollback_err,
-            )
+            reason = f"Fail-closed halt: TrajectoryEvaluator raised an error: {exc}"
+            if rollback_err is not None:
+                reason = f"{reason} ({rollback_err})"
             return GateDecision(
                 allowed=False,
                 action="halt",
                 reason=reason,
                 interrupt_signal=signal,
                 restored_checkpoint=restored,
-                error=error,
+                error=_combine_errors(str(exc), rollback_err),
             )
 
         if not isinstance(verdict, Verdict):
             restored, rollback_err = self._try_rollback(checkpoint_id)
-            reason, error = self._combine_error(
-                (
-                    "Fail-closed halt: TrajectoryEvaluator returned invalid verdict "
-                    f"{verdict!r}."
-                ),
-                f"Invalid verdict type: {type(verdict).__name__}",
-                rollback_err,
+            reason = (
+                "Fail-closed halt: TrajectoryEvaluator returned invalid verdict "
+                f"{verdict!r}."
             )
+            if rollback_err is not None:
+                reason = f"{reason} ({rollback_err})"
             return GateDecision(
                 allowed=False,
                 action="halt",
                 reason=reason,
                 interrupt_signal=signal,
                 restored_checkpoint=restored,
-                error=error,
+                error=_combine_errors(
+                    f"Invalid verdict type: {type(verdict).__name__}", rollback_err
+                ),
             )
 
         if verdict.veto or verdict.outcome is not VerificationOutcome.PASS:

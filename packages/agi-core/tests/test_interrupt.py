@@ -2,16 +2,17 @@ import copy
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
 import pytest
-from agi_core.core.registry import Registry
+from agi_core.core import Registry, StateBackedLayer, StateStore
 from agi_core.metacognition import (
+    Checkpoint,
     InterruptAuthority,
     MetacognitiveProfile,
     RollbackCompensationError,
+    RollbackManager,
     RollbackTaintedError,
     RollbackVerificationError,
     VerificationOutcome,
 )
-from agi_core.metacognition.rollback import Checkpoint, RollbackManager
 
 
 def _make_hooked_manager(layers: dict):
@@ -105,27 +106,53 @@ def test_interrupt_authority_fail_closed_probes(ma, er, expected_action):
 
 
 def test_rollback_manager():
-    live = {"layer1": {"x": 0}, "layer2": {"y": 0}}
-    manager = _make_hooked_manager(live)
+    store = StateStore()
+    store.bind_layer("layer1")
+    store.bind_layer("layer2")
+    manager = RollbackManager(state_store=store)
 
     layer_states = {"layer1": {"x": 1}, "layer2": {"y": 2}}
     manager.save_checkpoint("cp1", layer_states)
 
-    # Modify original to ensure checkpoint was a copy
+    # Modify original to ensure checkpoint was isolated
     layer_states["layer1"]["x"] = 99
-    live["layer1"]["x"] = 50
 
     cp = manager.rollback("cp1")
     assert cp.layer_states["layer1"]["x"] == 1
-    assert live == {"layer1": {"x": 1}, "layer2": {"y": 2}}
+    assert store.get_layer_state("layer1")["x"] == 1
+    assert store.get_layer_state("layer2")["y"] == 2
+    assert store.active_digest == cp.digest
 
     with pytest.raises(ValueError):
         manager.rollback("non_existent")
 
 
-def test_rollback_manager_invokes_restore_hooks_with_isolated_copies():
-    restored_layer1 = {}
-    restored_layer2 = {}
+def test_rollback_manager_updates_bound_layers_via_atomic_pointer_swap():
+    store = StateStore()
+    layer1 = StateBackedLayer("layer1", store=store)
+    layer2 = StateBackedLayer("layer2", store=store)
+    store.commit_snapshot("drifted", {"layer1": {"x": 999}, "layer2": {"y": 888}})
+
+    manager = RollbackManager(state_store=store)
+    manager.save_checkpoint("cp1", {"layer1": {"x": 10}, "layer2": {"y": 20}})
+
+    cp = manager.rollback("cp1")
+    assert layer1.read_state() == MappingProxyType({"x": 10})
+    assert layer2.read_state() == MappingProxyType({"y": 20})
+    assert cp.layer_states["layer1"]["x"] == 10
+    assert store.active_digest == cp.digest
+
+    # Subsequent mutations create new CoW snapshots; rolling back again is idempotent
+    store.update_layer("layer1", {"x": 555})
+    assert layer1.read_state()["x"] == 555
+    manager.rollback("cp1")
+    assert layer1.read_state()["x"] == 10
+    assert layer2.read_state()["y"] == 20
+
+
+def test_rollback_manager_invokes_restore_and_capture_hooks():
+    restored_layer1 = {"x": 999}
+    restored_layer2 = {"y": 888}
 
     def restore_l1(state):
         restored_layer1.clear()
@@ -155,8 +182,8 @@ def test_rollback_manager_invokes_restore_hooks_with_isolated_copies():
     assert restored_layer2 == {"y": 20}
     assert cp.layer_states["layer1"]["x"] == 10
 
-    # Second rollback remains idempotent despite mutation in restore_l1
-    restored_layer1["x"] = 999
+    # Rolling back again still sees clean unmutated state
+    restored_layer1["x"] = 555
     manager.rollback("cp1")
     assert restored_layer1 == {"x": 10}
 
@@ -215,13 +242,14 @@ def test_checkpoint_immutability_and_digest_verification():
     ],
 )
 def test_checkpoint_rejects_non_string_mapping_keys(bad_states):
-    with pytest.raises(TypeError, match="Mapping keys must be strings"):
+    with pytest.raises(TypeError, match="must be str"):
         Checkpoint("cp_bad_keys", bad_states)  # type: ignore[arg-type]
 
 
 def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
-    live = {"layer1": {"x": 0, "nested": []}}
-    manager = _make_hooked_manager(live)
+    store = StateStore()
+    store.bind_layer("layer1")
+    manager = RollbackManager(state_store=store)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1, "nested": [1, 2]}})
 
     stored = manager.checkpoints["cp1"]
@@ -240,8 +268,9 @@ def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
 
 
 def test_rollback_manager_rejects_duplicate_state_id():
-    live = {"layer1": {"x": 0}}
-    manager = _make_hooked_manager(live)
+    store = StateStore()
+    store.bind_layer("layer1")
+    manager = RollbackManager(state_store=store)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
     original_digest = manager.checkpoints["cp1"].digest
 
@@ -253,8 +282,9 @@ def test_rollback_manager_rejects_duplicate_state_id():
 
 
 def test_rollback_manager_rejects_non_json_serializable_state():
-    live = {"layer1": {"x": 0}}
-    manager = _make_hooked_manager(live)
+    store = StateStore()
+    store.bind_layer("layer1")
+    manager = RollbackManager(state_store=store)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
 
     with pytest.raises(TypeError):
@@ -269,31 +299,13 @@ def test_rollback_manager_rejects_non_json_serializable_state():
 
 
 def test_rollback_manager_detects_tampered_checkpoint():
-    class LiveLayer:
-        def __init__(self):
-            self.state = {"x": 99}
-
-        def capture_state(self):
-            return copy.deepcopy(self.state)
-
-        def restore_state(self, state):
-            self.state = copy.deepcopy(state)
-
-    layer = LiveLayer()
-    registry = Registry()
+    store = StateStore()
+    registry = Registry(state_store=store)
+    layer = StateBackedLayer("layer1")
     registry.register("layer1", layer)
+    initial = store.commit_snapshot("initial", {"layer1": {"x": 99}})
 
-    hook_called = False
-
-    def on_restore(_state):
-        nonlocal hook_called
-        hook_called = True
-
-    manager = RollbackManager(
-        restore_hooks={"layer1": on_restore},
-        capture_hooks={"layer1": lambda: copy.deepcopy(layer.state)},
-        registry=registry,
-    )
+    manager = RollbackManager(registry=registry)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
     manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
     assert manager.current_state_id == "cp2"
@@ -305,8 +317,8 @@ def test_rollback_manager_detects_tampered_checkpoint():
         manager.rollback("cp1")
 
     assert manager.current_state_id == "cp2"
-    assert layer.state == {"x": 99}
-    assert hook_called is False
+    assert store.active_snapshot is initial
+    assert layer.read_state() == MappingProxyType({"x": 99})
 
     # Tamper with stored layer_states while keeping old digest
     object.__setattr__(
@@ -317,29 +329,21 @@ def test_rollback_manager_detects_tampered_checkpoint():
     with pytest.raises(ValueError, match="integrity verification"):
         manager.rollback("cp2")
 
-    assert layer.state == {"x": 99}
-    assert hook_called is False
+    assert store.active_snapshot is initial
+    assert layer.read_state() == MappingProxyType({"x": 99})
 
 
 def test_rollback_manager_restores_live_registry_layers():
-    class LiveLayer:
-        def __init__(self, initial):
-            self.state = copy.deepcopy(initial)
-            self.restores = 0
-
-        def capture_state(self):
-            return copy.deepcopy(self.state)
-
-        def restore_state(self, state):
-            self.restores += 1
-            self.state = copy.deepcopy(state)
-
-    memory = LiveLayer({"step": 5, "history": ["a", "b"]})
-    planner = LiveLayer({"goal": "drifted"})
-
-    registry = Registry()
+    store = StateStore()
+    registry = Registry(state_store=store)
+    memory = StateBackedLayer("memory")
+    planner = StateBackedLayer("planner")
     registry.register("memory", memory)
     registry.register("planner", planner)
+    store.commit_snapshot(
+        "initial",
+        {"memory": {"step": 5, "history": ["a", "b"]}, "planner": {"goal": "drifted"}},
+    )
 
     manager = RollbackManager(registry=registry)
     manager.save_checkpoint(
@@ -355,36 +359,25 @@ def test_rollback_manager_restores_live_registry_layers():
     assert manager.current_state_id == "cp_safe"
     assert cp.state_id == "cp_safe"
     assert cp.verify() is True
-    assert memory.state == {"step": 1, "history": ["init"]}
-    assert planner.state == {"goal": "safe"}
-    assert memory.restores == 1
-    assert planner.restores == 1
+    assert memory.read_state() == MappingProxyType({"step": 1, "history": ("init",)})
+    assert planner.read_state() == MappingProxyType({"goal": "safe"})
+    assert store.active_digest == cp.digest
 
-    # Mutate live layer state after rollback and ensure second rollback is isolated
-    memory.state["history"].append("corrupted")
-    planner.state["goal"] = "corrupted"
+    # Advance state via CoW update and ensure second rollback restores exact checkpoint
+    store.update_layer("memory", {"step": 99, "history": ["corrupted"]})
+    store.update_layer("planner", {"goal": "corrupted"})
 
     manager.rollback("cp_safe")
-    assert memory.state == {"step": 1, "history": ["init"]}
-    assert planner.state == {"goal": "safe"}
-    assert memory.restores == 2
-    assert planner.restores == 2
+    assert memory.read_state() == MappingProxyType({"step": 1, "history": ("init",)})
+    assert planner.read_state() == MappingProxyType({"goal": "safe"})
 
 
 def test_rollback_manager_registry_failure_does_not_update_current_state_id():
-    class LiveLayer:
-        def __init__(self, initial):
-            self.state = copy.deepcopy(initial)
-
-        def capture_state(self):
-            return copy.deepcopy(self.state)
-
-        def restore_state(self, state):
-            self.state = copy.deepcopy(state)
-
-    memory = LiveLayer({"step": 99})
-    registry = Registry()
+    store = StateStore()
+    registry = Registry(state_store=store)
+    memory = StateBackedLayer("memory")
     registry.register("memory", memory)
+    initial = store.commit_snapshot("initial", {"memory": {"step": 99}})
 
     manager = RollbackManager(registry=registry)
     manager.save_checkpoint("cp_missing_layer", {"memory": {"step": 1}, "unknown": {"v": 2}})
@@ -394,7 +387,8 @@ def test_rollback_manager_registry_failure_does_not_update_current_state_id():
         manager.rollback("cp_missing_layer")
 
     assert manager.current_state_id == "cp_valid"
-    assert memory.state == {"step": 99}
+    assert store.active_snapshot is initial
+    assert memory.read_state() == MappingProxyType({"step": 99})
     assert manager.is_tainted is False
 
 
