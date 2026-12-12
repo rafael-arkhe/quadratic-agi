@@ -1,8 +1,9 @@
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_bounds as rust_verify_rsi_evidence_bundle_with_bounds,
+    verify_rsi_evidence_bundle_with_policy as rust_verify_rsi_evidence_bundle_with_policy,
     AnnSpecError, ConvergenceBounds as RustConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
     StepMetrics as RustStepMetrics, WindingAccumulatorState as RustWindingAccumulatorState,
-    FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
+    DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
 use pyo3::create_exception;
@@ -42,69 +43,68 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
                 "[ConvergenceViolation] step={step}: {reason}"
             ))
         }
-        RsiEvidenceError::StepIndexMismatch {
-            step,
-            expected,
-            actual,
-        } => AnnVerificationError::new_err(format!(
-            "[StepIndexMismatch] step={step}: expected step_index={expected}, got {actual}"
+        RsiEvidenceError::StepMetadataMismatch { step, reason } => {
+            AnnVerificationError::new_err(format!("[StepMetadataMismatch] step={step}: {reason}"))
+        }
+        RsiEvidenceError::StepIndexMismatch { step, .. } => {
+            AnnVerificationError::new_err(format!(
+                "[StepIndexMismatch] step={step}: step_index_mismatch"
+            ))
+        }
+        RsiEvidenceError::MetricDeltaHashMismatch { step } => AnnVerificationError::new_err(
+            format!("[MetricDeltaHashMismatch] step={step}: metric_delta_hash_mismatch"),
+        ),
+        RsiEvidenceError::DeltaDigestMismatch { step } => AnnVerificationError::new_err(format!(
+            "[DeltaDigestMismatch] step={step}: delta_digest_mismatch"
         )),
-        RsiEvidenceError::MetricDeltaHashMismatch { step } => {
-            AnnVerificationError::new_err(format!("[MetricDeltaHashMismatch] step={step}: {err}"))
-        }
-        RsiEvidenceError::DeltaDigestMismatch { step } => {
-            AnnVerificationError::new_err(format!("[DeltaDigestMismatch] step={step}: {err}"))
-        }
         RsiEvidenceError::PreviousAccumulatorHashMismatch { step } => {
             AnnVerificationError::new_err(format!(
-                "[PreviousAccumulatorHashMismatch] step={step}: {err}"
+                "[PreviousAccumulatorHashMismatch] step={step}: previous_accumulator_hash_mismatch"
             ))
         }
-        RsiEvidenceError::WindingIndexMismatch {
-            step,
-            expected,
-            actual,
-        } => AnnVerificationError::new_err(format!(
-            "[WindingIndexMismatch] step={step}: expected winding_index={expected}, got {actual}"
-        )),
-        RsiEvidenceError::AccumulatorHashMismatch { step } => {
-            AnnVerificationError::new_err(format!("[AccumulatorHashMismatch] step={step}: {err}"))
-        }
+        RsiEvidenceError::WindingIndexMismatch { step, .. } => AnnVerificationError::new_err(
+            format!("[WindingIndexMismatch] step={step}: winding_index_mismatch"),
+        ),
+        RsiEvidenceError::AccumulatorHashMismatch { step } => AnnVerificationError::new_err(
+            format!("[AccumulatorHashMismatch] step={step}: accumulator_hash_mismatch"),
+        ),
         RsiEvidenceError::StateTransitionVerificationFailed { step } => {
             AnnVerificationError::new_err(format!(
-                "[StateTransitionVerificationFailed] step={step}: {err}"
+                "[StateTransitionVerificationFailed] step={step}: state_transition_verification_failed"
             ))
         }
-        RsiEvidenceError::UnsupportedSchemaVersion { .. } => {
-            AnnVerificationError::new_err(format!("[UnsupportedSchemaVersion] {err}"))
+        RsiEvidenceError::PolicyCeilingExceeded { reason } => {
+            ConvergenceViolationError::new_err(format!("[PolicyCeilingExceeded] {reason}"))
         }
+        RsiEvidenceError::UnsupportedSchemaVersion { .. } => AnnVerificationError::new_err(
+            "[UnsupportedSchemaVersion] unsupported_schema_version",
+        ),
         RsiEvidenceError::InvalidModulus => {
-            AnnVerificationError::new_err(format!("[InvalidModulus] {err}"))
+            AnnVerificationError::new_err("[InvalidModulus] invalid_modulus")
         }
-        RsiEvidenceError::EmptySteps => {
-            AnnVerificationError::new_err(format!("[EmptySteps] {err}"))
+        RsiEvidenceError::EmptySteps => AnnVerificationError::new_err("[EmptySteps] empty_steps"),
+        RsiEvidenceError::Serialization(reason) => {
+            AnnVerificationError::new_err(format!("[Serialization] {reason}"))
         }
-        RsiEvidenceError::Serialization(_) => {
-            AnnVerificationError::new_err(format!("[Serialization] {err}"))
+        RsiEvidenceError::InvalidDigest { field, .. } => {
+            AnnVerificationError::new_err(format!("[InvalidDigest] invalid_digest:{field}"))
         }
-        RsiEvidenceError::InvalidDigest { .. } => {
-            AnnVerificationError::new_err(format!("[InvalidDigest] {err}"))
-        }
-        RsiEvidenceError::FinalAccumulatorHashMismatch => {
-            AnnVerificationError::new_err(format!("[FinalAccumulatorHashMismatch] {err}"))
-        }
+        RsiEvidenceError::FinalAccumulatorHashMismatch => AnnVerificationError::new_err(
+            "[FinalAccumulatorHashMismatch] final_accumulator_hash_mismatch",
+        ),
         RsiEvidenceError::InvalidNostrKind(_) => {
-            AnnVerificationError::new_err(format!("[InvalidNostrKind] {err}"))
+            AnnVerificationError::new_err("[InvalidNostrKind] invalid_nostr_kind")
         }
-        RsiEvidenceError::UnsignedOrUnboundTelemetry(_) => {
-            AnnVerificationError::new_err(format!("[UnsignedOrUnboundTelemetry] {err}"))
+        RsiEvidenceError::UnsignedOrUnboundTelemetry(reason) => {
+            AnnVerificationError::new_err(format!("[UnsignedOrUnboundTelemetry] {reason}"))
         }
     }
 }
 
 fn parse_digest_hex(field: &str, hex_str: &str) -> PyResult<Digest32> {
-    Digest32::from_hex(hex_str)
-        .map_err(|e| AnnVerificationError::new_err(format!("[InvalidDigest] {field}: {e}")))
+    Digest32::from_hex(hex_str).map_err(|_| {
+        AnnVerificationError::new_err(format!("[InvalidDigest] invalid_digest:{field}"))
+    })
 }
 
 #[pyclass(name = "ConvergenceBounds")]
@@ -117,7 +117,7 @@ pub struct PyConvergenceBounds {
 impl PyConvergenceBounds {
     #[new]
     #[pyo3(signature = (
-        max_weight_norm_fp = 10_000 * FIXED_POINT_SCALE,
+        max_weight_norm_fp = 100 * FIXED_POINT_SCALE,
         max_loss_delta_fp = 100_000,
         min_entropy_fp = 0,
         max_entropy_fp = 100 * FIXED_POINT_SCALE,
@@ -136,6 +136,13 @@ impl PyConvergenceBounds {
         )
         .map_err(ann_spec_error_to_py)?;
         Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn default_bounds() -> Self {
+        Self {
+            inner: RustConvergenceBounds::default(),
+        }
     }
 
     #[staticmethod]
@@ -268,33 +275,33 @@ impl PyWindingAccumulatorState {
 
     #[getter]
     fn winding_index(&self) -> u64 {
-        self.inner.winding_index
-    }
-
-    #[getter]
-    fn accumulator_hash_hex(&self) -> String {
-        self.inner.accumulator_hash.to_hex()
+        self.inner.winding_index()
     }
 
     #[getter]
     fn accumulator_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.accumulator_hash.as_bytes())
+        PyBytes::new(py, self.inner.accumulator_hash().as_bytes())
+    }
+
+    #[getter]
+    fn accumulator_hash_hex(&self) -> String {
+        self.inner.accumulator_hash().to_hex()
     }
 
     #[getter]
     fn quasi_periodic_modulus(&self) -> u64 {
-        self.inner.quasi_periodic_modulus
+        self.inner.quasi_periodic_modulus()
     }
 
     #[getter]
     fn max_history(&self) -> usize {
-        self.inner.max_history
+        self.inner.max_history()
     }
 
     #[getter]
     fn invariant_roots(&self) -> Vec<String> {
         self.inner
-            .invariant_roots
+            .invariant_roots()
             .iter()
             .map(Digest32::to_hex)
             .collect()
@@ -302,13 +309,13 @@ impl PyWindingAccumulatorState {
 
     #[getter]
     fn checkpoint_root_hex(&self) -> String {
-        self.inner.checkpoint_root.to_hex()
+        self.inner.checkpoint_root().to_hex()
     }
 
     #[getter]
     fn convergence_bounds(&self) -> PyConvergenceBounds {
         PyConvergenceBounds {
-            inner: self.inner.convergence_bounds,
+            inner: self.inner.convergence_bounds(),
         }
     }
 
@@ -321,25 +328,31 @@ impl PyWindingAccumulatorState {
         let step_metrics = metrics
             .map(|m| m.inner)
             .unwrap_or_else(|| RustStepMetrics::new(0, 0, 0));
-        let digest = self
+        let next = self
             .inner
             .wind_step(state_delta, &step_metrics)
             .map_err(ann_spec_error_to_py)?;
-        Ok(digest.to_hex())
+        Ok(next.to_hex())
     }
 
+    #[pyo3(signature = (previous_hash_hex, delta, expected_hash_hex, step, metrics = None))]
     fn verify_state_transition(
         &self,
         previous_hash_hex: &str,
         delta: &[u8],
         expected_hash_hex: &str,
         step: u64,
-    ) -> PyResult<()> {
+        metrics: Option<&PyStepMetrics>,
+    ) -> PyResult<bool> {
         let prev = parse_digest_hex("previous_hash", previous_hash_hex)?;
         let expected = parse_digest_hex("expected_hash", expected_hash_hex)?;
-        self.inner
-            .verify_state_transition(&prev, delta, &expected, step)
-            .map_err(ann_spec_error_to_py)
+        let step_metrics = metrics
+            .map(|m| m.inner)
+            .unwrap_or_else(|| RustStepMetrics::new(0, 0, 0));
+        Ok(self
+            .inner
+            .verify_state_transition(&prev, delta, &expected, step, &step_metrics)
+            .is_ok())
     }
 
     fn validate(&self) -> PyResult<()> {
@@ -369,6 +382,38 @@ impl PyWindingAccumulatorState {
     }
 }
 
+/// Verify a canonical `arkhe.rsi.step_delta.v2` JSON bundle using Rust `arkhe-ann-spec`.
+///
+/// Returns the verified `final_accumulator_hash` hex string on success, or raises
+/// `AnnVerificationError` / `ConvergenceViolationError` with structured `[Variant] step=N: reason`
+/// formatting on failure.
+#[pyfunction]
+#[pyo3(signature = (
+    bundle_json,
+    *,
+    policy_ceiling = None,
+    max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
+    trusted_pubkeys = None,
+))]
+fn verify_rsi_evidence_bundle_json(
+    bundle_json: &str,
+    policy_ceiling: Option<PyConvergenceBounds>,
+    max_grad_norm_fp: u64,
+    trusted_pubkeys: Option<Vec<String>>,
+) -> PyResult<String> {
+    let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
+    let acc = rust_verify_rsi_evidence_bundle_with_policy(
+        &bundle,
+        ceiling,
+        max_grad_norm_fp,
+        trusted_pubkeys.as_deref(),
+    )
+    .map_err(rsi_evidence_error_to_py)?;
+    Ok(acc.accumulator_hash().to_hex())
+}
+
 #[pyfunction]
 #[pyo3(signature = (bundle_json, bounds = None))]
 fn verify_rsi_evidence_bundle_with_bounds(
@@ -390,11 +435,13 @@ fn verify_rsi_evidence_bundle(bundle_json: &str) -> PyResult<PyWindingAccumulato
 
 #[pymodule]
 fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("FIXED_POINT_SCALE", FIXED_POINT_SCALE)?;
+    m.add("SCHEMA_VERSION", RSI_STEP_DELTA_SCHEMA_VERSION)?;
     m.add(
         "RSI_STEP_DELTA_SCHEMA_VERSION",
         RSI_STEP_DELTA_SCHEMA_VERSION,
     )?;
+    m.add("FIXED_POINT_SCALE", FIXED_POINT_SCALE)?;
+    m.add("DEFAULT_MAX_GRAD_NORM_FP", DEFAULT_MAX_GRAD_NORM_FP)?;
     m.add(
         "AnnVerificationError",
         py.get_type::<AnnVerificationError>(),
@@ -406,6 +453,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConvergenceBounds>()?;
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle, m)?)?;
     Ok(())

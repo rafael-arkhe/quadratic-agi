@@ -14,7 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CHECK_SCRIPT = REPO_ROOT / "tools" / "check-reprotest-allowlist.py"
 MIGRATE_SCRIPT = REPO_ROOT / "tools" / "migrate-to-composefs.sh"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
+TOOLCHAIN_CONTAINERFILE = REPO_ROOT / "Containerfile.ci-toolchain"
 WORKFLOW_FILE = REPO_ROOT / ".github" / "workflows" / "arkheos-ci.yml"
+TOOLCHAIN_WORKFLOW_FILE = (
+    REPO_ROOT / ".github" / "workflows" / "arkheos-ci-toolchain.yml"
+)
+TOOLCHAIN_DOC_FILE = REPO_ROOT / "docs" / "arkheos-ci-toolchain.md"
 ALLOWLIST_FILE = REPO_ROOT / "reprotest-allowlist.toml"
 
 
@@ -44,8 +49,16 @@ class TestReprotestAllowlist:
     def test_repo_discover_returns_only_debian_packages(self) -> None:
         res = _run_allowlist("discover")
         assert res.returncode == 0, res.stderr
-        # Current packages/ only contains Python packages without debian/control
-        assert res.stdout.strip() == ""
+        discovered = res.stdout.splitlines()
+        assert discovered == ["q-agi", "quadratic-agi"]
+        for pkg in discovered:
+            debian_dir = REPO_ROOT / "packages" / pkg / "debian"
+            assert (debian_dir / "control").is_file()
+            assert (debian_dir / "changelog").is_file()
+            rules = debian_dir / "rules"
+            assert rules.is_file()
+            assert os.access(rules, os.X_OK), f"{rules} must be executable"
+            assert (debian_dir / "source" / "format").is_file()
 
     def test_discover_finds_sorted_debian_packages(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
@@ -56,6 +69,35 @@ class TestReprotestAllowlist:
         res = _run_allowlist("--packages-dir", str(packages_dir), "discover")
         assert res.returncode == 0
         assert res.stdout.splitlines() == ["a-pkg", "z-pkg"]
+
+    def test_discover_require_packages_fails_closed_when_empty(
+        self, tmp_path: Path
+    ) -> None:
+        empty_dir = tmp_path / "packages"
+        empty_dir.mkdir()
+        (empty_dir / "python-only").mkdir()
+
+        res = _run_allowlist(
+            "--packages-dir", str(empty_dir), "discover", "--require-packages"
+        )
+        assert res.returncode != 0
+        assert "no Debian packages" in res.stderr
+
+    def test_discover_require_packages_succeeds_when_packages_exist(
+        self, tmp_path: Path
+    ) -> None:
+        packages_dir = tmp_path / "packages"
+        _make_deb_package(packages_dir, "arkhe-demo")
+
+        res = _run_allowlist(
+            "--packages-dir", str(packages_dir), "discover", "--require-packages"
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.splitlines() == ["arkhe-demo"]
+
+        repo_res = _run_allowlist("discover", "--require-packages")
+        assert repo_res.returncode == 0, repo_res.stderr
+        assert repo_res.stdout.splitlines() == ["q-agi", "quadratic-agi"]
 
     def test_validate_and_gate_active_entry(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
@@ -319,6 +361,18 @@ class TestPipelineContracts:
                 assert "$(" not in line, f"Unexpanded command substitution in COPY: {line}"
         assert 'org.opencontainers.image.revision="${GIT_REVISION}"' in content
         assert 'org.opencontainers.image.created="${IMAGE_CREATED}"' in content
+        assert re.search(
+            r"^FROM debian:trixie@sha256:[0-9a-f]{64} AS deb-builder$",
+            content,
+            re.MULTILINE,
+        )
+        assert "COPY --from=deb-builder /out/ /tmp/local-debs/" in content
+        assert "/tmp/local-debs/*.deb" in content
+        assert "dracut --force --no-hostonly --reproducible" in content
+        assert re.search(
+            r"\bdracut\b[^\n]*--reproducible",
+            content,
+        ), "dracut invocation in Containerfile must include --reproducible"
 
     def test_workflow_contracts(self) -> None:
         content = WORKFLOW_FILE.read_text(encoding="utf-8")
@@ -330,12 +384,149 @@ class TestPipelineContracts:
         assert "debuild" not in content
         assert "schroot" not in content
         assert "devscripts" in content
+        assert "debhelper" in content
+        assert "disorderfs" in content
         assert "-- null" in content
+        assert "DEB_BUILD_OPTIONS: reproducible=+fixfilepath" in content
+        assert "domain_host" in content
         assert "tools/check-reprotest-allowlist.py validate" in content
-        assert "tools/check-reprotest-allowlist.py discover" in content
+        assert "tools/check-reprotest-allowlist.py discover --require-packages" in content
         assert "tools/check-reprotest-allowlist.py check-failure" in content
+
+        # Active branch trigger and unrestricted pull_request trigger
+        assert "create-quadratic-agi-repo-10910192364603196741" in content
+        assert re.search(
+            r"^\s+pull_request:\s*$",
+            content,
+            re.MULTILINE,
+        ), "pull_request trigger must not be restricted exclusively to main"
+
+        # Dedicated contract test job
+        assert re.search(r"^  ci-tools-contracts:\s*$", content, re.MULTILINE)
+        assert "pytest tests/test_arkheos_ci_tools.py -v" in content
+
+        # Pinned bootc installation with --locked
+        assert re.search(
+            r"cargo install --locked bootc --version [0-9]+\.[0-9]+\.[0-9]+",
+            content,
+        ), "bootc installation must pin a version with --locked"
+        assert not re.search(
+            r"cargo install bootc\s*$",
+            content,
+            re.MULTILINE,
+        ), "unpinned cargo install bootc is forbidden"
+
+        # Fail-closed reprotest discovery gate (no silent exit 0 bypass)
+        assert re.search(r"^  detect-debian-packages:\s*$", content, re.MULTILINE)
+        assert "needs: [detect-debian-packages]" in content
+        assert "needs.detect-debian-packages.outputs.package_count != '0'" in content
+        assert "skipping reprotest" not in content
+        assert "reprotest job will be skipped" not in content
 
     def test_allowlist_has_no_nonexistent_packages(self) -> None:
         content = ALLOWLIST_FILE.read_text(encoding="utf-8")
         assert 'name = "arkhe-pix"' not in content
         assert 'name = "arkhe-gguf"' not in content
+
+    def test_containerfile_dracut_uses_reproducible_flag(self) -> None:
+        content = CONTAINERFILE.read_text(encoding="utf-8")
+        assert re.search(
+            r"dracut\b[^\n]*--reproducible",
+            content,
+        ), "Containerfile must invoke dracut with --reproducible"
+
+    def test_toolchain_containerfile_contracts(self) -> None:
+        assert TOOLCHAIN_CONTAINERFILE.is_file(), "Containerfile.ci-toolchain is missing"
+        os_content = CONTAINERFILE.read_text(encoding="utf-8")
+        tc_content = TOOLCHAIN_CONTAINERFILE.read_text(encoding="utf-8")
+
+        base_match = re.search(
+            r"^FROM (debian:trixie@sha256:[0-9a-f]{64}) AS rootfs$",
+            os_content,
+            re.MULTILINE,
+        )
+        assert base_match is not None
+        pinned_base = base_match.group(1)
+
+        snap_match = re.search(
+            r"^ARG DEBIAN_SNAPSHOT=(\S+)$",
+            os_content,
+            re.MULTILINE,
+        )
+        assert snap_match is not None
+        debian_snapshot = snap_match.group(1)
+
+        assert f"FROM {pinned_base} AS bootc-builder" in tc_content
+        assert f"FROM {pinned_base} AS toolchain" in tc_content
+        assert f"ARG DEBIAN_SNAPSHOT={debian_snapshot}" in tc_content
+        assert "http://snapshot.debian.org/debian trixie main" in tc_content
+        assert "/etc/apt/sources.list.d/debian.sources" in tc_content
+
+        for pkg in (
+            "diffoscope",
+            "reprotest",
+            "devscripts",
+            "qemu-system-x86",
+            "qemu-utils",
+            "ovmf",
+            "python3-pytest",
+        ):
+            assert re.search(rf"\b{re.escape(pkg)}\b", tc_content), (
+                f"Containerfile.ci-toolchain must install {pkg}"
+            )
+
+        assert re.search(r"^ARG BOOTC_VERSION=[0-9]+\.[0-9]+\.[0-9]+$", tc_content, re.MULTILINE)
+        assert re.search(r"^ARG BOOTC_SRC_SHA256=[0-9a-f]{64}$", tc_content, re.MULTILINE)
+        assert re.search(r"^ARG BOOTC_VENDOR_SHA256=[0-9a-f]{64}$", tc_content, re.MULTILINE)
+        assert "test -f Cargo.lock" in tc_content
+        assert "cargo build --release --locked --offline" in tc_content
+        assert "GITHUB_TOKEN" not in tc_content
+        assert "PRIVATE KEY" not in tc_content
+
+    def test_workflow_hermetic_toolchain_and_triggers_contracts(self) -> None:
+        content = WORKFLOW_FILE.read_text(encoding="utf-8")
+        os_content = CONTAINERFILE.read_text(encoding="utf-8")
+
+        snap_match = re.search(
+            r"^ARG DEBIAN_SNAPSHOT=(\S+)$",
+            os_content,
+            re.MULTILINE,
+        )
+        assert snap_match is not None
+        assert f'DEBIAN_SNAPSHOT: "{snap_match.group(1)}"' in content
+
+        # Active branch and unrestricted pull_request triggers
+        assert "create-quadratic-agi-repo-10910192364603196741" in content
+        assert re.search(r"^\s*pull_request:\s*$", content, re.MULTILINE)
+
+        # Pinned hermetic toolchain image by immutable @sha256: digest
+        assert re.search(
+            r'TOOLCHAIN_IMAGE:\s*"ghcr\.io/[^"]+@sha256:[0-9a-f]{64}"',
+            content,
+        )
+
+        # Zero unpinned apt-get install or cargo install steps in arkheos-ci.yml
+        assert "apt-get install" not in content
+        assert "cargo install" not in content
+
+        # Contract test suite executes in CI
+        assert "tests/test_arkheos_ci_tools.py" in content
+
+        # Fail-closed reprotest discovery (no silent exit 0 on empty packages)
+        assert "tools/check-reprotest-allowlist.py discover --fail-on-empty" in content
+        assert "skipping reprotest" not in content
+        assert "exit 0" not in content
+
+    def test_toolchain_publish_workflow_and_docs_exist(self) -> None:
+        assert TOOLCHAIN_WORKFLOW_FILE.is_file()
+        wf_content = TOOLCHAIN_WORKFLOW_FILE.read_text(encoding="utf-8")
+        assert "Containerfile.ci-toolchain" in wf_content
+        assert "ghcr.io/arkhe-os/arkhe-ci-toolchain" in wf_content
+        assert "--digestfile" in wf_content
+        assert "create-quadratic-agi-repo-10910192364603196741" in wf_content
+
+        assert TOOLCHAIN_DOC_FILE.is_file()
+        doc_content = TOOLCHAIN_DOC_FILE.read_text(encoding="utf-8")
+        assert "DEBIAN_SNAPSHOT" in doc_content
+        assert "Containerfile.ci-toolchain" in doc_content
+        assert "TOOLCHAIN_IMAGE" in doc_content

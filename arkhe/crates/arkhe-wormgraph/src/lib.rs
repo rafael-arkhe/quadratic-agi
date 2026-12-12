@@ -14,15 +14,17 @@ pub use arkhe_mmr::{
     verify_inclusion_proof_bytes_checked, verify_inclusion_proof_checked, ConsistencyProof,
     InclusionProof, Mmr, MmrError, PROFILE_DIGEST_HEX, PROFILE_ID,
 };
-#[cfg(any(test, feature = "ephemeral-dev"))]
-pub use daemon::spawn_ephemeral_isolated_client;
 pub use daemon::{
-    current_unix_timestamp, generate_and_save_keypair, load_signing_keypair, spawn_isolated_daemon,
-    verify_records_against_anchor, EvidentialError, EvidentialLogClient, EvidentialReceipt,
-    EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient, FileCheckpointAnchor,
-    IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, PeerCredPolicy,
-    SignedCheckpoint, UnixEvidentialClient, ARKHE_EVIDENTIAL_SOCKET_ENV, GENESIS_HASH,
+    current_unix_timestamp, generate_and_save_keypair, load_signing_keypair, record_leaf_digest,
+    spawn_isolated_daemon, verify_records_against_anchor, AnchorPolicy, EvidentialError,
+    EvidentialLogClient, EvidentialReceipt, EvidentialRecord, ExternalCheckpointAnchor,
+    FailClosedErrorClient, FileCheckpointAnchor, IsolatedDaemonHandle, IsolatedEvidentialDaemon,
+    MemoryCheckpointAnchor, PeerCredPolicy, SignedCheckpoint, UnixEvidentialClient,
+    ARKHE_EVIDENTIAL_SOCKET_ENV, CHECKPOINT_DOMAIN_V3, GENESIS_HASH, LEGACY_CHECKPOINT_DOMAIN_V2,
+    LEGACY_MMR_PROFILE_V1,
 };
+#[cfg(any(test, feature = "ephemeral-dev"))]
+pub use daemon::{spawn_ephemeral_isolated_client, spawn_ephemeral_isolated_client_with_policy};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {

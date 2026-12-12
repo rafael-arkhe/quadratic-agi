@@ -11,6 +11,47 @@ ARG GIT_REVISION=unknown
 ARG IMAGE_CREATED=2026-08-27T13:20:00Z
 
 # -----------------------------------------------------------------------------
+# Stage 0: compilação reprodutível dos pacotes Debian locais (packages/*)
+# -----------------------------------------------------------------------------
+FROM debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS deb-builder
+
+ARG DEBIAN_SNAPSHOT
+ARG SOURCE_DATE_EPOCH
+
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
+ENV DEB_BUILD_OPTIONS=reproducible=+fixfilepath
+ENV TZ=UTC
+ENV LC_ALL=C.UTF-8
+ENV LANG=C.UTF-8
+
+RUN rm -f /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list && \
+    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie main" \
+    > /etc/apt/sources.list && \
+    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian trixie-updates main" \
+    >> /etc/apt/sources.list && \
+    echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian-security trixie-security main" \
+    >> /etc/apt/sources.list
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        dpkg-dev \
+        debhelper \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY packages /build/packages
+
+RUN mkdir -p /out && \
+    BUILT=0 && \
+    for pkg_dir in $(find /build/packages -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort); do \
+        if [ -f "${pkg_dir}/debian/control" ]; then \
+            (cd "${pkg_dir}" && dpkg-buildpackage -b -uc -us) && \
+            BUILT=$((BUILT + 1)); \
+        fi; \
+    done && \
+    test "${BUILT}" -gt 0 && \
+    find /build/packages -maxdepth 1 -type f -name '*.deb' -exec cp -p {} /out/ \; && \
+    test -n "$(find /out -maxdepth 1 -type f -name '*.deb')"
+
+# -----------------------------------------------------------------------------
 # Stage 1: rootfs base (Debian snapshot pinado)
 # -----------------------------------------------------------------------------
 FROM debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS rootfs
@@ -34,6 +75,8 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.sourc
     echo "deb [snapshot=${DEBIAN_SNAPSHOT}] http://snapshot.debian.org/debian-security trixie-security main" \
     >> /etc/apt/sources.list
 
+COPY --from=deb-builder /out/ /tmp/local-debs/
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
         systemd systemd-boot systemd-resolved \
         linux-image-amd64 \
@@ -46,10 +89,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         jq \
         openssl \
+        python3 \
         tpm2-tools \
         systemd-cryptenroll \
         bootc \
-    && rm -rf /var/lib/apt/lists/*
+        /tmp/local-debs/*.deb \
+    && rm -rf /tmp/local-debs /var/lib/apt/lists/*
 
 # Configuração de composefs (backend nativo)
 RUN mkdir -p /usr/lib/ostree && \
@@ -77,7 +122,7 @@ EOF
 RUN KVER="$(ls -1 /usr/lib/modules | head -n 1)" && \
     test -n "${KVER}" && \
     mkdir -p "/usr/lib/modules/${KVER}" && \
-    dracut --force --no-hostonly \
+    dracut --force --no-hostonly --reproducible \
       --kver "${KVER}" \
       --add "composefs systemd" \
       --omit "nfs cifs iscsi" \

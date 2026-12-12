@@ -109,15 +109,33 @@ mod tests {
     fn test_reputation() {
         let mut tracker = AgentReputationTracker::new();
         let rep = tracker.get_or_register("agent-007");
+        assert_eq!(rep.agent_id(), "agent-007");
+        assert_eq!(rep.reputation_bps(), MAX_REPUTATION_BPS);
+
         rep.record_success();
         assert_eq!(rep.successful_inferences(), 1);
         assert_eq!(rep.disputed_inferences(), 0);
         assert_eq!(rep.reputation_bps(), MAX_REPUTATION_BPS);
         assert_eq!(rep.reputation_score(), 1.0);
+
         rep.record_dispute();
         assert_eq!(rep.disputed_inferences(), 1);
         assert_eq!(rep.reputation_bps(), 1_666);
+        assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
         assert!(rep.reputation_score() < 1.0);
+    }
+
+    #[test]
+    fn test_reputation_canonical_cbor_roundtrip() {
+        let mut rep = AgentReputation::new("agent-cbor".into());
+        rep.record_success();
+        rep.record_success();
+        rep.record_dispute();
+
+        let encoded = arkhe_core::to_canonical_cbor(&rep).unwrap();
+        let decoded: AgentReputation = arkhe_core::from_canonical_cbor(&encoded).unwrap();
+        assert_eq!(rep, decoded);
+        assert_eq!(decoded.reputation_bps(), 2_857);
     }
 
     #[test]
