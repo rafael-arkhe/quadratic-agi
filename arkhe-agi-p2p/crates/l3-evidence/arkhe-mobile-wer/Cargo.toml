@@ -10,3 +10,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
+x509-cert = "0.3.1"
+der = { version = "0.8.3", features = ["alloc", "derive", "oid"] }
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+ecdsa = "0.17.1"
+spki = "0.8.1"
+rand.workspace = true

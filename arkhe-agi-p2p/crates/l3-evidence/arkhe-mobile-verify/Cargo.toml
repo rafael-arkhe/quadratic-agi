@@ -13,8 +13,17 @@ arkhe-crypto.workspace = true
 arkhe-mobile-wer.workspace = true
 arkhe-mobile-mmr.workspace = true
 arkhe-afir.workspace = true
+arkhe-spice = { path = "../../l2-provenance/arkhe-spice", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 wasm-bindgen.workspace = true
 getrandom.workspace = true
+
+[features]
+default = ["zkml-halo2"]
+zkml-halo2 = ["arkhe-spice/zkml-halo2"]
+
+[dev-dependencies]
+arkhe-tee.workspace = true
+async-trait.workspace = true

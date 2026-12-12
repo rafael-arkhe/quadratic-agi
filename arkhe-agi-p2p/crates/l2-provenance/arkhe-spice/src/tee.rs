@@ -471,6 +471,93 @@ impl TeeQuoteVerifier {
     }
 }
 
+/// Pluggable TEE quote verification backend.
+///
+/// Production code uses [`TeeQuoteVerifier`] backed by `arkhe-tee` (`dcap-qvl`).
+#[async_trait::async_trait]
+pub trait TeeVerifierBackend: Send + Sync {
+    fn verify_quote(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError>;
+
+    async fn verify_quote_async(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+        self.verify_quote(quote, expected_inference_root)
+    }
+}
+
+#[async_trait::async_trait]
+impl TeeVerifierBackend for TeeQuoteVerifier {
+    fn verify_quote(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+        TeeQuoteVerifier::verify_quote(self, quote, expected_inference_root)
+    }
+
+    async fn verify_quote_async(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+        TeeQuoteVerifier::verify_quote_async(self, quote, expected_inference_root).await
+    }
+}
+
+impl TeeQuoteVerifier {
+    /// Synchronously verify an Intel TDX quote offline using serialized `arkhe_tee::CachedCollateral` JSON.
+    pub fn verify_quote_with_collateral(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+        collateral_json: &str,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+        let cached: arkhe_tee::CachedCollateral = serde_json::from_str(collateral_json)
+            .map_err(|e| {
+                TeeVerificationError::Tdx(TeeError::verification_failed(format!(
+                    "colateral DCAP JSON inválido: {e}"
+                )))
+            })?;
+
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "arkhe-spice-dcap-offline-{}-{}",
+            std::process::id(),
+            unique_id
+        ));
+        std::fs::create_dir_all(&temp_dir).map_err(|e| {
+            TeeVerificationError::Tdx(TeeError::verification_failed(format!(
+                "falha ao criar cache temporário de colateral DCAP: {e}"
+            )))
+        })?;
+        cached.save(&temp_dir).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            TeeVerificationError::Tdx(TeeError::verification_failed(format!(
+                "falha ao persistir colateral DCAP: {e}"
+            )))
+        })?;
+
+        let mut cfg = self.config.clone();
+        cfg.tdx_verifier = cfg
+            .tdx_verifier
+            .with_network_timeout(Duration::ZERO)
+            .with_cache_dir(temp_dir.clone());
+        let offline_verifier = TeeQuoteVerifier::new(cfg);
+        let result = offline_verifier.verify_quote(quote, expected_inference_root);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        result
+    }
+}
+
 impl Default for TeeQuoteVerifier {
     fn default() -> Self {
         Self::strict_default()

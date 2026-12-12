@@ -7,12 +7,16 @@ license.workspace = true
 [dependencies]
 arkhe-core.workspace = true
 arkhe-tee.workspace = true
+async-trait.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+halo2-axiom = { version = "0.5.3", default-features = false, features = ["circuit-params"], optional = true }
 
 [features]
-default = []
+default = ["zkml-halo2"]
+zkml-halo2 = ["dep:halo2-axiom"]
 pccs = ["arkhe-tee/pccs"]
 
 [dev-dependencies]

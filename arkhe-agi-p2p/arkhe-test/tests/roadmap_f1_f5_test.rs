@@ -158,6 +158,11 @@ fn test_roadmap_f4_offline_bundle_detects_history_rewrite() {
         titan_m2_attestation_blob: dev.titan_m2_attestation_blob.clone(),
         first_wer_nonce: dev.first_wer_nonce,
         app_measurement: dev.app_measurement,
+        tee_quote: None,
+        tee_collateral_json: None,
+        zkml_proof: None,
+        expected_inference_root: None,
+        x509_attestation_chain_der: vec![],
     };
 
     let trust_root = OfflineTrustRoot::without_required_afir(
