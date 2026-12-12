@@ -2,9 +2,10 @@ name: ArkheOS CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -14,6 +15,25 @@ env:
   IMAGE_NAME: "ghcr.io/arkhe-os/arkhe"
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Contratos das ferramentas de CI do ArkheOS
+  # ---------------------------------------------------------------------------
+  ci-tools-contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python3 -m pip install --no-cache-dir pytest
+
+      - name: Run ArkheOS CI tools contract tests
+        run: pytest tests/test_arkheos_ci_tools.py -v
+
   # ---------------------------------------------------------------------------
   # 1. Build da imagem bootc (reprodutível)
   # ---------------------------------------------------------------------------
@@ -149,7 +169,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
-          cargo install bootc
+          cargo install --locked bootc --version 1.17.6
 
       - name: Install to-disk (composefs backend)
         run: |
@@ -182,9 +202,43 @@ jobs:
           path: /tmp/boot.log
 
   # ---------------------------------------------------------------------------
-  # 5. reprotest por pacote (allowlist)
+  # 5. Descoberta de pacotes Debian e validação da allowlist (sempre executa)
+  # ---------------------------------------------------------------------------
+  detect-debian-packages:
+    runs-on: ubuntu-24.04
+    outputs:
+      package_count: ${{ steps.discover.outputs.package_count }}
+      has_packages: ${{ steps.discover.outputs.has_packages }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate reprotest allowlist
+        run: |
+          python3 tools/check-reprotest-allowlist.py validate
+
+      - name: Discover Debian packages
+        id: discover
+        run: |
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
+          if [ -z "$PACKAGES" ]; then
+            COUNT=0
+            HAS_PACKAGES="false"
+            echo "::notice::No Debian packages (packages/*/debian/control) found; reprotest job will be skipped."
+          else
+            COUNT=$(printf '%s\n' "$PACKAGES" | wc -l | tr -d ' ')
+            HAS_PACKAGES="true"
+            echo "Discovered $COUNT Debian package(s):"
+            printf '%s\n' "$PACKAGES"
+          fi
+          echo "package_count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "has_packages=$HAS_PACKAGES" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 6. reprotest por pacote (allowlist, fail-closed)
   # ---------------------------------------------------------------------------
   reprotest:
+    needs: [detect-debian-packages]
+    if: needs.detect-debian-packages.outputs.package_count != '0'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -200,16 +254,13 @@ jobs:
 
       - name: Discover and run reprotest on Debian packages
         run: |
-          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
-          if [ -z "$PACKAGES" ]; then
-            echo "::notice::No Debian packages (packages/*/debian/control) found; skipping reprotest."
-            exit 0
-          fi
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
 
           mkdir -p diffoscope-reports
           FAILED=0
 
-          for pkg in $PACKAGES; do
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
             echo "==> Running reprotest for package: $pkg"
             STORE_DIR="/tmp/reprotest-store/$pkg"
             rm -rf "$STORE_DIR"
@@ -237,7 +288,7 @@ jobs:
                 FAILED=1
               fi
             fi
-          done
+          done <<< "$PACKAGES"
 
           if [ "$FAILED" -ne 0 ]; then
             echo "::error::One or more packages failed reprotest without an active allowlist entry."
