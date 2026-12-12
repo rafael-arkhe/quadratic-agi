@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use arkhe_afir::AfirSigner;
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_policy, ConvergenceBounds,
@@ -7,6 +9,9 @@ use arkhe_ann_spec::{
 use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::{Ed25519SigningKey, MlDsa65KeyPair};
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
+use arkhe_openclaw::{
+    BftConsensusSimulator, BftError, BftRoundState, BftVote, SelfImprovementProposal,
+};
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
 use k256::schnorr::SigningKey as SchnorrSigningKey;
 
@@ -108,6 +113,13 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     assert!(matches!(
         verify_rsi_evidence_bundle_with_policy(&baseline, tight_bounds, &trusted_pubkeys),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
+
+    // 0b. Untrusted publisher pubkey fails closed
+    let other_policy = RsiVerificationPolicy::new(["11".repeat(32)]);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&base_bundle, &other_policy),
+        Err(RsiEvidenceError::UntrustedPublisherPubkey { .. })
     ));
 
     // 1. Mutating a metric breaks metric_delta_hash / canonical digest
@@ -260,6 +272,86 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     assert!(acc
         .verify_state_transition(&h0, &delta0, &h1, step0.winding_index, &diverging_metrics)
         .is_err());
+}
+
+/// End-to-end L4 BFT governance admission gate:
+/// `arkhe-openclaw` refuses to register or vote on proposals whose RSI evidence fails verification,
+/// and finalizes commit once a verified proposal reaches 2/3+ BFT quorum.
+#[test]
+fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
+    let bundle = load_fixture();
+    let policy = policy_for_bundle(&bundle);
+    let (registry, keys) = make_validator_swarm(20);
+    let mut bft = BftConsensusSimulator::new_with_rsi_policy(registry, 4, policy.clone())
+        .expect("valid BFT simulator");
+
+    // Unbound proposal (created without RSI evidence) cannot be registered or voted on
+    let unbound_proposal = SelfImprovementProposal::new(
+        "rogue-proposer".into(),
+        "Unverified weights".into(),
+        "bafk2-rogue".into(),
+        arkhe_core::hash_blake3(b"fake-eval"),
+        1770000000,
+    );
+    assert!(matches!(
+        bft.register_rsi_proposal(&unbound_proposal, &bundle),
+        Err(BftError::RsiEvidenceRejected(
+            RsiEvidenceError::UnsignedOrUnboundTelemetry(_)
+        ))
+    ));
+    let rogue_vote = BftVote::new_signed(
+        keys[0].0.clone(),
+        unbound_proposal.proposal_id,
+        true,
+        1,
+        &keys[0].1,
+    )
+    .unwrap();
+    assert_eq!(
+        bft.cast_vote(rogue_vote),
+        Err(BftError::ProposalNotAdmitted(unbound_proposal.proposal_id))
+    );
+
+    // Verified proposal bound to signed v2 RSI evidence bundle
+    let (proposal, _) = SelfImprovementProposal::new_with_rsi_evidence(
+        "honest-trainer".into(),
+        "RSI-v3.3 sharp convergence weights".into(),
+        "bafk2-verified-v3-3".into(),
+        arkhe_core::hash_blake3(b"verified-eval"),
+        1770000000,
+        &bundle,
+        &policy,
+    )
+    .expect("verified bundle creates bound proposal");
+
+    // Tampered bundle is rejected at BFT registration
+    let mut tampered = bundle.clone();
+    tampered.optimizer = "sgd".to_string();
+    assert!(matches!(
+        bft.register_rsi_proposal(&proposal, &tampered),
+        Err(BftError::RsiEvidenceRejected(
+            RsiEvidenceError::MetadataMismatch { .. }
+        ))
+    ));
+    assert!(!bft.is_proposal_admitted(&proposal.proposal_id));
+
+    // Registering with authentic signed bundle succeeds and enables BFT quorum voting
+    let acc = bft
+        .register_rsi_proposal(&proposal, &bundle)
+        .expect("authentic signed RSI bundle must be admitted");
+    assert_eq!(acc.accumulator_hash.to_hex(), bundle.final_accumulator_hash);
+    assert!(bft.is_proposal_admitted(&proposal.proposal_id));
+
+    for (voter_id, signing_key) in &keys[0..14] {
+        let vote =
+            BftVote::new_signed(voter_id.clone(), proposal.proposal_id, true, 1, signing_key)
+                .unwrap();
+        bft.cast_vote(vote).unwrap();
+    }
+    assert_eq!(
+        bft.evaluate_proposal(&proposal.proposal_id, 1),
+        BftRoundState::FinalizedCommit
+    );
 }
 
 /// Invariant I-T05 + L4 Winding Accumulator:

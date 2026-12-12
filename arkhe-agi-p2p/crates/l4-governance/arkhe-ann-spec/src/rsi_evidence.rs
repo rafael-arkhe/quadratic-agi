@@ -128,6 +128,7 @@ struct CanonicalMetrics {
 
 #[derive(Serialize)]
 struct CanonicalNostrState<'a> {
+    bundle_header_digest: &'a str,
     dim: u64,
     effective_rank_e6: i64,
     lambda_ratio_e6: Option<i64>,
@@ -226,6 +227,7 @@ pub struct RsiNostrContent {
     pub visibility: f64,
 }
 
+/// Full NIP-01 `kind:39000` Nostr event carrying authenticated RSI telemetry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsiNostrEvent {
@@ -457,7 +459,7 @@ fn parse_digest(field: &'static str, hex_str: &str) -> Result<Digest32, RsiEvide
 fn scale_metric(value: f64) -> Result<i64, RsiEvidenceError> {
     if !value.is_finite() {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "non-finite metric in nostr_event".to_string(),
+            "métrica não finita em nostr_event".to_string(),
         ));
     }
     let scaled = (value * METRIC_SCALE).round_ties_even();
@@ -492,6 +494,7 @@ pub fn compute_nostr_state_digest(content: &RsiNostrContent) -> Result<Digest32,
         None => None,
     };
     let canonical = CanonicalNostrState {
+        bundle_header_digest: header_digest,
         dim: content.dim,
         effective_rank_e6: scale_metric(content.effective_rank)?,
         lambda_ratio_e6,
@@ -687,9 +690,9 @@ pub fn verify_rsi_evidence_bundle_with_bounds(
 
     for (idx, record) in bundle.steps.iter().enumerate() {
         let expected_step = (idx + 1) as u64;
-        if record.payload.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
+        if record.payload.schema_version != bundle.schema_version {
             return Err(RsiEvidenceError::UnsupportedSchemaVersion {
-                expected: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
+                expected: bundle.schema_version.clone(),
                 actual: record.payload.schema_version.clone(),
             });
         }
@@ -835,10 +838,10 @@ pub fn verify_rsi_evidence_bundle_with_bounds(
 
     let content = bundle.nostr_event.parse_content()?;
     match content.schema_version.as_deref() {
-        Some(v) if v == RSI_STEP_DELTA_SCHEMA_VERSION => {}
+        Some(v) if v == bundle.schema_version => {}
         other => {
             return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
-                "missing or invalid nostr schema_version: {other:?}"
+                "nostr schema_version ausente ou divergente: {other:?}"
             )));
         }
     }
@@ -858,30 +861,76 @@ pub fn verify_rsi_evidence_bundle_with_bounds(
         ));
     }
 
+    // Cross-layer metadata checks: bundle <-> nostr_event.content
+    if content.dim != bundle.dim {
+        return Err(RsiEvidenceError::MetadataMismatch {
+            field: "nostr_event.content.dim",
+            expected: bundle.dim.to_string(),
+            actual: content.dim.to_string(),
+        });
+    }
+    if content.mode != bundle.mode {
+        return Err(RsiEvidenceError::MetadataMismatch {
+            field: "nostr_event.content.mode",
+            expected: bundle.mode.clone(),
+            actual: content.mode.clone(),
+        });
+    }
+    if content.version != bundle.script_version {
+        return Err(RsiEvidenceError::MetadataMismatch {
+            field: "nostr_event.content.version",
+            expected: bundle.script_version.clone(),
+            actual: content.version.clone(),
+        });
+    }
+    if content.timestamp.trim().is_empty() {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr timestamp ausente ou vazio".to_string(),
+        ));
+    }
+
+    if !is_v1 {
+        let nostr_header = content.bundle_header_digest.as_deref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "ausência de nostr bundle_header_digest".to_string(),
+            )
+        })?;
+        let nostr_header_digest = parse_digest("nostr_event.bundle_header_digest", nostr_header)?;
+        if nostr_header_digest != computed_header_digest {
+            return Err(RsiEvidenceError::MetadataMismatch {
+                field: "nostr_event.content.bundle_header_digest",
+                expected: computed_header_digest.to_hex(),
+                actual: nostr_header.to_string(),
+            });
+        }
+    }
+
     let declared_state_digest = content.state_digest.as_deref().ok_or_else(|| {
-        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr state_digest".to_string())
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr state_digest".to_string())
     })?;
     let declared_state_digest = parse_digest("nostr_event.state_digest", declared_state_digest)?;
     let computed_state_digest = compute_nostr_state_digest(&content)?;
     if declared_state_digest != computed_state_digest {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "nostr state_digest mismatch".to_string(),
+            "divergência em nostr state_digest".to_string(),
         ));
     }
 
     let declared_nostr_acc = content.accumulator_hash.as_deref().ok_or_else(|| {
-        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr accumulator_hash".to_string())
+        RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "ausência de nostr accumulator_hash".to_string(),
+        )
     })?;
     let declared_nostr_acc = parse_digest("nostr_event.accumulator_hash", declared_nostr_acc)?;
     if declared_nostr_acc != acc.accumulator_hash() {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "nostr accumulator_hash does not match final accumulator hash".to_string(),
+            "nostr accumulator_hash não corresponde ao hash final do acumulador".to_string(),
         ));
     }
 
     let declared_bundle_digest = content.delta_bundle_digest.as_deref().ok_or_else(|| {
         RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "missing nostr delta_bundle_digest".to_string(),
+            "ausência de nostr delta_bundle_digest".to_string(),
         )
     })?;
     let declared_bundle_digest =
@@ -889,7 +938,7 @@ pub fn verify_rsi_evidence_bundle_with_bounds(
     let computed_bundle_digest = hash_blake3(&concatenated_delta_digests);
     if declared_bundle_digest != computed_bundle_digest {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-            "nostr delta_bundle_digest mismatch".to_string(),
+            "divergência em nostr delta_bundle_digest".to_string(),
         ));
     }
 
@@ -989,6 +1038,16 @@ mod tests {
                 winding_index: acc.winding_index(),
             });
         }
+        let tags = bundle.nostr_event.tags.as_ref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.tags".to_string())
+        })?;
+        let declared_id_hex = bundle.nostr_event.id.as_deref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.id".to_string())
+        })?;
+        let declared_id = parse_digest("nostr_event.id", declared_id_hex)?;
+        let sig_hex = bundle.nostr_event.sig.as_deref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.sig".to_string())
+        })?;
 
         let policy_digest = compute_policy_digest(&bundle_bounds).unwrap().to_hex();
         let mut content = RsiNostrContent {
@@ -1032,7 +1091,6 @@ mod tests {
             seed: 42,
             steps: records,
         }
-    }
 
     #[test]
     fn test_payload_to_step_metrics_checks_negatives() {

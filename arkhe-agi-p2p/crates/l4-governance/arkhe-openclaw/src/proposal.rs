@@ -34,6 +34,12 @@ struct ProposalHashPayload<'a> {
     new_weights_cid: &'a str,
     eval_verdict_hash: &'a Digest32,
     submitted_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rsi_accumulator_hash: Option<&'a Digest32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rsi_event_id: Option<&'a Digest32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rsi_publisher_pubkey: Option<&'a str>,
 }
 
 impl SelfImprovementProposal {

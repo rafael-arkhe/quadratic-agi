@@ -401,9 +401,10 @@ impl BftConsensusSimulator {
         self.slashed_validators.contains(voter_id)
     }
 
-    /// Validates validator membership and Ed25519 signature, enforces persistent slashing,
-    /// deduplicates identical replays, detects/slashes equivocation for conflicting votes
-    /// in the same `(proposal_id, round)`, and latches terminal round states.
+    /// Validates validator membership, RSI proposal admission (when configured), and Ed25519
+    /// signature, enforces persistent slashing, deduplicates identical replays, detects/slashes
+    /// equivocation for conflicting votes in the same `(proposal_id, round)`, and latches
+    /// terminal round states.
     pub fn cast_vote(&mut self, vote: BftVote) -> Result<(), BftError> {
         if self.require_rsi_admission && !self.admitted_proposals.contains_key(&vote.proposal_id) {
             return Err(BftError::ProposalNotAdmitted(vote.proposal_id));
