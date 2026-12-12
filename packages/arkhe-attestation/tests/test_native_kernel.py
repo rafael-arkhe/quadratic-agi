@@ -22,7 +22,7 @@ def _sample_attestation() -> Attestation:
         counterexamples_survived=0,
         counterexamples_equivalent=0,
     )
-    return replace(base, record_hash=base.compute_record_hash())
+    return replace(base, record_hash=base.compute_digest())
 
 
 def test_attestation_canonical_cbor_roundtrip_and_digest():
@@ -68,7 +68,14 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
     assert len(sig) == 3309
 
     assert att.verify_mldsa65(pk, sig, trusted_keys=[pk]) is True
-    assert evaluate(att).allowed is True
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    hybrid_att = att.sign_hybrid(ed_sk, ed_pk, sk, pk)
+    assert evaluate(
+        hybrid_att,
+        trusted_ed25519_keys=[ed_pk],
+        trusted_mldsa65_keys=[pk],
+    ).allowed is True
+    assert evaluate(att).allowed is False
 
     # Untrusted key rejected
     assert att.verify_mldsa65(pk, sig, trusted_keys=[]) is False

@@ -1,5 +1,4 @@
-from dataclasses import dataclass
-import hashlib
+from dataclasses import dataclass, replace
 import json
 from typing import Optional, Sequence
 
@@ -31,9 +30,13 @@ class Attestation:
     counterexamples_survived: int = 0
     counterexamples_equivalent: int = 0
     record_hash: Optional[str] = None
+    ed25519_public_key: Optional[bytes] = None
+    ed25519_signature: Optional[bytes] = None
+    mldsa65_public_key: Optional[bytes] = None
+    mldsa65_signature: Optional[bytes] = None
 
-    def compute_record_hash(self) -> str:
-        payload = {
+    def to_rfc0002_record(self) -> dict:
+        return {
             "name": self.name,
             "item_count": self.item_count,
             "falsifier_count": self.falsifier_count,
@@ -44,13 +47,31 @@ class Attestation:
             "counterexamples_survived": self.counterexamples_survived,
             "counterexamples_equivalent": self.counterexamples_equivalent,
         }
-        canonical = json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-        return hashlib.sha256(canonical).hexdigest()
+
+    def canonicalize_rfc0002(self) -> tuple[bytes, str, bytes]:
+        return canonicalize_rfc0002_object(
+            "VerificationRecord",
+            self.to_rfc0002_record(),
+        )
+
+    def sign_hybrid(
+        self,
+        ed25519_secret_key: bytes,
+        ed25519_public_key: bytes,
+        mldsa65_secret_key: bytes,
+        mldsa65_public_key: bytes,
+    ) -> "Attestation":
+        digest = self.compute_digest()
+        base = replace(self, record_hash=digest)
+        ed_sig = base.sign_ed25519(ed25519_secret_key)
+        pq_sig = base.sign_mldsa65(mldsa65_secret_key)
+        return replace(
+            base,
+            ed25519_public_key=ed25519_public_key,
+            ed25519_signature=ed_sig,
+            mldsa65_public_key=mldsa65_public_key,
+            mldsa65_signature=pq_sig,
+        )
 
     def to_canonical_cbor(self) -> bytes:
         return _native.encode_attestation_cbor(
