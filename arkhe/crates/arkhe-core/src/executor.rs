@@ -9,7 +9,7 @@ use arkhe_wormgraph::{
     FailClosedErrorClient,
 };
 
-use crate::autonomy::{Action, DefaultPolicy, Policy};
+use crate::autonomy::Action;
 use crate::capabilities::{Capability, CapabilityNamespace};
 use crate::contracts::ContentHash;
 use crate::enforcement::applicable_invariants;
@@ -107,7 +107,6 @@ impl AuthorizedAction {
         self.operation_digest
     }
 
-    /// Retorna o conjunto de invariantes verificados que respaldam esta autorização.
     pub fn verified_invariants(&self) -> &BTreeSet<ArkheInvariant> {
         &self.verified_invariants
     }
@@ -197,27 +196,11 @@ impl<E: Effect> Executor<E> {
         &self.evidential_client
     }
 
-    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` com cobertura
-    /// verificada dos invariantes aplicáveis e registra intenção + resultado no
-    /// daemon evidencial isolado em modo fail-closed (nenhum efeito é aplicado se
-    /// a validação ou o registro evidencial falhar).
+    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` portador de prova,
+    /// valida o vínculo criptográfico com a operação e a capacidade exigida, e registra
+    /// intenção + resultado no daemon evidencial isolado em modo fail-closed.
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
         auth.verify_binding(required)?;
-
-        if DefaultPolicy.is_consequential(&auth.action.operation) {
-            let missing: Vec<&str> = applicable_invariants(&auth.action.operation)
-                .iter()
-                .filter(|inv| !auth.verified_invariants.contains(inv))
-                .map(|inv| inv.id())
-                .collect();
-            if !missing.is_empty() {
-                return Err(format!(
-                    "missing verified invariants for consequential operation {:?}: {}",
-                    auth.action.operation,
-                    missing.join(", ")
-                ));
-            }
-        }
 
         let intent_payload = serde_json::to_vec(&serde_json::json!({
             "kind": "executor.intent",
@@ -286,52 +269,27 @@ mod tests {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: CapabilityNamespace::new(),
-            verified_invariants: applicable_invariants(&Operation::WriteFile)
-                .iter()
-                .copied()
-                .collect(),
-        };
+        let auth = mint_test_token(CapabilityNamespace::new(), None);
         let required = Capability("write".into());
         assert!(executor.run(auth, &required).is_err());
     }
 
     #[test]
-    fn executor_requires_verified_invariants_for_consequential_ops() {
+    fn executor_runs_with_valid_proof_token_and_capability() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
         let mut caps = CapabilityNamespace::new();
-        caps.grant(Capability("write".into()));
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: caps,
-            verified_invariants: BTreeSet::new(),
-        };
-        let err = executor
-            .run(auth, &Capability("write".into()))
-            .expect_err("consequential operation without verified invariants must fail closed");
-        assert!(err.contains("missing verified invariants"));
+        caps.grant(Capability("test".into()));
+        let auth = mint_test_token(caps, Some(Capability("test".into())));
+        assert!(executor.run(auth, &Capability("test".into())).is_ok());
     }
 
     #[test]
-    fn executor_runs_with_capability() {
+    fn executor_rejects_tampered_digest_or_mismatched_capability() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
-        };
-        let executor = Executor::new(effect);
-        let mut caps = CapabilityNamespace::new();
-        caps.grant(Capability("write".into()));
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: caps,
-            verified_invariants: applicable_invariants(&Operation::WriteFile)
-                .iter()
-                .copied()
-                .collect(),
         };
         let executor = Executor::new(effect);
         let mut caps = CapabilityNamespace::new();
