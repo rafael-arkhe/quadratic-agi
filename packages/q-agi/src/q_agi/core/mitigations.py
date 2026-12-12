@@ -147,16 +147,16 @@ def register_mitigation_falsifiers(
 
     if mitigation.name == "PACTs":
         if "bip322_signing" in assumptions_by_name:
-            # Apenas o vetor de teste oficial BIP-322 é verificável localmente;
-            # signature_verification exige verificação real de assinatura -> PARTIAL.
+            # signature_verification requer verificação criptográfica real de
+            # assinatura BIP-322 -> bip322_signing permanece PARTIAL.
             v.register(Falsifier(
                 name="bip322_test_vector",
                 assumption=_key("bip322_signing"),
                 fn=_verify_bip322_test_vector,
                 description="Valida vetores de teste oficiais de tagged hash BIP-322",
             ))
-        # opentimestamps_anchoring e privacy_preservation exigem verificação externa
-        # (prova on-chain e análise formal de privacidade) -> permanecem CONJECTURE.
+        # opentimestamps_anchoring e privacy_preservation requerem provas e análises
+        # externas reais -> permanecem CONJECTURE.
 
     elif mitigation.name == "Hourglass V2":
         p2pk_count = assumptions_by_name.get("p2pk_address_count")
@@ -186,11 +186,12 @@ def register_mitigation_falsifiers(
                 ),
                 description="Valida que 1.7M BTC em P2PK não excede a exposição estrutural total",
             ))
-        # no_confiscation exige inspeção formal das regras de consenso -> CONJECTURE.
+        # no_confiscation requer inspeção real de regras de consenso -> CONJECTURE.
 
     elif mitigation.name == "Quantum-Agile":
         # multiple_pqc_families, signature_size_overhead, block_space_impact e
-        # user_choice_framework exigem medição/verificação externa -> permanecem CONJECTURE.
+        # user_choice_framework não têm falsificador local não-tautológico ->
+        # permanecem CONJECTURE.
         pass
 
     return v

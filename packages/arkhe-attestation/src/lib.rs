@@ -1,6 +1,7 @@
-use arkhe_core::evidence::{
-    self, AttestationRecord,
-};
+use std::collections::BTreeMap;
+
+use arkhe_core::canonical::{self, CborValue};
+use arkhe_core::evidence::{self, AttestationRecord};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -156,11 +157,19 @@ fn attestation_signing_message<'py>(
 }
 
 #[pyfunction]
-fn generate_ed25519_keypair<'py>(
-    py: Python<'py>,
-) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+fn generate_ed25519_keypair<'py>(py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
     let (pk, sk) = evidence::generate_ed25519_keypair();
     (PyBytes::new(py, &pk), PyBytes::new(py, &sk))
+}
+
+#[pyfunction]
+fn derive_ed25519_public_key<'py>(
+    py: Python<'py>,
+    secret_key: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let pk = evidence::derive_ed25519_public_key(secret_key)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &pk))
 }
 
 #[pyfunction]
@@ -189,8 +198,8 @@ fn verify_ed25519(
 fn generate_mldsa65_keypair<'py>(
     py: Python<'py>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let (pk, sk) = evidence::generate_mldsa65_keypair()
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (pk, sk) =
+        evidence::generate_mldsa65_keypair().map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
 }
 
@@ -234,10 +243,15 @@ fn canonicalize_rfc0002_object<'py>(
 }
 
 #[pyfunction]
-fn evaluate_rfc0002_conformance(case_json: &str) -> PyResult<String> {
+#[pyo3(signature = (case_json, trusted_keys=None))]
+fn evaluate_rfc0002_conformance(
+    case_json: &str,
+    trusted_keys: Option<Vec<Vec<u8>>>,
+) -> PyResult<String> {
     let parsed: serde_json::Value =
         serde_json::from_str(case_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    evidence::evaluate_rfc0002_conformance(&parsed)
+    let keys = trusted_keys.unwrap_or_default();
+    evidence::evaluate_rfc0002_conformance(&parsed, &keys)
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -248,6 +262,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(attestation_digest, m)?)?;
     m.add_function(wrap_pyfunction!(attestation_signing_message, m)?)?;
     m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_ed25519_public_key, m)?)?;
     m.add_function(wrap_pyfunction!(sign_ed25519, m)?)?;
     m.add_function(wrap_pyfunction!(verify_ed25519, m)?)?;
     m.add_function(wrap_pyfunction!(generate_mldsa65_keypair, m)?)?;

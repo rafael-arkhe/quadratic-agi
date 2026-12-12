@@ -38,11 +38,13 @@ def test_pacts_bip322_partial():
     assert a.status == "partial"
 
 
-def test_pacts_privacy_conjecture():
+def test_pacts_opentimestamps_and_privacy_conjecture():
     m = make_pacts()
-    a = next(a for a in m.assumptions if a.name == "privacy_preservation")
-    assert a.status == "conjecture"
-    assert len(a.falsifiers) > 0
+    ots = next(a for a in m.assumptions if a.name == "opentimestamps_anchoring")
+    assert ots.status == "conjecture"
+    privacy = next(a for a in m.assumptions if a.name == "privacy_preservation")
+    assert privacy.status == "conjecture"
+    assert len(privacy.falsifiers) > 0
 
 
 # ---------------------------------------------------------------------
@@ -92,12 +94,15 @@ def test_quantum_agile_not_adoptable():
     assert m.adoptable is False
 
 
-def test_quantum_agile_pqc_families_conjecture():
+def test_quantum_agile_pqc_assumptions_conjecture():
     m = make_quantum_agile()
-    a = next(a for a in m.assumptions
-             if a.name == "multiple_pqc_families")
-    assert a.status == "conjecture"
-    assert a.value == 3
+    families = next(a for a in m.assumptions
+                    if a.name == "multiple_pqc_families")
+    assert families.status == "conjecture"
+    assert families.value == 3
+    overhead = next(a for a in m.assumptions
+                    if a.name == "signature_size_overhead")
+    assert overhead.status == "conjecture"
 
 
 # ---------------------------------------------------------------------

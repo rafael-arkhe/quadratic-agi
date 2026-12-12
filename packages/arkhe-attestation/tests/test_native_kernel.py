@@ -6,8 +6,10 @@ from arkhe_attestation import (
     Attestation,
     SIG_ALG_ED25519,
     SIG_ALG_MLDSA65,
+    SignedAttestation,
     _native,
     evaluate,
+    evaluate_signed,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
 )
@@ -25,7 +27,7 @@ def _sample_attestation() -> Attestation:
         counterexamples_survived=0,
         counterexamples_equivalent=0,
     )
-    return replace(base, record_hash=base.compute_record_hash())
+    return replace(base, record_hash=base.compute_digest())
 
 
 def test_attestation_canonical_cbor_roundtrip_and_digest():
@@ -117,6 +119,16 @@ def test_attestation_ed25519_sign_verify_and_trust_root():
     assert att.verify_ed25519(pk, sig, trusted_keys=[]) is False
     assert att.verify_ed25519(pk, sig, trusted_keys=[other_pk]) is False
 
+    # Direct _native call rejects omitted or None trusted_keys
+    msg = att.signing_message()
+    with pytest.raises(TypeError):
+        _native.verify_ed25519(pk, msg, sig)
+    with pytest.raises(TypeError):
+        _native.verify_ed25519(pk, msg, sig, None)
+    assert _native.verify_ed25519(pk, msg, sig, []) is False
+    assert _native.verify_ed25519(pk, msg, sig, [other_pk]) is False
+    assert _native.verify_ed25519(pk, msg, sig, [pk]) is True
+
     # Tampered signature rejected
     bad_sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
     assert att.verify_ed25519(pk, bad_sig, trusted_keys=[pk]) is False
@@ -138,19 +150,36 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
         signature=sig,
     )
     assert att.verify_mldsa65(pk, sig, trusted_keys=[pk]) is True
+    assert evaluate(att).allowed is False
+    signed_att = att.with_mldsa65_signature(pk, sk)
+    assert evaluate(signed_att, trusted_keys=[pk]).allowed is True
+    assert evaluate(signed_att, trusted_keys=[other_pk]).allowed is False
     assert evaluate(signed, trusted_keys=[pk]).allowed is True
     assert evaluate(signed, trusted_keys=[]).allowed is False
     assert evaluate(signed, trusted_keys=[other_pk]).allowed is False
 
+    envelope = SignedAttestation.sign_mldsa65(att, sk, pk)
+    assert evaluate_signed(envelope, trusted_keys=[pk]).allowed is True
+
     # Untrusted key rejected
     assert att.verify_mldsa65(pk, sig, trusted_keys=[]) is False
     assert att.verify_mldsa65(pk, sig, trusted_keys=[other_pk]) is False
+    assert evaluate_signed(envelope, trusted_keys=[other_pk]).allowed is False
 
     # Forged signature constructed from public key + digest rejected
     digest_bytes = bytes.fromhex(att.compute_digest())
     forged_sig = digest_bytes + pk + bytes(3309 - len(digest_bytes) - len(pk))
     assert len(forged_sig) == 3309
     assert att.verify_mldsa65(pk, forged_sig, trusted_keys=[pk]) is False
+    forged_envelope = replace(envelope, signature=forged_sig)
+    assert evaluate_signed(forged_envelope, trusted_keys=[pk]).allowed is False
 
     # Wrong signature length rejected
     assert att.verify_mldsa65(pk, sig[:-1], trusted_keys=[pk]) is False
+
+    # Record hash divergence rejected
+    divergent_att = replace(att, record_hash="0" * 64)
+    divergent_env = SignedAttestation.sign_mldsa65(divergent_att, sk, pk)
+    dec = evaluate_signed(divergent_env, trusted_keys=[pk])
+    assert dec.allowed is False
+    assert "record_hash" in dec.reason

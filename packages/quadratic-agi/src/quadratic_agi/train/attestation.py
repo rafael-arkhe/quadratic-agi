@@ -1,6 +1,13 @@
 from dataclasses import dataclass
-from typing import Optional, Sequence
-from arkhe_attestation import Attestation, evaluate
+from typing import Optional, Sequence, Union
+
+from arkhe_attestation import (
+    SIGNATURE_ALGORITHM_ED25519,
+    SIGNATURE_ALGORITHM_MLDSA65,
+    Attestation,
+    SignedAttestation,
+    evaluate,
+)
 
 
 @dataclass(frozen=True)
@@ -38,9 +45,32 @@ class VerifierAttestation(Attestation):
             signature=signature,
         )
 
+    def to_signed_mldsa65(
+        self, secret_key: bytes, public_key: bytes
+    ) -> SignedAttestation:
+        return SignedAttestation.sign_mldsa65(self, secret_key, public_key)
+
+    def to_signed_ed25519(
+        self, secret_key: bytes, public_key: bytes
+    ) -> SignedAttestation:
+        return SignedAttestation.sign_ed25519(self, secret_key, public_key)
+
+
+def sign_verifier_attestation(
+    att: VerifierAttestation,
+    secret_key: bytes,
+    public_key: bytes,
+    algorithm: str = SIGNATURE_ALGORITHM_MLDSA65,
+) -> SignedAttestation:
+    if algorithm == SIGNATURE_ALGORITHM_MLDSA65:
+        return SignedAttestation.sign_mldsa65(att, secret_key, public_key)
+    if algorithm == SIGNATURE_ALGORITHM_ED25519:
+        return SignedAttestation.sign_ed25519(att, secret_key, public_key)
+    raise ValueError(f"algoritmo de assinatura não suportado: {algorithm}")
+
 
 def evaluate_verifier(
-    att: VerifierAttestation,
+    att: Union[VerifierAttestation, SignedAttestation],
     trusted_keys: Sequence[bytes],
 ):
     return evaluate(att, trusted_keys=trusted_keys)
