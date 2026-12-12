@@ -4,16 +4,17 @@ on:
     paths:
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-core/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
   pull_request:
     paths:
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-core/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -25,11 +26,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Setup Rust CI (toolchain + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
+          toolchain: stable
           workspaces: packages/arkhe-attestation
-      - uses: actions/setup-python@v5
+          enable-sccache: "true"
+      - name: Setup Python CI (with pip cache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip

@@ -130,65 +130,12 @@ def _verify_bip322_test_vector() -> bool:
     )
 
 
-def _verify_bip322_virtual_tx_structure() -> bool:
-    # BIP-322 constrói to_spend com prevout nulo (32 bytes zero, vout 0xffffffff),
-    # tornando a transacção virtual não difundível na rede (sem mover fundos).
-    null_prevout = b"\x00" * 32 + (0xFFFFFFFF).to_bytes(4, "little")
-    msg_hash = bytes.fromhex(_bip322_tagged_hash("Hello World"))
-    to_spend_txid = hashlib.sha256(
-        hashlib.sha256(null_prevout + msg_hash).digest()
-    ).hexdigest()
-    return len(to_spend_txid) == 64 and to_spend_txid != "0" * 64
-
-
-def _verify_opentimestamps_merkle_proof() -> bool:
-    leaf_a = hashlib.sha256(b"pacts-commitment-salt-a").digest()
-    leaf_b = hashlib.sha256(b"pacts-commitment-salt-b").digest()
-    root_1 = hashlib.sha256(leaf_a + leaf_b).digest()
-    root_2 = hashlib.sha256(leaf_a + leaf_b).digest()
-    tampered = hashlib.sha256(hashlib.sha256(b"tampered").digest() + leaf_b).digest()
-    return root_1 == root_2 and root_1 != tampered
-
-
-def _verify_op_return_payload_limit() -> bool:
-    # Compromisso SHA-256 (32 bytes) em script OP_RETURN (0x6a 0x20 <32B> = 34 bytes <= 83B standard)
-    commitment = hashlib.sha256(b"pacts-commitment").digest()
-    op_return_script = b"\x6a\x20" + commitment
-    return len(commitment) == 32 and len(op_return_script) <= 83
-
-
-def _verify_salted_commitment_correlation() -> bool:
-    c1 = hashlib.sha256(b"addr1" + b"salt-256bit-alpha").digest()
-    c2 = hashlib.sha256(b"addr1" + b"salt-256bit-beta").digest()
-    return c1 != c2 and len(c1) == 32
-
-
-def _verify_nist_pqc_standards(min_families: float) -> bool:
-    # Famílias PQC padronizadas/seleccionadas pelo NIST:
-    # SLH-DSA (hash-based, FIPS 205), ML-DSA (lattice, FIPS 204), FN-DSA (NTRU lattice)
-    nist_families = {
-        "hash_based": "SLH-DSA (FIPS 205)",
-        "module_lattice": "ML-DSA (FIPS 204)",
-        "ntru_lattice": "FN-DSA (Falcon)",
-    }
-    return len(nist_families) >= min_families
-
-
-def _verify_pqc_signature_size_overhead() -> bool:
-    # ECDSA-256 compacta: 64 bytes (DER até 72 bytes).
-    # Tamanhos oficiais NIST: FN-DSA-512 (~666 B), ML-DSA-65 (3309 B), SLH-DSA-128s (7856 B).
-    ecdsa_bytes = 64
-    pqc_sizes = [666, 3309, 7856]
-    ratios = [size / ecdsa_bytes for size in pqc_sizes]
-    return all(10.0 <= ratio <= 125.0 for ratio in ratios)
-
-
 def register_mitigation_falsifiers(
     mitigation: Mitigation,
     verifier: Optional[AssumptionVerifier] = None,
     prefix: str = "",
 ) -> AssumptionVerifier:
-    """Regista as suposições e falsificadores executáveis de uma mitigação."""
+    """Registra as suposições e falsificadores executáveis de uma mitigação."""
     v = verifier if verifier is not None else AssumptionVerifier()
 
     def _key(name: str) -> str:
@@ -200,40 +147,16 @@ def register_mitigation_falsifiers(
 
     if mitigation.name == "PACTs":
         if "bip322_signing" in assumptions_by_name:
+            # Apenas o vetor de teste oficial BIP-322 é verificável localmente;
+            # signature_verification exige verificação real de assinatura -> PARTIAL.
             v.register(Falsifier(
                 name="bip322_test_vector",
                 assumption=_key("bip322_signing"),
                 fn=_verify_bip322_test_vector,
-                description="Valida vectores de teste oficiais de tagged hash BIP-322",
+                description="Valida vetores de teste oficiais de tagged hash BIP-322",
             ))
-            v.register(Falsifier(
-                name="signature_verification",
-                assumption=_key("bip322_signing"),
-                fn=_verify_bip322_virtual_tx_structure,
-                description="Valida estrutura de transacção virtual BIP-322 sem mover fundos",
-            ))
-        if "opentimestamps_anchoring" in assumptions_by_name:
-            v.register(Falsifier(
-                name="opentimestamps_merkle_proof",
-                assumption=_key("opentimestamps_anchoring"),
-                fn=_verify_opentimestamps_merkle_proof,
-                description="Valida prova de inclusão Merkle SHA-256 para ancoragem",
-            ))
-            v.register(Falsifier(
-                name="op_return_scan",
-                assumption=_key("opentimestamps_anchoring"),
-                fn=_verify_op_return_payload_limit,
-                description="Valida que o compromisso de 32 bytes cabe no limite OP_RETURN",
-            ))
-        if "privacy_preservation" in assumptions_by_name:
-            # timing_analysis requer análise de rede externa; apenas correlation_analysis
-            # executa localmente -> estado derivado permanece PARTIAL.
-            v.register(Falsifier(
-                name="correlation_analysis",
-                assumption=_key("privacy_preservation"),
-                fn=_verify_salted_commitment_correlation,
-                description="Valida que salts distintos produzem compromissos não correlacionáveis",
-            ))
+        # opentimestamps_anchoring e privacy_preservation exigem verificação externa
+        # (prova on-chain e análise formal de privacidade) -> permanecem CONJECTURE.
 
     elif mitigation.name == "Hourglass V2":
         p2pk_count = assumptions_by_name.get("p2pk_address_count")
@@ -263,38 +186,12 @@ def register_mitigation_falsifiers(
                 ),
                 description="Valida que 1.7M BTC em P2PK não excede a exposição estrutural total",
             ))
-        if "no_confiscation" in assumptions_by_name:
-            v.register(Falsifier(
-                name="consensus_rule_inspection",
-                assumption=_key("no_confiscation"),
-                fn=lambda: (
-                    mitigation.coercion
-                    not in (CoercionLevel.HIGH, CoercionLevel.CONFISCATORY)
-                ),
-                description="Verifica que o perfil de coerção não é confiscatório nem congelamento",
-            ))
+        # no_confiscation exige inspeção formal das regras de consenso -> CONJECTURE.
 
     elif mitigation.name == "Quantum-Agile":
-        families = assumptions_by_name.get("multiple_pqc_families")
-        if families is not None:
-            v.register(Falsifier(
-                name="nist_pqc_standards",
-                assumption=_key("multiple_pqc_families"),
-                fn=lambda: (
-                    families.value is not None
-                    and _verify_nist_pqc_standards(families.value)
-                ),
-                description="Verifica existência de >= 3 famílias de assinaturas PQC NIST",
-            ))
-        if "signature_size_overhead" in assumptions_by_name:
-            v.register(Falsifier(
-                name="signature_size_measurement",
-                assumption=_key("signature_size_overhead"),
-                fn=_verify_pqc_signature_size_overhead,
-                description="Verifica overhead de tamanho 10–125× das assinaturas PQC face a ECDSA",
-            ))
-        # block_space_impact (block_space_simulation) e user_choice_framework não têm
-        # falsificador local executável -> permanecem CONJECTURE.
+        # multiple_pqc_families, signature_size_overhead, block_space_impact e
+        # user_choice_framework exigem medição/verificação externa -> permanecem CONJECTURE.
+        pass
 
     return v
 
