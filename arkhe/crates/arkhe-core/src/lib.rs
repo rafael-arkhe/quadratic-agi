@@ -45,7 +45,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arkhe_wormgraph::{
-    current_unix_timestamp, spawn_ephemeral_isolated_client, EvidentialLogClient,
+    current_unix_timestamp, spawn_ephemeral_isolated_client, AnchorPolicy, EvidentialLogClient,
     FailClosedErrorClient,
 };
 
@@ -62,7 +62,16 @@ impl<P: Policy> ArkheKernel<P> {
         limits: AutonomyLimits<P>,
         capabilities: CapabilityNamespace,
     ) -> Self {
-        let evidential_client = spawn_ephemeral_isolated_client()
+        Self::with_anchor_policy(gate, limits, capabilities, AnchorPolicy::default())
+    }
+
+    pub fn with_anchor_policy(
+        gate: FailClosedGate,
+        limits: AutonomyLimits<P>,
+        capabilities: CapabilityNamespace,
+        anchor_policy: AnchorPolicy,
+    ) -> Self {
+        let evidential_client = spawn_ephemeral_isolated_client(anchor_policy)
             .unwrap_or_else(|e| Arc::new(FailClosedErrorClient::new(e.to_string())));
         Self::with_evidential_client(gate, limits, capabilities, evidential_client)
     }

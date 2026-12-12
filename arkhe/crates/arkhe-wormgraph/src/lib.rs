@@ -17,12 +17,15 @@ pub use arkhe_mmr::{
 };
 pub use daemon::{
     current_unix_timestamp, spawn_ephemeral_isolated_client, spawn_isolated_daemon,
-    verify_records_against_anchor, EvidentialError, EvidentialLogClient, EvidentialReceipt,
-    EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient, FileCheckpointAnchor,
-    IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, SignedCheckpoint,
-    UnixEvidentialClient, GENESIS_HASH,
+    verify_records_against_anchor, AnchorPolicy, EvidentialError, EvidentialLogClient,
+    EvidentialReceipt, EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient,
+    FileCheckpointAnchor, IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor,
+    SignedCheckpoint, UnixEvidentialClient, CHECKPOINT_DOMAIN_V3, GENESIS_HASH,
+    LEGACY_CHECKPOINT_DOMAIN_V2,
 };
-pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
+pub use mmr::{
+    verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN, LEGACY_MMR_PROFILE_V1,
+};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {

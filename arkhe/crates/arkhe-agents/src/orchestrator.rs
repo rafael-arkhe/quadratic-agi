@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arkhe_wormgraph::{
-    spawn_ephemeral_isolated_client, EvidentialError, EvidentialLogClient, FailClosedErrorClient,
+    spawn_ephemeral_isolated_client, AnchorPolicy, EvidentialError, EvidentialLogClient,
+    FailClosedErrorClient,
 };
 
 use crate::agent::{AgentContext, AgentVerdict, InvariantAgent, Tool};
@@ -57,7 +58,16 @@ impl AgentOrchestrator {
         compositions: Vec<CompositeAgent>,
         budget: Budget,
     ) -> Self {
-        let evidential_client = spawn_ephemeral_isolated_client()
+        Self::with_anchor_policy(agents, compositions, budget, AnchorPolicy::default())
+    }
+
+    pub fn with_anchor_policy(
+        agents: Vec<Box<dyn InvariantAgent>>,
+        compositions: Vec<CompositeAgent>,
+        budget: Budget,
+        anchor_policy: AnchorPolicy,
+    ) -> Self {
+        let evidential_client = spawn_ephemeral_isolated_client(anchor_policy)
             .unwrap_or_else(|e| Arc::new(FailClosedErrorClient::new(e.to_string())));
         Self::with_evidential_client(agents, compositions, budget, evidential_client)
     }

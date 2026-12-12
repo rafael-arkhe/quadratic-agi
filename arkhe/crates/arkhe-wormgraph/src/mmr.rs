@@ -16,6 +16,9 @@ pub use arkhe_mmr::{
 
 pub const BLAKE3_LEN: usize = 32;
 
+/// Identificador de perfil legado anterior à migração para `AKG-MMR-v2`.
+pub const LEGACY_MMR_PROFILE_V1: &str = "arkhe-mmr/root/v1";
+
 /// Alias tipado para provas de consistência `AKG-MMR-v2`.
 pub type MmrConsistencyProof = ConsistencyProof;
 
@@ -28,11 +31,25 @@ pub fn record_leaf_digest(leaf_bytes: &[u8]) -> [u8; BLAKE3_LEN] {
     *blake3::hash(leaf_bytes).as_bytes()
 }
 
-/// Acumulador append-only `AKG-MMR-v2` apoiado no crate canônico [`arkhe_mmr::Mmr`].
+/// Bagging legado `arkhe-mmr/root/v1` (`BLAKE3("arkhe-mmr/root/v1" || leaf_count_be || peaks...)`),
+/// preservado exclusivamente como fallback depreciado para auditoria de checkpoints legados `v2-pqc`.
+#[deprecated(
+    note = "Legacy arkhe-mmr/root/v1 bagging is retained only as a fallback for verifying existing v2-pqc archives"
+)]
+pub fn legacy_v1_bag_peaks(leaf_count: u64, peaks: &[[u8; BLAKE3_LEN]]) -> [u8; BLAKE3_LEN] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LEGACY_MMR_PROFILE_V1.as_bytes());
+    hasher.update(&leaf_count.to_be_bytes());
+    for peak in peaks {
+        hasher.update(peak);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Acumulador append-only `AKG-MMR-v2` apoiado integralmente no crate canônico [`arkhe_mmr::Mmr`].
 #[derive(Debug, Clone, Default)]
 pub struct Blake3Mmr {
     inner: Mmr,
-    leaves: Vec<[u8; BLAKE3_LEN]>,
 }
 
 impl Blake3Mmr {
@@ -57,17 +74,14 @@ impl Blake3Mmr {
 
     /// Insere diretamente uma folha de 32 bytes no MMR `AKG-MMR-v2`.
     pub fn push_leaf(&mut self, leaf: [u8; BLAKE3_LEN]) -> u64 {
-        self.leaves.push(leaf);
         self.inner.append(leaf)
     }
 
-    /// Retorna os picos das montanhas (esquerda para a direita) no tamanho `size`.
+    /// Retorna os picos das montanhas (esquerda para a direita) no tamanho `size` em tempo O(log N).
     pub fn peaks_at(&self, size: u64) -> Vec<[u8; BLAKE3_LEN]> {
-        if size == self.len() {
-            return self.inner.peaks();
-        }
-        let prefix = Mmr::from_leaves(&self.leaves[..size as usize]);
-        prefix.peaks()
+        self.inner
+            .peaks_at(size)
+            .expect("peaks_at size must not exceed MMR length")
     }
 
     /// Retorna a raiz `AKG-MMR-v2` atual.
@@ -75,13 +89,11 @@ impl Blake3Mmr {
         self.inner.root()
     }
 
-    /// Retorna a raiz `AKG-MMR-v2` para o prefixo de tamanho `size`.
+    /// Retorna a raiz `AKG-MMR-v2` para o prefixo de tamanho `size` em tempo O(log N).
     pub fn root_at(&self, size: u64) -> [u8; BLAKE3_LEN] {
-        if size == self.len() {
-            return self.inner.root();
-        }
-        let prefix = Mmr::from_leaves(&self.leaves[..size as usize]);
-        prefix.root()
+        self.inner
+            .root_at(size)
+            .expect("root_at size must not exceed MMR length")
     }
 
     /// Gera uma prova de inclusão `AKG-MMR-v2` O(log N) para `leaf_index`.
@@ -93,25 +105,14 @@ impl Blake3Mmr {
         self.inner.generate_proof(idx)
     }
 
-    /// Gera uma prova de consistência M-para-N `AKG-MMR-v2` entre `first_size` e `second_size`.
+    /// Gera uma prova de consistência M-para-N `AKG-MMR-v2` entre `first_size` e `second_size` em tempo O(log N).
     pub fn consistency_proof(
         &self,
         first_size: u64,
         second_size: u64,
     ) -> Result<ConsistencyProof, MmrError> {
-        if first_size > second_size || second_size > self.len() {
-            return Err(MmrError::InvalidConsistencyRange {
-                old_size: first_size,
-                new_size: second_size,
-            });
-        }
-        let old_size = usize::try_from(first_size).map_err(|_| MmrError::IntegerOverflow)?;
-        if second_size == self.len() {
-            return self.inner.generate_consistency_proof(old_size);
-        }
-        let end = usize::try_from(second_size).map_err(|_| MmrError::IntegerOverflow)?;
-        let prefix = Mmr::from_leaves(&self.leaves[..end]);
-        prefix.generate_consistency_proof(old_size)
+        self.inner
+            .generate_consistency_proof_between(first_size, second_size)
     }
 }
 

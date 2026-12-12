@@ -380,6 +380,76 @@ impl Mmr {
         bag_peaks(self.leaf_count, &peaks)
     }
 
+    /// Returns the mountain peaks (ordered left-to-right) for the historical prefix of
+    /// size `size` (`0 <= size <= self.leaf_count()`) in O(log N) time without rebuilding
+    /// the tree.
+    pub fn peaks_at(&self, size: u64) -> Result<Vec<[u8; 32]>, MmrError> {
+        if size > self.leaf_count {
+            return Err(MmrError::IndexOutOfBounds {
+                index: size,
+                len: self.leaf_count,
+            });
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        if size == self.leaf_count {
+            return Ok(self.peaks());
+        }
+
+        let prefix_layout = mountain_layout(size);
+        let cur_layout = mountain_layout(self.leaf_count);
+        let all_cur_peaks = self.peaks();
+
+        let mut common = 0usize;
+        while common < prefix_layout.len()
+            && common < cur_layout.len()
+            && prefix_layout[common] == cur_layout[common]
+        {
+            common += 1;
+        }
+
+        let mut peaks = Vec::with_capacity(prefix_layout.len());
+        peaks.extend_from_slice(&all_cur_peaks[..common]);
+
+        if common < prefix_layout.len() {
+            let (qc_leaf_start, _, qc_height) = cur_layout[common];
+            let (qc_node_offset, _) = self.mountains[common];
+            for &(p_start, _, p_height) in &prefix_layout[common..] {
+                let local_start = p_start - qc_leaf_start;
+                peaks.push(self.subtree_root(qc_node_offset, qc_height, local_start, p_height));
+            }
+        }
+
+        Ok(peaks)
+    }
+
+    /// Computes the bagged `AKG-MMR-v2` root hash for the historical prefix of size `size`
+    /// (`0 <= size <= self.leaf_count()`) in O(log N) time.
+    pub fn root_at(&self, size: u64) -> Result<[u8; 32], MmrError> {
+        let peaks = self.peaks_at(size)?;
+        Ok(bag_peaks(size, &peaks))
+    }
+
+    /// Returns the root hash of a complete subtree at global leaf offset `leaf_start`
+    /// and height `sub_height`, locating its enclosing mountain in `self.mountains`.
+    fn subtree_root_global(&self, leaf_start: u64, sub_height: u32) -> [u8; 32] {
+        let mut m_leaf_start = 0u64;
+        for &(m_node_offset, m_height) in &self.mountains {
+            let m_leaves = 1u64 << m_height;
+            if leaf_start >= m_leaf_start && leaf_start - m_leaf_start < m_leaves {
+                return self.subtree_root(
+                    m_node_offset,
+                    m_height,
+                    leaf_start - m_leaf_start,
+                    sub_height,
+                );
+            }
+            m_leaf_start += m_leaves;
+        }
+        unreachable!("subtree_root_global called with leaf_start beyond self.leaf_count")
+    }
+
     /// Returns the root hash of a complete subtree at `(local_start, sub_height)`
     /// inside the post-order mountain `(mountain_offset, mountain_height)`.
     fn subtree_root(
@@ -478,26 +548,38 @@ impl Mmr {
         &self,
         old_size: usize,
     ) -> Result<ConsistencyProof, MmrError> {
-        let old_size = old_size as u64;
-        let new_size = self.leaf_count;
-        if old_size > new_size {
-            return Err(MmrError::InvalidConsistencyRange { old_size, new_size });
+        self.generate_consistency_proof_between(old_size as u64, self.leaf_count)
+    }
+
+    /// Generates an O(log N) `AKG-MMR-v2` append-only consistency proof between arbitrary
+    /// historical prefix sizes `first_size` (`M`) and `second_size` (`N`), with
+    /// `0 <= M <= N <= self.leaf_count()`.
+    pub fn generate_consistency_proof_between(
+        &self,
+        first_size: u64,
+        second_size: u64,
+    ) -> Result<ConsistencyProof, MmrError> {
+        if first_size > second_size || second_size > self.leaf_count {
+            return Err(MmrError::InvalidConsistencyRange {
+                old_size: first_size,
+                new_size: second_size,
+            });
         }
 
-        if old_size == 0 || old_size == new_size {
+        if first_size == 0 || first_size == second_size {
             return Ok(ConsistencyProof {
                 profile: PROFILE_ID.to_string(),
-                old_size,
-                new_size,
+                old_size: first_size,
+                new_size: second_size,
                 old_peaks: Vec::new(),
                 right_siblings: Vec::new(),
                 new_peaks: Vec::new(),
             });
         }
 
-        let old_layout = mountain_layout(old_size);
-        let new_layout = mountain_layout(new_size);
-        let all_new_peaks = self.peaks();
+        let old_layout = mountain_layout(first_size);
+        let new_layout = mountain_layout(second_size);
+        let all_new_peaks = self.peaks_at(second_size)?;
 
         // Count leading mountains that are identical in both M and N.
         let mut common = 0usize;
@@ -520,11 +602,9 @@ impl Mmr {
         } else {
             // All remaining mountains of M lie inside the single mountain `new_layout[common]`.
             let (qc_leaf_start, _, qc_height) = new_layout[common];
-            let (qc_node_offset, _) = self.mountains[common];
 
             for &(p_start, _, p_height) in &old_layout[common..] {
-                let local_start = p_start - qc_leaf_start;
-                old_peaks.push(self.subtree_root(qc_node_offset, qc_height, local_start, p_height));
+                old_peaks.push(self.subtree_root_global(p_start, p_height));
             }
 
             // Walk up from the rightmost old peak inside Q_c to height `qc_height`,
@@ -534,12 +614,7 @@ impl Mmr {
             let mut h = last_height;
 
             // The rightmost old peak is always a left child inside Q_c; collect its right sibling.
-            right_siblings.push(self.subtree_root(
-                qc_node_offset,
-                qc_height,
-                cur_start + last_size,
-                h,
-            ));
+            right_siblings.push(self.subtree_root_global(qc_leaf_start + cur_start + last_size, h));
             h += 1;
 
             while h < qc_height {
@@ -549,7 +624,7 @@ impl Mmr {
                 } else {
                     // Current subtree is a left child; include its right sibling.
                     let sib_start = cur_start + (1u64 << h);
-                    right_siblings.push(self.subtree_root(qc_node_offset, qc_height, sib_start, h));
+                    right_siblings.push(self.subtree_root_global(qc_leaf_start + sib_start, h));
                 }
                 h += 1;
             }
@@ -559,8 +634,8 @@ impl Mmr {
 
         Ok(ConsistencyProof {
             profile: PROFILE_ID.to_string(),
-            old_size,
-            new_size,
+            old_size: first_size,
+            new_size: second_size,
             old_peaks,
             right_siblings,
             new_peaks,
@@ -1350,6 +1425,110 @@ mod tests {
                     .collect(),
             };
             let _ = verify_consistency_proof_checked(&leaf, &root, &cproof);
+        }
+    }
+
+    #[test]
+    fn historical_peaks_at_root_at_and_consistency_between_exhaustive() {
+        let leaves = make_seq_leaves(33);
+        let mut snapshots_peaks = Vec::with_capacity(34);
+        let mut snapshots_roots = Vec::with_capacity(34);
+        let mut mmr = Mmr::new();
+        snapshots_peaks.push(mmr.peaks());
+        snapshots_roots.push(mmr.root());
+
+        for leaf in &leaves {
+            mmr.append(*leaf);
+            snapshots_peaks.push(mmr.peaks());
+            snapshots_roots.push(mmr.root());
+        }
+
+        // Verify peaks_at and root_at for every historical prefix 0..=33
+        for size in 0..=33u64 {
+            assert_eq!(
+                mmr.peaks_at(size).unwrap(),
+                snapshots_peaks[size as usize],
+                "peaks_at mismatch at size={size}"
+            );
+            assert_eq!(
+                mmr.root_at(size).unwrap(),
+                snapshots_roots[size as usize],
+                "root_at mismatch at size={size}"
+            );
+        }
+
+        // Verify out-of-bounds rejection
+        assert_eq!(
+            mmr.peaks_at(34),
+            Err(MmrError::IndexOutOfBounds { index: 34, len: 33 })
+        );
+        assert_eq!(
+            mmr.root_at(34),
+            Err(MmrError::IndexOutOfBounds { index: 34, len: 33 })
+        );
+        assert_eq!(
+            mmr.generate_consistency_proof_between(10, 5),
+            Err(MmrError::InvalidConsistencyRange {
+                old_size: 10,
+                new_size: 5
+            })
+        );
+        assert_eq!(
+            mmr.generate_consistency_proof_between(5, 34),
+            Err(MmrError::InvalidConsistencyRange {
+                old_size: 5,
+                new_size: 34
+            })
+        );
+
+        // Verify golden vectors via root_at on the full 33-leaf tree
+        let golden_roots: &[(u64, &str)] = &[
+            (
+                0,
+                "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            ),
+            (
+                1,
+                "60499eb380feaca0c5b5385982e20abe3b4b3ef7ff5037dfad344b5f8a802c7b",
+            ),
+            (
+                3,
+                "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
+            ),
+            (
+                4,
+                "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+            ),
+            (
+                5,
+                "0fe4f06ecbc8bde7d1b8ce50c19575f050d1d69110f1112a3109e7fccc86582f",
+            ),
+            (
+                7,
+                "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+            ),
+        ];
+        for &(size, expected_hex) in golden_roots {
+            assert_eq!(hex::encode(mmr.root_at(size).unwrap()), expected_hex);
+        }
+
+        // Verify generate_consistency_proof_between for every (first_size, second_size) pair
+        for second_size in 0..=33u64 {
+            let new_root = snapshots_roots[second_size as usize];
+            for first_size in 0..=second_size {
+                let old_root = snapshots_roots[first_size as usize];
+                let proof = mmr
+                    .generate_consistency_proof_between(first_size, second_size)
+                    .unwrap();
+                assert_eq!(proof.profile, PROFILE_ID);
+                assert_eq!(proof.old_size, first_size);
+                assert_eq!(proof.new_size, second_size);
+                assert_eq!(
+                    verify_consistency_proof_checked(&old_root, &new_root, &proof),
+                    Ok(()),
+                    "consistency_between failed for ({first_size}, {second_size})"
+                );
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arkhe_wormgraph::{
-    current_unix_timestamp, spawn_ephemeral_isolated_client, EvidentialLogClient,
+    current_unix_timestamp, spawn_ephemeral_isolated_client, AnchorPolicy, EvidentialLogClient,
     FailClosedErrorClient,
 };
 
@@ -117,7 +117,11 @@ pub struct Executor<E: Effect> {
 
 impl<E: Effect> Executor<E> {
     pub fn new(effect: E) -> Self {
-        let evidential_client = spawn_ephemeral_isolated_client()
+        Self::with_anchor_policy(effect, AnchorPolicy::default())
+    }
+
+    pub fn with_anchor_policy(effect: E, anchor_policy: AnchorPolicy) -> Self {
+        let evidential_client = spawn_ephemeral_isolated_client(anchor_policy)
             .unwrap_or_else(|e| Arc::new(FailClosedErrorClient::new(e.to_string())));
         Self::with_evidential_client(effect, evidential_client)
     }
