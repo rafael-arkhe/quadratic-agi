@@ -79,7 +79,7 @@ pub fn contains_key(key: &str) -> bool {
     generated::lookup(Locale::PtBr, key).is_some()
 }
 
-pub fn t_for<'a>(locale: Locale, key: &'a str) -> &'a str {
+pub fn t_for(locale: Locale, key: &str) -> &str {
     generated::lookup(locale, key)
         .or_else(|| generated::lookup(Locale::PtBr, key))
         .unwrap_or(key)
