@@ -76,12 +76,14 @@ impl TeeEvidentialService {
         let floor = records.last().map(|r| r.timestamp).unwrap_or(0);
         let clock = MonotonicEnclaveClock::with_floor(floor);
 
+        let latest_checkpoint = quorum.latest_checkpoint();
+
         Ok(Self {
             state: Mutex::new(ServiceState {
                 wal_path,
                 records,
                 mmr,
-                latest_checkpoint: None,
+                latest_checkpoint,
             }),
             clock,
             signer,
