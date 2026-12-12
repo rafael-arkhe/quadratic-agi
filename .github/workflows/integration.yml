@@ -21,6 +21,10 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
+
+permissions:
+  contents: read
+
 jobs:
   cross:
     runs-on: ubuntu-latest
