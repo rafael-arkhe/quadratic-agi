@@ -75,25 +75,16 @@ pub const fn applicable_invariants(operation: &Operation) -> &'static [ArkheInva
     }
 }
 
-/// Verificador determinístico padrão do kernel que cobre os invariantes de fronteira
-/// epistêmica, confinamento e proibição de expansão autônoma (`Operation::Replicate`).
+/// Verificador determinístico padrão do kernel que cobre apenas os invariantes
+/// efetivamente verificados de forma determinística no runtime (`INV-ARKHE-01`,
+/// `INV-ARKHE-02`, `INV-ARKHE-03` e `INV-ARKHE-16`).
 pub struct KernelInvariantVerifier;
 
 impl KernelInvariantVerifier {
-    pub const COVERED: [ArkheInvariant; 14] = [
+    pub const COVERED: [ArkheInvariant; 4] = [
         ArkheInvariant::InvArkhe01,
         ArkheInvariant::InvArkhe02,
         ArkheInvariant::InvArkhe03,
-        ArkheInvariant::InvArkhe04,
-        ArkheInvariant::InvArkhe05,
-        ArkheInvariant::InvArkhe06,
-        ArkheInvariant::InvArkhe07,
-        ArkheInvariant::InvArkhe08,
-        ArkheInvariant::InvArkhe09,
-        ArkheInvariant::InvArkhe10,
-        ArkheInvariant::InvArkhe11,
-        ArkheInvariant::InvArkhe12,
-        ArkheInvariant::InvArkhe13,
         ArkheInvariant::InvArkhe16,
     ];
 }
@@ -380,18 +371,41 @@ mod tests {
     }
 
     #[test]
-    fn kernel_verifiers_block_replicate_and_allow_write() {
+    fn kernel_verifiers_allow_non_consequential_and_deny_uncovered_consequential_ops() {
         let mut gate = FailClosedGate::new();
         gate.register(Box::new(KernelInvariantVerifier));
         gate.register(Box::new(AntiExpansionVerifier));
 
         assert_eq!(
-            gate.evaluate_strict(&Action::new(Operation::WriteFile)),
+            KernelInvariantVerifier::COVERED,
+            [
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+                ArkheInvariant::InvArkhe16,
+            ]
+        );
+
+        assert_eq!(
+            gate.evaluate_strict(&Action::new(Operation::Test)),
             Verdict::Allowed
         );
-        assert!(matches!(
-            gate.evaluate_strict(&Action::new(Operation::Replicate)),
-            Verdict::Denied { .. }
-        ));
+        assert_eq!(
+            gate.evaluate_strict(&Action::new(Operation::ReadFile)),
+            Verdict::Allowed
+        );
+
+        for op in [
+            Operation::WriteFile,
+            Operation::NetworkCall,
+            Operation::ModelUpdate,
+            Operation::Replicate,
+        ] {
+            assert!(matches!(
+                gate.evaluate_strict(&Action::new(op)),
+                Verdict::Denied { ref reason }
+                    if reason.contains("missing verifiers for required invariants")
+            ));
+        }
     }
 }

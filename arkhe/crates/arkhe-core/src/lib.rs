@@ -27,7 +27,7 @@ pub use enforcement::{
     applicable_invariants, AntiExpansionVerifier, FailClosedGate, KernelInvariantVerifier, Verdict,
     Verifier,
 };
-pub use executor::{AuthorizedAction, Effect, Executor};
+pub use executor::{AuthorizedAction, Effect, Executor, GovernanceApprovalHook};
 pub use registry::{
     ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
 };
@@ -88,7 +88,7 @@ impl<P: Policy> ArkheKernel<P> {
                 reason: "autonomy limit exceeded".into(),
             })
         } else {
-            match self.gate.evaluate(action) {
+            match self.gate.evaluate_strict(action) {
                 Verdict::Allowed => Ok(AuthorizedAction {
                     action: action.clone(),
                     capabilities: self.capabilities.clone(),
@@ -272,6 +272,19 @@ mod tests {
         ));
     }
 
+    struct FullCoverageAllowed;
+    impl Verifier for FullCoverageAllowed {
+        fn name(&self) -> &str {
+            "full-coverage-allowed"
+        }
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &ArkheInvariant::ALL
+        }
+        fn verify(&self, _: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
+        }
+    }
+
     #[test]
     fn kernel_authorizes_consequential_when_explicitly_enabled_and_executes() {
         let mut caps = CapabilityNamespace::new();
@@ -280,7 +293,9 @@ mod tests {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
-        let kernel = ArkheKernel::new(allowing_gate(), limits, caps);
+        let mut gate = FailClosedGate::new();
+        gate.register(Box::new(FullCoverageAllowed));
+        let kernel = ArkheKernel::new(gate, limits, caps);
 
         let auth = kernel
             .authorize(&Action::new(Operation::WriteFile))
@@ -291,5 +306,37 @@ mod tests {
         };
         let executor = Executor::new(effect);
         assert!(executor.run(auth, &Capability("write".into())).is_ok());
+    }
+
+    #[test]
+    fn kernel_strict_gate_denies_consequential_ops_with_only_default_verifiers() {
+        let mut gate = FailClosedGate::new();
+        gate.register(Box::new(KernelInvariantVerifier));
+        gate.register(Box::new(AntiExpansionVerifier));
+        let limits = AutonomyLimits {
+            policy: DefaultPolicy,
+            allow_consequential: true,
+        };
+        let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
+
+        assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
+        assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());
+
+        for op in [
+            Operation::WriteFile,
+            Operation::NetworkCall,
+            Operation::ModelUpdate,
+            Operation::Replicate,
+        ] {
+            let verdict = kernel.authorize(&Action::new(op));
+            assert!(
+                matches!(
+                    verdict,
+                    Err(Verdict::Denied { ref reason })
+                        if reason.contains("missing verifiers for required invariants")
+                ),
+                "expected fail-closed denial for missing invariants, got {verdict:?}"
+            );
+        }
     }
 }

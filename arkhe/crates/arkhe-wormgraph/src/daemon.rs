@@ -225,7 +225,8 @@ impl ExternalCheckpointAnchor for MemoryCheckpointAnchor {
                     checkpoint.tree_size, prev.tree_size
                 )));
             }
-            if checkpoint.tree_size == prev.tree_size && checkpoint.mmr_root_hex != prev.mmr_root_hex
+            if checkpoint.tree_size == prev.tree_size
+                && checkpoint.mmr_root_hex != prev.mmr_root_hex
             {
                 return Err(EvidentialError::AnchorMismatch(
                     "equivocation detected".to_string(),
@@ -285,7 +286,8 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
                     checkpoint.tree_size, prev.tree_size
                 )));
             }
-            if checkpoint.tree_size == prev.tree_size && checkpoint.mmr_root_hex != prev.mmr_root_hex
+            if checkpoint.tree_size == prev.tree_size
+                && checkpoint.mmr_root_hex != prev.mmr_root_hex
             {
                 return Err(EvidentialError::AnchorMismatch(
                     "equivocation detected".to_string(),
@@ -300,7 +302,8 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
         let line = serde_json::to_string(checkpoint)
             .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
         writeln!(file, "{line}").map_err(|e| EvidentialError::Io(e.to_string()))?;
-        file.sync_all().map_err(|e| EvidentialError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| EvidentialError::Io(e.to_string()))?;
         Ok(())
     }
 
@@ -310,9 +313,13 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
     }
 }
 
+#[allow(clippy::len_without_is_empty)]
 pub trait EvidentialLogClient: Send + Sync {
-    fn append(&self, payload: Vec<u8>, timestamp: u64)
-        -> Result<EvidentialReceipt, EvidentialError>;
+    fn append(
+        &self,
+        payload: Vec<u8>,
+        timestamp: u64,
+    ) -> Result<EvidentialReceipt, EvidentialError>;
     fn len(&self) -> Result<usize, EvidentialError>;
     fn all_records(&self) -> Result<Vec<EvidentialRecord>, EvidentialError>;
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError>;
@@ -465,7 +472,7 @@ impl IsolatedEvidentialDaemon {
                     signature_hex: hex::encode(sig),
                 };
 
-                let should_anchor = tree_size % state.anchor_every == 0;
+                let should_anchor = tree_size.is_multiple_of(state.anchor_every);
                 state.latest_checkpoint = Some(checkpoint.clone());
                 drop(state);
 
@@ -576,8 +583,7 @@ impl UnixEvidentialClient {
                 "daemon closed connection".to_string(),
             ));
         }
-        serde_json::from_str(line.trim())
-            .map_err(|e| EvidentialError::Serialization(e.to_string()))
+        serde_json::from_str(line.trim()).map_err(|e| EvidentialError::Serialization(e.to_string()))
     }
 }
 
@@ -672,7 +678,11 @@ pub fn spawn_isolated_daemon(
     anchor: Arc<dyn ExternalCheckpointAnchor>,
     anchor_every: u64,
 ) -> Result<IsolatedDaemonHandle, EvidentialError> {
-    let daemon = Arc::new(IsolatedEvidentialDaemon::open(wal_path, anchor, anchor_every)?);
+    let daemon = Arc::new(IsolatedEvidentialDaemon::open(
+        wal_path,
+        anchor,
+        anchor_every,
+    )?);
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
     }
@@ -732,7 +742,8 @@ pub fn spawn_ephemeral_isolated_client() -> Result<Arc<dyn EvidentialLogClient>,
     let wal_path = dir.path().join("evidential.wal.jsonl");
     let anchor_path = dir.path().join("anchor.jsonl");
     let socket_path = dir.path().join("evidential.sock");
-    let anchor: Arc<dyn ExternalCheckpointAnchor> = Arc::new(FileCheckpointAnchor::new(anchor_path));
+    let anchor: Arc<dyn ExternalCheckpointAnchor> =
+        Arc::new(FileCheckpointAnchor::new(anchor_path));
     let mut handle = spawn_isolated_daemon(wal_path, socket_path, anchor, 1)?;
     handle._temp_dir = Some(dir);
     let inner = handle.client();

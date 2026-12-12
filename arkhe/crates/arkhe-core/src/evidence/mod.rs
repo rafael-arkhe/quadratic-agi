@@ -457,25 +457,55 @@ pub fn canonicalize_rfc0002_object(
     Ok((cbor_bytes, digest, sig_msg))
 }
 
-/// Evaluates an RFC-0002 Appendix B.1 conformance case (C01..C21) deterministically from its JSON spec.
+fn parse_trusted_keys(case_input: &serde_json::Value) -> Result<Vec<Vec<u8>>, EvidenceError> {
+    let Some(val) = case_input.get("trusted_keys") else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = val.as_array() else {
+        return Err(EvidenceError::InvalidFieldType("trusted_keys"));
+    };
+    let mut keys = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(hex_str) = entry.as_str() else {
+            return Err(EvidenceError::InvalidFieldType("trusted_keys"));
+        };
+        let decoded = hex::decode(hex_str)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        keys.push(decoded);
+    }
+    Ok(keys)
+}
+
+/// Evaluates an RFC-0002 Appendix B.1 conformance case (C01..C21) deterministically from its JSON spec,
+/// reading explicit `trusted_keys` (hex-encoded Ed25519 public keys) from `case_input["trusted_keys"]`.
 pub fn evaluate_rfc0002_conformance(
     case_input: &serde_json::Value,
 ) -> Result<String, EvidenceError> {
-    // 1. Optional cryptographic signature verification on primary VerificationRecord
+    let trusted_keys = parse_trusted_keys(case_input)?;
+    evaluate_rfc0002_conformance_with_trusted_keys(case_input, &trusted_keys)
+}
+
+/// Evaluates an RFC-0002 Appendix B.1 conformance case (C01..C21) deterministically using an explicit
+/// `trusted_keys` trust root (fail-closed: empty or unknown keys are rejected).
+pub fn evaluate_rfc0002_conformance_with_trusted_keys(
+    case_input: &serde_json::Value,
+    trusted_keys: &[Vec<u8>],
+) -> Result<String, EvidenceError> {
+    // 1. Verificação criptográfica obrigatória (fail-closed) no VerificationRecord primário
     if let Some(vr) = case_input.get("verification_record") {
         let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", vr)?;
-        if let (Some(sig_hex), Some(pk_hex)) = (
+        let (Some(sig_hex), Some(pk_hex)) = (
             vr.get("signature_hex").and_then(|v| v.as_str()),
             vr.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
-        ) {
-            let sig = hex::decode(sig_hex)
-                .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-            let pk = hex::decode(pk_hex)
-                .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-            let trusted = vec![pk.clone()];
-            if !verify_ed25519(&pk, &sig_msg, &sig, Some(&trusted)) {
-                return Ok("SIGNATURE_INVALID".into());
-            }
+        ) else {
+            return Ok("SIGNATURE_INVALID".into());
+        };
+        let sig = hex::decode(sig_hex)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        let pk =
+            hex::decode(pk_hex).map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        if !verify_ed25519(&pk, &sig_msg, &sig, Some(trusted_keys)) {
+            return Ok("SIGNATURE_INVALID".into());
         }
 
         // C03: intent_digest mismatch against target intent
@@ -564,7 +594,7 @@ pub fn evaluate_rfc0002_conformance(
         let mut has_valid_certified = false;
         let mut has_valid_falsified = false;
         for item in items {
-            // Verify signature if present; invalid signature evidence is discarded (C21)
+            // Verifica assinatura contra trusted_keys explícitas; evidência sem assinatura ou inválida é descartada (C21)
             let sig_valid = if let (Some(sig_hex), Some(pk_hex)) = (
                 item.get("signature_hex").and_then(|v| v.as_str()),
                 item.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
@@ -572,12 +602,11 @@ pub fn evaluate_rfc0002_conformance(
                 let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", item)?;
                 let sig = hex::decode(sig_hex).unwrap_or_default();
                 let pk = hex::decode(pk_hex).unwrap_or_default();
-                let trusted = vec![pk.clone()];
-                verify_ed25519(&pk, &sig_msg, &sig, Some(&trusted))
+                verify_ed25519(&pk, &sig_msg, &sig, Some(trusted_keys))
             } else {
                 item.get("signature_valid")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
+                    .unwrap_or(false)
             };
             if !sig_valid {
                 continue;
@@ -763,20 +792,30 @@ mod tests {
 
         // Sufficiency is contextual: the same verification record is sufficient under a matching
         // environment and insufficient when evaluated under a different required environment.
-        let base_record = serde_json::json!({
+        let (pk, sk) = generate_ed25519_keypair();
+        let mut base_record = serde_json::json!({
             "intent_digest": "intent-1",
             "verifier_principal": "verifier-a",
             "environment": "linux-x86_64",
             "issued_at": 1000
         });
+        let (_, _, sig_msg) =
+            canonicalize_rfc0002_object("VerificationRecord", &base_record).unwrap();
+        let sig = sign_ed25519(&sk, &sig_msg).unwrap();
+        base_record["verifier_pubkey_hex"] = serde_json::json!(hex::encode(pk));
+        base_record["signature_hex"] = serde_json::json!(hex::encode(sig));
+
+        let trusted_hex = hex::encode(pk);
         let sufficient_ctx = serde_json::json!({
             "verification_record": base_record,
+            "trusted_keys": [trusted_hex],
             "required_environment": "linux-x86_64",
             "freshness_min_issued_at": 900,
             "expect_sufficiency_check": true
         });
         let insufficient_ctx = serde_json::json!({
             "verification_record": base_record,
+            "trusted_keys": [trusted_hex],
             "required_environment": "linux-aarch64",
             "freshness_min_issued_at": 900,
             "expect_sufficiency_check": true
@@ -789,6 +828,82 @@ mod tests {
         assert_eq!(
             evaluate_rfc0002_conformance(&insufficient_ctx).unwrap(),
             "RECORD_INSUFFICIENT"
+        );
+    }
+
+    #[test]
+    fn rfc0002_rejects_untrusted_self_signed_keys_and_unsigned_records() {
+        let (trusted_pk, _trusted_sk) = generate_ed25519_keypair();
+        let (untrusted_pk, untrusted_sk) = generate_ed25519_keypair();
+
+        let unsigned_record = serde_json::json!({
+            "intent_digest": "intent-1",
+            "verifier_principal": "verifier-a",
+            "result": "CERTIFIED",
+            "environment": "linux-x86_64",
+            "issued_at": 1000
+        });
+
+        // 1. Primary record without signature -> SIGNATURE_INVALID
+        let missing_sig_case = serde_json::json!({
+            "verification_record": unsigned_record,
+            "trusted_keys": [hex::encode(trusted_pk)]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&missing_sig_case).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 2. Self-signed primary record with key absent from trusted_keys -> SIGNATURE_INVALID
+        let (_, _, sig_msg) =
+            canonicalize_rfc0002_object("VerificationRecord", &unsigned_record).unwrap();
+        let untrusted_sig = sign_ed25519(&untrusted_sk, &sig_msg).unwrap();
+        let mut self_signed_record = unsigned_record.clone();
+        self_signed_record["verifier_pubkey_hex"] = serde_json::json!(hex::encode(untrusted_pk));
+        self_signed_record["signature_hex"] = serde_json::json!(hex::encode(untrusted_sig));
+
+        let untrusted_case = serde_json::json!({
+            "verification_record": self_signed_record,
+            "trusted_keys": [hex::encode(trusted_pk)]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_case).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 3. No trusted_keys supplied at all -> SIGNATURE_INVALID
+        let no_trust_root_case = serde_json::json!({
+            "verification_record": self_signed_record
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&no_trust_root_case).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 4. Unsigned item in evidence_items is discarded (defaults to false) -> NEEDS_VERIFICATION
+        let unsigned_items_case = serde_json::json!({
+            "trusted_keys": [hex::encode(trusted_pk)],
+            "evidence_items": [
+                {
+                    "intent_digest": "intent-1",
+                    "verifier_principal": "verifier-a",
+                    "result": "CERTIFIED"
+                }
+            ]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&unsigned_items_case).unwrap(),
+            "NEEDS_VERIFICATION"
+        );
+
+        // 5. Self-signed item with untrusted key in evidence_items is discarded -> NEEDS_VERIFICATION
+        let untrusted_items_case = serde_json::json!({
+            "trusted_keys": [hex::encode(trusted_pk)],
+            "evidence_items": [self_signed_record]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_items_case).unwrap(),
+            "NEEDS_VERIFICATION"
         );
     }
 }

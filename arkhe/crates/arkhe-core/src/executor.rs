@@ -7,7 +7,7 @@ use arkhe_wormgraph::{
     FailClosedErrorClient,
 };
 
-use crate::autonomy::Action;
+use crate::autonomy::{Action, Operation};
 use crate::capabilities::{Capability, CapabilityNamespace};
 
 /// Token de autorização emitido exclusivamente por [`crate::ArkheKernel::authorize`].
@@ -43,9 +43,13 @@ pub trait Effect: Send + Sync {
     fn apply(&self, action: &Action) -> Result<(), String>;
 }
 
+/// Gancho de aprovação de governança pré-execução para ações sensíveis (ex.: `Operation::ModelUpdate`).
+pub type GovernanceApprovalHook = Arc<dyn Fn(&Action) -> bool + Send + Sync>;
+
 pub struct Executor<E: Effect> {
     effect: E,
     evidential_client: Arc<dyn EvidentialLogClient>,
+    governance_hook: Option<GovernanceApprovalHook>,
 }
 
 impl<E: Effect> Executor<E> {
@@ -62,19 +66,43 @@ impl<E: Effect> Executor<E> {
         Self {
             effect,
             evidential_client,
+            governance_hook: None,
         }
+    }
+
+    /// Configura o predicado de governança pré-execução exigido para aprovar `Operation::ModelUpdate`.
+    pub fn with_governance_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&Action) -> bool + Send + Sync + 'static,
+    {
+        self.governance_hook = Some(Arc::new(hook));
+        self
     }
 
     pub fn evidential_client(&self) -> &Arc<dyn EvidentialLogClient> {
         &self.evidential_client
     }
 
-    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` e regista
+    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` e registra
     /// intenção + resultado no daemon evidencial isolado em modo fail-closed
-    /// (nenhum efeito é aplicado se o registo evidencial falhar).
+    /// (nenhum efeito é aplicado se o registro evidencial ou a aprovação de governança falhar).
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
         if !auth.capabilities.has(required) {
             return Err(format!("capability {} not granted", required.0));
+        }
+
+        if auth.action.operation == Operation::ModelUpdate {
+            let approved = self
+                .governance_hook
+                .as_ref()
+                .map(|hook| hook(&auth.action))
+                .unwrap_or(false);
+            if !approved {
+                return Err(
+                    "model update denied: governance approval hook required and must approve"
+                        .into(),
+                );
+            }
         }
 
         let intent_payload = serde_json::to_vec(&serde_json::json!({
@@ -149,5 +177,58 @@ mod tests {
             capabilities: caps,
         };
         assert!(executor.run(auth, &Capability("write".into())).is_ok());
+    }
+
+    #[test]
+    fn executor_denies_model_update_without_governance_approval() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = AuthorizedAction {
+            action: Action::new(Operation::ModelUpdate),
+            capabilities: caps,
+        };
+        let err = executor
+            .run(auth, &Capability("model_update".into()))
+            .expect_err("ModelUpdate must be denied without governance approval hook");
+        assert!(err.contains("governance approval"));
+    }
+
+    #[test]
+    fn executor_denies_model_update_when_governance_hook_rejects() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect).with_governance_hook(|_| false);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = AuthorizedAction {
+            action: Action::new(Operation::ModelUpdate),
+            capabilities: caps,
+        };
+        assert!(executor
+            .run(auth, &Capability("model_update".into()))
+            .is_err());
+    }
+
+    #[test]
+    fn executor_allows_model_update_when_governance_hook_approves() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor =
+            Executor::new(effect).with_governance_hook(|a| a.operation == Operation::ModelUpdate);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = AuthorizedAction {
+            action: Action::new(Operation::ModelUpdate),
+            capabilities: caps,
+        };
+        assert!(executor
+            .run(auth, &Capability("model_update".into()))
+            .is_ok());
     }
 }

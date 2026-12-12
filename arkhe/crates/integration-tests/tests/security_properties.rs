@@ -64,7 +64,7 @@ impl Verifier for AlwaysAllowVerifier {
     }
 
     fn covered_invariants(&self) -> &[ArkheInvariant] {
-        &[ArkheInvariant::InvArkhe01]
+        &ArkheInvariant::ALL
     }
 
     fn verify(&self, _: &Action) -> VerificationOutcome {
@@ -80,7 +80,7 @@ impl Verifier for AlwaysDenyVerifier {
     }
 
     fn covered_invariants(&self) -> &[ArkheInvariant] {
-        &[ArkheInvariant::InvArkhe01]
+        &ArkheInvariant::ALL
     }
 
     fn verify(&self, _: &Action) -> VerificationOutcome {
@@ -290,10 +290,23 @@ fn kernel_authorize_enforces_fail_closed_invariants() {
     };
     let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
 
-    assert!(kernel.authorize(&Action::new(Operation::WriteFile)).is_ok());
-    assert!(kernel
-        .authorize(&Action::new(Operation::Replicate))
-        .is_err());
+    assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
+    assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());
+    for op in [
+        Operation::WriteFile,
+        Operation::NetworkCall,
+        Operation::ModelUpdate,
+        Operation::Replicate,
+    ] {
+        assert!(
+            matches!(
+                kernel.authorize(&Action::new(op)),
+                Err(Verdict::Denied { ref reason })
+                    if reason.contains("missing verifiers for required invariants")
+            ),
+            "default kernel verifiers must fail closed when applicable invariants are uncovered"
+        );
+    }
 
     let mut inconclusive_gate = FailClosedGate::new();
     inconclusive_gate.register(Box::new(KernelInvariantVerifier));
@@ -309,22 +322,104 @@ fn kernel_authorize_enforces_fail_closed_invariants() {
 }
 
 #[test]
-fn all_18_arkhe_invariants_have_executable_enforcement_mapping() {
+fn uncovered_invariants_deny_consequential_operations_at_runtime() {
     let mut gate = FailClosedGate::new();
     gate.register(Box::new(KernelInvariantVerifier));
     gate.register(Box::new(AntiExpansionVerifier));
 
-    let mut mapped: BTreeSet<ArkheInvariant> = gate.covered_invariants();
-    mapped.extend(RsiMitigations::covered_invariants().iter().copied());
+    assert_eq!(
+        KernelInvariantVerifier::COVERED,
+        [
+            ArkheInvariant::InvArkhe01,
+            ArkheInvariant::InvArkhe02,
+            ArkheInvariant::InvArkhe03,
+            ArkheInvariant::InvArkhe16,
+        ]
+    );
 
-    for inv in ArkheInvariant::ALL {
-        assert!(
-            mapped.contains(&inv),
-            "Invariant {} has no registered verifier or governance gate mapping",
-            inv
-        );
+    let covered: BTreeSet<ArkheInvariant> = gate.covered_invariants();
+    assert!(!covered.contains(&ArkheInvariant::InvArkhe04));
+    assert!(!covered.contains(&ArkheInvariant::InvArkhe11));
+    assert!(!covered.contains(&ArkheInvariant::InvArkhe12));
+
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::new(gate, limits, CapabilityNamespace::new());
+
+    let write_err = kernel
+        .authorize(&Action::new(Operation::WriteFile))
+        .expect_err("WriteFile must be denied when INV-ARKHE-04..08 are uncovered");
+    assert!(matches!(
+        write_err,
+        Verdict::Denied { ref reason }
+            if reason.contains("INV-ARKHE-04") && reason.contains("INV-ARKHE-05")
+    ));
+
+    let net_err = kernel
+        .authorize(&Action::new(Operation::NetworkCall))
+        .expect_err("NetworkCall must be denied when INV-ARKHE-10..13 are uncovered");
+    assert!(matches!(
+        net_err,
+        Verdict::Denied { ref reason }
+            if reason.contains("INV-ARKHE-11") && reason.contains("INV-ARKHE-12")
+    ));
+
+    let model_err = kernel
+        .authorize(&Action::new(Operation::ModelUpdate))
+        .expect_err("ModelUpdate must be denied when governance/RSI invariants are uncovered");
+    assert!(matches!(
+        model_err,
+        Verdict::Denied { ref reason }
+            if reason.contains("INV-ARKHE-14") && reason.contains("INV-ARKHE-15")
+    ));
+
+    let replicate_err = kernel
+        .authorize(&Action::new(Operation::Replicate))
+        .expect_err("Replicate must be denied fail-closed");
+    assert!(matches!(replicate_err, Verdict::Denied { .. }));
+}
+
+#[test]
+fn executor_blocks_model_update_without_governance_approval_hook() {
+    struct CountingEffect(Arc<AtomicUsize>);
+    impl Effect for CountingEffect {
+        fn apply(&self, _: &Action) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
     }
-    assert_eq!(mapped.len(), 18);
+
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
+    let mut caps = CapabilityNamespace::new();
+    caps.grant(Capability("model_update".into()));
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::new(gate, limits, caps);
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let auth_denied = kernel
+        .authorize(&Action::new(Operation::ModelUpdate))
+        .expect("full-coverage test verifier authorizes ModelUpdate");
+    let exec_no_hook = Executor::new(CountingEffect(Arc::clone(&counter)));
+    assert!(exec_no_hook
+        .run(auth_denied, &Capability("model_update".into()))
+        .is_err());
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    let auth_approved = kernel
+        .authorize(&Action::new(Operation::ModelUpdate))
+        .expect("full-coverage test verifier authorizes ModelUpdate");
+    let exec_with_hook = Executor::new(CountingEffect(Arc::clone(&counter)))
+        .with_governance_hook(|action| action.operation == Operation::ModelUpdate);
+    assert!(exec_with_hook
+        .run(auth_approved, &Capability("model_update".into()))
+        .is_ok());
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -441,8 +536,11 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
         fn name(&self) -> &str {
             "allow-all"
         }
-        fn verify(&self, _action: &Action) -> Verdict {
-            Verdict::Allowed
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &ArkheInvariant::ALL
+        }
+        fn verify(&self, _action: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
         }
     }
 
@@ -490,12 +588,18 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
         Arc::new(FailClosedErrorClient::new("evidential daemon offline")),
     );
 
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AlwaysAllowVerifier));
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("write".into()));
-    let auth = AuthorizedAction {
-        action: Action::new(Operation::WriteFile),
-        capabilities: caps,
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
     };
+    let kernel = ArkheKernel::new(gate, limits, caps);
+    let auth = kernel
+        .authorize(&Action::new(Operation::WriteFile))
+        .expect("authorize should succeed");
 
     let err = executor
         .run(auth, &Capability("write".into()))
@@ -514,7 +618,7 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
 #[test]
 fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
     use arkhe_agents::agent::{
-        AgentContext, AgentVerdict, Family, FalsifierPair, InvariantAgent, InvariantId, Poc,
+        AgentContext, AgentVerdict, FalsifierPair, Family, InvariantAgent, InvariantId, Poc,
         Severity, Tool,
     };
     use arkhe_agents::orchestrator::{AgentOrchestrator, Budget};
@@ -589,11 +693,13 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::new(),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(2))]),
         },
         Arc::clone(&client),
     );
-    let report = orch_ok.run(&ctx, 100).expect("orchestrator run should succeed");
+    let report = orch_ok
+        .run(&ctx, 100)
+        .expect("orchestrator run should succeed");
     assert_eq!(report.verdicts.len(), 1);
     assert_eq!(client.len().expect("len"), 1);
 
@@ -602,7 +708,7 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::new(),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(2))]),
         },
         Arc::new(FailClosedErrorClient::new("daemon down")),
     );
@@ -630,8 +736,11 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
         fn name(&self) -> &str {
             "allow-all"
         }
-        fn verify(&self, _action: &Action) -> Verdict {
-            Verdict::Allowed
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &ArkheInvariant::ALL
+        }
+        fn verify(&self, _action: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
         }
     }
 
@@ -662,13 +771,12 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     gate.register(Box::new(AllowAll));
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("write".into()));
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
 
-    let kernel = ArkheKernel::with_evidential_client(
-        gate,
-        AutonomyLimits::default(),
-        caps,
-        Arc::clone(&client),
-    );
+    let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, Arc::clone(&client));
     let executor = Executor::with_evidential_client(Noop, Arc::clone(&client));
 
     // Authorize + Execute -> appends 3 records (kernel.authorize, executor.intent, executor.completed).
@@ -716,7 +824,8 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     let mut forged = Vec::new();
     let mut prev = GENESIS_HASH;
     for i in 0..3u64 {
-        let rec = EvidentialRecord::build(i, format!("forged-event-{i}").into_bytes(), 999 + i, prev);
+        let rec =
+            EvidentialRecord::build(i, format!("forged-event-{i}").into_bytes(), 999 + i, prev);
         prev = rec.hash;
         forged.push(rec);
     }
