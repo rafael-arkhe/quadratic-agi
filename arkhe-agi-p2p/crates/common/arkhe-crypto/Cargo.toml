@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-core.workspace = true
+arkhe-verify-primitives.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
 k256.workspace = true

@@ -1,0 +1,62 @@
+{
+  "schema_version": "arkhe-t2-v1",
+  "amendment": "T2",
+  "t2_date": "2026-12-12T22:55:00Z",
+  "predecessor": {
+    "manifest": "../arkhe-t1/T1.json",
+    "sha256": "90a2aa94d7a32f3e70aac89b145156e9c9771d4fd678fabe39b93b7be0c7dd71",
+    "immutable": true
+  },
+  "scope": {
+    "normative": [
+      "arkhe-chain:verification/artifacts/arkhe_verify_invariants.wasm",
+      "arkhe-chain:verification/artifacts/arkhe_verify_invariants.sha256.json"
+    ],
+    "predecessor": [
+      "../arkhe-t1/T1.json"
+    ],
+    "descriptive": [
+      "README.md"
+    ]
+  },
+  "hash_algorithm": "sha256-hex-lowercase",
+  "artifacts": [
+    {
+      "path": "README.md",
+      "sha256": "e03a2079cc3e50bec3a21bb1a4bd174104bc10d0d149335259dfc68293ba96a4",
+      "tau": "LEMMA",
+      "normative": false,
+      "note": "enquadramento público da emenda T2 em pt-BR"
+    },
+    {
+      "path": "../arkhe-t1/T1.json",
+      "sha256": "90a2aa94d7a32f3e70aac89b145156e9c9771d4fd678fabe39b93b7be0c7dd71",
+      "tau": "LEMMA",
+      "normative": false,
+      "note": "manifesto predecessor imutável T1 (encadeamento criptográfico)"
+    },
+    {
+      "path": "arkhe-chain:verification/artifacts/arkhe_verify_invariants.wasm",
+      "sha256": "8c90430458a3837583fdcd2029aa6d05e7da11df45a139a7b5d55f32e8f4da90",
+      "tau": "THEOREM",
+      "normative": true,
+      "note": "módulo WASM puro sem imports (wasm32-unknown-unknown) de invariantes AGI e kill-switch validado por Lean 4, Z3 e Kani"
+    }
+  ],
+  "claims": [
+    {
+      "id": "T2-C-001",
+      "text": "O artefato WASM arkhe_verify_invariants.wasm (SHA-256 8c90430458a3837583fdcd2029aa6d05e7da11df45a139a7b5d55f32e8f4da90) possui zero imports de host e paridade bit a bit com os vetores de fronteira de AGIKernel.lean e os teoremas Z3/Kani.",
+      "tau": "THEOREM",
+      "evidence": "arkhe-chain/kernel/arkhe-kernel/tests/wasm_agi_differential.rs; arkhe-chain/formal/proof/kill_switch/verify_kill_switch_z3.py",
+      "falsifier": "qualquer divergência de veredito entre Lean 4, Rust e WASM ou alteração de hash SHA-256 deve falhar em modo fail-closed"
+    }
+  ],
+  "amendment_policy": {
+    "t0_immutable": true,
+    "t1_immutable": true,
+    "t2_immutable": true,
+    "new_amendment_requires": "T3 com novo T3.json e nova assinatura",
+    "old_manifests_stay_public": true
+  }
+}

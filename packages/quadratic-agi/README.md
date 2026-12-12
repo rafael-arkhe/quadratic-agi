@@ -1,15 +1,16 @@
 # quadratic-agi
 
-Auditoria de funções quadráticas h: {±1}^k → {-1, 0, 1} e ambiente
-de treino para raciocínio algébrico.
+Auditoria formal CP-SAT de funções quadráticas h: {±1}^k → {-1, 0, 1} e verificadores algébricos puros (sem dependência de `agi-core` ou sidecars Unix).
+
+> **Nota de escopo**: Os módulos históricos de treino RLVR/self-play foram movidos para `archive/quadratic-agi/`. Para o runtime cognitivo Python canônico, consulte [`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime).
 
 ## Instalação
 
 ```bash
-pip install -e ".[dev]"
+uv sync
 ```
 
-Dependência opcional (equivalência AGL exacta para k ≥ 5):
+Dependência opcional (equivalência AGL exata para k ≥ 5):
 ```bash
 pip install -e ".[dev,boolcrypt]"
 ```
