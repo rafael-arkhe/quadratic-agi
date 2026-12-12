@@ -1,90 +1,83 @@
 from dataclasses import FrozenInstanceError
-import math
 from types import MappingProxyType
 import pytest
 from agi_core.core.registry import Registry
-from agi_core.metacognition.interrupt import InterruptAuthority, MetacognitiveProfile
+from agi_core.metacognition import (
+    InterruptAuthority,
+    MetacognitiveProfile,
+    VerificationOutcome,
+)
 from agi_core.metacognition.rollback import Checkpoint, RollbackManager
 
 
 def test_interrupt_authority():
-    authority = InterruptAuthority(ma_threshold=0.6, er_floor=0.4)
+    authority = InterruptAuthority()
 
-    # High MA, Low ER -> Needs interrupt (rollback)
-    profile_bad = MetacognitiveProfile(metacognitive_accuracy=0.8, error_recovery=0.2)
+    # Awareness PASS, Recovery FAIL -> Needs interrupt (rollback)
+    profile_bad = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.FAIL,
+    )
     signal = authority.analyze_profile(profile_bad)
     assert signal.requires_interrupt is True
     assert signal.suggested_action == "rollback"
 
-    # High MA, High ER -> OK
-    profile_good1 = MetacognitiveProfile(metacognitive_accuracy=0.8, error_recovery=0.6)
-    signal = authority.analyze_profile(profile_good1)
+    # Awareness PASS, Recovery PASS -> OK
+    profile_good = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    signal = authority.analyze_profile(profile_good)
     assert signal.requires_interrupt is False
     assert signal.suggested_action == "continue"
 
-    # Low MA, Low ER (blind collapse) -> Fail-closed interrupt (halt)
-    profile_blind = MetacognitiveProfile(metacognitive_accuracy=0.3, error_recovery=0.2)
+    # Awareness FAIL, Recovery FAIL (blind collapse) -> Fail-closed interrupt (halt)
+    profile_blind = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.FAIL,
+    )
     signal = authority.analyze_profile(profile_blind)
     assert signal.requires_interrupt is True
     assert signal.suggested_action == "halt"
 
 
-@pytest.mark.parametrize(
-    "ma_threshold,er_floor",
-    [
-        (float("nan"), 0.4),
-        (0.6, float("nan")),
-        (float("inf"), 0.4),
-        (0.6, float("-inf")),
-        (-0.1, 0.4),
-        (1.1, 0.4),
-        (0.6, -0.01),
-        (0.6, 1.01),
-        (True, 0.4),
-        (0.6, False),
-    ],
-)
-def test_interrupt_authority_init_rejects_invalid_thresholds(ma_threshold, er_floor):
-    with pytest.raises(ValueError):
-        InterruptAuthority(ma_threshold=ma_threshold, er_floor=er_floor)
+def test_interrupt_authority_rejects_float_threshold_args():
+    with pytest.raises(TypeError):
+        InterruptAuthority(ma_threshold=0.6, er_floor=0.4)  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize(
     "ma,er,expected_action",
     [
-        # NaN probes
-        (float("nan"), 0.2, "halt"),
-        (0.8, float("nan"), "halt"),
-        (float("nan"), float("nan"), "halt"),
-        # Inf / -Inf probes
-        (float("inf"), 0.2, "halt"),
-        (float("-inf"), 0.2, "halt"),
-        (0.8, float("inf"), "halt"),
-        (0.8, float("-inf"), "halt"),
-        # Out-of-range probes
-        (-0.1, 0.2, "halt"),
-        (1.1, 0.2, "halt"),
-        (0.8, -0.1, "halt"),
-        (0.8, 1.1, "halt"),
-        # Exact boundary probes
-        (0.6, 0.4, "rollback"),
-        (0.6, 0.2, "rollback"),
-        (0.8, 0.4, "rollback"),
-        # Blind failure probes (low MA, low ER)
-        (0.2, 0.1, "halt"),
-        (0.0, 0.0, "halt"),
-        (0.3, 0.4, "halt"),
+        # Discrete rollback and halt matrix
+        (VerificationOutcome.PASS, VerificationOutcome.FAIL, "rollback"),
+        (VerificationOutcome.FAIL, VerificationOutcome.FAIL, "halt"),
+        (VerificationOutcome.FAIL, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, VerificationOutcome.INCONCLUSIVE, "halt"),
+        (VerificationOutcome.INCONCLUSIVE, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.FAIL, VerificationOutcome.INCONCLUSIVE, "halt"),
+        (VerificationOutcome.INCONCLUSIVE, VerificationOutcome.FAIL, "halt"),
+        (VerificationOutcome.INCONCLUSIVE, VerificationOutcome.INCONCLUSIVE, "halt"),
+        # Non-enum float, int, bool, None, and string probes -> halt
+        (0.9, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, 0.9, "halt"),
+        (float("nan"), VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, float("inf"), "halt"),
+        (True, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, False, "halt"),
+        (1, VerificationOutcome.PASS, "halt"),
+        (None, VerificationOutcome.PASS, "halt"),
+        ("pass", VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, "pass", "halt"),
     ],
 )
 def test_interrupt_authority_fail_closed_probes(ma, er, expected_action):
-    authority = InterruptAuthority(ma_threshold=0.6, er_floor=0.4)
+    authority = InterruptAuthority()
     signal = authority.analyze_profile(
         MetacognitiveProfile(metacognitive_accuracy=ma, error_recovery=er)
     )
     assert signal.requires_interrupt is True
     assert signal.suggested_action == expected_action
-    assert math.isfinite(authority.ma_threshold)
-    assert math.isfinite(authority.er_floor)
 
 
 def test_rollback_manager():

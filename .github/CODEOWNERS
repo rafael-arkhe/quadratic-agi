@@ -1,0 +1,8 @@
+# Proteção de manifestos selados e especificações normativas congeladas
+/arkhe-t0/** @rafael-arkhe
+/arkhe-t1/** @rafael-arkhe
+/spec/arkhe-file-extensions-v1.md @rafael-arkhe
+/spec/mmr-profile-v1.md @rafael-arkhe
+/spec/mmr-profile-v2.md @rafael-arkhe
+/arkhe/docs/MATURITY-CRITERIA.md @rafael-arkhe
+/.github/workflows/ci-t0.yml @rafael-arkhe
