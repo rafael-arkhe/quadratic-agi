@@ -10,11 +10,9 @@ const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 
 const {
+  PROFILE_ID,
   verifyMmrTool,
-  PROFILE_V2,
-  LEGACY_PROFILE_V1,
-  ALLOW_LEGACY_MMR_V1_ENV,
-  LEGACY_MMR_V1_REMOVAL_DATE,
+  verifyMmrConsistencyTool,
 } = require("../dist/tools/verify-mmr.js");
 const wasm = require("../wasm/arkhe_mmr.js");
 
@@ -51,15 +49,33 @@ function flipFirstByteHex(hex) {
   return firstByte + hex.slice(2);
 }
 
-test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden vectors (MMR-001 through MMR-008)", async () => {
-  assert.ok(emptyMmrVector, "MMR-000 vector must be present");
+test("golden_vectors.json contains all 17 AKG-MMR-v2 vectors (1 empty, 7 inclusion, 5 consistency, 4 negative)", () => {
+  assert.equal(PROFILE_ID, "AKG-MMR-v2");
+  assert.ok(emptyMmrVector, "MMR-000 empty vector must be present");
+  assert.equal(emptyMmrVector.id, "MMR-000");
+  assert.equal(mmrVectors.length, 7, "expected 7 WormGraph MMR inclusion vectors");
+  assert.equal(
+    consistencyVectors.length,
+    5,
+    "expected 5 WormGraph MMR Consistency vectors"
+  );
+  assert.equal(
+    negativeVectors.length,
+    4,
+    "expected 4 WormGraph MMR Negative vectors"
+  );
+  assert.equal(
+    1 + mmrVectors.length + consistencyVectors.length + negativeVectors.length,
+    17
+  );
+});
+
+test("WASM verifier and verifyMmrTool pass MMR-000 and all 7 AKG-MMR-v2 inclusion golden vectors", async () => {
   assert.equal(
     wasm.compute_mmr_root_json(JSON.stringify(emptyMmrVector.input.leaves)),
     emptyMmrVector.expected_output.root_hash_hex,
     "MMR-000 empty root"
   );
-
-  assert.ok(mmrVectors.length >= 6, "expected MMR-001 through MMR-007+");
 
   for (const v of mmrVectors) {
     const leaves = v.input.leaves;
@@ -72,7 +88,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     const generated = JSON.parse(
       wasm.mmr_root_and_proof_json(JSON.stringify(leaves), targetIndex)
     );
-    assert.equal(generated.profile, "AKG-MMR-v2", `${v.id} profile`);
+    assert.equal(generated.profile, PROFILE_ID, `${v.id} profile`);
     assert.equal(generated.root_hash_hex, expectedRoot, `${v.id} root`);
     assert.deepEqual(
       generated.inclusion_proof_hashes,
@@ -88,7 +104,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     // 2. verifyMmrTool accepts valid hex-encoded AKG-MMR-v2 bundle
     const hexBundle = {
       mmr_proof: {
-        profile: "AKG-MMR-v2",
+        profile: PROFILE_ID,
         leaf: leaves[targetIndex],
         leaf_index: targetIndex,
         total_leaves: leaves.length,
@@ -97,7 +113,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
         directions: expectedDirs,
       },
       sealed_checkpoint: {
-        profile: PROFILE_V2,
+        profile: PROFILE_ID,
         total_leaves: leaves.length,
         bagged_peak_hash: expectedRoot,
       },
@@ -108,7 +124,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     // 3. verifyMmrTool accepts Rust serde Digest32 byte-array-encoded AKG-MMR-v2 bundle
     const rustBundle = {
       mmr_proof: {
-        profile: "AKG-MMR-v2",
+        profile: PROFILE_ID,
         leaf: hexToBytes(leaves[targetIndex]),
         leaf_index: targetIndex,
         total_leaves: leaves.length,
@@ -124,57 +140,9 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     const rustResult = await verifyMmrTool(JSON.stringify(rustBundle));
     assert.deepEqual(rustResult, { valid: true, baggedPeak: expectedRoot });
   }
-
-  // 4. Consistency proof golden vectors
-  assert.ok(consistencyVectors.length >= 5);
-  for (const cv of consistencyVectors) {
-    const generated = JSON.parse(
-      wasm.mmr_consistency_proof_json(
-        JSON.stringify(cv.input.leaves),
-        cv.input.old_size
-      )
-    );
-    assert.equal(generated.profile, PROFILE_V2, `${cv.id} profile`);
-    assert.equal(
-      generated.old_root_hex,
-      cv.expected_output.old_root_hex,
-      `${cv.id} old_root`
-    );
-    assert.equal(
-      generated.new_root_hex,
-      cv.expected_output.new_root_hex,
-      `${cv.id} new_root`
-    );
-    assert.deepEqual(
-      generated.old_peaks,
-      cv.expected_output.old_peaks,
-      `${cv.id} old_peaks`
-    );
-    assert.deepEqual(
-      generated.right_siblings,
-      cv.expected_output.right_siblings,
-      `${cv.id} right_siblings`
-    );
-    assert.deepEqual(
-      generated.new_peaks,
-      cv.expected_output.new_peaks,
-      `${cv.id} new_peaks`
-    );
-    assert.equal(
-      wasm.verify_consistency_proof_json(
-        cv.expected_output.old_root_hex,
-        cv.expected_output.new_root_hex,
-        JSON.stringify(generated)
-      ),
-      true,
-      `${cv.id} verify`
-    );
-  }
 });
 
-test("WASM verifier passes all AKG-MMR-v2 consistency golden vectors", () => {
-  assert.ok(consistencyVectors.length > 0, "expected consistency golden vectors");
-
+test("WASM verifier and verifyMmrConsistencyTool pass all 5 AKG-MMR-v2 consistency golden vectors", async () => {
   for (const v of consistencyVectors) {
     const generated = JSON.parse(
       wasm.mmr_consistency_proof_json(
@@ -182,7 +150,7 @@ test("WASM verifier passes all AKG-MMR-v2 consistency golden vectors", () => {
         v.input.old_size
       )
     );
-    assert.equal(generated.profile, "AKG-MMR-v2", `${v.id} profile`);
+    assert.equal(generated.profile, PROFILE_ID, `${v.id} profile`);
     assert.equal(
       generated.old_root_hex,
       v.expected_output.old_root_hex,
@@ -217,10 +185,58 @@ test("WASM verifier passes all AKG-MMR-v2 consistency golden vectors", () => {
       true,
       `${v.id} verify_consistency_proof_json`
     );
+
+    // 1. verifyMmrConsistencyTool accepts flat hex-encoded payload
+    const flatHexResult = await verifyMmrConsistencyTool(
+      JSON.stringify(generated)
+    );
+    assert.deepEqual(
+      flatHexResult,
+      {
+        valid: true,
+        oldRoot: v.expected_output.old_root_hex,
+        newRoot: v.expected_output.new_root_hex,
+      },
+      `${v.id} flat hex consistency`
+    );
+
+    // 2. verifyMmrConsistencyTool accepts checkpoint-wrapped byte-array-encoded bundle
+    const rustConsistencyBundle = {
+      consistency_proof: {
+        profile: PROFILE_ID,
+        old_size: v.input.old_size,
+        new_size: v.input.new_size,
+        old_peaks: v.expected_output.old_peaks.map(hexToBytes),
+        right_siblings: v.expected_output.right_siblings.map(hexToBytes),
+        new_peaks: v.expected_output.new_peaks.map(hexToBytes),
+      },
+      old_checkpoint: {
+        profile: PROFILE_ID,
+        total_leaves: v.input.old_size,
+        bagged_peak_hash: hexToBytes(v.expected_output.old_root_hex),
+      },
+      new_checkpoint: {
+        profile: PROFILE_ID,
+        total_leaves: v.input.new_size,
+        bagged_peak_hash: hexToBytes(v.expected_output.new_root_hex),
+      },
+    };
+    const rustConsistencyResult = await verifyMmrConsistencyTool(
+      JSON.stringify(rustConsistencyBundle)
+    );
+    assert.deepEqual(
+      rustConsistencyResult,
+      {
+        valid: true,
+        oldRoot: v.expected_output.old_root_hex,
+        newRoot: v.expected_output.new_root_hex,
+      },
+      `${v.id} byte-array consistency`
+    );
   }
 });
 
-test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unversioned proofs, and negative golden vectors", async () => {
+test("verifyMmrTool, verifyMmrConsistencyTool, and WASM verifier reject tampered proofs, AKG-MMR-v1, unversioned proofs, and all 4 negative golden vectors", async () => {
   const v = mmrVectors.find((x) => x.id === "MMR-007");
   const leaves = v.input.leaves;
   const targetIndex = v.input.target_index;
@@ -230,7 +246,7 @@ test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unvers
 
   const makeBundle = () => ({
     mmr_proof: {
-      profile: "AKG-MMR-v2",
+      profile: PROFILE_ID,
       leaf: leaves[targetIndex],
       leaf_index: targetIndex,
       total_leaves: leaves.length,
@@ -301,7 +317,47 @@ test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unvers
     valid: false,
   });
 
-  // All negative golden vectors (MMR-NEG-001 through MMR-NEG-004)
+  // Consistency rejection cases: AKG-MMR-v1, unversioned, tampered root/siblings
+  const cv = consistencyVectors.find((x) => x.id === "MMR-CONS-003-007");
+  const makeConsistencyBundle = () => ({
+    profile: PROFILE_ID,
+    old_size: cv.input.old_size,
+    new_size: cv.input.new_size,
+    old_root_hex: cv.expected_output.old_root_hex,
+    new_root_hex: cv.expected_output.new_root_hex,
+    old_peaks: [...cv.expected_output.old_peaks],
+    right_siblings: [...cv.expected_output.right_siblings],
+    new_peaks: [...cv.expected_output.new_peaks],
+  });
+
+  const v1Consistency = makeConsistencyBundle();
+  v1Consistency.profile = "AKG-MMR-v1";
+  assert.deepEqual(
+    await verifyMmrConsistencyTool(JSON.stringify(v1Consistency)),
+    { valid: false }
+  );
+
+  const unversionedConsistency = makeConsistencyBundle();
+  delete unversionedConsistency.profile;
+  assert.deepEqual(
+    await verifyMmrConsistencyTool(JSON.stringify(unversionedConsistency)),
+    { valid: false }
+  );
+
+  const tamperedConsistency = makeConsistencyBundle();
+  tamperedConsistency.right_siblings[0] = flipFirstByteHex(
+    tamperedConsistency.right_siblings[0]
+  );
+  assert.deepEqual(
+    await verifyMmrConsistencyTool(JSON.stringify(tamperedConsistency)),
+    { valid: false }
+  );
+
+  assert.deepEqual(await verifyMmrConsistencyTool("not-json"), {
+    valid: false,
+  });
+
+  // All 4 negative golden vectors (MMR-NEG-001 through MMR-NEG-004)
   for (const neg of negativeVectors) {
     if (neg.input.kind === "inclusion") {
       assert.equal(
@@ -319,6 +375,26 @@ test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unvers
         false,
         `${neg.id} must be rejected by WASM inclusion verifier`
       );
+      assert.deepEqual(
+        await verifyMmrTool(
+          JSON.stringify({
+            mmr_proof: {
+              profile: neg.input.profile,
+              leaf: neg.input.leaf_hex,
+              leaf_index: neg.input.leaf_index,
+              total_leaves: neg.input.total_leaves,
+              hashes: neg.input.hashes,
+              directions: neg.input.directions,
+            },
+            sealed_checkpoint: {
+              total_leaves: neg.input.total_leaves,
+              bagged_peak_hash: neg.input.expected_root_hex,
+            },
+          })
+        ),
+        { valid: false },
+        `${neg.id} must be rejected by verifyMmrTool`
+      );
     } else if (neg.input.kind === "consistency") {
       assert.equal(
         wasm.verify_consistency_proof_json(
@@ -335,6 +411,11 @@ test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unvers
         ),
         false,
         `${neg.id} must be rejected by WASM consistency verifier`
+      );
+      assert.deepEqual(
+        await verifyMmrConsistencyTool(JSON.stringify(neg.input)),
+        { valid: false },
+        `${neg.id} must be rejected by verifyMmrConsistencyTool`
       );
     }
   }

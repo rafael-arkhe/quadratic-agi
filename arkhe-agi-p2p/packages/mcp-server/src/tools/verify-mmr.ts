@@ -13,7 +13,7 @@ interface WasmMmrVerifier {
   ): boolean;
 }
 
-const PROFILE_ID = "AKG-MMR-v2";
+export const PROFILE_ID = "AKG-MMR-v2";
 
 let cachedWasm: WasmMmrVerifier | null = null;
 
@@ -40,30 +40,6 @@ function loadWasmVerifier(): WasmMmrVerifier {
     cachedWasm = loaded;
   }
   return cachedWasm;
-}
-
-function isLegacyV1Enabled(): boolean {
-  const raw = process.env[ALLOW_LEGACY_MMR_V1_ENV];
-  if (!raw) {
-    return false;
-  }
-  const normalized = raw.trim().toLowerCase();
-  return normalized === "1" || normalized === "true";
-}
-
-function emitLegacyDeprecationWarning(proof: Record<string, unknown>): void {
-  const warning: LegacyDeprecationWarning = {
-    event: "mmr_legacy_profile_used",
-    level: "warn",
-    profile: LEGACY_PROFILE_V1,
-    target_profile: PROFILE_V2,
-    removal_date: LEGACY_MMR_V1_REMOVAL_DATE,
-    env_flag: ALLOW_LEGACY_MMR_V1_ENV,
-    leaf_index: proof.leaf_index,
-    total_leaves: proof.total_leaves,
-    message: `Deprecated read-only ${LEGACY_PROFILE_V1} verification used; migrate to ${PROFILE_V2} before ${LEGACY_MMR_V1_REMOVAL_DATE}.`,
-  };
-  console.warn(JSON.stringify(warning));
 }
 
 function normalizeDigest32Hex(value: unknown): string | null {
@@ -115,6 +91,13 @@ export async function verifyMmrTool(
       return { valid: false };
     }
 
+    if (
+      checkpoint.profile !== undefined &&
+      checkpoint.profile !== PROFILE_ID
+    ) {
+      return { valid: false };
+    }
+
     const expectedRootHex = normalizeDigest32Hex(checkpoint.bagged_peak_hash);
     if (!expectedRootHex) {
       return { valid: false };
@@ -156,7 +139,7 @@ export async function verifyMmrTool(
     const wasm = loadWasmVerifier();
     const isValid = wasm.verify_inclusion_proof_json(
       leafHex,
-      JSON.stringify(proofForWasm),
+      JSON.stringify(proof),
       expectedRootHex
     );
 
@@ -165,6 +148,146 @@ export async function verifyMmrTool(
     }
 
     return { valid: true, baggedPeak: expectedRootHex };
+  } catch {
+    return { valid: false };
+  }
+}
+
+export async function verifyMmrConsistencyTool(
+  bundleJson: string
+): Promise<{ valid: boolean; oldRoot?: string; newRoot?: string }> {
+  try {
+    const parsed = JSON.parse(bundleJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { valid: false };
+    }
+
+    const rootObj = parsed as Record<string, unknown>;
+    let proof: Record<string, unknown>;
+    if (rootObj.consistency_proof !== undefined) {
+      if (
+        !rootObj.consistency_proof ||
+        typeof rootObj.consistency_proof !== "object" ||
+        Array.isArray(rootObj.consistency_proof)
+      ) {
+        return { valid: false };
+      }
+      proof = rootObj.consistency_proof as Record<string, unknown>;
+    } else {
+      proof = rootObj;
+    }
+
+    // Require explicit AKG-MMR-v2 profile versioning so legacy AKG-MMR-v1 or unversioned proofs are rejected cleanly.
+    if (proof.profile !== PROFILE_ID) {
+      return { valid: false };
+    }
+
+    let oldCheckpoint: Record<string, unknown> | null = null;
+    if (rootObj.old_checkpoint !== undefined) {
+      if (
+        !rootObj.old_checkpoint ||
+        typeof rootObj.old_checkpoint !== "object" ||
+        Array.isArray(rootObj.old_checkpoint)
+      ) {
+        return { valid: false };
+      }
+      oldCheckpoint = rootObj.old_checkpoint as Record<string, unknown>;
+      if (
+        oldCheckpoint.profile !== undefined &&
+        oldCheckpoint.profile !== PROFILE_ID
+      ) {
+        return { valid: false };
+      }
+      if (
+        oldCheckpoint.total_leaves !== undefined &&
+        oldCheckpoint.total_leaves !== proof.old_size
+      ) {
+        return { valid: false };
+      }
+    }
+
+    let newCheckpoint: Record<string, unknown> | null = null;
+    if (rootObj.new_checkpoint !== undefined) {
+      if (
+        !rootObj.new_checkpoint ||
+        typeof rootObj.new_checkpoint !== "object" ||
+        Array.isArray(rootObj.new_checkpoint)
+      ) {
+        return { valid: false };
+      }
+      newCheckpoint = rootObj.new_checkpoint as Record<string, unknown>;
+      if (
+        newCheckpoint.profile !== undefined &&
+        newCheckpoint.profile !== PROFILE_ID
+      ) {
+        return { valid: false };
+      }
+      if (
+        newCheckpoint.total_leaves !== undefined &&
+        newCheckpoint.total_leaves !== proof.new_size
+      ) {
+        return { valid: false };
+      }
+    }
+
+    const oldRootFromCheckpoint = oldCheckpoint
+      ? normalizeDigest32Hex(oldCheckpoint.bagged_peak_hash)
+      : null;
+    const oldRootFromPayload =
+      normalizeDigest32Hex(rootObj.old_root_hex) ??
+      normalizeDigest32Hex(rootObj.old_root) ??
+      normalizeDigest32Hex(proof.old_root_hex) ??
+      normalizeDigest32Hex(proof.old_root);
+
+    if (oldCheckpoint && !oldRootFromCheckpoint) {
+      return { valid: false };
+    }
+    if (
+      oldRootFromCheckpoint &&
+      oldRootFromPayload &&
+      oldRootFromCheckpoint !== oldRootFromPayload
+    ) {
+      return { valid: false };
+    }
+    const oldRootHex = oldRootFromCheckpoint ?? oldRootFromPayload;
+
+    const newRootFromCheckpoint = newCheckpoint
+      ? normalizeDigest32Hex(newCheckpoint.bagged_peak_hash)
+      : null;
+    const newRootFromPayload =
+      normalizeDigest32Hex(rootObj.new_root_hex) ??
+      normalizeDigest32Hex(rootObj.new_root) ??
+      normalizeDigest32Hex(proof.new_root_hex) ??
+      normalizeDigest32Hex(proof.new_root);
+
+    if (newCheckpoint && !newRootFromCheckpoint) {
+      return { valid: false };
+    }
+    if (
+      newRootFromCheckpoint &&
+      newRootFromPayload &&
+      newRootFromCheckpoint !== newRootFromPayload
+    ) {
+      return { valid: false };
+    }
+    const newRootHex = newRootFromCheckpoint ?? newRootFromPayload;
+
+    if (!oldRootHex || !newRootHex) {
+      return { valid: false };
+    }
+
+    const wasm = loadWasmVerifier();
+    const isValid = wasm.verify_consistency_proof_json(
+      oldRootHex,
+      newRootHex,
+      JSON.stringify(proof)
+    );
+
+    if (!isValid) {
+      return { valid: false };
+    }
+
+    return { valid: true, oldRoot: oldRootHex, newRoot: newRootHex };
   } catch {
     return { valid: false };
   }

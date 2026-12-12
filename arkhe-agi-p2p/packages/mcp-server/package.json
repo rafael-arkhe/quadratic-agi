@@ -4,9 +4,14 @@
   "description": "Model Context Protocol (MCP) server for AGI-P2P verification",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist/",
+    "wasm/"
+  ],
   "scripts": {
-    "build": "tsc",
-    "build:wasm": "cargo build --manifest-path ../../../crates/arkhe-mmr/Cargo.toml --target wasm32-unknown-unknown --features wasm --release && wasm-bindgen --target nodejs --out-dir wasm ../../../crates/arkhe-mmr/target/wasm32-unknown-unknown/release/arkhe_mmr.wasm",
+    "build": "pnpm run build:wasm && tsc",
+    "build:wasm": "cargo build --locked --manifest-path ../../../crates/arkhe-mmr/Cargo.toml --target wasm32-unknown-unknown --features wasm --release && wasm-bindgen --target nodejs --out-dir wasm ../../../crates/arkhe-mmr/target/wasm32-unknown-unknown/release/arkhe_mmr.wasm",
+    "pretest": "pnpm run build",
     "test": "node --test test/verify-mmr.test.mjs"
   },
   "dependencies": {
