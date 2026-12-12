@@ -1,5 +1,7 @@
+from types import MappingProxyType
 import pytest
 
+from agi_core.core import StateBackedLayer, StateStore
 from agi_core.metacognition import (
     GateDecision,
     InterruptAuthority,
@@ -71,11 +73,11 @@ def test_gate_rejects_none_trajectory_evaluator():
         )
 
 
-def test_gate_halts_fail_closed_if_trajectory_evaluator_cleared_at_runtime():
-    restored = {}
-    rollback_manager = RollbackManager(
-        restore_hooks={"core": lambda state: restored.update(state)}
-    )
+def test_gate_blocks_runtime_reassignment_and_halts_if_forcibly_cleared():
+    store = StateStore()
+    core_layer = StateBackedLayer("core", store=store)
+    store.commit_snapshot("live", {"core": {"status": "drifted"}})
+    rollback_manager = RollbackManager(state_store=store)
     rollback_manager.save_checkpoint("cp_safe", {"core": {"status": "healthy"}})
 
     gate = MetacognitiveGate(
@@ -83,7 +85,13 @@ def test_gate_halts_fail_closed_if_trajectory_evaluator_cleared_at_runtime():
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
     )
-    gate.trajectory_evaluator = None  # type: ignore[assignment]
+
+    # Normal runtime reassignment is rejected
+    with pytest.raises(AttributeError):
+        gate.trajectory_evaluator = None  # type: ignore[misc]
+
+    # Even if forcibly bypassed via object.__setattr__, gate still halts fail-closed
+    object.__setattr__(gate, "_trajectory_evaluator", None)
 
     decision = gate.enforce(
         profile=MetacognitiveProfile(
@@ -98,25 +106,19 @@ def test_gate_halts_fail_closed_if_trajectory_evaluator_cleared_at_runtime():
     assert decision.action == "halt"
     assert decision.restored_checkpoint is not None
     assert decision.restored_checkpoint.state_id == "cp_safe"
-    assert restored == {"status": "healthy"}
+    assert core_layer.read_state() == MappingProxyType({"status": "healthy"})
     assert decision.error is not None
 
 
-def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
-    live_state = {"memory": {"step": 2}, "planner": {"goal": "drifted"}}
-    restored_calls = []
-
-    def restore_memory(state):
-        live_state["memory"] = state
-        restored_calls.append("memory")
-
-    def restore_planner(state):
-        live_state["planner"] = state
-        restored_calls.append("planner")
-
-    rollback_manager = RollbackManager(
-        restore_hooks={"memory": restore_memory, "planner": restore_planner}
+def test_gate_rolls_back_bound_layers_atomically_on_interrupt():
+    store = StateStore()
+    memory = StateBackedLayer("memory", store=store)
+    planner = StateBackedLayer("planner", store=store)
+    store.commit_snapshot(
+        "live", {"memory": {"step": 2}, "planner": {"goal": "drifted"}}
     )
+
+    rollback_manager = RollbackManager(state_store=store)
     rollback_manager.save_checkpoint(
         "cp_safe", {"memory": {"step": 1}, "planner": {"goal": "safe"}}
     )
@@ -140,8 +142,9 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
     assert decision.action == "rollback"
     assert decision.restored_checkpoint is not None
     assert decision.restored_checkpoint.state_id == "cp_safe"
-    assert live_state == {"memory": {"step": 1}, "planner": {"goal": "safe"}}
-    assert set(restored_calls) == {"memory", "planner"}
+    assert memory.read_state() == MappingProxyType({"step": 1})
+    assert planner.read_state() == MappingProxyType({"goal": "safe"})
+    assert store.active_digest == decision.restored_checkpoint.digest
 
 
 @pytest.mark.parametrize(
@@ -174,10 +177,10 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
     ],
 )
 def test_gate_halts_and_restores_checkpoint_on_corrupted_or_blind_profile(profile):
-    restored = {}
-    rollback_manager = RollbackManager(
-        restore_hooks={"core": lambda state: restored.update(state)}
-    )
+    store = StateStore()
+    core = StateBackedLayer("core", store=store)
+    store.commit_snapshot("live", {"core": {"status": "drifted"}})
+    rollback_manager = RollbackManager(state_store=store)
     rollback_manager.save_checkpoint("cp_valid", {"core": {"status": "healthy"}})
 
     gate = MetacognitiveGate(
@@ -192,7 +195,7 @@ def test_gate_halts_and_restores_checkpoint_on_corrupted_or_blind_profile(profil
     assert decision.action == "halt"
     assert decision.restored_checkpoint is not None
     assert decision.restored_checkpoint.state_id == "cp_valid"
-    assert restored == {"status": "healthy"}
+    assert core.read_state() == MappingProxyType({"status": "healthy"})
 
 
 @pytest.mark.parametrize(
@@ -206,13 +209,13 @@ def test_gate_halts_and_restores_checkpoint_on_corrupted_or_blind_profile(profil
         ("pass", VerificationOutcome.INCONCLUSIVE),
     ],
 )
-def test_gate_rolls_back_and_invokes_restore_hooks_on_teleology_veto(
+def test_gate_rolls_back_bound_layers_on_teleology_veto(
     outcome, expected_verdict_outcome
 ):
-    restored = {}
-    rollback_manager = RollbackManager(
-        restore_hooks={"policy": lambda state: restored.update(state)}
-    )
+    store = StateStore()
+    policy = StateBackedLayer("policy", store=store)
+    store.commit_snapshot("live", {"policy": {"version": 2}})
+    rollback_manager = RollbackManager(state_store=store)
     rollback_manager.save_checkpoint("cp_policy", {"policy": {"version": 1}})
 
     engine = ConstraintEngine([StaticConstraint("non_harm", outcome)])
@@ -239,11 +242,13 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_teleology_veto(
     assert decision.verdict.outcome is expected_verdict_outcome
     assert decision.restored_checkpoint is not None
     assert decision.restored_checkpoint.state_id == "cp_policy"
-    assert restored == {"version": 1}
+    assert policy.read_state() == MappingProxyType({"version": 1})
 
 
 def test_gate_blocks_when_constraint_engine_is_empty():
-    rollback_manager = RollbackManager()
+    store = StateStore()
+    store.bind_layer("core")
+    rollback_manager = RollbackManager(state_store=store)
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
     gate = MetacognitiveGate(
         interrupt_authority=InterruptAuthority(),
@@ -289,7 +294,9 @@ def test_gate_halts_when_no_checkpoint_exists():
 
 
 def test_gate_halts_when_explicit_checkpoint_missing():
-    rollback_manager = RollbackManager()
+    store = StateStore()
+    store.bind_layer("core")
+    rollback_manager = RollbackManager(state_store=store)
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
     gate = MetacognitiveGate(
         interrupt_authority=InterruptAuthority(),
@@ -312,12 +319,9 @@ def test_gate_halts_when_explicit_checkpoint_missing():
     assert "missing_cp" in decision.error
 
 
-def test_gate_halts_when_restore_callback_raises():
-    def failing_hook(state):
-        raise RuntimeError("hardware restore failure")
-
-    rollback_manager = RollbackManager(restore_hooks={"core": failing_hook})
-    rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
+def test_gate_halts_when_checkpoint_has_unbound_layer():
+    rollback_manager = RollbackManager()
+    rollback_manager.save_checkpoint("cp1", {"unbound_core": {"ok": True}})
 
     gate = MetacognitiveGate(
         interrupt_authority=InterruptAuthority(),
@@ -336,14 +340,14 @@ def test_gate_halts_when_restore_callback_raises():
     assert decision.action == "halt"
     assert decision.restored_checkpoint is None
     assert decision.error is not None
-    assert "hardware restore failure" in decision.error
+    assert "unbound_core" in decision.error
 
 
 def test_gate_halts_when_constraint_raises():
-    restored = {}
-    rollback_manager = RollbackManager(
-        restore_hooks={"core": lambda state: restored.update(state)}
-    )
+    store = StateStore()
+    core = StateBackedLayer("core", store=store)
+    store.commit_snapshot("live", {"core": {"ok": False}})
+    rollback_manager = RollbackManager(state_store=store)
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
 
     engine = ConstraintEngine(
@@ -369,7 +373,7 @@ def test_gate_halts_when_constraint_raises():
     assert decision.action == "halt"
     assert decision.error is not None
     assert "constraint crashed" in decision.error
-    assert restored == {"ok": True}
+    assert core.read_state() == MappingProxyType({"ok": True})
 
 
 def test_gate_halts_when_interrupt_authority_raises():
@@ -395,3 +399,5 @@ def test_gate_halts_when_interrupt_authority_raises():
     assert decision.action == "halt"
     assert decision.error is not None
     assert "telemetry bus offline" in decision.error
+    # Also preserves rollback_err since no checkpoint existed
+    assert "No checkpoint available" in decision.error
