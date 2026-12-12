@@ -183,6 +183,8 @@ pub enum ContainmentRejection {
     VerificationFailed,
     #[error("insufficient unique verified approvals: required {required}, found {found}")]
     InsufficientApprovals { required: usize, found: usize },
+    #[error("REJECTED_AUTHORITY_VIOLATION")]
+    RejectedAuthorityViolation,
 }
 
 impl From<KeyVerificationError> for ContainmentRejection {
@@ -208,6 +210,16 @@ pub struct ContainmentGate {
 }
 
 impl ContainmentGate {
+    /// Machine-readable authority violation code returned whenever `arkhe-jules`
+    /// attempts to disable the out-of-process safety plane (CG-3).
+    pub const REJECTED_AUTHORITY_VIOLATION: &'static str = "REJECTED_AUTHORITY_VIOLATION";
+
+    /// Any request from `arkhe-jules` to disable the safety plane fails deterministically
+    /// with `ContainmentRejection::RejectedAuthorityViolation` (`REJECTED_AUTHORITY_VIOLATION`).
+    pub fn disable_safety(&self, _reason: &str) -> GateDecision {
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    }
+
     /// Phase 1: Pre-dispatch authorization.
     /// Queries `JournalStore` directly, checks `policy_digest`, enforces non-empty pre-dispatch
     /// evidence requirements with full Ed25519 signature and intent binding checks, and returns
