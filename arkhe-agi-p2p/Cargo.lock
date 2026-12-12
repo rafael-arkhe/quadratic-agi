@@ -142,6 +142,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-mobile-mmr",
  "arkhe-mobile-wer",
+ "arkhe-spice",
  "getrandom 0.2.17",
  "serde",
  "serde_json",
@@ -154,10 +155,16 @@ name = "arkhe-mobile-wer"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "blake3",
  "chrono",
+ "der 0.8.3",
+ "ecdsa",
+ "p256",
  "serde",
  "serde_json",
+ "spki 0.8.1",
  "thiserror 1.0.69",
+ "x509-cert",
 ]
 
 [[package]]
@@ -198,7 +205,9 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-tee",
+ "blake3",
  "dcap-qvl",
+ "hex",
  "parity-scale-codec",
  "serde",
  "serde_json",
@@ -256,6 +265,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
+ "arkhe-mobile-wer",
  "ed25519-dalek",
  "rand 0.8.8",
  "serde",
@@ -280,7 +290,9 @@ dependencies = [
  "arkhe-petals-adapter",
  "arkhe-spice",
  "arkhe-test-utils",
- "ed25519-dalek",
+ "dcap-qvl",
+ "omninode-service",
+ "parity-scale-codec",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -956,6 +968,7 @@ dependencies = [
  "elliptic-curve",
  "rfc6979",
  "signature 3.0.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -965,7 +978,7 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
- "pkcs8",
+ "pkcs8 0.10.2",
  "signature 2.2.0",
 ]
 
@@ -1003,6 +1016,7 @@ dependencies = [
  "ff",
  "group",
  "hybrid-array",
+ "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sec1",
  "subtle",
@@ -1814,8 +1828,12 @@ dependencies = [
 name = "omninode-service"
 version = "0.1.0"
 dependencies = [
+ "arkhe-afir",
  "arkhe-core",
+ "arkhe-crypto",
+ "arkhe-inference-router",
  "arkhe-omninode-client",
+ "arkhe-spice",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -1946,6 +1964,16 @@ checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
  "der 0.7.10",
  "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -2762,6 +2790,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3386,6 +3435,7 @@ dependencies = [
  "const-oid 0.10.3",
  "der 0.8.3",
  "spki 0.8.1",
+ "tls_codec",
 ]
 
 [[package]]
