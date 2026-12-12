@@ -361,7 +361,7 @@ impl EpistemicEconomicVerifier {
             &proof.signer_public_key,
             &msg,
             &proof.signature,
-            Some(&proof.trusted_signers),
+            &proof.trusted_signers,
         )
     }
 

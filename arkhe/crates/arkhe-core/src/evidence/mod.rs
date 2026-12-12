@@ -122,6 +122,21 @@ pub fn generate_ed25519_keypair() -> ([u8; ED25519_PUBLIC_KEY_LEN], [u8; ED25519
     (pk, sk.to_bytes())
 }
 
+/// Derives the 32-byte Ed25519 public key from a 32-byte secret key.
+pub fn derive_ed25519_public_key(
+    secret_key: &[u8],
+) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], EvidenceError> {
+    let sk_arr: [u8; ED25519_SECRET_KEY_LEN] =
+        secret_key
+            .try_into()
+            .map_err(|_| EvidenceError::InvalidKeyLength {
+                expected: ED25519_SECRET_KEY_LEN,
+                got: secret_key.len(),
+            })?;
+    let sk = SigningKey::from_bytes(&sk_arr);
+    Ok(sk.verifying_key().to_bytes())
+}
+
 /// Signs `message` with a 32-byte Ed25519 secret key.
 pub fn sign_ed25519(
     secret_key: &[u8],
@@ -180,7 +195,7 @@ pub fn verify_ed25519_pinned(
     if trusted_keys.is_empty() {
         return false;
     }
-    verify_ed25519(public_key, message, signature, Some(trusted_keys))
+    verify_ed25519(public_key, message, signature, trusted_keys)
 }
 
 /// Generates a FIPS 204 ML-DSA-65 keypair as `(public_key_bytes, secret_key_bytes)`.
@@ -248,7 +263,7 @@ pub fn verify_mldsa65_pinned(
     if trusted_keys.is_empty() {
         return false;
     }
-    verify_mldsa65(public_key, message, signature, Some(trusted_keys))
+    verify_mldsa65(public_key, message, signature, trusted_keys)
 }
 
 /// Canonical Attestation Record shared across Rust and Python (`packages/arkhe-attestation`).
@@ -594,15 +609,15 @@ pub fn evaluate_rfc0002_conformance(
         let (Some(sig_hex), Some(pk_hex)) = (
             vr.get("signature_hex").and_then(|v| v.as_str()),
             vr.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
-        ) {
-            let sig = hex::decode(sig_hex)
-                .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-            let pk = hex::decode(pk_hex)
-                .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-            let trusted = vec![pk.clone()];
-            if !verify_ed25519(&pk, &sig_msg, &sig, &trusted) {
-                return Ok("SIGNATURE_INVALID".into());
-            }
+        ) else {
+            return Ok("SIGNATURE_INVALID".into());
+        };
+        let sig = hex::decode(sig_hex)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        let pk = hex::decode(pk_hex)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        if !verify_ed25519(&pk, &sig_msg, &sig, trusted_keys) {
+            return Ok("SIGNATURE_INVALID".into());
         }
 
 impl TrustStore {
@@ -673,8 +688,7 @@ impl TrustStore {
                 let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", item)?;
                 let sig = hex::decode(sig_hex).unwrap_or_default();
                 let pk = hex::decode(pk_hex).unwrap_or_default();
-                let trusted = vec![pk.clone()];
-                verify_ed25519(&pk, &sig_msg, &sig, &trusted)
+                verify_ed25519(&pk, &sig_msg, &sig, trusted_keys)
             } else {
                 item.get("signature_valid")
                     .and_then(|v| v.as_bool())
