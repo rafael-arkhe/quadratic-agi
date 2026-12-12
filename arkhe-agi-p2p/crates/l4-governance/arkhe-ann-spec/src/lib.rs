@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 pub mod rsi_evidence;
 pub use rsi_evidence::{
-    verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, RSI_STEP_DELTA_SCHEMA_VERSION,
+    default_v1_convergence_bounds, verify_rsi_evidence_bundle,
+    verify_rsi_evidence_bundle_with_bounds, RsiEvidenceBundle, RsiEvidenceError,
+    DEFAULT_V1_MAX_GRAD_NORM_FP, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 
 /// Fixed-point scaling factor (10^6, micro-units) used for deterministic
