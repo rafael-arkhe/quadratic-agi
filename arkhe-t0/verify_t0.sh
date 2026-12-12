@@ -2,26 +2,46 @@
 set -euo pipefail
 
 HASHES_ONLY=0
+MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
 
 usage() {
     cat <<'EOF'
-Usage: verify_t0.sh [--hashes-only] [-h|--help]
+Usage: verify_t0.sh [--manifest <file>] [--hashes-only] [-h|--help]
 
-Verifies the Arkhe T0 manifest (T0.json):
-  1. Validates T0.json schema, non-empty artifacts, and >= 1 normative: true entry.
+Verifies an Arkhe sealed manifest (default: T0.json; override via --manifest or MANIFEST_FILE):
+  1. Validates manifest JSON schema, non-empty artifacts, and >= 1 normative: true entry.
   2. Verifies SHA-256 digests of all listed artifacts (safe for paths with spaces).
   3. Unless --hashes-only is passed, verifies signatures.sigstore_bundle with
      cosign verify-blob and signatures.git_commit with git verify-commit.
 
 Options:
-  --hashes-only   Verify manifest schema and file SHA-256 hashes only (skips
-                  cosign and git commit signature verification with a warning).
-  -h, --help      Show this help message and exit.
+  --manifest <file>  Manifest filename inside T0_DIR (default: T0.json).
+  --hashes-only      Verify manifest schema and file SHA-256 hashes only (skips
+                     cosign and git commit signature verification with a warning).
+  -h, --help         Show this help message and exit.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --manifest)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ --manifest requires a non-empty filename argument." >&2
+                usage >&2
+                exit 1
+            fi
+            MANIFEST_FILE="$2"
+            shift 2
+            ;;
+        --manifest=*)
+            MANIFEST_FILE="${1#*=}"
+            if [ -z "$MANIFEST_FILE" ]; then
+                echo "❌ --manifest requires a non-empty filename argument." >&2
+                usage >&2
+                exit 1
+            fi
+            shift
+            ;;
         --hashes-only)
             HASHES_ONLY=1
             shift
@@ -40,12 +60,12 @@ done
 
 # Check required hash/JSON tools
 if ! command -v jq >/dev/null 2>&1; then
-    echo "❌ jq could not be found. Please install jq to verify T0.json." >&2
+    echo "❌ jq could not be found. Please install jq to verify $MANIFEST_FILE." >&2
     exit 1
 fi
 
 if ! command -v sha256sum >/dev/null 2>&1; then
-    echo "❌ sha256sum could not be found. Please install coreutils to verify T0.json." >&2
+    echo "❌ sha256sum could not be found. Please install coreutils to verify $MANIFEST_FILE." >&2
     exit 1
 fi
 
@@ -53,12 +73,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${T0_DIR:-$SCRIPT_DIR}"
 cd "$WORK_DIR"
 
-if [ ! -f "T0.json" ]; then
-    echo "❌ T0.json not found in $WORK_DIR." >&2
+if [ ! -f "$MANIFEST_FILE" ]; then
+    echo "❌ $MANIFEST_FILE not found in $WORK_DIR." >&2
     exit 1
 fi
 
-echo "Validating T0.json manifest schema..."
+echo "Validating $MANIFEST_FILE manifest schema..."
 
 # Fail closed on invalid JSON, empty artifacts, invalid artifact entries,
 # zero normative: true entries, or missing signatures metadata.
@@ -75,12 +95,12 @@ if ! jq -e '
     (.signatures | type == "object") and
     (.signatures.git_commit | type == "string" and length > 0) and
     (.signatures.sigstore_bundle | type == "string" and length > 0)
-' T0.json >/dev/null 2>&1; then
-    echo "❌ Invalid T0.json manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, and signatures metadata." >&2
+' "$MANIFEST_FILE" >/dev/null 2>&1; then
+    echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, and signatures metadata." >&2
     exit 1
 fi
 
-echo "Verifying T0.json file hashes..."
+echo "Verifying $MANIFEST_FILE file hashes..."
 
 FAILED=0
 CHECKED=0
@@ -103,10 +123,10 @@ while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
         echo "   Actual:   $ACTUAL_HASH" >&2
         FAILED=1
     fi
-done < <(jq -j '.artifacts[] | .path, "\u0000", .sha256, "\u0000"' T0.json)
+done < <(jq -j '.artifacts[] | .path, "\u0000", .sha256, "\u0000"' "$MANIFEST_FILE")
 
 if [ "$CHECKED" -eq 0 ]; then
-    echo "❌ No artifacts were verified from T0.json." >&2
+    echo "❌ No artifacts were verified from $MANIFEST_FILE." >&2
     exit 1
 fi
 
@@ -123,14 +143,14 @@ if [ "$HASHES_ONLY" -eq 1 ]; then
 fi
 
 echo ""
-echo "Verifying T0.json cryptographic signatures..."
+echo "Verifying $MANIFEST_FILE cryptographic signatures..."
 
-GIT_COMMIT="$(jq -er '.signatures.git_commit' T0.json)"
-SIGSTORE_BUNDLE="$(jq -er '.signatures.sigstore_bundle' T0.json)"
-COSIGN_PUBLIC_KEY="$(jq -r '.signatures.cosign_public_key // empty' T0.json)"
-CERT_IDENTITY="$(jq -r '.signatures.certificate_identity // empty' T0.json)"
-CERT_OIDC_ISSUER="$(jq -r '.signatures.certificate_oidc_issuer // empty' T0.json)"
-GIT_ALLOWED_SIGNERS="$(jq -r '.signatures.git_allowed_signers // empty' T0.json)"
+GIT_COMMIT="$(jq -er '.signatures.git_commit' "$MANIFEST_FILE")"
+SIGSTORE_BUNDLE="$(jq -er '.signatures.sigstore_bundle' "$MANIFEST_FILE")"
+COSIGN_PUBLIC_KEY="$(jq -r '.signatures.cosign_public_key // empty' "$MANIFEST_FILE")"
+CERT_IDENTITY="$(jq -r '.signatures.certificate_identity // empty' "$MANIFEST_FILE")"
+CERT_OIDC_ISSUER="$(jq -r '.signatures.certificate_oidc_issuer // empty' "$MANIFEST_FILE")"
+GIT_ALLOWED_SIGNERS="$(jq -r '.signatures.git_allowed_signers // empty' "$MANIFEST_FILE")"
 
 # Reject PENDING or malformed commit SHAs
 if [ "$GIT_COMMIT" = "PENDING" ] || [[ ! "$GIT_COMMIT" =~ ^[0-9a-f]{40,64}$ ]]; then
@@ -156,18 +176,18 @@ if [ -n "$COSIGN_PUBLIC_KEY" ]; then
         exit 1
     fi
     if jq -e '.rekorBundle != null' "$SIGSTORE_BUNDLE" >/dev/null 2>&1; then
-        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" T0.json
+        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" "$MANIFEST_FILE"
     else
-        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" --offline --insecure-ignore-tlog T0.json
+        cosign verify-blob --key "$COSIGN_PUBLIC_KEY" --bundle "$SIGSTORE_BUNDLE" --offline --insecure-ignore-tlog "$MANIFEST_FILE"
     fi
 elif [ -n "$CERT_IDENTITY" ] && [ -n "$CERT_OIDC_ISSUER" ]; then
     cosign verify-blob \
         --bundle "$SIGSTORE_BUNDLE" \
         --certificate-identity "$CERT_IDENTITY" \
         --certificate-oidc-issuer "$CERT_OIDC_ISSUER" \
-        T0.json
+        "$MANIFEST_FILE"
 else
-    echo "❌ T0.json must specify either signatures.cosign_public_key or both signatures.certificate_identity and signatures.certificate_oidc_issuer." >&2
+    echo "❌ $MANIFEST_FILE must specify either signatures.cosign_public_key or both signatures.certificate_identity and signatures.certificate_oidc_issuer." >&2
     exit 1
 fi
 
@@ -196,4 +216,4 @@ else
 fi
 
 echo "✅ Git commit signature verified: $GIT_COMMIT"
-echo "✅ T0 verification PASSED."
+echo "✅ $MANIFEST_FILE verification PASSED."
