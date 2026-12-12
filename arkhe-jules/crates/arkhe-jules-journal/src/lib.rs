@@ -1,3 +1,7 @@
+pub mod sqlite;
+
+pub use sqlite::SqliteJournal;
+
 use arkhe_jules_core::ContentHash;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -18,8 +22,16 @@ pub enum JournalError {
     Io(#[from] std::io::Error),
     #[error("journal serialization error: {0}")]
     Serialization(String),
+    #[error("journal sqlite error: {0}")]
+    Sqlite(String),
     #[error("operation {operation_id} not found in journal")]
     OperationNotFound { operation_id: ContentHash },
+    #[error("operation {operation_id} has a conflicting journal entry")]
+    Conflict { operation_id: ContentHash },
+    #[error("lease token mismatch for operation {operation_id}")]
+    LeaseMismatch { operation_id: ContentHash },
+    #[error("operation {operation_id} has no recorded session_name for reconciliation")]
+    MissingSessionName { operation_id: ContentHash },
     #[error(
         "invalid journal state transition for {operation_id}: cannot transition from {from:?} to {to:?}"
     )]
@@ -36,9 +48,18 @@ impl From<serde_json::Error> for JournalError {
     }
 }
 
+impl From<rusqlite::Error> for JournalError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
-    Pending,
+    #[serde(alias = "Pending")]
+    Admitted,
+    InFlight,
+    AwaitingReview,
     Completed,
     Failed,
     ManualReconciliationRequired,
@@ -48,6 +69,11 @@ pub enum Status {
 pub enum AdmissionResult {
     New,
     AlreadyCompleted {
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        response: Vec<u8>,
+    },
+    AwaitingReview {
         operation_id: ContentHash,
         parameters_digest: ContentHash,
         response: Vec<u8>,
@@ -75,6 +101,16 @@ pub struct JournalEntry {
     pub parameters_digest: ContentHash,
     pub status: Status,
     pub conflicted: bool,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub session_name: Option<String>,
+    #[serde(default)]
+    pub session_url: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub request_payload: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +119,16 @@ struct Entry {
     status: Status,
     conflicted: bool,
     response: Option<Vec<u8>>,
+    #[serde(default)]
+    lease_id: Option<String>,
+    #[serde(default)]
+    session_name: Option<String>,
+    #[serde(default)]
+    session_url: Option<String>,
+    #[serde(default)]
+    failure_reason: Option<String>,
+    #[serde(default)]
+    request_payload: Option<Vec<u8>>,
 }
 
 fn admit_in_map(
@@ -96,9 +142,14 @@ fn admit_in_map(
                 operation_id,
                 Entry {
                     parameters_digest,
-                    status: Status::Pending,
+                    status: Status::Admitted,
                     conflicted: false,
                     response: None,
+                    lease_id: None,
+                    session_name: None,
+                    session_url: None,
+                    failure_reason: None,
+                    request_payload: None,
                 },
             );
             (AdmissionResult::New, true)
@@ -110,9 +161,14 @@ fn admit_in_map(
         }
         Some(e) => {
             let result = match e.status {
-                Status::Pending => AdmissionResult::InFlight {
+                Status::Admitted | Status::InFlight => AdmissionResult::InFlight {
                     operation_id,
                     parameters_digest,
+                },
+                Status::AwaitingReview => AdmissionResult::AwaitingReview {
+                    operation_id,
+                    parameters_digest,
+                    response: e.response.clone().unwrap_or_default(),
                 },
                 Status::Completed => AdmissionResult::AlreadyCompleted {
                     operation_id,
@@ -135,6 +191,62 @@ fn admit_in_map(
     }
 }
 
+fn acquire_lease_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    parameters_digest: ContentHash,
+    lease_id: &str,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    if entry.conflicted || entry.parameters_digest != parameters_digest {
+        return Err(JournalError::Conflict { operation_id });
+    }
+    if entry.status != Status::Admitted {
+        return Err(JournalError::InvalidTransition {
+            operation_id,
+            from: entry.status,
+            to: Status::InFlight,
+        });
+    }
+    entry.status = Status::InFlight;
+    entry.lease_id = Some(lease_id.to_owned());
+    Ok(())
+}
+
+fn resume_for_reconciliation_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    parameters_digest: ContentHash,
+    lease_id: &str,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    if entry.conflicted || entry.parameters_digest != parameters_digest {
+        return Err(JournalError::Conflict { operation_id });
+    }
+    if entry.session_name.is_none() {
+        return Err(JournalError::MissingSessionName { operation_id });
+    }
+    if entry.lease_id.as_deref() != Some(lease_id) {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
+    match entry.status {
+        Status::InFlight => Ok(()),
+        Status::ManualReconciliationRequired => {
+            entry.status = Status::InFlight;
+            Ok(())
+        }
+        other => Err(JournalError::InvalidTransition {
+            operation_id,
+            from: other,
+            to: Status::InFlight,
+        }),
+    }
+}
+
 fn transition_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
@@ -144,7 +256,8 @@ fn transition_in_map(
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    if entry.conflicted || entry.status != Status::Pending {
+    let allowed_source = matches!(entry.status, Status::Admitted | Status::InFlight);
+    if entry.conflicted || !allowed_source {
         return Err(JournalError::InvalidTransition {
             operation_id,
             from: entry.status,
@@ -167,6 +280,11 @@ fn get_entry_in_map(
         parameters_digest: e.parameters_digest,
         status: e.status,
         conflicted: e.conflicted,
+        lease_id: e.lease_id.clone(),
+        session_name: e.session_name.clone(),
+        session_url: e.session_url.clone(),
+        failure_reason: e.failure_reason.clone(),
+        request_payload: e.request_payload.clone(),
     })
 }
 
@@ -237,6 +355,35 @@ impl InMemoryJournal {
             Status::ManualReconciliationRequired,
             None,
         )
+    }
+
+    pub fn acquire_lease(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        acquire_lease_in_map(&mut g, operation_id, parameters_digest, lease_id)
+    }
+
+    pub fn resume_for_reconciliation(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        resume_for_reconciliation_in_map(&mut g, operation_id, parameters_digest, lease_id)
+    }
+
+    pub fn mark_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        transition_in_map(&mut g, operation_id, Status::AwaitingReview, Some(response))
     }
 }
 
@@ -411,6 +558,50 @@ impl FileJournal {
         operation_id: ContentHash,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(operation_id, Status::ManualReconciliationRequired, None)
+    }
+
+    pub fn acquire_lease(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let prev = g.get(&operation_id).cloned();
+        acquire_lease_in_map(&mut g, operation_id, parameters_digest, lease_id)?;
+        if let Err(err) = self.persist(&g) {
+            if let Some(old) = prev {
+                g.insert(operation_id, old);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn resume_for_reconciliation(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let prev = g.get(&operation_id).cloned();
+        resume_for_reconciliation_in_map(&mut g, operation_id, parameters_digest, lease_id)?;
+        if let Err(err) = self.persist(&g) {
+            if let Some(old) = prev {
+                g.insert(operation_id, old);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn mark_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        self.transition_and_persist(operation_id, Status::AwaitingReview, Some(response))
     }
 }
 
