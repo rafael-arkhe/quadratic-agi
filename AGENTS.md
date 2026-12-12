@@ -34,43 +34,26 @@ python3 ../arkhe/tools/scripts/validate_workflows.py \
   --strict-files .github/workflows/<arquivo-modificado>.yml
 ```
 
-## Guardrails de `pre-commit` e Auditoria Centralizada
+## Verificação em Camadas (`p2p-ci`)
 
-Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
+Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
 
-```bash
-pip install pre-commit
-pre-commit install
-pre-commit run --all-files
-```
+### Portão Rápido de Pull Request (`rust-check` e `ts-check`, bloqueantes)
 
-## Verificações Locais de Rust e Python
-
-### Rust (`build_and_test`)
-
-Workflow de CI: job `build_and_test` em `.github/workflows/ci.yml` (executado nos workspaces `arkhe`, `arkhe-agi-p2p`, `arkhe-jules` e `arkhe-linux/verify/arkhe-verify-host`).
+Antes de abrir um pull request que altere `arkhe-agi-p2p/**` ou `crates/arkhe-mmr/**`, execute localmente as verificações determinísticas de Rust e TypeScript:
 
 ```bash
-for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do
-  (
-    cd "$ws"
-    cargo fmt --check
-    cargo clippy --workspace -- -D warnings
-    cargo build --locked --workspace
-    cargo test --locked --workspace
-  ) || exit 1
-done
-```
+cd arkhe-agi-p2p
 
-### Python (`verify_golden_vectors` e subsistemas Python)
+# Verificações Rust (formatação, clippy, compilação e testes)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace
+cargo test --workspace
 
-Workflows de CI: job `verify_golden_vectors` em `.github/workflows/ci.yml` e job `test` em `.github/workflows/ci-python.yml`.
-
-```bash
-uv lock --check
-uv sync --frozen --only-group dev --no-install-workspace
-uv run --offline --no-sync python scripts/generate_vectors.py --check
-python3 scripts/check_pt_br_locale.py
-pytest packages/agi-core/tests/ -v
-pytest causal-topological-blockchain/tests/ -v
+# Verificações TypeScript (Turbo lint, build e test)
+pnpm install --no-frozen-lockfile
+pnpm run lint
+pnpm run build
+pnpm run test
 ```

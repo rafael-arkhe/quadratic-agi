@@ -17,8 +17,8 @@ pub enum ReceiptError {
 /// Length-prefixed field. A field the u32 prefix cannot express is refused, never
 /// truncated: a truncated length would let two different inputs share an encoding.
 fn put(out: &mut Vec<u8>, field_name: &'static str, field: &[u8]) -> Result<(), ReceiptError> {
-    let len = u32::try_from(field.len())
-        .map_err(|_| ReceiptError::FieldTooLong { field: field_name })?;
+    let len =
+        u32::try_from(field.len()).map_err(|_| ReceiptError::FieldTooLong { field: field_name })?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(field);
     Ok(())
@@ -64,11 +64,7 @@ impl AfirReceipt {
         data.extend_from_slice(input_digest.as_bytes());
         data.extend_from_slice(output_digest.as_bytes());
         data.extend_from_slice(inference_root.as_bytes());
-        put(
-            &mut data,
-            "signer_public_key",
-            &signer_public_key.key_bytes,
-        )?;
+        put(&mut data, "signer_public_key", &signer_public_key.key_bytes)?;
         Ok(data)
     }
 }
