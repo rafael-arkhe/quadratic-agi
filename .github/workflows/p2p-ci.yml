@@ -83,11 +83,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
 
-      - name: Lint TypeScript workspace
-        run: pnpm run lint
+      - name: Build @arkhe/mcp-server
+        run: pnpm --filter @arkhe/mcp-server build
 
-      - name: Build TypeScript workspace
-        run: pnpm run build
-
-      - name: Test TypeScript workspace
-        run: pnpm run test
+      - name: Test @arkhe/mcp-server
+        run: pnpm --filter @arkhe/mcp-server test

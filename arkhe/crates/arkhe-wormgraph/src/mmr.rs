@@ -1,71 +1,38 @@
-//! Pure-Rust BLAKE3 Merkle Mountain Range (MMR) for append-only evidential storage.
+//! Acumulador Merkle Mountain Range (MMR) `AKG-MMR-v2` para o daemon evidencial.
+//!
+//! Delega integralmente a implementação criptográfica (`BLAKE3`, separadores
+//! `0x00`/`0x01`/`0x02`, `total_leaves` em `u64` little-endian, bagging da
+//! direita para a esquerda e raiz vazia `BLAKE3("")`) ao crate canônico
+//! [`arkhe_mmr`], garantindo interoperabilidade determinística com
+//! `@arkhe/mcp-server` e demais verificadores `AKG-MMR-v2`.
 
-use serde::{Deserialize, Serialize};
+pub use arkhe_mmr::{
+    bag_hash, bag_peaks, empty_root, leaf_hash, mountain_layout, node_hash,
+    verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
+    verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
+    MAX_CONSISTENCY_PROOF_VECTOR_LEN, MAX_INCLUSION_PROOF_HASHES, PROFILE_DIGEST_HEX, PROFILE_ID,
+    PROFILE_VERSION,
+};
 
 pub const BLAKE3_LEN: usize = 32;
-const MMR_ROOT_DOMAIN: &[u8] = b"arkhe-mmr/root/v1";
 
-pub fn mmr_leaf_hash(leaf: &[u8]) -> [u8; BLAKE3_LEN] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&[0x00]);
-    hasher.update(leaf);
-    *hasher.finalize().as_bytes()
+/// Alias tipado para provas de consistência `AKG-MMR-v2`.
+pub type MmrConsistencyProof = ConsistencyProof;
+
+/// Alias tipado para provas de inclusão `AKG-MMR-v2`.
+pub type MmrInclusionProof = InclusionProof;
+
+/// Deriva o digest canônico de 32 bytes de um registro evidencial antes de
+/// inseri-lo como folha `AKG-MMR-v2` (`LeafHash = BLAKE3(0x00 || digest)`).
+pub fn record_leaf_digest(leaf_bytes: &[u8]) -> [u8; BLAKE3_LEN] {
+    *blake3::hash(leaf_bytes).as_bytes()
 }
 
-pub fn mmr_node_hash(left: &[u8; BLAKE3_LEN], right: &[u8; BLAKE3_LEN]) -> [u8; BLAKE3_LEN] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&[0x01]);
-    hasher.update(left);
-    hasher.update(right);
-    *hasher.finalize().as_bytes()
-}
-
-pub fn bag_mmr_peaks(leaf_count: u64, peaks: &[[u8; BLAKE3_LEN]]) -> [u8; BLAKE3_LEN] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(MMR_ROOT_DOMAIN);
-    hasher.update(&leaf_count.to_be_bytes());
-    for peak in peaks {
-        hasher.update(peak);
-    }
-    *hasher.finalize().as_bytes()
-}
-
-pub fn mountain_ranges(leaf_count: u64) -> Vec<(u64, u32)> {
-    let mut ranges = Vec::new();
-    let mut offset = 0u64;
-    for bit in (0..64u32).rev() {
-        let size = 1u64 << bit;
-        if (leaf_count & size) != 0 {
-            ranges.push((offset, bit));
-            offset += size;
-        }
-    }
-    ranges
-}
-
-fn perfect_tree_root(leaf_hashes: &[[u8; BLAKE3_LEN]]) -> [u8; BLAKE3_LEN] {
-    debug_assert!(!leaf_hashes.is_empty() && leaf_hashes.len().is_power_of_two());
-    let mut level = leaf_hashes.to_vec();
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len() / 2);
-        for pair in level.as_chunks::<2>().0 {
-            next.push(mmr_node_hash(&pair[0], &pair[1]));
-        }
-        level = next;
-    }
-    level[0]
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MmrConsistencyProof {
-    pub old_peaks_hex: Vec<String>,
-    pub right_siblings_hex: Vec<String>,
-    pub new_only_peaks_hex: Vec<String>,
-}
-
+/// Acumulador append-only `AKG-MMR-v2` apoiado no crate canônico [`arkhe_mmr::Mmr`].
 #[derive(Debug, Clone, Default)]
 pub struct Blake3Mmr {
-    leaf_hashes: Vec<[u8; BLAKE3_LEN]>,
+    inner: Mmr,
+    leaves: Vec<[u8; BLAKE3_LEN]>,
 }
 
 impl Blake3Mmr {
@@ -74,273 +41,201 @@ impl Blake3Mmr {
     }
 
     pub fn len(&self) -> u64 {
-        self.leaf_hashes.len() as u64
+        self.inner.leaf_count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.leaf_hashes.is_empty()
+        self.inner.is_empty()
     }
 
-    pub fn push(&mut self, leaf: &[u8]) -> u64 {
-        let idx = self.leaf_hashes.len() as u64;
-        self.leaf_hashes.push(mmr_leaf_hash(leaf));
-        idx
+    /// Compromete os bytes canônicos de um registro evidencial como uma folha
+    /// de 32 bytes (`BLAKE3(leaf_bytes)`) no MMR `AKG-MMR-v2`.
+    pub fn push(&mut self, leaf_bytes: &[u8]) -> u64 {
+        let digest = record_leaf_digest(leaf_bytes);
+        self.push_leaf(digest)
     }
 
+    /// Insere diretamente uma folha de 32 bytes no MMR `AKG-MMR-v2`.
+    pub fn push_leaf(&mut self, leaf: [u8; BLAKE3_LEN]) -> u64 {
+        self.leaves.push(leaf);
+        self.inner.append(leaf)
+    }
+
+    /// Retorna os picos das montanhas (esquerda para a direita) no tamanho `size`.
     pub fn peaks_at(&self, size: u64) -> Vec<[u8; BLAKE3_LEN]> {
-        let mut peaks = Vec::new();
-        for (start, height) in mountain_ranges(size) {
-            let len = 1usize << height;
-            peaks.push(perfect_tree_root(
-                &self.leaf_hashes[start as usize..start as usize + len],
-            ));
+        if size == self.len() {
+            return self.inner.peaks();
         }
-        peaks
+        let prefix = Mmr::from_leaves(&self.leaves[..size as usize]);
+        prefix.peaks()
     }
 
+    /// Retorna a raiz `AKG-MMR-v2` atual.
     pub fn root(&self) -> [u8; BLAKE3_LEN] {
-        self.root_at(self.len())
+        self.inner.root()
     }
 
+    /// Retorna a raiz `AKG-MMR-v2` para o prefixo de tamanho `size`.
     pub fn root_at(&self, size: u64) -> [u8; BLAKE3_LEN] {
-        let peaks = self.peaks_at(size);
-        bag_mmr_peaks(size, &peaks)
+        if size == self.len() {
+            return self.inner.root();
+        }
+        let prefix = Mmr::from_leaves(&self.leaves[..size as usize]);
+        prefix.root()
     }
 
-    pub fn inclusion_proof(&self, leaf_index: u64) -> Option<Vec<u8>> {
-        let tree_size = self.len();
-        if leaf_index >= tree_size {
-            return None;
-        }
-        let ranges = mountain_ranges(tree_size);
-        let mut mountain_idx = 0usize;
-        let mut mountain_start = 0u64;
-        let mut mountain_height = 0u32;
-        let mut peaks = Vec::with_capacity(ranges.len());
-
-        for (i, &(start, height)) in ranges.iter().enumerate() {
-            let size = 1u64 << height;
-            let peak =
-                perfect_tree_root(&self.leaf_hashes[start as usize..(start + size) as usize]);
-            peaks.push(peak);
-            if leaf_index >= start && leaf_index < start + size {
-                mountain_idx = i;
-                mountain_start = start;
-                mountain_height = height;
-            }
-        }
-
-        let mountain_size = 1usize << mountain_height;
-        let mut level = self.leaf_hashes
-            [mountain_start as usize..mountain_start as usize + mountain_size]
-            .to_vec();
-        let mut pos = (leaf_index - mountain_start) as usize;
-        let mut proof =
-            Vec::with_capacity(((mountain_height as usize) + peaks.len().saturating_sub(1)) * 32);
-
-        for _ in 0..mountain_height {
-            let sibling_pos = pos ^ 1;
-            proof.extend_from_slice(&level[sibling_pos]);
-            let mut next = Vec::with_capacity(level.len() / 2);
-            for pair in level.as_chunks::<2>().0 {
-                next.push(mmr_node_hash(&pair[0], &pair[1]));
-            }
-            level = next;
-            pos /= 2;
-        }
-
-        for (i, peak) in peaks.iter().enumerate() {
-            if i != mountain_idx {
-                proof.extend_from_slice(peak);
-            }
-        }
-
-        Some(proof)
+    /// Gera uma prova de inclusão `AKG-MMR-v2` O(log N) para `leaf_index`.
+    pub fn inclusion_proof(&self, leaf_index: u64) -> Result<InclusionProof, MmrError> {
+        let idx = usize::try_from(leaf_index).map_err(|_| MmrError::IndexOutOfBounds {
+            index: leaf_index,
+            len: self.len(),
+        })?;
+        self.inner.generate_proof(idx)
     }
 
+    /// Gera uma prova de consistência M-para-N `AKG-MMR-v2` entre `first_size` e `second_size`.
     pub fn consistency_proof(
         &self,
         first_size: u64,
         second_size: u64,
-    ) -> Option<MmrConsistencyProof> {
+    ) -> Result<ConsistencyProof, MmrError> {
         if first_size > second_size || second_size > self.len() {
-            return None;
-        }
-        let old_ranges = mountain_ranges(first_size);
-        let new_ranges = mountain_ranges(second_size);
-
-        let old_peaks_hex: Vec<String> = old_ranges
-            .iter()
-            .map(|&(start, height)| {
-                let len = 1usize << height;
-                hex::encode(perfect_tree_root(
-                    &self.leaf_hashes[start as usize..start as usize + len],
-                ))
-            })
-            .collect();
-
-        if first_size == 0 {
-            let new_only_peaks_hex: Vec<String> = new_ranges
-                .iter()
-                .map(|&(start, height)| {
-                    let len = 1usize << height;
-                    hex::encode(perfect_tree_root(
-                        &self.leaf_hashes[start as usize..start as usize + len],
-                    ))
-                })
-                .collect();
-            return Some(MmrConsistencyProof {
-                old_peaks_hex,
-                right_siblings_hex: Vec::new(),
-                new_only_peaks_hex,
+            return Err(MmrError::InvalidConsistencyRange {
+                old_size: first_size,
+                new_size: second_size,
             });
         }
-
-        let mut right_siblings_hex = Vec::new();
-        let mut new_only_peaks_hex = Vec::new();
-
-        for &(new_start, new_height) in &new_ranges {
-            let new_end = new_start + (1u64 << new_height);
-            if new_end <= first_size {
-                continue;
-            }
-            if new_start >= first_size {
-                let len = 1usize << new_height;
-                new_only_peaks_hex.push(hex::encode(perfect_tree_root(
-                    &self.leaf_hashes[new_start as usize..new_start as usize + len],
-                )));
-                continue;
-            }
-            let mut cursor = first_size;
-            while cursor < new_end {
-                let step = 1u64 << cursor.trailing_zeros();
-                let right =
-                    perfect_tree_root(&self.leaf_hashes[cursor as usize..(cursor + step) as usize]);
-                right_siblings_hex.push(hex::encode(right));
-                cursor += step;
-            }
+        let old_size = usize::try_from(first_size).map_err(|_| MmrError::IntegerOverflow)?;
+        if second_size == self.len() {
+            return self.inner.generate_consistency_proof(old_size);
         }
-
-        Some(MmrConsistencyProof {
-            old_peaks_hex,
-            right_siblings_hex,
-            new_only_peaks_hex,
-        })
+        let end = usize::try_from(second_size).map_err(|_| MmrError::IntegerOverflow)?;
+        let prefix = Mmr::from_leaves(&self.leaves[..end]);
+        prefix.generate_consistency_proof(old_size)
     }
 }
 
-pub fn verify_mmr_consistency(
-    first_size: u64,
-    second_size: u64,
-    first_root: &[u8; BLAKE3_LEN],
-    second_root: &[u8; BLAKE3_LEN],
-    proof: &MmrConsistencyProof,
+/// Verifica uma prova de inclusão `AKG-MMR-v2` para `leaf` contra `expected_root`.
+pub fn verify_mmr_inclusion(
+    leaf: &[u8; BLAKE3_LEN],
+    proof: &InclusionProof,
+    expected_root: &[u8; BLAKE3_LEN],
 ) -> bool {
-    if first_size > second_size {
-        return false;
-    }
-    if first_size == second_size {
-        return first_root == second_root;
-    }
+    verify_inclusion_proof(leaf, proof, expected_root)
+}
 
-    let old_ranges = mountain_ranges(first_size);
-    let new_ranges = mountain_ranges(second_size);
+/// Verifica uma prova de consistência `AKG-MMR-v2` entre `old_root` e `new_root`.
+pub fn verify_mmr_consistency(
+    old_root: &[u8; BLAKE3_LEN],
+    new_root: &[u8; BLAKE3_LEN],
+    proof: &ConsistencyProof,
+) -> bool {
+    verify_consistency_proof(old_root, new_root, proof)
+}
 
-    if proof.old_peaks_hex.len() != old_ranges.len() {
-        return false;
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut old_peaks = Vec::with_capacity(old_ranges.len());
-    for h in &proof.old_peaks_hex {
-        let Ok(bytes) = hex::decode(h) else {
-            return false;
-        };
-        let Ok(arr) = <[u8; BLAKE3_LEN]>::try_from(bytes.as_slice()) else {
-            return false;
-        };
-        old_peaks.push(arr);
+    fn test_leaf(n: u8) -> [u8; 32] {
+        let mut leaf = [0u8; 32];
+        leaf[31] = n;
+        leaf
     }
 
-    if &bag_mmr_peaks(first_size, &old_peaks) != first_root {
-        return false;
-    }
+    #[test]
+    fn reproduces_akg_mmr_v2_golden_vectors_mmr_000_to_007() {
+        let expected_roots: &[(u8, &str)] = &[
+            (
+                0,
+                "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            ),
+            (
+                1,
+                "60499eb380feaca0c5b5385982e20abe3b4b3ef7ff5037dfad344b5f8a802c7b",
+            ),
+            (
+                2,
+                "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+            ),
+            (
+                3,
+                "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
+            ),
+            (
+                4,
+                "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+            ),
+            (
+                5,
+                "0fe4f06ecbc8bde7d1b8ce50c19575f050d1d69110f1112a3109e7fccc86582f",
+            ),
+            (
+                7,
+                "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+            ),
+        ];
 
-    let mut right_siblings = proof.right_siblings_hex.iter();
-    let mut new_only_peaks = proof.new_only_peaks_hex.iter();
-    let mut reconstructed_new_peaks = Vec::with_capacity(new_ranges.len());
-    let mut old_idx = 0usize;
+        let mut mmr = Blake3Mmr::new();
+        assert_eq!(hex::encode(mmr.root()), expected_roots[0].1);
 
-    for &(new_start, new_height) in &new_ranges {
-        let new_end = new_start + (1u64 << new_height);
-        if new_end <= first_size {
-            let Some(&(old_start, old_height)) = old_ranges.get(old_idx) else {
-                return false;
-            };
-            if old_start != new_start || old_height != new_height {
-                return false;
+        for count in 1u8..=7 {
+            mmr.push_leaf(test_leaf(count));
+            if let Some(&(_, expected_hex)) = expected_roots.iter().find(|&&(n, _)| n == count) {
+                let root = mmr.root();
+                assert_eq!(
+                    hex::encode(root),
+                    expected_hex,
+                    "root mismatch at {count} leaves"
+                );
+
+                let target = if count <= 2 { (count - 1) as u64 } else { 2 };
+                let proof = mmr.inclusion_proof(target).expect("inclusion proof");
+                assert_eq!(proof.profile, PROFILE_ID);
+                let leaf = test_leaf((target + 1) as u8);
+                assert!(verify_inclusion_proof_checked(&leaf, &proof, &root).is_ok());
             }
-            reconstructed_new_peaks.push(old_peaks[old_idx]);
-            old_idx += 1;
-        } else if new_start >= first_size {
-            let Some(h) = new_only_peaks.next() else {
-                return false;
-            };
-            let Ok(bytes) = hex::decode(h) else {
-                return false;
-            };
-            let Ok(arr) = <[u8; BLAKE3_LEN]>::try_from(bytes.as_slice()) else {
-                return false;
-            };
-            reconstructed_new_peaks.push(arr);
-        } else {
-            let mut stack: Vec<(u32, [u8; BLAKE3_LEN])> = Vec::new();
-            while old_idx < old_ranges.len() {
-                let (old_start, old_height) = old_ranges[old_idx];
-                if old_start < new_start || old_start >= new_end {
-                    return false;
-                }
-                stack.push((old_height, old_peaks[old_idx]));
-                old_idx += 1;
-            }
-            let mut cursor = first_size;
-            while cursor < new_end {
-                let step_height = cursor.trailing_zeros();
-                let Some(h) = right_siblings.next() else {
-                    return false;
-                };
-                let Ok(bytes) = hex::decode(h) else {
-                    return false;
-                };
-                let Ok(right) = <[u8; BLAKE3_LEN]>::try_from(bytes.as_slice()) else {
-                    return false;
-                };
-                let mut cur_height = step_height;
-                let mut cur_hash = right;
-                while let Some(&(top_height, top_hash)) = stack.last() {
-                    if top_height == cur_height {
-                        stack.pop();
-                        cur_hash = mmr_node_hash(&top_hash, &cur_hash);
-                        cur_height += 1;
-                    } else {
-                        break;
-                    }
-                }
-                stack.push((cur_height, cur_hash));
-                cursor += 1u64 << step_height;
-            }
-            if stack.len() != 1 || stack[0].0 != new_height {
-                return false;
-            }
-            reconstructed_new_peaks.push(stack[0].1);
         }
     }
 
-    if old_idx != old_ranges.len()
-        || right_siblings.next().is_some()
-        || new_only_peaks.next().is_some()
-    {
-        return false;
-    }
+    #[test]
+    fn rejects_legacy_akg_mmr_v1_and_missing_profile() {
+        let mut mmr = Blake3Mmr::new();
+        for i in 1u8..=7 {
+            mmr.push_leaf(test_leaf(i));
+        }
+        let root_3 = mmr.root_at(3);
+        let root_7 = mmr.root();
 
-    &bag_mmr_peaks(second_size, &reconstructed_new_peaks) == second_root
+        let mut inc = mmr.inclusion_proof(2).expect("inclusion proof");
+        let leaf = test_leaf(3);
+        assert!(verify_inclusion_proof_checked(&leaf, &inc, &root_7).is_ok());
+
+        inc.profile = "AKG-MMR-v1".to_string();
+        assert!(matches!(
+            verify_inclusion_proof_checked(&leaf, &inc, &root_7),
+            Err(MmrError::InvalidProfile { .. })
+        ));
+
+        inc.profile.clear();
+        assert!(matches!(
+            verify_inclusion_proof_checked(&leaf, &inc, &root_7),
+            Err(MmrError::InvalidProfile { .. })
+        ));
+
+        let mut cons = mmr.consistency_proof(3, 7).expect("consistency proof");
+        assert!(verify_consistency_proof_checked(&root_3, &root_7, &cons).is_ok());
+
+        cons.profile = "AKG-MMR-v1".to_string();
+        assert!(matches!(
+            verify_consistency_proof_checked(&root_3, &root_7, &cons),
+            Err(MmrError::InvalidProfile { .. })
+        ));
+
+        cons.profile.clear();
+        assert!(matches!(
+            verify_consistency_proof_checked(&root_3, &root_7, &cons),
+            Err(MmrError::InvalidProfile { .. })
+        ));
+    }
 }
