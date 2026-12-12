@@ -23,4 +23,9 @@ impl ChunkStorage {
         let map = self.chunks.lock().unwrap();
         map.get(&cid.to_string_repr()).cloned()
     }
+
+    pub fn get_by_cid_str(&self, cid: &str) -> Option<Vec<u8>> {
+        let map = self.chunks.lock().unwrap();
+        map.get(cid).cloned()
+    }
 }

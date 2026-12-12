@@ -15,8 +15,10 @@ members = [
     "crates/l3-evidence/arkhe-mobile-verify",
     "crates/l4-governance/arkhe-openclaw",
     "crates/l4-governance/arkhe-ann-spec",
+    "crates/l4-governance/arkhe-ann-py",
     "services/omninode",
     "services/hyperspace-node",
+    "services/l4-governance-gateway",
     "mobile/native",
     "tests",
     "arkhe-test",
@@ -44,6 +46,9 @@ arkhe-mobile-mmr = { path = "crates/l3-evidence/arkhe-mobile-mmr" }
 arkhe-mobile-verify = { path = "crates/l3-evidence/arkhe-mobile-verify" }
 arkhe-openclaw = { path = "crates/l4-governance/arkhe-openclaw" }
 arkhe-ann-spec = { path = "crates/l4-governance/arkhe-ann-spec" }
+l4-governance-gateway = { path = "services/l4-governance-gateway" }
+omninode-service = { path = "services/omninode" }
+hyperspace-node-service = { path = "services/hyperspace-node" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "6fb43665cd3acf796888efdf3d5a683345006230", default-features = false }
 
 blake3 = "1.5"
@@ -54,6 +59,7 @@ hex = "0.4"
 sha2 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 fips204 = "0.4"
+k256 = { version = "0.13", features = ["schnorr"] }
 rand = "0.8"
 thiserror = "1.0"
 tokio = { version = "1", features = ["full"] }
