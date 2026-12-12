@@ -61,3 +61,26 @@ impl WorkIntent {
             .map(|e| e.hash)
     }
 }
+
+#[derive(Serialize)]
+struct CanonicalSessionParameters<'a> {
+    branch: &'a str,
+    prompt: &'a str,
+    repo: &'a str,
+}
+
+/// Serializes `(repo, branch, prompt)` into deterministic canonical JSON bytes
+/// with alphabetically sorted field keys (`branch`, `prompt`, `repo`).
+pub fn canonical_session_parameters(repo: &str, branch: &str, prompt: &str) -> Vec<u8> {
+    serde_json::to_vec(&CanonicalSessionParameters {
+        branch,
+        prompt,
+        repo,
+    })
+    .expect("canonical session parameters serialization cannot fail")
+}
+
+/// Computes the canonical `ContentHash` digest for `(repo, branch, prompt)`.
+pub fn canonical_session_parameters_digest(repo: &str, branch: &str, prompt: &str) -> ContentHash {
+    ContentHash::hash(&canonical_session_parameters(repo, branch, prompt))
+}
