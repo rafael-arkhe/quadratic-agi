@@ -2,4 +2,4 @@
 
 pub mod rsi;
 
-pub use rsi::{RsiMitigations, Update, ValidationEvidence};
+pub use rsi::{RsiMitigations, RsiMitigationsVerifier, Update, ValidationEvidence};

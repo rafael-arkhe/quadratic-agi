@@ -582,14 +582,16 @@ pub fn canonicalize_rfc0002_object(
     Ok((cbor_bytes, digest, sig_msg))
 }
 
-/// Evaluates an RFC-0002 Appendix B.1 conformance case (C01..C21) deterministically from its JSON spec.
+/// Avalia deterministicamente um caso de conformidade RFC-0002 Apêndice B.1 (C01..C21)
+/// verificando assinaturas Ed25519 estritamente contra o conjunto explícito `trusted_keys`.
 pub fn evaluate_rfc0002_conformance(
     case_input: &serde_json::Value,
+    trusted_keys: &[Vec<u8>],
 ) -> Result<String, EvidenceError> {
-    // 1. Optional cryptographic signature verification on primary VerificationRecord
+    // 1. Verificação criptográfica obrigatória no VerificationRecord primário
     if let Some(vr) = case_input.get("verification_record") {
         let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", vr)?;
-        if let (Some(sig_hex), Some(pk_hex)) = (
+        let (Some(sig_hex), Some(pk_hex)) = (
             vr.get("signature_hex").and_then(|v| v.as_str()),
             vr.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
         ) {
@@ -689,7 +691,7 @@ pub fn evaluate_rfc0002_conformance(
         let mut has_valid_certified = false;
         let mut has_valid_falsified = false;
         for item in items {
-            // Verify signature if present; invalid signature evidence is discarded (C21)
+            // Verify signature against configured trust root; unsigned or invalid items are discarded (C21)
             let sig_valid = if let (Some(sig_hex), Some(pk_hex)) = (
                 item.get("signature_hex").and_then(|v| v.as_str()),
                 item.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
@@ -702,7 +704,7 @@ pub fn evaluate_rfc0002_conformance(
             } else {
                 item.get("signature_valid")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
+                    .unwrap_or(false)
             };
             if !sig_valid {
                 continue;
@@ -967,14 +969,22 @@ mod tests {
         assert_eq!(ref_a, ref_b);
         assert_eq!(ref_a.digest.0, rec.compute_digest());
 
-        // Sufficiency is contextual: the same verification record is sufficient under a matching
+        // Sufficiency is contextual: the same signed verification record is sufficient under a matching
         // environment and insufficient when evaluated under a different required environment.
-        let base_record = serde_json::json!({
+        let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let mut base_record = serde_json::json!({
             "intent_digest": "intent-1",
             "verifier_principal": "verifier-a",
             "environment": "linux-x86_64",
             "issued_at": 1000
         });
+        let (_, _, sig_msg) =
+            canonicalize_rfc0002_object("VerificationRecord", &base_record).unwrap();
+        let sig = sign_ed25519(&ed_sk, &sig_msg).unwrap();
+        base_record["verifier_pubkey_hex"] = serde_json::json!(hex::encode(ed_pk));
+        base_record["signature_hex"] = serde_json::json!(hex::encode(sig));
+
+        let trusted = vec![ed_pk.to_vec()];
         let sufficient_ctx = serde_json::json!({
             "verification_record": base_record,
             "required_environment": "linux-x86_64",
@@ -989,12 +999,47 @@ mod tests {
         });
 
         assert_eq!(
-            evaluate_rfc0002_conformance(&sufficient_ctx).unwrap(),
+            evaluate_rfc0002_conformance(&sufficient_ctx, &trusted).unwrap(),
             "EVIDENCE_SUFFICIENT"
         );
         assert_eq!(
-            evaluate_rfc0002_conformance(&insufficient_ctx).unwrap(),
+            evaluate_rfc0002_conformance(&insufficient_ctx, &trusted).unwrap(),
             "RECORD_INSUFFICIENT"
+        );
+        // Untrusted key set must reject even a validly self-signed record.
+        assert_eq!(
+            evaluate_rfc0002_conformance(&sufficient_ctx, &[]).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+    }
+
+    #[test]
+    fn rfc0002_rejects_unsigned_primary_record_and_unsigned_evidence_items() {
+        let unsigned_primary = serde_json::json!({
+            "verification_record": {
+                "intent_digest": "intent-1",
+                "verifier_principal": "verifier-a",
+                "environment": "linux-x86_64",
+                "issued_at": 1000
+            }
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&unsigned_primary, &[]).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        let unsigned_items = serde_json::json!({
+            "evidence_items": [
+                {
+                    "intent_digest": "intent-1",
+                    "verifier_principal": "verifier-a",
+                    "result": "CERTIFIED"
+                }
+            ]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&unsigned_items, &[]).unwrap(),
+            "NEEDS_VERIFICATION"
         );
     }
 }
