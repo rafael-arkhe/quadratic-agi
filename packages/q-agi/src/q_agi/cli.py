@@ -18,7 +18,6 @@ import sys
 from typing import Any, Dict, List, Tuple
 
 from arkhe_attestation import SUPPORTED_SIGNATURE_ALGORITHMS, SignedAttestation
-
 from .core.epistemic import VerificationStatus
 from .core.exposure import ExposureModel
 from .core.mitigations import (
@@ -30,7 +29,6 @@ from .core.mitigations import (
 from .core.quantum_threat import ShorResourceModel
 from .core.verifier import AssumptionVerifier
 from .train.attestation import AssumptionAttestation, evaluate_attestation
-
 
 def _resolve_git_commit() -> str:
     """Resolve o commit git HEAD real; falha fechado levantando RuntimeError."""
@@ -435,7 +433,6 @@ def main(argv=None):
             except (RuntimeError, ValueError) as exc:
                 print(json.dumps({"error": str(exc)}, indent=2))
                 return 1
-
             payload = json.dumps(envelope.to_dict(), indent=2, sort_keys=True)
             if args.attestation_out == "-":
                 print(payload)

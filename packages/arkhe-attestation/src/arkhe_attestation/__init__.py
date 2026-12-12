@@ -1,6 +1,8 @@
 from .contract import (
     Attestation,
     GateDecision,
+    SIG_ALG_ED25519,
+    SIG_ALG_MLDSA65,
     SIGNED_ATTESTATION_SCHEMA,
     SUPPORTED_SIGNATURE_ALGORITHMS,
     SignedAttestation,
@@ -14,6 +16,8 @@ from .evaluator import evaluate, evaluate_signed
 __all__ = [
     "Attestation",
     "GateDecision",
+    "SIG_ALG_ED25519",
+    "SIG_ALG_MLDSA65",
     "SIGNED_ATTESTATION_SCHEMA",
     "SUPPORTED_SIGNATURE_ALGORITHMS",
     "SignedAttestation",
