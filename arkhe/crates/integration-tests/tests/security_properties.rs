@@ -1017,7 +1017,8 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
     };
     use arkhe_agents::orchestrator::{AgentOrchestrator, Budget};
     use arkhe_wormgraph::{
-        spawn_ephemeral_isolated_client, EvidentialError, FailClosedErrorClient,
+        spawn_ephemeral_isolated_client_with_policy, AnchorPolicy, EvidentialError,
+        FailClosedErrorClient,
     };
 
     struct DummyAgent {
@@ -1078,7 +1079,8 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         storage_snapshot: &[],
     };
 
-    let client = spawn_ephemeral_isolated_client().expect("ephemeral daemon");
+    let client = spawn_ephemeral_isolated_client_with_policy(AnchorPolicy::default())
+        .expect("ephemeral daemon");
     let orch_ok = AgentOrchestrator::with_evidential_client(
         vec![Box::new(DummyAgent::new())],
         vec![],
@@ -1187,6 +1189,7 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
         .expect("read anchor")
         .expect("anchored checkpoint must exist");
     assert_eq!(anchored.tree_size, 3);
+    assert_eq!(anchored.mmr_profile, arkhe_wormgraph::PROFILE_ID);
     anchored
         .verify_signature(&pinned_pk)
         .expect("ML-DSA-65 checkpoint signature must verify against pinned key");
