@@ -5,9 +5,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub mod rsi_evidence;
 pub use rsi_evidence::{
+    compute_bundle_header_digest, compute_nostr_state_digest, compute_policy_digest,
     extract_step_metrics, verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds,
-    verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle, RsiEvidenceError, RsiNostrEvent,
-    RSI_STEP_DELTA_SCHEMA_VERSION,
+    verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle, RsiEvidenceError, RsiNostrContent,
+    RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord, DEFAULT_MAX_GRAD_NORM_FP,
+    NOSTR_KIND_RSI_EVIDENCE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 
 /// Fixed-point scaling factor (10^6, micro-units) used for deterministic
@@ -140,7 +142,7 @@ impl ConvergenceBounds {
 impl Default for ConvergenceBounds {
     fn default() -> Self {
         Self {
-            max_weight_norm_fp: 10_000 * FIXED_POINT_SCALE,
+            max_entropy_fp: 100 * FIXED_POINT_SCALE,
             max_loss_delta_fp: 100_000, // +0.100000
             max_weight_norm_fp: 100 * FIXED_POINT_SCALE,
             min_entropy_fp: 0,
@@ -636,7 +638,7 @@ mod tests {
             .unwrap();
         // ((2^64 - 2) + 1) % (2^64 - 1) == 0 without u64 overflow
         assert_eq!(state.winding_index, 0);
-        assert_eq!(state.accumulator_hash, h);
+        assert_eq!(state.accumulator_hash, h2);
 
         // Also verify internal u128 arithmetic directly at u64::MAX.
         assert_eq!(
@@ -878,7 +880,7 @@ mod tests {
             Err(AnnSpecError::ZeroModulus)
         );
         assert_eq!(
-            zero_mod_state.verify_state_transition(&h1, b"d2", &h1, 0),
+            zero_mod_state.verify_state_transition(&h1, b"d2", &h1, 0, &valid_metrics()),
             Err(AnnSpecError::ZeroModulus)
         );
         let json = serde_json::to_string(&zero_mod_state).unwrap();
