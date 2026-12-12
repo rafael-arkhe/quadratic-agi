@@ -1,6 +1,7 @@
-use arkhe_core::evidence::{
-    self, AttestationRecord,
-};
+use std::collections::BTreeMap;
+
+use arkhe_core::canonical::{self, CborValue};
+use arkhe_core::evidence::{self, AttestationRecord};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -17,6 +18,9 @@ fn build_record(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> AttestationRecord {
     AttestationRecord {
         name,
@@ -29,11 +33,14 @@ fn build_record(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     }
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode_attestation_cbor<'py>(
     py: Python<'py>,
@@ -47,6 +54,9 @@ fn encode_attestation_cbor<'py>(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -59,6 +69,9 @@ fn encode_attestation_cbor<'py>(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     );
     PyBytes::new(py, &rec.to_canonical_cbor())
 }
@@ -71,7 +84,7 @@ fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_digest(
     name: String,
@@ -84,6 +97,9 @@ fn attestation_digest(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> String {
     let rec = build_record(
         name,
@@ -96,12 +112,15 @@ fn attestation_digest(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     );
     hex::encode(rec.compute_digest())
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_signing_message<'py>(
     py: Python<'py>,
@@ -115,6 +134,9 @@ fn attestation_signing_message<'py>(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -127,14 +149,15 @@ fn attestation_signing_message<'py>(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     );
     PyBytes::new(py, &rec.signing_message())
 }
 
 #[pyfunction]
-fn generate_ed25519_keypair<'py>(
-    py: Python<'py>,
-) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+fn generate_ed25519_keypair<'py>(py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
     let (pk, sk) = evidence::generate_ed25519_keypair();
     (PyBytes::new(py, &pk), PyBytes::new(py, &sk))
 }
@@ -161,22 +184,22 @@ fn sign_ed25519<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (public_key, message, signature, trusted_keys=None))]
+#[pyo3(signature = (public_key, message, signature, trusted_keys))]
 fn verify_ed25519(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
-    trusted_keys: Option<Vec<Vec<u8>>>,
+    trusted_keys: Vec<Vec<u8>>,
 ) -> bool {
-    evidence::verify_ed25519(public_key, message, signature, trusted_keys.as_deref())
+    evidence::verify_ed25519(public_key, message, signature, &trusted_keys)
 }
 
 #[pyfunction]
 fn generate_mldsa65_keypair<'py>(
     py: Python<'py>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let (pk, sk) = evidence::generate_mldsa65_keypair()
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (pk, sk) =
+        evidence::generate_mldsa65_keypair().map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
 }
 
@@ -192,14 +215,14 @@ fn sign_mldsa65<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (public_key, message, signature, trusted_keys=None))]
+#[pyo3(signature = (public_key, message, signature, trusted_keys))]
 fn verify_mldsa65(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
-    trusted_keys: Option<Vec<Vec<u8>>>,
+    trusted_keys: Vec<Vec<u8>>,
 ) -> bool {
-    evidence::verify_mldsa65(public_key, message, signature, trusted_keys.as_deref())
+    evidence::verify_mldsa65(public_key, message, signature, &trusted_keys)
 }
 
 #[pyfunction]
@@ -220,10 +243,15 @@ fn canonicalize_rfc0002_object<'py>(
 }
 
 #[pyfunction]
-fn evaluate_rfc0002_conformance(case_json: &str) -> PyResult<String> {
+#[pyo3(signature = (case_json, trusted_keys=None))]
+fn evaluate_rfc0002_conformance(
+    case_json: &str,
+    trusted_keys: Option<Vec<Vec<u8>>>,
+) -> PyResult<String> {
     let parsed: serde_json::Value =
         serde_json::from_str(case_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    evidence::evaluate_rfc0002_conformance(&parsed)
+    let keys = trusted_keys.unwrap_or_default();
+    evidence::evaluate_rfc0002_conformance(&parsed, &keys)
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 

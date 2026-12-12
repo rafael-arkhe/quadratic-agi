@@ -225,7 +225,7 @@ def test_cli_verify_threat_reports_partial_and_gate_blocks(tmp_path, capsys):
     assert len(payload["record_hash"]) == 64
     assert payload["counterexamples_executed"] > 0
     assert payload["signature_algorithm"] == "ed25519"
-    assert payload["public_key"] == pk.hex()
+    assert payload["signer_public_key"] == pk.hex()
     assert len(bytes.fromhex(payload["signature"])) == 64
 
     rc_gate = cli_main([

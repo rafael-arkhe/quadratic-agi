@@ -7,6 +7,9 @@ on:
       - create-quadratic-agi-repo-10910192364603196741
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   ptbr-hygiene:
     name: pt-BR Hygiene Baseline Check

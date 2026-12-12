@@ -46,6 +46,7 @@ _CORE_ATTESTATION_FIELDS = (
 
 _OPTIONAL_SIGNATURE_FIELDS = (
     "signature_algorithm",
+    "signer_public_key",
     "public_key",
     "signature",
 )
@@ -110,7 +111,12 @@ def _load_attestation_file(path: str) -> tuple[AssumptionAttestation | None, str
     if sig_alg is not None and not isinstance(sig_alg, str):
         return None, "campo signature_algorithm deve ser string"
 
-    public_key, pk_err = _decode_optional_hex(data.get("public_key"), "public_key")
+    raw_pk = data.get("signer_public_key")
+    pk_field = "signer_public_key"
+    if raw_pk is None and "public_key" in data:
+        raw_pk = data.get("public_key")
+        pk_field = "public_key"
+    public_key, pk_err = _decode_optional_hex(raw_pk, pk_field)
     if pk_err:
         return None, pk_err
 
@@ -120,7 +126,7 @@ def _load_attestation_file(path: str) -> tuple[AssumptionAttestation | None, str
 
     kwargs = {f: data[f] for f in _CORE_ATTESTATION_FIELDS}
     kwargs["signature_algorithm"] = sig_alg
-    kwargs["public_key"] = public_key
+    kwargs["signer_public_key"] = public_key
     kwargs["signature"] = signature
     return AssumptionAttestation(**kwargs), ""
 

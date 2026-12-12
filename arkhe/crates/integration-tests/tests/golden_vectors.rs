@@ -384,7 +384,7 @@ fn load_golden_vectors() -> GoldenVectorSet {
     let json_data = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
     assert!(
-        !json_data.trim().is_empty(),
+        !json_data.is_empty(),
         "golden_vectors.json must not be empty"
     );
     serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
