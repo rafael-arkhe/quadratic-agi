@@ -156,6 +156,7 @@ mod tests {
             human_quorum_threshold: 2,
             lease_ttl_secs: 120,
             ledger_path: None,
+            trusted_telemetry_pubkeys: Vec::new(),
         })
         .unwrap();
         (engine, val_keys, op_keys)

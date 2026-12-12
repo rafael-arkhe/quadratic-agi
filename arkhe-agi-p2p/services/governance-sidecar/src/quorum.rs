@@ -6,7 +6,9 @@ use crate::lease::{
     LeaseError, SidecarVerifier,
 };
 use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
-use arkhe_ann_spec::{verify_rsi_evidence_bundle, RsiEvidenceBundle};
+use arkhe_ann_spec::{
+    verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+};
 use arkhe_core::Digest32;
 use arkhe_openclaw::{
     BftConsensusSimulator, BftError, BftRoundState, BftVote, ProposalVerdict,
@@ -45,6 +47,7 @@ pub struct GovernanceConfig {
     pub human_quorum_threshold: usize,
     pub lease_ttl_secs: u64,
     pub ledger_path: Option<PathBuf>,
+    pub trusted_telemetry_pubkeys: Vec<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +90,8 @@ pub struct GovernanceEngine {
     ledger: AuditLedger,
     proposals: HashMap<Digest32, ProposalRecord>,
     lease_counter: u64,
+    convergence_bounds: ConvergenceBounds,
+    trusted_telemetry_pubkeys: Vec<[u8; 32]>,
 }
 
 impl GovernanceEngine {
@@ -105,6 +110,18 @@ impl GovernanceEngine {
                 config.human_operators.len()
             )));
         }
+        let trusted_telemetry_pubkeys = if config.trusted_telemetry_pubkeys.is_empty() {
+            let mut keys: Vec<[u8; 32]> =
+                config.validators.values().map(|vk| vk.to_bytes()).collect();
+            let sidecar_pk = config.sidecar_signing_key.verifying_key().to_bytes();
+            if !keys.contains(&sidecar_pk) {
+                keys.push(sidecar_pk);
+            }
+            keys
+        } else {
+            config.trusted_telemetry_pubkeys
+        };
+        let convergence_bounds = ConvergenceBounds::default();
         let bft = BftConsensusSimulator::new(config.validators, config.byzantine_nodes)?;
         let ledger = match config.ledger_path {
             Some(path) => AuditLedger::open(path)?,
@@ -113,7 +130,10 @@ impl GovernanceEngine {
 
         Ok(Self {
             signing_key: config.sidecar_signing_key,
-            gate: MetacognitiveGate::new(),
+            gate: MetacognitiveGate::with_telemetry_policy(
+                convergence_bounds,
+                trusted_telemetry_pubkeys.clone(),
+            ),
             bft,
             human_operators: config.human_operators,
             human_quorum_threshold: config.human_quorum_threshold,
@@ -121,6 +141,8 @@ impl GovernanceEngine {
             ledger,
             proposals: HashMap::new(),
             lease_counter: 0,
+            convergence_bounds,
+            trusted_telemetry_pubkeys,
         })
     }
 
@@ -256,8 +278,12 @@ impl GovernanceEngine {
         let now = current_unix_timestamp();
 
         let evidence_hash = if let Some(bundle) = evidence_bundle {
-            let acc = verify_rsi_evidence_bundle(bundle)
-                .map_err(|e| GovernanceError::InvalidEvidence(e.to_string()))?;
+            let acc = verify_rsi_evidence_bundle_with_policy(
+                bundle,
+                self.convergence_bounds,
+                &self.trusted_telemetry_pubkeys,
+            )
+            .map_err(|e| GovernanceError::InvalidEvidence(e.to_string()))?;
             acc.accumulator_hash.to_hex()
         } else {
             proposal.eval_verdict_hash.to_hex()

@@ -33,7 +33,10 @@
           "policy_ref": "policy:prod-v1",
           "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
-        }
+        },
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "VALID"
     },
@@ -57,7 +60,10 @@
           "policy_ref": "policy:prod-v1",
           "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
-        }
+        },
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "SIGNATURE_INVALID"
     },
@@ -82,7 +88,10 @@
           "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
         },
-        "target_intent_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        "target_intent_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "EVIDENCE_INVALID"
     },
@@ -107,7 +116,10 @@
           "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
         },
-        "author_principal": "did:arkhe:verifier-1"
+        "author_principal": "did:arkhe:verifier-1",
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "REJECTED"
     },
@@ -132,7 +144,10 @@
           "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
         },
-        "required_environment": "linux-aarch64-rustc-1.100"
+        "required_environment": "linux-aarch64-rustc-1.100",
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "RECORD_INSUFFICIENT"
     },
@@ -158,7 +173,10 @@
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
         },
         "freshness_min_issued_at": 1789999000,
-        "expect_sufficiency_check": true
+        "expect_sufficiency_check": true,
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "EVIDENCE_SUFFICIENT"
     },
@@ -184,7 +202,10 @@
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
         },
         "freshness_min_issued_at": 1790005000,
-        "expect_sufficiency_check": true
+        "expect_sufficiency_check": true,
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "RECORD_INSUFFICIENT"
     },
@@ -311,7 +332,10 @@
           "verifier_pubkey_hex": "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
           "signature_hex": "36fcf5bf73b2ebc36a184a44544c43d07a8be9a898fd04ca28eedcb6371b6c4befabaf9c5eeb72354ba01322e589a64986ae04ccf5899a73be23ee72e650a505"
         },
-        "current_frontier_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        "current_frontier_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1"
+        ]
       },
       "expected_decision": "NEEDS_TARGETED_REVERIFICATION"
     },
@@ -391,6 +415,10 @@
             "verifier_pubkey_hex": "e420deb254b95881cfea2fc4378e45c1e35de4b940677bbb207ad15ebdd492a5",
             "signature_hex": "9985f4d58d6f97b5989c3c7ece3ac5cf07465d5126251b7bcc617ec07b7fbdf12147e528e997852ff05b8f8b9c820d1e4c0b19dbef1fbf7fe0cbd3ceba4df200"
           }
+        ],
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "e420deb254b95881cfea2fc4378e45c1e35de4b940677bbb207ad15ebdd492a5"
         ]
       },
       "expected_decision": "DISPUTED"
@@ -434,6 +462,10 @@
             "verifier_pubkey_hex": "e420deb254b95881cfea2fc4378e45c1e35de4b940677bbb207ad15ebdd492a5",
             "signature_hex": "6685f4d58d6f97b5989c3c7ece3ac5cf07465d5126251b7bcc617ec07b7fbdf12147e528e997852ff05b8f8b9c820d1e4c0b19dbef1fbf7fe0cbd3ceba4df200"
           }
+        ],
+        "trusted_keys": [
+          "a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1",
+          "e420deb254b95881cfea2fc4378e45c1e35de4b940677bbb207ad15ebdd492a5"
         ]
       },
       "expected_decision": "ELIGIBLE"

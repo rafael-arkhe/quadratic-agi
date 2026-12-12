@@ -161,8 +161,8 @@ def test_sidecar_client_verifies_signed_lease_and_rolls_back_on_failures():
         sock_bad = str(Path(tmp) / "sidecar_bad.sock")
         pubkey_hex, stop_ev, thread = _start_mock_sidecar(sock_bad, sk, allow=True, corrupt_sig=True)
         try:
-            restored = {}
-            rb = RollbackManager(restore_hooks={"model": lambda s: restored.update(s)})
+            rb = RollbackManager()
+            rb.state_store.bind_layer("model", {"weights": "v0"})
             rb.save_checkpoint("cp_safe", {"model": {"weights": "v1"}})
             client = GovernanceSidecarClient(
                 SidecarConfig(socket_path=sock_bad, sidecar_pubkey_hex=pubkey_hex, runtime_id="test")
@@ -174,14 +174,16 @@ def test_sidecar_client_verifies_signed_lease_and_rolls_back_on_failures():
                     constraint_outcomes={"safety": VerificationOutcome.PASS},
                     rollback_manager=rb,
                 )
-            assert restored == {"weights": "v1"}
+            assert dict(rb.state_store.get_layer_state("model")) == {"weights": "v1"}
+            assert rb.state_store.active_snapshot is not None
+            assert rb.state_store.active_snapshot.state_id == "cp_safe"
         finally:
             stop_ev.set()
             thread.join(timeout=2)
 
         # Unreachable sidecar -> fails closed and invokes rollback
-        restored_offline = {}
-        rb_offline = RollbackManager(restore_hooks={"model": lambda s: restored_offline.update(s)})
+        rb_offline = RollbackManager()
+        rb_offline.state_store.bind_layer("model", {"weights": "v_mutated"})
         rb_offline.save_checkpoint("cp_offline", {"model": {"weights": "v0"}})
         offline_client = GovernanceSidecarClient(
             SidecarConfig(
@@ -197,4 +199,6 @@ def test_sidecar_client_verifies_signed_lease_and_rolls_back_on_failures():
                 constraint_outcomes={"safety": VerificationOutcome.PASS},
                 rollback_manager=rb_offline,
             )
-        assert restored_offline == {"weights": "v0"}
+        assert dict(rb_offline.state_store.get_layer_state("model")) == {"weights": "v0"}
+        assert rb_offline.state_store.active_snapshot is not None
+        assert rb_offline.state_store.active_snapshot.state_id == "cp_offline"

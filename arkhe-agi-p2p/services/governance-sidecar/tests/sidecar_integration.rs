@@ -19,7 +19,7 @@ fn deterministic_key(seed: u64) -> SigningKey {
     SigningKey::from_bytes(&bytes)
 }
 
-fn make_valid_evidence_bundle() -> RsiEvidenceBundle {
+fn make_valid_evidence_bundle(telemetry_sk: &SigningKey) -> RsiEvidenceBundle {
     let modulus = 64u64;
     let mut acc =
         WindingAccumulatorState::try_new(modulus, 8, ConvergenceBounds::default()).unwrap();
@@ -73,15 +73,23 @@ fn make_valid_evidence_bundle() -> RsiEvidenceBundle {
     };
     nostr_content.state_digest = Some(compute_nostr_state_digest(&nostr_content).unwrap().to_hex());
 
+    let mut nostr_event = RsiNostrEvent {
+        content: nostr_content,
+        created_at: None,
+        kind: 39000,
+        pubkey: None,
+        signature: None,
+    };
+    nostr_event
+        .sign(telemetry_sk, current_unix_timestamp())
+        .unwrap();
+
     RsiEvidenceBundle {
         dim: 4,
         final_accumulator_hash: next_hash.to_hex(),
         mode: "quadratic_rlvr".to_string(),
         n_samples: 16,
-        nostr_event: RsiNostrEvent {
-            content: nostr_content,
-            kind: 39000,
-        },
+        nostr_event,
         optimizer: "adamw".to_string(),
         quasi_periodic_modulus: modulus,
         schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
@@ -113,6 +121,7 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
         op_keys.push((id, sk));
     }
 
+    let telemetry_sk = deterministic_key(500);
     let engine = GovernanceEngine::new(GovernanceConfig {
         sidecar_signing_key: sidecar_key,
         validators,
@@ -121,6 +130,7 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        trusted_telemetry_pubkeys: vec![telemetry_sk.verifying_key().to_bytes()],
     })
     .unwrap();
 
@@ -161,7 +171,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     }
 
     // 2. Valid gate evaluation with valid RsiEvidenceBundle -> signed lease
-    let valid_bundle = make_valid_evidence_bundle();
+    let valid_bundle = make_valid_evidence_bundle(&deterministic_key(500));
     let mut constraints = BTreeMap::new();
     constraints.insert("non_harm".to_string(), VerificationOutcome::Pass);
     let gate_resp = client

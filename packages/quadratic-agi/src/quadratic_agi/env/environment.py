@@ -48,7 +48,10 @@ class QuadraticEnv:
             SidecarConfig.from_env(runtime_id="quadratic-agi-env")
         )
         self.rollback_manager = rollback_manager or RollbackManager()
-        self.rollback_manager.register_restore_hook("env", self._restore_env_state)
+        if not self.rollback_manager.state_store.is_bound("env"):
+            self.rollback_manager.state_store.bind_layer(
+                "env", {"steps": 0, "task_id": None}
+            )
         self._profile = profile or _default_profile()
         self._constraint_outcomes = (
             dict(constraint_outcomes)
@@ -57,21 +60,24 @@ class QuadraticEnv:
         )
         self.last_lease_id: Optional[str] = None
 
-    def _restore_env_state(self, state: Dict[str, Any]) -> None:
-        self.steps = int(state.get("steps", 0))
-
     def _save_env_checkpoint(self) -> str:
         self._checkpoint_seq += 1
         cp_id = f"env_cp_{self._checkpoint_seq}"
-        self.rollback_manager.save_checkpoint(
-            cp_id,
-            {
-                "env": {
-                    "steps": self.steps,
-                    "task_id": self.task.id if self.task is not None else None,
-                }
-            },
-        )
+        layers: Dict[str, Any] = {}
+        if (
+            self.rollback_manager.current_state_id
+            and self.rollback_manager.current_state_id in self.rollback_manager.checkpoints
+        ):
+            prev = self.rollback_manager.checkpoints[
+                self.rollback_manager.current_state_id
+            ].layer_states
+            for lname, lval in prev.items():
+                layers[lname] = lval
+        layers["env"] = {
+            "steps": self.steps,
+            "task_id": self.task.id if self.task is not None else None,
+        }
+        self.rollback_manager.save_checkpoint(cp_id, layers)
         return cp_id
 
     def reset(self, kind: str = "classify_graph", k: int = 4) -> Dict[str, Any]:
@@ -121,6 +127,7 @@ class QuadraticEnv:
             dim=4,
             mode=f"quadratic_env:{self.task.kind}",
             optimizer="env_step",
+            signing_key=self.governance_client.config.telemetry_signing_key_hex,
         )
 
         lease = self.governance_client.request_gate_lease(

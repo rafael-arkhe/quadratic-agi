@@ -74,6 +74,7 @@ def _ensure_sidecar_binary() -> Path:
 def _start_rust_sidecar(tmp_dir: Path):
     binary = _ensure_sidecar_binary()
     sidecar_sk, sidecar_sk_hex, sidecar_pk_hex = _ed25519_hex_pair()
+    telemetry_sk, telemetry_sk_hex, telemetry_pk_hex = _ed25519_hex_pair()
     val0_sk, _, val0_pk_hex = _ed25519_hex_pair()
     op0_sk, _, op0_pk_hex = _ed25519_hex_pair()
     op1_sk, _, op1_pk_hex = _ed25519_hex_pair()
@@ -91,6 +92,7 @@ def _start_rust_sidecar(tmp_dir: Path):
         "human_operators": {"op_0": op0_pk_hex, "op_1": op1_pk_hex},
         "human_quorum_threshold": 2,
         "lease_ttl_secs": 120,
+        "trusted_telemetry_pubkeys": [telemetry_pk_hex],
     }
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
 
@@ -112,6 +114,8 @@ def _start_rust_sidecar(tmp_dir: Path):
         "sock_path": str(sock_path),
         "ledger_path": ledger_path,
         "sidecar_pubkey_hex": sidecar_pk_hex,
+        "telemetry_sk": telemetry_sk,
+        "telemetry_sk_hex": telemetry_sk_hex,
         "val0_sk": val0_sk,
         "op0_sk": op0_sk,
         "op1_sk": op1_sk,
@@ -128,6 +132,7 @@ def test_cross_language_rust_sidecar_end_to_end():
                     socket_path=ctx["sock_path"],
                     sidecar_pubkey_hex=ctx["sidecar_pubkey_hex"],
                     runtime_id="quadratic-agi-cross-lang",
+                    telemetry_signing_key_hex=ctx["telemetry_sk_hex"],
                 )
             )
 
@@ -164,6 +169,7 @@ def test_cross_language_rust_sidecar_end_to_end():
                 mode="quadratic_rlvr",
                 optimizer="adamw",
                 seed=7,
+                signing_key=ctx["telemetry_sk"],
             )
             lease = client.request_gate_lease(
                 checkpoint_digest="ab" * 32,
@@ -179,10 +185,8 @@ def test_cross_language_rust_sidecar_end_to_end():
             # 3. Tampered RsiEvidenceBundle -> Rust sidecar denies with rollback & Python triggers RollbackManager
             tampered = json.loads(json.dumps(bundle))
             tampered["steps"][0]["payload"]["loss_e6"] += 1
-            restored_state = {}
-            rb = RollbackManager(
-                restore_hooks={"weights": lambda s: restored_state.update(s)}
-            )
+            rb = RollbackManager()
+            rb.state_store.bind_layer("weights", {"epoch": 99})
             rb.save_checkpoint("cp_before_tamper", {"weights": {"epoch": 1}})
             with pytest.raises(GovernanceLeaseError) as exc_info:
                 client.request_gate_lease(
@@ -196,7 +200,7 @@ def test_cross_language_rust_sidecar_end_to_end():
                 )
             assert exc_info.value.decision is not None
             assert exc_info.value.decision.action == "rollback"
-            assert restored_state == {"epoch": 1}
+            assert dict(rb.state_store.get_layer_state("weights")) == {"epoch": 1}
 
             # 4. Failing MetacognitiveProfile -> Rust sidecar returns halt & records in ledger
             with pytest.raises(GovernanceLeaseError) as halt_exc:

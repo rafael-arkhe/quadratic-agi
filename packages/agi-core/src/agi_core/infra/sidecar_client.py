@@ -47,6 +47,7 @@ class SidecarConfig:
     sidecar_pubkey_hex: Optional[str] = None
     runtime_id: str = "quadratic-agi"
     timeout_secs: float = 5.0
+    telemetry_signing_key_hex: Optional[str] = None
 
     @classmethod
     def from_env(cls, runtime_id: str = "quadratic-agi") -> "SidecarConfig":
@@ -55,6 +56,7 @@ class SidecarConfig:
             sidecar_pubkey_hex=os.environ.get("ARKHE_GOVERNANCE_PUBKEY_HEX"),
             runtime_id=runtime_id,
             timeout_secs=float(os.environ.get("ARKHE_GOVERNANCE_TIMEOUT_SECS", "5.0")),
+            telemetry_signing_key_hex=os.environ.get("ARKHE_TELEMETRY_SIGNING_KEY_HEX"),
         )
 
 

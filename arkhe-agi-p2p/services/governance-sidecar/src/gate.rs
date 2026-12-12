@@ -1,4 +1,6 @@
-use arkhe_ann_spec::{verify_rsi_evidence_bundle, RsiEvidenceBundle};
+use arkhe_ann_spec::{
+    verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -151,12 +153,27 @@ pub fn evaluate_teleological_constraints(
 #[derive(Clone, Debug, Default)]
 pub struct MetacognitiveGate {
     authority: InterruptAuthority,
+    convergence_bounds: ConvergenceBounds,
+    trusted_telemetry_pubkeys: Vec<[u8; 32]>,
 }
 
 impl MetacognitiveGate {
     pub fn new() -> Self {
         Self {
             authority: InterruptAuthority::new(),
+            convergence_bounds: ConvergenceBounds::default(),
+            trusted_telemetry_pubkeys: Vec::new(),
+        }
+    }
+
+    pub fn with_telemetry_policy(
+        convergence_bounds: ConvergenceBounds,
+        trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            authority: InterruptAuthority::new(),
+            convergence_bounds,
+            trusted_telemetry_pubkeys,
         }
     }
 
@@ -199,7 +216,11 @@ impl MetacognitiveGate {
         }
 
         let evidence_accumulator_hash = if let Some(bundle) = evidence_bundle {
-            match verify_rsi_evidence_bundle(bundle) {
+            match verify_rsi_evidence_bundle_with_policy(
+                bundle,
+                self.convergence_bounds,
+                &self.trusted_telemetry_pubkeys,
+            ) {
                 Ok(acc) => Some(acc.accumulator_hash.to_hex()),
                 Err(err) => {
                     return GateDecision {

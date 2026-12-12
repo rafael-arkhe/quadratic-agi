@@ -64,11 +64,8 @@ def run_self_play(
     staged: List[Dict] = []
     window_index = 0
 
-    def _restore_self_play(state: Dict) -> None:
-        committed_count = int(state.get("committed_count", 0))
-        del results[committed_count:]
-
-    rb_manager.register_restore_hook("self_play", _restore_self_play)
+    if not rb_manager.state_store.is_bound("self_play"):
+        rb_manager.state_store.bind_layer("self_play", {"committed_count": 0, "k": k})
 
     def _merged_layers(committed_count: int) -> Dict:
         layers: Dict = {}
@@ -114,6 +111,7 @@ def run_self_play(
             dim=k,
             mode="quadratic_self_play",
             optimizer="cp_sat_batch",
+            signing_key=client.config.telemetry_signing_key_hex,
         )
         client.request_gate_lease(
             checkpoint_digest=checkpoint_digest,

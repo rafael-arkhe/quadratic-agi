@@ -52,12 +52,10 @@ def train_rlvr(
     kinds = ["classify_graph", "compute_arf", "agl_equiv"]
     trajectories: List[Dict] = []
     window_telemetry: List[Dict] = []
+    ema_loss: float = 1.0
 
-    def _restore_rlvr(state: Dict) -> None:
-        committed_eps = int(state.get("committed_episodes", 0))
-        del trajectories[committed_eps:]
-
-    rb_manager.register_restore_hook("rlvr", _restore_rlvr)
+    if not rb_manager.state_store.is_bound("rlvr"):
+        rb_manager.state_store.bind_layer("rlvr", {"committed_episodes": 0, "seed": seed})
 
     def _merged_layers(committed_episodes: int) -> Dict:
         layers: Dict = {}
@@ -104,15 +102,22 @@ def train_rlvr(
             mode="quadratic_rlvr",
             optimizer="rlvr_policy_update",
             seed=seed,
+            signing_key=client.config.telemetry_signing_key_hex,
         )
-        client.request_gate_lease(
-            checkpoint_digest=checkpoint_digest,
-            profile=active_profile,
-            constraint_outcomes=active_constraints,
-            evidence_bundle=evidence_bundle,
-            rollback_manager=rb_manager,
-            checkpoint_id=last_cp_id,
-        )
+        try:
+            client.request_gate_lease(
+                checkpoint_digest=checkpoint_digest,
+                profile=active_profile,
+                constraint_outcomes=active_constraints,
+                evidence_bundle=evidence_bundle,
+                rollback_manager=rb_manager,
+                checkpoint_id=last_cp_id,
+            )
+        except GovernanceLeaseError:
+            restored_rlvr = rb_manager.state_store.get_layer_state("rlvr")
+            if isinstance(restored_rlvr, Mapping):
+                del trajectories[int(restored_rlvr.get("committed_episodes", 0)) :]
+            raise
         window_telemetry.clear()
         next_cp_id = f"rlvr_cp_{window_index}"
         if next_cp_id not in rb_manager.checkpoints:
@@ -128,6 +133,9 @@ def train_rlvr(
         except GovernanceLeaseError:
             if last_cp_id in rb_manager.checkpoints:
                 rb_manager.rollback(last_cp_id)
+                restored_rlvr = rb_manager.state_store.get_layer_state("rlvr")
+                if isinstance(restored_rlvr, Mapping):
+                    del trajectories[int(restored_rlvr.get("committed_episodes", 0)) :]
             raise
         trajectories.append(
             {
@@ -139,12 +147,14 @@ def train_rlvr(
                 "info": info,
             }
         )
+        ep_loss = max(0.0, 1.0 - float(reward))
+        ema_loss = 0.95 * ema_loss + 0.05 * ep_loss
         window_telemetry.append(
             {
                 "effective_rank": 1.0,
                 "entropy": 0.5,
                 "grad_norm": 0.1,
-                "loss": max(0.0, 1.0 - float(reward)),
+                "loss": ema_loss,
                 "purity": 1.0,
                 "visibility": 1.0,
                 "s_measure": 1.0,

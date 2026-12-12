@@ -1,8 +1,9 @@
-use arkhe_hyperspace_sdk::MysticetiDagState;
+use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_openclaw::{ProposalVerdict, SelfImprovementProposal};
 use governance_sidecar::{
     current_unix_timestamp, GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier,
 };
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,19 @@ impl MysticetiConsensusEngine {
             accepted_weight_cids: Vec::new(),
             accepted_constitutional_updates: Vec::new(),
         }
+    }
+
+    pub fn with_validators(
+        node_id: String,
+        validators: HashMap<String, [u8; 32]>,
+    ) -> Result<Self, ConsensusError> {
+        Ok(Self {
+            node_id,
+            dag: MysticetiDagState::with_validators(validators)?,
+            governance_verifier: None,
+            accepted_weight_cids: Vec::new(),
+            accepted_constitutional_updates: Vec::new(),
+        })
     }
 
     pub fn with_governance_verifier(node_id: String, verifier: SidecarVerifier) -> Self {
@@ -115,7 +129,6 @@ mod tests {
     use arkhe_openclaw::BftVote;
     use ed25519_dalek::SigningKey;
     use governance_sidecar::{GovernanceConfig, GovernanceEngine, HumanQuorumSignature};
-    use std::collections::HashMap;
 
     fn key(seed: u64) -> SigningKey {
         let mut b = [0u8; 32];
@@ -150,6 +163,7 @@ mod tests {
             human_quorum_threshold: 2,
             lease_ttl_secs: 120,
             ledger_path: None,
+            trusted_telemetry_pubkeys: Vec::new(),
         })
         .unwrap();
         (engine, val_keys, op_keys)

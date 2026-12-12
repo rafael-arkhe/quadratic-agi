@@ -19,6 +19,8 @@ struct SidecarFileConfig {
     human_quorum_threshold: usize,
     #[serde(default = "default_lease_ttl")]
     lease_ttl_secs: u64,
+    #[serde(default)]
+    trusted_telemetry_pubkeys: Vec<String>,
 }
 
 fn default_lease_ttl() -> u64 {
@@ -67,6 +69,7 @@ fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
         human_quorum_threshold: 1,
         lease_ttl_secs: 60,
         ledger_path,
+        trusted_telemetry_pubkeys: Vec::new(),
     }
 }
 
@@ -119,6 +122,19 @@ async fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         });
+        let trusted_telemetry_pubkeys: Vec<[u8; 32]> = file_cfg
+            .trusted_telemetry_pubkeys
+            .iter()
+            .map(|hex_pk| {
+                verifying_key_from_hex(hex_pk)
+                    .map(|vk| vk.to_bytes())
+                    .map_err(|e| format!("chave pública de telemetria inválida: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            });
         let socket = socket_override
             .or(file_cfg.socket_path)
             .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
@@ -133,6 +149,7 @@ async fn main() {
                 human_quorum_threshold: file_cfg.human_quorum_threshold,
                 lease_ttl_secs: file_cfg.lease_ttl_secs,
                 ledger_path: ledger,
+                trusted_telemetry_pubkeys,
             },
         )
     } else {

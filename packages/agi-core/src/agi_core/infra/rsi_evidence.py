@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import blake3
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v1"
+NOSTR_EVENT_SIGNING_DOMAIN = "arkhe.rsi.nostr_event.ed25519.v1"
 METRIC_SCALE = 1_000_000.0
 ZERO_DIGEST_HEX = "00" * 32
 
@@ -144,6 +148,54 @@ def compute_transition_hash(previous_hash_hex: str, step: int, delta_bytes: byte
     return blake3_hex(data)
 
 
+def _coerce_ed25519_signing_key(
+    signing_key: Union[Ed25519PrivateKey, str, bytes],
+) -> Ed25519PrivateKey:
+    if isinstance(signing_key, Ed25519PrivateKey):
+        return signing_key
+    if isinstance(signing_key, str):
+        raw = bytes.fromhex(signing_key)
+    elif isinstance(signing_key, (bytes, bytearray)):
+        raw = bytes(signing_key)
+    else:
+        raise TypeError("signing_key deve ser Ed25519PrivateKey, str hexadecimal ou bytes")
+    if len(raw) != 32:
+        raise ValueError("signing_key Ed25519 deve possuir exatamente 32 bytes")
+    return Ed25519PrivateKey.from_private_bytes(raw)
+
+
+def sign_nostr_event(
+    nostr_event: Dict[str, Any],
+    signing_key: Union[Ed25519PrivateKey, str, bytes],
+    *,
+    created_at: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Sign `RsiNostrEvent` with Ed25519 matching `arkhe_ann_spec::RsiNostrEvent::sign`."""
+    sk = _coerce_ed25519_signing_key(signing_key)
+    pubkey_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    ts_unix = int(time.time()) if created_at is None else int(created_at)
+    content = nostr_event["content"]
+
+    canonical_payload = {
+        "accumulator_hash": content["accumulator_hash"],
+        "created_at": ts_unix,
+        "delta_bundle_digest": content["delta_bundle_digest"],
+        "domain": NOSTR_EVENT_SIGNING_DOMAIN,
+        "kind": int(nostr_event["kind"]),
+        "pubkey": pubkey_hex,
+        "schema_version": content["schema_version"],
+        "state_digest": content["state_digest"],
+        "timestamp": content["timestamp"],
+    }
+    signing_bytes = canonical_json_bytes(canonical_payload)
+    signature_hex = sk.sign(signing_bytes).hex()
+
+    nostr_event["created_at"] = ts_unix
+    nostr_event["pubkey"] = pubkey_hex
+    nostr_event["signature"] = signature_hex
+    return nostr_event
+
+
 def build_rsi_evidence_bundle(
     step_telemetry: Sequence[Dict[str, Any]],
     *,
@@ -154,8 +206,10 @@ def build_rsi_evidence_bundle(
     seed: int = 0,
     quasi_periodic_modulus: int = 64,
     timestamp: Optional[str] = None,
+    signing_key: Optional[Union[Ed25519PrivateKey, str, bytes]] = None,
+    created_at: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Build a canonical `RsiEvidenceBundle` dictionary accepted by Rust `verify_rsi_evidence_bundle`."""
+    """Build a canonical `RsiEvidenceBundle` dictionary accepted by Rust `verify_rsi_evidence_bundle_with_policy`."""
     if not step_telemetry:
         raise ValueError("step_telemetry não pode ser vazio")
     if quasi_periodic_modulus <= 0:
@@ -258,29 +312,36 @@ def build_rsi_evidence_bundle(
         visibility=last_visibility,
     )
 
+    nostr_event: Dict[str, Any] = {
+        "content": {
+            "accumulator_hash": acc_hash,
+            "delta_bundle_digest": delta_bundle_digest,
+            "dim": dim,
+            "effective_rank": last_effective_rank,
+            "lambda_ratio": None,
+            "mode": mode,
+            "purity": last_purity,
+            "s_measure": last_s_measure,
+            "schema_version": RSI_STEP_DELTA_SCHEMA_VERSION,
+            "state_digest": state_digest,
+            "timestamp": ts,
+            "version": script_version,
+            "visibility": last_visibility,
+        },
+        "created_at": None,
+        "kind": 39000,
+        "pubkey": None,
+        "signature": None,
+    }
+    if signing_key is not None:
+        sign_nostr_event(nostr_event, signing_key, created_at=created_at)
+
     return {
         "dim": dim,
         "final_accumulator_hash": acc_hash,
         "mode": mode,
         "n_samples": len(records),
-        "nostr_event": {
-            "content": {
-                "accumulator_hash": acc_hash,
-                "delta_bundle_digest": delta_bundle_digest,
-                "dim": dim,
-                "effective_rank": last_effective_rank,
-                "lambda_ratio": None,
-                "mode": mode,
-                "purity": last_purity,
-                "s_measure": last_s_measure,
-                "schema_version": RSI_STEP_DELTA_SCHEMA_VERSION,
-                "state_digest": state_digest,
-                "timestamp": ts,
-                "version": script_version,
-                "visibility": last_visibility,
-            },
-            "kind": 39000,
-        },
+        "nostr_event": nostr_event,
         "optimizer": optimizer,
         "quasi_periodic_modulus": quasi_periodic_modulus,
         "schema_version": RSI_STEP_DELTA_SCHEMA_VERSION,

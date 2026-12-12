@@ -36,8 +36,9 @@ def _offline_client(tmp_dir: str) -> GovernanceSidecarClient:
 
 def test_quadratic_env_step_fails_closed_and_rolls_back_when_sidecar_unreachable():
     with tempfile.TemporaryDirectory() as tmp:
-        restored = []
-        rb = RollbackManager(restore_hooks={"marker": lambda s: restored.append(s)})
+        rb = RollbackManager()
+        rb.state_store.bind_layer("marker", {"ok": False})
+        rb.state_store.bind_layer("env", {"steps": 0, "task_id": None})
         rb.save_checkpoint("cp_init", {"marker": {"ok": True}, "env": {"steps": 0, "task_id": None}})
 
         env = QuadraticEnv(
@@ -50,14 +51,13 @@ def test_quadratic_env_step_fails_closed_and_rolls_back_when_sidecar_unreachable
             env.step(("empty", []))
         assert env.steps == 0
         assert env.last_lease_id is None
+        assert dict(rb.state_store.get_layer_state("marker")) == {"ok": True}
 
 
 def test_train_rlvr_refuses_policy_update_and_rolls_back_when_sidecar_unreachable():
     with tempfile.TemporaryDirectory() as tmp:
-        rollback_triggered = []
-        rb = RollbackManager(
-            restore_hooks={"policy_state": lambda s: rollback_triggered.append(s)}
-        )
+        rb = RollbackManager()
+        rb.state_store.bind_layer("policy_state", {"version": 99})
         rb.save_checkpoint("cp_policy_0", {"policy_state": {"version": 0}})
 
         offline = _offline_client(tmp)
@@ -75,15 +75,13 @@ def test_train_rlvr_refuses_policy_update_and_rolls_back_when_sidecar_unreachabl
             )
 
         assert policy.update_called is False
-        assert rollback_triggered == [{"version": 0}]
+        assert dict(rb.state_store.get_layer_state("policy_state")) == {"version": 0}
 
 
 def test_run_self_play_refuses_output_and_rolls_back_when_sidecar_unreachable():
     with tempfile.TemporaryDirectory() as tmp:
-        rollback_triggered = []
-        rb = RollbackManager(
-            restore_hooks={"self_play_state": lambda s: rollback_triggered.append(s)}
-        )
+        rb = RollbackManager()
+        rb.state_store.bind_layer("self_play_state", {"committed": 99})
         rb.save_checkpoint("cp_sp_0", {"self_play_state": {"committed": 0}})
 
         with pytest.raises(GovernanceLeaseError):
@@ -97,4 +95,4 @@ def test_run_self_play_refuses_output_and_rolls_back_when_sidecar_unreachable():
                 checkpoint_window=25,
             )
 
-        assert rollback_triggered == [{"committed": 0}]
+        assert dict(rb.state_store.get_layer_state("self_play_state")) == {"committed": 0}
