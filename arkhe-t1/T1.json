@@ -1,0 +1,74 @@
+{
+  "schema_version": "arkhe-t1-v1",
+  "amendment": "T1",
+  "t1_date": "2026-12-12T14:45:00Z",
+  "predecessor": {
+    "manifest": "../arkhe-t0/T0.json",
+    "sha256": "b21269237c16d46b32c4b4c74a392cef29f3fa338b0d2996b3bf65bf238a556c",
+    "git_commit": "9a951b9c732fc9b5054b894a1c2c121efbd6ec42",
+    "immutable": true
+  },
+  "supersedes": {
+    "profile": "AKG-MMR-v1",
+    "path": "../spec/mmr-profile-v1.md",
+    "replaced_by_profile": "AKG-MMR-v2",
+    "replaced_by_path": "../spec/mmr-profile-v2.md",
+    "reason": "Declara formalmente AKG-MMR-v2 como norma ativa de MMR preservando o marco T0 imutável conforme amendment_policy.t0_immutable."
+  },
+  "scope": {
+    "normative": [
+      "../spec/mmr-profile-v2.md"
+    ],
+    "predecessor": [
+      "../arkhe-t0/T0.json"
+    ],
+    "descriptive": [
+      "README.md"
+    ]
+  },
+  "hash_algorithm": "sha256-hex-lowercase",
+  "artifacts": [
+    {
+      "path": "README.md",
+      "sha256": "ef5aa2cd6c0f4c30bfdbaa3888bdad88754f1dda2002cfa0ca2751c4acf0519f",
+      "tau": "LEMMA",
+      "normative": false,
+      "note": "enquadramento público da emenda T1 em pt-BR"
+    },
+    {
+      "path": "../arkhe-t0/T0.json",
+      "sha256": "b21269237c16d46b32c4b4c74a392cef29f3fa338b0d2996b3bf65bf238a556c",
+      "tau": "LEMMA",
+      "normative": false,
+      "note": "manifesto predecessor imutável T0 (encadeamento criptográfico)"
+    },
+    {
+      "path": "../spec/mmr-profile-v2.md",
+      "sha256": "f4e04af35092b9d4b8d328bc5012170a8aa1e91739bcf43564e305b6ae790d40",
+      "tau": "THEOREM",
+      "normative": true,
+      "note": "perfil normativo ativo Arkhe MMR v2 (AKG-MMR-v2), substitui AKG-MMR-v1"
+    }
+  ],
+  "claims": [
+    {
+      "id": "T1-C-001",
+      "text": "AKG-MMR-v2 substitui AKG-MMR-v1 como especificação normativa única de Merkle Mountain Range (provas de inclusão O(log N), consistência M-para-N O(log N) e validação no-panic).",
+      "tau": "THEOREM",
+      "evidence": "spec/mmr-profile-v2.md; ProfileRef BLAKE3(\"AKG-MMR-v2\") = bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d",
+      "falsifier": "prova com profile != AKG-MMR-v2 ou vetores acima do limite deve ser rejeitada sem pânico"
+    }
+  ],
+  "signatures": {
+    "git_commit": "92f8134149e875e2187fef6ed9cfbfd65ac3b796",
+    "git_allowed_signers": "allowed_signers",
+    "sigstore_bundle": "T1.json.bundle",
+    "cosign_public_key": "cosign.pub"
+  },
+  "amendment_policy": {
+    "t0_immutable": true,
+    "t1_immutable": true,
+    "new_amendment_requires": "T2 com novo T2.json e nova assinatura",
+    "old_manifests_stay_public": true
+  }
+}

@@ -1,5 +1,7 @@
 # Perfil MMR Arkhe v2 (`AKG-MMR-v2`)
 
+Idioma: Português (canônico) | [English](../docs/en/spec/mmr-profile-v2.md)
+
 **Status:** Normativo (substitui `spec/mmr-profile-v1.md`)
 
 Este documento define a especificação canônica única de Merkle Mountain Range (MMR) compartilhada por todas as pilhas nativa, móvel e WASM do Arkhe (`arkhe-mmr`, `arkhe-wormgraph`, `arkhe-mobile-mmr`, `arkhe-mobile-verify`, `arkhe-jules-wormgraph`, `arkhe-verify-core` e `arkhe-verify-wasm`).
