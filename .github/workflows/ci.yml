@@ -35,6 +35,9 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Check uv.lock consistency
+        run: uv lock --check
+
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
@@ -84,6 +87,7 @@ jobs:
         run: cargo build --locked --workspace
 
       - name: Run golden vector verification suite
+        if: matrix.workspace == 'arkhe'
         run: cargo test -p integration-tests --test golden_vectors
 
       - name: Run tests
@@ -92,7 +96,7 @@ jobs:
   verify-maturity:
     name: Verify Maturity Claims
     runs-on: ubuntu-latest
-    needs: [rust-workspace]
+    needs: [build_and_test]
 
     steps:
       - name: Checkout code

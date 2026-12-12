@@ -44,6 +44,9 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Check uv.lock consistency
+        run: uv lock --check
+
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 

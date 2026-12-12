@@ -22,3 +22,4 @@ jobs:
     with:
       baseline_path: .github/ptbr-baseline.json
       artifact_name: ptbr-governance-report-quadratic-agi
+      exclude_paths: "docs/en"
