@@ -5,6 +5,8 @@ on:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
       - "tools/cross_verification/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
+      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   push:
@@ -12,11 +14,17 @@ on:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
       - "tools/cross_verification/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
+      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
+
+permissions:
+  contents: read
+
 jobs:
   cross:
     runs-on: ubuntu-latest
