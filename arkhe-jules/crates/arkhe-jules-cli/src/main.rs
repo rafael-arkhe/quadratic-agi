@@ -287,15 +287,14 @@ async fn main() -> Result<()> {
             };
             let client = JulesClient::new(api_key);
 
-            let session = match dispatch_permitted_session(&client, &permit, &prompt, &repo, &branch)
-                .await
-            {
-                Ok(session) => session,
-                Err(err) => {
-                    journal.mark_failed(op_id)?;
-                    return Err(err);
-                }
-            };
+            let session =
+                match dispatch_permitted_session(&client, &permit, &prompt, &repo, &branch).await {
+                    Ok(session) => session,
+                    Err(err) => {
+                        journal.mark_failed(op_id)?;
+                        return Err(err);
+                    }
+                };
             tracing::info!(session = %session.name, "sessão criada");
             let remote_result = async {
                 let completed = client.wait_for_completion(&session.name, 120).await?;

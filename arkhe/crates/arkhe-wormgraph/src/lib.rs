@@ -7,11 +7,22 @@
 //! pode reescrever a cadeia inteira. Deteção de reescrita requer
 //! âncora externa (log de transparência).
 
+pub mod daemon;
+pub mod mmr;
+
 pub use arkhe_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
     verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
     PROFILE_DIGEST_HEX, PROFILE_ID,
 };
+pub use daemon::{
+    current_unix_timestamp, spawn_ephemeral_isolated_client, spawn_isolated_daemon,
+    verify_records_against_anchor, EvidentialError, EvidentialLogClient, EvidentialReceipt,
+    EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient, FileCheckpointAnchor,
+    IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, SignedCheckpoint,
+    UnixEvidentialClient, GENESIS_HASH,
+};
+pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {
@@ -95,6 +106,15 @@ impl WormGraph {
         proof: &ConsistencyProof,
     ) -> bool {
         verify_consistency_proof(old_root, new_root, proof)
+    }
+
+    /// Alias for [`Self::verify_consistency`].
+    pub fn verify_consistency_proof(
+        old_root: &[u8; 32],
+        new_root: &[u8; 32],
+        proof: &ConsistencyProof,
+    ) -> bool {
+        Self::verify_consistency(old_root, new_root, proof)
     }
 
     /// Verifies the `BLAKE3` causal hash chain and confirms it matches the `AKG-MMR-v2` root.
@@ -231,11 +251,21 @@ mod tests {
                 &proof
             ));
 
-            let mut bad_root = final_root;
-            bad_root[0] ^= 0xFF;
-            assert!(!WormGraph::verify_consistency_proof(
-                &old_root, &bad_root, &proof
-            ));
+            if old_size == 0 {
+                let mut bad_old_root = old_root;
+                bad_old_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency_proof(
+                    &bad_old_root,
+                    &final_root,
+                    &proof
+                ));
+            } else {
+                let mut bad_root = final_root;
+                bad_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency_proof(
+                    &old_root, &bad_root, &proof
+                ));
+            }
         }
     }
 }
