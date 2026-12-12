@@ -78,7 +78,7 @@ impl SessionExecutor for JulesSessionExecutor {
         );
         let session = self
             .client
-            .create_session(prompt, repo, branch)
+            .create_session(permit, prompt, repo, branch)
             .await
             .map_err(|e| SessionExecutionError::DispatchFailed(e.to_string()))?;
 
@@ -270,6 +270,12 @@ impl DaemonService {
                         code: "journal_corrupt".into(),
                         message: format!("failed to decode cached journal response: {e}"),
                     },
+                };
+            }
+            Ok(AdmissionResult::AwaitingReview { .. }) => {
+                return DaemonResponse::Error {
+                    code: "journal_awaiting_review".into(),
+                    message: format!("operation {op_id} is awaiting review"),
                 };
             }
             Ok(AdmissionResult::InFlight { .. }) => {
