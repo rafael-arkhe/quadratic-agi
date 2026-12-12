@@ -21,6 +21,6 @@ arkhe-mmr = { path = "../crates/arkhe-mmr" }
 blake3 = "1"
 sha2 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-fips204 = "0.5"
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65", "default-rng"] }
 rand = "0.8"
 hex = "0.4"

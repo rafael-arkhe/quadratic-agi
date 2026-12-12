@@ -71,12 +71,15 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-mmr",
+ "blake3",
  "ed25519-dalek",
  "fips204",
  "hex",
  "k256",
  "rand 0.8.8",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "subtle",
  "thiserror 1.0.69",

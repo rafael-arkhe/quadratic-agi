@@ -60,7 +60,7 @@ sha2 = "0.10"
 subtle = "2"
 k256 = { version = "0.13", features = ["schnorr"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-fips204 = "0.4"
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65", "default-rng"] }
 rand = "0.8"
 thiserror = "1.0"
 tokio = { version = "1", features = ["full"] }
