@@ -313,6 +313,7 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
     }
 }
 
+#[allow(clippy::len_without_is_empty)]
 pub trait EvidentialLogClient: Send + Sync {
     fn append(
         &self,
