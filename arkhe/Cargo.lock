@@ -33,6 +33,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -92,7 +93,6 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
 ]

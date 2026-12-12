@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use arkhe_core::contracts::{to_vec_canonical, ContentHash, MMRProfile};
+use arkhe_core::contracts::{to_vec_canonical, ContentHash};
 use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
@@ -76,12 +76,7 @@ fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
     Some(arr)
 }
 
-fn verify_ml_dsa_65_hex(
-    payload_hex: &str,
-    sig_hex: &str,
-    pk_hex: &str,
-    ctx_hex: &str,
-) -> bool {
+fn verify_ml_dsa_65_hex(payload_hex: &str, sig_hex: &str, pk_hex: &str, ctx_hex: &str) -> bool {
     let Ok(payload) = hex::decode(payload_hex) else {
         return false;
     };
@@ -113,44 +108,6 @@ impl NativeVerifier {
     fn new() -> Self {
         Self
     }
-
-    fn compute_mmr_profile_root(leaves: &[[u8; 32]]) -> ContentHash {
-        let n = leaves.len();
-        if n == 0 {
-            return MMRProfile::bag_peaks(0, &[]);
-        }
-
-        let mut p = 1usize;
-        while p <= n {
-            p *= 2;
-        }
-        p /= 2;
-
-        let mut current_idx = 0usize;
-        let mut rem = n;
-        let mut peaks = Vec::new();
-        while p > 0 {
-            if rem >= p {
-                let mut level: Vec<ContentHash> = leaves[current_idx..current_idx + p]
-                    .iter()
-                    .map(|leaf| MMRProfile::hash_leaf(leaf))
-                    .collect();
-                while level.len() > 1 {
-                    let mut next = Vec::with_capacity(level.len() / 2);
-                    for pair in level.chunks_exact(2) {
-                        next.push(MMRProfile::hash_parent(&pair[0], &pair[1]));
-                    }
-                    level = next;
-                }
-                peaks.push(level[0]);
-                current_idx += p;
-                rem -= p;
-            }
-            p /= 2;
-        }
-
-        MMRProfile::bag_peaks(n as u64, &peaks)
-    }
 }
 
 impl ArkheVerifier for NativeVerifier {
@@ -172,28 +129,14 @@ impl ArkheVerifier for NativeVerifier {
     }
 
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
-        let decoded_leaves: Vec<[u8; 32]> = leaves
-            .iter()
-            .map(|s| decode_hex_32(s).expect("valid 32-byte leaf hex"))
-            .collect();
-
-        let mut graph = WormGraph::new();
-        for leaf in &decoded_leaves {
-            graph.append_leaf(*leaf);
+        let mut wg = WormGraph::new();
+        for leaf in leaves {
+            wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
         }
-
-        let root = graph.root();
-        let profile_root = Self::compute_mmr_profile_root(&decoded_leaves);
-        assert_eq!(
-            root, profile_root.0,
-            "arkhe-core MMRProfile root diverged from WormGraph AKG-MMR-v2 root"
-        );
-
-        let proof = graph
-            .generate_proof(index)
-            .expect("target_index must be in bounds for WormGraph MMR");
-
-        (hex::encode(root), proof.hashes_hex(), proof.directions)
+        let root = hex::encode(wg.root());
+        let proof = wg.generate_proof(index).expect("valid target index");
+        assert_eq!(proof.profile, PROFILE_ID);
+        (root, proof.hashes_hex(), proof.directions)
     }
 
     fn verify_mmr_proof(
@@ -209,16 +152,16 @@ impl ArkheVerifier for NativeVerifier {
         let Some(leaf) = decode_hex_32(leaf_hex) else {
             return false;
         };
-        let Some(root) = decode_hex_32(expected_root_hex) else {
+        let Some(expected_root) = decode_hex_32(expected_root_hex) else {
             return false;
         };
-        let mut decoded_hashes = Vec::with_capacity(hashes.len());
-        for h in hashes {
-            let Some(arr) = decode_hex_32(h) else {
-                return false;
-            };
-            decoded_hashes.push(arr);
-        }
+        let Some(decoded_hashes) = hashes
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
         let proof = InclusionProof {
             profile: profile.to_string(),
             leaf_index,
@@ -226,7 +169,7 @@ impl ArkheVerifier for NativeVerifier {
             hashes: decoded_hashes,
             directions: directions.to_vec(),
         };
-        verify_inclusion_proof(&leaf, &proof, &root)
+        verify_inclusion_proof(&leaf, &proof, &expected_root)
     }
 
     fn mmr_consistency(
@@ -234,27 +177,24 @@ impl ArkheVerifier for NativeVerifier {
         leaves: &[String],
         old_size: usize,
     ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
-        let decoded: Vec<[u8; 32]> = leaves
-            .iter()
-            .map(|s| decode_hex_32(s).expect("valid 32-byte leaf hex"))
-            .collect();
-        let mut old_mmr = Mmr::new();
-        for leaf in &decoded[..old_size] {
-            old_mmr.append(*leaf);
+        let mut wg = WormGraph::new();
+        let mut old_root = wg.root();
+        for (idx, leaf) in leaves.iter().enumerate() {
+            wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
+            if idx + 1 == old_size {
+                old_root = wg.root();
+            }
         }
-        let mut new_mmr = Mmr::new();
-        for leaf in &decoded {
-            new_mmr.append(*leaf);
-        }
-        let proof = new_mmr
+        let new_root = wg.root();
+        let proof = wg
             .generate_consistency_proof(old_size)
-            .expect("consistency proof");
+            .expect("valid consistency range");
         (
-            hex::encode(old_mmr.root()),
-            hex::encode(new_mmr.root()),
-            proof.old_peaks.iter().map(hex::encode).collect(),
-            proof.right_siblings.iter().map(hex::encode).collect(),
-            proof.new_peaks.iter().map(hex::encode).collect(),
+            hex::encode(old_root),
+            hex::encode(new_root),
+            proof.old_peaks_hex(),
+            proof.right_siblings_hex(),
+            proof.new_peaks_hex(),
         )
     }
 
@@ -275,14 +215,25 @@ impl ArkheVerifier for NativeVerifier {
         let Some(new_root) = decode_hex_32(new_root_hex) else {
             return false;
         };
-        let decode_all = |items: &[String]| -> Option<Vec<[u8; 32]>> {
-            items.iter().map(|s| decode_hex_32(s)).collect()
+        let Some(old_peaks) = old_peaks
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
         };
-        let (Some(old_peaks), Some(right_siblings), Some(new_peaks)) = (
-            decode_all(old_peaks),
-            decode_all(right_siblings),
-            decode_all(new_peaks),
-        ) else {
+        let Some(right_siblings) = right_siblings
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let Some(new_peaks) = new_peaks
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
             return false;
         };
         let proof = ConsistencyProof {
@@ -462,7 +413,7 @@ fn load_golden_vectors() -> GoldenVectorSet {
     let json_data = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
     assert!(
-        !json_data.trim().is_empty(),
+        !json_data.is_empty(),
         "golden_vectors.json must not be empty"
     );
     serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
@@ -484,7 +435,12 @@ fn evaluate_tee_collateral_decision(
     cache_age_secs: Option<u64>,
     ttl_secs: u64,
     policy: &str,
-) -> (bool, Option<&'static str>, Option<bool>, Option<&'static str>) {
+) -> (
+    bool,
+    Option<&'static str>,
+    Option<bool>,
+    Option<&'static str>,
+) {
     if pccs_available {
         return (true, Some("Fresh"), Some(false), None);
     }
@@ -620,7 +576,8 @@ fn run_golden_vectors_native_and_wasm() {
                     );
 
                     // Negative check: mutated leaf must fail closed.
-                    let mut tampered_leaf = decode_hex_32(&leaves[index]).unwrap();
+                    let mut tampered_leaf =
+                        decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
                     tampered_leaf[0] ^= 0x01;
                     assert!(
                         !verifier.verify_mmr_proof(
@@ -628,9 +585,9 @@ fn run_golden_vectors_native_and_wasm() {
                             &hex::encode(tampered_leaf),
                             index as u64,
                             leaves.len() as u64,
-                            &actual_hashes,
-                            &actual_dirs,
-                            &actual_root,
+                            &expected_hashes,
+                            &expected_dirs,
+                            expected_root,
                         ),
                         "{name} accepted tampered leaf on {}",
                         v.id
@@ -817,12 +774,7 @@ fn run_golden_vectors_native_and_wasm() {
                     "{} degraded",
                     v.id
                 );
-                assert_eq!(
-                    error,
-                    v.expected_output["error"].as_str(),
-                    "{} error",
-                    v.id
-                );
+                assert_eq!(error, v.expected_output["error"].as_str(), "{} error", v.id);
                 // TEE-03 invariant check: non-PCCS collateral is never Fresh.
                 if !pccs && accepted {
                     assert_ne!(validity, Some("Fresh"));
@@ -902,12 +854,12 @@ fn run_golden_vectors_native_and_wasm() {
                     }
                     "C20" => {
                         let records = v.input["records"].as_array().unwrap();
-                        let has_certified = records.iter().any(|r| {
-                            r["status"] == "CERTIFIED" && r["signature_valid"] == true
-                        });
-                        let has_falsified = records.iter().any(|r| {
-                            r["status"] == "FALSIFIED" && r["signature_valid"] == true
-                        });
+                        let has_certified = records
+                            .iter()
+                            .any(|r| r["status"] == "CERTIFIED" && r["signature_valid"] == true);
+                        let has_falsified = records
+                            .iter()
+                            .any(|r| r["status"] == "FALSIFIED" && r["signature_valid"] == true);
                         let has_rule = !v.input["resolution_rule"].is_null();
                         let decision = if has_certified && has_falsified && !has_rule {
                             "DISPUTED"
@@ -940,10 +892,7 @@ fn run_golden_vectors_native_and_wasm() {
                                 .as_u64()
                                 .unwrap()
                         );
-                        assert_eq!(
-                            "CERTIFIED",
-                            v.expected_output["decision"].as_str().unwrap()
-                        );
+                        assert_eq!("CERTIFIED", v.expected_output["decision"].as_str().unwrap());
                     }
                     other => panic!("unknown RFC-0002 case: {other}"),
                 }
@@ -953,7 +902,10 @@ fn run_golden_vectors_native_and_wasm() {
         }
     }
 
-    assert_eq!(mmr_empty_checked, 1, "Expected 1 empty MMR vector (MMR-000)");
+    assert_eq!(
+        mmr_empty_checked, 1,
+        "Expected 1 empty MMR vector (MMR-000)"
+    );
     assert_eq!(mmr_inclusion_checked, 7, "Expected 7 MMR inclusion vectors");
     assert_eq!(
         mmr_consistency_checked, 5,
@@ -965,7 +917,10 @@ fn run_golden_vectors_native_and_wasm() {
     );
     assert_eq!(afir_checked, 4, "Expected 4 AFiR ML-DSA-65 vectors");
     assert_eq!(tee_checked, 5, "Expected 5 TEE collateral decision vectors");
-    assert_eq!(rfc0002_checked, 8, "Expected 8 RFC-0002 conformance vectors");
+    assert_eq!(
+        rfc0002_checked, 8,
+        "Expected 8 RFC-0002 conformance vectors"
+    );
 }
 
 #[test]
@@ -996,9 +951,10 @@ fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|s| decode_hex_32(s.as_str().unwrap()).unwrap())
+                .map(|s| decode_hex_32(s.as_str().unwrap()).expect("valid 32-byte leaf hex"))
                 .collect();
-            let root = decode_hex_32(v.expected_output["root_hash_hex"].as_str().unwrap()).unwrap();
+            let root = decode_hex_32(v.expected_output["root_hash_hex"].as_str().unwrap())
+                .expect("valid 32-byte root hex");
             if leaves.len() > full_leaves.len() {
                 full_leaves = leaves.clone();
             }

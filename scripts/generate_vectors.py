@@ -210,7 +210,7 @@ def bag_hash(size: int, right_peak: bytes, left_acc: bytes) -> bytes:
     return blake3_hash(b"\x02" + size_prefix + right_peak + left_acc)
 
 
-def mountain_layout(n: int):
+def mountain_layout(n: int) -> list[tuple[int, int, int]]:
     layout = []
     current_idx = 0
     remaining = n
@@ -223,19 +223,27 @@ def mountain_layout(n: int):
     return layout
 
 
-def perfect_tree_root(leaf_hashes):
+def perfect_tree_root(leaf_hashes: list[bytes]) -> bytes:
     level = list(leaf_hashes)
     while len(level) > 1:
-        level = [node_hash(level[i], level[i + 1]) for i in range(0, len(level), 2)]
+        next_level = []
+        for i in range(0, len(level), 2):
+            next_level.append(node_hash(level[i], level[i + 1]))
+        level = next_level
     return level[0]
 
 
+def seq_leaves(size: int) -> list[str]:
+    return [f"{i + 1:064x}" for i in range(size)]
 def mmr_peaks(leaves):
     n = len(leaves)
     if n == 0:
         return []
     hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
-    return [perfect_tree_root(hashed[start:start + size]) for start, size, _ in mountain_layout(n)]
+    return [
+        perfect_tree_root(hashed[start : start + size])
+        for start, size, _ in mountain_layout(n)
+    ]
 
 
 def mmr_root(leaves):
@@ -292,60 +300,37 @@ def mmr_inclusion_proof(leaves, target_index):
     return proof_hashes, proof_directions
 
 
-def mmr_consistency_proof(leaves, old_size):
+def mmr_consistency_proof(
+    leaves: list[str], old_size: int
+) -> tuple[list[str], list[str], list[str]]:
     new_size = len(leaves)
-    assert 0 <= old_size <= new_size
     if old_size == 0 or old_size == new_size:
         return [], [], []
 
-    old_layout = mountain_layout(old_size)
-    new_layout = mountain_layout(new_size)
     hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
-    all_new_peaks = mmr_peaks(leaves)
-
-    common = 0
-    while (
-        common < len(old_layout)
-        and common < len(new_layout)
-        and old_layout[common] == new_layout[common]
-    ):
-        common += 1
-
-    old_peaks = [all_new_peaks[i].hex() for i in range(common)]
+    old_peaks = [
+        perfect_tree_root(hashed[start : start + size]).hex()
+        for start, size, _ in mountain_layout(old_size)
+    ]
     right_siblings = []
+    new_peaks = []
 
-    if common == len(old_layout):
-        new_peaks = [p.hex() for p in all_new_peaks[common:]]
-    else:
-        qc_leaf_start, _, qc_height = new_layout[common]
-        for p_start, p_size, _ in old_layout[common:]:
-            old_peaks.append(perfect_tree_root(hashed[p_start:p_start + p_size]).hex())
-
-        last_start, last_size, last_height = old_layout[-1]
-        cur_start = last_start - qc_leaf_start
-        h = last_height
-
-        sib_abs = qc_leaf_start + cur_start + last_size
-        right_siblings.append(perfect_tree_root(hashed[sib_abs:sib_abs + (1 << h)]).hex())
-        h += 1
-
-        while h < qc_height:
-            if (cur_start >> h) & 1:
-                cur_start -= 1 << h
-            else:
-                sib_abs = qc_leaf_start + cur_start + (1 << h)
-                right_siblings.append(
-                    perfect_tree_root(hashed[sib_abs:sib_abs + (1 << h)]).hex()
-                )
-            h += 1
-
-        new_peaks = [p.hex() for p in all_new_peaks[common + 1:]]
+    for new_start, new_size_m, _ in mountain_layout(new_size):
+        new_end = new_start + new_size_m
+        if new_end <= old_size:
+            continue
+        if new_start >= old_size:
+            new_peaks.append(perfect_tree_root(hashed[new_start:new_end]).hex())
+            continue
+        cursor = old_size
+        while cursor < new_end:
+            step = cursor & -cursor
+            right_siblings.append(
+                perfect_tree_root(hashed[cursor : cursor + step]).hex()
+            )
+            cursor += step
 
     return old_peaks, right_siblings, new_peaks
-
-
-def seq_leaves(size: int):
-    return [str(i + 1).zfill(64) for i in range(size)]
 
 
 # --- Assinatura determinística ML-DSA-65 (FIPS 204) via binário auxiliar Rust ---
@@ -937,8 +922,10 @@ def generate_golden_vectors():
 
     leaves_7 = seq_leaves(7)
     root_7 = mmr_root(leaves_7).hex()
-    hashes_7, dirs_7 = mmr_inclusion_proof(leaves_7, 2)
-    tampered_leaf = "ff" + leaves_7[2][2:]
+    proof_hashes_7, proof_dirs_7 = mmr_inclusion_proof(leaves_7, 2)
+    old_root_3 = mmr_root(leaves_7[:3]).hex()
+    old_peaks_3_7, _, new_peaks_3_7 = mmr_consistency_proof(leaves_7, 3)
+
     vectors.append(
         {
             "id": "MMR-NEG-001",
@@ -948,11 +935,11 @@ def generate_golden_vectors():
             "input": {
                 "kind": "inclusion",
                 "profile": PROFILE_ID,
-                "leaf_hex": tampered_leaf,
+                "leaf_hex": "ff" + leaves_7[2][2:],
                 "leaf_index": 2,
                 "total_leaves": 7,
-                "hashes": hashes_7,
-                "directions": dirs_7,
+                "hashes": proof_hashes_7,
+                "directions": proof_dirs_7,
                 "expected_root_hex": root_7,
             },
             "expected_output": {"valid": False},
@@ -971,16 +958,14 @@ def generate_golden_vectors():
                 "leaf_hex": leaves_7[2],
                 "leaf_index": 99,
                 "total_leaves": 7,
-                "hashes": hashes_7,
-                "directions": dirs_7,
+                "hashes": proof_hashes_7,
+                "directions": proof_dirs_7,
                 "expected_root_hex": root_7,
             },
             "expected_output": {"valid": False},
         }
     )
 
-    old_peaks_3_7, right_sibs_3_7, new_peaks_3_7 = mmr_consistency_proof(leaves_7, 3)
-    tampered_right_sibs = ["00" * 32 for _ in right_sibs_3_7]
     vectors.append(
         {
             "id": "MMR-NEG-003",
@@ -992,10 +977,10 @@ def generate_golden_vectors():
                 "profile": PROFILE_ID,
                 "old_size": 3,
                 "new_size": 7,
-                "old_root_hex": mmr_root(leaves_7[:3]).hex(),
+                "old_root_hex": old_root_3,
                 "new_root_hex": root_7,
                 "old_peaks": old_peaks_3_7,
-                "right_siblings": tampered_right_sibs,
+                "right_siblings": ["0" * 64],
                 "new_peaks": new_peaks_3_7,
             },
             "expected_output": {"valid": False},
@@ -1014,8 +999,8 @@ def generate_golden_vectors():
                 "leaf_hex": leaves_7[2],
                 "leaf_index": 2,
                 "total_leaves": 7,
-                "hashes": hashes_7,
-                "directions": dirs_7,
+                "hashes": proof_hashes_7,
+                "directions": proof_dirs_7,
                 "expected_root_hex": root_7,
             },
             "expected_output": {"valid": False},

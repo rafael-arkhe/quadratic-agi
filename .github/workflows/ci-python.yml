@@ -16,6 +16,9 @@ on:
       - "pyproject.toml"
       - ".github/workflows/ci-python.yml"
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Python (${{ matrix.name }})
@@ -32,9 +35,12 @@ jobs:
             tests: causal-topological-blockchain/tests/
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Setup Python CI (with pip cache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install package and test dependencies
         run: |
           pip install pytest
