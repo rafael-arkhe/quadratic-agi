@@ -19,7 +19,7 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+Workflow de CI: jobs `ptbr-hygiene` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
 
 ## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**`)
 
