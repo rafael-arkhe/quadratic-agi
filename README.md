@@ -1,50 +1,36 @@
-# Arkhe Monorepo
+# Quadratic AGI — Repositório de Pesquisa, Auditoria Formal e Protocolo
 
-O **Arkhe** é um ecossistema holístico para computação verificável, governança descentralizada, enlace criptográfico pós-quântico e kernels de confinamento fail-closed para inteligência artificial autônoma.
+> **Escopo Exclusivo de Pesquisa e Protocolo**
+>
+> Este repositório (`rafael-arkhe/quadratic-agi`) concentra exclusivamente ativos de **pesquisa matemática**, **auditoria formal CP-SAT**, **artefatos criptograficamente selados (`arkhe-t0`, `arkhe-t1`)** e **crates de especificação e protocolo** (`crates/arkhe-mmr`, `arkhe-agi-p2p/crates/`).
+>
+> **Runtime Cognitivo e P2P Canônico**: Qualquer integração de runtime cognitivo Python ou serviços P2P de produção deve utilizar exclusivamente **`rafael-arkhe/arkhe-chain`** como fonte canônica única:
+> - Runtime cognitivo Python: [`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime)
+> - Serviços P2P e cadeia canônica: [`rafael-arkhe/arkhe-chain`](https://github.com/rafael-arkhe/arkhe-chain)
 
-Para a documentação técnica arquitetural detalhada e completa, consulte [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
-## Estrutura do Monorepo
+## Ativos Ativos de Pesquisa e Protocolo
 
-### 1. Pilha Multicamada AGI-P2P (`arkhe-agi-p2p/`)
-Implementação completa dos quatro níveis de distribuição e verificação P2P:
-- **L1 Distribuição**: `arkhe-omninode-client` (CIDv1 via BLAKE3 para pesos neurais), `arkhe-hyperspace-sdk` (DAG Causal estilo Mysticeti), `arkhe-petals-adapter`.
-- **L2 Proveniência**: `arkhe-afir` (recibos pós-quânticos ML-DSA-65), `arkhe-spice` (verificação TEE / ZKML), `arkhe-inference-router`.
-- **L3 Evidência Local**: `arkhe-mobile-wer` (registros de execução em dispositivos), `arkhe-mobile-mmr` (Merkle Mountain Range), `arkhe-mobile-verify` (verificador offline).
-- **L4 Governança**: `arkhe-openclaw` (consenso BFT com penalidades), `arkhe-ann-spec` (acumuladores de convergência).
+### 1. Pacotes Python de Pesquisa e Auditoria (`packages/`, `tools/`)
+- **`packages/quadratic-agi`**: Núcleo de auditoria algébrica CP-SAT (`quadratic_audit_v7.py`), CLI `quadratic-agi` e verificadores puros sem acoplamento a `agi-core` ou sidecars Unix.
+- **`packages/q-agi`**: Modelagem de cenários e avaliação verificável de risco quântico (Q-Day).
+- **`packages/arkhe-attestation`**: Contrato de atestação com kernel criptográfico nativo em Rust (PyO3).
+- **`tools/cross_verification`**: Validação cruzada entre `q-agi` e `quadratic-agi`.
+- **`causal-topological-blockchain`**: Protótipo de pesquisa de camada física quântica (QKD-ICO e Wegman-Carter MACs).
 
-### 2. Kernel Criptográfico & Agentes (`arkhe/`)
-O núcleo do Trusted Computing Base (TCB):
-- `arkhe-core`: Contratos canônicos (`WorkIntent`, `ContentHash`, `WorkerExecutionRecord`, invariantes `INV-ARKHE-*`).
-- `arkhe-verify`: Avaliação de evidências e verificação de contratos.
-- `arkhe-wormgraph`: Árvores Merkle Mountain Range (MMR) determinísticas com separação estrita de domínio.
-- `arkhe-boot`: Adaptador de boot imutável (composefs/ostree).
-- `arkhe-governance`: Primitivas de governança e atestação.
+### 2. Crates de Especificação e Protocolo (`crates/`, `arkhe-agi-p2p/crates/`)
+- **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).
+- **`arkhe-agi-p2p/crates/`**: Crates de especificação e protocolo verificáveis (como `arkhe-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-spice`, `arkhe-mobile-mmr`, `arkhe-openclaw` e `arkhe-ann-spec`), sem os serviços de runtime arquivados.
 
-### 3. Arkhe Jules (`arkhe-jules/`)
-Trust Kernel de contenção para agentes autônomos de desenvolvimento:
-- `ContainmentGate`: Validação estrita fail-closed antes da liberação de ações.
-- `InMemoryJournal`: Journal de idempotência prevenindo execuções duplicadas e conflitos.
-- `arkhe-jules-cli`: Interface de linha de comando para despacho, execução e verificação de sessões.
+### 3. Artefatos Selados (`arkhe-t0/`, `arkhe-t1/`)
+- **`arkhe-t0/`**: Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), com scripts de verificação (`verify_t0.sh` e `test_verify_t0.sh`).
+- **`arkhe-t1/`**: Marco selado `T1.json` / `T1.json.bundle` vinculando `T0.json` e a especificação `spec/mmr-profile-v2.md`.
 
-### 4. Camada Física e Consenso Quântico (`causal-topological-blockchain/`)
-- **QKD-ICO**: Protocolo de distribuição de chaves quânticas com verificação de operadores internos e detecção de intrusos.
-- **Wegman-Carter MACs**: Autenticação com garantia incondicional na teoria da informação.
-
-### 5. Pacotes Python (`packages/`, `tools/`)
-- `packages/agi-core` *(arquivado — código de pesquisa; utilize [`arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime) para o runtime cognitivo Python ativo)*: Protótipos históricos de orquestração, metacognição e avaliação teleológica.
-- `packages/arkhe-attestation`: Contrato genérico de atestação pura sem dependências externas.
-- `packages/quadratic-agi`: Auditoria de funções booleanas quadráticas com CP-SAT (`ortools`).
-- `packages/q-agi`: Modelagem de cenários e avaliação de risco quântico (Q-Day).
-- `tools/cross_verification`: Ferramenta para validação cruzada entre subsistemas.
-
-### 6. Sistema Operacional & Verificação Host (`arkhe-linux/`)
-- `arkhe-linux/verify/arkhe-verify-host`: Loader seguro com validação de assinatura Rekor/Cosign e integridade criptográfica.
-
-### 7. Arkhe T0 (`arkhe-t0/`)
-- Congelamento público assinado do método Arkhe (`T0.json`), garantindo integridade e separação de claims.
+### 4. Componentes Arquivados (`archive/`, `packages/agi-core/`)
+Os protótipos históricos de treino RLVR/self-play (`rlvr.py`, `self_play.py`, `env/environment.py`), os serviços P2P/MCP descontinuados (`omninode`, `hyperspace-node`, `governance-sidecar`, `l4-governance-gateway`, `mcp-server`) e o pacote `packages/agi-core` foram removidos dos workspaces ativos e substituídos por [`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime). Consulte [`archive/README.md`](archive/README.md) para detalhes.
 
 ---
 
@@ -54,21 +40,28 @@ Trust Kernel de contenção para agentes autônomos de desenvolvimento:
 - **Rust**: 1.80+ (edição 2021)
 - **Python**: 3.10+ com gerenciador `uv`
 
-### Testes Rápidos
+### Comandos Rápidos
 
 ```bash
-# 1. Testes de todos os pacotes Python
-uv run pytest packages/ tests/ tools/ causal-topological-blockchain/tests/
+# 1. Sincronizar o workspace Python ativo (sem agi-core)
+uv sync
 
-# 2. Testes do Kernel Arkhe
-cd arkhe && cargo test --workspace
+# 2. Executar auditoria quadrática CP-SAT via CLI
+uv run quadratic-agi gl
+uv run quadratic-agi audit --k 3 4
 
-# 3. Testes da Stack AGI-P2P (L1-L4)
-cd arkhe-agi-p2p && cargo test --workspace
+# 3. Rodar suítes de teste Python ativas
+uv run pytest packages/quadratic-agi/tests/ -m "not very_slow"
+uv run pytest packages/q-agi/tests/
+uv run pytest tools/cross_verification/tests/
 
-# 4. Testes do Arkhe Jules
-cd arkhe-jules && cargo test --workspace
+# 4. Compilar e testar o crate independente arkhe-mmr
+cd crates/arkhe-mmr && cargo test
 
-# 5. Verificação do Arkhe T0
-cd arkhe-t0 && ./verify_t0.sh
+# 5. Compilar e testar os crates de protocolo em arkhe-agi-p2p
+cd arkhe-agi-p2p && cargo check --workspace && cargo test --workspace
+
+# 6. Verificar artefatos selados T0 e T1
+cd arkhe-t0 && ./test_verify_t0.sh
+cd arkhe-t1 && ./verify_t0.sh
 ```
