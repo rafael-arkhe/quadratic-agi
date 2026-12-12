@@ -12,6 +12,7 @@ arkhe-spice.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [features]
 default = []
@@ -21,5 +22,6 @@ zkml-risc0 = ["arkhe-spice/zkml-risc0"]
 
 [dev-dependencies]
 arkhe-tee.workspace = true
+async-trait.workspace = true
 dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
