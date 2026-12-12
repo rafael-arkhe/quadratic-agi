@@ -8,23 +8,19 @@
 //! âncora externa (log de transparência).
 
 pub mod daemon;
-pub mod mmr;
 
 pub use arkhe_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
-    verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
-    PROFILE_DIGEST_HEX, PROFILE_ID,
+    verify_inclusion_proof_bytes_checked, verify_inclusion_proof_checked, ConsistencyProof,
+    InclusionProof, Mmr, MmrError, PROFILE_DIGEST_HEX, PROFILE_ID,
 };
 pub use daemon::{
-    current_unix_timestamp, spawn_ephemeral_isolated_client, spawn_isolated_daemon,
-    verify_records_against_anchor, AnchorPolicy, EvidentialError, EvidentialLogClient,
-    EvidentialReceipt, EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient,
-    FileCheckpointAnchor, IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor,
-    SignedCheckpoint, UnixEvidentialClient, CHECKPOINT_DOMAIN_V3, GENESIS_HASH,
-    LEGACY_CHECKPOINT_DOMAIN_V2,
-};
-pub use mmr::{
-    verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN, LEGACY_MMR_PROFILE_V1,
+    current_unix_timestamp, record_leaf_digest, spawn_ephemeral_isolated_client,
+    spawn_isolated_daemon, verify_records_against_anchor, AnchorPolicy, EvidentialError,
+    EvidentialLogClient, EvidentialReceipt, EvidentialRecord, ExternalCheckpointAnchor,
+    FailClosedErrorClient, FileCheckpointAnchor, IsolatedDaemonHandle, IsolatedEvidentialDaemon,
+    MemoryCheckpointAnchor, SignedCheckpoint, UnixEvidentialClient, CHECKPOINT_DOMAIN_V3,
+    GENESIS_HASH, LEGACY_CHECKPOINT_DOMAIN_V2, LEGACY_MMR_PROFILE_V1,
 };
 
 #[derive(Debug, Clone)]
