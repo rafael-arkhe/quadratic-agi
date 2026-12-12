@@ -966,3 +966,130 @@ mod tests {
         assert_eq!(server.committed_weight_cids.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_core::hash_blake3;
+    use arkhe_openclaw::BftVote;
+    use ed25519_dalek::SigningKey;
+    use governance_sidecar::{GovernanceConfig, GovernanceEngine, HumanQuorumSignature};
+    use std::collections::HashMap;
+
+    fn key(seed: u64) -> SigningKey {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&seed.to_le_bytes());
+        SigningKey::from_bytes(&b)
+    }
+
+    type KeyList = Vec<(String, SigningKey)>;
+
+    fn setup_governance() -> (GovernanceEngine, KeyList, KeyList) {
+        let mut validators = HashMap::new();
+        let mut val_keys = Vec::new();
+        for i in 0..4u64 {
+            let sk = key(20 + i);
+            let id = format!("v{i}");
+            validators.insert(id.clone(), sk.verifying_key());
+            val_keys.push((id, sk));
+        }
+        let mut human_ops = HashMap::new();
+        let mut op_keys = Vec::new();
+        for i in 0..2u64 {
+            let sk = key(200 + i);
+            let id = format!("op{i}");
+            human_ops.insert(id.clone(), sk.verifying_key());
+            op_keys.push((id, sk));
+        }
+        let engine = GovernanceEngine::new(GovernanceConfig {
+            sidecar_signing_key: key(888),
+            validators,
+            byzantine_nodes: 1,
+            human_operators: human_ops,
+            human_quorum_threshold: 2,
+            lease_ttl_secs: 120,
+            ledger_path: None,
+            trusted_telemetry_pubkeys: Vec::new(),
+        })
+        .unwrap();
+        (engine, val_keys, op_keys)
+    }
+
+    #[test]
+    fn test_omninode_rejects_unverified_weight_cid_and_accepts_certified() {
+        let (mut gov, val_keys, op_keys) = setup_governance();
+        let storage = ChunkStorage::new();
+        let server =
+            OmniNodeServer::with_governance_verifier(storage.clone(), 9001, gov.verifier());
+
+        let weight_bytes = b"lora-weight-tensor-v2".to_vec();
+        let cid = CidV1::from_bytes(&weight_bytes);
+
+        let proposal = SelfImprovementProposal::new(
+            "quadratic-agi".into(),
+            "Store new weights".into(),
+            cid.to_string_repr(),
+            hash_blake3(b"eval-verdict"),
+            current_unix_timestamp(),
+        );
+        let votes: Vec<BftVote> = val_keys[0..3]
+            .iter()
+            .map(|(id, sk)| {
+                BftVote::new_signed(id.clone(), proposal.proposal_id, true, 1, sk).unwrap()
+            })
+            .collect();
+
+        let sub = gov
+            .submit_proposal("omninode", proposal.clone(), 1, true, None, votes, None)
+            .unwrap();
+        let sigs: Vec<HumanQuorumSignature> = op_keys
+            .iter()
+            .map(|(id, sk)| {
+                HumanQuorumSignature::new_signed(
+                    id.clone(),
+                    &proposal,
+                    &proposal.eval_verdict_hash.to_hex(),
+                    sk,
+                )
+                .unwrap()
+            })
+            .collect();
+        let certified = gov
+            .submit_human_quorum_signatures("omninode", &sub.proposal_id, sigs)
+            .unwrap();
+        let cert = certified.human_quorum_certificate.unwrap();
+        let lease = certified.lease.unwrap();
+
+        // Missing human quorum cert -> rejected and NOT stored
+        let err = server.accept_weight_cid(
+            cid.clone(),
+            weight_bytes.clone(),
+            &proposal,
+            &ProposalVerdict::RequiresHumanQuorum,
+            true,
+            &lease,
+            None,
+        );
+        assert_eq!(
+            err,
+            Err(OmniNodeGovernanceError::Lease(
+                LeaseError::MissingHumanQuorumCertificate
+            ))
+        );
+        assert!(storage.get(&cid).is_none());
+
+        // Valid lease + human quorum cert -> accepted and stored
+        server
+            .accept_weight_cid(
+                cid.clone(),
+                weight_bytes.clone(),
+                &proposal,
+                &ProposalVerdict::RequiresHumanQuorum,
+                true,
+                &lease,
+                Some(&cert),
+            )
+            .unwrap();
+        assert_eq!(storage.get(&cid), Some(weight_bytes));
+    }
+}
