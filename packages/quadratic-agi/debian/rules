@@ -1,0 +1,29 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_OPTIONS ?= reproducible=+fixfilepath
+export LC_ALL = C.UTF-8
+export TZ = UTC
+
+PKG := python3-quadratic-agi
+DEST := debian/$(PKG)/usr/lib/python3/dist-packages
+DIST_INFO := $(DEST)/quadratic_agi-0.7.3.dist-info
+BINDIR := debian/$(PKG)/usr/bin
+
+%:
+	dh $@
+
+override_dh_auto_build:
+
+override_dh_auto_test:
+
+override_dh_auto_install:
+	install -d -m 0755 $(DEST) $(DIST_INFO) $(BINDIR)
+	cp -R src/quadratic_agi $(DEST)/quadratic_agi
+	find $(DEST)/quadratic_agi -name '__pycache__' -type d -exec rm -rf {} +
+	find $(DEST)/quadratic_agi -name '*.py[cod]' -type f -delete
+	find $(DEST)/quadratic_agi -type d -exec chmod 0755 {} +
+	find $(DEST)/quadratic_agi -type f -exec chmod 0644 {} +
+	printf 'Metadata-Version: 2.1\nName: quadratic-agi\nVersion: 0.7.3\nSummary: Quadratic audit and algebraic reasoning training environment\n' > $(DIST_INFO)/METADATA
+	chmod 0644 $(DIST_INFO)/METADATA
+	printf '#!/usr/bin/python3\nimport sys\nfrom quadratic_agi.cli import main\nif __name__ == "__main__":\n    sys.exit(main())\n' > $(BINDIR)/quadratic-agi
+	chmod 0755 $(BINDIR)/quadratic-agi

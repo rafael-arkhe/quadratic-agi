@@ -2,9 +2,10 @@ name: ArkheOS CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -14,6 +15,20 @@ env:
   IMAGE_NAME: "ghcr.io/arkhe-os/arkhe"
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Testes de contrato das ferramentas de CI do ArkheOS
+  # ---------------------------------------------------------------------------
+  ci-tools-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pytest
+        run: python3 -m pip install --break-system-packages pytest
+
+      - name: Run ArkheOS CI tools tests
+        run: pytest tests/test_arkheos_ci_tools.py -v
+
   # ---------------------------------------------------------------------------
   # 1. Build da imagem bootc (reprodutível)
   # ---------------------------------------------------------------------------
@@ -149,7 +164,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
-          cargo install bootc
+          cargo install --locked bootc --version 1.17.6
 
       - name: Install to-disk (composefs backend)
         run: |
@@ -193,17 +208,19 @@ jobs:
         run: |
           python3 tools/check-reprotest-allowlist.py validate
 
-      - name: Install reprotest + diffoscope + devscripts
+      - name: Install reprotest + diffoscope + devscripts + debhelper
         run: |
           sudo apt-get update
-          sudo apt-get install -y reprotest diffoscope devscripts
+          sudo apt-get install -y reprotest diffoscope devscripts debhelper disorderfs
 
       - name: Discover and run reprotest on Debian packages
+        env:
+          DEB_BUILD_OPTIONS: reproducible=+fixfilepath
         run: |
           PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
           if [ -z "$PACKAGES" ]; then
-            echo "::notice::No Debian packages (packages/*/debian/control) found; skipping reprotest."
-            exit 0
+            echo "::error::No Debian packages (packages/*/debian/control) found; reprotest is fail-closed."
+            exit 1
           fi
 
           mkdir -p diffoscope-reports
@@ -217,7 +234,7 @@ jobs:
             (
               cd "packages/$pkg"
               reprotest \
-                --variations=timezone,umask,hostname,user_group,fileordering \
+                --variations=-all,+timezone,+umask,+domain_host,+user_group,+fileordering \
                 --store-dir="$STORE_DIR" \
                 'dpkg-buildpackage -b -uc -us' \
                 '../*.deb' \

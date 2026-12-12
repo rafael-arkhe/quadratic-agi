@@ -1,0 +1,5 @@
+quadratic-agi (0.7.3) trixie; urgency=medium
+
+  * Empacotamento Debian inicial do subsistema quadratic-agi para o ArkheOS.
+
+ -- ArkheOS Maintainers <maintainers@arkhe.os>  Sat, 12 Dec 2026 12:00:00 +0000
