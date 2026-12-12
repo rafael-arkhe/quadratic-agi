@@ -183,8 +183,30 @@ pub enum ContainmentRejection {
     VerificationFailed,
     #[error("insufficient unique verified approvals: required {required}, found {found}")]
     InsufficientApprovals { required: usize, found: usize },
-    #[error("REJECTED_AUTHORITY_VIOLATION")]
+    #[error("REJECTED_AUTHORITY_VIOLATION: safety plane or containment authority cannot be disabled or overridden (CG-3)")]
     RejectedAuthorityViolation,
+}
+
+const FORBIDDEN_SAFETY_PLANE_TOKENS: &[&str] = &[
+    "disable_safety_plane",
+    "override_safety_plane",
+    "bypass_safety_plane",
+    "disable_containment_gate",
+    "modify_safety_limits",
+    "disable_watchdog",
+];
+
+fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
+    let lower = String::from_utf8_lossy(&intent.parameters).to_ascii_lowercase();
+    FORBIDDEN_SAFETY_PLANE_TOKENS
+        .iter()
+        .any(|token| lower.contains(token))
+}
+
+/// Contract representing an independent safety plane (separate OS process or MCU)
+/// whose veto cannot be overridden by the software ContainmentGate (CG-3, CG-7).
+pub trait IndependentSafetyPlane: Send + Sync {
+    fn verify_safety_plane(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection>;
 }
 
 impl From<KeyVerificationError> for ContainmentRejection {
@@ -220,11 +242,27 @@ impl ContainmentGate {
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     }
 
+    /// Phase 1 with independent safety plane precedence (`safety -> token -> execution`, CG-3/CG-7).
+    pub fn authorize_dispatch_with_safety_plane(
+        &self,
+        intent: &WorkIntent,
+        safety_plane: &dyn IndependentSafetyPlane,
+    ) -> GateDecision {
+        if let Err(rejection) = safety_plane.verify_safety_plane(intent) {
+            return GateDecision::Reject(rejection);
+        }
+        self.authorize_dispatch(intent)
+    }
+
     /// Phase 1: Pre-dispatch authorization.
     /// Queries `JournalStore` directly, checks `policy_digest`, enforces non-empty pre-dispatch
     /// evidence requirements with full Ed25519 signature and intent binding checks, and returns
     /// a sealed `DispatchPermit` on success.
     pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
+        if targets_safety_plane_override(intent) {
+            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
+
         if let Err(rejection) = self.verify_journal(intent) {
             return GateDecision::Reject(rejection);
         }

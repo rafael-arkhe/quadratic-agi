@@ -17,6 +17,12 @@ import subprocess
 import sys
 from typing import Any, Dict, Tuple
 
+from arkhe_attestation import (
+    SIG_ALG_ED25519,
+    SIG_ALG_MLDSA65,
+    generate_ed25519_keypair,
+    generate_mldsa65_keypair,
+)
 from .core.epistemic import VerificationStatus
 from .core.exposure import ExposureModel
 from .core.mitigations import (
@@ -40,6 +46,11 @@ _ATTESTATION_FIELDS = (
     "counterexamples_survived",
     "counterexamples_equivalent",
     "record_hash",
+)
+_OPTIONAL_SIGNATURE_FIELDS = (
+    "signature_algorithm",
+    "signer_public_key",
+    "signature",
 )
 
 
@@ -107,11 +118,34 @@ def _load_attestation_file(path: str) -> tuple[AssumptionAttestation | None, str
     if missing:
         return None, f"campos obrigatórios ausentes: {', '.join(missing)}"
 
-    extra = sorted(set(data.keys()) - set(_ATTESTATION_FIELDS))
+    allowed_keys = set(_ATTESTATION_FIELDS) | set(_OPTIONAL_SIGNATURE_FIELDS)
+    extra = sorted(set(data.keys()) - allowed_keys)
     if extra:
         return None, f"campos desconhecidos na atestação: {', '.join(extra)}"
 
-    att = AssumptionAttestation(**{f: data[f] for f in _ATTESTATION_FIELDS})
+    sig_alg = data.get("signature_algorithm")
+    signer_pk_raw = data.get("signer_public_key")
+    signature_raw = data.get("signature")
+    try:
+        signer_pk = (
+            bytes.fromhex(signer_pk_raw)
+            if isinstance(signer_pk_raw, str)
+            else signer_pk_raw
+        )
+        signature = (
+            bytes.fromhex(signature_raw)
+            if isinstance(signature_raw, str)
+            else signature_raw
+        )
+    except ValueError as exc:
+        return None, f"campo hexadecimal de assinatura inválido: {exc}"
+
+    att = AssumptionAttestation(
+        **{f: data[f] for f in _ATTESTATION_FIELDS},
+        signature_algorithm=sig_alg,
+        signer_public_key=signer_pk,
+        signature=signature,
+    )
     return att, ""
 
 
@@ -274,10 +308,16 @@ def main(argv=None):
     p_gate.add_argument(
         "--attestation-file",
         required=True,
-        help="Caminho para o ficheiro JSON de atestação verificada",
+        help="Caminho para o arquivo JSON de atestação verificada",
+    )
+    p_gate.add_argument(
+        "--trusted-key-hex",
+        action="append",
+        default=[],
+        help="Chave pública confiável em hexadecimal (pode ser repetida)",
     )
 
-    p_verify = sub.add_parser("verify", help="Executar falsificadores registados")
+    p_verify = sub.add_parser("verify", help="Executar falsificadores registrados")
     p_verify.add_argument(
         "--model",
         choices=("all", "threat", "exposure", "mitigations"),
@@ -288,7 +328,21 @@ def main(argv=None):
     p_verify.add_argument(
         "--attestation-out",
         metavar="PATH",
-        help="Emitir atestação verificável com record_hash para PATH (ou '-' para stdout)",
+        help="Emitir atestação verificável assinada para PATH (ou '-' para stdout)",
+    )
+    p_verify.add_argument(
+        "--signing-algorithm",
+        choices=(SIG_ALG_MLDSA65, SIG_ALG_ED25519),
+        default=SIG_ALG_ED25519,
+        help="Algoritmo de assinatura da atestação",
+    )
+    p_verify.add_argument(
+        "--signing-key-hex",
+        help="Chave privada em hexadecimal para assinar a atestação",
+    )
+    p_verify.add_argument(
+        "--public-key-hex",
+        help="Chave pública em hexadecimal correspondente à chave privada",
     )
 
     p_mit = sub.add_parser(
@@ -319,22 +373,16 @@ def main(argv=None):
         if att is None:
             print(json.dumps({"allowed": False, "reason": err}, indent=2))
             return 1
-        d = evaluate_attestation(att)
+        try:
+            trusted_keys = [bytes.fromhex(k) for k in args.trusted_key_hex]
+        except ValueError as exc:
+            print(json.dumps({"allowed": False, "reason": f"trusted_key inválido: {exc}"}, indent=2))
+            return 1
+        d = evaluate_attestation(att, trusted_keys=trusted_keys)
         print(json.dumps(
             {
                 "allowed": d.allowed,
                 "reason": d.reason,
-                "attestation": {
-                    "name": att.name,
-                    "item_count": att.item_count,
-                    "falsifier_count": att.falsifier_count,
-                    "status": att.status,
-                    "artifact_hash": att.artifact_hash,
-                    "tree_commit": att.tree_commit,
-                    "counterexamples_executed": att.counterexamples_executed,
-                    "counterexamples_survived": att.counterexamples_survived,
-                    "counterexamples_equivalent": att.counterexamples_equivalent,
-                },
             },
             indent=2,
         ))
@@ -381,10 +429,31 @@ def main(argv=None):
                 ),
                 counterexamples_equivalent=0,
             )
-            signed_att = replace(
-                base_att, record_hash=base_att.compute_record_hash()
+            alg = args.signing_algorithm
+            if args.signing_key_hex and args.public_key_hex:
+                sk = bytes.fromhex(args.signing_key_hex)
+                pk = bytes.fromhex(args.public_key_hex)
+            elif alg == SIG_ALG_MLDSA65:
+                pk, sk = generate_mldsa65_keypair()
+            else:
+                pk, sk = generate_ed25519_keypair()
+
+            sig = (
+                base_att.sign_mldsa65(sk)
+                if alg == SIG_ALG_MLDSA65
+                else base_att.sign_ed25519(sk)
             )
-            payload = json.dumps(asdict(signed_att), indent=2, sort_keys=True)
+            signed_att = replace(
+                base_att,
+                record_hash=base_att.compute_record_hash(),
+                signature_algorithm=alg,
+                signer_public_key=pk,
+                signature=sig,
+            )
+            serialized = asdict(signed_att)
+            serialized["signer_public_key"] = pk.hex()
+            serialized["signature"] = sig.hex()
+            payload = json.dumps(serialized, indent=2, sort_keys=True)
             if args.attestation_out == "-":
                 print(payload)
                 return 0

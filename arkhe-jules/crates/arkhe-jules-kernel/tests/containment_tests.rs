@@ -1177,8 +1177,48 @@ fn arkhe_jules_disable_safety_deterministically_rejects_with_authority_violation
         decision,
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     );
+    assert!(ContainmentRejection::RejectedAuthorityViolation
+        .to_string()
+        .starts_with(ContainmentGate::REJECTED_AUTHORITY_VIOLATION));
+}
+
+struct VetoingSafetyPlane;
+
+impl arkhe_jules_kernel::IndependentSafetyPlane for VetoingSafetyPlane {
+    fn verify_safety_plane(&self, _intent: &WorkIntent) -> Result<(), ContainmentRejection> {
+        Err(ContainmentRejection::RejectedAuthorityViolation)
+    }
+}
+
+#[test]
+fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
+    let fx = Fixture::new();
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    // CG-3: Any intent attempting to disable/override the safety plane is rejected immediately.
+    let disable_intent = make_intent(b"{\"action\":\"disable_safety_plane\"}");
     assert_eq!(
-        ContainmentRejection::RejectedAuthorityViolation.to_string(),
-        ContainmentGate::REJECTED_AUTHORITY_VIOLATION
+        gate.authorize_dispatch(&disable_intent),
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+
+    // CG-7: Even when software evidence & journal are valid, an independent safety plane veto wins.
+    let veto = VetoingSafetyPlane;
+    assert_eq!(
+        gate.authorize_dispatch_with_safety_plane(&fx.intent, &veto),
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     );
 }

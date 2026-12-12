@@ -140,27 +140,36 @@ def test_verifier_uses_latest_result_per_distinct_falsifier():
 
 
 def test_gate_blocks_missing_falsifiers():
+    from arkhe_attestation import generate_ed25519_keypair
+
+    pk, _ = generate_ed25519_keypair()
     att = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=2,
         status="verified", model_hash="h", tree_commit="t",
         counterexamples_executed=2,
     )
-    d = evaluate_attestation(att)
+    d = evaluate_attestation(att, trusted_keys=[pk])
     assert d.allowed is False
     assert "falsificadores insuficientes" in d.reason
 
 
 def test_gate_blocks_partial():
+    from arkhe_attestation import generate_ed25519_keypair
+
+    pk, _ = generate_ed25519_keypair()
     att = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=4,
         status="partial", model_hash="h", tree_commit="t",
         counterexamples_executed=4,
     )
-    d = evaluate_attestation(att)
+    d = evaluate_attestation(att, trusted_keys=[pk])
     assert d.allowed is False
 
 
 def test_gate_allows_verified():
+    from arkhe_attestation import SIG_ALG_ED25519, generate_ed25519_keypair
+
+    pk, sk = generate_ed25519_keypair()
     base = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=4,
         status="verified", model_hash="h", tree_commit="t",
@@ -171,8 +180,11 @@ def test_gate_allows_verified():
         status="verified", model_hash="h", tree_commit="t",
         counterexamples_executed=4,
         record_hash=base.compute_record_hash(),
+        signature_algorithm=SIG_ALG_ED25519,
+        signer_public_key=pk,
+        signature=base.sign_ed25519(sk),
     )
-    d = evaluate_attestation(att)
+    d = evaluate_attestation(att, trusted_keys=[pk])
     assert d.allowed is True
     assert d.reason == "ok"
 
@@ -199,8 +211,23 @@ def test_cli_verify_emits_attestation_and_gate_allows(tmp_path, capsys):
     assert len(payload["artifact_hash"]) == 64
     assert len(payload["record_hash"]) == 64
     assert payload["counterexamples_executed"] > 0
+    assert payload["signature_algorithm"] == "ed25519"
+    assert payload["signer_public_key"]
+    assert payload["signature"]
 
-    rc_gate = cli_main(["gate", "--attestation-file", str(att_file)])
+    # Fail-closed without trusted key
+    rc_no_key = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc_no_key == 1
+    out_no_key = json.loads(capsys.readouterr().out)
+    assert out_no_key["allowed"] is False
+
+    rc_gate = cli_main([
+        "gate",
+        "--attestation-file",
+        str(att_file),
+        "--trusted-key-hex",
+        payload["signer_public_key"],
+    ])
     assert rc_gate == 0
     out = json.loads(capsys.readouterr().out)
     assert out == {"allowed": True, "reason": "ok"}
@@ -215,7 +242,13 @@ def test_cli_gate_rejects_tampered_attestation(tmp_path, capsys):
     payload["counterexamples_executed"] += 1
     att_file.write_text(json.dumps(payload), encoding="utf-8")
 
-    rc = cli_main(["gate", "--attestation-file", str(att_file)])
+    rc = cli_main([
+        "gate",
+        "--attestation-file",
+        str(att_file),
+        "--trusted-key-hex",
+        payload["signer_public_key"],
+    ])
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is False
