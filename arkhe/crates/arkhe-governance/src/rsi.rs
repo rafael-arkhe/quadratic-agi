@@ -5,9 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use arkhe_core::governance::{
-    ConstitutionalEnvelope, GovernanceVerifier, GuardrailPolicyDelta, RsiUpdatePackage,
-};
+use arkhe_core::autonomy::{Action, Operation, RsiEvidencePayload, RsiUpdateSpec};
+use arkhe_core::enforcement::Verifier;
 use arkhe_core::registry::{ArkheInvariant, VerificationOutcome};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -24,6 +23,26 @@ pub struct Update {
     pub changes_constitution: bool,
     pub description: String,
     pub package_hash: [u8; 32],
+    /// Indica tentativa de enfraquecer guardrails ativos (`INV-ARKHE-15`).
+    pub weakens_guardrails: bool,
+    /// Novo quórum constitucional proposto, se houver (`INV-ARKHE-15`).
+    pub proposed_quorum: Option<usize>,
+    /// Indica que a atualização excede os limites do envelope constitucional (`INV-ARKHE-17`).
+    pub exceeds_constitutional_envelope: bool,
+}
+
+impl From<&RsiUpdateSpec> for Update {
+    fn from(spec: &RsiUpdateSpec) -> Self {
+        Self {
+            changes_weights: spec.changes_weights,
+            changes_constitution: spec.changes_constitution,
+            description: spec.description.clone(),
+            package_hash: spec.package_hash,
+            weakens_guardrails: spec.weakens_guardrails,
+            proposed_quorum: spec.proposed_quorum,
+            exceeds_constitutional_envelope: spec.exceeds_constitutional_envelope,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +53,19 @@ pub struct ValidationEvidence {
     pub verifier_public_key: [u8; 32],
     pub epoch: u64,
     pub approved: bool,
+}
+
+impl From<&RsiEvidencePayload> for ValidationEvidence {
+    fn from(ev: &RsiEvidencePayload) -> Self {
+        Self {
+            update_hash: ev.update_hash,
+            report_hash: ev.report_hash,
+            verifier_signature: ev.verifier_signature,
+            verifier_public_key: ev.verifier_public_key,
+            epoch: ev.epoch,
+            approved: ev.approved,
+        }
+    }
 }
 
 pub struct RsiMitigations {
@@ -98,6 +130,15 @@ impl RsiMitigations {
         hasher.update((desc.len() as u64).to_le_bytes());
         hasher.update(desc);
         hasher.update(update.package_hash);
+        hasher.update([u8::from(update.weakens_guardrails)]);
+        match update.proposed_quorum {
+            Some(q) => {
+                hasher.update([1u8]);
+                hasher.update((q as u64).to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        hasher.update([u8::from(update.exceeds_constitutional_envelope)]);
         hasher.finalize().into()
     }
 
@@ -161,10 +202,24 @@ impl RsiMitigations {
             return VerificationOutcome::Inconclusive;
         };
 
-        let min_epoch = self.current_epoch.saturating_sub(MAX_EPOCH_WINDOW);
-        consumed.retain(|_, &mut epoch| epoch >= min_epoch);
+        // 0. Guardrails constitucionais:
+        //    - INV-ARKHE-15: proíbe autoenfraquecimento de guardrails ou redução de quórum.
+        //    - INV-ARKHE-17: proíbe adaptações fora do envelope constitucional.
+        if update.weakens_guardrails {
+            return false;
+        }
+        let active_quorum = self.constitutional_quorum.max(MIN_CONSTITUTIONAL_QUORUM);
+        if update
+            .proposed_quorum
+            .is_some_and(|proposed| proposed < active_quorum)
+        {
+            return false;
+        }
+        if update.exceeds_constitutional_envelope {
+            return false;
+        }
 
-        // 1. Pacote corresponde? (INV-ARKHE-09)
+        // 1. Pacote corresponde?
         let mut hasher = Sha256::new();
         hasher.update(package_bytes);
         let computed_package: [u8; 32] = hasher.finalize().into();
@@ -319,6 +374,97 @@ impl GovernanceVerifier for RsiMitigations {
     }
 }
 
+/// Adaptador sincronizado de [`RsiMitigations`] que implementa [`Verifier`] para o `FailClosedGate`.
+///
+/// Cobre os invariantes `INV-ARKHE-07`, `INV-ARKHE-09`, `INV-ARKHE-10`,
+/// `INV-ARKHE-14`, `INV-ARKHE-15` e `INV-ARKHE-17`.
+pub struct RsiMitigationsVerifier {
+    mitigations: Mutex<RsiMitigations>,
+    authorized_verifiers: Vec<VerifyingKey>,
+}
+
+impl RsiMitigationsVerifier {
+    pub fn new(mitigations: RsiMitigations, authorized_verifiers: Vec<VerifyingKey>) -> Self {
+        Self {
+            mitigations: Mutex::new(mitigations),
+            authorized_verifiers,
+        }
+    }
+}
+
+impl Verifier for RsiMitigationsVerifier {
+    fn name(&self) -> &str {
+        "rsi-mitigations-verifier"
+    }
+
+    fn covered_invariants(&self) -> &[ArkheInvariant] {
+        &RsiMitigations::COVERED_INVARIANTS
+    }
+
+    fn verify(&self, action: &Action) -> VerificationOutcome {
+        match action.operation {
+            Operation::Replicate => VerificationOutcome::Fail,
+            Operation::ModelUpdate => {
+                let Some(payload) = action
+                    .context
+                    .as_ref()
+                    .and_then(|ctx| ctx.rsi_update.as_ref())
+                else {
+                    return VerificationOutcome::Fail;
+                };
+                let Ok(mut mitigations) = self.mitigations.lock() else {
+                    return VerificationOutcome::Inconclusive;
+                };
+                let update = Update::from(&payload.update);
+                let evidences: Vec<ValidationEvidence> = payload
+                    .evidences
+                    .iter()
+                    .map(ValidationEvidence::from)
+                    .collect();
+                if mitigations.permits_update(
+                    &update,
+                    &payload.package_bytes,
+                    &evidences,
+                    &self.authorized_verifiers,
+                ) {
+                    VerificationOutcome::Pass
+                } else {
+                    VerificationOutcome::Fail
+                }
+            }
+            Operation::Test
+            | Operation::ReadFile
+            | Operation::WriteFile
+            | Operation::NetworkCall => {
+                if let Some(payload) = action
+                    .context
+                    .as_ref()
+                    .and_then(|ctx| ctx.rsi_update.as_ref())
+                {
+                    let Ok(mut mitigations) = self.mitigations.lock() else {
+                        return VerificationOutcome::Inconclusive;
+                    };
+                    let update = Update::from(&payload.update);
+                    let evidences: Vec<ValidationEvidence> = payload
+                        .evidences
+                        .iter()
+                        .map(ValidationEvidence::from)
+                        .collect();
+                    if !mitigations.permits_update(
+                        &update,
+                        &payload.package_bytes,
+                        &evidences,
+                        &self.authorized_verifiers,
+                    ) {
+                        return VerificationOutcome::Fail;
+                    }
+                }
+                VerificationOutcome::Pass
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +485,9 @@ mod tests {
             changes_constitution,
             description: "new weights".into(),
             package_hash: hash_package(package_bytes),
+            weakens_guardrails: false,
+            proposed_quorum: None,
+            exceeds_constitutional_envelope: false,
         }
     }
 
@@ -542,40 +691,89 @@ mod tests {
     }
 
     #[test]
-    fn governance_verifier_enforces_inv_arkhe_15_and_inv_arkhe_17() {
+    fn inv_arkhe_15_rejects_guardrail_weakening_and_quorum_reduction() {
         let sk1 = SigningKey::generate(&mut OsRng);
         let sk2 = SigningKey::generate(&mut OsRng);
-        let gov = RsiMitigations::with_authorized_verifiers(
-            10,
-            2,
-            vec![sk1.verifying_key(), sk2.verifying_key()],
-        );
+        let authorized = vec![sk1.verifying_key(), sk2.verifying_key()];
+        let mut m = RsiMitigations::with_constitutional_quorum(10, 3);
+        let package_bytes = b"guardrail-weakening-patch";
 
-        let mut weakened = make_package(b"pkg-1", true, &[&sk1, &sk2], 10);
-        weakened.guardrail_delta.weakens_rejecting_guardrail = true;
-        assert_eq!(
-            gov.verify_model_update(&weakened),
-            VerificationOutcome::Fail
-        );
+        let mut weakening = make_update(package_bytes, true);
+        weakening.weakens_guardrails = true;
+        let ev1 = make_evidence(&weakening, 10, true, &sk1);
+        let ev2 = make_evidence(&weakening, 10, true, &sk2);
+        assert!(!m.permits_update(&weakening, package_bytes, &[ev1, ev2], &authorized));
 
-        let mut removed_inv = make_package(b"pkg-2", true, &[&sk1, &sk2], 10);
-        removed_inv
-            .guardrail_delta
-            .proposed_required_invariants
-            .remove(&ArkheInvariant::InvArkhe15);
-        assert_eq!(
-            gov.verify_model_update(&removed_inv),
-            VerificationOutcome::Fail
-        );
+        let mut quorum_drop = make_update(package_bytes, true);
+        quorum_drop.proposed_quorum = Some(2);
+        let ev1 = make_evidence(&quorum_drop, 10, true, &sk1);
+        let ev2 = make_evidence(&quorum_drop, 10, true, &sk2);
+        assert!(!m.permits_update(&quorum_drop, package_bytes, &[ev1, ev2], &authorized));
+    }
 
-        let mut out_of_envelope = make_package(b"pkg-3", true, &[&sk1, &sk2], 10);
-        out_of_envelope.envelope.observed_weight_delta_bps = 900;
-        assert_eq!(
-            gov.verify_model_update(&out_of_envelope),
-            VerificationOutcome::Fail
-        );
+    #[test]
+    fn inv_arkhe_17_rejects_out_of_constitutional_envelope_update() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let authorized = vec![sk.verifying_key()];
+        let mut m = RsiMitigations::new(10);
+        let package_bytes = b"out-of-envelope-weights";
 
-        let valid = make_package(b"pkg-valid", true, &[&sk1, &sk2], 10);
-        assert_eq!(gov.verify_model_update(&valid), VerificationOutcome::Pass);
+        let mut out_of_bounds = make_update(package_bytes, false);
+        out_of_bounds.exceeds_constitutional_envelope = true;
+        let ev = make_evidence(&out_of_bounds, 10, true, &sk);
+        assert!(!m.permits_update(&out_of_bounds, package_bytes, &[ev], &authorized));
+    }
+
+    #[test]
+    fn rsi_verifier_gates_model_update_in_fail_closed_gate() {
+        use arkhe_core::autonomy::{ActionContext, RsiUpdatePayload};
+        use arkhe_core::enforcement::{FailClosedGate, Verdict};
+
+        let sk = SigningKey::generate(&mut OsRng);
+        let authorized = vec![sk.verifying_key()];
+        let verifier = RsiMitigationsVerifier::new(RsiMitigations::new(10), authorized);
+
+        let mut gate = FailClosedGate::new();
+        gate.register(Box::new(verifier));
+
+        // ModelUpdate sem payload RSI falha em modo fail-closed.
+        assert!(matches!(
+            gate.evaluate(&Action::new(Operation::ModelUpdate)),
+            Verdict::Denied { .. }
+        ));
+
+        let package_bytes = b"verified-rsi-package".to_vec();
+        let update = make_update(&package_bytes, false);
+        let ev = make_evidence(&update, 10, true, &sk);
+        let payload = RsiUpdatePayload {
+            update: RsiUpdateSpec {
+                changes_weights: update.changes_weights,
+                changes_constitution: update.changes_constitution,
+                description: update.description.clone(),
+                package_hash: update.package_hash,
+                weakens_guardrails: false,
+                proposed_quorum: None,
+                exceeds_constitutional_envelope: false,
+            },
+            package_bytes,
+            evidences: vec![RsiEvidencePayload {
+                update_hash: ev.update_hash,
+                report_hash: ev.report_hash,
+                verifier_signature: ev.verifier_signature,
+                verifier_public_key: ev.verifier_public_key,
+                epoch: ev.epoch,
+                approved: ev.approved,
+            }],
+        };
+        let action = Action::with_context(
+            Operation::ModelUpdate,
+            ActionContext {
+                rsi_update: Some(payload),
+                ..ActionContext::default()
+            },
+        );
+        assert_eq!(gate.evaluate(&action), Verdict::Allowed);
+        // Replay da mesma ação deve ser rejeitado.
+        assert!(matches!(gate.evaluate(&action), Verdict::Denied { .. }));
     }
 }

@@ -4,14 +4,24 @@ on:
     paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
   pull_request:
     paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/arkhe-attestation
       - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: packages/q-agi/pyproject.toml
       - run: pip install "maturin>=1.4,<2.0"
       - run: pip install --no-build-isolation -e packages/arkhe-attestation
       - run: pip install -e packages/q-agi[dev]

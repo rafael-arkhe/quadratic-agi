@@ -63,12 +63,19 @@ fn rfc0002_appendix_b1_conformance_vectors_c01_to_c21() {
     let cases = doc["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 21, "must contain all 21 cases C01..C21");
 
+    // Chaves confiáveis explícitas dos verificadores dos vetores canônicos RFC-0002.
+    let trusted_keys = vec![
+        hex::decode("a5d651c37174cf4ecdded059b9b6387d9942a463d1011ec8ade31ed7c089d0e1")
+            .expect("valid verifier-1 pubkey hex"),
+        hex::decode("e420deb254b95881cfea2fc4378e45c1e35de4b940677bbb207ad15ebdd492a5")
+            .expect("valid verifier-2 pubkey hex"),
+    ];
+
     for (idx, case) in cases.iter().enumerate() {
         let id = case["id"].as_str().unwrap();
         assert_eq!(id, format!("C{:02}", idx + 1));
         let expected = case["expected_decision"].as_str().unwrap();
-        let actual = verifier
-            .evaluate_rfc0002_conformance(&case["input"])
+        let actual = evaluate_rfc0002_conformance(&case["input"], &trusted_keys)
             .unwrap_or_else(|e| panic!("case {} failed to evaluate: {}", id, e));
         assert_eq!(
             actual, expected,
@@ -76,6 +83,18 @@ fn rfc0002_appendix_b1_conformance_vectors_c01_to_c21() {
             id, expected, actual
         );
     }
+
+    // Rejeição de chaves fora da raiz de confiança (trust root) configurada.
+    let c01 = &cases[0]["input"];
+    assert_eq!(
+        evaluate_rfc0002_conformance(c01, &[]).unwrap(),
+        "SIGNATURE_INVALID"
+    );
+    let c20 = &cases[19]["input"];
+    assert_eq!(
+        evaluate_rfc0002_conformance(c20, &[]).unwrap(),
+        "NEEDS_VERIFICATION"
+    );
 }
 
 #[test]

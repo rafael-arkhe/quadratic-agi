@@ -78,6 +78,10 @@ def encode_canonical_cbor(value) -> bytes:
     raise TypeError(f"Tipo não suportado para codificação AKG-CBOR-v1: {type(value).__name__}")
 
 
+def blake3_hash(data: bytes) -> bytes:
+    return blake3.blake3(data).digest()
+
+
 def leaf_hash(leaf_data: bytes) -> bytes:
     return blake3_hash(b"\x00" + leaf_data)
 
@@ -91,40 +95,42 @@ def bag_hash(size: int, right_peak: bytes, left_acc: bytes) -> bytes:
     return blake3_hash(b"\x02" + size_prefix + right_peak + left_acc)
 
 
+def mountain_layout(n: int) -> list[tuple[int, int, int]]:
+    layout = []
+    current_idx = 0
+    remaining = n
+    while remaining > 0:
+        height = remaining.bit_length() - 1
+        size = 1 << height
+        layout.append((current_idx, size, height))
+        current_idx += size
+        remaining -= size
+    return layout
+
+
+def perfect_tree_root(leaf_hashes: list[bytes]) -> bytes:
+    level = list(leaf_hashes)
+    while len(level) > 1:
+        next_level = []
+        for i in range(0, len(level), 2):
+            next_level.append(node_hash(level[i], level[i + 1]))
+        level = next_level
+    return level[0]
+
+
+def seq_leaves(size: int) -> list[str]:
+    return [f"{i + 1:064x}" for i in range(size)]
+
+
 def mmr_peaks(leaves):
     n = len(leaves)
     if n == 0:
         return []
     hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
-    return [perfect_tree_root(hashed[start:start + size]) for start, size, _ in mountain_layout(n)]
-
-    current_idx = 0
-    p = 1
-    while p <= n:
-        p *= 2
-    p //= 2
-
-    while p > 0:
-        if n >= p:
-            peaks.append((current_idx, p))
-            current_idx += p
-            n -= p
-        p //= 2
-
-    peak_hashes = []
-    for start_idx, size in peaks:
-        level_hashes = [
-            leaf_hash(bytes.fromhex(leaves[i]))
-            for i in range(start_idx, start_idx + size)
-        ]
-        while len(level_hashes) > 1:
-            next_level = []
-            for i in range(0, len(level_hashes), 2):
-                next_level.append(node_hash(level_hashes[i], level_hashes[i + 1]))
-            level_hashes = next_level
-        peak_hashes.append(level_hashes[0])
-
-    return peak_hashes
+    return [
+        perfect_tree_root(hashed[start : start + size])
+        for start, size, _ in mountain_layout(n)
+    ]
 
 
 def mmr_root(leaves):
@@ -187,6 +193,39 @@ def mmr_inclusion_proof(leaves, target_index):
     return proof_hashes, proof_directions
 
 
+def mmr_consistency_proof(
+    leaves: list[str], old_size: int
+) -> tuple[list[str], list[str], list[str]]:
+    new_size = len(leaves)
+    if old_size == 0 or old_size == new_size:
+        return [], [], []
+
+    hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
+    old_peaks = [
+        perfect_tree_root(hashed[start : start + size]).hex()
+        for start, size, _ in mountain_layout(old_size)
+    ]
+    right_siblings = []
+    new_peaks = []
+
+    for new_start, new_size_m, _ in mountain_layout(new_size):
+        new_end = new_start + new_size_m
+        if new_end <= old_size:
+            continue
+        if new_start >= old_size:
+            new_peaks.append(perfect_tree_root(hashed[new_start:new_end]).hex())
+            continue
+        cursor = old_size
+        while cursor < new_end:
+            step = cursor & -cursor
+            right_siblings.append(
+                perfect_tree_root(hashed[cursor : cursor + step]).hex()
+            )
+            cursor += step
+
+    return old_peaks, right_siblings, new_peaks
+
+
 def generate_golden_vectors():
     vectors = []
 
@@ -232,15 +271,27 @@ def generate_golden_vectors():
         }
     )
 
-    for size in [1, 3, 4, 5, 7]:
-        leaves = [str(i + 1).zfill(64) for i in range(size)]
+    vectors.append(
+        {
+            "id": "MMR-000",
+            "component": "WormGraph MMR Empty",
+            "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+            "description": "Empty Merkle Mountain Range (0 leaves) deterministic root BLAKE3('')",
+            "input": {
+                "profile": "AKG-MMR-v2",
+                "leaves": [],
+                "hash_function": "BLAKE3",
+            },
+            "expected_output": {
+                "root_hash_hex": mmr_root([]).hex(),
+            },
+        }
+    )
 
     # Inclusion proofs covering power-of-two (1, 2, 4, 8) and non-power-of-two (3, 5, 7) trees
     for size in [1, 2, 3, 4, 5, 7, 8]:
         leaves = seq_leaves(size)
         target_index = min(2, size - 1)
-        if target_index < 0:
-            target_index = 0
 
         root = mmr_root(leaves)
         proof_hashes, proof_directions = mmr_inclusion_proof(leaves, target_index)
@@ -249,12 +300,13 @@ def generate_golden_vectors():
             {
                 "id": f"MMR-{size:03d}",
                 "component": "WormGraph MMR",
-                "normative_source": "RFC 6962 + Arkhe Domain Separation",
+                "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
                 "description": (
                     f"Merkle Mountain Range of {size} leaves, "
                     f"inclusion proof for leaf index {target_index}"
                 ),
                 "input": {
+                    "profile": "AKG-MMR-v2",
                     "leaves": leaves,
                     "target_index": target_index,
                     "hash_function": "BLAKE3",
@@ -263,12 +315,128 @@ def generate_golden_vectors():
                     "bag_prefix": "02",
                 },
                 "expected_output": {
+                    "profile": "AKG-MMR-v2",
                     "root_hash_hex": root.hex(),
                     "inclusion_proof_hashes": proof_hashes,
                     "inclusion_proof_directions": proof_directions,
                 },
             }
         )
+
+    for old_size, new_size in [(0, 5), (3, 7), (4, 7), (5, 7), (4, 4)]:
+        leaves = seq_leaves(new_size)
+        old_root = mmr_root(leaves[:old_size])
+        new_root = mmr_root(leaves)
+        old_peaks, right_siblings, new_peaks = mmr_consistency_proof(leaves, old_size)
+        vectors.append(
+            {
+                "id": f"MMR-CONS-{old_size:03d}-{new_size:03d}",
+                "component": "WormGraph MMR Consistency",
+                "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+                "description": f"Append-only consistency proof from M={old_size} to N={new_size}",
+                "input": {
+                    "profile": "AKG-MMR-v2",
+                    "leaves": leaves,
+                    "old_size": old_size,
+                    "new_size": new_size,
+                },
+                "expected_output": {
+                    "profile": "AKG-MMR-v2",
+                    "old_root_hex": old_root.hex(),
+                    "new_root_hex": new_root.hex(),
+                    "old_peaks": old_peaks,
+                    "right_siblings": right_siblings,
+                    "new_peaks": new_peaks,
+                },
+            }
+        )
+
+    leaves_7 = seq_leaves(7)
+    root_7 = mmr_root(leaves_7).hex()
+    proof_hashes_7, proof_dirs_7 = mmr_inclusion_proof(leaves_7, 2)
+    old_root_3 = mmr_root(leaves_7[:3]).hex()
+    old_peaks_3_7, _, new_peaks_3_7 = mmr_consistency_proof(leaves_7, 3)
+
+    vectors.append(
+        {
+            "id": "MMR-NEG-001",
+            "component": "WormGraph MMR Negative",
+            "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+            "description": "Tampered leaf hash must be rejected by inclusion verifier",
+            "input": {
+                "kind": "inclusion",
+                "profile": "AKG-MMR-v2",
+                "leaf_hex": "ff" + leaves_7[2][2:],
+                "leaf_index": 2,
+                "total_leaves": 7,
+                "hashes": proof_hashes_7,
+                "directions": proof_dirs_7,
+                "expected_root_hex": root_7,
+            },
+            "expected_output": {"valid": False},
+        }
+    )
+
+    vectors.append(
+        {
+            "id": "MMR-NEG-002",
+            "component": "WormGraph MMR Negative",
+            "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+            "description": "Out-of-bounds leaf index must be rejected without panicking",
+            "input": {
+                "kind": "inclusion",
+                "profile": "AKG-MMR-v2",
+                "leaf_hex": leaves_7[2],
+                "leaf_index": 99,
+                "total_leaves": 7,
+                "hashes": proof_hashes_7,
+                "directions": proof_dirs_7,
+                "expected_root_hex": root_7,
+            },
+            "expected_output": {"valid": False},
+        }
+    )
+
+    vectors.append(
+        {
+            "id": "MMR-NEG-003",
+            "component": "WormGraph MMR Negative",
+            "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+            "description": "Tampered consistency right_siblings must be rejected",
+            "input": {
+                "kind": "consistency",
+                "profile": "AKG-MMR-v2",
+                "old_size": 3,
+                "new_size": 7,
+                "old_root_hex": old_root_3,
+                "new_root_hex": root_7,
+                "old_peaks": old_peaks_3_7,
+                "right_siblings": ["0" * 64],
+                "new_peaks": new_peaks_3_7,
+            },
+            "expected_output": {"valid": False},
+        }
+    )
+
+    vectors.append(
+        {
+            "id": "MMR-NEG-004",
+            "component": "WormGraph MMR Negative",
+            "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+            "description": "Legacy AKG-MMR-v1 profile must be rejected by AKG-MMR-v2 verifiers",
+            "input": {
+                "kind": "inclusion",
+                "profile": "AKG-MMR-v1",
+                "leaf_hex": leaves_7[2],
+                "leaf_index": 2,
+                "total_leaves": 7,
+                "hashes": proof_hashes_7,
+                "directions": proof_dirs_7,
+                "expected_root_hex": root_7,
+            },
+            "expected_output": {"valid": False},
+        }
+    )
 
     c2pa_claim = {
         "claim_generator_info": [{"name": "Arkhe", "version": "1.0"}],

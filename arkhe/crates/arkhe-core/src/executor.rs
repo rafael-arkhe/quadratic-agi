@@ -9,9 +9,8 @@ use arkhe_wormgraph::{
     FailClosedErrorClient,
 };
 
-use crate::autonomy::Action;
+use crate::autonomy::{Action, DefaultPolicy, Policy};
 use crate::capabilities::{Capability, CapabilityNamespace};
-use crate::contracts::ContentHash;
 use crate::enforcement::applicable_invariants;
 use crate::registry::ArkheInvariant;
 
@@ -39,10 +38,7 @@ const DOMAIN_AUTH_TOKEN: &[u8] = b"AKG:AUTH-TOKEN:v1\0";
 pub struct AuthorizedAction {
     pub(crate) action: Action,
     pub(crate) capabilities: CapabilityNamespace,
-    pub(crate) operation_digest: ContentHash,
     pub(crate) verified_invariants: BTreeSet<ArkheInvariant>,
-    pub(crate) required_capability: Option<Capability>,
-    pub(crate) proof_mac: ContentHash,
 }
 
 impl AuthorizedAction {
@@ -103,65 +99,9 @@ impl AuthorizedAction {
         &self.capabilities
     }
 
-    pub fn operation_digest(&self) -> ContentHash {
-        self.operation_digest
-    }
-
+    /// Retorna o conjunto de invariantes verificados que respaldam esta autorização.
     pub fn verified_invariants(&self) -> &BTreeSet<ArkheInvariant> {
         &self.verified_invariants
-    }
-
-    pub fn required_capability(&self) -> Option<&Capability> {
-        self.required_capability.as_ref()
-    }
-
-    /// Verifica integralmente o vínculo do token antes de aplicar efeitos:
-    /// 1. Digest canônico (`AKG-CBOR-v1` + `BLAKE3`) da operação corresponde a `operation_digest`.
-    /// 2. Todos os `applicable_invariants(&action.operation)` constam em `verified_invariants`.
-    /// 3. Se a operação declara `required_capability`, ela coincide exatamente com `required`.
-    /// 4. A capacidade `required` foi explicitamente concedida em `capabilities`.
-    /// 5. O `proof_mac` coincide com o cálculo determinístico sobre os campos do token.
-    pub fn verify_binding(&self, required: &Capability) -> Result<(), String> {
-        let recomputed_digest = self
-            .action
-            .canonical_digest()
-            .map_err(|e| format!("failed to canonicalize action digest: {e}"))?;
-        if recomputed_digest != self.operation_digest {
-            return Err("authorized action digest mismatch".into());
-        }
-
-        for inv in applicable_invariants(&self.action.operation) {
-            if !self.verified_invariants.contains(inv) {
-                return Err(format!(
-                    "authorized action missing verified invariant {}",
-                    inv.id()
-                ));
-            }
-        }
-
-        if let Some(ref op_cap) = self.required_capability {
-            if op_cap != required {
-                return Err(format!(
-                    "capability binding mismatch: token bound to {}, executor requested {}",
-                    op_cap.0, required.0
-                ));
-            }
-        }
-
-        if !self.capabilities.has(required) {
-            return Err(format!("capability {} not granted", required.0));
-        }
-
-        let expected_mac = Self::compute_proof_mac(
-            &self.operation_digest,
-            &self.verified_invariants,
-            self.required_capability.as_ref(),
-        );
-        if expected_mac != self.proof_mac {
-            return Err("authorized action proof binding invalid".into());
-        }
-
-        Ok(())
     }
 }
 
@@ -196,11 +136,27 @@ impl<E: Effect> Executor<E> {
         &self.evidential_client
     }
 
-    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` portador de prova,
-    /// valida o vínculo criptográfico com a operação e a capacidade exigida, e registra
-    /// intenção + resultado no daemon evidencial isolado em modo fail-closed.
+    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` com cobertura
+    /// verificada dos invariantes aplicáveis e registra intenção + resultado no
+    /// daemon evidencial isolado em modo fail-closed (nenhum efeito é aplicado se
+    /// a validação ou o registro evidencial falhar).
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
         auth.verify_binding(required)?;
+
+        if DefaultPolicy.is_consequential(&auth.action.operation) {
+            let missing: Vec<&str> = applicable_invariants(&auth.action.operation)
+                .iter()
+                .filter(|inv| !auth.verified_invariants.contains(inv))
+                .map(|inv| inv.id())
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "missing verified invariants for consequential operation {:?}: {}",
+                    auth.action.operation,
+                    missing.join(", ")
+                ));
+            }
+        }
 
         let intent_payload = serde_json::to_vec(&serde_json::json!({
             "kind": "executor.intent",
@@ -269,27 +225,52 @@ mod tests {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
-        let auth = mint_test_token(CapabilityNamespace::new(), None);
+        let auth = AuthorizedAction {
+            action: Action::new(Operation::WriteFile),
+            capabilities: CapabilityNamespace::new(),
+            verified_invariants: applicable_invariants(&Operation::WriteFile)
+                .iter()
+                .copied()
+                .collect(),
+        };
         let required = Capability("write".into());
         assert!(executor.run(auth, &required).is_err());
     }
 
     #[test]
-    fn executor_runs_with_valid_proof_token_and_capability() {
+    fn executor_requires_verified_invariants_for_consequential_ops() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
         let mut caps = CapabilityNamespace::new();
-        caps.grant(Capability("test".into()));
-        let auth = mint_test_token(caps, Some(Capability("test".into())));
-        assert!(executor.run(auth, &Capability("test".into())).is_ok());
+        caps.grant(Capability("write".into()));
+        let auth = AuthorizedAction {
+            action: Action::new(Operation::WriteFile),
+            capabilities: caps,
+            verified_invariants: BTreeSet::new(),
+        };
+        let err = executor
+            .run(auth, &Capability("write".into()))
+            .expect_err("consequential operation without verified invariants must fail closed");
+        assert!(err.contains("missing verified invariants"));
     }
 
     #[test]
-    fn executor_rejects_tampered_digest_or_mismatched_capability() {
+    fn executor_runs_with_capability() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("write".into()));
+        let auth = AuthorizedAction {
+            action: Action::new(Operation::WriteFile),
+            capabilities: caps,
+            verified_invariants: applicable_invariants(&Operation::WriteFile)
+                .iter()
+                .copied()
+                .collect(),
         };
         let executor = Executor::new(effect);
         let mut caps = CapabilityNamespace::new();

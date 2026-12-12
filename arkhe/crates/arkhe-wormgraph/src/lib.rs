@@ -108,6 +108,15 @@ impl WormGraph {
         verify_consistency_proof(old_root, new_root, proof)
     }
 
+    /// Alias for [`Self::verify_consistency`] matching `arkhe_mmr::verify_consistency_proof`.
+    pub fn verify_consistency_proof(
+        old_root: &[u8; 32],
+        new_root: &[u8; 32],
+        proof: &ConsistencyProof,
+    ) -> bool {
+        Self::verify_consistency(old_root, new_root, proof)
+    }
+
     /// Verifies the `BLAKE3` causal hash chain and confirms it matches the `AKG-MMR-v2` root.
     pub fn verify_chain(&self) -> bool {
         let mut expected_parent: Option<[u8; 32]> = None;
