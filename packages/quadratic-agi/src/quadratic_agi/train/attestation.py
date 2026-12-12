@@ -1,6 +1,13 @@
 from dataclasses import dataclass
-from typing import Optional, Sequence
-from arkhe_attestation import Attestation, evaluate
+from typing import Optional, Sequence, Union
+
+from arkhe_attestation import (
+    SIGNATURE_ALGORITHM_ED25519,
+    SIGNATURE_ALGORITHM_MLDSA65,
+    Attestation,
+    SignedAttestation,
+    evaluate,
+)
 
 
 @dataclass(frozen=True)
@@ -63,7 +70,7 @@ def sign_verifier_attestation(
 
 
 def evaluate_verifier(
-    att: VerifierAttestation,
+    att: Union[VerifierAttestation, SignedAttestation],
     trusted_keys: Sequence[bytes],
 ):
     return evaluate(att, trusted_keys=trusted_keys)

@@ -8,12 +8,11 @@
 //! âncora externa (log de transparência).
 
 pub mod daemon;
-pub mod mmr;
 
 pub use arkhe_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
-    verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
-    PROFILE_DIGEST_HEX, PROFILE_ID,
+    verify_inclusion_proof_bytes_checked, verify_inclusion_proof_checked, ConsistencyProof,
+    InclusionProof, Mmr, MmrError, PROFILE_DIGEST_HEX, PROFILE_ID,
 };
 #[cfg(any(test, feature = "ephemeral-dev"))]
 pub use daemon::spawn_ephemeral_isolated_client;
@@ -24,7 +23,6 @@ pub use daemon::{
     IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, PeerCredPolicy,
     SignedCheckpoint, UnixEvidentialClient, ARKHE_EVIDENTIAL_SOCKET_ENV, GENESIS_HASH,
 };
-pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {
@@ -108,6 +106,15 @@ impl WormGraph {
         proof: &ConsistencyProof,
     ) -> bool {
         verify_consistency_proof(old_root, new_root, proof)
+    }
+
+    /// Alias for [`Self::verify_consistency`] matching `arkhe_mmr::verify_consistency_proof`.
+    pub fn verify_consistency_proof(
+        old_root: &[u8; 32],
+        new_root: &[u8; 32],
+        proof: &ConsistencyProof,
+    ) -> bool {
+        Self::verify_consistency(old_root, new_root, proof)
     }
 
     /// Verifies the `BLAKE3` causal hash chain and confirms it matches the `AKG-MMR-v2` root.

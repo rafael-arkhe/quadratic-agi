@@ -9,7 +9,7 @@ pub type CanonicalError = canonical::Error;
 
 /// Identificador de Conteúdo criptográfico de 32 bytes (BLAKE3).
 /// Serializado em `AKG-CBOR-v1` como byte string (Major Type 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ContentHash(pub [u8; 32]);
 
 impl Serialize for ContentHash {

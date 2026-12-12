@@ -195,7 +195,7 @@ fn out_of_process_daemon_shares_continuous_chain_and_survives_restart() {
     let mut gate = FailClosedGate::new();
     gate.register(Box::new(AllowAllVerifier));
     let mut caps = CapabilityNamespace::new();
-    caps.grant(Capability("write".into()));
+    caps.grant(Capability("read".into()));
     let limits = AutonomyLimits {
         policy: DefaultPolicy,
         allow_consequential: true,
@@ -215,15 +215,15 @@ fn out_of_process_daemon_shares_continuous_chain_and_survives_restart() {
 
     // 1. Kernel authorize -> record 0
     let auth = kernel
-        .authorize(&Action::new(Operation::WriteFile))
+        .authorize(&Action::new(Operation::ReadFile))
         .expect("authorize");
     // 2. Executor run -> records 1 (intent) and 2 (completed)
     executor
-        .run(auth, &Capability("write".into()))
+        .run(auth, &Capability("read".into()))
         .expect("execute");
-    // 3. Executor capability denial -> record 3 (capability_denied)
+    // 3. Executor capability denial -> record 3 (kernel.authorize) and 4 (capability_denied)
     let auth_no_admin = kernel
-        .authorize(&Action::new(Operation::WriteFile))
+        .authorize(&Action::new(Operation::ReadFile))
         .expect("authorize second");
     assert!(executor
         .run(auth_no_admin, &Capability("admin".into()))

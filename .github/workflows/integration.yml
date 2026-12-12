@@ -31,9 +31,15 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: Setup Rust CI (toolchain + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          toolchain: stable
+          enable-sccache: "true"
+      - name: Setup Python CI (with uv cache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          python-version: "3.11"
+          use-uv: "true"
+          cache-dependency-path: uv.lock
       - run: uv run --frozen pytest tools/cross_verification/tests/ -v
