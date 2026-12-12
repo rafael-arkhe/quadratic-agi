@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-core.workspace = true
+arkhe-crypto.workspace = true
 arkhe-hyperspace-sdk.workspace = true
 tokio.workspace = true
 serde.workspace = true

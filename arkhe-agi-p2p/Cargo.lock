@@ -1541,6 +1541,7 @@ name = "hyperspace-node-service"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-crypto",
  "arkhe-hyperspace-sdk",
  "serde",
  "serde_json",
