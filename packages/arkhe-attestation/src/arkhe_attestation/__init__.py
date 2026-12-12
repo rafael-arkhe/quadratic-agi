@@ -1,6 +1,8 @@
 from .contract import (
     Attestation,
     GateDecision,
+    SIG_ALG_ED25519,
+    SIG_ALG_MLDSA65,
     canonicalize_rfc0002_object,
     evaluate_rfc0002_conformance,
     generate_ed25519_keypair,
@@ -11,6 +13,8 @@ from .evaluator import evaluate
 __all__ = [
     "Attestation",
     "GateDecision",
+    "SIG_ALG_ED25519",
+    "SIG_ALG_MLDSA65",
     "canonicalize_rfc0002_object",
     "evaluate",
     "evaluate_rfc0002_conformance",
