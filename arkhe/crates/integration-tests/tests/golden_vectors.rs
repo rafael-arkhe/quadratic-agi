@@ -6,6 +6,7 @@ use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
 };
+use arkhe_wormgraph::WormGraph;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,7 +100,7 @@ impl ArkheVerifier for NativeVerifier {
     }
 
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
-        let mut wg = arkhe_wormgraph::WormGraph::new();
+        let mut wg = WormGraph::new();
         for leaf in leaves {
             wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
         }
@@ -147,7 +148,7 @@ impl ArkheVerifier for NativeVerifier {
         leaves: &[String],
         old_size: usize,
     ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
-        let mut wg = arkhe_wormgraph::WormGraph::new();
+        let mut wg = WormGraph::new();
         let mut old_root = wg.root();
         for (idx, leaf) in leaves.iter().enumerate() {
             wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
@@ -637,4 +638,60 @@ fn run_golden_vectors_native_and_wasm() {
         mmr_negative_checked, 4,
         "Expected 4 negative MMR tamper vectors"
     );
+}
+
+#[test]
+fn c2pa_rejects_non_array_claim_generator_info() {
+    let native = NativeVerifier::new();
+    let legacy_claim = serde_json::json!({
+        "claim_generator_info": "Arkhe/1.0",
+        "instanceID": "urn:uuid:dummy",
+        "signature": "sig_dummy",
+        "alg": "sha256"
+    });
+    assert_eq!(
+        native.canonicalize_c2pa(&legacy_claim),
+        "",
+        "C2PA 2.3 requires claim_generator_info to be a non-empty array of objects"
+    );
+}
+
+#[test]
+fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
+    let vectors = load_golden_vectors();
+    let mut snapshots: Vec<(usize, [u8; 32])> = Vec::new();
+    let mut full_leaves: Vec<[u8; 32]> = Vec::new();
+
+    for v in &vectors.vectors {
+        if v.component == "WormGraph MMR" {
+            let leaves: Vec<[u8; 32]> = v.input["leaves"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| decode_hex_32(s.as_str().unwrap()).expect("valid 32-byte leaf hex"))
+                .collect();
+            let root = decode_hex_32(v.expected_output["root_hash_hex"].as_str().unwrap())
+                .expect("valid 32-byte root hex");
+            if leaves.len() > full_leaves.len() {
+                full_leaves = leaves.clone();
+            }
+            snapshots.push((leaves.len(), root));
+        }
+    }
+
+    let mut graph = WormGraph::new();
+    for leaf in &full_leaves {
+        graph.append_leaf(*leaf);
+    }
+    let final_root = graph.root();
+
+    for &(old_size, old_root) in &snapshots {
+        let proof = graph
+            .generate_consistency_proof(old_size)
+            .expect("consistency proof for golden prefix");
+        assert!(
+            WormGraph::verify_consistency(&old_root, &final_root, &proof),
+            "offline consistency proof failed for golden prefix size={old_size}"
+        );
+    }
 }

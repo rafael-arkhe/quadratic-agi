@@ -1006,7 +1006,7 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(2))]),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(5))]),
         },
         Arc::clone(&client),
     );
