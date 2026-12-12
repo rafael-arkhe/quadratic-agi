@@ -1,0 +1,14 @@
+Source: q-agi
+Section: python
+Priority: optional
+Maintainer: ArkheOS Maintainers <maintainers@arkhe.os>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: python3-q-agi
+Architecture: all
+Depends: ${misc:Depends}, python3
+Description: Atestação verificável de suposições sobre a ameaça quântica
+ Biblioteca Python e ferramenta de linha de comando q-agi para execução de
+ falsificadores e avaliação de suposições epistêmicas sobre a ameaça quântica.

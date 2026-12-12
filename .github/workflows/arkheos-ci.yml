@@ -24,10 +24,10 @@ jobs:
   ci-tools-contracts:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -232,7 +232,7 @@ jobs:
       package_count: ${{ steps.discover.outputs.package_count }}
       has_packages: ${{ steps.discover.outputs.has_packages }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Validate allowlist, discover Debian packages (fail-closed) and run reprotest
         run: |
@@ -244,22 +244,15 @@ jobs:
               python3 tools/check-reprotest-allowlist.py validate
               PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --fail-on-empty)
 
-      - name: Discover Debian packages
+      - name: Discover Debian packages (fail-closed)
         id: discover
         run: |
-          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
-          if [ -z "$PACKAGES" ]; then
-            COUNT=0
-            HAS_PACKAGES="false"
-            echo "::notice::No Debian packages (packages/*/debian/control) found; reprotest job will be skipped."
-          else
-            COUNT=$(printf '%s\n' "$PACKAGES" | wc -l | tr -d ' ')
-            HAS_PACKAGES="true"
-            echo "Discovered $COUNT Debian package(s):"
-            printf '%s\n' "$PACKAGES"
-          fi
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
+          COUNT=$(printf '%s\n' "$PACKAGES" | wc -l | tr -d ' ')
+          echo "Discovered $COUNT Debian package(s):"
+          printf '%s\n' "$PACKAGES"
           echo "package_count=$COUNT" >> "$GITHUB_OUTPUT"
-          echo "has_packages=$HAS_PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "has_packages=true" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   # 6. reprotest por pacote (allowlist, fail-closed)
@@ -275,12 +268,14 @@ jobs:
         run: |
           python3 tools/check-reprotest-allowlist.py validate
 
-      - name: Install reprotest + diffoscope + devscripts
+      - name: Install reprotest + diffoscope + devscripts + debhelper
         run: |
           sudo apt-get update
-          sudo apt-get install -y reprotest diffoscope devscripts
+          sudo apt-get install -y reprotest diffoscope devscripts debhelper disorderfs
 
       - name: Discover and run reprotest on Debian packages
+        env:
+          DEB_BUILD_OPTIONS: reproducible=+fixfilepath
         run: |
           PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
 
@@ -296,7 +291,7 @@ jobs:
             (
               cd "packages/$pkg"
               reprotest \
-                --variations=timezone,umask,hostname,user_group,fileordering \
+                --variations=-all,+timezone,+umask,+domain_host,+user_group,+fileordering \
                 --store-dir="$STORE_DIR" \
                 'dpkg-buildpackage -b -uc -us' \
                 '../*.deb' \

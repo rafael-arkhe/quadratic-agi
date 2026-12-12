@@ -49,8 +49,16 @@ class TestReprotestAllowlist:
     def test_repo_discover_returns_only_debian_packages(self) -> None:
         res = _run_allowlist("discover")
         assert res.returncode == 0, res.stderr
-        # Current packages/ only contains Python packages without debian/control
-        assert res.stdout.strip() == ""
+        discovered = res.stdout.splitlines()
+        assert discovered == ["agi-core", "q-agi", "quadratic-agi"]
+        for pkg in discovered:
+            debian_dir = REPO_ROOT / "packages" / pkg / "debian"
+            assert (debian_dir / "control").is_file()
+            assert (debian_dir / "changelog").is_file()
+            rules = debian_dir / "rules"
+            assert rules.is_file()
+            assert os.access(rules, os.X_OK), f"{rules} must be executable"
+            assert (debian_dir / "source" / "format").is_file()
 
     def test_discover_finds_sorted_debian_packages(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
@@ -75,10 +83,6 @@ class TestReprotestAllowlist:
         assert res.returncode != 0
         assert "no Debian packages" in res.stderr
 
-        repo_res = _run_allowlist("discover", "--require-packages")
-        assert repo_res.returncode != 0
-        assert "no Debian packages" in repo_res.stderr
-
     def test_discover_require_packages_succeeds_when_packages_exist(
         self, tmp_path: Path
     ) -> None:
@@ -90,6 +94,10 @@ class TestReprotestAllowlist:
         )
         assert res.returncode == 0, res.stderr
         assert res.stdout.splitlines() == ["arkhe-demo"]
+
+        repo_res = _run_allowlist("discover", "--require-packages")
+        assert repo_res.returncode == 0, repo_res.stderr
+        assert repo_res.stdout.splitlines() == ["agi-core", "q-agi", "quadratic-agi"]
 
     def test_validate_and_gate_active_entry(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
@@ -354,6 +362,14 @@ class TestPipelineContracts:
         assert 'org.opencontainers.image.revision="${GIT_REVISION}"' in content
         assert 'org.opencontainers.image.created="${IMAGE_CREATED}"' in content
         assert re.search(
+            r"^FROM debian:trixie@sha256:[0-9a-f]{64} AS deb-builder$",
+            content,
+            re.MULTILINE,
+        )
+        assert "COPY --from=deb-builder /out/ /tmp/local-debs/" in content
+        assert "/tmp/local-debs/*.deb" in content
+        assert "dracut --force --no-hostonly --reproducible" in content
+        assert re.search(
             r"\bdracut\b[^\n]*--reproducible",
             content,
         ), "dracut invocation in Containerfile must include --reproducible"
@@ -368,9 +384,12 @@ class TestPipelineContracts:
         assert "debuild" not in content
         assert "schroot" not in content
         assert "devscripts" in content
+        assert "debhelper" in content
+        assert "disorderfs" in content
         assert "-- null" in content
+        assert "DEB_BUILD_OPTIONS: reproducible=+fixfilepath" in content
+        assert "domain_host" in content
         assert "tools/check-reprotest-allowlist.py validate" in content
-        assert "tools/check-reprotest-allowlist.py discover" in content
         assert "tools/check-reprotest-allowlist.py discover --require-packages" in content
         assert "tools/check-reprotest-allowlist.py check-failure" in content
 
@@ -401,7 +420,8 @@ class TestPipelineContracts:
         assert re.search(r"^  detect-debian-packages:\s*$", content, re.MULTILINE)
         assert "needs: [detect-debian-packages]" in content
         assert "needs.detect-debian-packages.outputs.package_count != '0'" in content
-        assert "skipping reprotest." not in content
+        assert "skipping reprotest" not in content
+        assert "reprotest job will be skipped" not in content
 
     def test_allowlist_has_no_nonexistent_packages(self) -> None:
         content = ALLOWLIST_FILE.read_text(encoding="utf-8")
