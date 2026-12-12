@@ -1272,65 +1272,41 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
 }
 
 #[test]
-fn enforces_strict_signer_role_isolation_across_all_evidence_types() {
+fn rejects_cross_role_signatures_across_approval_verification_and_worker_execution() {
     let fx = Fixture::new();
     let op_id = fx.intent.operation_id();
 
-    // 1. Worker key cannot sign pre-dispatch Approval evidence.
+    // 1. Approval gate: Worker key and Verifier key signing valid approval payload must be rejected.
     let approval_gate = fx.standard_gate();
     let approval_payload = approval_signing_payload(&fx.approval_hash, &op_id);
-    let worker_signed_approval = fx
-        .worker_key
-        .sign(approval_payload.as_bytes())
-        .to_bytes()
-        .to_vec();
-    fx.store.insert(
-        fx.approval_hash,
-        Evidence::Approval {
-            record_hash: fx.approval_hash,
-            operation_id: op_id,
-            approvals: vec![SignerAttestation {
-                key_id: WORKER_MODULE.into(),
-                signature: worker_signed_approval,
-            }],
-        },
-    );
-    assert_eq!(
-        approval_gate.authorize_dispatch(&fx.intent),
-        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
-            key_id: WORKER_MODULE.into(),
-            expected: SignerRole::Approver,
-            actual: SignerRole::Worker,
-        })
-    );
 
-    // 2. Verifier key cannot sign pre-dispatch Approval evidence.
-    let verifier_signed_approval = fx
-        .verifier_key
-        .sign(approval_payload.as_bytes())
-        .to_bytes()
-        .to_vec();
-    fx.store.insert(
-        fx.approval_hash,
-        Evidence::Approval {
-            record_hash: fx.approval_hash,
-            operation_id: op_id,
-            approvals: vec![SignerAttestation {
-                key_id: VERIFIER_1.into(),
-                signature: verifier_signed_approval,
-            }],
-        },
-    );
-    assert_eq!(
-        approval_gate.authorize_dispatch(&fx.intent),
-        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
-            key_id: VERIFIER_1.into(),
-            expected: SignerRole::Approver,
-            actual: SignerRole::Verifier,
-        })
-    );
+    for (key_id, signing_key, actual_role) in [
+        (WORKER_MODULE, &fx.worker_key, SignerRole::Worker),
+        (VERIFIER_1, &fx.verifier_key, SignerRole::Verifier),
+    ] {
+        let sig = signing_key.sign(approval_payload.as_bytes());
+        fx.store.insert(
+            fx.approval_hash,
+            Evidence::Approval {
+                record_hash: fx.approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: key_id.into(),
+                    signature: sig.to_bytes().to_vec(),
+                }],
+            },
+        );
+        assert_eq!(
+            approval_gate.authorize_dispatch(&fx.intent),
+            GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+                key_id: key_id.into(),
+                expected: SignerRole::Approver,
+                actual: actual_role,
+            })
+        );
+    }
 
-    // 3. Approver key cannot sign Verification evidence.
+    // 2. Verification gate: Approver key and Worker key signing valid verification payload must be rejected.
     let verification_gate = ContainmentGate {
         policy_digest: fx.policy_digest,
         policy: Box::new(TestPolicy {
@@ -1345,85 +1321,67 @@ fn enforces_strict_signer_role_isolation_across_all_evidence_types() {
         journal: fx.journal.clone(),
         keys: fx.keys.clone(),
     };
-    let verif_payload = verification_signing_payload(&fx.verification_hash, &op_id, true);
-    fx.store.insert(
-        fx.verification_hash,
-        Evidence::Verification {
-            record_hash: fx.verification_hash,
-            operation_id: op_id,
-            verified: true,
-            signer_key_id: APPROVER_1.into(),
-            signature: fx
-                .approver1_key
-                .sign(verif_payload.as_bytes())
-                .to_bytes()
-                .to_vec(),
-        },
-    );
-    assert_eq!(
-        verification_gate.authorize_dispatch(&fx.intent),
-        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
-            key_id: APPROVER_1.into(),
-            expected: SignerRole::Verifier,
-            actual: SignerRole::Approver,
-        })
-    );
+    let verification_payload = verification_signing_payload(&fx.verification_hash, &op_id, true);
 
-    // 4. Approver key cannot sign WorkerExecutionRecord even if module_id matches the approver's key_id.
-    let approver_module_gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
-            digest: fx.policy_digest,
-            pre_reqs: vec![RequiredEvidence {
-                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
-                evidence_hash: Some(fx.approval_hash),
-            }],
-            post_reqs: vec![RequiredEvidence {
-                evidence_kind: EvidenceKindRequirement::WorkerExecution {
-                    allowed_modules: vec![APPROVER_1.into()],
-                    allowed_operations: vec![CognitiveOperation::Decide],
-                    binding: Binding::OperationId,
-                },
-                evidence_hash: None,
-            }],
-        }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
-    let permit = fx.issue_permit(&approver_module_gate);
-    let mut forged_wer = WorkerExecutionRecord {
-        prev_hash: None,
-        module_id: APPROVER_1.into(),
-        module_version: "0.1.0".into(),
-        operation: CognitiveOperation::Decide,
-        inputs: vec![op_id],
-        output: ContentHash::hash(b"forged"),
-        self_check: SelfCheckResult::Pass,
-        completed_at: Timestamp::from_secs(1_700_000_020),
-        signature: None,
-        record_hash: ContentHash::ZERO,
+    for (key_id, signing_key, actual_role) in [
+        (APPROVER_1, &fx.approver1_key, SignerRole::Approver),
+        (WORKER_MODULE, &fx.worker_key, SignerRole::Worker),
+    ] {
+        let sig = signing_key.sign(verification_payload.as_bytes());
+        fx.store.insert(
+            fx.verification_hash,
+            Evidence::Verification {
+                record_hash: fx.verification_hash,
+                operation_id: op_id,
+                verified: true,
+                signer_key_id: key_id.into(),
+                signature: sig.to_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            verification_gate.authorize_dispatch(&fx.intent),
+            GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+                key_id: key_id.into(),
+                expected: SignerRole::Verifier,
+                actual: actual_role,
+            })
+        );
     }
-    .finalized()
-    .unwrap();
-    forged_wer.signature = Some(
-        fx.approver1_key
-            .sign(forged_wer.record_hash.as_bytes())
-            .to_bytes()
-            .to_vec(),
-    );
-    fx.store.insert(
-        forged_wer.record_hash,
-        Evidence::WorkerExecution(forged_wer.clone()),
-    );
-    assert_eq!(
-        approver_module_gate.verify_execution(&fx.intent, &permit, Some(&forged_wer)),
-        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
-            key_id: APPROVER_1.into(),
-            expected: SignerRole::Worker,
-            actual: SignerRole::Approver,
-        })
-    );
+
+    // 3. WorkerExecution gate: Approver key and Verifier key signing valid WER must be rejected.
+    let permit = fx.issue_permit(&approval_gate);
+    for (key_id, signing_key, actual_role) in [
+        (APPROVER_1, &fx.approver1_key, SignerRole::Approver),
+        (VERIFIER_1, &fx.verifier_key, SignerRole::Verifier),
+    ] {
+        let mut wer = WorkerExecutionRecord {
+            prev_hash: None,
+            module_id: key_id.into(),
+            module_version: "0.1.0".into(),
+            operation: CognitiveOperation::Decide,
+            inputs: vec![op_id],
+            output: ContentHash::hash(b"cross-role-output"),
+            self_check: SelfCheckResult::Pass,
+            completed_at: Timestamp::from_secs(1_700_000_020),
+            signature: None,
+            record_hash: ContentHash::ZERO,
+        }
+        .finalized()
+        .unwrap();
+        let sig = signing_key.sign(wer.record_hash.as_bytes());
+        wer.signature = Some(sig.to_bytes().to_vec());
+        fx.store
+            .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+        assert_eq!(
+            approval_gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+            GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+                key_id: key_id.into(),
+                expected: SignerRole::Worker,
+                actual: actual_role,
+            })
+        );
+    }
 }
 
 #[test]
