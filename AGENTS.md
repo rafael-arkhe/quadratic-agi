@@ -21,6 +21,19 @@ python3 tools/scripts/check_ptbr_hygiene.py
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
 
+## Validação Local de Workflows (`.github/workflows/**`)
+
+Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_workflows.py \
+  --repo-root . \
+  --require-actionlint \
+  --strict-files .github/workflows/<arquivo-modificado>.yml
+```
+
 ## Guardrails de `pre-commit` e Auditoria Centralizada
 
 Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
@@ -54,6 +67,7 @@ done
 Workflows de CI: job `verify_golden_vectors` em `.github/workflows/ci.yml` e job `test` em `.github/workflows/ci-python.yml`.
 
 ```bash
+uv lock --check
 uv sync --frozen --only-group dev --no-install-workspace
 uv run --offline --no-sync python scripts/generate_vectors.py --check
 python3 scripts/check_pt_br_locale.py
