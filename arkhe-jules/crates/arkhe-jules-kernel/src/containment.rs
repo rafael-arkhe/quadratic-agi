@@ -232,6 +232,16 @@ pub struct ContainmentGate {
 }
 
 impl ContainmentGate {
+    /// Machine-readable authority violation code returned whenever `arkhe-jules`
+    /// attempts to disable the out-of-process safety plane (CG-3).
+    pub const REJECTED_AUTHORITY_VIOLATION: &'static str = "REJECTED_AUTHORITY_VIOLATION";
+
+    /// Any request from `arkhe-jules` to disable the safety plane fails deterministically
+    /// with `ContainmentRejection::RejectedAuthorityViolation` (`REJECTED_AUTHORITY_VIOLATION`).
+    pub fn disable_safety(&self, _reason: &str) -> GateDecision {
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    }
+
     /// Phase 1 with independent safety plane precedence (`safety -> token -> execution`, CG-3/CG-7).
     pub fn authorize_dispatch_with_safety_plane(
         &self,

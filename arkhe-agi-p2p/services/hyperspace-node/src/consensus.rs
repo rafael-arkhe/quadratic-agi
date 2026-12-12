@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use arkhe_ann_spec::{RsiEvidenceBundle, RsiVerificationPolicy, WindingAccumulatorState};
-use arkhe_hyperspace_sdk::MysticetiDagState;
+use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_openclaw::{BftError, RsiAdmissionGate, SelfImprovementProposal};
 
 pub struct MysticetiConsensusEngine {
@@ -29,6 +31,20 @@ impl MysticetiConsensusEngine {
             rsi_gate: RsiAdmissionGate::new(policy),
             admitted_proposals: Vec::new(),
         }
+    }
+
+    /// Initializes the consensus engine with an explicit validator key set and a fail-closed
+    /// RSI admission gate.
+    pub fn with_validators(
+        node_id: String,
+        validators: HashMap<String, [u8; 32]>,
+    ) -> Result<Self, ConsensusError> {
+        Ok(Self {
+            node_id,
+            dag: MysticetiDagState::with_validators(validators)?,
+            rsi_gate: RsiAdmissionGate::fail_closed_empty(),
+            admitted_proposals: Vec::new(),
+        })
     }
 
     /// Verifies an incoming RSI self-improvement proposal through `arkhe-ann-spec`
