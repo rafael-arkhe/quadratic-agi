@@ -245,3 +245,169 @@ def test_compute_arf_binary_degenerate_balanced():
         },
     }
     assert compute_arf_binary(sol_arf1, 4) == (4, 1)
+
+
+def test_enumerate_quadratic_h_rejects_model_invalid_and_infeasible(monkeypatch):
+    from types import SimpleNamespace
+
+    from quadratic_agi.core import quadratic_audit_v7 as qa
+
+    class FakeSolver:
+        def __init__(self, status):
+            self._status = status
+            self.parameters = SimpleNamespace()
+
+        def Solve(self, model, collector):
+            return self._status
+
+        def StatusName(self, status):
+            return {
+                qa.cp_model.MODEL_INVALID: "MODEL_INVALID",
+                qa.cp_model.INFEASIBLE: "INFEASIBLE",
+            }.get(status, f"STATUS_{status}")
+
+    class InvalidModel(qa.cp_model.CpModel):
+        def Validate(self):
+            return "variável fora do domínio"
+
+        validate = Validate
+
+    # MODEL_INVALID deve incluir StatusName e diagnóstico de model.Validate()
+    monkeypatch.setattr(
+        qa.cp_model, "CpSolver", lambda: FakeSolver(qa.cp_model.MODEL_INVALID)
+    )
+    monkeypatch.setattr(qa.cp_model, "CpModel", InvalidModel)
+    with pytest.raises(RuntimeError) as exc_invalid:
+        qa.enumerate_quadratic_h(2, verbose=False)
+    assert "MODEL_INVALID" in str(exc_invalid.value)
+    assert "variável fora do domínio" in str(exc_invalid.value)
+
+    # INFEASIBLE deve levantar RuntimeError com StatusName
+    monkeypatch.setattr(
+        qa.cp_model, "CpSolver", lambda: FakeSolver(qa.cp_model.INFEASIBLE)
+    )
+    with pytest.raises(RuntimeError) as exc_infeasible:
+        qa.enumerate_quadratic_h(2, verbose=False)
+    assert "INFEASIBLE" in str(exc_infeasible.value)
+
+    # Status desconhecido fora de OPTIMAL/FEASIBLE/UNKNOWN também falha fechado
+    monkeypatch.setattr(qa.cp_model, "CpSolver", lambda: FakeSolver(999))
+    with pytest.raises(RuntimeError) as exc_other:
+        qa.enumerate_quadratic_h(2, verbose=False)
+    assert "STATUS_999" in str(exc_other.value)
+
+
+def test_audit_emits_bound_violations_and_blocks_certification(monkeypatch, capsys):
+    from quadratic_agi.core import quadratic_audit_v7 as qa
+
+    violating_sol = {
+        "a0": 0,
+        "a": [5, 0, 0],
+        "aij": {(0, 1): 0, (0, 2): 0, (1, 2): 0},
+    }
+    monkeypatch.setattr(
+        qa,
+        "enumerate_quadratic_h",
+        lambda k, timeout=3600, max_solutions=1_000_000, verbose=True: (
+            [violating_sol],
+            False,
+        ),
+    )
+
+    res = qa.audit(3, verbose=False)
+    out = capsys.readouterr().out
+    assert res["bound_violations"] == 1
+    assert res["agl_status"] == "bound_violation"
+    assert res["agl_certified"] is False
+    assert "✓ Sem contraexemplos AGL" not in out
+    assert "FALHA" in out
+    assert "bound derivativo" in out
+
+
+def test_audit_blocks_certification_on_empty_solutions(monkeypatch, capsys):
+    from quadratic_agi.core import quadratic_audit_v7 as qa
+
+    monkeypatch.setattr(
+        qa,
+        "enumerate_quadratic_h",
+        lambda k, timeout=3600, max_solutions=1_000_000, verbose=True: (
+            [],
+            False,
+        ),
+    )
+
+    res = qa.audit(3, verbose=False)
+    out = capsys.readouterr().out
+    assert res["total"] == 0
+    assert res["agl_status"] == "incomplete"
+    assert res["agl_certified"] is False
+    assert "✓ Sem contraexemplos AGL" not in out
+
+
+def test_cli_audit_exit_codes_and_json_output(monkeypatch, tmp_path, capsys):
+    import json
+
+    from quadratic_agi import cli
+
+    # (1) Execução certificada retorna 0 e grava JSON
+    ok_result = {
+        "k": 3,
+        "total": 1107,
+        "agl_certified": True,
+        "agl_status": "certified",
+        "bound_violations": 0,
+    }
+    monkeypatch.setattr(cli, "audit", lambda k, **kwargs: ok_result)
+    out_ok = tmp_path / "ok.json"
+    code = cli.main(["audit", "--k", "3", "--json", str(out_ok), "--quiet"])
+    assert code == 0
+    assert json.loads(out_ok.read_text(encoding="utf-8")) == [ok_result]
+
+    # (2) Execução não certificada retorna 1 e grava JSON
+    uncert_result = {
+        "k": 3,
+        "total": 10,
+        "agl_certified": False,
+        "agl_status": "incomplete",
+        "bound_violations": 0,
+    }
+    monkeypatch.setattr(cli, "audit", lambda k, **kwargs: uncert_result)
+    out_uncert = tmp_path / "uncert.json"
+    code = cli.main(["audit", "--k", "3", "--json", str(out_uncert), "--quiet"])
+    assert code == 1
+    assert json.loads(out_uncert.read_text(encoding="utf-8")) == [uncert_result]
+
+    # (3) Violação de bound retorna 1 mesmo com agl_certified=True
+    bv_result = {
+        "k": 3,
+        "total": 1,
+        "agl_certified": True,
+        "agl_status": "certified",
+        "bound_violations": 2,
+    }
+    monkeypatch.setattr(cli, "audit", lambda k, **kwargs: bv_result)
+    code = cli.main(["audit", "--k", "3", "--quiet"])
+    assert code == 1
+
+    # (4) Retorno None de audit retorna 1
+    monkeypatch.setattr(cli, "audit", lambda k, **kwargs: None)
+    code = cli.main(["audit", "--k", "3", "--quiet"])
+    assert code == 1
+
+    # (5) Múltiplas dimensões com RuntimeError em uma delas: grava resultados coletados e retorna 1
+    def mixed_audit(k, **kwargs):
+        if k == 3:
+            return ok_result
+        raise RuntimeError("CP-SAT falhou para k=5 com status MODEL_INVALID")
+
+    monkeypatch.setattr(cli, "audit", mixed_audit)
+    out_mixed = tmp_path / "mixed.json"
+    capsys.readouterr()
+    code = cli.main(
+        ["audit", "--k", "3", "5", "--json", str(out_mixed), "--quiet"]
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "MODEL_INVALID" in captured.err
+    assert json.loads(out_mixed.read_text(encoding="utf-8")) == [ok_result]
+
