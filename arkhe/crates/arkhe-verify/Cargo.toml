@@ -3,10 +3,17 @@ name = "arkhe-verify"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+legacy-mldsa44 = ["arkhe-verify-primitives/ml-dsa-44"]
+legacy-ed25519 = ["arkhe-verify-primitives/ed25519-legacy"]
+
 [dependencies]
+arkhe-verify-primitives.workspace = true
 sha2.workspace = true
 ed25519-dalek.workspace = true
 
 [dev-dependencies]
+fips204.workspace = true
 rand.workspace = true
 hex.workspace = true

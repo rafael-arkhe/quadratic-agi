@@ -391,7 +391,7 @@ impl ZkmlVerifier {
     /// Creates a verifier backed by the real Halo2-KZG BN256 SNARK backend.
     #[cfg(feature = "zkml-halo2")]
     pub fn halo2_kzg() -> Self {
-        Self::with_backend(Halo2KzgZkmlBackend::new())
+        Self::with_backend(Halo2ZkmlBackend::default())
     }
 
     /// Creates a verifier backed by a concrete [`ZkmlBackend`] implementation.
