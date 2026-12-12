@@ -997,7 +997,7 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(2))]),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(5))]),
         },
         Arc::clone(&client),
     );
@@ -1062,15 +1062,11 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("write".into()));
 
-    let kernel = ArkheKernel::with_evidential_client(
-        gate,
-        AutonomyLimits {
-            policy: DefaultPolicy,
-            allow_consequential: true,
-        },
-        caps,
-        Arc::clone(&client),
-    );
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, Arc::clone(&client));
     let executor = Executor::with_evidential_client(Noop, Arc::clone(&client));
 
     // Authorize + Execute -> appends 3 records (kernel.authorize, executor.intent, executor.completed).

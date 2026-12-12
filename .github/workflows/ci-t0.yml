@@ -2,17 +2,16 @@ name: CI T0 Verification
 
 on:
   push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
     paths:
       - "arkhe-t0/**"
+      - "arkhe-t1/**"
       - "spec/**"
       - "arkhe/docs/MATURITY-CRITERIA.md"
       - ".github/workflows/ci-t0.yml"
   pull_request:
-    paths:
-      - "arkhe-t0/**"
-      - "spec/**"
-      - "arkhe/docs/MATURITY-CRITERIA.md"
-      - ".github/workflows/ci-t0.yml"
   workflow_dispatch:
 
 jobs:
@@ -38,10 +37,20 @@ jobs:
         with:
           cosign-release: "v2.4.1"
 
+      - name: Block edits to frozen sealed paths on pull requests
+        if: github.event_name == 'pull_request'
+        run: |
+          ./arkhe-t0/check_sealed_diff.sh --base-ref "origin/${{ github.base_ref }}" --head-ref HEAD
+
       - name: Run T0 verification
         run: |
           cd arkhe-t0
           ./verify_t0.sh
 
-      - name: Run T0 verification regression tests
+      - name: Run T1 amendment verification
+        run: |
+          cd arkhe-t1
+          ./verify_t0.sh
+
+      - name: Run T0/T1 verification regression tests
         run: ./arkhe-t0/test_verify_t0.sh
