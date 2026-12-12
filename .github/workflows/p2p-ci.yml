@@ -76,3 +76,10 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
+
+      - name: Build MCP server
+        run: pnpm --filter @arkhe/mcp-server run build
+
+      - name: Test MCP server (strict AKG-MMR-v2 and legacy v1 deprecation adapter)
+        run: pnpm --filter @arkhe/mcp-server test
+
