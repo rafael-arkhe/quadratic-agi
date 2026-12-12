@@ -1,12 +1,18 @@
-use arkhe_afir::verifier::{AfirVerifier, VerificationError as AfirVerificationError};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use arkhe_afir::verifier::{
+    AfirReplayGuard, AfirVerifier, ReplayPolicy, VerificationError as AfirVerificationError,
+};
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_spice::{
-    InferenceChain, TeeQuote, TeeQuoteVerifier, TeeVerificationError, VerifiedTeeAttestation,
-    ZkmlError, ZkmlProof, ZkmlVerifier,
+    InferenceChain, TeeQuote, TeeQuoteVerifier, TeeVerificationError, TeeVerifierBackend,
+    VerifiedTeeAttestation, ZkmlError, ZkmlProof, ZkmlVerifier,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +23,8 @@ pub enum ProvenanceRoute {
     TeeAccelerated,
     /// High-assurance selective path with ZKML
     ZkmlCertified,
+    /// Mandatory composite path for critical inferences: requires BOTH Intel TDX AND real ZKML SNARK
+    DualTeeZkml,
 }
 
 /// Typed attestation proof submitted to [`SemanticInferenceRouter::route_inference`].
@@ -25,6 +33,10 @@ pub enum AttestationProof {
     Afir(AfirReceipt),
     Tee(TeeQuote),
     Zkml(ZkmlProof),
+    DualTeeZkml {
+        tee_quote: TeeQuote,
+        zkml_proof: ZkmlProof,
+    },
 }
 
 /// Verified proof artifact attached to [`RoutedInferenceEnvelope`] for downstream audit.
@@ -33,6 +45,10 @@ pub enum VerifiedProofArtifact {
     Afir(AfirReceipt),
     Tee(Box<VerifiedTeeAttestation>),
     Zkml(ZkmlProof),
+    DualTeeZkml {
+        tee: Box<VerifiedTeeAttestation>,
+        zkml: ZkmlProof,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,36 +77,91 @@ pub enum RoutingError {
 
     #[error("Falha na verificação da prova ZKML: {0}")]
     ZkmlVerification(#[from] ZkmlError),
+
+    #[error("Inferências críticas exigem a rota composta DualTeeZkml (TEE + ZKML); prova de camada única rejeitada")]
+    CriticalRouteRequiresDualProof,
 }
 
 pub struct SemanticInferenceRouter {
     chain: InferenceChain,
-    tee_verifier: TeeQuoteVerifier,
-    zkml_verifier: ZkmlVerifier,
+    tee_verifier: Box<dyn TeeVerifierBackend>,
+    zkml_verifier: Arc<ZkmlVerifier>,
     trusted_afir_keys: Vec<MlDsa65PublicKey>,
+    replay_guard: Option<AfirReplayGuard>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+fn system_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl SemanticInferenceRouter {
     pub fn new() -> Self {
         Self {
             chain: InferenceChain::new(),
-            tee_verifier: TeeQuoteVerifier::strict_default(),
-            zkml_verifier: ZkmlVerifier::new(),
+            tee_verifier: Box::new(TeeQuoteVerifier::strict_default()),
+            zkml_verifier: Arc::new(ZkmlVerifier::new()),
             trusted_afir_keys: Vec::new(),
+        }
+    }
+
+    /// Creates a router configured with strict Intel TDX verification and the real Halo2-KZG SNARK backend.
+    pub fn with_halo2_kzg(tee_verifier: impl TeeVerifierBackend + 'static) -> Self {
+        Self {
+            chain: InferenceChain::new(),
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg()),
+            trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
         }
     }
 
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
         Self {
             chain: InferenceChain::new(),
-            tee_verifier,
-            zkml_verifier,
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Vec::new(),
+        }
+    }
+
+    pub fn with_backends(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        zkml_verifier: ZkmlVerifier,
+    ) -> Self {
+        Self {
+            chain: InferenceChain::new(),
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(zkml_verifier),
+            trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Arc::new(system_unix_secs),
         }
     }
 
     pub fn with_trusted_afir_keys(mut self, trusted_afir_keys: Vec<MlDsa65PublicKey>) -> Self {
         self.trusted_afir_keys = trusted_afir_keys;
+        self
+    }
+
+    /// Habilita proteção contra replay e validação de janela temporal para recibos AFiR.
+    pub fn with_replay_policy(mut self, policy: ReplayPolicy) -> Self {
+        self.replay_guard = Some(AfirReplayGuard::new(policy));
+        self
+    }
+
+    /// Habilita proteção contra replay usando uma fonte de relógio determinística (ideal para testes e auditoria).
+    pub fn with_replay_policy_and_clock(
+        mut self,
+        policy: ReplayPolicy,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.replay_guard = Some(AfirReplayGuard::new(policy));
+        self.clock = Arc::new(clock);
         self
     }
 
@@ -101,7 +172,7 @@ impl SemanticInferenceRouter {
     }
 
     fn verify_afir_bindings(
-        &self,
+        &mut self,
         receipt: &AfirReceipt,
         session_id: &str,
         input_digest: &Digest32,
@@ -137,6 +208,10 @@ impl SemanticInferenceRouter {
                 expected: format!("{candidate_root:?}"),
                 actual: format!("{:?}", receipt.inference_root),
             });
+        }
+        if let Some(ref mut guard) = self.replay_guard {
+            let now_secs = (self.clock)();
+            guard.check_and_record(receipt, now_secs)?;
         }
         Ok(())
     }
@@ -181,6 +256,23 @@ impl SemanticInferenceRouter {
                     VerifiedProofArtifact::Zkml(zkml_proof),
                 )
             }
+            AttestationProof::DualTeeZkml {
+                tee_quote,
+                zkml_proof,
+            } => {
+                let verified_tee = self
+                    .tee_verifier
+                    .verify_quote(&tee_quote, &candidate_root)?;
+                self.zkml_verifier
+                    .verify(&zkml_proof, &input_digest, &output_digest)?;
+                (
+                    ProvenanceRoute::DualTeeZkml,
+                    VerifiedProofArtifact::DualTeeZkml {
+                        tee: Box::new(verified_tee),
+                        zkml: zkml_proof,
+                    },
+                )
+            }
         };
 
         let committed_root = self.chain.append_step(input_digest, output_digest);
@@ -195,6 +287,8 @@ impl SemanticInferenceRouter {
     }
 
     /// Async variant of [`Self::route_inference`] for callers running inside a Tokio runtime.
+    /// Offloads heavy ZKML SNARK verification via `tokio::task::spawn_blocking` so it never
+    /// blocks consensus or P2P I/O tasks.
     pub async fn route_inference_async(
         &mut self,
         session_id: &str,
@@ -229,11 +323,49 @@ impl SemanticInferenceRouter {
                 )
             }
             AttestationProof::Zkml(zkml_proof) => {
-                self.zkml_verifier
-                    .verify(&zkml_proof, &input_digest, &output_digest)?;
+                let verifier = Arc::clone(&self.zkml_verifier);
+                let proof_clone = zkml_proof.clone();
+                tokio::task::spawn_blocking(move || {
+                    verifier.verify(&proof_clone, &input_digest, &output_digest)
+                })
+                .await
+                .map_err(|e| {
+                    RoutingError::ZkmlVerification(ZkmlError::VerificationFailed {
+                        reason: format!("tarefa ZKML cancelada: {e}"),
+                    })
+                })??;
                 (
                     ProvenanceRoute::ZkmlCertified,
                     VerifiedProofArtifact::Zkml(zkml_proof),
+                )
+            }
+            AttestationProof::DualTeeZkml {
+                tee_quote,
+                zkml_proof,
+            } => {
+                let verified_tee = self
+                    .tee_verifier
+                    .verify_quote_async(&tee_quote, &candidate_root)
+                    .await?;
+
+                let verifier = Arc::clone(&self.zkml_verifier);
+                let proof_clone = zkml_proof.clone();
+                tokio::task::spawn_blocking(move || {
+                    verifier.verify(&proof_clone, &input_digest, &output_digest)
+                })
+                .await
+                .map_err(|e| {
+                    RoutingError::ZkmlVerification(ZkmlError::VerificationFailed {
+                        reason: format!("tarefa ZKML cancelada: {e}"),
+                    })
+                })??;
+
+                (
+                    ProvenanceRoute::DualTeeZkml,
+                    VerifiedProofArtifact::DualTeeZkml {
+                        tee: Box::new(verified_tee),
+                        zkml: zkml_proof,
+                    },
                 )
             }
         };
@@ -247,6 +379,24 @@ impl SemanticInferenceRouter {
             inference_root: committed_root,
             proof: verified_artifact,
         })
+    }
+
+    /// Mandatory critical-inference entrypoint: rejects any single-layer proof and requires
+    /// [`AttestationProof::DualTeeZkml`] (both Intel TDX attestation AND real ZKML SNARK).
+    pub async fn route_critical_inference_async(
+        &mut self,
+        session_id: &str,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        proof: AttestationProof,
+    ) -> Result<RoutedInferenceEnvelope, RoutingError> {
+        match proof {
+            AttestationProof::DualTeeZkml { .. } => {
+                self.route_inference_async(session_id, input_digest, output_digest, proof)
+                    .await
+            }
+            _ => Err(RoutingError::CriticalRouteRequiresDualProof),
+        }
     }
 
     pub fn current_inference_root(&self) -> Digest32 {
@@ -468,10 +618,20 @@ mod tests {
             proof_bytes: arkhe_core::hash_blake3(&buf).as_bytes().to_vec(),
         };
 
+        let res =
+            router.route_inference("sess-zk", in_d, out_d, AttestationProof::Zkml(forged_zkml));
+        #[cfg(not(feature = "zkml-halo2"))]
         assert!(matches!(
-            router.route_inference("sess-zk", in_d, out_d, AttestationProof::Zkml(forged_zkml)),
+            res,
             Err(RoutingError::ZkmlVerification(
                 ZkmlError::UnimplementedProofSystem { .. }
+            ))
+        ));
+        #[cfg(feature = "zkml-halo2")]
+        assert!(matches!(
+            res,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
             ))
         ));
 
@@ -519,6 +679,151 @@ mod tests {
         assert_eq!(env.route, ProvenanceRoute::ZkmlCertified);
         assert_eq!(env.inference_root, expected_root);
         assert_eq!(env.proof, VerifiedProofArtifact::Zkml(zkml_proof));
+        assert_eq!(router.chain_len(), 1);
+    }
+
+    struct TestVerifiedTdxBackend;
+
+    #[async_trait::async_trait]
+    impl TeeVerifierBackend for TestVerifiedTdxBackend {
+        fn verify_quote(
+            &self,
+            quote: &TeeQuote,
+            expected_inference_root: &Digest32,
+        ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+            if quote.vendor != INTEL_TDX_VENDOR {
+                return Err(TeeVerificationError::UnsupportedVendor {
+                    vendor: quote.vendor.clone(),
+                });
+            }
+            if quote.report_data != *expected_inference_root {
+                return Err(TeeVerificationError::ClaimedReportDataMismatch {
+                    expected: *expected_inference_root,
+                    claimed: quote.report_data,
+                });
+            }
+            if quote.raw_quote != b"VALID_TEST_TDX_QUOTE" {
+                return Err(TeeVerificationError::EmptyQuote);
+            }
+            Ok(VerifiedTeeAttestation {
+                vendor: INTEL_TDX_VENDOR.to_string(),
+                quote_version: 4,
+                report_kind: arkhe_tee::TdReportKind::Td10,
+                mr_td: arkhe_tee::Digest48::from([0xaa; 48]),
+                rtmrs: [arkhe_tee::Digest48::from([0x11; 48]); 4],
+                report_data: arkhe_tee::ReportData64::from(arkhe_tee::derive_report_data(
+                    expected_inference_root.as_bytes(),
+                )),
+                tcb_status: "UpToDate".into(),
+                advisory_ids: vec![],
+                collateral_source: arkhe_tee::CollateralSource::LocalCache {
+                    path: "test-cache".into(),
+                },
+                collateral_validity: arkhe_tee::CollateralValidity::Fresh,
+                degraded: false,
+                verified_at_unix_us: 1_770_000_000_000_000,
+                quote_digest: arkhe_core::hash_blake3(&quote.raw_quote),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_tee_zkml_enforces_both_layers_and_accepts_valid_composite_proof() {
+        let mut router = SemanticInferenceRouter::with_halo2_kzg(TestVerifiedTdxBackend);
+        let in_d = arkhe_core::hash_blake3(b"critical-prompt");
+        let out_d = arkhe_core::hash_blake3(b"critical-completion");
+        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+        let valid_zkml = arkhe_spice::Halo2KzgZkmlProver::prove(&model_commit, &in_d, &out_d)
+            .expect("Halo2-KZG proof must generate");
+
+        // Single-layer TEE-only or ZKML-only MUST be rejected by critical route
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::Tee(valid_tee.clone())
+                )
+                .await,
+            Err(RoutingError::CriticalRouteRequiresDualProof)
+        ));
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::Zkml(valid_zkml.clone())
+                )
+                .await,
+            Err(RoutingError::CriticalRouteRequiresDualProof)
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // Valid TEE + tampered ZKML MUST fail closed without mutating chain
+        let mut bad_zkml = valid_zkml.clone();
+        bad_zkml.proof_bytes[0] ^= 0xFF;
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: bad_zkml,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(_))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // Forged TEE + valid ZKML MUST fail closed without mutating chain
+        let mut bad_tee = valid_tee.clone();
+        bad_tee.raw_quote = b"FORGED_TDX".to_vec();
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: bad_tee,
+                        zkml_proof: valid_zkml.clone(),
+                    }
+                )
+                .await,
+            Err(RoutingError::TeeVerification(_))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // Valid TEE + valid real Halo2-KZG ZKML MUST succeed and advance chain
+        let env = router
+            .route_critical_inference_async(
+                "sess-crit",
+                in_d,
+                out_d,
+                AttestationProof::DualTeeZkml {
+                    tee_quote: valid_tee,
+                    zkml_proof: valid_zkml,
+                },
+            )
+            .await
+            .expect("valid DualTeeZkml proof must succeed");
+
+        assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
+        assert_eq!(env.inference_root, candidate_root);
+        assert!(matches!(env.proof, VerifiedProofArtifact::DualTeeZkml { .. }));
         assert_eq!(router.chain_len(), 1);
     }
 }

@@ -16,7 +16,6 @@ arkhe-jules-wormgraph = { workspace = true }
 arkhe-jules-kernel = { workspace = true }
 arkhe-jules-router = { workspace = true }
 ed25519-dalek = { workspace = true }
-uuid = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
@@ -24,5 +23,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 hex = { workspace = true }
 chrono = { workspace = true }
