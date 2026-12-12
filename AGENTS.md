@@ -20,3 +20,27 @@ python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Verificação em Camadas (`p2p-ci`)
+
+Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
+
+### Portão Rápido de Pull Request (`rust-check` e `ts-check`, bloqueantes)
+
+Antes de abrir um pull request que altere `arkhe-agi-p2p/**` ou `crates/arkhe-mmr/**`, execute localmente as verificações determinísticas de Rust e TypeScript:
+
+```bash
+cd arkhe-agi-p2p
+
+# Verificações Rust (formatação, clippy, compilação e testes)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace
+cargo test --workspace
+
+# Verificações TypeScript (Turbo lint, build e test)
+pnpm install --no-frozen-lockfile
+pnpm run lint
+pnpm run build
+pnpm run test
+```

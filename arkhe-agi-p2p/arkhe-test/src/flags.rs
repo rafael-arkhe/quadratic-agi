@@ -99,8 +99,8 @@ impl ReleasePolicyChecker {
     }
 
     pub fn validate_toml_str(toml_str: &str) -> Result<ReleasePolicy, FlagPolicyError> {
-        let policy: ReleasePolicy = toml::from_str(toml_str)
-            .map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
+        let policy: ReleasePolicy =
+            toml::from_str(toml_str).map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
         Self::validate_policy(&policy)?;
         Ok(policy)
     }
@@ -170,8 +170,8 @@ impl RollbackPolicyChecker {
     }
 
     pub fn validate_toml_str(toml_str: &str) -> Result<RollbackPolicy, FlagPolicyError> {
-        let policy: RollbackPolicy = toml::from_str(toml_str)
-            .map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
+        let policy: RollbackPolicy =
+            toml::from_str(toml_str).map_err(|e| FlagPolicyError::ParseError(e.to_string()))?;
         Self::validate_policy(&policy)?;
         Ok(policy)
     }
