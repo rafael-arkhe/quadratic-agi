@@ -217,7 +217,7 @@ mod tests {
     use arkhe_jules_kernel::{
         approval_signing_payload, ContainmentGate, Evidence, EvidenceKindRequirement, GateDecision,
         GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
-        SignerAttestation, TrustedKeyRegistry,
+        SignerAttestation, SignerRole, TrustedKeyRegistry,
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::sync::Arc;
@@ -277,7 +277,7 @@ mod tests {
 
         let approver = SigningKey::from_bytes(&[11u8; 32]);
         let mut keys = TrustedKeyRegistry::new();
-        keys.register("op", approver.verifying_key());
+        keys.register("op", SignerRole::Approver, approver.verifying_key());
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());

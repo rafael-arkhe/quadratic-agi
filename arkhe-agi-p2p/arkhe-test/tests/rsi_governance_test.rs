@@ -1,7 +1,8 @@
 use arkhe_afir::AfirSigner;
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle, ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
-    StepMetrics, WindingAccumulatorState, RSI_STEP_DELTA_SCHEMA_VERSION,
+    verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds, ConvergenceBounds,
+    RsiEvidenceBundle, RsiEvidenceError, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65KeyPair;
@@ -11,11 +12,11 @@ use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
 const REAL_RSI_FIXTURE: &str = include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
 
 fn load_fixture() -> RsiEvidenceBundle {
-    serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical RSI evidence fixture JSON")
+    serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical v2 RSI evidence fixture JSON")
 }
 
 /// Verifies cross-repository byte-identical canonical JSON and BLAKE3 parity between
-/// Python (`arkhe-rsi-jax/arkhe_rsi_v3_3.py`) and Rust (`arkhe-ann-spec`).
+/// Python (`arkhe-rsi-jax/arkhe_rsi_v3_3.py`) and Rust (`arkhe-ann-spec`) under schema v2.
 #[test]
 fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     let bundle = load_fixture();
@@ -26,12 +27,13 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     // 1. High-level canonical verifier replays all steps and checks kind:39000 binding
     let verified_acc =
         verify_rsi_evidence_bundle(&bundle).expect("real RSI fixture must verify cleanly");
-    assert_eq!(verified_acc.winding_index, 6);
-    assert_eq!(verified_acc.invariant_roots.len(), 6);
+    assert_eq!(verified_acc.winding_index(), 6);
+    assert_eq!(verified_acc.invariant_roots().len(), 6);
     assert_eq!(
-        verified_acc.accumulator_hash.to_hex(),
+        verified_acc.accumulator_hash().to_hex(),
         bundle.final_accumulator_hash
     );
+    assert_eq!(verified_acc.convergence_bounds(), bundle.convergence_bounds);
 
     // 2. Direct manual replay through WindingAccumulatorState::wind_step + verify_state_transition
     let mut manual_acc = WindingAccumulatorState::try_new(
@@ -45,19 +47,19 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
             .payload
             .to_canonical_json_bytes()
             .expect("canonical serialization");
-        let prev_hash = manual_acc.accumulator_hash;
+        let metrics = record
+            .payload
+            .to_step_metrics(record.payload.step_index)
+            .expect("exact step metrics");
+        assert!(metrics.weight_norm_fp > 0);
+        let prev_hash = manual_acc.accumulator_hash();
         assert_eq!(prev_hash.to_hex(), record.previous_accumulator_hash);
 
-        let metrics = StepMetrics::new(
-            record.payload.weight_norm_e6 as u64,
-            record.payload.loss_delta_e6,
-            record.payload.entropy_e6 as u64,
-        );
         let next_hash = manual_acc
             .wind_step(&canonical_bytes, &metrics)
             .expect("wind_step must succeed");
         assert_eq!(next_hash.to_hex(), record.accumulator_hash);
-        assert_eq!(manual_acc.winding_index, record.winding_index);
+        assert_eq!(manual_acc.winding_index(), record.winding_index);
         assert!(
             manual_acc
                 .verify_state_transition(
@@ -65,6 +67,7 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
                     &canonical_bytes,
                     &next_hash,
                     record.winding_index,
+                    &metrics,
                 )
                 .is_ok(),
             "verify_state_transition failed at step {}",
@@ -74,8 +77,8 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     assert_eq!(manual_acc, verified_acc);
 }
 
-/// Fail-closed adversarial checks: tampered deltas, tampered digests, and unsigned telemetry
-/// must all be rejected by L4 governance verification.
+/// Fail-closed adversarial checks: tampered deltas, tampered digests, weakened policy bounds,
+/// and unsigned telemetry must all be rejected by L4 governance verification.
 #[test]
 fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     // 1. Mutating a metric breaks metric_delta_hash / canonical digest
@@ -129,32 +132,52 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
-    // 6. Schema version drift is rejected
+    // 6. Schema version drift (including v1) is rejected
     let mut drifted_schema = load_fixture();
-    drifted_schema.schema_version = "arkhe.rsi.step_delta.v0".to_string();
+    drifted_schema.schema_version = "arkhe.rsi.step_delta.v1".to_string();
     assert!(matches!(
         verify_rsi_evidence_bundle(&drifted_schema),
         Err(RsiEvidenceError::UnsupportedSchemaVersion { .. })
     ));
 
-    // 7. Direct WindingAccumulatorState::verify_state_transition rejects tampered delta bytes
+    // 7. Bundle whose committed bounds are weaker than node policy ceiling is rejected
     let bundle = load_fixture();
+    let stricter_policy = ConvergenceBounds::try_new(
+        10 * FIXED_POINT_SCALE, // stricter than fixture's 100.0
+        100_000,
+        0,
+        100 * FIXED_POINT_SCALE,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_rsi_evidence_bundle_with_bounds(&bundle, &stricter_policy),
+        Err(RsiEvidenceError::PolicyCeilingExceeded { .. })
+    ));
+
+    // 8. Direct WindingAccumulatorState::verify_state_transition rejects tampered delta bytes
+    //    and diverging StepMetrics
     let mut acc = WindingAccumulatorState::try_new(
         bundle.quasi_periodic_modulus,
         bundle.steps.len().max(1),
-        ConvergenceBounds::default(),
+        bundle.convergence_bounds,
     )
     .expect("valid accumulator state");
     let step0 = &bundle.steps[0];
     let delta0 = step0.payload.to_canonical_json_bytes().unwrap();
-    let h0 = acc.accumulator_hash;
+    let metrics0 = step0.payload.to_step_metrics(1).unwrap();
+    let h0 = acc.accumulator_hash();
     let h1 = acc
-        .wind_step(&delta0, &StepMetrics::new(0, 0, 0))
+        .wind_step(&delta0, &metrics0)
         .expect("wind_step must succeed");
     let mut corrupted_delta = delta0.clone();
     corrupted_delta[0] ^= 0x01;
     assert!(acc
-        .verify_state_transition(&h0, &corrupted_delta, &h1, step0.winding_index)
+        .verify_state_transition(&h0, &corrupted_delta, &h1, step0.winding_index, &metrics0)
+        .is_err());
+
+    let diverging_metrics = StepMetrics::new(101 * FIXED_POINT_SCALE, 0, FIXED_POINT_SCALE);
+    assert!(acc
+        .verify_state_transition(&h0, &delta0, &h1, step0.winding_index, &diverging_metrics)
         .is_err());
 }
 
@@ -168,7 +191,7 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     let keystore = StrongBoxKeyStore::init_keystore();
 
     let mut rollback_state = RollbackState::new("3.3.0");
-    for root in &acc.invariant_roots {
+    for root in acc.invariant_roots() {
         rollback_state.mmr.append_leaf(*root);
     }
 
@@ -176,12 +199,12 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     let receipt = signer
         .issue_receipt(
             "rsi-v3.3-sharp-seed42",
-            acc.winding_index,
+            acc.winding_index(),
             1770000000,
             [0x02; 16],
             "arkhe-rsi-v3.3-sharp",
-            acc.invariant_roots[0],
-            *acc.invariant_roots.back().unwrap(),
+            acc.invariant_roots()[0],
+            *acc.invariant_roots().back().unwrap(),
             rollback_state.mmr.compute_bagged_peak(),
         )
         .unwrap();
@@ -203,7 +226,7 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     let rolled_back = RollbackSimulator::execute_rollback("3.1.0", rollback_state.clone(), false)
         .expect("safe rollback must succeed");
     assert_eq!(rolled_back.version, "3.1.0");
-    assert_eq!(rolled_back.mmr.len(), acc.invariant_roots.len());
+    assert_eq!(rolled_back.mmr.len(), acc.invariant_roots().len());
     assert_eq!(rolled_back.mmr.compute_bagged_peak(), initial_peak);
     assert_eq!(*rolled_back.mmr.leaves.last().unwrap(), expected_final_root);
     assert_eq!(rolled_back.receipts.len(), 1);

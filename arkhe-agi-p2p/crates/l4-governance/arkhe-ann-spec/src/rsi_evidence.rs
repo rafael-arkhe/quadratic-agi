@@ -163,6 +163,54 @@ impl RsiStepDeltaPayload {
             .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
         Ok(hash_blake3(&bytes))
     }
+
+    /// Convert this v2 payload's exact fixed-point fields directly into [`StepMetrics`].
+    pub fn to_step_metrics(&self, step: u64) -> Result<StepMetrics, RsiEvidenceError> {
+        let weight_norm_fp =
+            u64::try_from(self.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+                step,
+                reason: "weight_norm_e6_negative".to_string(),
+            })?;
+        let entropy_fp =
+            u64::try_from(self.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+                step,
+                reason: "entropy_e6_negative".to_string(),
+            })?;
+        Ok(StepMetrics::new(
+            weight_norm_fp,
+            self.loss_delta_e6,
+            entropy_fp,
+        ))
+    }
+}
+
+/// Extract fixed-point [`StepMetrics`] from a step payload, validating non-negativity
+/// and computing checked loss deltas against `previous_loss_e6`.
+pub fn extract_step_metrics(
+    payload: &RsiStepDeltaPayload,
+    previous_loss_e6: Option<i64>,
+) -> Result<StepMetrics, RsiEvidenceError> {
+    let step = payload.step_index;
+    let weight_norm_fp =
+        u64::try_from(payload.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "weight_norm_e6_negative".to_string(),
+        })?;
+    let entropy_fp =
+        u64::try_from(payload.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+            step,
+            reason: "entropy_e6_negative".to_string(),
+        })?;
+    let loss_delta_fp = match previous_loss_e6 {
+        None => payload.loss_delta_e6,
+        Some(prev) => payload.loss_e6.checked_sub(prev).ok_or_else(|| {
+            RsiEvidenceError::ConvergenceViolation {
+                step,
+                reason: "loss_delta_overflow".to_string(),
+            }
+        })?,
+    };
+    Ok(StepMetrics::new(weight_norm_fp, loss_delta_fp, entropy_fp))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +548,15 @@ pub fn verify_rsi_evidence_bundle(
     )
 }
 
+/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
+/// using an explicit [`ConvergenceBounds`] policy ceiling and default `max_grad_norm_fp`.
+pub fn verify_rsi_evidence_bundle_with_bounds(
+    bundle: &RsiEvidenceBundle,
+    bounds: &ConvergenceBounds,
+) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    verify_rsi_evidence_bundle_with_policy(bundle, *bounds, DEFAULT_MAX_GRAD_NORM_FP, None)
+}
+
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
 /// enforcing committed convergence bounds against `policy_ceiling`, physical & gradient bounds,
 /// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding.
@@ -636,7 +693,7 @@ pub fn verify_rsi_evidence_bundle_with_policy(
             "previous_accumulator_hash",
             &record.previous_accumulator_hash,
         )?;
-        if declared_prev_hash != acc.accumulator_hash {
+        if declared_prev_hash != acc.accumulator_hash() {
             return Err(RsiEvidenceError::PreviousAccumulatorHashMismatch {
                 step: expected_step,
             });
@@ -647,17 +704,17 @@ pub fn verify_rsi_evidence_bundle_with_policy(
             record.payload.loss_delta_e6,
             record.payload.entropy_e6 as u64,
         );
-        let prev_hash = acc.accumulator_hash;
+        let prev_hash = acc.accumulator_hash();
         let next_hash = acc.wind_step(&canonical_delta, &metrics).map_err(|_| {
             RsiEvidenceError::ConvergenceViolation {
                 step: expected_step,
                 reason: "step_convergence_bounds_violated".to_string(),
             }
         })?;
-        if record.winding_index != acc.winding_index {
+        if record.winding_index != acc.winding_index() {
             return Err(RsiEvidenceError::WindingIndexMismatch {
                 step: expected_step,
-                expected: acc.winding_index,
+                expected: acc.winding_index(),
                 actual: record.winding_index,
             });
         }
@@ -675,6 +732,7 @@ pub fn verify_rsi_evidence_bundle_with_policy(
                 &canonical_delta,
                 &next_hash,
                 record.winding_index,
+                &metrics,
             )
             .is_err()
         {
@@ -687,7 +745,7 @@ pub fn verify_rsi_evidence_bundle_with_policy(
 
     let declared_final_hash =
         parse_digest("final_accumulator_hash", &bundle.final_accumulator_hash)?;
-    if declared_final_hash != acc.accumulator_hash {
+    if declared_final_hash != acc.accumulator_hash() {
         return Err(RsiEvidenceError::FinalAccumulatorHashMismatch);
     }
 
@@ -755,7 +813,7 @@ pub fn verify_rsi_evidence_bundle_with_policy(
         RsiEvidenceError::UnsignedOrUnboundTelemetry("missing_nostr_accumulator_hash".to_string())
     })?;
     let declared_nostr_acc = parse_digest("nostr_event.accumulator_hash", declared_nostr_acc)?;
-    if declared_nostr_acc != acc.accumulator_hash {
+    if declared_nostr_acc != acc.accumulator_hash() {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
             "nostr_accumulator_hash_mismatch".to_string(),
         ));

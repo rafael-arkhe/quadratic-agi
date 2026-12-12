@@ -3,6 +3,7 @@ name = "arkhe-ann-py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "PyO3 Rust bindings for arkhe-ann-spec RSI evidence verification"
 
 [lib]
 name = "arkhe_ann_py"
@@ -15,5 +16,5 @@ extension-module = ["pyo3/extension-module"]
 [dependencies]
 arkhe-ann-spec.workspace = true
 arkhe-core.workspace = true
-pyo3 = { version = "0.23", features = [] }
+pyo3 = { version = "0.23", features = ["abi3-py310"] }
 serde_json.workspace = true

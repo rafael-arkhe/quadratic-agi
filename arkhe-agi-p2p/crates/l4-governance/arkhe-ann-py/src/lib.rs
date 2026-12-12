@@ -1,4 +1,5 @@
 use arkhe_ann_spec::{
+    verify_rsi_evidence_bundle_with_bounds as rust_verify_rsi_evidence_bundle_with_bounds,
     verify_rsi_evidence_bundle_with_policy as rust_verify_rsi_evidence_bundle_with_policy,
     AnnSpecError, ConvergenceBounds as RustConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
     StepMetrics as RustStepMetrics, WindingAccumulatorState as RustWindingAccumulatorState,
@@ -144,6 +145,13 @@ impl PyConvergenceBounds {
         }
     }
 
+    #[staticmethod]
+    fn default() -> Self {
+        Self {
+            inner: RustConvergenceBounds::default(),
+        }
+    }
+
     #[getter]
     fn max_weight_norm_fp(&self) -> u64 {
         self.inner.max_weight_norm_fp
@@ -164,10 +172,34 @@ impl PyConvergenceBounds {
         self.inner.max_entropy_fp
     }
 
+    fn validate(&self) -> PyResult<()> {
+        self.inner.validate().map_err(ann_spec_error_to_py)
+    }
+
     fn validate_metrics(&self, metrics: &PyStepMetrics) -> PyResult<()> {
         self.inner
             .validate_metrics(&metrics.inner)
             .map_err(ann_spec_error_to_py)
+    }
+
+    fn validate_against_policy(&self, policy: &PyConvergenceBounds) -> PyResult<()> {
+        self.inner
+            .validate_against_policy(&policy.inner)
+            .map_err(ann_spec_error_to_py)
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ConvergenceBounds(max_weight_norm_fp={}, max_loss_delta_fp={}, min_entropy_fp={}, max_entropy_fp={})",
+            self.inner.max_weight_norm_fp,
+            self.inner.max_loss_delta_fp,
+            self.inner.min_entropy_fp,
+            self.inner.max_entropy_fp,
+        )
     }
 }
 
@@ -207,6 +239,17 @@ impl PyStepMetrics {
     fn entropy_fp(&self) -> u64 {
         self.inner.entropy_fp
     }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "StepMetrics(weight_norm_fp={}, loss_delta_fp={}, entropy_fp={})",
+            self.inner.weight_norm_fp, self.inner.loss_delta_fp, self.inner.entropy_fp
+        )
+    }
 }
 
 #[pyclass(name = "WindingAccumulatorState")]
@@ -222,11 +265,9 @@ impl PyWindingAccumulatorState {
     fn new(
         modulus: u64,
         max_history: usize,
-        bounds: Option<PyConvergenceBounds>,
+        bounds: Option<&PyConvergenceBounds>,
     ) -> PyResult<Self> {
-        let rust_bounds = bounds
-            .map(|b| b.inner)
-            .unwrap_or_else(RustConvergenceBounds::default);
+        let rust_bounds = bounds.map(|b| b.inner).unwrap_or_default();
         let inner = RustWindingAccumulatorState::try_new(modulus, max_history, rust_bounds)
             .map_err(ann_spec_error_to_py)?;
         Ok(Self { inner })
@@ -234,54 +275,110 @@ impl PyWindingAccumulatorState {
 
     #[getter]
     fn winding_index(&self) -> u64 {
-        self.inner.winding_index
+        self.inner.winding_index()
     }
 
     #[getter]
     fn accumulator_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.accumulator_hash.as_bytes())
+        PyBytes::new(py, self.inner.accumulator_hash().as_bytes())
     }
 
     #[getter]
     fn accumulator_hash_hex(&self) -> String {
-        self.inner.accumulator_hash.to_hex()
+        self.inner.accumulator_hash().to_hex()
     }
 
     #[getter]
     fn quasi_periodic_modulus(&self) -> u64 {
-        self.inner.quasi_periodic_modulus
+        self.inner.quasi_periodic_modulus()
+    }
+
+    #[getter]
+    fn max_history(&self) -> usize {
+        self.inner.max_history()
     }
 
     #[getter]
     fn invariant_roots(&self) -> Vec<String> {
         self.inner
-            .invariant_roots
+            .invariant_roots()
             .iter()
-            .map(|d| d.to_hex())
+            .map(Digest32::to_hex)
             .collect()
     }
 
-    fn wind_step(&mut self, state_delta: &[u8], metrics: &PyStepMetrics) -> PyResult<String> {
+    #[getter]
+    fn checkpoint_root_hex(&self) -> String {
+        self.inner.checkpoint_root().to_hex()
+    }
+
+    #[getter]
+    fn convergence_bounds(&self) -> PyConvergenceBounds {
+        PyConvergenceBounds {
+            inner: self.inner.convergence_bounds(),
+        }
+    }
+
+    #[pyo3(signature = (state_delta, metrics = None))]
+    fn wind_step(
+        &mut self,
+        state_delta: &[u8],
+        metrics: Option<&PyStepMetrics>,
+    ) -> PyResult<String> {
+        let step_metrics = metrics
+            .map(|m| m.inner)
+            .unwrap_or_else(|| RustStepMetrics::new(0, 0, 0));
         let next = self
             .inner
-            .wind_step(state_delta, &metrics.inner)
+            .wind_step(state_delta, &step_metrics)
             .map_err(ann_spec_error_to_py)?;
         Ok(next.to_hex())
     }
 
+    #[pyo3(signature = (previous_hash_hex, delta, expected_hash_hex, step, metrics = None))]
     fn verify_state_transition(
         &self,
         previous_hash_hex: &str,
         delta: &[u8],
         expected_hash_hex: &str,
         step: u64,
+        metrics: Option<&PyStepMetrics>,
     ) -> PyResult<bool> {
         let prev = parse_digest_hex("previous_hash", previous_hash_hex)?;
         let expected = parse_digest_hex("expected_hash", expected_hash_hex)?;
+        let step_metrics = metrics
+            .map(|m| m.inner)
+            .unwrap_or_else(|| RustStepMetrics::new(0, 0, 0));
         Ok(self
             .inner
-            .verify_state_transition(&prev, delta, &expected, step)
+            .verify_state_transition(&prev, delta, &expected, step, &step_metrics)
             .is_ok())
+    }
+
+    fn validate(&self) -> PyResult<()> {
+        self.inner.validate().map_err(ann_spec_error_to_py)
+    }
+
+    fn validate_with_policy(&self, policy: &PyConvergenceBounds) -> PyResult<()> {
+        self.inner
+            .validate_with_policy(&policy.inner)
+            .map_err(ann_spec_error_to_py)
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner)
+            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))
+    }
+
+    #[staticmethod]
+    fn from_json(payload: &str) -> PyResult<Self> {
+        let inner: RustWindingAccumulatorState = serde_json::from_str(payload)
+            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+        Ok(Self { inner })
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
     }
 }
 
@@ -306,9 +403,7 @@ fn verify_rsi_evidence_bundle_json(
 ) -> PyResult<String> {
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
-    let ceiling = policy_ceiling
-        .map(|b| b.inner)
-        .unwrap_or_else(RustConvergenceBounds::default);
+    let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
     let acc = rust_verify_rsi_evidence_bundle_with_policy(
         &bundle,
         ceiling,
@@ -316,12 +411,35 @@ fn verify_rsi_evidence_bundle_json(
         trusted_pubkeys.as_deref(),
     )
     .map_err(rsi_evidence_error_to_py)?;
-    Ok(acc.accumulator_hash.to_hex())
+    Ok(acc.accumulator_hash().to_hex())
+}
+
+#[pyfunction]
+#[pyo3(signature = (bundle_json, bounds = None))]
+fn verify_rsi_evidence_bundle_with_bounds(
+    bundle_json: &str,
+    bounds: Option<&PyConvergenceBounds>,
+) -> PyResult<PyWindingAccumulatorState> {
+    let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    let rust_bounds = bounds.map(|b| b.inner).unwrap_or_default();
+    let state = rust_verify_rsi_evidence_bundle_with_bounds(&bundle, &rust_bounds)
+        .map_err(rsi_evidence_error_to_py)?;
+    Ok(PyWindingAccumulatorState { inner: state })
+}
+
+#[pyfunction]
+fn verify_rsi_evidence_bundle(bundle_json: &str) -> PyResult<PyWindingAccumulatorState> {
+    verify_rsi_evidence_bundle_with_bounds(bundle_json, None)
 }
 
 #[pymodule]
 fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SCHEMA_VERSION", RSI_STEP_DELTA_SCHEMA_VERSION)?;
+    m.add(
+        "RSI_STEP_DELTA_SCHEMA_VERSION",
+        RSI_STEP_DELTA_SCHEMA_VERSION,
+    )?;
     m.add("FIXED_POINT_SCALE", FIXED_POINT_SCALE)?;
     m.add("DEFAULT_MAX_GRAD_NORM_FP", DEFAULT_MAX_GRAD_NORM_FP)?;
     m.add(
@@ -336,5 +454,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle, m)?)?;
     Ok(())
 }

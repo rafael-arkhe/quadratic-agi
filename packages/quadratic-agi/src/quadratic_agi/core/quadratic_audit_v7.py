@@ -325,11 +325,21 @@ def enumerate_quadratic_h(k, timeout=3600, max_solutions=1_000_000,
     collector = Collector()
     status = solver.Solve(model, collector)
 
-    # We stopped early due to max_solutions (so status might be FEASIBLE not OPTIMAL)
-    # or due to timeout (so status might be UNKNOWN or FEASIBLE)
-    # If we reached max_solutions, it's considered timed out
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE, cp_model.UNKNOWN):
+        status_name = solver.StatusName(status)
+        detail = ""
+        if status == cp_model.MODEL_INVALID and hasattr(model, "Validate"):
+            validation = model.Validate()
+            if validation:
+                detail = f": {validation}"
+        raise RuntimeError(
+            f"CP-SAT falhou para k={k} com status {status_name}{detail}"
+        )
+
+    # Interrompido por cap de soluções (status pode ser FEASIBLE) ou por
+    # timeout (status UNKNOWN ou FEASIBLE). Apenas OPTIMAL sem cap é completo.
     capped = len(collector.solutions) >= max_solutions
-    collector.timed_out = (status == cp_model.UNKNOWN) or capped or (status == cp_model.FEASIBLE and not capped)
+    collector.timed_out = (status != cp_model.OPTIMAL) or capped
 
     if verbose:
         print(f"  CP-SAT: {len(collector.solutions)} soluções "
@@ -577,24 +587,32 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
         ):
             print(f"    rank={r}, arf={a}: {c}")
 
-    if not agl_computed:
+    if bound_violations > 0:
+        agl_status = "bound_violation"
+    elif not agl_computed:
         agl_status = "incomplete"
     elif escapes_agl:
         agl_status = "counterexample"
     elif indeterminados > 0:
         agl_status = "indeterminate"
-    elif timed_out:
+    elif timed_out or not sols:
         agl_status = "incomplete"
     else:
         agl_status = "certified"
     agl_certified = (agl_status == "certified")
 
     print(f"\n  ESCAPES COSET: {len(escapes_coset)}")
+    if bound_violations:
+        print(f"  VIOLAÇÕES DE BOUND: {bound_violations}")
     if agl_computed:
         print(f"  ESCAPES AGL: {len(escapes_agl)}")
         if indeterminados:
             print(f"  INDETERMINADOS: {indeterminados}")
-        if agl_status == "counterexample":
+        if agl_status == "bound_violation":
+            print(
+                f"  ✗ FALHA: {bound_violations} violação(ões) do bound derivativo — não certificado"
+            )
+        elif agl_status == "counterexample":
             print("  ⚠ CONTRAEXEMPLOS GENUÍNOS")
         elif agl_certified:
             print("  ✓ Sem contraexemplos AGL")
@@ -602,12 +620,20 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
             print(
                 f"  ⚠ Verificação AGL INCOMPLETA ({indeterminados} indeterminados — não certificado)"
             )
+        elif not sols:
+            print(
+                "  ⚠ Verificação AGL INCOMPLETA (nenhuma solução enumerada — não certificado)"
+            )
         else:
             print(
                 "  ⚠ Verificação AGL INCOMPLETA (enumeração interrompida — não certificado)"
             )
     else:
         print(f"  ESCAPES AGL: NÃO CALCULADO ({agl_error})")
+        if agl_status == "bound_violation":
+            print(
+                f"  ✗ FALHA: {bound_violations} violação(ões) do bound derivativo — não certificado"
+            )
 
     if agl_computed and escapes_agl:
         print(f"\n  FUGAS AGL por tipo de grafo:")
