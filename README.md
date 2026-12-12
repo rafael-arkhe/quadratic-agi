@@ -1,3 +1,12 @@
+> [!WARNING]
+> **Repositório consolidado e em processo de arquivamento (somente leitura):**
+> Este repositório foi consolidado no monorepo Cargo unificado [**`rafael-arkhe/arkhe-chain`**](https://github.com/rafael-arkhe/arkhe-chain) preservando o histórico Git. Todo desenvolvimento ativo continua lá:
+> - Pilha multicamada AGI-P2P (`arkhe-agi-p2p/`) → [`p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p)
+> - Acumulador `AKG-MMR-v2` (`crates/arkhe-mmr/`) → [`evidence/arkhe-mmr/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/evidence/arkhe-mmr) e integrado em [`evidence/arkhe-wormgraph/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/evidence/arkhe-wormgraph)
+> - 18 invariantes constitucionais (`INV-ARKHE-01..18`) → [`kernel/arkhe-core/src/invariants.rs`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/kernel/arkhe-core/src/invariants.rs)
+>
+> Após o merge da consolidação, este repositório deve ser arquivado em modo somente leitura.
+
 # Arkhe Monorepo
 
 O **Arkhe** é um ecossistema holístico para computação verificável, governança descentralizada, enlace criptográfico pós-quântico e kernels de confinamento fail-closed para inteligência artificial autônoma.
