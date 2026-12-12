@@ -33,3 +33,16 @@ Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemp
 python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
+
+## Validação Local de Workflows (`.github/workflows/**`)
+
+Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_workflows.py \
+  --repo-root . \
+  --require-actionlint \
+  --strict-files .github/workflows/<arquivo-modificado>.yml
+```

@@ -4,11 +4,13 @@ on:
     paths:
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-core/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
   pull_request:
     paths:
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-core/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
 
 jobs:
