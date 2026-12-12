@@ -158,13 +158,17 @@ fn test_roadmap_f4_offline_bundle_detects_history_rewrite() {
         titan_m2_attestation_blob: dev.titan_m2_attestation_blob.clone(),
         first_wer_nonce: dev.first_wer_nonce,
         app_measurement: dev.app_measurement,
+        tee_quote: None,
+        dcap_collateral: None,
+        zkml_proof: None,
     };
 
     let trust_root = OfflineTrustRoot::without_required_afir(
         vec![dev.strongbox_pqc_key.public.clone()],
         vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
         vec![],
-    );
+    )
+    .with_titan_m2_policy(dev.titan_m2_policy());
 
     let honest_rep = OfflineBundleVerifier::verify_bundle(&valid_bundle, &trust_root);
     assert!(honest_rep.overall_valid);

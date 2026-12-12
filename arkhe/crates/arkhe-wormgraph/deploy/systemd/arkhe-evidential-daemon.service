@@ -1,0 +1,31 @@
+[Unit]
+Description=Arkhe Out-of-Process Evidential Daemon (I-WG-01)
+After=local-fs.target
+Before=arkhe-runtime.service
+
+[Service]
+Type=simple
+User=arkhe-evidence
+Group=arkhe-evidence
+UMask=0027
+RuntimeDirectory=arkhe-evidence
+RuntimeDirectoryMode=0750
+StateDirectory=arkhe-evidence
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/arkhe-evidential-daemon \
+  --socket /run/arkhe-evidence/evidential.sock \
+  --wal /var/lib/arkhe-evidence/evidential.wal.jsonl \
+  --anchor /var/lib/arkhe-evidence/anchor.jsonl \
+  --key /var/lib/arkhe-evidence/ml-dsa-65.key.json \
+  --anchor-every 1 \
+  --allowed-uid 1001
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/arkhe-evidence /var/lib/arkhe-evidence
+
+[Install]
+WantedBy=multi-user.target

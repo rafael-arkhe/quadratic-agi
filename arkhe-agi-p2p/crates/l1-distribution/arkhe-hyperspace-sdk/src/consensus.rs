@@ -1,279 +1,530 @@
 use arkhe_core::Digest32;
 use arkhe_crypto::{
-    sign_ed25519, verify_ed25519_strict, Ed25519SigningKey, ED25519_PUBLIC_KEY_LEN,
-    ED25519_SIGNATURE_LEN,
+    MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65Signature, TrustRootRegistry, MLDSA65_PUBLIC_KEY_LEN,
+    MLDSA65_SIGNATURE_LEN,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-const DAG_BLOCK_HASH_DOMAIN: &str = "arkhe.hyperspace.dag_block.hash.v1";
-const DAG_BLOCK_SIG_DOMAIN: &str = "arkhe.hyperspace.dag_block.sig.v1";
+const DAG_BLOCK_DOMAIN: &[u8] = b"arkhe.mysticeti.dag_block.v1";
+
+/// Fixed PQC overhead per DAG block: ML-DSA-65 public key (1952 B) + signature (3309 B) = 5261 B.
+pub const DAG_BLOCK_PQC_OVERHEAD_BYTES: usize = MLDSA65_PUBLIC_KEY_LEN + MLDSA65_SIGNATURE_LEN;
+
+/// Maximum gossip serialized size budget per DAG block, explicitly accounting for
+/// [`DAG_BLOCK_PQC_OVERHEAD_BYTES`] plus header metadata and parent references.
+pub const MAX_DAG_BLOCK_GOSSIP_BYTES: usize = 64 * 1024;
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum ConsensusError {
-    #[error("Hash do bloco DAG inválido ou adulterado")]
-    InvalidBlockHash,
-    #[error("Autor não pertence ao conjunto de validadores fixado ou chave pública divergente")]
-    UntrustedAuthor,
-    #[error("Assinatura Ed25519 do bloco inválida ou ausente")]
-    InvalidSignature,
-    #[error("Equivocação detectada para (round={round}, author={author})")]
-    Equivocation { round: u64, author: String },
-    #[error("Bloco pai ausente no DAG: {0}")]
-    MissingParent(Digest32),
-    #[error("Rodada inválida ou salto não monotônico: atual={current_round}, bloco={block_round}")]
-    InvalidRound {
-        current_round: u64,
-        block_round: u64,
-    },
-    #[error("Bloco da rodada > 1 deve referenciar ao menos um bloco pai")]
-    EmptyParents,
-    #[error("Bloco pai deve pertencer a uma rodada anterior à do bloco filho")]
-    InvalidParentRound,
-    #[error("Conjunto de validadores ou quórum BFT inválido")]
+    #[error("comitê de validadores inválido ou chave não registrada na raiz confiável")]
     InvalidCommittee,
+    #[error("bloco excede o orçamento de gossip ({actual} > {max} bytes)")]
+    GossipBudgetExceeded { actual: usize, max: usize },
+    #[error("hash do bloco DAG inválido")]
+    InvalidBlockHash,
+    #[error("assinatura ML-DSA-65 do bloco DAG inválida")]
+    InvalidSignature,
+    #[error("validador não confiável ou chave incompatível com o autor '{0}'")]
+    UntrustedValidator(String),
+    #[error("rodada fora do intervalo permitido: {round} (rodada atual: {current_round})")]
+    OutOfRangeRound { round: u64, current_round: u64 },
+    #[error("pai ausente no DAG: {0}")]
+    MissingParent(Digest32),
+    #[error("bloco pai {parent} tem rodada inválida {parent_round} (esperado {expected_round})")]
+    InvalidParentRound {
+        parent: Digest32,
+        parent_round: u64,
+        expected_round: u64,
+    },
+    #[error("referência duplicada de bloco pai no bloco")]
+    DuplicateParent,
+    #[error("bloco duplicado já inserido no DAG")]
+    DuplicateBlock,
+    #[error("equivocação detectada para o autor '{author}' na rodada {round}")]
+    EquivocationDetected {
+        round: u64,
+        author: String,
+        proof: Box<EquivocationProof>,
+    },
+    #[error("prova de equivocação inválida: {0}")]
+    InvalidEquivocationProof(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagBlock {
     pub round: u64,
     pub author: String,
-    pub author_pubkey: [u8; ED25519_PUBLIC_KEY_LEN],
+    pub author_pubkey: MlDsa65PublicKey,
     pub parents: Vec<Digest32>,
     pub payload_digest: Digest32,
     pub block_hash: Digest32,
-    pub signature: Vec<u8>,
+    pub signature: MlDsa65Signature,
 }
 
 impl DagBlock {
-    /// Calcula o resumo canônico com separação de domínio de um bloco DAG.
-    pub fn compute_block_hash(
+    /// Creates and signs a new DAG block with a post-quantum ML-DSA-65 keypair.
+    pub fn new_signed(
+        round: u64,
+        author: String,
+        parents: Vec<Digest32>,
+        payload: &[u8],
+        keypair: &MlDsa65KeyPair,
+    ) -> Self {
+        let payload_digest = arkhe_core::hash_blake3(payload);
+        let canonical = Self::encode_canonical_bytes(
+            round,
+            &author,
+            &keypair.public,
+            &parents,
+            &payload_digest,
+        );
+        let block_hash = arkhe_core::hash_blake3(&canonical);
+        let signature = keypair.sign(&canonical);
+
+        Self {
+            round,
+            author,
+            author_pubkey: keypair.public.clone(),
+            parents,
+            payload_digest,
+            block_hash,
+            signature,
+        }
+    }
+
+    fn encode_canonical_bytes(
         round: u64,
         author: &str,
-        author_pubkey: &[u8; ED25519_PUBLIC_KEY_LEN],
+        author_pubkey: &MlDsa65PublicKey,
         parents: &[Digest32],
         payload_digest: &Digest32,
-    ) -> Digest32 {
+    ) -> Vec<u8> {
         let mut data = Vec::with_capacity(
-            8 + 8 + author.len() + ED25519_PUBLIC_KEY_LEN + 8 + parents.len() * 32 + 32,
+            DAG_BLOCK_DOMAIN.len()
+                + 8
+                + 8
+                + author.len()
+                + 8
+                + author_pubkey.key_bytes.len()
+                + 8
+                + parents.len() * 32
+                + 32,
         );
+        data.extend_from_slice(DAG_BLOCK_DOMAIN);
         data.extend_from_slice(&round.to_be_bytes());
         data.extend_from_slice(&(author.len() as u64).to_be_bytes());
         data.extend_from_slice(author.as_bytes());
-        data.extend_from_slice(author_pubkey);
+        data.extend_from_slice(&(author_pubkey.key_bytes.len() as u64).to_be_bytes());
+        data.extend_from_slice(&author_pubkey.key_bytes);
         data.extend_from_slice(&(parents.len() as u64).to_be_bytes());
         for p in parents {
             data.extend_from_slice(p.as_bytes());
         }
         data.extend_from_slice(payload_digest.as_bytes());
-        arkhe_core::hash_domain(DAG_BLOCK_HASH_DOMAIN, &data)
+        data
     }
 
-    /// Serializa os campos canônicos do bloco para assinatura e verificação Ed25519.
-    pub fn signing_message(&self) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(
-            DAG_BLOCK_SIG_DOMAIN.len()
-                + 32
-                + 8
-                + 8
-                + self.author.len()
-                + ED25519_PUBLIC_KEY_LEN
-                + 8
-                + self.parents.len() * 32
-                + 32,
-        );
-        msg.extend_from_slice(DAG_BLOCK_SIG_DOMAIN.as_bytes());
-        msg.extend_from_slice(self.block_hash.as_bytes());
-        msg.extend_from_slice(&self.round.to_be_bytes());
-        msg.extend_from_slice(&(self.author.len() as u64).to_be_bytes());
-        msg.extend_from_slice(self.author.as_bytes());
-        msg.extend_from_slice(&self.author_pubkey);
-        msg.extend_from_slice(&(self.parents.len() as u64).to_be_bytes());
-        for p in &self.parents {
-            msg.extend_from_slice(p.as_bytes());
-        }
-        msg.extend_from_slice(self.payload_digest.as_bytes());
-        msg
-    }
-
-    /// Constrói e assina um `DagBlock` com a chave Ed25519 do validador autor.
-    pub fn new(
-        round: u64,
-        author: String,
-        parents: Vec<Digest32>,
-        payload: &[u8],
-        signing_key: &Ed25519SigningKey,
-    ) -> Self {
-        let payload_digest = arkhe_core::hash_blake3(payload);
-        let author_pubkey = signing_key.verifying_key().to_bytes();
-        let block_hash =
-            Self::compute_block_hash(round, &author, &author_pubkey, &parents, &payload_digest);
-
-        let mut block = Self {
-            round,
-            author,
-            author_pubkey,
-            parents,
-            payload_digest,
-            block_hash,
-            signature: Vec::new(),
-        };
-        let msg = block.signing_message();
-        block.signature = sign_ed25519(signing_key, &msg).to_vec();
-        block
-    }
-
-    /// Recomputa o hash do bloco e verifica a assinatura Ed25519 estrita sobre os campos canônicos.
-    pub fn verify(&self) -> Result<(), ConsensusError> {
-        let expected_hash = Self::compute_block_hash(
+    /// Returns the canonical domain-separated byte representation hashed and signed by the author.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        Self::encode_canonical_bytes(
             self.round,
             &self.author,
             &self.author_pubkey,
             &self.parents,
             &self.payload_digest,
-        );
+        )
+    }
+
+    /// Computes the wire/gossip size estimate including the 1952-byte ML-DSA-65 public key
+    /// and 3309-byte ML-DSA-65 signature.
+    pub fn estimated_serialized_size(&self) -> usize {
+        8 // round
+            + self.author.len()
+            + self.author_pubkey.key_bytes.len()
+            + self.parents.len().saturating_mul(32)
+            + 32 // payload_digest
+            + 32 // block_hash
+            + self.signature.sig_bytes.len()
+    }
+
+    /// Verifies the block's canonical BLAKE3 hash and ML-DSA-65 signature offline.
+    pub fn verify(&self) -> Result<(), ConsensusError> {
+        if self.author_pubkey.key_bytes.len() != MLDSA65_PUBLIC_KEY_LEN
+            || self.signature.sig_bytes.len() != MLDSA65_SIGNATURE_LEN
+        {
+            return Err(ConsensusError::InvalidSignature);
+        }
+        let canonical = self.canonical_bytes();
+        let expected_hash = arkhe_core::hash_blake3(&canonical);
         if self.block_hash != expected_hash {
             return Err(ConsensusError::InvalidBlockHash);
         }
-
-        let sig_bytes: [u8; ED25519_SIGNATURE_LEN] = self
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| ConsensusError::InvalidSignature)?;
-
-        let msg = self.signing_message();
-        verify_ed25519_strict(&self.author_pubkey, &msg, &sig_bytes)
-            .map_err(|_| ConsensusError::InvalidSignature)
+        if !self.author_pubkey.verify(&canonical, &self.signature) {
+            return Err(ConsensusError::InvalidSignature);
+        }
+        Ok(())
     }
 }
 
+/// Cryptographically verifiable proof that a validator signed two conflicting DAG blocks
+/// in the same `(round, author)` slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EquivocationProof {
+    pub round: u64,
+    pub author: String,
+    pub author_pubkey: MlDsa65PublicKey,
+    pub block_a: DagBlock,
+    pub block_b: DagBlock,
+}
+
+impl EquivocationProof {
+    /// Verifies that both conflicting blocks are authentically signed by the same pinned
+    /// validator for the same `(round, author)` slot with distinct block hashes.
+    pub fn verify(&self, trust_roots: &TrustRootRegistry) -> Result<(), ConsensusError> {
+        if self.block_a.round != self.round || self.block_b.round != self.round {
+            return Err(ConsensusError::InvalidEquivocationProof("round mismatch"));
+        }
+        if self.block_a.author != self.author || self.block_b.author != self.author {
+            return Err(ConsensusError::InvalidEquivocationProof("author mismatch"));
+        }
+        if self.block_a.author_pubkey != self.author_pubkey
+            || self.block_b.author_pubkey != self.author_pubkey
+        {
+            return Err(ConsensusError::InvalidEquivocationProof(
+                "author_pubkey mismatch",
+            ));
+        }
+        if self.block_a.block_hash == self.block_b.block_hash {
+            return Err(ConsensusError::InvalidEquivocationProof(
+                "blocks are identical",
+            ));
+        }
+        if !trust_roots.is_mldsa65_trusted(&self.author_pubkey) {
+            return Err(ConsensusError::UntrustedValidator(self.author.clone()));
+        }
+        self.block_a.verify()?;
+        self.block_b.verify()?;
+        Ok(())
+    }
+}
+
+/// Record of a committed 3-round Mysticeti wave.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaveCertificate {
+    pub wave: u64,
+    pub propose_round: u64,
+    pub leader: String,
+    pub leader_block_hash: Digest32,
+    pub vote_count: usize,
+    pub certificate_count: usize,
+}
+
+/// 3-round pipelined Mysticeti BFT DAG consensus state machine with ML-DSA-65 authentication
+/// and verifiable equivocation proofs.
 pub struct MysticetiDagState {
     pub blocks: HashMap<Digest32, DagBlock>,
     pub current_round: u64,
-    pub validators: HashMap<String, [u8; ED25519_PUBLIC_KEY_LEN]>,
-    pub quorum_threshold: usize,
-    pub finalized_blocks: HashSet<Digest32>,
-    authored_rounds: HashMap<(u64, String), Digest32>,
-    certifications: HashMap<Digest32, HashSet<String>>,
+    validators: BTreeMap<String, MlDsa65PublicKey>,
+    ordered_validators: Vec<String>,
+    trust_roots: TrustRootRegistry,
+    author_round_blocks: HashMap<(u64, String), Digest32>,
+    round_blocks: HashMap<u64, Vec<Digest32>>,
+    finalized_blocks: HashSet<Digest32>,
+    committed_waves: HashMap<u64, WaveCertificate>,
+    equivocations: Vec<EquivocationProof>,
 }
 
 impl MysticetiDagState {
-    /// Calcula o limiar de quórum BFT (`2f + 1` para `n = 3f + 1`, ou maioria qualificada `> 2/3`).
-    pub fn bft_quorum_threshold(validator_count: usize) -> usize {
-        (2 * validator_count) / 3 + 1
-    }
-
-    /// Cria um estado DAG fail-closed sem validadores configurados.
-    /// Nenhum bloco será admitido até que um conjunto de validadores seja configurado
-    /// via [`MysticetiDagState::with_validators`].
+    /// Creates an empty fail-closed DAG state with no trusted validators.
     pub fn new() -> Self {
         Self {
             blocks: HashMap::new(),
             current_round: 0,
-            validators: HashMap::new(),
-            quorum_threshold: usize::MAX,
+            validators: BTreeMap::new(),
+            ordered_validators: Vec::new(),
+            trust_roots: TrustRootRegistry::new(),
+            author_round_blocks: HashMap::new(),
+            round_blocks: HashMap::new(),
             finalized_blocks: HashSet::new(),
-            authored_rounds: HashMap::new(),
-            certifications: HashMap::new(),
+            committed_waves: HashMap::new(),
+            equivocations: Vec::new(),
         }
     }
 
-    /// Cria um estado DAG com um conjunto fixado de validadores e quórum BFT `2f + 1`.
+    /// Creates a DAG state backed by an explicit validator committee and shared [`TrustRootRegistry`].
+    /// Every validator public key must already be pinned in `trust_roots`.
     pub fn with_validators(
-        validators: HashMap<String, [u8; ED25519_PUBLIC_KEY_LEN]>,
+        validators: BTreeMap<String, MlDsa65PublicKey>,
+        trust_roots: TrustRootRegistry,
     ) -> Result<Self, ConsensusError> {
         if validators.is_empty() {
             return Err(ConsensusError::InvalidCommittee);
         }
-        let quorum_threshold = Self::bft_quorum_threshold(validators.len());
-        Self::with_validators_and_quorum(validators, quorum_threshold)
-    }
-
-    /// Cria um estado DAG com conjunto fixado de validadores e limiar de quórum explícito.
-    pub fn with_validators_and_quorum(
-        validators: HashMap<String, [u8; ED25519_PUBLIC_KEY_LEN]>,
-        quorum_threshold: usize,
-    ) -> Result<Self, ConsensusError> {
-        if validators.is_empty() || quorum_threshold == 0 || quorum_threshold > validators.len() {
-            return Err(ConsensusError::InvalidCommittee);
+        for pk in validators.values() {
+            if !trust_roots.is_mldsa65_trusted(pk) {
+                return Err(ConsensusError::InvalidCommittee);
+            }
         }
+        let ordered_validators = validators.keys().cloned().collect();
         Ok(Self {
             blocks: HashMap::new(),
             current_round: 0,
             validators,
-            quorum_threshold,
+            ordered_validators,
+            trust_roots,
+            author_round_blocks: HashMap::new(),
+            round_blocks: HashMap::new(),
             finalized_blocks: HashSet::new(),
-            authored_rounds: HashMap::new(),
-            certifications: HashMap::new(),
+            committed_waves: HashMap::new(),
+            equivocations: Vec::new(),
         })
     }
 
-    /// Admite um `DagBlock` autenticado e atualiza certificações de quórum BFT.
+    /// Convenience constructor that registers all committee keys into a new [`TrustRootRegistry`].
+    pub fn from_committee(
+        validators: BTreeMap<String, MlDsa65PublicKey>,
+    ) -> Result<Self, ConsensusError> {
+        let mut trust_roots = TrustRootRegistry::new();
+        for pk in validators.values() {
+            trust_roots
+                .register_mldsa65(pk.clone())
+                .map_err(|_| ConsensusError::InvalidCommittee)?;
+        }
+        Self::with_validators(validators, trust_roots)
+    }
+
+    /// Returns the BFT quorum threshold `2f + 1` where `f = (n - 1) / 3`.
+    pub fn quorum_threshold(&self) -> usize {
+        let n = self.ordered_validators.len();
+        if n == 0 {
+            return 0;
+        }
+        let f = (n - 1) / 3;
+        2 * f + 1
+    }
+
+    /// Deterministically selects the leader for 1-indexed `wave`.
+    pub fn wave_leader(&self, wave: u64) -> Option<&str> {
+        if wave == 0 || self.ordered_validators.is_empty() {
+            return None;
+        }
+        let idx = ((wave - 1) as usize) % self.ordered_validators.len();
+        self.ordered_validators.get(idx).map(String::as_str)
+    }
+
+    pub fn equivocations(&self) -> &[EquivocationProof] {
+        &self.equivocations
+    }
+
+    pub fn committed_waves(&self) -> &HashMap<u64, WaveCertificate> {
+        &self.committed_waves
+    }
+
+    pub fn trust_roots(&self) -> &TrustRootRegistry {
+        &self.trust_roots
+    }
+
+    /// Validates and inserts a signed [`DagBlock`], detecting equivocation and advancing
+    /// 3-round Mysticeti wave commits.
     pub fn insert_block(&mut self, block: DagBlock) -> Result<(), ConsensusError> {
-        // 1. Rodada deve ser >= 1 e não pode saltar além de current_round + 1
-        if block.round == 0 || block.round > self.current_round.saturating_add(1) {
-            return Err(ConsensusError::InvalidRound {
-                current_round: self.current_round,
-                block_round: block.round,
+        let size = block.estimated_serialized_size();
+        if size > MAX_DAG_BLOCK_GOSSIP_BYTES {
+            return Err(ConsensusError::GossipBudgetExceeded {
+                actual: size,
+                max: MAX_DAG_BLOCK_GOSSIP_BYTES,
             });
         }
 
-        // 2. Autor deve pertencer ao conjunto de validadores fixado com chave pública exata
-        let expected_pubkey = self
-            .validators
-            .get(&block.author)
-            .ok_or(ConsensusError::UntrustedAuthor)?;
-        if expected_pubkey != &block.author_pubkey {
-            return Err(ConsensusError::UntrustedAuthor);
+        // 1. Validate author identity against committee and TrustRootRegistry
+        let Some(expected_pk) = self.validators.get(&block.author) else {
+            return Err(ConsensusError::UntrustedValidator(block.author.clone()));
+        };
+        if expected_pk != &block.author_pubkey
+            || !self.trust_roots.is_mldsa65_trusted(&block.author_pubkey)
+        {
+            return Err(ConsensusError::UntrustedValidator(block.author.clone()));
         }
 
-        // 3. Integridade do hash do bloco e assinatura Ed25519 estrita
+        // 2. Verify canonical block hash and ML-DSA-65 signature
         block.verify()?;
 
-        // 4. Detecção de equivocação ou duplicata em (round, author)
-        let round_author = (block.round, block.author.clone());
-        if self.authored_rounds.contains_key(&round_author) {
-            return Err(ConsensusError::Equivocation {
+        // 3. Validate round range (rounds start at 1 and advance at most 1 ahead of current_round)
+        if block.round == 0 || block.round > self.current_round.saturating_add(1) {
+            return Err(ConsensusError::OutOfRangeRound {
                 round: block.round,
-                author: block.author,
+                current_round: self.current_round,
             });
         }
 
-        // 5. Validação de pais: rodada > 1 exige ao menos um pai presente em rodada anterior
+        // 4. Reject exact duplicate block
+        if self.blocks.contains_key(&block.block_hash) {
+            return Err(ConsensusError::DuplicateBlock);
+        }
+
+        // 5. Validate parent references
+        let mut seen_parents = HashSet::with_capacity(block.parents.len());
+        if block.round == 1 && !block.parents.is_empty() {
+            return Err(ConsensusError::InvalidParentRound {
+                parent: block.parents[0],
+                parent_round: 0,
+                expected_round: 0,
+            });
+        }
         if block.round > 1 && block.parents.is_empty() {
-            return Err(ConsensusError::EmptyParents);
+            return Err(ConsensusError::MissingParent(Digest32::ZERO));
         }
         for parent_hash in &block.parents {
-            let parent = self
-                .blocks
-                .get(parent_hash)
-                .ok_or(ConsensusError::MissingParent(*parent_hash))?;
-            if parent.round >= block.round {
-                return Err(ConsensusError::InvalidParentRound);
+            if !seen_parents.insert(*parent_hash) {
+                return Err(ConsensusError::DuplicateParent);
+            }
+            let Some(parent_block) = self.blocks.get(parent_hash) else {
+                return Err(ConsensusError::MissingParent(*parent_hash));
+            };
+            let expected_parent_round = block.round - 1;
+            if parent_block.round != expected_parent_round {
+                return Err(ConsensusError::InvalidParentRound {
+                    parent: *parent_hash,
+                    parent_round: parent_block.round,
+                    expected_round: expected_parent_round,
+                });
             }
         }
 
-        // 6. Registra bloco no DAG e contabiliza certificações de validadores distintos
-        let block_hash = block.block_hash;
-        let author = block.author.clone();
-        let parents = block.parents.clone();
-
-        if block.round > self.current_round {
-            self.current_round = block.round;
+        // 6. Detect equivocation: conflicting signed block for same (round, author)
+        let slot = (block.round, block.author.clone());
+        if let Some(existing_hash) = self.author_round_blocks.get(&slot) {
+            let existing_block = self
+                .blocks
+                .get(existing_hash)
+                .expect("indexed block exists");
+            let proof = EquivocationProof {
+                round: block.round,
+                author: block.author.clone(),
+                author_pubkey: block.author_pubkey.clone(),
+                block_a: existing_block.clone(),
+                block_b: block,
+            };
+            self.equivocations.push(proof.clone());
+            return Err(ConsensusError::EquivocationDetected {
+                round: proof.round,
+                author: proof.author.clone(),
+                proof: Box::new(proof),
+            });
         }
-        self.authored_rounds.insert(round_author, block_hash);
+
+        // 7. Insert authenticated block into DAG
+        let block_round = block.round;
+        let block_hash = block.block_hash;
+        if block_round > self.current_round {
+            self.current_round = block_round;
+        }
+        self.author_round_blocks.insert(slot, block_hash);
+        self.round_blocks
+            .entry(block_round)
+            .or_default()
+            .push(block_hash);
         self.blocks.insert(block_hash, block);
 
-        for parent_hash in parents {
-            let certifiers = self.certifications.entry(parent_hash).or_default();
-            certifiers.insert(author.clone());
-            if certifiers.len() >= self.quorum_threshold {
-                self.finalized_blocks.insert(parent_hash);
+        // 8. Check if this block completes a 3-round Mysticeti wave certificate
+        self.try_commit_waves(block_round);
+
+        Ok(())
+    }
+
+    fn try_commit_waves(&mut self, cert_round: u64) {
+        // Wave w consists of:
+        // - propose_round = 3*(w - 1) + 1  (rounds 1, 4, 7, ...)
+        // - vote_round    = propose_round + 1 (rounds 2, 5, 8, ...)
+        // - cert_round    = propose_round + 2 (rounds 3, 6, 9, ...)
+        if cert_round < 3 || !cert_round.is_multiple_of(3) {
+            return;
+        }
+        let wave = cert_round / 3;
+        if self.committed_waves.contains_key(&wave) {
+            return;
+        }
+        let propose_round = cert_round - 2;
+        let vote_round = cert_round - 1;
+        let quorum = self.quorum_threshold();
+        if quorum == 0 {
+            return;
+        }
+
+        let Some(leader) = self.wave_leader(wave).map(str::to_string) else {
+            return;
+        };
+        let Some(&leader_hash) = self
+            .author_round_blocks
+            .get(&(propose_round, leader.clone()))
+        else {
+            return;
+        };
+
+        // Round 2 (vote round): blocks at vote_round whose parents include leader_hash
+        let mut vote_block_hashes = HashSet::new();
+        let mut vote_authors = HashSet::new();
+        if let Some(v_hashes) = self.round_blocks.get(&vote_round) {
+            for v_hash in v_hashes {
+                if let Some(v_block) = self.blocks.get(v_hash) {
+                    if v_block.parents.contains(&leader_hash) {
+                        vote_block_hashes.insert(*v_hash);
+                        vote_authors.insert(v_block.author.as_str());
+                    }
+                }
+            }
+        }
+        if vote_authors.len() < quorum {
+            return;
+        }
+
+        // Round 3 (certificate round): blocks at cert_round that reference >= quorum
+        // distinct voting blocks from vote_round
+        let mut cert_authors = HashSet::new();
+        if let Some(c_hashes) = self.round_blocks.get(&cert_round) {
+            for c_hash in c_hashes {
+                if let Some(c_block) = self.blocks.get(c_hash) {
+                    let certified_vote_authors: HashSet<&str> = c_block
+                        .parents
+                        .iter()
+                        .filter(|p| vote_block_hashes.contains(*p))
+                        .filter_map(|p| self.blocks.get(p).map(|b| b.author.as_str()))
+                        .collect();
+                    if certified_vote_authors.len() >= quorum {
+                        cert_authors.insert(c_block.author.as_str());
+                    }
+                }
             }
         }
 
-        Ok(())
+        if cert_authors.len() >= quorum {
+            let cert = WaveCertificate {
+                wave,
+                propose_round,
+                leader,
+                leader_block_hash: leader_hash,
+                vote_count: vote_authors.len(),
+                certificate_count: cert_authors.len(),
+            };
+            self.committed_waves.insert(wave, cert);
+            self.finalize_causal_history(leader_hash);
+        }
+    }
+
+    fn finalize_causal_history(&mut self, root_hash: Digest32) {
+        let mut queue = VecDeque::new();
+        queue.push_back(root_hash);
+        while let Some(hash) = queue.pop_front() {
+            if self.finalized_blocks.insert(hash) {
+                if let Some(block) = self.blocks.get(&hash) {
+                    for parent in &block.parents {
+                        if !self.finalized_blocks.contains(parent) {
+                            queue.push_back(*parent);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -302,170 +553,141 @@ impl DagConsensusReader for MysticetiDagState {
 mod tests {
     use super::*;
 
-    type CommitteeKeys = Vec<(String, Ed25519SigningKey)>;
-    type ValidatorMap = HashMap<String, [u8; ED25519_PUBLIC_KEY_LEN]>;
-
-    fn make_committee() -> (CommitteeKeys, ValidatorMap) {
-        let mut keys = Vec::new();
-        let mut validators = HashMap::new();
-        for i in 1u8..=4 {
-            let name = format!("val_{i}");
-            let sk = Ed25519SigningKey::from_bytes(&[i; 32]);
-            validators.insert(name.clone(), sk.verifying_key().to_bytes());
-            keys.push((name, sk));
-        }
-        (keys, validators)
+    fn setup_4_validator_committee() -> (Vec<(String, MlDsa65KeyPair)>, MysticetiDagState) {
+        let validators: Vec<(String, MlDsa65KeyPair)> = (1..=4)
+            .map(|i| (format!("val{i}"), MlDsa65KeyPair::generate()))
+            .collect();
+        let committee: BTreeMap<String, MlDsa65PublicKey> = validators
+            .iter()
+            .map(|(id, kp)| (id.clone(), kp.public.clone()))
+            .collect();
+        let dag = MysticetiDagState::from_committee(committee).unwrap();
+        (validators, dag)
     }
 
     #[test]
-    fn test_dag_finalizes_only_after_bft_quorum_certification() {
-        let (keys, validators) = make_committee();
-        let mut dag = MysticetiDagState::with_validators(validators).unwrap();
-        // 4 validators -> f = 1, 2f + 1 = 3
-        assert_eq!(dag.quorum_threshold, 3);
+    fn test_mysticeti_3_round_wave_commit_finality() {
+        let (validators, mut dag) = setup_4_validator_committee();
+        assert_eq!(dag.quorum_threshold(), 3); // n=4, f=1, 2f+1=3
+        assert_eq!(dag.wave_leader(1), Some("val1"));
 
-        // Round 1: val_1 proposes b1
-        let b1 = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx1", &keys[0].1);
-        let b1_hash = b1.block_hash;
+        // Round 1 (Propose): all 4 validators propose
+        let mut r1_hashes = Vec::new();
+        for (id, kp) in &validators {
+            let block = DagBlock::new_signed(1, id.clone(), vec![], b"r1-tx", kp);
+            assert!(block.estimated_serialized_size() >= DAG_BLOCK_PQC_OVERHEAD_BYTES);
+            r1_hashes.push(block.block_hash);
+            dag.insert_block(block).unwrap();
+        }
+        let leader_hash = r1_hashes[0];
+        // After round 1, leader is NOT finalized
+        assert!(!dag.is_finalized(&leader_hash));
+        assert_eq!(dag.get_round(), 1);
+
+        // Round 2 (Vote): 3 validators vote for leader_hash (quorum = 3)
+        let mut r2_hashes = Vec::new();
+        for (id, kp) in &validators[..3] {
+            let block = DagBlock::new_signed(2, id.clone(), r1_hashes.clone(), b"r2-vote", kp);
+            r2_hashes.push(block.block_hash);
+            dag.insert_block(block).unwrap();
+        }
+        // After round 2, still NOT finalized (needs 3-round certificate)
+        assert!(!dag.is_finalized(&leader_hash));
+        assert_eq!(dag.get_round(), 2);
+
+        // Round 3 (Certificate): first 2 cert blocks are not yet quorum
+        for (id, kp) in &validators[..2] {
+            let block = DagBlock::new_signed(3, id.clone(), r2_hashes.clone(), b"r3-cert", kp);
+            dag.insert_block(block).unwrap();
+        }
+        assert!(!dag.is_finalized(&leader_hash));
+
+        // 3rd cert block completes 2f+1 certificate -> leader is finalized!
+        let (id3, kp3) = &validators[2];
+        let cert3 = DagBlock::new_signed(3, id3.clone(), r2_hashes.clone(), b"r3-cert-3", kp3);
+        dag.insert_block(cert3).unwrap();
+
+        assert!(dag.is_finalized(&leader_hash));
+        assert_eq!(dag.get_round(), 3);
+        assert!(dag.committed_waves().contains_key(&1));
+        assert!(!dag.is_finalized(&Digest32::ZERO));
+    }
+
+    #[test]
+    fn test_mysticeti_detects_equivocation_and_emits_verifiable_proof() {
+        let (validators, mut dag) = setup_4_validator_committee();
+        let (id, kp) = &validators[0];
+
+        let b1 = DagBlock::new_signed(1, id.clone(), vec![], b"payload-A", kp);
+        let b2 = DagBlock::new_signed(1, id.clone(), vec![], b"payload-B", kp);
         dag.insert_block(b1).unwrap();
 
-        // Single valid block must NOT be finalized yet
-        assert!(!dag.is_finalized(&b1_hash));
-        assert_eq!(dag.get_round(), 1);
-        assert!(!dag.is_finalized(&Digest32::ZERO));
-
-        // Round 2: val_1 and val_2 certify b1 (2 < 3) -> still not finalized
-        let r2_v1 = DagBlock::new(2, keys[0].0.clone(), vec![b1_hash], b"r2_1", &keys[0].1);
-        dag.insert_block(r2_v1).unwrap();
-        assert!(!dag.is_finalized(&b1_hash));
-
-        let r2_v2 = DagBlock::new(2, keys[1].0.clone(), vec![b1_hash], b"r2_2", &keys[1].1);
-        dag.insert_block(r2_v2).unwrap();
-        assert!(!dag.is_finalized(&b1_hash));
-
-        // Round 2: val_3 certifies b1 (3 == 2f + 1) -> b1 is now finalized!
-        let r2_v3 = DagBlock::new(2, keys[2].0.clone(), vec![b1_hash], b"r2_3", &keys[2].1);
-        let r2_v3_hash = r2_v3.block_hash;
-        dag.insert_block(r2_v3).unwrap();
-
-        assert!(dag.is_finalized(&b1_hash));
-        assert!(!dag.is_finalized(&r2_v3_hash));
-        assert_eq!(dag.get_round(), 2);
+        let err = dag.insert_block(b2).unwrap_err();
+        match err {
+            ConsensusError::EquivocationDetected {
+                round,
+                author,
+                proof,
+            } => {
+                assert_eq!(round, 1);
+                assert_eq!(author, "val1");
+                assert!(proof.verify(dag.trust_roots()).is_ok());
+            }
+            other => panic!("expected EquivocationDetected, got {other:?}"),
+        }
+        assert_eq!(dag.equivocations().len(), 1);
+        assert!(dag.equivocations()[0].verify(dag.trust_roots()).is_ok());
     }
 
     #[test]
-    fn test_dag_rejects_tampered_unsigned_untrusted_equivocating_and_invalid_blocks() {
-        let (keys, validators) = make_committee();
-        let mut dag = MysticetiDagState::with_validators(validators).unwrap();
+    fn test_mysticeti_rejects_invalid_hash_sig_untrusted_missing_parents_and_oob_rounds() {
+        let (validators, mut dag) = setup_4_validator_committee();
+        let (id1, kp1) = &validators[0];
 
-        // 1. Tampered block_hash
-        let mut tampered_hash = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx", &keys[0].1);
-        tampered_hash.block_hash = arkhe_core::hash_blake3(b"fake_hash");
+        // 1. Untrusted validator key
+        let rogue_kp = MlDsa65KeyPair::generate();
+        let rogue_block = DagBlock::new_signed(1, id1.clone(), vec![], b"rogue", &rogue_kp);
+        assert!(matches!(
+            dag.insert_block(rogue_block),
+            Err(ConsensusError::UntrustedValidator(_))
+        ));
+
+        // 2. Tampered block_hash
+        let mut bad_hash = DagBlock::new_signed(1, id1.clone(), vec![], b"ok", kp1);
+        bad_hash.block_hash = Digest32::ZERO;
         assert_eq!(
-            dag.insert_block(tampered_hash),
+            dag.insert_block(bad_hash),
             Err(ConsensusError::InvalidBlockHash)
         );
 
-        // 2. Missing / invalid signature
-        let mut unsigned = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx", &keys[0].1);
-        unsigned.signature.clear();
+        // 3. Tampered signature
+        let mut bad_sig = DagBlock::new_signed(1, id1.clone(), vec![], b"ok", kp1);
+        bad_sig.signature.sig_bytes[0] ^= 0xFF;
         assert_eq!(
-            dag.insert_block(unsigned),
+            dag.insert_block(bad_sig),
             Err(ConsensusError::InvalidSignature)
         );
 
-        let mut forged_sig = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx", &keys[0].1);
-        forged_sig.signature[0] ^= 0xFF;
-        assert_eq!(
-            dag.insert_block(forged_sig),
-            Err(ConsensusError::InvalidSignature)
-        );
+        // 4. Out-of-range round (round 0 and round 5 when current_round == 0)
+        let r0 = DagBlock::new_signed(0, id1.clone(), vec![], b"r0", kp1);
+        assert!(matches!(
+            dag.insert_block(r0),
+            Err(ConsensusError::OutOfRangeRound { round: 0, .. })
+        ));
+        let r5 = DagBlock::new_signed(5, id1.clone(), vec![], b"r5", kp1);
+        assert!(matches!(
+            dag.insert_block(r5),
+            Err(ConsensusError::OutOfRangeRound { round: 5, .. })
+        ));
 
-        // 3. Untrusted author (not in committee)
-        let outsider_sk = Ed25519SigningKey::from_bytes(&[0x99; 32]);
-        let outsider_block = DagBlock::new(1, "outsider".into(), vec![], b"tx", &outsider_sk);
+        // 5. Missing parent on round 2
+        let valid_r1 = DagBlock::new_signed(1, id1.clone(), vec![], b"r1", kp1);
+        dag.insert_block(valid_r1).unwrap();
+        let missing_parent = arkhe_core::hash_blake3(b"nonexistent");
+        let bad_r2 = DagBlock::new_signed(2, id1.clone(), vec![missing_parent], b"r2", kp1);
         assert_eq!(
-            dag.insert_block(outsider_block),
-            Err(ConsensusError::UntrustedAuthor)
-        );
-
-        // 4. Impersonated committee author signed with wrong key
-        let impersonated = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx", &outsider_sk);
-        assert_eq!(
-            dag.insert_block(impersonated),
-            Err(ConsensusError::UntrustedAuthor)
-        );
-
-        // 5. Round 0 and non-monotonic round jump (round 2 before round 1)
-        let round0 = DagBlock::new(0, keys[0].0.clone(), vec![], b"tx", &keys[0].1);
-        assert_eq!(
-            dag.insert_block(round0),
-            Err(ConsensusError::InvalidRound {
-                current_round: 0,
-                block_round: 0,
-            })
-        );
-        let jump = DagBlock::new(2, keys[0].0.clone(), vec![], b"tx", &keys[0].1);
-        assert_eq!(
-            dag.insert_block(jump),
-            Err(ConsensusError::InvalidRound {
-                current_round: 0,
-                block_round: 2,
-            })
-        );
-
-        // Insert valid round-1 block
-        let b1 = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx1", &keys[0].1);
-        let b1_hash = b1.block_hash;
-        dag.insert_block(b1).unwrap();
-
-        // 6. Duplicate (round, author) equivocation
-        let equivocation = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx1_alt", &keys[0].1);
-        assert_eq!(
-            dag.insert_block(equivocation),
-            Err(ConsensusError::Equivocation {
-                round: 1,
-                author: keys[0].0.clone(),
-            })
-        );
-
-        // 7. Round > 1 with empty parents
-        let empty_parents = DagBlock::new(2, keys[1].0.clone(), vec![], b"r2", &keys[1].1);
-        assert_eq!(
-            dag.insert_block(empty_parents),
-            Err(ConsensusError::EmptyParents)
-        );
-
-        // 8. Missing parent digest
-        let missing_parent_hash = arkhe_core::hash_blake3(b"unknown_parent");
-        let missing_parent = DagBlock::new(
-            2,
-            keys[1].0.clone(),
-            vec![missing_parent_hash],
-            b"r2",
-            &keys[1].1,
-        );
-        assert_eq!(
-            dag.insert_block(missing_parent),
-            Err(ConsensusError::MissingParent(missing_parent_hash))
-        );
-
-        // 9. Non-monotonic round jump (round 3 when current_round is 1)
-        let round_jump = DagBlock::new(3, keys[1].0.clone(), vec![b1_hash], b"r3", &keys[1].1);
-        assert_eq!(
-            dag.insert_block(round_jump),
-            Err(ConsensusError::InvalidRound {
-                current_round: 1,
-                block_round: 3,
-            })
-        );
-
-        // 10. Default empty committee fails closed
-        let mut empty_dag = MysticetiDagState::new();
-        let valid_b = DagBlock::new(1, keys[0].0.clone(), vec![], b"tx", &keys[0].1);
-        assert_eq!(
-            empty_dag.insert_block(valid_b),
-            Err(ConsensusError::UntrustedAuthor)
+            dag.insert_block(bad_r2),
+            Err(ConsensusError::MissingParent(missing_parent))
         );
     }
 }
