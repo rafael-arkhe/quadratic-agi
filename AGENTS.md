@@ -34,24 +34,24 @@ python3 ../arkhe/tools/scripts/validate_workflows.py \
   --strict-files .github/workflows/<arquivo-modificado>.yml
 ```
 
-## Verificação Local do Arkhe AGI P2P (`.github/workflows/p2p-ci.yml`)
+## Verificação em Camadas (`p2p-ci`)
 
-Os jobs `rust-check` e `ts-check` em `.github/workflows/p2p-ci.yml` executam em modo estrito (*fail-closed*) dentro do diretório `arkhe-agi-p2p/`.
+Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
 
-### Workspace Rust (`rust-check`)
+### Portão Rápido de Pull Request (`rust-check` e `ts-check`, bloqueantes)
+
+Antes de abrir um pull request que altere `arkhe-agi-p2p/**` ou `crates/arkhe-mmr/**`, execute localmente as verificações determinísticas de Rust e TypeScript:
 
 ```bash
 cd arkhe-agi-p2p
+
+# Verificações Rust (formatação, clippy, compilação e testes)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace
 cargo test --workspace
-```
 
-### Workspace TypeScript (`ts-check`)
-
-```bash
-cd arkhe-agi-p2p
+# Verificações TypeScript (Turbo lint, build e test)
 pnpm install --no-frozen-lockfile
 pnpm run lint
 pnpm run build
