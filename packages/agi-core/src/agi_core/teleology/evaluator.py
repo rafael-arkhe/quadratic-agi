@@ -1,15 +1,23 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from .constraint_engine import ConstraintEngine, VerificationOutcome
 
 
-@dataclass
+@dataclass(frozen=True)
 class Verdict:
     veto: bool
     reason: str
     outcome: VerificationOutcome
-    outcomes: dict[str, VerificationOutcome]
+    outcomes: Mapping[str, VerificationOutcome]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.outcomes, Mapping):
+            object.__setattr__(self, "outcomes", MappingProxyType(dict(self.outcomes)))
+        else:
+            object.__setattr__(self, "outcomes", MappingProxyType({}))
 
 
 class TrajectoryEvaluator:
@@ -17,10 +25,23 @@ class TrajectoryEvaluator:
     Evaluates trajectories using the constraint engine.
     Aggregates discrete outcomes from the MTF principles and makes a fail-closed verdict.
     """
+
     def __init__(self, engine: ConstraintEngine):
         if engine is None:
             raise ValueError("engine must not be None.")
-        self.engine = engine
+        if not isinstance(engine, ConstraintEngine):
+            raise TypeError("engine must be a ConstraintEngine instance.")
+        object.__setattr__(self, "_engine", engine)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("TrajectoryEvaluator is immutable.")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("TrajectoryEvaluator is immutable.")
+
+    @property
+    def engine(self) -> ConstraintEngine:
+        return self._engine
 
     def evaluate(self, trajectory: Any, objective: Any) -> Verdict:
         """
@@ -30,7 +51,7 @@ class TrajectoryEvaluator:
         constraint fails. Passes only when at least one constraint runs and all
         return VerificationOutcome.PASS.
         """
-        outcomes = self.engine.verify_trajectory(trajectory, objective)
+        outcomes = self._engine.verify_trajectory(trajectory, objective)
 
         if not isinstance(outcomes, dict) or not outcomes:
             return Verdict(
