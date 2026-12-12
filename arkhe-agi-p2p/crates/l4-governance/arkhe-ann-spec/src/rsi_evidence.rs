@@ -116,11 +116,26 @@ struct CanonicalMetrics {
 struct CanonicalNostrState<'a> {
     dim: u64,
     effective_rank_e6: i64,
+    lambda_ratio_e6: Option<i64>,
     mode: &'a str,
     purity_e6: i64,
     s_measure_e6: i64,
+    timestamp: &'a str,
     version: &'a str,
     visibility_e6: i64,
+}
+
+#[derive(Serialize)]
+struct CanonicalBundleHeader<'a> {
+    dim: u64,
+    mode: &'a str,
+    n_samples: u64,
+    optimizer: &'a str,
+    quasi_periodic_modulus: u64,
+    schema_version: &'a str,
+    script_version: &'a str,
+    seed: u64,
+    step_count: u64,
 }
 
 impl RsiStepDeltaPayload {
@@ -175,6 +190,8 @@ pub struct RsiStepDeltaRecord {
 pub struct RsiNostrContent {
     #[serde(default)]
     pub accumulator_hash: Option<String>,
+    #[serde(default)]
+    pub bundle_header_digest: Option<String>,
     #[serde(default)]
     pub delta_bundle_digest: Option<String>,
     pub dim: u64,
@@ -252,19 +269,42 @@ impl RsiNostrEvent {
             RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr policy_digest".to_string())
         })?;
 
-        let canonical = CanonicalSignedNostrEvent {
-            accumulator_hash,
+    /// Parses the NIP-01 JSON string `content` into `RsiNostrContent`.
+    pub fn parsed_content(&self) -> Result<RsiNostrContent, RsiEvidenceError> {
+        serde_json::from_str(&self.content)
+            .map_err(|e| RsiEvidenceError::UnsignedOrUnboundTelemetry(e.to_string()))
+    }
+
+    /// Signs a NIP-01 `kind:39000` event using a 32-byte secp256k1 private key (BIP-340 Schnorr).
+    pub fn sign_nip01(
+        content: &RsiNostrContent,
+        secret_key_bytes: &[u8; 32],
+        created_at: u64,
+        tags: Vec<Vec<String>>,
+    ) -> Result<Self, RsiEvidenceError> {
+        let signing_key = SchnorrSigningKey::from_bytes(secret_key_bytes)
+            .map_err(|e| RsiEvidenceError::InvalidNostrSignature(e.to_string()))?;
+        let pubkey = hex::encode(signing_key.verifying_key().to_bytes());
+        let content_str = serde_json::to_string(content)
+            .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+        let mut ev = Self {
+            content: content_str,
             created_at,
             delta_bundle_digest,
             domain: NOSTR_EVENT_SIGNING_DOMAIN,
             kind: self.kind,
             policy_digest,
             pubkey,
-            schema_version,
-            state_digest,
-            timestamp: &self.content.timestamp,
+            sig: String::new(),
+            tags,
         };
-        serde_json::to_vec(&canonical).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))
+        let id_digest = ev.compute_nip01_id()?;
+        ev.id = id_digest.to_hex();
+        let sig = signing_key
+            .sign_prehash_with_aux_rand(id_digest.as_bytes(), &[0u8; 32])
+            .map_err(|e| RsiEvidenceError::InvalidNostrSignature(e.to_string()))?;
+        ev.sig = hex::encode(sig.to_bytes());
+        Ok(ev)
     }
 
     /// Constructs and signs a canonical NIP-01 event using BIP-340 Schnorr.
@@ -367,6 +407,22 @@ pub struct RsiEvidenceBundle {
     pub steps: Vec<RsiStepDeltaRecord>,
 }
 
+/// Verified outcome returned after full v2 RSI evidence bundle verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRsiBundle {
+    pub accumulator: WindingAccumulatorState,
+    pub final_accumulator_hash: Digest32,
+    pub delta_bundle_digest: Digest32,
+    pub bundle_header_digest: Digest32,
+    pub nostr_event_id: Digest32,
+    pub publisher_pubkey: String,
+    pub created_at: u64,
+}
+
+fn is_lowercase_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn parse_digest(field: &'static str, hex_str: &str) -> Result<Digest32, RsiEvidenceError> {
     if hex_str.len() != 64
         || !hex_str
@@ -409,18 +465,51 @@ pub fn compute_policy_digest(bounds: &ConvergenceBounds) -> Result<Digest32, Rsi
     Ok(hash_blake3(&bytes))
 }
 
+/// Computes the canonical BLAKE3 digest covering all telemetry fields in `RsiNostrContent`,
+/// including `timestamp` and optional `lambda_ratio`.
 pub fn compute_nostr_state_digest(content: &RsiNostrContent) -> Result<Digest32, RsiEvidenceError> {
+    if content.timestamp.trim().is_empty() {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "empty nostr_event timestamp".to_string(),
+        ));
+    }
+    let lambda_ratio_e6 = match content.lambda_ratio {
+        Some(v) => Some(scale_metric(v)?),
+        None => None,
+    };
     let canonical = CanonicalNostrState {
         dim: content.dim,
         effective_rank_e6: scale_metric(content.effective_rank)?,
+        lambda_ratio_e6,
         mode: &content.mode,
         purity_e6: scale_metric(content.purity)?,
         s_measure_e6: scale_metric(content.s_measure)?,
+        timestamp: &content.timestamp,
         version: &content.version,
         visibility_e6: scale_metric(content.visibility)?,
     };
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+    Ok(hash_blake3(&bytes))
+}
+
+/// Computes the canonical BLAKE3 digest authenticating all top-level metadata in `RsiEvidenceBundle`.
+pub fn compute_bundle_header_digest(
+    bundle: &RsiEvidenceBundle,
+) -> Result<Digest32, RsiEvidenceError> {
+    let header = CanonicalBundleHeader {
+        dim: bundle.dim,
+        mode: &bundle.mode,
+        n_samples: bundle.n_samples,
+        optimizer: &bundle.optimizer,
+        quasi_periodic_modulus: bundle.quasi_periodic_modulus,
+        schema_version: &bundle.schema_version,
+        script_version: &bundle.script_version,
+        seed: bundle.seed,
+        step_count: bundle.steps.len() as u64,
+    };
+    let bytes =
+        serde_json::to_vec(&header).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
     Ok(hash_blake3(&bytes))
 }
 
@@ -487,8 +576,19 @@ fn describe_convergence_breach(metrics: &StepMetrics, bounds: &ConvergenceBounds
     }
 }
 
-/// Replay a canonical RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// enforcing explicit `ConvergenceBounds` and pinned Ed25519 telemetry trust roots.
+/// Convenience wrapper using [`ConvergenceBounds::rsi_training_default`] with an explicit
+/// allowlist of trusted publisher public keys (fail-closed if empty).
+pub fn verify_rsi_evidence_bundle(
+    bundle: &RsiEvidenceBundle,
+    trusted_pubkeys: &[String],
+) -> Result<VerifiedRsiBundle, RsiEvidenceError> {
+    let policy = RsiVerificationPolicy::with_training_defaults(trusted_pubkeys.to_vec());
+    verify_rsi_evidence_bundle_with_policy(bundle, &policy)
+}
+
+/// Replay a signed v2 canonical RSI step-delta evidence bundle through `WindingAccumulatorState`,
+/// enforcing NIP-01 BIP-340 authentication, publisher allowlist, cross-layer metadata integrity,
+/// `bundle_header_digest`, and real `StepMetrics` convergence bounds on every step.
 pub fn verify_rsi_evidence_bundle_with_policy(
     bundle: &RsiEvidenceBundle,
     policy_ceiling: &ConvergenceBounds,
@@ -517,6 +617,16 @@ fn verify_rsi_evidence_bundle_internal(
             expected: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
             actual: bundle.schema_version.clone(),
         });
+    }
+    if bundle.dim == 0 {
+        return Err(RsiEvidenceError::MetadataMismatch(
+            "bundle.dim must be > 0".to_string(),
+        ));
+    }
+    if bundle.n_samples == 0 {
+        return Err(RsiEvidenceError::MetadataMismatch(
+            "bundle.n_samples must be > 0".to_string(),
+        ));
     }
     if bundle.quasi_periodic_modulus == 0 {
         return Err(RsiEvidenceError::InvalidModulus);
@@ -558,6 +668,21 @@ fn verify_rsi_evidence_bundle_internal(
                 expected: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
                 actual: record.payload.schema_version.clone(),
             });
+        }
+        if record.payload.mode != bundle.mode {
+            return Err(RsiEvidenceError::MetadataMismatch(format!(
+                "step {expected_step} mode does not match bundle.mode"
+            )));
+        }
+        if record.payload.optimizer != bundle.optimizer {
+            return Err(RsiEvidenceError::MetadataMismatch(format!(
+                "step {expected_step} optimizer does not match bundle.optimizer"
+            )));
+        }
+        if record.payload.script_version != bundle.script_version {
+            return Err(RsiEvidenceError::MetadataMismatch(format!(
+                "step {expected_step} script_version does not match bundle.script_version"
+            )));
         }
         if record.payload.step_index != expected_step {
             return Err(RsiEvidenceError::StepIndexMismatch {
@@ -602,6 +727,7 @@ fn verify_rsi_evidence_bundle_internal(
             });
         }
 
+        // Enforce real StepMetrics convergence bounds inside WindingAccumulatorState::wind_step
         let step_metrics = extract_step_metrics(&record.payload, previous_loss_e6)?;
         let prev_hash = acc.accumulator_hash;
         let next_hash =
@@ -668,6 +794,21 @@ fn verify_rsi_evidence_bundle_internal(
                 "missing or invalid nostr schema_version: {other:?}"
             )));
         }
+    }
+    if content.dim != bundle.dim {
+        return Err(RsiEvidenceError::MetadataMismatch(
+            "nostr_event.content.dim does not match bundle.dim".to_string(),
+        ));
+    }
+    if content.mode != bundle.mode {
+        return Err(RsiEvidenceError::MetadataMismatch(
+            "nostr_event.content.mode does not match bundle.mode".to_string(),
+        ));
+    }
+    if content.version != bundle.script_version {
+        return Err(RsiEvidenceError::MetadataMismatch(
+            "nostr_event.content.version does not match bundle.script_version".to_string(),
+        ));
     }
 
     let declared_state_digest = content.state_digest.as_deref().ok_or_else(|| {
@@ -889,10 +1030,14 @@ mod tests {
 
     #[test]
     fn test_verify_with_policy_enforces_bounds_and_signatures() {
-        let sk = Ed25519SigningKey::from_bytes(&[0x42u8; 32]);
-        let pk = sk.verifying_key().to_bytes();
-        let other_sk = Ed25519SigningKey::from_bytes(&[0x77u8; 32]);
-        let other_pk = other_sk.verifying_key().to_bytes();
+        let sk = [0x42u8; 32];
+        let other_sk = [0x77u8; 32];
+        let other_pk = hex::encode(
+            SchnorrSigningKey::from_bytes(&other_sk)
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+        );
 
         let policy_ceiling =
             ConvergenceBounds::try_new(10 * FIXED_POINT_SCALE, 100_000, 0, 5 * FIXED_POINT_SCALE)
@@ -909,7 +1054,7 @@ mod tests {
         );
         assert!(verify_rsi_evidence_bundle_with_policy(&valid, &policy_ceiling, &[pk]).is_ok());
 
-        // Legacy entrypoint without trusted keys fails closed
+        // Empty trusted_pubkeys allowlist fails closed
         assert!(matches!(
             verify_rsi_evidence_bundle(&valid, &policy_ceiling),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
@@ -971,7 +1116,7 @@ mod tests {
 
         // Unsigned Nostr event fails
         let mut unsigned = valid.clone();
-        unsigned.nostr_event.signature = None;
+        unsigned.nostr_event.sig.clear();
         assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(&unsigned, &policy_ceiling, &[pk]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
@@ -979,13 +1124,14 @@ mod tests {
 
         // Forged signature fails
         let mut forged = valid.clone();
-        forged.nostr_event.signature = Some("00".repeat(64));
+        forged.nostr_event.sig = "00".repeat(64);
         assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(&forged, &policy_ceiling, &[pk]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
 
         // Untrusted pubkey fails
+        let other_policy = RsiVerificationPolicy::new(vec![other_pk], bounds);
         assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(&valid, &policy_ceiling, &[other_pk]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))

@@ -148,6 +148,19 @@ impl Default for ConvergenceBounds {
     }
 }
 
+impl ConvergenceBounds {
+    /// Default convergence bounds calibrated for `arkhe-rsi-jax` training runs whose
+    /// initial pre-clipping gradient norm can spike before Adam warmup stabilizes.
+    pub fn rsi_training_default() -> Self {
+        Self {
+            max_weight_norm_fp: 10_000 * FIXED_POINT_SCALE,
+            max_loss_delta_fp: 100_000, // +0.100000
+            min_entropy_fp: 0,
+            max_entropy_fp: 100 * FIXED_POINT_SCALE,
+        }
+    }
+}
+
 /// Deterministic fixed-point metrics reported for a single neural weight update step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepMetrics {

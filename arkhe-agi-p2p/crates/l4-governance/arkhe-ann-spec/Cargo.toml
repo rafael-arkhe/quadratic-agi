@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 arkhe-core.workspace = true
-arkhe-crypto.workspace = true
 hex.workspace = true
 k256.workspace = true
 serde.workspace = true

@@ -58,6 +58,25 @@ impl SelfImprovementProposal {
             submitted_at,
         }
     }
+
+    /// Recomputes the canonical domain-separated proposal identifier from this proposal's fields.
+    pub fn compute_id(&self) -> Digest32 {
+        let payload = ProposalHashPayload {
+            proposer_id: &self.proposer_id,
+            description: &self.description,
+            new_weights_cid: &self.new_weights_cid,
+            eval_verdict_hash: &self.eval_verdict_hash,
+            submitted_at: self.submitted_at,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .expect("canonical CBOR serialization of proposal fields cannot fail");
+        arkhe_core::hash_domain(PROPOSAL_HASH_DOMAIN, &encoded)
+    }
+
+    /// Returns `true` iff `self.proposal_id` matches the canonical hash of the proposal fields.
+    pub fn verify_id(&self) -> bool {
+        self.proposal_id == self.compute_id()
+    }
 }
 
 #[cfg(test)]

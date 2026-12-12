@@ -14,7 +14,7 @@ const REAL_RSI_FIXTURE: &str = include_str!("../../tests/fixtures/rsi_step_delta
 const FIXTURE_PUBKEY_HEX: &str = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
 
 fn load_fixture() -> RsiEvidenceBundle {
-    serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical RSI evidence fixture JSON")
+    serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical v2 RSI evidence fixture JSON")
 }
 
 fn fixture_pubkey() -> [u8; 32] {
@@ -34,6 +34,7 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     assert_eq!(bundle.schema_version, RSI_STEP_DELTA_SCHEMA_VERSION);
     assert_eq!(bundle.script_version, "RSI-v3.3");
     assert_eq!(bundle.steps.len(), 6);
+    assert_eq!(bundle.nostr_event.pubkey, TRUSTED_FIXTURE_PUBKEY);
 
     // 1. High-level canonical verifier replays all steps with exact StepMetrics and checks
     //    convergence_bounds against policy ceiling + signed kind:39000 policy_digest binding.
@@ -86,7 +87,7 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
             record.payload.step_index
         );
     }
-    assert_eq!(manual_acc, verified_acc);
+    assert_eq!(manual_acc, verified.accumulator);
 }
 
 /// Fail-closed adversarial checks: tampered deltas, tampered digests, weakened convergence bounds,
@@ -155,15 +156,16 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
-    let mut unbound_nostr = load_fixture();
-    unbound_nostr.nostr_event.content.accumulator_hash = None;
+    let mut tampered_samples = load_fixture();
+    tampered_samples.n_samples = 9999;
     assert!(matches!(
         verify_rsi_evidence_bundle_with_policy(&unbound_nostr, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
-    let mut missing_sig = load_fixture();
-    missing_sig.nostr_event.signature = None;
+    // 6. Corrupted BIP-340 signature or empty/untrusted allowlist fails closed
+    let mut bad_sig = load_fixture();
+    bad_sig.nostr_event.sig = "00".repeat(64);
     assert!(matches!(
         verify_rsi_evidence_bundle_with_policy(&missing_sig, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
@@ -181,10 +183,6 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
         verify_rsi_evidence_bundle_with_policy(&forged_sig, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
-
-    let untrusted_pk = Ed25519SigningKey::from_bytes(&[0x99u8; 32])
-        .verifying_key()
-        .to_bytes();
     assert!(matches!(
         verify_rsi_evidence_bundle_with_policy(&baseline, &policy, &[untrusted_pk]),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
