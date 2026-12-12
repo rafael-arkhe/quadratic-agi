@@ -29,10 +29,13 @@ pub fn record_leaf_digest(leaf_bytes: &[u8]) -> [u8; BLAKE3_LEN] {
 }
 
 /// Acumulador append-only `AKG-MMR-v2` apoiado no crate canônico [`arkhe_mmr::Mmr`].
+///
+/// Armazena apenas os nós em pós-ordem dentro de [`arkhe_mmr::Mmr`] (`2N - popcount(N) < 2N`
+/// hashes de 32 bytes), sem duplicar o vetor de folhas, permitindo `push` em O(1) amortizado
+/// e consultas de raiz, picos, inclusão e consistência em O(log N).
 #[derive(Debug, Clone, Default)]
 pub struct Blake3Mmr {
     inner: Mmr,
-    leaves: Vec<[u8; BLAKE3_LEN]>,
 }
 
 impl Blake3Mmr {
@@ -48,6 +51,11 @@ impl Blake3Mmr {
         self.inner.is_empty()
     }
 
+    /// Retorna o total de nós em pós-ordem armazenados (`2N - popcount(N)`).
+    pub fn node_count(&self) -> usize {
+        self.inner.node_count()
+    }
+
     /// Compromete os bytes canônicos de um registro evidencial como uma folha
     /// de 32 bytes (`BLAKE3(leaf_bytes)`) no MMR `AKG-MMR-v2`.
     pub fn push(&mut self, leaf_bytes: &[u8]) -> u64 {
@@ -55,33 +63,28 @@ impl Blake3Mmr {
         self.push_leaf(digest)
     }
 
-    /// Insere diretamente uma folha de 32 bytes no MMR `AKG-MMR-v2`.
+    /// Insere diretamente uma folha de 32 bytes no MMR `AKG-MMR-v2` em O(1) amortizado.
     pub fn push_leaf(&mut self, leaf: [u8; BLAKE3_LEN]) -> u64 {
-        self.leaves.push(leaf);
         self.inner.append(leaf)
     }
 
-    /// Retorna os picos das montanhas (esquerda para a direita) no tamanho `size`.
+    /// Retorna os picos das montanhas (esquerda para a direita) no tamanho `size` em O(log N).
     pub fn peaks_at(&self, size: u64) -> Vec<[u8; BLAKE3_LEN]> {
-        if size == self.len() {
-            return self.inner.peaks();
-        }
-        let prefix = Mmr::from_leaves(&self.leaves[..size as usize]);
-        prefix.peaks()
+        self.inner
+            .peaks_at(size)
+            .expect("prefix size must not exceed MMR leaf count")
     }
 
-    /// Retorna a raiz `AKG-MMR-v2` atual.
+    /// Retorna a raiz `AKG-MMR-v2` atual em O(log N).
     pub fn root(&self) -> [u8; BLAKE3_LEN] {
         self.inner.root()
     }
 
-    /// Retorna a raiz `AKG-MMR-v2` para o prefixo de tamanho `size`.
+    /// Retorna a raiz `AKG-MMR-v2` para o prefixo de tamanho `size` em O(log N).
     pub fn root_at(&self, size: u64) -> [u8; BLAKE3_LEN] {
-        if size == self.len() {
-            return self.inner.root();
-        }
-        let prefix = Mmr::from_leaves(&self.leaves[..size as usize]);
-        prefix.root()
+        self.inner
+            .root_at(size)
+            .expect("prefix size must not exceed MMR leaf count")
     }
 
     /// Gera uma prova de inclusão `AKG-MMR-v2` O(log N) para `leaf_index`.
@@ -93,25 +96,27 @@ impl Blake3Mmr {
         self.inner.generate_proof(idx)
     }
 
-    /// Gera uma prova de consistência M-para-N `AKG-MMR-v2` entre `first_size` e `second_size`.
+    /// Calcula a raiz `AKG-MMR-v2` atual e a prova de inclusão O(log N) para `leaf_index`
+    /// reutilizando a mesma extração de picos.
+    pub fn root_and_inclusion_proof(
+        &self,
+        leaf_index: u64,
+    ) -> Result<([u8; BLAKE3_LEN], InclusionProof), MmrError> {
+        let idx = usize::try_from(leaf_index).map_err(|_| MmrError::IndexOutOfBounds {
+            index: leaf_index,
+            len: self.len(),
+        })?;
+        self.inner.root_and_proof(idx)
+    }
+
+    /// Gera uma prova de consistência M-para-N `AKG-MMR-v2` em O(log N) entre `first_size` e `second_size`.
     pub fn consistency_proof(
         &self,
         first_size: u64,
         second_size: u64,
     ) -> Result<ConsistencyProof, MmrError> {
-        if first_size > second_size || second_size > self.len() {
-            return Err(MmrError::InvalidConsistencyRange {
-                old_size: first_size,
-                new_size: second_size,
-            });
-        }
-        let old_size = usize::try_from(first_size).map_err(|_| MmrError::IntegerOverflow)?;
-        if second_size == self.len() {
-            return self.inner.generate_consistency_proof(old_size);
-        }
-        let end = usize::try_from(second_size).map_err(|_| MmrError::IntegerOverflow)?;
-        let prefix = Mmr::from_leaves(&self.leaves[..end]);
-        prefix.generate_consistency_proof(old_size)
+        self.inner
+            .generate_consistency_proof_between(first_size, second_size)
     }
 }
 
@@ -237,5 +242,174 @@ mod tests {
             verify_consistency_proof_checked(&root_3, &root_7, &cons),
             Err(MmrError::InvalidProfile { .. })
         ));
+    }
+
+    /// Reference leaf-only implementation that recomputes perfect subtrees on every query.
+    fn ref_perfect_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+        debug_assert!(leaves.len().is_power_of_two());
+        let mut level: Vec<[u8; 32]> = leaves.iter().map(|l| leaf_hash(l)).collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len() / 2);
+            for pair in level.as_chunks::<2>().0 {
+                next.push(node_hash(&pair[0], &pair[1]));
+            }
+            level = next;
+        }
+        level[0]
+    }
+
+    fn ref_peaks(leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
+        mountain_layout(leaves.len() as u64)
+            .into_iter()
+            .map(|(start, size, _)| {
+                ref_perfect_root(&leaves[start as usize..(start + size) as usize])
+            })
+            .collect()
+    }
+
+    fn ref_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+        let peaks = ref_peaks(leaves);
+        bag_peaks(leaves.len() as u64, &peaks)
+    }
+
+    fn deterministic_leaf(index: usize) -> [u8; 32] {
+        *blake3::hash(&index.to_le_bytes()).as_bytes()
+    }
+
+    #[test]
+    fn post_order_mmr_matches_reference_recomputation_for_sizes_0_to_257() {
+        let mut mmr = Blake3Mmr::new();
+        let mut leaves: Vec<[u8; 32]> = Vec::new();
+
+        // N = 0
+        assert_eq!(mmr.len(), 0);
+        assert_eq!(mmr.node_count(), 0);
+        assert_eq!(mmr.root(), ref_root(&leaves));
+        assert_eq!(mmr.peaks_at(0), ref_peaks(&leaves));
+        assert_eq!(mmr.root_at(0), ref_root(&leaves));
+
+        for n in 1usize..=257 {
+            let leaf = deterministic_leaf(n - 1);
+            let idx = mmr.push_leaf(leaf);
+            assert_eq!(idx, (n - 1) as u64);
+            leaves.push(leaf);
+
+            // Memory bound regression: stored post-order nodes == 2N - popcount(N) < 2N.
+            let expected_nodes = 2 * n - (n.count_ones() as usize);
+            assert_eq!(mmr.node_count(), expected_nodes);
+            assert!(mmr.node_count() < 2 * n);
+
+            let expected_root = ref_root(&leaves);
+            let actual_root = mmr.root();
+            assert_eq!(actual_root, expected_root, "root mismatch at N={n}");
+            assert_eq!(mmr.peaks_at(n as u64), ref_peaks(&leaves));
+            assert_eq!(mmr.root_at(n as u64), expected_root);
+
+            // Check representative inclusion proofs + combined root_and_inclusion_proof.
+            let mut probe_indices = vec![0usize, n - 1, n / 2];
+            if n > 2 {
+                probe_indices.push(1);
+                probe_indices.push(n - 2);
+            }
+            probe_indices.sort_unstable();
+            probe_indices.dedup();
+            for i in probe_indices {
+                let proof = mmr.inclusion_proof(i as u64).expect("inclusion proof");
+                let (combined_root, combined_proof) = mmr
+                    .root_and_inclusion_proof(i as u64)
+                    .expect("root_and_inclusion_proof");
+                assert_eq!(combined_root, expected_root);
+                assert_eq!(combined_proof, proof);
+                assert!(verify_inclusion_proof_checked(&leaves[i], &proof, &expected_root).is_ok());
+            }
+        }
+
+        // Verify prefix peaks_at(k), root_at(k), and consistency_proof(m, n) across all k = 0..=257
+        // against fresh reference prefixes.
+        let mut prefix_roots = Vec::with_capacity(258);
+        for k in 0usize..=257 {
+            let ref_k_peaks = ref_peaks(&leaves[..k]);
+            let ref_k_root = bag_peaks(k as u64, &ref_k_peaks);
+            assert_eq!(mmr.peaks_at(k as u64), ref_k_peaks, "peaks_at({k})");
+            assert_eq!(mmr.root_at(k as u64), ref_k_root, "root_at({k})");
+            prefix_roots.push(ref_k_root);
+        }
+
+        // Exhaustive consistency_proof(m, n) for all 0 <= m <= n <= 33 plus key larger pairs up to 257.
+        for n in 0usize..=33 {
+            let ref_n_mmr = Mmr::from_leaves(&leaves[..n]);
+            for m in 0usize..=n {
+                let proof = mmr
+                    .consistency_proof(m as u64, n as u64)
+                    .expect("consistency proof");
+                let ref_proof = ref_n_mmr
+                    .generate_consistency_proof(m)
+                    .expect("ref consistency proof");
+                assert_eq!(proof, ref_proof, "consistency proof mismatch ({m} -> {n})");
+                assert!(verify_consistency_proof_checked(
+                    &prefix_roots[m],
+                    &prefix_roots[n],
+                    &proof,
+                )
+                .is_ok());
+            }
+        }
+
+        let checkpoints = [
+            0usize, 1, 2, 3, 7, 8, 15, 16, 31, 63, 64, 127, 128, 255, 256, 257,
+        ];
+        for &n in &checkpoints {
+            let ref_n_mmr = Mmr::from_leaves(&leaves[..n]);
+            for &m in &checkpoints {
+                if m > n {
+                    continue;
+                }
+                let proof = mmr
+                    .consistency_proof(m as u64, n as u64)
+                    .expect("consistency proof");
+                let ref_proof = ref_n_mmr
+                    .generate_consistency_proof(m)
+                    .expect("ref consistency proof");
+                assert_eq!(proof, ref_proof, "consistency proof mismatch ({m} -> {n})");
+                assert!(verify_consistency_proof_checked(
+                    &prefix_roots[m],
+                    &prefix_roots[n],
+                    &proof,
+                )
+                .is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn blake3_mmr_append_scales_logarithmically_not_linearly() {
+        use std::time::Instant;
+
+        fn measure_per_append_ns(n: usize) -> f64 {
+            let mut mmr = Blake3Mmr::new();
+            let start = Instant::now();
+            for i in 0..n {
+                let leaf = deterministic_leaf(i);
+                mmr.push_leaf(leaf);
+                let (root, proof) = mmr.root_and_inclusion_proof(i as u64).unwrap();
+                std::hint::black_box((root, proof));
+            }
+            let elapsed = start.elapsed().as_nanos() as f64;
+            elapsed / (n as f64)
+        }
+
+        let ns_100 = measure_per_append_ns(100);
+        let ns_1000 = measure_per_append_ns(1_000);
+        let ns_4000 = measure_per_append_ns(4_000);
+
+        eprintln!(
+            "Blake3Mmr per-append latency: N=100 -> {ns_100:.0}ns, N=1000 -> {ns_1000:.0}ns, N=4000 -> {ns_4000:.0}ns"
+        );
+
+        // Linear scaling from 100 to 4000 would be ~40x; O(log N) stays well under 8x.
+        assert!(
+            ns_4000 <= ns_100 * 10.0,
+            "expected logarithmic scaling, got N=100: {ns_100:.0}ns vs N=4000: {ns_4000:.0}ns"
+        );
     }
 }
