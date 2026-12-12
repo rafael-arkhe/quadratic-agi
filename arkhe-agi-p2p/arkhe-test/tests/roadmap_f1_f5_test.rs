@@ -348,6 +348,7 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         .expect("Equivocator should have a reputation record");
     assert_eq!(rep.disputed_inferences(), 1);
     assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
+    assert!(rep.reputation_score() < 1.0);
 
     // Apply gossiped EquivocationProof to a second peer and verify cross-round/proposal jailing
     let proof = bft.equivocation_proof(attacker_id).unwrap().clone();

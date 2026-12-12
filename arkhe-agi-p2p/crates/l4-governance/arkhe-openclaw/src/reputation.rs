@@ -38,13 +38,25 @@ impl AgentReputation {
         self.reputation_bps
     }
 
+    pub fn reputation_score(&self) -> f64 {
+        f64::from(self.reputation_bps) / f64::from(MAX_REPUTATION_BPS)
+    }
+
     pub fn record_success(&mut self) {
-        self.successful_inferences = self.successful_inferences.saturating_add(1);
+        self.record_successes(1);
+    }
+
+    pub fn record_successes(&mut self, count: u64) {
+        self.successful_inferences = self.successful_inferences.saturating_add(count);
         self.update_score();
     }
 
     pub fn record_dispute(&mut self) {
-        self.disputed_inferences = self.disputed_inferences.saturating_add(1);
+        self.record_disputes(1);
+    }
+
+    pub fn record_disputes(&mut self, count: u64) {
+        self.disputed_inferences = self.disputed_inferences.saturating_add(count);
         self.update_score();
     }
 
@@ -52,13 +64,12 @@ impl AgentReputation {
         let successes = u128::from(self.successful_inferences);
         let weighted_disputes = u128::from(self.disputed_inferences).saturating_mul(DISPUTE_WEIGHT);
         let total = successes.saturating_add(weighted_disputes);
-        self.reputation_bps = match successes
-            .saturating_mul(u128::from(MAX_REPUTATION_BPS))
+        let scaled = successes.saturating_mul(u128::from(MAX_REPUTATION_BPS));
+        let bps = scaled
             .checked_div(total)
-        {
-            Some(bps) => bps.min(u128::from(MAX_REPUTATION_BPS)) as u32,
-            None => MAX_REPUTATION_BPS,
-        };
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(MAX_REPUTATION_BPS);
+        self.reputation_bps = bps.min(MAX_REPUTATION_BPS);
     }
 }
 
@@ -105,11 +116,13 @@ mod tests {
         assert_eq!(rep.successful_inferences(), 1);
         assert_eq!(rep.disputed_inferences(), 0);
         assert_eq!(rep.reputation_bps(), MAX_REPUTATION_BPS);
+        assert_eq!(rep.reputation_score(), 1.0);
 
         rep.record_dispute();
         assert_eq!(rep.disputed_inferences(), 1);
         assert_eq!(rep.reputation_bps(), 1_666);
         assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
+        assert!(rep.reputation_score() < 1.0);
     }
 
     #[test]
@@ -126,19 +139,31 @@ mod tests {
     }
 
     #[test]
-    fn test_reputation_saturating_math_at_u64_max() {
-        let mut rep = AgentReputation {
-            agent_id: "agent-max".into(),
-            successful_inferences: u64::MAX,
-            disputed_inferences: u64::MAX,
-            reputation_bps: MAX_REPUTATION_BPS,
-        };
-        rep.record_success();
-        assert_eq!(rep.successful_inferences(), u64::MAX);
-        assert_eq!(rep.reputation_bps(), 1_666);
-
+    fn test_reputation_survives_u64_max_without_overflow_and_roundtrips_canonical_cbor() {
+        let mut rep = AgentReputation::new("agent-extreme".to_string());
+        rep.record_disputes(u64::MAX);
         rep.record_dispute();
         assert_eq!(rep.disputed_inferences(), u64::MAX);
+        assert_eq!(rep.reputation_bps(), 0);
+        assert_eq!(rep.reputation_score(), 0.0);
+
+        let encoded = arkhe_core::to_canonical_cbor(&rep)
+            .expect("AgentReputation must serialize to canonical CBOR without floats");
+        let decoded: AgentReputation = arkhe_core::from_canonical_cbor(&encoded)
+            .expect("AgentReputation must deserialize from canonical CBOR");
+        assert_eq!(decoded, rep);
+
+        // Also test u64::MAX successes + u64::MAX disputes
+        rep.record_successes(u64::MAX);
+        rep.record_success();
+        assert_eq!(rep.successful_inferences(), u64::MAX);
+        assert_eq!(rep.disputed_inferences(), u64::MAX);
         assert_eq!(rep.reputation_bps(), 1_666);
+
+        let encoded_max = arkhe_core::to_canonical_cbor(&rep)
+            .expect("maxed AgentReputation must serialize to canonical CBOR");
+        let decoded_max: AgentReputation = arkhe_core::from_canonical_cbor(&encoded_max)
+            .expect("maxed AgentReputation must deserialize from canonical CBOR");
+        assert_eq!(decoded_max, rep);
     }
 }
