@@ -21,6 +21,19 @@ python3 tools/scripts/check_ptbr_hygiene.py
 
 Workflow de CI: jobs `ptbr-hygiene` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
 
+## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**`)
+
+Todas as referências externas `uses:` em `.github/workflows/**` devem estar fixadas em SHAs de commit de 40 caracteres hexadecimais, sem pipes remotos não verificados (`curl | sh`) nem `git clone` não fixado em etapas shell.
+
+Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute na raiz do repositório:
+
+```bash
+python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
+zizmor --offline .github/workflows
+```
+
 ## Validação Local de Workflows (`.github/workflows/**`)
 
 Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
@@ -33,6 +46,18 @@ python3 ../arkhe/tools/scripts/validate_workflows.py \
   --require-actionlint \
   --strict-files .github/workflows/<arquivo-modificado>.yml
 ```
+
+## Guarda de Permissões Mínimas em Workflows (`.github/workflows/`)
+
+Todos os workflows do GitHub Actions devem declarar `permissions: { contents: read }` no nível superior e restringir escopos de escrita apenas a jobs dedicados que não executam em `pull_request`.
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente antes de abrir um pull request:
+
+```bash
+python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
+```
+
+Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
 ## Verificação em Camadas (`p2p-ci`)
 
@@ -58,59 +83,11 @@ pnpm run build
 pnpm run test
 ```
 
-## Guardrails de `pre-commit`
+## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
-Este repositório utiliza [`pre-commit`](https://pre-commit.com/) configurado em `.pre-commit-config.yaml` e validado pelo job `pre-commit-validate` em `.github/workflows/ci.yml`.
+Toda edição ou criação de workflows do GitHub Actions neste repositório deve seguir as regras obrigatórias abaixo:
 
-```bash
-pip install pre-commit
-pre-commit install
-pre-commit run --all-files
-pre-commit validate-config
-```
-
-## Comandos Locais de Lint, Formatação e Testes (Paridade com `.github/workflows/ci.yml` e `.github/workflows/ci-python.yml`)
-
-### Rust (`build_and_test`)
-
-Execute os comandos abaixo em cada um dos quatro workspaces Rust (`arkhe`, `arkhe-agi-p2p`, `arkhe-jules` e `arkhe-linux/verify/arkhe-verify-host`):
-
-```bash
-for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do
-  (
-    cd "$ws"
-    cargo fmt --check
-    cargo check --workspace --all-targets
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo build --locked --workspace
-    cargo test --locked --workspace
-    cargo test --doc
-  )
-done
-```
-
-Para o workspace `arkhe`, execute também a suíte de vetores dourados:
-
-```bash
-(cd arkhe && cargo test -p integration-tests --test golden_vectors)
-```
-
-### Python (`verify_golden_vectors`, `verify-maturity` e `.github/workflows/ci-python.yml`)
-
-```bash
-uv lock --check
-uv sync --frozen --only-group dev --no-install-workspace
-uv run --offline --no-sync python scripts/generate_vectors.py --check
-python3 scripts/check_pt_br_locale.py
-python3 scripts/verify_maturity.py
-```
-
-Suítes Python de subsistemas (`.github/workflows/ci-python.yml`):
-
-```bash
-pip install pytest
-pip install -e packages/agi-core
-pytest packages/agi-core/tests/ -v
-pip install -e causal-topological-blockchain
-pytest causal-topological-blockchain/tests/ -v
-```
+- **Fixação por SHA em `uses:`:** Todas as ações externas (`uses:`) devem ser fixadas em um commit SHA completo de 40 caracteres hexadecimais com comentário de versão ao final (por exemplo, `uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4`). Nunca utilize tags mutáveis (`@v4`, `@latest`) ou nomes de branch (`@main`, `@stable`).
+- **Verificação de integridade SHA-256 para instaladores e binários:** Não execute scripts remotos via pipe não verificado (`curl ... | sh`) nem compile dependências a partir de `git clone` sem commit SHA fixado. Todo artefato baixado em etapas de shell deve apontar para uma versão ou commit fixado e ter seu resumo `SHA-256` validado com `sha256sum -c -` antes da execução.
+- **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
+- **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.

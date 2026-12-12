@@ -79,6 +79,10 @@ class Attestation:
     signature_algorithm: Optional[str] = None
     signer_public_key: Optional[bytes] = None
     signature: Optional[bytes] = None
+    ed25519_public_key: Optional[bytes] = None
+    ed25519_signature: Optional[bytes] = None
+    mldsa65_public_key: Optional[bytes] = None
+    mldsa65_signature: Optional[bytes] = None
 
     @property
     def public_key(self) -> Optional[bytes]:
@@ -86,6 +90,25 @@ class Attestation:
 
     def compute_record_hash(self) -> str:
         return self.compute_digest()
+
+    def to_rfc0002_record(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "item_count": self.item_count,
+            "falsifier_count": self.falsifier_count,
+            "status": self.status,
+            "artifact_hash": self.artifact_hash,
+            "tree_commit": self.tree_commit,
+            "counterexamples_executed": self.counterexamples_executed,
+            "counterexamples_survived": self.counterexamples_survived,
+            "counterexamples_equivalent": self.counterexamples_equivalent,
+        }
+
+    def canonicalize_rfc0002(self) -> tuple[bytes, str, bytes]:
+        return canonicalize_rfc0002_object(
+            "VerificationRecord",
+            self.to_rfc0002_record(),
+        )
 
     def to_canonical_cbor(self) -> bytes:
         native = _require_native()
@@ -221,6 +244,25 @@ class Attestation:
             self.signing_message(),
             signature,
             list(trusted_keys),
+        )
+
+    def sign_hybrid(
+        self: _AttestationT,
+        ed25519_secret_key: bytes,
+        ed25519_public_key: bytes,
+        mldsa65_secret_key: bytes,
+        mldsa65_public_key: bytes,
+    ) -> _AttestationT:
+        digest = self.compute_digest()
+        base = replace(self, record_hash=digest)
+        ed_sig = base.sign_ed25519(ed25519_secret_key)
+        pq_sig = base.sign_mldsa65(mldsa65_secret_key)
+        return replace(
+            base,
+            ed25519_public_key=ed25519_public_key,
+            ed25519_signature=ed_sig,
+            mldsa65_public_key=mldsa65_public_key,
+            mldsa65_signature=pq_sig,
         )
 
     def to_dict(self) -> dict[str, Any]:
