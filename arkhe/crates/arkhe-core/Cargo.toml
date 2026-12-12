@@ -17,3 +17,4 @@ serde_json = "1.0.154"
 sha2.workspace = true
 
 [dev-dependencies]
+arkhe-wormgraph = { path = "../arkhe-wormgraph", features = ["ephemeral-dev"] }
