@@ -1,9 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arkhe_wormgraph::{
-    spawn_ephemeral_isolated_client, EvidentialError, EvidentialLogClient, FailClosedErrorClient,
-};
+use arkhe_evidence_client::{EvidentialError, EvidentialLogClient};
 
 use crate::agent::{AgentContext, AgentVerdict, InvariantAgent, Tool};
 use crate::composite::CompositeAgent;
@@ -33,6 +32,12 @@ impl Budget {
     }
 }
 
+/// Orquestrador de agentes de invariantes ligado a um cliente remoto
+/// [`EvidentialLogClient`].
+///
+/// ```compile_fail
+/// use arkhe_evidence_service::TeeEvidentialService;
+/// ```
 pub struct AgentOrchestrator {
     pub agents: Vec<Box<dyn InvariantAgent>>,
     pub compositions: Vec<CompositeAgent>,
@@ -51,17 +56,9 @@ impl OrchestratorReport {
 }
 
 impl AgentOrchestrator {
+    /// Cria o orquestrador exigindo explicitamente um cliente remoto compartilhado
+    /// [`EvidentialLogClient`].
     pub fn new(
-        agents: Vec<Box<dyn InvariantAgent>>,
-        compositions: Vec<CompositeAgent>,
-        budget: Budget,
-    ) -> Self {
-        let evidential_client = spawn_ephemeral_isolated_client()
-            .unwrap_or_else(|e| Arc::new(FailClosedErrorClient::new(e.to_string())));
-        Self::with_evidential_client(agents, compositions, budget, evidential_client)
-    }
-
-    pub fn with_evidential_client(
         agents: Vec<Box<dyn InvariantAgent>>,
         compositions: Vec<CompositeAgent>,
         budget: Budget,
@@ -75,12 +72,21 @@ impl AgentOrchestrator {
         }
     }
 
+    pub fn with_evidential_client(
+        agents: Vec<Box<dyn InvariantAgent>>,
+        compositions: Vec<CompositeAgent>,
+        budget: Budget,
+        evidential_client: Arc<dyn EvidentialLogClient>,
+    ) -> Self {
+        Self::new(agents, compositions, budget, evidential_client)
+    }
+
     pub fn evidential_client(&self) -> &Arc<dyn EvidentialLogClient> {
         &self.evidential_client
     }
 
     /// Runs all fresh invariant agents and records the resulting verdicts to the
-    /// isolated evidential daemon in fail-closed mode.
+    /// remote TEE evidential service in fail-closed mode.
     pub fn try_run(
         &self,
         ctx: &AgentContext,
@@ -125,16 +131,16 @@ impl AgentOrchestrator {
             }
         }
 
-        // 5. Conflict resolution + fail-closed evidential provenance
+        // 5. Conflict resolution + fail-closed evidential provenance (enclave monotonic clock)
         let payload = serde_json::to_vec(&serde_json::json!({
             "kind": "orchestrator.run",
-            "timestamp": now,
+            "freshness_epoch": now,
             "verdict_count": verdicts.len(),
             "verdicts": verdicts.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>(),
         }))
         .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
 
-        self.evidential_client.append(payload, now)?;
+        self.evidential_client.append(payload)?;
 
         Ok(OrchestratorReport::from_verdicts(verdicts))
     }

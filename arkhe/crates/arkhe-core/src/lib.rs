@@ -34,11 +34,20 @@ pub use registry::{
 
 use std::sync::Arc;
 
-use arkhe_wormgraph::{
-    current_unix_timestamp, spawn_ephemeral_isolated_client, EvidentialLogClient,
-    FailClosedErrorClient,
-};
+use arkhe_evidence_client::EvidentialLogClient;
 
+/// Kernel fail-closed vinculado a um cliente remoto [`EvidentialLogClient`].
+///
+/// Crates operacionais (`arkhe-core`) não têm acesso ao servidor do daemon
+/// nem a `EvidenceChain` em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_evidence_service::TeeEvidentialService;
+/// ```
+///
+/// ```compile_fail
+/// use arkhe_evidence_client::EvidenceChain;
+/// ```
 pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     gate: FailClosedGate,
     limits: AutonomyLimits<P>,
@@ -47,17 +56,9 @@ pub struct ArkheKernel<P: Policy = DefaultPolicy> {
 }
 
 impl<P: Policy> ArkheKernel<P> {
+    /// Cria o kernel exigindo explicitamente um cliente remoto compartilhado
+    /// [`EvidentialLogClient`] (sem daemon em processo).
     pub fn new(
-        gate: FailClosedGate,
-        limits: AutonomyLimits<P>,
-        capabilities: CapabilityNamespace,
-    ) -> Self {
-        let evidential_client = spawn_ephemeral_isolated_client()
-            .unwrap_or_else(|e| Arc::new(FailClosedErrorClient::new(e.to_string())));
-        Self::with_evidential_client(gate, limits, capabilities, evidential_client)
-    }
-
-    pub fn with_evidential_client(
         gate: FailClosedGate,
         limits: AutonomyLimits<P>,
         capabilities: CapabilityNamespace,
@@ -71,14 +72,24 @@ impl<P: Policy> ArkheKernel<P> {
         }
     }
 
+    pub fn with_evidential_client(
+        gate: FailClosedGate,
+        limits: AutonomyLimits<P>,
+        capabilities: CapabilityNamespace,
+        evidential_client: Arc<dyn EvidentialLogClient>,
+    ) -> Self {
+        Self::new(gate, limits, capabilities, evidential_client)
+    }
+
     pub fn evidential_client(&self) -> &Arc<dyn EvidentialLogClient> {
         &self.evidential_client
     }
 
     /// Autoriza uma ação. Retorna um token que o executor exige.
     ///
-    /// Regista cada decisão de autorização no daemon evidencial isolado em modo
-    /// fail-closed: se o registo falhar, a autorização é negada.
+    /// Regista cada decisão de autorização no serviço evidencial remoto em modo
+    /// fail-closed com carimbo monotônico emitido pelo enclave: se o registo
+    /// falhar, a autorização é negada.
     ///
     /// ATENÇÃO: este método NÃO executa efeitos. A execução obrigatória
     /// é feita por `Executor::run`, que exige `AuthorizedAction`.
@@ -114,7 +125,7 @@ impl<P: Policy> ArkheKernel<P> {
             reason: format!("evidential serialization failed closed: {e}"),
         })?;
         self.evidential_client
-            .append(payload, current_unix_timestamp())
+            .append(payload)
             .map_err(|e| Verdict::Denied {
                 reason: format!("evidential log failed closed: {e}"),
             })?;
@@ -198,10 +209,12 @@ mod tests {
 
     #[test]
     fn default_autonomy_limits_deny_consequential_operations() {
+        let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
         let kernel = ArkheKernel::new(
             allowing_gate(),
             AutonomyLimits::default(),
             CapabilityNamespace::new(),
+            client,
         );
 
         for op in [
@@ -220,9 +233,10 @@ mod tests {
 
     #[test]
     fn default_autonomy_limits_permit_non_consequential_operations() {
+        let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("read".into()));
-        let kernel = ArkheKernel::new(allowing_gate(), AutonomyLimits::default(), caps);
+        let kernel = ArkheKernel::new(allowing_gate(), AutonomyLimits::default(), caps, client);
 
         for op in [Operation::Test, Operation::ReadFile] {
             let action = Action::new(op.clone());
@@ -236,12 +250,17 @@ mod tests {
 
     #[test]
     fn kernel_denies_when_gate_is_empty_or_denies_or_not_evaluated() {
+        let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
         let limits = AutonomyLimits {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
-        let empty_kernel =
-            ArkheKernel::new(FailClosedGate::new(), limits, CapabilityNamespace::new());
+        let empty_kernel = ArkheKernel::new(
+            FailClosedGate::new(),
+            limits,
+            CapabilityNamespace::new(),
+            Arc::clone(&client),
+        );
         assert!(matches!(
             empty_kernel.authorize(&Action::new(Operation::Test)),
             Err(Verdict::Denied { .. })
@@ -253,6 +272,7 @@ mod tests {
             denied_gate,
             AutonomyLimits::default(),
             CapabilityNamespace::new(),
+            Arc::clone(&client),
         );
         assert!(matches!(
             denied_kernel.authorize(&Action::new(Operation::Test)),
@@ -265,6 +285,7 @@ mod tests {
             unevaluated_gate,
             AutonomyLimits::default(),
             CapabilityNamespace::new(),
+            client,
         );
         assert!(matches!(
             unevaluated_kernel.authorize(&Action::new(Operation::Test)),
@@ -274,13 +295,14 @@ mod tests {
 
     #[test]
     fn kernel_authorizes_consequential_when_explicitly_enabled_and_executes() {
+        let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("write".into()));
         let limits = AutonomyLimits {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
-        let kernel = ArkheKernel::new(allowing_gate(), limits, caps);
+        let kernel = ArkheKernel::new(allowing_gate(), limits, caps, Arc::clone(&client));
 
         let auth = kernel
             .authorize(&Action::new(Operation::WriteFile))
@@ -289,7 +311,7 @@ mod tests {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let executor = Executor::new(effect);
+        let executor = Executor::new(effect, client);
         assert!(executor.run(auth, &Capability("write".into())).is_ok());
     }
 }

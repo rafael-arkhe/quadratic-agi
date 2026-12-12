@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/arkhe-l10n",
+    "crates/arkhe-evidence-client",
+    "crates/arkhe-evidence-service",
     "crates/arkhe-core",
     "crates/arkhe-verify",
     "crates/arkhe-crypto",
