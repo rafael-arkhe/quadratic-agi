@@ -36,8 +36,8 @@ function flipFirstByteHex(hex) {
   return firstByte + hex.slice(2);
 }
 
-test("WASM verifier passes all 5 golden MMR vectors (MMR-001 through MMR-007)", async () => {
-  assert.equal(mmrVectors.length, 5);
+test("WASM verifier passes all 7 golden MMR vectors (MMR-001 through MMR-008)", async () => {
+  assert.equal(mmrVectors.length, 7);
 
   for (const v of mmrVectors) {
     const leaves = v.input.leaves;
@@ -50,6 +50,7 @@ test("WASM verifier passes all 5 golden MMR vectors (MMR-001 through MMR-007)", 
     const generated = JSON.parse(
       wasm.mmr_root_and_proof_json(JSON.stringify(leaves), targetIndex)
     );
+    assert.equal(generated.profile, "AKG-MMR-v2", `${v.id} profile`);
     assert.equal(generated.root_hash_hex, expectedRoot, `${v.id} root`);
     assert.deepEqual(
       generated.inclusion_proof_hashes,
@@ -65,7 +66,7 @@ test("WASM verifier passes all 5 golden MMR vectors (MMR-001 through MMR-007)", 
     // 2. verifyMmrTool accepts valid hex-encoded bundle
     const hexBundle = {
       mmr_proof: {
-        profile: "AKG-MMR-v1",
+        profile: "AKG-MMR-v2",
         leaf: leaves[targetIndex],
         leaf_index: targetIndex,
         total_leaves: leaves.length,
@@ -84,7 +85,7 @@ test("WASM verifier passes all 5 golden MMR vectors (MMR-001 through MMR-007)", 
     // 3. verifyMmrTool accepts Rust serde Digest32 byte-array-encoded bundle
     const rustBundle = {
       mmr_proof: {
-        profile: "AKG-MMR-v1",
+        profile: "AKG-MMR-v2",
         leaf: hexToBytes(leaves[targetIndex]),
         leaf_index: targetIndex,
         total_leaves: leaves.length,
@@ -112,7 +113,7 @@ test("verifyMmrTool rejects tampered leaf, tampered sibling, tampered root, and 
 
   const makeBundle = () => ({
     mmr_proof: {
-      profile: "AKG-MMR-v1",
+      profile: "AKG-MMR-v2",
       leaf: leaves[targetIndex],
       leaf_index: targetIndex,
       total_leaves: leaves.length,
@@ -166,4 +167,56 @@ test("verifyMmrTool rejects tampered leaf, tampered sibling, tampered root, and 
   assert.deepEqual(await verifyMmrTool(JSON.stringify(legacyProof)), {
     valid: false,
   });
+});
+
+test("verifyMmrTool and WASM verifier reject superseded AKG-MMR-v1 proof (MMR-NEG-004)", async () => {
+  const negVector = goldenVectors.vectors.find((v) => v.id === "MMR-NEG-004");
+  assert.ok(negVector, "MMR-NEG-004 golden vector must exist");
+  assert.equal(negVector.expected_output.valid, false);
+
+  const {
+    profile,
+    leaf_hex,
+    leaf_index,
+    total_leaves,
+    hashes,
+    directions,
+    expected_root_hex,
+  } = negVector.input;
+
+  assert.equal(profile, "AKG-MMR-v1");
+
+  const rawProofJson = JSON.stringify({
+    profile,
+    leaf_index,
+    total_leaves,
+    hashes,
+    directions,
+  });
+  assert.equal(
+    wasm.verify_inclusion_proof_json(leaf_hex, rawProofJson, expected_root_hex),
+    false,
+    "WASM verifier must reject MMR-NEG-004 (AKG-MMR-v1)"
+  );
+
+  const v1Bundle = {
+    mmr_proof: {
+      profile,
+      leaf: leaf_hex,
+      leaf_index,
+      total_leaves,
+      bagged_peak_hash: expected_root_hex,
+      siblings: hashes,
+      directions,
+    },
+    sealed_checkpoint: {
+      total_leaves,
+      bagged_peak_hash: expected_root_hex,
+    },
+  };
+  assert.deepEqual(
+    await verifyMmrTool(JSON.stringify(v1Bundle)),
+    { valid: false },
+    "verifyMmrTool must reject MMR-NEG-004 (AKG-MMR-v1)"
+  );
 });
