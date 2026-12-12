@@ -9,4 +9,7 @@ pub use error::ArkheError;
 pub use hash::ContentHash;
 pub use types::{Did, RequestIdentity, Timestamp};
 pub use wer::{CognitiveOperation, SelfCheckResult, WorkerExecutionRecord};
-pub use work_intent::{ContextEntry, ContextKind, WorkIntent, WorkIntentType};
+pub use work_intent::{
+    canonical_session_parameters, canonical_session_parameters_digest, ContextEntry, ContextKind,
+    WorkIntent, WorkIntentType,
+};

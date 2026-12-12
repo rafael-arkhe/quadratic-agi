@@ -10,4 +10,4 @@ pub use afir_retrieval::{
 };
 pub use receipt::{AfirReceipt, ReceiptError};
 pub use signer::AfirSigner;
-pub use verifier::{AfirVerifier, VerificationError};
+pub use verifier::{AfirReplayGuard, AfirVerifier, ReplayPolicy, VerificationError};
