@@ -1,0 +1,27 @@
+name: Workflow Permissions Guard
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+  push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
+    paths:
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-permissions-guard:
+    name: Workflow Permissions Least-Privilege Audit
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml@9aafebf2de7a61d305c824662354d6b2c6f47c58
+    with:
+      artifact_name: workflow-permissions-report-quadratic-agi
