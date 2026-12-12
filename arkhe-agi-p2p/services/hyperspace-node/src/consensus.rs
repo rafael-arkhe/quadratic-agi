@@ -1,6 +1,6 @@
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustPolicy, RsiAdmissionCertificate};
-use arkhe_hyperspace_sdk::MysticetiDagState;
+use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_openclaw::SelfImprovementProposal;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -33,6 +33,20 @@ impl MysticetiConsensusEngine {
             gateway_policy: GatewayTrustPolicy::default(),
             admitted_proposals: HashMap::new(),
         }
+    }
+
+    /// Initializes the consensus engine with pinned L1 validators and an empty (fail-closed)
+    /// L4 gateway trust policy.
+    pub fn with_validators(
+        node_id: String,
+        validators: HashMap<String, [u8; 32]>,
+    ) -> Result<Self, ConsensusError> {
+        Ok(Self {
+            node_id,
+            dag: MysticetiDagState::with_validators(validators)?,
+            gateway_policy: GatewayTrustPolicy::default(),
+            admitted_proposals: HashMap::new(),
+        })
     }
 
     /// Configures pinned L4 Governance Gateway trust roots and quorum threshold.

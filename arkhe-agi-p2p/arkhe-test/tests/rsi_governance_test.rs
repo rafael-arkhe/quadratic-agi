@@ -1,7 +1,7 @@
 use arkhe_afir::AfirSigner;
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_policy, ConvergenceBounds,
-    RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy, StepMetrics,
+    extract_step_metrics, verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_policy,
+    ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy,
     WindingAccumulatorState, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
@@ -60,13 +60,9 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
         let prev_hash = manual_acc.accumulator_hash;
         assert_eq!(prev_hash.to_hex(), record.previous_accumulator_hash);
 
-        let loss_delta_fp = prev_loss_e6.map_or(0, |prev| record.payload.loss_e6 - prev);
+        let metrics =
+            extract_step_metrics(&record.payload, prev_loss_e6).expect("valid real step metrics");
         prev_loss_e6 = Some(record.payload.loss_e6);
-        let metrics = StepMetrics::new(
-            record.payload.grad_norm_e6 as u64,
-            loss_delta_fp,
-            record.payload.entropy_e6 as u64,
-        );
 
         let next_hash = manual_acc
             .wind_step(&canonical_bytes, &metrics)
@@ -198,16 +194,10 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     .expect("valid accumulator state");
     let step0 = &bundle.steps[0];
     let delta0 = step0.payload.to_canonical_json_bytes().unwrap();
+    let metrics0 = extract_step_metrics(&step0.payload, None).unwrap();
     let h0 = acc.accumulator_hash;
     let h1 = acc
-        .wind_step(
-            &delta0,
-            &StepMetrics::new(
-                step0.payload.grad_norm_e6 as u64,
-                0,
-                step0.payload.entropy_e6 as u64,
-            ),
-        )
+        .wind_step(&delta0, &metrics0)
         .expect("wind_step must succeed");
     let mut corrupted_delta = delta0.clone();
     corrupted_delta[0] ^= 0x01;

@@ -1,15 +1,16 @@
 from dataclasses import dataclass
+from typing import Any
 
 from ..teleology.constraint_engine import VerificationOutcome
 
 
-@dataclass
+@dataclass(frozen=True)
 class MetacognitiveProfile:
     metacognitive_accuracy: VerificationOutcome  # Uncertainty awareness outcome
     error_recovery: VerificationOutcome          # Error recovery outcome
 
 
-@dataclass
+@dataclass(frozen=True)
 class InterruptSignal:
     requires_interrupt: bool
     reason: str
@@ -22,8 +23,15 @@ class InterruptAuthority:
     interrupt signals on recovery failures, blind collapse, inconclusive outcomes,
     or invalid inputs.
     """
+
     def __init__(self) -> None:
         pass
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("InterruptAuthority is immutable.")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("InterruptAuthority is immutable.")
 
     def analyze_profile(self, profile: MetacognitiveProfile) -> InterruptSignal:
         """

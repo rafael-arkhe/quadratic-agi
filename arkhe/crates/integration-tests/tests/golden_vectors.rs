@@ -160,6 +160,7 @@ impl ArkheVerifier for NativeVerifier {
         let proof = wg
             .generate_consistency_proof(old_size)
             .expect("valid consistency range");
+        assert_eq!(proof.profile, PROFILE_ID);
         (
             hex::encode(old_root),
             hex::encode(new_root),
@@ -401,14 +402,15 @@ fn json_str_array(val: &serde_json::Value) -> Vec<String> {
 #[test]
 fn run_golden_vectors_native_and_wasm() {
     let vectors = load_golden_vectors();
-    assert!(
-        !vectors.vectors.is_empty(),
-        "golden_vectors.json must contain at least one vector"
+    assert_eq!(
+        vectors.vectors.len(),
+        22,
+        "golden_vectors.json must contain all 22 normative vectors"
     );
 
     let native = NativeVerifier::new();
     let wasm = WasmVerifier::new();
-    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("native", &native), ("wasm", &wasm)];
+    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("Native", &native), ("WASM", &wasm)];
 
     let mut mmr_empty_checked = 0usize;
     let mut mmr_inclusion_checked = 0usize;
@@ -472,7 +474,6 @@ fn run_golden_vectors_native_and_wasm() {
                 let expected_hashes = json_str_array(&v.expected_output["inclusion_proof_hashes"]);
                 let expected_dirs =
                     json_str_array(&v.expected_output["inclusion_proof_directions"]);
-
                 let mut tampered_leaf =
                     decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
                 tampered_leaf[0] ^= 0x01;
@@ -509,22 +510,18 @@ fn run_golden_vectors_native_and_wasm() {
                         "{name} MMR proof verification failed on {}",
                         v.id
                     );
-
                     // Negative check: mutated leaf must fail closed.
-                    let mut tampered_leaf =
-                        decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
-                    tampered_leaf[0] ^= 0x01;
                     assert!(
                         !verifier.verify_mmr_proof(
                             profile,
-                            &hex::encode(tampered_leaf),
+                            &tampered_leaf_hex,
                             index as u64,
                             leaves.len() as u64,
-                            &expected_hashes,
-                            &expected_dirs,
-                            expected_root,
+                            &actual_hashes,
+                            &actual_dirs,
+                            &actual_root,
                         ),
-                        "{name} accepted tampered leaf on {}",
+                        "{name} verifier accepted tampered leaf on {}",
                         v.id
                     );
                 }
@@ -669,10 +666,10 @@ fn run_golden_vectors_native_and_wasm() {
 fn c2pa_rejects_non_array_claim_generator_info() {
     let native = NativeVerifier::new();
     let legacy_claim = serde_json::json!({
-        "claim_generator_info": "Arkhe/1.0",
-        "instanceID": "urn:uuid:dummy",
-        "signature": "sig_dummy",
-        "alg": "sha256"
+        "claim_generator_info": "arkhe-signer/1.0",
+        "instanceID": "xmp:iid:legacy-001",
+        "signature": "c2pa.signature",
+        "alg": "es256"
     });
     assert_eq!(
         native.canonicalize_c2pa(&legacy_claim),
@@ -704,7 +701,7 @@ fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
         }
     }
 
-    let mut graph = WormGraph::new();
+    let mut graph = arkhe_wormgraph::WormGraph::new();
     for leaf in &full_leaves {
         graph.append_leaf(*leaf);
     }
