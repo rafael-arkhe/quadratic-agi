@@ -65,6 +65,35 @@ class TestReprotestAllowlist:
         assert res.returncode == 0
         assert res.stdout.splitlines() == ["a-pkg", "z-pkg"]
 
+    def test_discover_require_packages_fails_closed_when_empty(
+        self, tmp_path: Path
+    ) -> None:
+        empty_dir = tmp_path / "packages"
+        empty_dir.mkdir()
+        (empty_dir / "python-only").mkdir()
+
+        res = _run_allowlist(
+            "--packages-dir", str(empty_dir), "discover", "--require-packages"
+        )
+        assert res.returncode != 0
+        assert "no Debian packages" in res.stderr
+
+    def test_discover_require_packages_succeeds_when_packages_exist(
+        self, tmp_path: Path
+    ) -> None:
+        packages_dir = tmp_path / "packages"
+        _make_deb_package(packages_dir, "arkhe-demo")
+
+        res = _run_allowlist(
+            "--packages-dir", str(packages_dir), "discover", "--require-packages"
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.splitlines() == ["arkhe-demo"]
+
+        repo_res = _run_allowlist("discover", "--require-packages")
+        assert repo_res.returncode == 0, repo_res.stderr
+        assert repo_res.stdout.splitlines() == ["agi-core", "q-agi", "quadratic-agi"]
+
     def test_validate_and_gate_active_entry(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
         _make_deb_package(packages_dir, "arkhe-demo")
@@ -335,6 +364,10 @@ class TestPipelineContracts:
         assert "COPY --from=deb-builder /out/ /tmp/local-debs/" in content
         assert "/tmp/local-debs/*.deb" in content
         assert "dracut --force --no-hostonly --reproducible" in content
+        assert re.search(
+            r"\bdracut\b[^\n]*--reproducible",
+            content,
+        ), "dracut invocation in Containerfile must include --reproducible"
 
     def test_workflow_contracts(self) -> None:
         content = WORKFLOW_FILE.read_text(encoding="utf-8")
@@ -347,15 +380,43 @@ class TestPipelineContracts:
         assert "schroot" not in content
         assert "devscripts" in content
         assert "debhelper" in content
+        assert "disorderfs" in content
         assert "-- null" in content
+        assert "DEB_BUILD_OPTIONS: reproducible=+fixfilepath" in content
+        assert "domain_host" in content
         assert "tools/check-reprotest-allowlist.py validate" in content
-        assert "tools/check-reprotest-allowlist.py discover" in content
+        assert "tools/check-reprotest-allowlist.py discover --require-packages" in content
         assert "tools/check-reprotest-allowlist.py check-failure" in content
+
+        # Active branch trigger and unrestricted pull_request trigger
         assert "create-quadratic-agi-repo-10910192364603196741" in content
+        assert re.search(
+            r"^\s+pull_request:\s*$",
+            content,
+            re.MULTILINE,
+        ), "pull_request trigger must not be restricted exclusively to main"
+
+        # Dedicated contract test job
+        assert re.search(r"^  ci-tools-contracts:\s*$", content, re.MULTILINE)
         assert "pytest tests/test_arkheos_ci_tools.py -v" in content
-        assert re.search(r"cargo install --locked bootc --version \d+\.\d+\.\d+", content)
+
+        # Pinned bootc installation with --locked
+        assert re.search(
+            r"cargo install --locked bootc --version [0-9]+\.[0-9]+\.[0-9]+",
+            content,
+        ), "bootc installation must pin a version with --locked"
+        assert not re.search(
+            r"cargo install bootc\s*$",
+            content,
+            re.MULTILINE,
+        ), "unpinned cargo install bootc is forbidden"
+
+        # Fail-closed reprotest discovery gate (no silent exit 0 bypass)
+        assert re.search(r"^  detect-debian-packages:\s*$", content, re.MULTILINE)
+        assert "needs: [detect-debian-packages]" in content
+        assert "needs.detect-debian-packages.outputs.package_count != '0'" in content
         assert "skipping reprotest" not in content
-        assert "reprotest is fail-closed" in content
+        assert "reprotest job will be skipped" not in content
 
     def test_allowlist_has_no_nonexistent_packages(self) -> None:
         content = ALLOWLIST_FILE.read_text(encoding="utf-8")

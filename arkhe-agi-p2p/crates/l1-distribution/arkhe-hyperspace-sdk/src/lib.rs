@@ -1,5 +1,8 @@
 pub mod consensus;
 pub mod payment;
 
-pub use consensus::{DagBlock, DagConsensusReader, MysticetiDagState};
-pub use payment::{PaymentChannel, StreamingSettlement};
+pub use consensus::{
+    ConsensusError, DagBlock, DagConsensusReader, EquivocationProof, MysticetiDagState,
+    WaveCertificate, DAG_BLOCK_PQC_OVERHEAD_BYTES, MAX_DAG_BLOCK_GOSSIP_BYTES,
+};
+pub use payment::{ChannelError, PaymentChannel, StreamingSettlement};

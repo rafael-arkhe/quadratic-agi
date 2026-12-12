@@ -43,12 +43,15 @@ fn test_l2_to_l3_binding() {
         evidence_refs: vec![receipt.inference_root],
     };
 
+    let titan_policy = dev.titan_m2_policy();
+
     // Verify Titan M2 binding matches WER
     assert!(TitanM2AttestationBinding::verify_binding(
         &wer.device_attestation_hash,
         &dev.titan_m2_attestation_blob,
         dev.first_wer_nonce,
         &dev.app_measurement,
+        &titan_policy,
     ));
 
     // A modified or replayed app measurement fails the binding
@@ -58,5 +61,6 @@ fn test_l2_to_l3_binding() {
         &dev.titan_m2_attestation_blob,
         dev.first_wer_nonce,
         &tampered_app,
+        &titan_policy,
     ));
 }
