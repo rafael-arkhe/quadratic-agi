@@ -269,7 +269,9 @@ pub enum TeeVerificationError {
         validity: String,
     },
 
-    #[error("colateral obsoleto rejeitado pela política (age={age_secs}s, max_age={max_age_secs:?}s)")]
+    #[error(
+        "colateral obsoleto rejeitado pela política (age={age_secs}s, max_age={max_age_secs:?}s)"
+    )]
     StaleCollateralRejected {
         age_secs: u64,
         max_age_secs: Option<u64>,

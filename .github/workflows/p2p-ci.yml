@@ -44,6 +44,12 @@ jobs:
         with:
           workspaces: arkhe-agi-p2p
 
+      - name: Cargo Format Check
+        run: cargo fmt --all -- --check
+
+      - name: Cargo Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Cargo Check
         run: cargo check --workspace
 
