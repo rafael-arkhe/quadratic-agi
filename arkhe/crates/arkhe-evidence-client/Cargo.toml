@@ -10,6 +10,7 @@ default = []
 local-dev-simulator = []
 
 [dependencies]
+arkhe-mmr.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true

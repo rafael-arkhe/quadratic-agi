@@ -21,7 +21,10 @@ pub mod simulator;
 pub use client::{
     EvidentialLogClient, FailClosedErrorClient, MtlsClientConfig, MtlsEvidentialLogClient,
 };
-pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
+pub use mmr::{
+    verify_mmr_consistency, verify_mmr_inclusion, Blake3Mmr, MmrConsistencyProof,
+    MmrInclusionProof, BLAKE3_LEN,
+};
 pub use spiffe::{extract_spiffe_ids_from_cert_der, SpiffeIdentity};
 pub use types::{
     decode_32, derive_enclave_report_data, verify_records_against_anchor, EvidentialError,

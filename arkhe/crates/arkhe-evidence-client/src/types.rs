@@ -8,7 +8,9 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier as MlDsaVerifier};
 use serde::{Deserialize, Serialize};
 
-use crate::mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
+use crate::mmr::{
+    verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, MmrInclusionProof, BLAKE3_LEN,
+};
 
 pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
 pub const RECORD_HASH_DOMAIN: &[u8] = b"arkhe-evidence/record-hash/v1";
@@ -451,7 +453,7 @@ pub struct EvidentialReceipt {
     pub record: EvidentialRecord,
     pub tree_size: u64,
     pub mmr_root_hex: String,
-    pub inclusion_proof_hex: String,
+    pub inclusion_proof: MmrInclusionProof,
     pub checkpoint: SignedCheckpoint,
 }
 
@@ -472,6 +474,7 @@ pub enum RpcRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum RpcResponse {
     Receipt(EvidentialReceipt),
     Len(usize),
@@ -524,13 +527,10 @@ pub fn verify_records_against_anchor(
 
     if let Some(proof) = consistency_proof {
         let current_root = mmr.root();
-        if !verify_mmr_consistency(
-            anchored.tree_size,
-            current_size,
-            &anchored_root,
-            &current_root,
-            proof,
-        ) {
+        if proof.old_size != anchored.tree_size
+            || proof.new_size != current_size
+            || !verify_mmr_consistency(&anchored_root, &current_root, proof)
+        {
             return Err(EvidentialError::AnchorMismatch(
                 "MMR consistency proof failed".to_string(),
             ));

@@ -1,7 +1,7 @@
 /* @ts-self-types="./arkhe_mmr.d.ts" */
 
 /**
- * Computes the `AKG-MMR-v1` root hash from a JSON array of 64-char hex leaf strings.
+ * Computes the `AKG-MMR-v2` root hash from a JSON array of 64-char hex leaf strings.
  * @param {string} leaves_hex_json
  * @returns {string}
  */
@@ -28,7 +28,36 @@ function compute_mmr_root_json(leaves_hex_json) {
 exports.compute_mmr_root_json = compute_mmr_root_json;
 
 /**
- * Computes the `AKG-MMR-v1` root and O(log N) inclusion proof for `target_index`
+ * Generates an `AKG-MMR-v2` M-to-N consistency proof JSON from a JSON array of 64-char hex leaves.
+ * @param {string} leaves_hex_json
+ * @param {number} old_size
+ * @returns {string}
+ */
+function mmr_consistency_proof_json(leaves_hex_json, old_size) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const val2 = +old_size;
+        const ptr0 = passStringToWasm0(leaves_hex_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.mmr_consistency_proof_json(ptr0, len0, val2);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+exports.mmr_consistency_proof_json = mmr_consistency_proof_json;
+
+/**
+ * Computes the `AKG-MMR-v2` root and O(log N) inclusion proof for `target_index`
  * from a JSON array of 64-char hex leaf strings.
  * @param {string} leaves_hex_json
  * @param {number} target_index
@@ -58,10 +87,39 @@ function mmr_root_and_proof_json(leaves_hex_json, target_index) {
 exports.mmr_root_and_proof_json = mmr_root_and_proof_json;
 
 /**
- * Verifies a serialized `AKG-MMR-v1` inclusion proof JSON against a hex leaf and hex root.
+ * Verifies a serialized `AKG-MMR-v2` consistency proof JSON against `old_root_hex` and `new_root_hex`.
+ * Never panics on untrusted input.
+ * @param {string} old_root_hex
+ * @param {string} new_root_hex
+ * @param {string} proof_json
+ * @returns {boolean}
+ */
+function verify_consistency_proof_json(old_root_hex, new_root_hex, proof_json) {
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passStringToWasm0(old_root_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(new_root_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(proof_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.verify_consistency_proof_json(ptr0, len0, ptr1, len1, ptr2, len2);
+    return ret !== 0;
+}
+exports.verify_consistency_proof_json = verify_consistency_proof_json;
+
+/**
+ * Verifies a serialized `AKG-MMR-v2` inclusion proof JSON against a hex leaf and hex root.
  *
  * Accepts proof hashes encoded either as 64-char hex strings or 32-byte integer arrays
- * (matching `Digest32` serde JSON representation). Rejects unversioned or mismatched profiles.
+ * (matching `Digest32` serde JSON representation). Rejects unversioned or mismatched profiles
+ * and never panics on untrusted input.
  * @param {string} leaf_hex
  * @param {string} proof_json
  * @param {string} expected_root_hex

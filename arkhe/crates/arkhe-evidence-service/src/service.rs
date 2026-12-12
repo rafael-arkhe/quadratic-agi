@@ -104,8 +104,8 @@ impl TeeEvidentialService {
                 let tree_size = next_mmr.len();
                 let mmr_root = next_mmr.root();
                 let inclusion_proof = match next_mmr.inclusion_proof(index) {
-                    Some(p) => p,
-                    None => return RpcResponse::Err("inclusion proof error".to_string()),
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::Err(format!("inclusion proof error: {e}")),
                 };
 
                 let msg =
@@ -150,7 +150,7 @@ impl TeeEvidentialService {
                     record,
                     tree_size,
                     mmr_root_hex: hex::encode(mmr_root),
-                    inclusion_proof_hex: hex::encode(inclusion_proof),
+                    inclusion_proof,
                     checkpoint: cosigned_checkpoint,
                 })
             }
@@ -167,9 +167,9 @@ impl TeeEvidentialService {
             } => {
                 let state = self.state.lock().unwrap();
                 match state.mmr.consistency_proof(first_size, second_size) {
-                    Some(p) => RpcResponse::ConsistencyProof(p),
-                    None => RpcResponse::Err(format!(
-                        "cannot prove consistency {first_size} -> {second_size}"
+                    Ok(p) => RpcResponse::ConsistencyProof(p),
+                    Err(e) => RpcResponse::Err(format!(
+                        "cannot prove consistency {first_size} -> {second_size}: {e}"
                     )),
                 }
             }

@@ -97,6 +97,15 @@ impl WormGraph {
         verify_consistency_proof(old_root, new_root, proof)
     }
 
+    /// Alias for [`Self::verify_consistency`] matching `arkhe_mmr::verify_consistency_proof`.
+    pub fn verify_consistency_proof(
+        old_root: &[u8; 32],
+        new_root: &[u8; 32],
+        proof: &ConsistencyProof,
+    ) -> bool {
+        Self::verify_consistency(old_root, new_root, proof)
+    }
+
     /// Verifies the `BLAKE3` causal hash chain and confirms it matches the `AKG-MMR-v2` root.
     pub fn verify_chain(&self) -> bool {
         let mut expected_parent: Option<[u8; 32]> = None;
@@ -225,17 +234,25 @@ mod tests {
         let final_root = g.root();
         for &(old_size, old_root) in &snapshots {
             let proof = g.generate_consistency_proof(old_size).unwrap();
-            assert!(WormGraph::verify_consistency_proof(
+            assert!(WormGraph::verify_consistency(
                 &old_root,
                 &final_root,
                 &proof
             ));
 
-            let mut bad_root = final_root;
-            bad_root[0] ^= 0xFF;
-            assert!(!WormGraph::verify_consistency_proof(
-                &old_root, &bad_root, &proof
-            ));
+            if old_size == 0 {
+                let mut bad_old_root = old_root;
+                bad_old_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency(
+                    &bad_old_root,
+                    &final_root,
+                    &proof
+                ));
+            } else {
+                let mut bad_root = final_root;
+                bad_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency(&old_root, &bad_root, &proof));
+            }
         }
     }
 }

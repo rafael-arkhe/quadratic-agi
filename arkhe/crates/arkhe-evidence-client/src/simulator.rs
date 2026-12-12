@@ -148,7 +148,7 @@ impl EvidentialLogClient for LocalDevSimulatorClient {
         let inclusion_proof = state
             .mmr
             .inclusion_proof(index)
-            .ok_or_else(|| EvidentialError::Crypto("inclusion proof error".to_string()))?;
+            .map_err(|e| EvidentialError::Crypto(format!("inclusion proof error: {e}")))?;
 
         let msg = SignedCheckpoint::signing_bytes(tree_size, &mmr_root, &record.hash, timestamp);
         let sig = self
@@ -185,7 +185,7 @@ impl EvidentialLogClient for LocalDevSimulatorClient {
             record,
             tree_size,
             mmr_root_hex: hex::encode(mmr_root),
-            inclusion_proof_hex: hex::encode(inclusion_proof),
+            inclusion_proof,
             checkpoint,
         })
     }
@@ -216,9 +216,9 @@ impl EvidentialLogClient for LocalDevSimulatorClient {
             .unwrap()
             .mmr
             .consistency_proof(first_size, second_size)
-            .ok_or_else(|| {
+            .map_err(|e| {
                 EvidentialError::Rejected(format!(
-                    "cannot prove consistency {first_size} -> {second_size}"
+                    "cannot prove consistency {first_size} -> {second_size}: {e}"
                 ))
             })
     }

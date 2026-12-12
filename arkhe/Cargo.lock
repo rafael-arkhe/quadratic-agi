@@ -33,6 +33,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -49,6 +50,7 @@ dependencies = [
 name = "arkhe-evidence-client"
 version = "0.1.0"
 dependencies = [
+ "arkhe-mmr",
  "blake3",
  "ed25519-dalek",
  "fips204",
