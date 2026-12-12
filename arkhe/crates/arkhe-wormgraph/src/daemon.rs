@@ -303,6 +303,14 @@ impl ExternalCheckpointAnchor for MemoryCheckpointAnchor {
     }
 }
 
+const TAIL_SCAN_CHUNK_SIZE: usize = 16 * 1024;
+
+#[derive(Default)]
+struct FileAnchorState {
+    loaded: bool,
+    last_checkpoint: Option<SignedCheckpoint>,
+}
+
 pub struct FileCheckpointAnchor {
     path: PathBuf,
     pinned_public_key_hex: String,
@@ -318,22 +326,78 @@ impl FileCheckpointAnchor {
         }
     }
 
-    fn read_all(&self) -> Result<Vec<SignedCheckpoint>, EvidentialError> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
+    fn read_last_checkpoint_with_chunk_size(
+        path: &Path,
+        chunk_size: usize,
+    ) -> Result<Option<SignedCheckpoint>, EvidentialError> {
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(EvidentialError::Io(e.to_string())),
+        };
+
+        let file_len = file
+            .metadata()
+            .map_err(|e| EvidentialError::Io(e.to_string()))?
+            .len();
+        if file_len == 0 {
+            return Ok(None);
         }
-        let file = File::open(&self.path).map_err(|e| EvidentialError::Io(e.to_string()))?;
-        let mut out = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(|e| EvidentialError::Io(e.to_string()))?;
-            if line.trim().is_empty() {
-                continue;
+
+        let step = chunk_size.max(1);
+        let mut buf = vec![0u8; step];
+        let mut pos = file_len;
+        let mut line_end: Option<u64> = None;
+        let mut line_start: u64 = 0;
+
+        'scan: while pos > 0 {
+            let read_len = usize::try_from(pos.min(step as u64)).unwrap_or(step);
+            let chunk_start = pos - read_len as u64;
+            file.seek(SeekFrom::Start(chunk_start))
+                .map_err(|e| EvidentialError::Io(e.to_string()))?;
+            file.read_exact(&mut buf[..read_len])
+                .map_err(|e| EvidentialError::Io(e.to_string()))?;
+
+            for (i, &b) in buf[..read_len].iter().enumerate().rev() {
+                if line_end.is_none() {
+                    if !b.is_ascii_whitespace() {
+                        line_end = Some(chunk_start + i as u64 + 1);
+                    }
+                } else if b == b'\n' {
+                    line_start = chunk_start + i as u64 + 1;
+                    break 'scan;
+                }
             }
-            let cp: SignedCheckpoint = serde_json::from_str(&line)
-                .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
-            out.push(cp);
+            pos = chunk_start;
         }
-        Ok(out)
+
+        let Some(end) = line_end else {
+            return Ok(None);
+        };
+
+        let line_len = usize::try_from(end - line_start).map_err(|_| {
+            EvidentialError::Io("checkpoint line exceeds addressable memory".into())
+        })?;
+        let mut line_bytes = vec![0u8; line_len];
+        file.seek(SeekFrom::Start(line_start))
+            .map_err(|e| EvidentialError::Io(e.to_string()))?;
+        file.read_exact(&mut line_bytes)
+            .map_err(|e| EvidentialError::Io(e.to_string()))?;
+
+        let line = String::from_utf8(line_bytes)
+            .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
+        let cp: SignedCheckpoint = serde_json::from_str(line.trim())
+            .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
+        Ok(Some(cp))
+    }
+
+    fn ensure_loaded(&self, state: &mut FileAnchorState) -> Result<(), EvidentialError> {
+        if !state.loaded {
+            state.last_checkpoint =
+                Self::read_last_checkpoint_with_chunk_size(&self.path, TAIL_SCAN_CHUNK_SIZE)?;
+            state.loaded = true;
+        }
+        Ok(())
     }
 }
 
@@ -368,12 +432,14 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
         writeln!(file, "{line}").map_err(|e| EvidentialError::Io(e.to_string()))?;
         file.sync_all()
             .map_err(|e| EvidentialError::Io(e.to_string()))?;
+        state.last_checkpoint = Some(checkpoint.clone());
         Ok(())
     }
 
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError> {
-        let _guard = self.lock.lock().unwrap();
-        Ok(self.read_all()?.pop())
+        let mut state = self.state.lock().unwrap();
+        self.ensure_loaded(&mut state)?;
+        Ok(state.last_checkpoint.clone())
     }
 }
 
@@ -822,22 +888,10 @@ impl IsolatedEvidentialDaemon {
                 second_size,
             } => {
                 let state = self.state.lock().unwrap();
-                let total = state.mmr.leaf_count();
-                if first_size > second_size || second_size > total {
-                    return RpcResponse::Err(format!(
-                        "cannot prove consistency {first_size} -> {second_size}"
-                    ));
-                }
-                let proof_res = if second_size == total {
-                    state.mmr.generate_consistency_proof(first_size as usize)
-                } else {
-                    let mut prefix_mmr = Mmr::new();
-                    for rec in &state.records[..second_size as usize] {
-                        prefix_mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
-                    }
-                    prefix_mmr.generate_consistency_proof(first_size as usize)
-                };
-                match proof_res {
+                match state
+                    .mmr
+                    .generate_consistency_proof_between(first_size, second_size)
+                {
                     Ok(p) => RpcResponse::ConsistencyProof(p),
                     Err(e) => RpcResponse::Err(format!(
                         "cannot prove consistency {first_size} -> {second_size}: {e}"
@@ -1291,6 +1345,261 @@ fn decode_32(hex_str: &str) -> Result<[u8; 32], EvidentialError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn make_signed_checkpoint(
+        pk: &ml_dsa_65::PublicKey,
+        sk: &ml_dsa_65::PrivateKey,
+        tree_size: u64,
+        root_byte: u8,
+        timestamp: u64,
+    ) -> SignedCheckpoint {
+        let mmr_root = [root_byte; 32];
+        let latest_hash = [root_byte.wrapping_add(1); 32];
+        let msg = SignedCheckpoint::signing_bytes(tree_size, &mmr_root, &latest_hash, timestamp);
+        let sig = sk.try_sign(&msg, ML_DSA_65_CTX).expect("sign checkpoint");
+        SignedCheckpoint {
+            tree_size,
+            mmr_root_hex: hex::encode(mmr_root),
+            latest_record_hash_hex: hex::encode(latest_hash),
+            timestamp,
+            public_key_hex: hex::encode(pk.clone().into_bytes()),
+            signature_hex: hex::encode(sig),
+        }
+    }
+
+    #[test]
+    fn file_checkpoint_anchor_cold_start_handles_missing_empty_and_whitespace_files() {
+        let dir = EphemeralDir::create().unwrap();
+
+        // Missing file
+        let missing = dir.path().join("missing.jsonl");
+        let anchor_missing = FileCheckpointAnchor::new(&missing);
+        assert_eq!(anchor_missing.latest_checkpoint().unwrap(), None);
+
+        // Empty file
+        let empty = dir.path().join("empty.jsonl");
+        File::create(&empty).unwrap();
+        let anchor_empty = FileCheckpointAnchor::new(&empty);
+        assert_eq!(anchor_empty.latest_checkpoint().unwrap(), None);
+
+        // Whitespace-only file
+        let ws = dir.path().join("ws.jsonl");
+        std::fs::write(&ws, "\n  \r\n\t\n").unwrap();
+        let anchor_ws = FileCheckpointAnchor::new(&ws);
+        assert_eq!(anchor_ws.latest_checkpoint().unwrap(), None);
+    }
+
+    #[test]
+    fn file_checkpoint_anchor_cold_start_handles_single_multi_blank_and_small_chunks() {
+        let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let cp1 = make_signed_checkpoint(&pk, &sk, 1, 0x11, 100);
+        let cp2 = make_signed_checkpoint(&pk, &sk, 2, 0x22, 200);
+        let cp3 = make_signed_checkpoint(&pk, &sk, 3, 0x33, 300);
+        let line1 = serde_json::to_string(&cp1).unwrap();
+        let line2 = serde_json::to_string(&cp2).unwrap();
+        let line3 = serde_json::to_string(&cp3).unwrap();
+
+        let dir = EphemeralDir::create().unwrap();
+
+        // Single-record file without leading or trailing newline
+        let single_no_nl = dir.path().join("single_no_nl.jsonl");
+        std::fs::write(&single_no_nl, &line1).unwrap();
+        let anchor = FileCheckpointAnchor::new(&single_no_nl);
+        assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp1));
+        // Force multi-chunk backward scan on a line much longer than the chunk size (64 bytes)
+        assert_eq!(
+            FileCheckpointAnchor::read_last_checkpoint_with_chunk_size(&single_no_nl, 64)
+                .unwrap()
+                .as_ref(),
+            Some(&cp1)
+        );
+
+        // Multi-record file with trailing blank lines
+        let multi = dir.path().join("multi.jsonl");
+        std::fs::write(&multi, format!("{line1}\n{line2}\n{line3}\n\n   \r\n")).unwrap();
+        let anchor_multi = FileCheckpointAnchor::new(&multi);
+        assert_eq!(
+            anchor_multi.latest_checkpoint().unwrap().as_ref(),
+            Some(&cp3)
+        );
+        assert_eq!(
+            FileCheckpointAnchor::read_last_checkpoint_with_chunk_size(&multi, 64)
+                .unwrap()
+                .as_ref(),
+            Some(&cp3)
+        );
+    }
+
+    #[test]
+    fn file_checkpoint_anchor_rejects_regression_and_equivocation_warm_and_cold() {
+        let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let dir = EphemeralDir::create().unwrap();
+        let path = dir.path().join("anchor.jsonl");
+
+        let cp1 = make_signed_checkpoint(&pk, &sk, 1, 0x10, 100);
+        let cp2 = make_signed_checkpoint(&pk, &sk, 2, 0x20, 200);
+        let cp2_equiv = make_signed_checkpoint(&pk, &sk, 2, 0x21, 201);
+        let cp1_regress = make_signed_checkpoint(&pk, &sk, 1, 0x10, 202);
+
+        let anchor = FileCheckpointAnchor::new(&path);
+        anchor.anchor_checkpoint(&cp1).unwrap();
+        anchor.anchor_checkpoint(&cp2).unwrap();
+
+        // Warm checks
+        assert!(matches!(
+            anchor.anchor_checkpoint(&cp1_regress),
+            Err(EvidentialError::AnchorMismatch(_))
+        ));
+        assert!(matches!(
+            anchor.anchor_checkpoint(&cp2_equiv),
+            Err(EvidentialError::AnchorMismatch(_))
+        ));
+        assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp2));
+
+        // Cold-start restart on the same file
+        let restarted = FileCheckpointAnchor::new(&path);
+        assert!(matches!(
+            restarted.anchor_checkpoint(&cp1_regress),
+            Err(EvidentialError::AnchorMismatch(_))
+        ));
+        assert!(matches!(
+            restarted.anchor_checkpoint(&cp2_equiv),
+            Err(EvidentialError::AnchorMismatch(_))
+        ));
+        let cp3 = make_signed_checkpoint(&pk, &sk, 3, 0x30, 300);
+        restarted.anchor_checkpoint(&cp3).unwrap();
+        assert_eq!(restarted.latest_checkpoint().unwrap().as_ref(), Some(&cp3));
+    }
+
+    #[test]
+    fn file_checkpoint_anchor_does_not_scan_historical_lines_on_cold_start_or_append() {
+        let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let dir = EphemeralDir::create().unwrap();
+        let path = dir.path().join("anchor_corrupt_prefix.jsonl");
+
+        let cp5 = make_signed_checkpoint(&pk, &sk, 5, 0x55, 500);
+        let cp6 = make_signed_checkpoint(&pk, &sk, 6, 0x66, 600);
+        let valid_tail = serde_json::to_string(&cp5).unwrap();
+
+        // Prefix contains deliberately unparseable historical lines; an implementation that
+        // scans from line 1 would fail with a serialization error.
+        let padding = "NOT_VALID_JSON_HISTORICAL_LINE\n".repeat(1024);
+        std::fs::write(&path, format!("{padding}{valid_tail}\n")).unwrap();
+
+        let anchor = FileCheckpointAnchor::new(&path);
+        assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp5));
+        anchor.anchor_checkpoint(&cp6).unwrap();
+        assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp6));
+    }
+
+    #[test]
+    fn file_checkpoint_anchor_keeps_cache_consistent_when_write_fails() {
+        let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let dir = EphemeralDir::create().unwrap();
+        let path = dir.path().join("anchor.jsonl");
+
+        let cp1 = make_signed_checkpoint(&pk, &sk, 1, 0x01, 100);
+        let cp2 = make_signed_checkpoint(&pk, &sk, 2, 0x02, 200);
+
+        let anchor = FileCheckpointAnchor::new(&path);
+        anchor.anchor_checkpoint(&cp1).unwrap();
+        assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp1));
+
+        // Replace the file with a directory so OpenOptions::open fails deterministically
+        // even when running as root.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let err = anchor.anchor_checkpoint(&cp2);
+        assert!(matches!(err, Err(EvidentialError::Io(_))));
+        // Cache must still hold cp1, not cp2.
+        assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp1));
+    }
+
+    #[test]
+    fn isolated_daemon_restart_and_offline_verification_succeed() {
+        let dir = EphemeralDir::create().unwrap();
+        let wal_path = dir.path().join("evidential.wal.jsonl");
+        let anchor_path = dir.path().join("anchor.jsonl");
+        let socket_path = dir.path().join("evidential.sock");
+
+        let anchor: Arc<dyn ExternalCheckpointAnchor> =
+            Arc::new(FileCheckpointAnchor::new(&anchor_path));
+        let handle =
+            spawn_isolated_daemon(wal_path.clone(), socket_path.clone(), anchor.clone(), 1)
+                .unwrap();
+        let client = handle.client();
+
+        for i in 0u64..8 {
+            let receipt = client
+                .append(format!("event-{i}").into_bytes(), 1_000 + i)
+                .unwrap();
+            assert_eq!(receipt.tree_size, i + 1);
+            assert_eq!(receipt.mmr_profile, PROFILE_ID);
+            let leaf_digest = decode_32(&receipt.leaf_digest_hex).unwrap();
+            let root = decode_32(&receipt.mmr_root_hex).unwrap();
+            assert!(
+                verify_inclusion_proof_checked(&leaf_digest, &receipt.inclusion_proof, &root,)
+                    .is_ok()
+            );
+        }
+        let anchored_at_8 = anchor.latest_checkpoint().unwrap().unwrap();
+        handle.shutdown();
+
+        // Restart daemon on the same WAL and anchor file
+        let socket_path_2 = dir.path().join("evidential-restarted.sock");
+        let restarted_anchor: Arc<dyn ExternalCheckpointAnchor> =
+            Arc::new(FileCheckpointAnchor::new(&anchor_path));
+        let handle2 =
+            spawn_isolated_daemon(wal_path, socket_path_2, restarted_anchor.clone(), 1).unwrap();
+        let client2 = handle2.client();
+
+        for i in 8u64..12 {
+            let receipt = client2
+                .append(format!("event-{i}").into_bytes(), 1_000 + i)
+                .unwrap();
+            assert_eq!(receipt.tree_size, i + 1);
+        }
+
+        let records = client2.all_records().unwrap();
+        let proof = client2.consistency_proof(8, 12).unwrap();
+        verify_records_against_anchor(&records, &anchored_at_8, Some(&proof)).unwrap();
+        handle2.shutdown();
+    }
+
+    #[test]
+    fn file_checkpoint_anchor_append_scales_sublinearly() {
+        let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let cp = make_signed_checkpoint(&pk, &sk, 1, 0x42, 1_000);
+
+        fn bench_anchor(cp: &SignedCheckpoint, n: usize) -> f64 {
+            let dir = EphemeralDir::create().unwrap();
+            let path = dir.path().join("bench_anchor.jsonl");
+            let anchor = FileCheckpointAnchor::new(&path);
+
+            let start = Instant::now();
+            for _ in 0..n {
+                anchor.anchor_checkpoint(cp).unwrap();
+            }
+            let elapsed_us = start.elapsed().as_micros() as f64;
+            elapsed_us / (n as f64)
+        }
+
+        let us_100 = bench_anchor(&cp, 100);
+        let us_1000 = bench_anchor(&cp, 1_000);
+        let us_4000 = bench_anchor(&cp, 4_000);
+
+        eprintln!(
+            "FileCheckpointAnchor per-append latency: N=100 -> {us_100:.1}us, N=1000 -> {us_1000:.1}us, N=4000 -> {us_4000:.1}us"
+        );
+
+        // Linear scaling from 100 to 4000 would be ~40x; O(1) tail-cached append stays near 1x.
+        assert!(
+            us_4000 <= us_100 * 6.0,
+            "expected O(1) anchor append scaling, got N=100: {us_100:.1}us vs N=4000: {us_4000:.1}us"
+        );
+    }
 
     #[test]
     fn isolated_daemon_emits_verifiable_akg_mmr_v2_inclusion_and_consistency_proofs() {

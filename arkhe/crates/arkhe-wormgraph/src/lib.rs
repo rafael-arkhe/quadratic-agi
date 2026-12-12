@@ -266,4 +266,169 @@ mod tests {
             }
         }
     }
+
+    fn ref_perfect_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+        debug_assert!(leaves.len().is_power_of_two());
+        let mut level: Vec<[u8; 32]> = leaves.iter().map(|l| arkhe_mmr::leaf_hash(l)).collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len() / 2);
+            for pair in level.as_chunks::<2>().0 {
+                next.push(arkhe_mmr::node_hash(&pair[0], &pair[1]));
+            }
+            level = next;
+        }
+        level[0]
+    }
+
+    fn ref_peaks(leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
+        arkhe_mmr::mountain_layout(leaves.len() as u64)
+            .into_iter()
+            .map(|(start, size, _)| {
+                ref_perfect_root(&leaves[start as usize..(start + size) as usize])
+            })
+            .collect()
+    }
+
+    fn ref_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+        let peaks = ref_peaks(leaves);
+        arkhe_mmr::bag_peaks(leaves.len() as u64, &peaks)
+    }
+
+    fn deterministic_leaf(index: usize) -> [u8; 32] {
+        *blake3::hash(&index.to_le_bytes()).as_bytes()
+    }
+
+    #[test]
+    fn post_order_mmr_matches_reference_recomputation_for_sizes_0_to_257() {
+        let mut mmr = Mmr::new();
+        let mut leaves: Vec<[u8; 32]> = Vec::new();
+
+        assert_eq!(mmr.leaf_count(), 0);
+        assert_eq!(mmr.node_count(), 0);
+        assert_eq!(mmr.root(), ref_root(&leaves));
+        assert_eq!(mmr.peaks_at(0).unwrap(), ref_peaks(&leaves));
+        assert_eq!(mmr.root_at(0).unwrap(), ref_root(&leaves));
+
+        for n in 1usize..=257 {
+            let leaf = deterministic_leaf(n - 1);
+            let idx = mmr.append(leaf);
+            assert_eq!(idx, (n - 1) as u64);
+            leaves.push(leaf);
+
+            // Memory bound regression: stored post-order nodes == 2N - popcount(N) < 2N.
+            let expected_nodes = 2 * n - (n.count_ones() as usize);
+            assert_eq!(mmr.node_count(), expected_nodes);
+            assert!(mmr.node_count() < 2 * n);
+
+            let expected_root = ref_root(&leaves);
+            let actual_root = mmr.root();
+            assert_eq!(actual_root, expected_root, "root mismatch at N={n}");
+            assert_eq!(mmr.peaks_at(n as u64).unwrap(), ref_peaks(&leaves));
+            assert_eq!(mmr.root_at(n as u64).unwrap(), expected_root);
+
+            let mut probe_indices = vec![0usize, n - 1, n / 2];
+            if n > 2 {
+                probe_indices.push(1);
+                probe_indices.push(n - 2);
+            }
+            probe_indices.sort_unstable();
+            probe_indices.dedup();
+            for i in probe_indices {
+                let proof = mmr.generate_proof(i).expect("inclusion proof");
+                let (combined_root, combined_proof) =
+                    mmr.root_and_proof(i).expect("root_and_proof");
+                assert_eq!(combined_root, expected_root);
+                assert_eq!(combined_proof, proof);
+                assert!(verify_inclusion_proof_checked(&leaves[i], &proof, &expected_root).is_ok());
+            }
+        }
+
+        let mut prefix_roots = Vec::with_capacity(258);
+        for k in 0usize..=257 {
+            let ref_k_peaks = ref_peaks(&leaves[..k]);
+            let ref_k_root = arkhe_mmr::bag_peaks(k as u64, &ref_k_peaks);
+            assert_eq!(
+                mmr.peaks_at(k as u64).unwrap(),
+                ref_k_peaks,
+                "peaks_at({k})"
+            );
+            assert_eq!(mmr.root_at(k as u64).unwrap(), ref_k_root, "root_at({k})");
+            prefix_roots.push(ref_k_root);
+        }
+
+        for n in 0usize..=33 {
+            let ref_n_mmr = Mmr::from_leaves(&leaves[..n]);
+            for m in 0usize..=n {
+                let proof = mmr
+                    .generate_consistency_proof_between(m as u64, n as u64)
+                    .expect("consistency proof");
+                let ref_proof = ref_n_mmr
+                    .generate_consistency_proof(m)
+                    .expect("ref consistency proof");
+                assert_eq!(proof, ref_proof, "consistency proof mismatch ({m} -> {n})");
+                assert!(verify_consistency_proof_checked(
+                    &prefix_roots[m],
+                    &prefix_roots[n],
+                    &proof,
+                )
+                .is_ok());
+            }
+        }
+
+        let checkpoints = [
+            0usize, 1, 2, 3, 7, 8, 15, 16, 31, 63, 64, 127, 128, 255, 256, 257,
+        ];
+        for &n in &checkpoints {
+            let ref_n_mmr = Mmr::from_leaves(&leaves[..n]);
+            for &m in &checkpoints {
+                if m > n {
+                    continue;
+                }
+                let proof = mmr
+                    .generate_consistency_proof_between(m as u64, n as u64)
+                    .expect("consistency proof");
+                let ref_proof = ref_n_mmr
+                    .generate_consistency_proof(m)
+                    .expect("ref consistency proof");
+                assert_eq!(proof, ref_proof, "consistency proof mismatch ({m} -> {n})");
+                assert!(verify_consistency_proof_checked(
+                    &prefix_roots[m],
+                    &prefix_roots[n],
+                    &proof,
+                )
+                .is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn mmr_append_scales_logarithmically_not_linearly() {
+        use std::time::Instant;
+
+        fn measure_per_append_ns(n: usize) -> f64 {
+            let mut mmr = Mmr::new();
+            let start = Instant::now();
+            for i in 0..n {
+                let leaf = deterministic_leaf(i);
+                mmr.append(leaf);
+                let (root, proof) = mmr.root_and_proof(i).unwrap();
+                std::hint::black_box((root, proof));
+            }
+            let elapsed = start.elapsed().as_nanos() as f64;
+            elapsed / (n as f64)
+        }
+
+        let ns_100 = measure_per_append_ns(100);
+        let ns_1000 = measure_per_append_ns(1_000);
+        let ns_4000 = measure_per_append_ns(4_000);
+
+        eprintln!(
+            "Mmr per-append latency: N=100 -> {ns_100:.0}ns, N=1000 -> {ns_1000:.0}ns, N=4000 -> {ns_4000:.0}ns"
+        );
+
+        assert!(
+            ns_4000 <= ns_100 * 10.0,
+            "expected logarithmic scaling, got N=100: {ns_100:.0}ns vs N=4000: {ns_4000:.0}ns"
+        );
+    }
 }
