@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "index_id": "arkhe-federated-vectors-index-v1",
+  "version": "1.0.0",
+  "generator": "scripts/generate_vector_index.py",
+  "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
+  "legacy_golden_vectors": {
+    "path": "tests/golden_vectors.json",
+    "status": "preserved_unmodified",
+    "sha256": "4a3b62bc353b4e0b27a4916dcc71094e3a257c15f0ec9e19ab302169e9bbaaf8"
+  },
+  "fips204_contexts": [
+    {
+      "id": "default",
+      "source": "arkhe-crypto-pqc/src/signature.rs:L19",
+      "ascii": "",
+      "fips204_context_hex": ""
+    },
+    {
+      "id": "wormgraph-v1",
+      "source": "arkhe-wormgraph/src/types.rs:L16",
+      "ascii": "arkhe-wormgraph-v1",
+      "fips204_context_hex": "61726b68652d776f726d67726170682d7631"
+    },
+    {
+      "id": "evidential-v2",
+      "source": "arkhe-evidence/src/daemon.rs:L33",
+      "ascii": "arkhe-evidential-v2",
+      "fips204_context_hex": "61726b68652d65766964656e7469616c2d7632"
+    }
+  ],
+  "manifests": [
+    {
+      "domain": "afir_mldsa65",
+      "manifest_id": "afir_mldsa65_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/afir_mldsa65_v1.json",
+      "generator": "scripts/generate_afir_vectors.py",
+      "vector_count": 6,
+      "sha256": "87fd01b54b3fb1681fc12a9d957e0d3ed02a67e05629fb9d73cc88e913d9f496"
+    },
+    {
+      "domain": "tee_collateral",
+      "manifest_id": "tee_collateral_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/tee_collateral_v1.json",
+      "generator": "scripts/generate_tee_vectors.py",
+      "vector_count": 5,
+      "sha256": "8e522b31fcd7e03ac6395a5dbd9aff29792691f5a6d03b44394035669e1f0bad"
+    },
+    {
+      "domain": "rfc0002_conformance",
+      "manifest_id": "rfc0002_conformance_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/rfc0002_conformance_v1.json",
+      "generator": "scripts/generate_rfc0002_vectors.py",
+      "vector_count": 5,
+      "sha256": "55b85f583793ba8e073465057d3d881b4e2ff643b2db2c9758a4c4fd336ada27"
+    }
+  ]
+}
