@@ -5,6 +5,8 @@ on:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
       - "tools/cross_verification/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
+      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   push:
@@ -12,20 +14,32 @@ on:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
       - "tools/cross_verification/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
+      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
+
+permissions:
+  contents: read
+
 jobs:
   cross:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with: { python-version: "3.11" }
-      - name: Install uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Setup Rust CI (toolchain + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          toolchain: stable
+          enable-sccache: "true"
+      - name: Setup Python CI (with uv cache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          python-version: "3.11"
+          use-uv: "true"
+          cache-dependency-path: uv.lock
       - run: uv run --frozen pytest tools/cross_verification/tests/ -v
