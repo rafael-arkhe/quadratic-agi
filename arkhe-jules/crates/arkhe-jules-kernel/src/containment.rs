@@ -15,6 +15,7 @@ use thiserror::Error;
 pub enum JournalStatus {
     New,
     Pending,
+    AwaitingReview,
     Completed,
     Failed,
     ManualReconciliationRequired,
@@ -50,7 +51,9 @@ fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> Jour
         Ok(Some(entry)) if entry.conflicted => JournalLookup::Conflict,
         Ok(Some(entry)) => {
             let status = match entry.status {
-                JournalEntryStatus::Pending => JournalStatus::New,
+                JournalEntryStatus::Admitted => JournalStatus::New,
+                JournalEntryStatus::InFlight => JournalStatus::Pending,
+                JournalEntryStatus::AwaitingReview => JournalStatus::AwaitingReview,
                 JournalEntryStatus::Completed => JournalStatus::Completed,
                 JournalEntryStatus::Failed => JournalStatus::Failed,
                 JournalEntryStatus::ManualReconciliationRequired => {
@@ -159,6 +162,10 @@ pub enum ContainmentRejection {
     JournalParametersMismatch,
     #[error("journal entry is already in flight")]
     JournalInFlight,
+    #[error("journal entry is not in flight for post-execution verification")]
+    JournalNotInFlight,
+    #[error("journal entry is awaiting human review")]
+    JournalAwaitingReview,
     #[error("journal entry is already completed")]
     JournalAlreadyCompleted,
     #[error("journal entry has a prior failure")]
@@ -253,7 +260,7 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        if let Err(rejection) = self.verify_journal(intent) {
+        if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
             return GateDecision::Reject(rejection);
         }
 
@@ -287,7 +294,7 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::InvalidDispatchPermit);
         }
 
-        if let Err(rejection) = self.verify_journal(intent) {
+        if let Err(rejection) = self.verify_journal(intent, GatePhase::PostExecution) {
             return GateDecision::Reject(rejection);
         }
 
@@ -305,7 +312,11 @@ impl ContainmentGate {
         }
     }
 
-    fn verify_journal(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection> {
+    fn verify_journal(
+        &self,
+        intent: &WorkIntent,
+        phase: GatePhase,
+    ) -> Result<(), ContainmentRejection> {
         let op_id = intent.operation_id();
         match self.journal.lookup(&op_id) {
             JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
@@ -316,17 +327,30 @@ impl ContainmentGate {
                 parameters_digest,
                 status,
             } => {
-                match status {
-                    JournalStatus::New => {}
-                    JournalStatus::Pending => return Err(ContainmentRejection::JournalInFlight),
-                    JournalStatus::Completed => {
+                match (phase, status) {
+                    (GatePhase::PreDispatch, JournalStatus::New) => {}
+                    (GatePhase::PreDispatch, JournalStatus::Pending) => {
+                        return Err(ContainmentRejection::JournalInFlight)
+                    }
+                    (GatePhase::PostExecution, JournalStatus::Pending) => {}
+                    (GatePhase::PostExecution, JournalStatus::New) => {
+                        return Err(ContainmentRejection::JournalNotInFlight)
+                    }
+                    (_, JournalStatus::AwaitingReview) => {
+                        return Err(ContainmentRejection::JournalAwaitingReview)
+                    }
+                    (_, JournalStatus::Completed) => {
                         return Err(ContainmentRejection::JournalAlreadyCompleted)
                     }
-                    JournalStatus::Failed => return Err(ContainmentRejection::JournalPriorFailure),
-                    JournalStatus::ManualReconciliationRequired => {
+                    (_, JournalStatus::Failed) => {
+                        return Err(ContainmentRejection::JournalPriorFailure)
+                    }
+                    (_, JournalStatus::ManualReconciliationRequired) => {
                         return Err(ContainmentRejection::JournalManualReconciliationRequired)
                     }
-                    JournalStatus::Conflict => return Err(ContainmentRejection::JournalConflict),
+                    (_, JournalStatus::Conflict) => {
+                        return Err(ContainmentRejection::JournalConflict)
+                    }
                 }
                 if operation_id != op_id {
                     return Err(ContainmentRejection::JournalOperationIdMismatch);

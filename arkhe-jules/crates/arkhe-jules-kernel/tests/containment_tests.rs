@@ -233,10 +233,14 @@ impl Fixture {
 
     fn issue_permit(&self, gate: &ContainmentGate) -> DispatchPermit {
         self.insert_valid_approval();
-        match gate.authorize_dispatch(&self.intent) {
+        let permit = match gate.authorize_dispatch(&self.intent) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit, got {other:?}"),
-        }
+        };
+        self.journal
+            .mark_in_flight(self.intent.operation_id())
+            .expect("transition admitted entry to InFlight after permit");
+        permit
     }
 }
 
@@ -1046,6 +1050,10 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
             ContainmentRejection::JournalInFlight,
         ),
         (
+            JournalStatus::AwaitingReview,
+            ContainmentRejection::JournalAwaitingReview,
+        ),
+        (
             JournalStatus::Completed,
             ContainmentRejection::JournalAlreadyCompleted,
         ),
@@ -1234,4 +1242,104 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
         gate.authorize_dispatch_with_safety_plane(&fx.intent, &veto),
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     );
+}
+
+#[test]
+fn authorize_dispatch_rejects_real_in_flight_entry_and_verify_requires_in_flight() {
+    // 1. InMemoryJournal
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+    let gate = fx.standard_gate();
+
+    let permit = match gate.authorize_dispatch(&fx.intent) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected Permit for Admitted entry, got {other:?}"),
+    };
+
+    let wer = fx.make_signed_wer();
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+    // Before transitioning to InFlight, verify_execution must reject with JournalNotInFlight.
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Reject(ContainmentRejection::JournalNotInFlight)
+    );
+
+    // Transition to InFlight: authorize_dispatch must now reject with JournalInFlight.
+    fx.journal.mark_in_flight(fx.intent.operation_id()).unwrap();
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalInFlight)
+    );
+
+    // verify_execution now succeeds for the matching InFlight entry.
+    assert!(matches!(
+        gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Allow { .. }
+    ));
+
+    // 2. FileJournal
+    let path = std::env::temp_dir().join(format!(
+        "arkhe-jules-kernel-inflight-test-{}.json",
+        std::process::id()
+    ));
+    let lock_path = {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        std::path::PathBuf::from(os)
+    };
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&lock_path);
+
+    let file_journal = Arc::new(FileJournal::open(&path).unwrap());
+    file_journal
+        .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
+        .unwrap();
+
+    let file_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        evidence: fx.store.clone(),
+        journal: file_journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    let file_permit = match file_gate.authorize_dispatch(&fx.intent) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected Permit, got {other:?}"),
+    };
+    assert_eq!(
+        file_gate.verify_execution(&fx.intent, &file_permit, Some(&wer)),
+        GateDecision::Reject(ContainmentRejection::JournalNotInFlight)
+    );
+
+    file_journal
+        .mark_in_flight(fx.intent.operation_id())
+        .unwrap();
+    assert_eq!(
+        file_gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalInFlight)
+    );
+    assert!(matches!(
+        file_gate.verify_execution(&fx.intent, &file_permit, Some(&wer)),
+        GateDecision::Allow { .. }
+    ));
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&lock_path);
 }
