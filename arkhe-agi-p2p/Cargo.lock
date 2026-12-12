@@ -1448,6 +1448,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-hyperspace-sdk",
+ "arkhe-openclaw",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
