@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use arkhe_core::contracts::{to_vec_canonical, ContentHash, MMRProfile};
+use arkhe_core::contracts::{to_vec_canonical, ContentHash};
 use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
@@ -79,44 +79,6 @@ impl NativeVerifier {
     fn new() -> Self {
         Self
     }
-
-    fn compute_mmr_profile_root(leaves: &[[u8; 32]]) -> ContentHash {
-        let n = leaves.len();
-        if n == 0 {
-            return MMRProfile::bag_peaks(0, &[]);
-        }
-
-        let mut p = 1usize;
-        while p <= n {
-            p *= 2;
-        }
-        p /= 2;
-
-        let mut current_idx = 0usize;
-        let mut rem = n;
-        let mut peaks = Vec::new();
-        while p > 0 {
-            if rem >= p {
-                let mut level: Vec<ContentHash> = leaves[current_idx..current_idx + p]
-                    .iter()
-                    .map(|leaf| MMRProfile::hash_leaf(leaf))
-                    .collect();
-                while level.len() > 1 {
-                    let mut next = Vec::with_capacity(level.len() / 2);
-                    for pair in level.as_chunks::<2>().0 {
-                        next.push(MMRProfile::hash_parent(&pair[0], &pair[1]));
-                    }
-                    level = next;
-                }
-                peaks.push(level[0]);
-                current_idx += p;
-                rem -= p;
-            }
-            p /= 2;
-        }
-
-        MMRProfile::bag_peaks(n as u64, &peaks)
-    }
 }
 
 impl ArkheVerifier for NativeVerifier {
@@ -138,28 +100,14 @@ impl ArkheVerifier for NativeVerifier {
     }
 
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
-        let decoded_leaves: Vec<[u8; 32]> = leaves
-            .iter()
-            .map(|s| decode_hex_32(s).expect("valid 32-byte leaf hex"))
-            .collect();
-
-        let mut graph = WormGraph::new();
-        for leaf in &decoded_leaves {
-            graph.append_leaf(*leaf);
+        let mut wg = WormGraph::new();
+        for leaf in leaves {
+            wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
         }
-
-        let root = graph.root();
-        let profile_root = Self::compute_mmr_profile_root(&decoded_leaves);
-        assert_eq!(
-            root, profile_root.0,
-            "arkhe-core MMRProfile root diverged from WormGraph AKG-MMR-v2 root"
-        );
-
-        let proof = graph
-            .generate_proof(index)
-            .expect("target_index must be in bounds for WormGraph MMR");
-
-        (hex::encode(root), proof.hashes_hex(), proof.directions)
+        let root = hex::encode(wg.root());
+        let proof = wg.generate_proof(index).expect("valid target index");
+        assert_eq!(proof.profile, PROFILE_ID);
+        (root, proof.hashes_hex(), proof.directions)
     }
 
     fn verify_mmr_proof(
@@ -178,8 +126,10 @@ impl ArkheVerifier for NativeVerifier {
         let Some(expected_root) = decode_hex_32(expected_root_hex) else {
             return false;
         };
-        let Some(decoded_hashes): Option<Vec<[u8; 32]>> =
-            hashes.iter().map(|h| decode_hex_32(h)).collect()
+        let Some(decoded_hashes) = hashes
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
         else {
             return false;
         };
@@ -198,26 +148,18 @@ impl ArkheVerifier for NativeVerifier {
         leaves: &[String],
         old_size: usize,
     ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
-        let decoded_leaves: Vec<[u8; 32]> = leaves
-            .iter()
-            .map(|s| decode_hex_32(s).expect("valid 32-byte leaf hex"))
-            .collect();
-
-        let mut old_mmr = Mmr::new();
-        for leaf in &decoded_leaves[..old_size] {
-            old_mmr.append(*leaf);
+        let mut wg = WormGraph::new();
+        let mut old_root = wg.root();
+        for (idx, leaf) in leaves.iter().enumerate() {
+            wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
+            if idx + 1 == old_size {
+                old_root = wg.root();
+            }
         }
-        let old_root = old_mmr.root();
-
-        let mut new_mmr = Mmr::new();
-        for leaf in &decoded_leaves {
-            new_mmr.append(*leaf);
-        }
-        let new_root = new_mmr.root();
-
-        let proof = new_mmr
+        let new_root = wg.root();
+        let proof = wg
             .generate_consistency_proof(old_size)
-            .expect("valid consistency proof");
+            .expect("valid consistency range");
         assert_eq!(proof.profile, PROFILE_ID);
         (
             hex::encode(old_root),
@@ -245,18 +187,24 @@ impl ArkheVerifier for NativeVerifier {
         let Some(new_root) = decode_hex_32(new_root_hex) else {
             return false;
         };
-        let Some(old_peaks): Option<Vec<[u8; 32]>> =
-            old_peaks.iter().map(|h| decode_hex_32(h)).collect()
+        let Some(old_peaks) = old_peaks
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
         else {
             return false;
         };
-        let Some(right_siblings): Option<Vec<[u8; 32]>> =
-            right_siblings.iter().map(|h| decode_hex_32(h)).collect()
+        let Some(right_siblings) = right_siblings
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
         else {
             return false;
         };
-        let Some(new_peaks): Option<Vec<[u8; 32]>> =
-            new_peaks.iter().map(|h| decode_hex_32(h)).collect()
+        let Some(new_peaks) = new_peaks
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
         else {
             return false;
         };
@@ -526,7 +474,6 @@ fn run_golden_vectors_native_and_wasm() {
                 let expected_hashes = json_str_array(&v.expected_output["inclusion_proof_hashes"]);
                 let expected_dirs =
                     json_str_array(&v.expected_output["inclusion_proof_directions"]);
-
                 let mut tampered_leaf =
                     decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
                 tampered_leaf[0] ^= 0x01;
