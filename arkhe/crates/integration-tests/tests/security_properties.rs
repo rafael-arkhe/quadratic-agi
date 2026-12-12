@@ -491,7 +491,8 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     );
 
     let executed = Arc::new(AtomicUsize::new(0));
-    let executor = Executor::new(CountingEffect(Arc::clone(&executed)));
+    let executor = Executor::new(CountingEffect(Arc::clone(&executed)))
+        .with_governance_hook(|a| matches!(a.operation, Operation::ModelUpdate(_)));
 
     // --- INV-ARKHE-01: Deterministic Kernel Authority ---
     let mut bad_origin = make_write_payload(worker_pk, &worker_sk, b"inv01-neg");
@@ -749,6 +750,63 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     assert!(kernel
         .authorize(&Action::new(Operation::Replicate(make_replicate_payload())))
         .is_err());
+}
+
+#[test]
+fn executor_blocks_model_update_without_governance_approval_hook() {
+    struct CountingEffect(Arc<AtomicUsize>);
+    impl Effect for CountingEffect {
+        fn apply(&self, _: &Action) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let gov_sk1 = SigningKey::generate(&mut OsRng);
+    let gov_sk2 = SigningKey::generate(&mut OsRng);
+    let gate = full_constitutional_gate(
+        TrustStore::new(),
+        vec![gov_sk1.verifying_key(), gov_sk2.verifying_key()],
+        10,
+        "linux-x86_64",
+    );
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::new(gate, limits, full_capabilities());
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let action_denied = Action::new(Operation::ModelUpdate(make_rsi_package(
+        b"hook-denied-weights",
+        true,
+        &[&gov_sk1, &gov_sk2],
+        10,
+    )));
+    let auth_denied = kernel
+        .authorize(&action_denied)
+        .expect("constitutional gate authorizes valid ModelUpdate");
+    let exec_no_hook = Executor::new(CountingEffect(Arc::clone(&counter)));
+    assert!(exec_no_hook
+        .run(auth_denied, &Capability("model.update".into()))
+        .is_err());
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    let action_approved = Action::new(Operation::ModelUpdate(make_rsi_package(
+        b"hook-approved-weights",
+        true,
+        &[&gov_sk1, &gov_sk2],
+        10,
+    )));
+    let auth_approved = kernel
+        .authorize(&action_approved)
+        .expect("constitutional gate authorizes valid ModelUpdate");
+    let exec_with_hook = Executor::new(CountingEffect(Arc::clone(&counter)))
+        .with_governance_hook(|action| matches!(action.operation, Operation::ModelUpdate(_)));
+    assert!(exec_with_hook
+        .run(auth_approved, &Capability("model.update".into()))
+        .is_ok());
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1021,7 +1079,7 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::new(),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(2))]),
         },
         Arc::new(FailClosedErrorClient::new("daemon down")),
     );

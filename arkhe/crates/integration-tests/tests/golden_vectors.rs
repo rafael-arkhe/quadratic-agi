@@ -666,10 +666,10 @@ fn run_golden_vectors_native_and_wasm() {
 fn c2pa_rejects_non_array_claim_generator_info() {
     let native = NativeVerifier::new();
     let legacy_claim = serde_json::json!({
-        "claim_generator_info": "Arkhe/1.0",
-        "instanceID": "urn:uuid:dummy",
-        "signature": "sig_dummy",
-        "alg": "sha256"
+        "claim_generator_info": "arkhe-signer/1.0",
+        "instanceID": "xmp:iid:legacy-001",
+        "signature": "c2pa.signature",
+        "alg": "es256"
     });
     assert_eq!(
         native.canonicalize_c2pa(&legacy_claim),
@@ -701,7 +701,7 @@ fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
         }
     }
 
-    let mut graph = WormGraph::new();
+    let mut graph = arkhe_wormgraph::WormGraph::new();
     for leaf in &full_leaves {
         graph.append_leaf(*leaf);
     }
