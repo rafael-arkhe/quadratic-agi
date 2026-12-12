@@ -76,3 +76,9 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
+
+      - name: Build @arkhe/mcp-server
+        run: pnpm --filter @arkhe/mcp-server build
+
+      - name: Test @arkhe/mcp-server
+        run: pnpm --filter @arkhe/mcp-server test

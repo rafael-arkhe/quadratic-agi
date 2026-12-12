@@ -17,7 +17,10 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
 
-use crate::mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
+use crate::mmr::{
+    record_leaf_digest, verify_consistency_proof_checked, Blake3Mmr, InclusionProof,
+    MmrConsistencyProof, BLAKE3_LEN, PROFILE_ID,
+};
 
 pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
 const RECORD_HASH_DOMAIN: &[u8] = b"arkhe-evidence/record-hash/v1";
@@ -193,8 +196,10 @@ impl SignedCheckpoint {
 pub struct EvidentialReceipt {
     pub record: EvidentialRecord,
     pub tree_size: u64,
+    pub mmr_profile: String,
     pub mmr_root_hex: String,
-    pub inclusion_proof_hex: String,
+    pub leaf_digest_hex: String,
+    pub inclusion_proof: InclusionProof,
     pub checkpoint: SignedCheckpoint,
 }
 
@@ -449,14 +454,15 @@ impl IsolatedEvidentialDaemon {
                     return RpcResponse::Err(format!("wal write failed: {e}"));
                 }
 
-                state.mmr.push(&record.mmr_leaf_bytes());
+                let leaf_digest = record_leaf_digest(&record.mmr_leaf_bytes());
+                state.mmr.push_leaf(leaf_digest);
                 state.records.push(record.clone());
 
                 let tree_size = state.mmr.len();
                 let mmr_root = state.mmr.root();
                 let inclusion_proof = match state.mmr.inclusion_proof(index) {
-                    Some(p) => p,
-                    None => return RpcResponse::Err("inclusion proof error".to_string()),
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::Err(format!("inclusion proof error: {e}")),
                 };
 
                 let msg =
@@ -485,13 +491,15 @@ impl IsolatedEvidentialDaemon {
                     }
                 }
 
-                RpcResponse::Receipt(EvidentialReceipt {
+                RpcResponse::Receipt(Box::new(EvidentialReceipt {
                     record,
                     tree_size,
+                    mmr_profile: PROFILE_ID.to_string(),
                     mmr_root_hex: hex::encode(mmr_root),
-                    inclusion_proof_hex: hex::encode(inclusion_proof),
+                    leaf_digest_hex: hex::encode(leaf_digest),
+                    inclusion_proof,
                     checkpoint,
-                })
+                }))
             }
             RpcRequest::Len => RpcResponse::Len(self.state.lock().unwrap().records.len()),
             RpcRequest::AllRecords => {
@@ -506,9 +514,9 @@ impl IsolatedEvidentialDaemon {
             } => {
                 let state = self.state.lock().unwrap();
                 match state.mmr.consistency_proof(first_size, second_size) {
-                    Some(p) => RpcResponse::ConsistencyProof(p),
-                    None => RpcResponse::Err(format!(
-                        "cannot prove consistency {first_size} -> {second_size}"
+                    Ok(p) => RpcResponse::ConsistencyProof(p),
+                    Err(e) => RpcResponse::Err(format!(
+                        "cannot prove consistency {first_size} -> {second_size}: {e}"
                     )),
                 }
             }
@@ -538,7 +546,7 @@ enum RpcRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum RpcResponse {
-    Receipt(EvidentialReceipt),
+    Receipt(Box<EvidentialReceipt>),
     Len(usize),
     Records(Vec<EvidentialRecord>),
     Checkpoint(Option<SignedCheckpoint>),
@@ -597,7 +605,7 @@ impl EvidentialLogClient for UnixEvidentialClient {
         timestamp: u64,
     ) -> Result<EvidentialReceipt, EvidentialError> {
         match self.rpc(RpcRequest::Append { payload, timestamp })? {
-            RpcResponse::Receipt(r) => Ok(r),
+            RpcResponse::Receipt(r) => Ok(*r),
             RpcResponse::Err(e) => Err(EvidentialError::Rejected(e)),
             _ => Err(EvidentialError::Rejected("unexpected response".to_string())),
         }
@@ -837,18 +845,16 @@ pub fn verify_records_against_anchor(
     }
 
     if let Some(proof) = consistency_proof {
-        let current_root = mmr.root();
-        if !verify_mmr_consistency(
-            anchored.tree_size,
-            current_size,
-            &anchored_root,
-            &current_root,
-            proof,
-        ) {
-            return Err(EvidentialError::AnchorMismatch(
-                "MMR consistency proof failed".to_string(),
-            ));
+        if proof.old_size != anchored.tree_size || proof.new_size != current_size {
+            return Err(EvidentialError::AnchorMismatch(format!(
+                "MMR consistency proof range mismatch: expected {} -> {}, got {} -> {}",
+                anchored.tree_size, current_size, proof.old_size, proof.new_size
+            )));
         }
+        let current_root = mmr.root();
+        verify_consistency_proof_checked(&anchored_root, &current_root, proof).map_err(|e| {
+            EvidentialError::AnchorMismatch(format!("MMR consistency proof failed: {e}"))
+        })?;
     }
 
     Ok(())
