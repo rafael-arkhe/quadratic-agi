@@ -149,8 +149,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     discover_parser.add_argument(
         "--fail-on-empty",
+        "--require-packages",
+        dest="fail_on_empty",
         action="store_true",
-        help="Exit with code 1 when zero Debian packages (packages/*/debian/control) are discovered",
+        help="Fail closed (exit 1) when zero Debian packages (packages/*/debian/control) are discovered",
     )
     check_parser = subparsers.add_parser(
         "check-failure",
@@ -168,8 +170,8 @@ def main(argv: list[str] | None = None) -> int:
         discovered = discover_debian_packages(args.packages_dir)
         if not discovered and args.fail_on_empty:
             print(
-                f"ERROR: No Debian packages (packages/*/debian/control) discovered under "
-                f"'{args.packages_dir}'. Failing closed.",
+                f"ERROR: no Debian packages ({args.packages_dir}/*/debian/control) "
+                f"discovered. Failing closed.",
                 file=sys.stderr,
             )
             return 1

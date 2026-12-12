@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run ArkheOS CI contract tests inside pinned toolchain
         run: |
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Derive SOURCE_DATE_EPOCH from git
         id: epoch
@@ -76,7 +76,7 @@ jobs:
             --output /tmp/arkhe-os.oci
 
       - name: Upload OCI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-os-oci
           path: /tmp/arkhe-os.oci
@@ -88,7 +88,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Mutate environment (timezone, hostname, user)
         run: |
@@ -115,7 +115,7 @@ jobs:
             --output /tmp/arkhe-os-b.oci
 
       - name: Upload OCI artifact B
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-os-oci-b
           path: /tmp/arkhe-os-b.oci
@@ -128,11 +128,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: arkhe-os-oci
           path: /tmp/a
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: arkhe-os-oci-b
           path: /tmp/b
@@ -159,7 +159,7 @@ jobs:
 
       - name: Upload diffoscope report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: diffoscope-report
           path: diffoscope-report.html
@@ -172,7 +172,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: arkhe-os-oci
           path: /tmp/oci
@@ -216,7 +216,7 @@ jobs:
 
       - name: Upload boot log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: boot-log
           path: /tmp/boot.log
@@ -229,7 +229,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Validate allowlist, discover Debian packages (fail-closed) and run reprotest
         run: |
@@ -244,7 +244,8 @@ jobs:
               mkdir -p diffoscope-reports
               FAILED=0
 
-              for pkg in $PACKAGES; do
+              while IFS= read -r pkg; do
+                [ -n "$pkg" ] || continue
                 echo "==> Running reprotest for package: $pkg"
                 STORE_DIR="/tmp/reprotest-store/$pkg"
                 rm -rf "$STORE_DIR"
@@ -272,7 +273,7 @@ jobs:
                     FAILED=1
                   fi
                 fi
-              done
+              done <<< "$PACKAGES"
 
               if [ "$FAILED" -ne 0 ]; then
                 echo "::error::One or more packages failed reprotest without an active allowlist entry."
@@ -282,7 +283,7 @@ jobs:
 
       - name: Upload diffoscope reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: reprotest-diffoscope-reports
           path: diffoscope-reports/*.html

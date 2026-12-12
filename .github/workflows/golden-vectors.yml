@@ -4,7 +4,13 @@ on:
   push:
     paths:
       - "tests/golden_vectors.json"
+      - "tests/vectors/**"
+      - "spec/fips-204-contexts-v1.md"
       - "scripts/generate_vectors.py"
+      - "scripts/generate_afir_vectors.py"
+      - "scripts/generate_tee_vectors.py"
+      - "scripts/generate_rfc0002_vectors.py"
+      - "scripts/generate_vector_index.py"
       - "arkhe/**"
       - "crates/arkhe-mmr/**"
       - "pyproject.toml"
@@ -13,7 +19,13 @@ on:
   pull_request:
     paths:
       - "tests/golden_vectors.json"
+      - "tests/vectors/**"
+      - "spec/fips-204-contexts-v1.md"
       - "scripts/generate_vectors.py"
+      - "scripts/generate_afir_vectors.py"
+      - "scripts/generate_tee_vectors.py"
+      - "scripts/generate_rfc0002_vectors.py"
+      - "scripts/generate_vector_index.py"
       - "arkhe/**"
       - "crates/arkhe-mmr/**"
       - "pyproject.toml"
@@ -35,12 +47,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
@@ -63,6 +75,28 @@ jobs:
 
     steps:
       - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: arkhe
+
+      - name: Run golden vector test harness
+        run: cargo test -p integration-tests --test golden_vectors
+
+  check-federated-vectors:
+    name: Check Federated Domain Vectors & Conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -75,5 +109,18 @@ jobs:
         with:
           workspaces: arkhe
 
-      - name: Run golden vector test harness
-        run: cargo test -p integration-tests --test golden_vectors
+      - name: Verify AFiR ML-DSA-65 vectors match generator
+        run: python3 scripts/generate_afir_vectors.py --check
+
+      - name: Verify TEE collateral vectors match generator
+        run: python3 scripts/generate_tee_vectors.py --check
+
+      - name: Verify RFC-0002 conformance vectors match generator
+        run: python3 scripts/generate_rfc0002_vectors.py --check
+
+      - name: Verify federated vector index matches manifests
+        run: python3 scripts/generate_vector_index.py --check
+
+      - name: Run Rust federated vector conformance tests
+        working-directory: arkhe
+        run: cargo test -p arkhe-crypto --test federated_vectors

@@ -91,6 +91,35 @@ class TestReprotestAllowlist:
         assert res.returncode == 0, res.stderr
         assert res.stdout.splitlines() == ["a-pkg", "b-pkg"]
 
+    def test_discover_require_packages_fails_closed_when_empty(
+        self, tmp_path: Path
+    ) -> None:
+        empty_dir = tmp_path / "packages"
+        empty_dir.mkdir()
+        (empty_dir / "python-only").mkdir()
+
+        res = _run_allowlist(
+            "--packages-dir", str(empty_dir), "discover", "--require-packages"
+        )
+        assert res.returncode != 0
+        assert "no Debian packages" in res.stderr
+
+        repo_res = _run_allowlist("discover", "--require-packages")
+        assert repo_res.returncode != 0
+        assert "no Debian packages" in repo_res.stderr
+
+    def test_discover_require_packages_succeeds_when_packages_exist(
+        self, tmp_path: Path
+    ) -> None:
+        packages_dir = tmp_path / "packages"
+        _make_deb_package(packages_dir, "arkhe-demo")
+
+        res = _run_allowlist(
+            "--packages-dir", str(packages_dir), "discover", "--require-packages"
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.splitlines() == ["arkhe-demo"]
+
     def test_validate_and_gate_active_entry(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
         _make_deb_package(packages_dir, "arkhe-demo")
@@ -353,6 +382,10 @@ class TestPipelineContracts:
                 assert "$(" not in line, f"Unexpanded command substitution in COPY: {line}"
         assert 'org.opencontainers.image.revision="${GIT_REVISION}"' in content
         assert 'org.opencontainers.image.created="${IMAGE_CREATED}"' in content
+        assert re.search(
+            r"\bdracut\b[^\n]*--reproducible",
+            content,
+        ), "dracut invocation in Containerfile must include --reproducible"
 
     def test_workflow_contracts(self) -> None:
         content = WORKFLOW_FILE.read_text(encoding="utf-8")
@@ -367,7 +400,34 @@ class TestPipelineContracts:
         assert "-- null" in content
         assert "tools/check-reprotest-allowlist.py validate" in content
         assert "tools/check-reprotest-allowlist.py discover" in content
+        assert "tools/check-reprotest-allowlist.py discover --fail-on-empty" in content
         assert "tools/check-reprotest-allowlist.py check-failure" in content
+
+        # Active branch trigger and unrestricted pull_request trigger
+        assert "create-quadratic-agi-repo-10910192364603196741" in content
+        assert re.search(
+            r"^\s+pull_request:\s*$",
+            content,
+            re.MULTILINE,
+        ), "pull_request trigger must not be restricted exclusively to main"
+
+        # Dedicated contract test job running inside pinned toolchain
+        assert re.search(r"^  ci-tools-tests:\s*$", content, re.MULTILINE)
+        assert "tests/test_arkheos_ci_tools.py -v" in content
+
+        # Fail-closed reprotest discovery gate (no silent exit 0 bypass)
+        assert re.search(r"^  reprotest:\s*$", content, re.MULTILINE)
+        assert "skipping reprotest." not in content
+
+        # All external GitHub Actions in ArkheOS workflows must be SHA-pinned
+        for wf in (WORKFLOW_FILE, TOOLCHAIN_WORKFLOW_FILE):
+            wf_text = wf.read_text(encoding="utf-8")
+            uses_refs = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, re.MULTILINE)
+            assert uses_refs, f"Expected at least one uses: entry in {wf.name}"
+            for ref in uses_refs:
+                assert re.match(r"^[^@]+@[0-9a-f]{40}$", ref), (
+                    f"Action reference in {wf.name} must be pinned to a 40-char SHA: {ref}"
+                )
 
     def test_allowlist_has_no_nonexistent_packages(self) -> None:
         content = ALLOWLIST_FILE.read_text(encoding="utf-8")

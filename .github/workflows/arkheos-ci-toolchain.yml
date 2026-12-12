@@ -26,15 +26,58 @@ env:
   TOOLCHAIN_IMAGE_REPO: "ghcr.io/arkhe-os/arkhe-ci-toolchain"
 
 jobs:
-  build-and-publish-toolchain:
+  build-toolchain:
+    name: Build and Smoke-Test Hermetic CI Toolchain Image
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Derive deterministic build metadata from git
+        id: epoch
+        run: |
+          EPOCH=$(git log -1 --format=%ct)
+          CREATED=$(date -u -d "@$EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+          echo "epoch=$EPOCH" >> "$GITHUB_OUTPUT"
+          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
+
+      - name: Build hermetic CI toolchain image
+        run: |
+          podman build \
+            --timestamp "${{ steps.epoch.outputs.epoch }}" \
+            --build-arg SOURCE_DATE_EPOCH="${{ steps.epoch.outputs.epoch }}" \
+            --build-arg DEBIAN_SNAPSHOT="${{ env.DEBIAN_SNAPSHOT }}" \
+            --build-arg GIT_REVISION="${{ github.sha }}" \
+            --build-arg IMAGE_CREATED="${{ steps.epoch.outputs.created }}" \
+            --tag "${{ env.TOOLCHAIN_IMAGE_REPO }}:snapshot-${{ env.DEBIAN_SNAPSHOT }}" \
+            --tag "${{ env.TOOLCHAIN_IMAGE_REPO }}:sha-${{ github.sha }}" \
+            --file Containerfile.ci-toolchain \
+            .
+
+      - name: Smoke-test toolchain binaries inside built image
+        run: |
+          podman run --rm "${{ env.TOOLCHAIN_IMAGE_REPO }}:sha-${{ github.sha }}" bash -euo pipefail -c '
+            diffoscope --version
+            reprotest --version
+            dpkg-buildpackage --version | head -n 1
+            qemu-system-x86_64 --version | head -n 1
+            qemu-img --version | head -n 1
+            test -f /usr/share/OVMF/OVMF_CODE.fd
+            pytest --version
+            bootc --version
+          '
+
+  publish-toolchain:
     name: Build and Publish Hermetic CI Toolchain Image
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Derive deterministic build metadata from git
         id: epoch
@@ -71,14 +114,12 @@ jobs:
           '
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Push toolchain image and capture immutable digest
-        if: github.event_name != 'pull_request'
         id: push
         run: |
           podman push \
