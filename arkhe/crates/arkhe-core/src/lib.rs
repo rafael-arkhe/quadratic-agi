@@ -47,6 +47,14 @@ use std::sync::Arc;
 
 use arkhe_wormgraph::{current_unix_timestamp, EvidentialLogClient, UnixEvidentialClient};
 
+/// **Legado fora do caminho canônico da AGI.**
+///
+/// O binário canônico de produção da AGI (conectando Cognição, Verificação Formal Lean 4,
+/// Contenção fail-closed, Proveniência `PgWormGraph` e Execução `LiveDispatchPipeline`)
+/// está consolidado em `arkhe-chain/orchestration/arkhe-runtime`.
+#[deprecated(
+    note = "Legado fora do caminho canônico; utilize arkhe-chain/orchestration/arkhe-runtime como runtime canônico da AGI."
+)]
 pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     gate: FailClosedGate,
     limits: AutonomyLimits<P>,
@@ -54,6 +62,7 @@ pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     evidential_client: Arc<dyn EvidentialLogClient>,
 }
 
+#[allow(deprecated)]
 impl<P: Policy> ArkheKernel<P> {
     pub fn new(
         gate: FailClosedGate,
