@@ -1,15 +1,22 @@
 import hmac
+from typing import Sequence
+import warnings
 
-from .contract import Attestation, GateDecision
+from .contract import (
+    Attestation,
+    GateDecision,
+    SUPPORTED_SIGNATURE_ALGORITHMS,
+    SignedAttestation,
+)
 
 
 def _is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def evaluate(att: Attestation) -> GateDecision:
+def _evaluate_structural(att: Attestation) -> GateDecision:
     """
-    Regras fail-closed, idênticas para qualquer domínio.
+    Regras estruturais fail-closed, idênticas para qualquer domínio.
 
       1. contagens inteiras estritas (sem bool) e não negativas
       2. item_count > 0 e falsifier_count >= item_count
@@ -21,6 +28,9 @@ def evaluate(att: Attestation) -> GateDecision:
       8. name, artifact_hash e tree_commit não vazios após strip()
       9. record_hash não vazio e igual a compute_record_hash()
     """
+    if not isinstance(att, Attestation):
+        return GateDecision(False, "objeto de atestação inválido")
+
     count_fields = (
         ("item_count", att.item_count),
         ("falsifier_count", att.falsifier_count),
@@ -68,7 +78,7 @@ def evaluate(att: Attestation) -> GateDecision:
     if not isinstance(att.name, str) or not att.name.strip():
         return GateDecision(False, "name vazio")
     if not isinstance(att.artifact_hash, str) or not att.artifact_hash.strip():
-        return GateDecision(False, "hash do artefacto vazio")
+        return GateDecision(False, "hash do artefato vazio")
     if not isinstance(att.tree_commit, str) or not att.tree_commit.strip():
         return GateDecision(False, "tree_commit vazio")
     if not isinstance(att.record_hash, str) or not att.record_hash.strip():
@@ -76,4 +86,105 @@ def evaluate(att: Attestation) -> GateDecision:
     expected_hash = att.compute_record_hash()
     if not hmac.compare_digest(att.record_hash, expected_hash):
         return GateDecision(False, "record_hash inválido")
+    return GateDecision(True, "ok")
+
+
+def evaluate(att: Attestation) -> GateDecision:
+    """
+    Avalia apenas as regras estruturais de uma `Attestation` sem assinatura.
+
+    .. deprecated::
+        Obsoleto para release gating porque valida apenas o hash SHA-256
+        não autenticado (`record_hash`). Para gating em produção, encapsule
+        a `Attestation` em um `SignedAttestation` (assinado com Ed25519 ou
+        ML-DSA-65 via `SignedAttestation.sign()`) e valide com
+        `evaluate_signed(envelope, trusted_keys)`.
+    """
+    warnings.warn(
+        "evaluate() sem assinatura está obsoleto para release gating; "
+        "migre para evaluate_signed(envelope, trusted_keys).",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return _evaluate_structural(att)
+
+
+def evaluate_signed(
+    envelope: SignedAttestation,
+    trusted_keys: Sequence[bytes],
+) -> GateDecision:
+    """
+    Avalia um envelope `SignedAttestation` em modo fail-closed.
+
+    Passos:
+      1. Garante que `envelope` é uma instância de `SignedAttestation`.
+      2. Garante que `trusted_keys` não está vazio e contém chaves válidas.
+      3. Executa todas as verificações estruturais na `Attestation`.
+      4. Valida o algoritmo de assinatura (`ed25519` ou `mldsa65`).
+      5. Valida o digest BLAKE3 canônico via `Attestation.compute_digest()`.
+      6. Verifica a assinatura criptográfica nativa (`verify_ed25519` ou
+         `verify_mldsa65`) contra `trusted_keys`.
+    """
+    if not isinstance(envelope, SignedAttestation):
+        return GateDecision(
+            False,
+            "envelope SignedAttestation obrigatório; atestação sem assinatura rejeitada",
+        )
+
+    if trusted_keys is None or isinstance(trusted_keys, (str, bytes)):
+        return GateDecision(False, "trusted_keys inválido")
+
+    trusted_list = list(trusted_keys)
+    if not trusted_list or any(
+        not isinstance(key, bytes) or not key for key in trusted_list
+    ):
+        return GateDecision(False, "trusted_keys vazio ou contém chave inválida")
+
+    structural = _evaluate_structural(envelope.attestation)
+    if not structural.allowed:
+        return structural
+
+    if (
+        not isinstance(envelope.algorithm, str)
+        or envelope.algorithm not in SUPPORTED_SIGNATURE_ALGORITHMS
+    ):
+        return GateDecision(
+            False,
+            f"algoritmo de assinatura não suportado: {envelope.algorithm!r}",
+        )
+
+    if not isinstance(envelope.digest, str) or not envelope.digest.strip():
+        return GateDecision(False, "digest BLAKE3 ausente")
+
+    expected_digest = envelope.attestation.compute_digest()
+    if not hmac.compare_digest(envelope.digest, expected_digest):
+        return GateDecision(False, "digest BLAKE3 canônico inválido")
+
+    if not isinstance(envelope.public_key, bytes) or not envelope.public_key:
+        return GateDecision(False, "chave pública inválida")
+
+    if not isinstance(envelope.signature, bytes) or not envelope.signature:
+        return GateDecision(False, "assinatura ausente ou inválida")
+
+    if not any(
+        hmac.compare_digest(envelope.public_key, key) for key in trusted_list
+    ):
+        return GateDecision(False, "assinante não confiável (chave ausente em trusted_keys)")
+
+    if envelope.algorithm == "ed25519":
+        verified = envelope.attestation.verify_ed25519(
+            envelope.public_key,
+            envelope.signature,
+            trusted_list,
+        )
+    else:
+        verified = envelope.attestation.verify_mldsa65(
+            envelope.public_key,
+            envelope.signature,
+            trusted_list,
+        )
+
+    if not verified:
+        return GateDecision(False, f"assinatura {envelope.algorithm} inválida")
+
     return GateDecision(True, "ok")

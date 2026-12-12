@@ -8,8 +8,14 @@ Adaptado do VerifierAttestation do quadratic-agi:
 """
 
 from dataclasses import dataclass
-from typing import Optional
-from arkhe_attestation import Attestation, evaluate
+from typing import Optional, Sequence
+
+from arkhe_attestation import (
+    Attestation,
+    GateDecision,
+    SignedAttestation,
+    evaluate_signed,
+)
 
 
 @dataclass(frozen=True)
@@ -35,5 +41,13 @@ class AssumptionAttestation(Attestation):
         )
 
 
-def evaluate_attestation(att: AssumptionAttestation):
-    return evaluate(att)
+def evaluate_attestation(
+    envelope: SignedAttestation,
+    trusted_keys: Sequence[bytes],
+) -> GateDecision:
+    if not isinstance(envelope, SignedAttestation):
+        return GateDecision(
+            False,
+            "atestação sem assinatura rejeitada; esperado envelope SignedAttestation",
+        )
+    return evaluate_signed(envelope, trusted_keys)
