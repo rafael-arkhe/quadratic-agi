@@ -3,19 +3,21 @@
 q-agi — atestação verificável de suposições sobre a ameaça quântica.
 
 Uso:
-    q-agi threat                                  # modelo de recursos Shor
-    q-agi exposure                                # exposição Bitcoin
-    q-agi verify --attestation-out att.json       # executar falsificadores e emitir atestação
-    q-agi gate --attestation-file att.json        # avaliar atestação serializada
+    q-agi threat                                                         # modelo de recursos Shor
+    q-agi exposure                                                       # exposição Bitcoin
+    q-agi verify --model threat --attestation-out att.json --signing-key key.bin
+    q-agi gate --attestation-file att.json --trusted-keys keys.json      # avaliar atestação assinada
 """
 import argparse
-from dataclasses import asdict, replace
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
+
+from arkhe_attestation import derive_ed25519_public_key
 
 from .core.epistemic import VerificationStatus
 from .core.exposure import ExposureModel
@@ -29,7 +31,7 @@ from .core.quantum_threat import ShorResourceModel
 from .core.verifier import AssumptionVerifier
 from .train.attestation import AssumptionAttestation, evaluate_attestation
 
-_ATTESTATION_FIELDS = (
+_CORE_ATTESTATION_FIELDS = (
     "name",
     "item_count",
     "falsifier_count",
@@ -42,8 +44,18 @@ _ATTESTATION_FIELDS = (
     "record_hash",
 )
 
+_OPTIONAL_SIGNATURE_FIELDS = (
+    "signature_algorithm",
+    "signer_public_key",
+    "public_key",
+    "signature",
+)
+
+_ALL_ATTESTATION_FIELDS = _CORE_ATTESTATION_FIELDS + _OPTIONAL_SIGNATURE_FIELDS
+
 
 def _resolve_git_commit() -> str:
+    """Resolve o commit real do repositório git atual; falha fechado se indisponível."""
     for cwd in (Path.cwd(), Path(__file__).resolve().parent):
         try:
             proc = subprocess.run(
@@ -52,8 +64,9 @@ def _resolve_git_commit() -> str:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=5,
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             continue
         commit = proc.stdout.strip()
         if proc.returncode == 0 and commit:
@@ -61,84 +74,195 @@ def _resolve_git_commit() -> str:
     raise RuntimeError("não foi possível resolver o commit git HEAD")
 
 
-def _compute_artifact_hash(model_report: dict, verifier_report: dict) -> str:
-    payload = {
-        "model": model_report,
-        "verification": verifier_report,
-    }
-    canonical = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
-
-
-def _aggregate_verifier_status(verifier) -> str:
-    assumptions = sorted(verifier.falsifiers.keys())
-    if not assumptions:
-        return "conjecture"
-    statuses = [verifier.status(a) for a in assumptions]
-    if any(s == "falsified" for s in statuses):
-        return "falsified"
-    if all(s == "verified" for s in statuses):
-        return "verified"
-    if any(s in ("verified", "partial") for s in statuses):
-        return "partial"
-    return "conjecture"
+def _decode_optional_hex(value: Any, field_name: str) -> tuple[Optional[bytes], str]:
+    if value is None:
+        return None, ""
+    if not isinstance(value, str) or not value.strip():
+        return None, f"campo {field_name} deve ser string hexadecimal"
+    try:
+        return bytes.fromhex(value.strip()), ""
+    except ValueError:
+        return None, f"hexadecimal inválido em {field_name}"
 
 
 def _load_attestation_file(path: str) -> tuple[AssumptionAttestation | None, str]:
     try:
         raw = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
-        return None, f"erro ao ler ficheiro de atestação: {exc}"
+        return None, f"erro ao ler arquivo de atestação: {exc}"
 
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        return None, f"JSON inválido no ficheiro de atestação: {exc.msg}"
+        return None, f"JSON inválido no arquivo de atestação: {exc.msg}"
 
     if not isinstance(data, dict):
-        return None, "payload de atestação deve ser um objecto JSON"
+        return None, "payload de atestação deve ser um objeto JSON"
 
-    missing = [f for f in _ATTESTATION_FIELDS if f not in data]
+    missing = [f for f in _CORE_ATTESTATION_FIELDS if f not in data]
     if missing:
         return None, f"campos obrigatórios ausentes: {', '.join(missing)}"
 
-    extra = sorted(set(data.keys()) - set(_ATTESTATION_FIELDS))
+    extra = sorted(set(data.keys()) - set(_ALL_ATTESTATION_FIELDS))
     if extra:
         return None, f"campos desconhecidos na atestação: {', '.join(extra)}"
 
-    att = AssumptionAttestation(**{f: data[f] for f in _ATTESTATION_FIELDS})
-    return att, ""
+    sig_alg = data.get("signature_algorithm")
+    if sig_alg is not None and not isinstance(sig_alg, str):
+        return None, "campo signature_algorithm deve ser string"
+
+    raw_pk = data.get("signer_public_key")
+    pk_field = "signer_public_key"
+    if raw_pk is None and "public_key" in data:
+        raw_pk = data.get("public_key")
+        pk_field = "public_key"
+    public_key, pk_err = _decode_optional_hex(raw_pk, pk_field)
+    if pk_err:
+        return None, pk_err
+
+    signature, sig_err = _decode_optional_hex(data.get("signature"), "signature")
+    if sig_err:
+        return None, sig_err
+
+    kwargs = {f: data[f] for f in _CORE_ATTESTATION_FIELDS}
+    kwargs["signature_algorithm"] = sig_alg
+    kwargs["signer_public_key"] = public_key
+    kwargs["signature"] = signature
+    return AssumptionAttestation(**kwargs), ""
+
+
+def _load_key_bytes(path: str) -> bytes:
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return raw
+    if text and len(text) % 2 == 0:
+        try:
+            return bytes.fromhex(text)
+        except ValueError:
+            pass
+    return raw
+
+
+def _load_signing_key(
+    signing_key_path: str,
+    public_key_path: Optional[str] = None,
+    algorithm: Optional[str] = None,
+) -> tuple[str, bytes, bytes]:
+    raw = Path(signing_key_path).read_bytes()
+    explicit_pk = _load_key_bytes(public_key_path) if public_key_path else None
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = None
+
+    if isinstance(parsed, dict):
+        sk_hex = parsed.get("secret_key")
+        if not isinstance(sk_hex, str) or not sk_hex.strip():
+            raise ValueError("arquivo JSON de chave deve conter secret_key hexadecimal")
+        secret_key = bytes.fromhex(sk_hex.strip())
+        alg = (algorithm or parsed.get("algorithm") or "").strip().lower()
+        if not alg:
+            if len(secret_key) == 32:
+                alg = "ed25519"
+            elif len(secret_key) == 4032:
+                alg = "ml-dsa-65"
+            else:
+                raise ValueError("não foi possível inferir o algoritmo da chave de assinatura")
+        pk_hex = parsed.get("public_key")
+        if explicit_pk is not None:
+            public_key = explicit_pk
+        elif isinstance(pk_hex, str) and pk_hex.strip():
+            public_key = bytes.fromhex(pk_hex.strip())
+        elif alg == "ed25519":
+            public_key = derive_ed25519_public_key(secret_key)
+        else:
+            raise ValueError("public_key obrigatório para chaves ML-DSA-65")
+        return alg, public_key, secret_key
+
+    key_bytes = _load_key_bytes(signing_key_path)
+    alg = (algorithm or "").strip().lower()
+
+    if not alg:
+        if len(key_bytes) in (32, 64):
+            alg = "ed25519"
+        elif len(key_bytes) == 4032:
+            alg = "ml-dsa-65"
+        else:
+            raise ValueError(
+                f"tamanho de chave de assinatura não suportado: {len(key_bytes)} bytes"
+            )
+
+    if alg == "ed25519":
+        if len(key_bytes) == 64:
+            secret_key = key_bytes[:32]
+            public_key = explicit_pk if explicit_pk is not None else key_bytes[32:]
+        elif len(key_bytes) == 32:
+            secret_key = key_bytes
+            public_key = (
+                explicit_pk
+                if explicit_pk is not None
+                else derive_ed25519_public_key(secret_key)
+            )
+        else:
+            raise ValueError(
+                f"chave secreta Ed25519 inválida: esperado 32 ou 64 bytes, recebido {len(key_bytes)}"
+            )
+        return "ed25519", public_key, secret_key
+
+    if alg in ("ml-dsa-65", "mldsa65"):
+        if len(key_bytes) != 4032:
+            raise ValueError(
+                f"chave secreta ML-DSA-65 inválida: esperado 4032 bytes, recebido {len(key_bytes)}"
+            )
+        if explicit_pk is None:
+            raise ValueError(
+                "chave pública (--public-key ou arquivo JSON) obrigatória para ML-DSA-65"
+            )
+        return "ml-dsa-65", explicit_pk, key_bytes
+
+    raise ValueError(f"algoritmo de assinatura não suportado: {alg}")
+
+
+def _load_trusted_keys(path: str) -> tuple[list[bytes] | None, str]:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        return None, f"erro ao ler arquivo de chaves confiáveis: {exc}"
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        if len(raw) in (32, 1952):
+            return [raw], ""
+        return None, "JSON inválido no arquivo de chaves confiáveis"
+
+    if isinstance(parsed, dict):
+        entries = parsed.get("trusted_keys", parsed.get("keys"))
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        return None, "arquivo de chaves confiáveis deve ser uma lista ou objeto JSON"
+
+    if not isinstance(entries, list):
+        return None, "trusted_keys deve ser uma lista de chaves hexadecimais"
+
+    keys: list[bytes] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            return None, "cada chave confiável deve ser uma string hexadecimal não vazia"
+        try:
+            keys.append(bytes.fromhex(entry.strip()))
+        except ValueError:
+            return None, "hexadecimal inválido em trusted_keys"
+    return keys, ""
 
 
 def _compute_model_hash(payload: Dict[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
-
-
-def _resolve_git_commit() -> str:
-    """Resolve o commit real do repositório git actual; falha fechado ('') se indisponível."""
-    search_dirs = [Path.cwd(), Path(__file__).resolve().parent]
-    for directory in search_dirs:
-        try:
-            proc = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=str(directory),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-            commit = proc.stdout.strip()
-            if proc.returncode == 0 and commit:
-                return commit
-        except (OSError, subprocess.SubprocessError):
-            continue
-    return ""
 
 
 def _aggregate_status(report: Dict[str, Dict[str, Any]]) -> VerificationStatus:
@@ -155,7 +279,7 @@ def _aggregate_status(report: Dict[str, Dict[str, Any]]) -> VerificationStatus:
 
 
 def run_verification(target: str = "all") -> Tuple[AssumptionVerifier, Dict[str, Any]]:
-    """Constroi e executa o verificador real para o alvo especificado."""
+    """Constrói e executa o verificador real para o alvo especificado."""
     v = AssumptionVerifier()
     model_payload: Dict[str, Any] = {}
 
@@ -192,7 +316,7 @@ def build_attestation_from_verification(target: str = "threat") -> AssumptionAtt
     counterexamples_survived = sum(entry["falsifiers_failed"] for entry in report.values())
     aggregate = _aggregate_status(report)
 
-    return AssumptionAttestation.from_domain(
+    base = AssumptionAttestation.from_domain(
         name=f"q_agi:{target}",
         assumption_count=assumption_count,
         falsifier_count=falsifier_count,
@@ -203,60 +327,7 @@ def build_attestation_from_verification(target: str = "threat") -> AssumptionAtt
         counterexamples_survived=counterexamples_survived,
         counterexamples_equivalent=0,
     )
-
-
-def load_attestation_file(path: str) -> AssumptionAttestation:
-    """Carrega e valida um ficheiro JSON de atestação."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Ficheiro de atestação deve conter um objecto JSON")
-
-    name = raw.get("name")
-    assumption_count = raw.get("assumption_count", raw.get("item_count"))
-    falsifier_count = raw.get("falsifier_count")
-    status = raw.get("status")
-    model_hash = raw.get("model_hash", raw.get("artifact_hash"))
-    tree_commit = raw.get("tree_commit")
-    counterexamples_executed = raw.get("counterexamples_executed")
-    counterexamples_survived = raw.get("counterexamples_survived", 0)
-    counterexamples_equivalent = raw.get("counterexamples_equivalent", 0)
-
-    required = {
-        "name": name,
-        "assumption_count/item_count": assumption_count,
-        "falsifier_count": falsifier_count,
-        "status": status,
-        "model_hash/artifact_hash": model_hash,
-        "tree_commit": tree_commit,
-        "counterexamples_executed": counterexamples_executed,
-    }
-    missing = [k for k, val in required.items() if val is None]
-    if missing:
-        raise ValueError(f"Campos obrigatórios em falta na atestação: {', '.join(missing)}")
-
-    int_fields = (
-        assumption_count,
-        falsifier_count,
-        counterexamples_executed,
-        counterexamples_survived,
-        counterexamples_equivalent,
-    )
-    if any(isinstance(val, bool) or not isinstance(val, int) for val in int_fields):
-        raise ValueError("Contadores da atestação devem ser inteiros")
-    if not all(isinstance(val, str) for val in (name, status, model_hash, tree_commit)):
-        raise ValueError("Campos textuais da atestação devem ser strings")
-
-    return AssumptionAttestation.from_domain(
-        name=name,
-        assumption_count=assumption_count,
-        falsifier_count=falsifier_count,
-        status=status,
-        model_hash=model_hash,
-        tree_commit=tree_commit,
-        counterexamples_executed=counterexamples_executed,
-        counterexamples_survived=counterexamples_survived,
-        counterexamples_equivalent=counterexamples_equivalent,
-    )
+    return replace(base, record_hash=base.compute_digest())
 
 
 def main(argv=None):
@@ -274,10 +345,15 @@ def main(argv=None):
     p_gate.add_argument(
         "--attestation-file",
         required=True,
-        help="Caminho para o ficheiro JSON de atestação verificada",
+        help="Caminho para o arquivo JSON de atestação verificada",
+    )
+    p_gate.add_argument(
+        "--trusted-keys",
+        metavar="PATH",
+        help="Caminho para o arquivo de chaves públicas confiáveis (JSON ou binário)",
     )
 
-    p_verify = sub.add_parser("verify", help="Executar falsificadores registados")
+    p_verify = sub.add_parser("verify", help="Executar falsificadores registrados")
     p_verify.add_argument(
         "--model",
         choices=("all", "threat", "exposure", "mitigations"),
@@ -288,12 +364,27 @@ def main(argv=None):
     p_verify.add_argument(
         "--attestation-out",
         metavar="PATH",
-        help="Emitir atestação verificável com record_hash para PATH (ou '-' para stdout)",
+        help="Emitir atestação verificável com digest nativo para PATH (ou '-' para stdout)",
+    )
+    p_verify.add_argument(
+        "--signing-key",
+        metavar="PATH",
+        help="Caminho para a chave secreta Ed25519 ou ML-DSA-65 (binário ou JSON)",
+    )
+    p_verify.add_argument(
+        "--public-key",
+        metavar="PATH",
+        help="Caminho opcional para a chave pública correspondente à --signing-key",
+    )
+    p_verify.add_argument(
+        "--signature-algorithm",
+        choices=("ed25519", "ml-dsa-65"),
+        help="Algoritmo de assinatura (inferido automaticamente se omitido)",
     )
 
     p_mit = sub.add_parser(
         "mitigations",
-        help="Catálogo de mitigações com estado epistémico",
+        help="Catálogo de mitigações com estado epistêmico",
     )
     p_mit.add_argument(
         "--adoptable", action="store_true",
@@ -319,72 +410,55 @@ def main(argv=None):
         if att is None:
             print(json.dumps({"allowed": False, "reason": err}, indent=2))
             return 1
-        d = evaluate_attestation(att)
+
+        trusted_keys: list[bytes] = []
+        if args.trusted_keys:
+            loaded_keys, key_err = _load_trusted_keys(args.trusted_keys)
+            if loaded_keys is None:
+                print(json.dumps({"allowed": False, "reason": key_err}, indent=2))
+                return 1
+            trusted_keys = loaded_keys
+
+        d = evaluate_attestation(att, trusted_keys=trusted_keys)
         print(json.dumps(
             {
                 "allowed": d.allowed,
                 "reason": d.reason,
-                "attestation": {
-                    "name": att.name,
-                    "item_count": att.item_count,
-                    "falsifier_count": att.falsifier_count,
-                    "status": att.status,
-                    "artifact_hash": att.artifact_hash,
-                    "tree_commit": att.tree_commit,
-                    "counterexamples_executed": att.counterexamples_executed,
-                    "counterexamples_survived": att.counterexamples_survived,
-                    "counterexamples_equivalent": att.counterexamples_equivalent,
-                },
+                "attestation": att.to_dict(),
             },
             indent=2,
         ))
         return 0 if d.allowed else 1
 
     if args.command == "verify":
-        from .core.verifier import AssumptionVerifier, Falsifier
-        model = ShorResourceModel()
-        v = AssumptionVerifier()
-        # Falsificador de exemplo: qubits lógicos < 5000
-        v.register(Falsifier(
-            name="logical_qubits_upper_bound",
-            assumption="logical_qubits",
-            fn=lambda: model.logical_qubits.value < 5000,
-            description="Google (2026): <1,200 logical qubits",
-        ))
-        v.register(Falsifier(
-            name="physical_qubits_upper_bound",
-            assumption="physical_qubits",
-            fn=lambda: model.physical_qubits() < 1e7,
-            description="Google: <500k physical qubits",
-        ))
-        for assumption in ["logical_qubits", "physical_qubits"]:
-            v.run(assumption)
+        v, _ = run_verification(args.model)
         report = v.report()
 
         if args.attestation_out:
             try:
-                tree_commit = _resolve_git_commit()
+                att = build_attestation_from_verification(args.model)
             except RuntimeError as exc:
                 print(json.dumps({"error": str(exc)}, indent=2))
                 return 1
-            artifact_hash = _compute_artifact_hash(model.report(), report)
-            base_att = AssumptionAttestation.from_domain(
-                name="shor_model",
-                assumption_count=len(v.falsifiers),
-                falsifier_count=sum(len(fs) for fs in v.falsifiers.values()),
-                status=_aggregate_verifier_status(v),
-                model_hash=artifact_hash,
-                tree_commit=tree_commit,
-                counterexamples_executed=len(v.results),
-                counterexamples_survived=sum(
-                    1 for r in v.results if not r.survived
-                ),
-                counterexamples_equivalent=0,
-            )
-            signed_att = replace(
-                base_att, record_hash=base_att.compute_record_hash()
-            )
-            payload = json.dumps(asdict(signed_att), indent=2, sort_keys=True)
+
+            if args.signing_key:
+                try:
+                    alg, pk, sk = _load_signing_key(
+                        args.signing_key,
+                        public_key_path=args.public_key,
+                        algorithm=args.signature_algorithm,
+                    )
+                    if alg == "ed25519":
+                        att = att.with_ed25519_signature(sk, public_key=pk)
+                    elif alg in ("ml-dsa-65", "mldsa65"):
+                        att = att.with_mldsa65_signature(pk, sk)
+                    else:
+                        raise ValueError(f"algoritmo não suportado: {alg}")
+                except (OSError, ValueError) as exc:
+                    print(json.dumps({"error": str(exc)}, indent=2))
+                    return 1
+
+            payload = json.dumps(att.to_dict(), indent=2, sort_keys=True)
             if args.attestation_out == "-":
                 print(payload)
                 return 0

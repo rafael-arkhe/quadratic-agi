@@ -45,3 +45,27 @@ python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 ```
 
 Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
+
+## Verificação em Camadas (`p2p-ci`)
+
+Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
+
+### Portão Rápido de Pull Request (`rust-check` e `ts-check`, bloqueantes)
+
+Antes de abrir um pull request que altere `arkhe-agi-p2p/**` ou `crates/arkhe-mmr/**`, execute localmente as verificações determinísticas de Rust e TypeScript:
+
+```bash
+cd arkhe-agi-p2p
+
+# Verificações Rust (formatação, clippy, compilação e testes)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace
+cargo test --workspace
+
+# Verificações TypeScript (Turbo lint, build e test)
+pnpm install --no-frozen-lockfile
+pnpm run lint
+pnpm run build
+pnpm run test
+```

@@ -25,11 +25,15 @@ fn fixture_path(rel: &str) -> PathBuf {
 }
 
 fn decode_digest32(hex_str: &str) -> Digest32 {
-    assert_eq!(hex_str.len(), 64, "fixture digest must be 64 hex chars (32 bytes)");
+    assert_eq!(
+        hex_str.len(),
+        64,
+        "fixture digest must be 64 hex chars (32 bytes)"
+    );
     let mut arr = [0u8; 32];
     for (i, slot) in arr.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16)
-            .expect("valid hex byte in fixture");
+        *slot =
+            u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16).expect("valid hex byte in fixture");
     }
     Digest32(arr)
 }
@@ -60,12 +64,12 @@ struct SampleCheckpointFixture {
     timestamp: u64,
 }
 
-/// =========================================================================
-/// ARKHE-TEST: THE 10 MANDATORY INVARIANT ADVERSARIAL TESTS (I-01 TO I-10)
-///
-/// Principle: "Nenhuma funcionalidade entra em produção sem um teste que possa reprová-la."
-/// All security violations are fail-closed refusals, never warnings.
-/// =========================================================================
+// =========================================================================
+// ARKHE-TEST: THE 10 MANDATORY INVARIANT ADVERSARIAL TESTS (I-01 TO I-10)
+//
+// Principle: "Nenhuma funcionalidade entra em produção sem um teste que possa reprová-la."
+// All security violations are fail-closed refusals, never warnings.
+// =========================================================================
 
 /// Invariant I-01: Every chunk consumed matches its content address (BLAKE3 -> CIDv1);
 /// no byte-level substitution survives arrival.
@@ -296,7 +300,9 @@ fn test_invariant_i04_mmr_append_only_removal_detected() {
 
     let mut two_leaf_mmr = LocalMmr::new();
     for i in 0..proof_fixture.total_leaves {
-        two_leaf_mmr.append_leaf(arkhe_core::hash_blake3(format!("fixture_leaf_{i}").as_bytes()));
+        two_leaf_mmr.append_leaf(arkhe_core::hash_blake3(
+            format!("fixture_leaf_{i}").as_bytes(),
+        ));
     }
     let real_proof = two_leaf_mmr
         .generate_inclusion_proof(proof_fixture.leaf_index)
@@ -304,7 +310,10 @@ fn test_invariant_i04_mmr_append_only_removal_detected() {
     let mut forged_proof = real_proof.clone();
     forged_proof.bagged_peak_hash = decode_digest32(&proof_fixture.bagged_peak_hash);
     assert!(
-        !LocalMmr::verify_inclusion(&two_leaf_mmr.leaves[proof_fixture.leaf_index], &forged_proof),
+        !LocalMmr::verify_inclusion(
+            &two_leaf_mmr.leaves[proof_fixture.leaf_index],
+            &forged_proof
+        ),
         "Invariant I-04 VIOLATION: Forged MMR fixture root was accepted!"
     );
 }
@@ -384,8 +393,7 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
     // Adversary substitutes checkpoint bagged_peak_hash from sample_checkpoint.json fixture
     let mut forged_ckpt_bundle = bundle.clone();
     forged_ckpt_bundle.sealed_checkpoint.bagged_peak_hash = fixture_peak;
-    let report_forged_ckpt =
-        OfflineBundleVerifier::verify_bundle(&forged_ckpt_bundle, &trust_root);
+    let report_forged_ckpt = OfflineBundleVerifier::verify_bundle(&forged_ckpt_bundle, &trust_root);
     assert!(
         !report_forged_ckpt.overall_valid,
         "Invariant I-05 VIOLATION: Offline audit accepted tampered checkpoint peak hash!"
@@ -659,8 +667,9 @@ fn test_invariant_i10_disjoint_worker_validator_roles() {
 /// and verifies rollback execution honors policies/rollback.toml.
 #[test]
 fn test_committed_policy_files_enforced() {
-    let flags_cfg = FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
-        .expect("policies/flags.toml must pass I-T06");
+    let flags_cfg =
+        FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
+            .expect("policies/flags.toml must pass I-T06");
     assert!(!flags_cfg.features.is_empty());
 
     let release_policy =
