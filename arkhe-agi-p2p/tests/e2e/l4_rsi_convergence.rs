@@ -23,6 +23,15 @@ mod tests {
         let verified = verify_rsi_evidence_bundle_with_policy(&bundle, &policy, &[trusted_pubkey])
             .expect("canonical signed RSI v2 step-delta fixture must verify cleanly");
 
+        let policy = RsiConvergencePolicy::default();
+        let verified_with_bounds =
+            verify_rsi_evidence_bundle_with_bounds(&bundle, &policy, &[trusted_pubkey])
+                .expect("canonical signed RSI fixture must satisfy default convergence policy");
+        assert_eq!(
+            verified_with_bounds.accumulator_hash,
+            verified.accumulator_hash
+        );
+
         let mut acc = WindingAccumulatorState::try_new(
             bundle.quasi_periodic_modulus,
             bundle.steps.len().max(1),

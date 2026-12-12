@@ -965,7 +965,8 @@ pub fn verify_rsi_evidence_bundle_with_bounds(
 /// enforcing exact `StepMetrics` and `policy_ceiling`, and failing closed because no trusted
 /// Ed25519 keys are supplied.
 ///
-/// Callers with pinned governance trust roots must use [`verify_rsi_evidence_bundle_with_policy`].
+/// Callers with pinned governance trust roots must use [`verify_rsi_evidence_bundle_with_bounds`]
+/// or [`verify_rsi_evidence_bundle_with_policy`].
 pub fn verify_rsi_evidence_bundle(
     bundle: &RsiEvidenceBundle,
     policy_ceiling: &ConvergenceBounds,
