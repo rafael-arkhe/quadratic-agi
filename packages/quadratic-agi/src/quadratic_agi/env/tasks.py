@@ -37,10 +37,14 @@ class TaskGenerator:
         seed: int = 0,
         bounded_timeout: int = 10,
         bounded_batch_size: int = 64,
+        k5_timeout: Optional[int] = None,
+        k5_max_solutions: Optional[int] = None,
     ):
         self.rng = random.Random(seed)
-        self.bounded_timeout = bounded_timeout
-        self.bounded_batch_size = bounded_batch_size
+        self.bounded_timeout = k5_timeout if k5_timeout is not None else bounded_timeout
+        self.bounded_batch_size = (
+            k5_max_solutions if k5_max_solutions is not None else bounded_batch_size
+        )
         self._sol_cache: Dict[int, List[dict]] = {}
         self._bounded_pool: Dict[int, List[dict]] = {}
 
@@ -63,6 +67,10 @@ class TaskGenerator:
                 self._sol_cache[k] = sols
             return self._sol_cache[k]
 
+        if not HAS_BOOLCRYPT:
+            raise ValueError(
+                f"Busca para k={k} requer boolcrypt instalado (HAS_BOOLCRYPT=False)."
+            )
         return self._sample_bounded_pool(k)
 
     def _sample_bounded_pool(self, k: int) -> List[dict]:

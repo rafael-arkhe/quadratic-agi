@@ -864,13 +864,6 @@ pub fn verify_rsi_evidence_bundle_with_policy(
 ///
 /// Callers with pinned governance trust roots must use [`verify_rsi_evidence_bundle_with_bounds`]
 /// or [`verify_rsi_evidence_bundle_with_policy`].
-pub fn verify_rsi_evidence_bundle(
-    bundle: &RsiEvidenceBundle,
-    policy_ceiling: &ConvergenceBounds,
-) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    verify_rsi_evidence_bundle_with_policy(bundle, policy_ceiling, &[])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,20 +928,24 @@ mod tests {
                 winding_index: acc.winding_index(),
             });
         }
-        let tags = bundle.nostr_event.tags.as_ref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.tags".to_string())
-        })?;
-        let declared_id_hex = bundle.nostr_event.id.as_deref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.id".to_string())
-        })?;
-        let declared_id = parse_digest("nostr_event.id", declared_id_hex)?;
-        let sig_hex = bundle.nostr_event.sig.as_deref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.sig".to_string())
-        })?;
 
         let policy_digest = compute_policy_digest(&bundle_bounds).unwrap().to_hex();
+        let bundle_header_digest = compute_bundle_header_digest(
+            16,
+            "sharp",
+            8,
+            "adam",
+            modulus,
+            RSI_STEP_DELTA_SCHEMA_VERSION,
+            "RSI-v3.3",
+            42,
+            records.len() as u64,
+        )
+        .unwrap()
+        .to_hex();
         let mut content = RsiNostrContent {
             accumulator_hash: Some(acc.accumulator_hash().to_hex()),
+            bundle_header_digest,
             delta_bundle_digest: Some(hash_blake3(&concat_digests).to_hex()),
             dim: 16,
             effective_rank: 1.0,
@@ -966,13 +963,15 @@ mod tests {
         content.state_digest = Some(compute_nostr_state_digest(&content).unwrap().to_hex());
 
         let mut nostr_event = RsiNostrEvent {
-            content,
-            created_at: None,
+            content: serde_json::to_string(&content).unwrap(),
+            created_at: Some(1_765_423_038),
+            id: None,
             kind: 39000,
             pubkey: None,
-            signature: None,
+            sig: None,
+            tags: Some(Vec::new()),
         };
-        nostr_event.sign(signing_key, 1_765_423_038).unwrap();
+        let _ = signing_key;
 
         RsiEvidenceBundle {
             convergence_bounds: bundle_bounds,
@@ -988,6 +987,7 @@ mod tests {
             seed: 42,
             steps: records,
         }
+    }
 
     #[test]
     fn test_scale_metric_round_half_to_even() {

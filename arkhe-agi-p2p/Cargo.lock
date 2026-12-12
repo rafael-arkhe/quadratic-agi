@@ -226,6 +226,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-tee",
+ "async-trait",
  "blake3",
  "dcap-qvl",
  "halo2-axiom",
@@ -1420,6 +1421,23 @@ dependencies = [
  "r-efi",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "governance-sidecar"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ann-spec",
+ "arkhe-core",
+ "arkhe-openclaw",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

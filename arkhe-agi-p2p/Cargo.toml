@@ -19,6 +19,7 @@ members = [
     "services/omninode",
     "services/hyperspace-node",
     "services/l4-governance-gateway",
+    "services/governance-sidecar",
     "mobile/native",
     "tests",
     "arkhe-test",

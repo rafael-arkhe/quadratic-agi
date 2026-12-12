@@ -1,6 +1,6 @@
-use arkhe_ann_spec::RsiVerificationPolicy;
 use l4_governance_gateway::{
     build_router, HttpGatewayState, IsolatedGatewayKeystore, L4GatewayService,
+    RsiVerificationPolicy,
 };
 use std::env;
 use std::net::SocketAddr;

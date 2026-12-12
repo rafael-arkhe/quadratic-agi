@@ -275,68 +275,6 @@ impl<'de> Deserialize<'de> for WindingAccumulatorState {
     }
 }
 
-#[derive(Deserialize)]
-struct WindingAccumulatorStateRaw {
-    winding_index: u64,
-    accumulator_hash: Digest32,
-    quasi_periodic_modulus: u64,
-    max_history: usize,
-    invariant_roots: VecDeque<Digest32>,
-    checkpoint_root: Digest32,
-    convergence_bounds: ConvergenceBounds,
-}
-
-impl<'de> Deserialize<'de> for WindingAccumulatorState {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = WindingAccumulatorStateRaw::deserialize(deserializer)?;
-        let state = Self {
-            winding_index: raw.winding_index,
-            accumulator_hash: raw.accumulator_hash,
-            quasi_periodic_modulus: raw.quasi_periodic_modulus,
-            max_history: raw.max_history,
-            invariant_roots: raw.invariant_roots,
-            checkpoint_root: raw.checkpoint_root,
-            convergence_bounds: raw.convergence_bounds,
-        };
-        state.validate().map_err(serde::de::Error::custom)?;
-        Ok(state)
-    }
-}
-
-#[derive(Deserialize)]
-struct WindingAccumulatorStateUnchecked {
-    winding_index: u64,
-    accumulator_hash: Digest32,
-    quasi_periodic_modulus: u64,
-    max_history: usize,
-    invariant_roots: VecDeque<Digest32>,
-    checkpoint_root: Digest32,
-    convergence_bounds: ConvergenceBounds,
-}
-
-impl<'de> Deserialize<'de> for WindingAccumulatorState {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = WindingAccumulatorStateUnchecked::deserialize(deserializer)?;
-        let state = Self {
-            winding_index: raw.winding_index,
-            accumulator_hash: raw.accumulator_hash,
-            quasi_periodic_modulus: raw.quasi_periodic_modulus,
-            max_history: raw.max_history,
-            invariant_roots: raw.invariant_roots,
-            checkpoint_root: raw.checkpoint_root,
-            convergence_bounds: raw.convergence_bounds,
-        };
-        state.validate().map_err(serde::de::Error::custom)?;
-        Ok(state)
-    }
-}
-
 impl WindingAccumulatorState {
     /// Creates a new accumulator state after validating modulus, history bound, and convergence bounds.
     pub fn try_new(

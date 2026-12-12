@@ -1,5 +1,6 @@
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+    DEFAULT_MAX_GRAD_NORM_FP,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -216,12 +217,23 @@ impl MetacognitiveGate {
         }
 
         let evidence_accumulator_hash = if let Some(bundle) = evidence_bundle {
+            let trusted_hex: Vec<String> = self
+                .trusted_telemetry_pubkeys
+                .iter()
+                .map(hex::encode)
+                .collect();
+            let trusted_opt = if trusted_hex.is_empty() {
+                None
+            } else {
+                Some(trusted_hex.as_slice())
+            };
             match verify_rsi_evidence_bundle_with_policy(
                 bundle,
                 self.convergence_bounds,
-                &self.trusted_telemetry_pubkeys,
+                DEFAULT_MAX_GRAD_NORM_FP,
+                trusted_opt,
             ) {
-                Ok(acc) => Some(acc.accumulator_hash.to_hex()),
+                Ok(acc) => Some(acc.accumulator_hash().to_hex()),
                 Err(err) => {
                     return GateDecision {
                         allowed: false,

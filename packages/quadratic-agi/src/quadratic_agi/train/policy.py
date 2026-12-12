@@ -1,20 +1,18 @@
+"""Políticas tabulares e aleatórias para o ambiente `QuadraticEnv`."""
+
 from abc import ABC, abstractmethod
-import copy
 import hashlib
+import json
 import math
 import random
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
-    import torch
-    import torch.nn as nn
-    from torch.distributions import Categorical
+    import torch  # noqa: F401
 
     HAS_TORCH = True
 except ImportError:  # pragma: no cover - exercitado sem extra [train]
     torch = None  # type: ignore[assignment]
-    nn = None  # type: ignore[assignment]
-    Categorical = None  # type: ignore[assignment]
     HAS_TORCH = False
 
 
@@ -25,6 +23,12 @@ INTERMEDIATE_TOOLS: Tuple[str, ...] = (
     "compute_binary_form",
     "eval_h_to_g",
 )
+
+PRIMARY_TOOL_BY_KIND: Dict[str, str] = {
+    "classify_graph": "graph_stats",
+    "compute_arf": "arf_features",
+    "agl_equiv": "agl_features",
+}
 
 CLASSIFY_CANDIDATES: Tuple[Tuple[str, List[int]], ...] = (
     ("empty", []),
@@ -54,6 +58,17 @@ ARF_CANDIDATES: Tuple[Tuple[int, Optional[int]], ...] = (
 AGL_CANDIDATES: Tuple[bool, ...] = (True, False)
 
 
+def candidate_answers_for_kind(kind: str) -> Sequence[Any]:
+    """Retorna o conjunto discreto de respostas candidatas para um tipo de tarefa."""
+    if kind == "classify_graph":
+        return CLASSIFY_CANDIDATES
+    if kind == "compute_arf":
+        return ARF_CANDIDATES
+    if kind == "agl_equiv":
+        return AGL_CANDIDATES
+    return (None,)
+
+
 def _build_action_catalog() -> List[Dict[str, Any]]:
     catalog: List[Dict[str, Any]] = []
     for tool in INTERMEDIATE_TOOLS:
@@ -72,9 +87,6 @@ def _build_action_catalog() -> List[Dict[str, Any]]:
 ACTION_CATALOG: List[Dict[str, Any]] = _build_action_catalog()
 NUM_ACTIONS: int = len(ACTION_CATALOG)
 DEFAULT_MAX_K: int = 8
-# Dimensão fixa: 3 (kind) + 3 (k, step, remaining) + 1 (a0) + max_k (a)
-# + 8 (estatísticas de aij/grafo) + 4 (estatísticas AGL X/Y) + 4 (histórico de ferramentas)
-# + 4 (saídas numéricas resumidas das ferramentas)
 FEATURE_DIM: int = 3 + 3 + 1 + DEFAULT_MAX_K + 8 + 4 + len(INTERMEDIATE_TOOLS) + 4
 
 
@@ -152,7 +164,6 @@ def encode_observation(
     called_tools = {str(h.get("tool", "")) for h in history}
     tool_flags = [1.0 if tool in called_tools else 0.0 for tool in INTERMEDIATE_TOOLS]
 
-    # Resumo numérico das saídas já obtidas no histórico de ferramentas
     hist_edge_count = 0.0
     hist_rank = 0.0
     hist_arf = 0.0
@@ -177,61 +188,6 @@ def encode_observation(
     return kind_vec + meta_vec + [a0_val] + a_vec + poly_stats + agl_stats + tool_flags + hist_summary
 
 
-def _find_tool_output(observation: Dict[str, Any], tool_name: str) -> Optional[Dict[str, Any]]:
-    for item in reversed(observation.get("history") or []):
-        if item.get("tool") == tool_name and isinstance(item.get("output"), dict):
-            return item["output"]
-    return None
-
-
-def valid_action_mask(observation: Dict[str, Any]) -> List[bool]:
-    """Retorna máscara booleana das ações válidas para o estado atual."""
-    kind = str(observation.get("kind", ""))
-    remaining = int(observation.get("remaining_steps", 1))
-    history = observation.get("history") or []
-    called_tools = {str(h.get("tool", "")) for h in history}
-    has_graph_out = _find_tool_output(observation, "compute_edges") is not None
-    has_arf_out = _find_tool_output(observation, "compute_binary_form") is not None
-
-    mask: List[bool] = []
-    for spec in ACTION_CATALOG:
-        spec_kind = spec["kind"]
-        if spec_kind == "tool":
-            # Não permite ferramenta intermediária no último passo nem repetição trivial
-            allow_tool = remaining > 1 and spec["tool"] not in called_tools
-            mask.append(allow_tool)
-        elif spec_kind == "submit_tool_graph":
-            mask.append(kind == "classify_graph" and has_graph_out)
-        elif spec_kind == "submit_tool_arf":
-            mask.append(kind == "compute_arf" and has_arf_out)
-        else:
-            mask.append(spec["task_kind"] == kind)
-
-    if not any(mask):
-        # Fallback seguro: habilita todas as submissões
-        mask = [spec["kind"] == "submit" for spec in ACTION_CATALOG]
-    return mask
-
-
-def action_index_to_env_action(action_idx: int, observation: Dict[str, Any]) -> Dict[str, Any]:
-    """Converte um índice discreto do catálogo em ação estruturada do QuadraticEnv."""
-    spec = ACTION_CATALOG[action_idx]
-    spec_kind = spec["kind"]
-    if spec_kind == "tool":
-        return {"tool": spec["tool"], "args": {}}
-    if spec_kind == "submit_tool_graph":
-        out = _find_tool_output(observation, "compute_edges") or {}
-        gtype = out.get("graph_class", "empty")
-        cycles = list(out.get("cycles", []))
-        return {"tool": "submit", "answer": (gtype, cycles)}
-    if spec_kind == "submit_tool_arf":
-        out = _find_tool_output(observation, "compute_binary_form") or {}
-        rank = int(out.get("rank", 0))
-        arf = out.get("arf", None)
-        return {"tool": "submit", "answer": (rank, arf)}
-    return {"tool": "submit", "answer": spec["answer"]}
-
-
 def _serialize_rng_state(state: tuple) -> Dict[str, Any]:
     version, internal_state, gauss_next = state
     return {
@@ -249,8 +205,17 @@ def _deserialize_rng_state(data: Dict[str, Any]) -> tuple:
     )
 
 
+def _softmax(logits: Sequence[float]) -> List[float]:
+    if not logits:
+        return []
+    m = max(logits)
+    exps = [math.exp(max(-60.0, min(60.0, x - m))) for x in logits]
+    total = sum(exps) or 1.0
+    return [e / total for e in exps]
+
+
 class Policy(ABC):
-    """Base policy interface implementing RestorableLayer for L4 rollback."""
+    """Interface base de política compatível com snapshot e rollback determinístico."""
 
     def __init__(self) -> None:
         self.update_count: int = 0
@@ -275,27 +240,30 @@ class Policy(ABC):
     def act(self, observation: Dict[str, Any]) -> Any:
         ...
 
-    def update(self, trajectories: list) -> None:
+    def update(self, trajectories: list) -> Any:
         self.update_count = getattr(self, "update_count", 0) + 1
+        return {"update_count": float(self.update_count)}
 
     def snapshot_state(self) -> Dict[str, Any]:
-        """Returns a deterministic, JSON-serializable snapshot of policy state."""
+        """Retorna um snapshot determinístico serializável em JSON do estado da política."""
         return {
             "update_count": int(getattr(self, "update_count", 0)),
         }
 
     def restore_state(self, state: Any) -> None:
-        """Restores policy state from a verified checkpoint (RestorableLayer)."""
+        """Restaura o estado da política a partir de um checkpoint verificado."""
         if not isinstance(state, dict):
-            raise TypeError("Policy.restore_state expects a dict snapshot.")
+            raise TypeError("Policy.restore_state espera um dicionário de snapshot.")
         self.update_count = int(state.get("update_count", 0))
 
 
 class RandomPolicy(Policy):
-    def __init__(self, seed: int = 0):
+    """Política aleatória de referência com inspeção opcional de ferramentas."""
+
+    def __init__(self, seed: int = 0, inspect_prob: float = 0.0):
         super().__init__()
         self.rng = random.Random(seed)
-        self.inspect_prob = inspect_prob
+        self.inspect_prob = float(inspect_prob)
         self.updates = 0
 
     def act(self, observation: Dict[str, Any]) -> Any:
@@ -315,6 +283,7 @@ class RandomPolicy(Policy):
         return {"type": "submit", "answer": self.rng.choice(candidates)}
 
     def update(self, trajectories: List[Dict[str, Any]]) -> Dict[str, float]:
+        super().update(trajectories)
         self.updates += 1
         rewards = [float(t.get("reward", 0.0)) for t in trajectories]
         mean_reward = sum(rewards) / len(rewards) if rewards else 0.0
@@ -322,6 +291,19 @@ class RandomPolicy(Policy):
             "updates": float(self.updates),
             "mean_reward": mean_reward,
         }
+
+    def snapshot_state(self) -> Dict[str, Any]:
+        state = super().snapshot_state()
+        state["updates"] = self.updates
+        state["rng_state"] = _serialize_rng_state(self.rng.getstate())
+        return state
+
+    def restore_state(self, state: Any) -> None:
+        super().restore_state(state)
+        self.updates = int(state.get("updates", 0))
+        rng_state = state.get("rng_state")
+        if rng_state is not None:
+            self.rng.setstate(_deserialize_rng_state(rng_state))
 
 
 class TabularReinforcePolicy(Policy):
@@ -336,12 +318,13 @@ class TabularReinforcePolicy(Policy):
         seed: int = 0,
         greedy: bool = False,
     ):
-        self.learning_rate = learning_rate
-        self.baseline_decay = baseline_decay
-        self.entropy_coef = entropy_coef
-        self.inspect_init_logit = inspect_init_logit
+        super().__init__()
+        self.learning_rate = float(learning_rate)
+        self.baseline_decay = float(baseline_decay)
+        self.entropy_coef = float(entropy_coef)
+        self.inspect_init_logit = float(inspect_init_logit)
         self.rng = random.Random(seed)
-        self.greedy = greedy
+        self.greedy = bool(greedy)
         self.logits: Dict[Tuple[Any, ...], List[float]] = {}
         self.baselines: Dict[str, float] = {}
         self.update_steps = 0
@@ -350,9 +333,9 @@ class TabularReinforcePolicy(Policy):
         tool_feedback = observation.get("tool_feedback") or {}
         kind = str(observation.get("kind", ""))
         primary_tool = PRIMARY_TOOL_BY_KIND.get(kind, "summary")
-        if primary_tool in tool_feedback:
+        if primary_tool in tool_feedback and isinstance(tool_feedback[primary_tool], dict):
             return tool_feedback[primary_tool]
-        if "summary" in tool_feedback:
+        if "summary" in tool_feedback and isinstance(tool_feedback["summary"], dict):
             return tool_feedback["summary"]
         for val in tool_feedback.values():
             if isinstance(val, dict):
@@ -361,29 +344,179 @@ class TabularReinforcePolicy(Policy):
 
     def _state_key(self, observation: Dict[str, Any]) -> Tuple[Any, ...]:
         kind = str(observation.get("kind", ""))
-        k = observation.get("k")
+        k = int(observation.get("k", 4))
         remaining_budget = int(observation.get("remaining_budget", 1))
         fb = self._extract_feedback(observation)
 
         if not fb:
-            can_inspect = remaining_budget > 1
-            return (kind, "initial", k, can_inspect)
+            return (kind, "initial", k, remaining_budget > 1)
 
         if kind == "classify_graph":
-            return {"tool": "submit", "answer": ("empty", [])}
+            return (kind, "feedback", str(fb.get("graph_class", "empty")), tuple(fb.get("cycles", [])))
         if kind == "compute_arf":
-            return {"tool": "submit", "answer": (0, None)}
+            return (kind, "feedback", fb.get("rank", 0), fb.get("arf", None))
         if kind == "agl_equiv":
-            return self.rng.choice([True, False])
-        return None
+            return (
+                kind,
+                "feedback",
+                bool(fb.get("has_xor_translation", False)),
+                bool(fb.get("is_coset_pair", False)),
+                bool(fb.get("same_span_size", False)),
+            )
+        return (kind, "feedback", k)
+
+    def _available_actions(self, observation: Dict[str, Any]) -> List[Dict[str, Any]]:
+        kind = str(observation.get("kind", ""))
+        remaining_budget = int(observation.get("remaining_budget", 1))
+        fb = self._extract_feedback(observation)
+        actions: List[Dict[str, Any]] = []
+
+        if not fb and remaining_budget > 1:
+            primary_tool = PRIMARY_TOOL_BY_KIND.get(kind, "summary")
+            actions.append({"type": "inspect", "tool": primary_tool})
+
+        if fb:
+            if kind == "classify_graph" and "graph_class" in fb:
+                actions.append(
+                    {
+                        "type": "submit",
+                        "answer": (fb["graph_class"], list(fb.get("cycles", []))),
+                    }
+                )
+            elif kind == "compute_arf" and "rank" in fb:
+                actions.append(
+                    {
+                        "type": "submit",
+                        "answer": (int(fb["rank"]), fb.get("arf", None)),
+                    }
+                )
+
+        seen = set()
+        deduped: List[Dict[str, Any]] = []
+        for a in actions:
+            key = json.dumps(a, sort_keys=True, default=str)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(a)
+
+        for cand in candidate_answers_for_kind(kind):
+            act = {"type": "submit", "answer": cand}
+            key = json.dumps(act, sort_keys=True, default=str)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(act)
+        return deduped
+
+    def _get_or_init_logits(
+        self,
+        state_key: Tuple[Any, ...],
+        actions: Sequence[Dict[str, Any]],
+    ) -> List[float]:
+        vec = self.logits.get(state_key)
+        if vec is None or len(vec) != len(actions):
+            vec = [0.0] * len(actions)
+            if actions and actions[0].get("type") == "inspect":
+                vec[0] = self.inspect_init_logit
+            self.logits[state_key] = vec
+        return vec
+
+    def act(self, observation: Dict[str, Any], *, greedy: Optional[bool] = None) -> Dict[str, Any]:
+        state_key = self._state_key(observation)
+        actions = self._available_actions(observation)
+        logits = self._get_or_init_logits(state_key, actions)
+        probs = _softmax(logits)
+
+        use_greedy = self.greedy if greedy is None else bool(greedy)
+        if use_greedy:
+            best_idx = max(range(len(actions)), key=lambda i: probs[i])
+            return actions[best_idx]
+
+        r = self.rng.random()
+        acc = 0.0
+        for idx, p in enumerate(probs):
+            acc += p
+            if r <= acc:
+                return actions[idx]
+        return actions[-1]
+
+    def update(self, trajectories: List[Dict[str, Any]]) -> Dict[str, float]:
+        super().update(trajectories)
+        self.update_steps += 1
+        if not trajectories:
+            return {"update_steps": float(self.update_steps), "mean_reward": 0.0}
+
+        rewards = [float(t.get("reward", 0.0)) for t in trajectories]
+        for traj in trajectories:
+            kind = str(traj.get("kind", "unknown"))
+            reward = float(traj.get("reward", 0.0))
+            baseline = self.baselines.get(kind, 0.5)
+            advantage = reward - baseline
+            self.baselines[kind] = self.baseline_decay * baseline + (1.0 - self.baseline_decay) * reward
+
+            transitions = traj.get("transitions")
+            if not transitions:
+                obs = traj.get("observation")
+                act = traj.get("action")
+                if isinstance(obs, dict) and isinstance(act, dict):
+                    transitions = [{"observation": obs, "action": act}]
+                else:
+                    transitions = []
+
+            for tr in transitions:
+                obs = tr.get("observation")
+                act = tr.get("action")
+                if not isinstance(obs, dict) or not isinstance(act, dict):
+                    continue
+                state_key = self._state_key(obs)
+                actions = self._available_actions(obs)
+                logits = self._get_or_init_logits(state_key, actions)
+                probs = _softmax(logits)
+                act_key = json.dumps(act, sort_keys=True, default=str)
+                chosen_idx = None
+                for i, candidate in enumerate(actions):
+                    if json.dumps(candidate, sort_keys=True, default=str) == act_key:
+                        chosen_idx = i
+                        break
+                if chosen_idx is None:
+                    continue
+
+                for i, p in enumerate(probs):
+                    grad = (1.0 if i == chosen_idx else 0.0) - p
+                    entropy_push = -self.entropy_coef * (math.log(max(p, 1e-8)) + 1.0) * p
+                    logits[i] += self.learning_rate * advantage * grad + entropy_push
+
+        return {
+            "update_steps": float(self.update_steps),
+            "mean_reward": sum(rewards) / len(rewards),
+        }
+
+    def parameter_checksum(self) -> str:
+        """Retorna um digest SHA-256 determinístico dos parâmetros tabulares."""
+        serialized = {
+            "logits": {
+                repr(k): [round(v, 8) for v in vals]
+                for k, vals in sorted(self.logits.items(), key=lambda kv: repr(kv[0]))
+            },
+            "baselines": {
+                k: round(v, 8) for k, v in sorted(self.baselines.items())
+            },
+            "update_steps": self.update_steps,
+        }
+        return hashlib.sha256(
+            json.dumps(serialized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
 
     def snapshot_state(self) -> Dict[str, Any]:
         state = super().snapshot_state()
+        state["update_steps"] = self.update_steps
+        state["baselines"] = dict(self.baselines)
         state["rng_state"] = _serialize_rng_state(self.rng.getstate())
         return state
 
     def restore_state(self, state: Any) -> None:
         super().restore_state(state)
+        self.update_steps = int(state.get("update_steps", 0))
+        self.baselines = dict(state.get("baselines", {}))
         rng_state = state.get("rng_state")
         if rng_state is not None:
             self.rng.setstate(_deserialize_rng_state(rng_state))

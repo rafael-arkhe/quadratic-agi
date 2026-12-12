@@ -96,13 +96,14 @@ async fn ingest_handler<K: GatewayKeyProvider>(
         Ok(resp) => Ok(Json(resp)),
         Err(err) => {
             let status = match &err {
-                GatewayError::Evidence(RsiEvidenceError::UntrustedPublisher(_)) => {
+                GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(msg))
+                    if msg.contains("trusted") || msg.contains("allowlist") =>
+                {
                     StatusCode::FORBIDDEN
                 }
-                GatewayError::Evidence(
-                    RsiEvidenceError::InvalidNostrSignature(_)
-                    | RsiEvidenceError::UnsignedOrUnboundTelemetry(_),
-                ) => StatusCode::UNAUTHORIZED,
+                GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(_)) => {
+                    StatusCode::UNAUTHORIZED
+                }
                 GatewayError::Replay(_) => StatusCode::CONFLICT,
                 GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
                 GatewayError::Evidence(_) => StatusCode::UNPROCESSABLE_ENTITY,

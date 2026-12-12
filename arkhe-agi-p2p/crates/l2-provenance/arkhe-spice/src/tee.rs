@@ -786,6 +786,44 @@ impl TeeQuoteVerifier {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+pub trait TeeVerifierBackend: Send + Sync {
+    fn verify_quote(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError>;
+
+    async fn verify_quote_async(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+        self.verify_quote(quote, expected_inference_root)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl TeeVerifierBackend for TeeQuoteVerifier {
+    fn verify_quote(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+        TeeQuoteVerifier::verify_quote(self, quote, expected_inference_root)
+    }
+
+    async fn verify_quote_async(
+        &self,
+        quote: &TeeQuote,
+        expected_inference_root: &Digest32,
+    ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+        TeeQuoteVerifier::verify_quote_async(self, quote, expected_inference_root).await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for TeeQuoteVerifier {
     fn default() -> Self {
         Self::strict_default()
