@@ -6,9 +6,14 @@ interface WasmMmrVerifier {
     proofJson: string,
     expectedRootHex: string
   ): boolean;
+  verify_consistency_proof_json(
+    oldRootHex: string,
+    newRootHex: string,
+    proofJson: string
+  ): boolean;
 }
 
-const PROFILE_ID = "AKG-MMR-v1";
+const PROFILE_ID = "AKG-MMR-v2";
 
 let cachedWasm: WasmMmrVerifier | null = null;
 
@@ -81,7 +86,7 @@ export async function verifyMmrTool(
     const proof = parsed.mmr_proof;
     const checkpoint = parsed.sealed_checkpoint;
 
-    // Require explicit AKG-MMR-v1 profile versioning so legacy O(N) proofs are rejected cleanly.
+    // Require explicit AKG-MMR-v2 profile versioning so legacy AKG-MMR-v1 or unversioned proofs are rejected cleanly.
     if (proof.profile !== PROFILE_ID) {
       return { valid: false };
     }

@@ -384,7 +384,7 @@ fn load_golden_vectors() -> GoldenVectorSet {
     let json_data = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
     assert!(
-        !json_data.trim().is_empty(),
+        !json_data.is_empty(),
         "golden_vectors.json must not be empty"
     );
     serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
@@ -509,17 +509,22 @@ fn run_golden_vectors_native_and_wasm() {
                         "{name} MMR proof verification failed on {}",
                         v.id
                     );
+
+                    // Negative check: mutated leaf must fail closed.
+                    let mut tampered_leaf =
+                        decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
+                    tampered_leaf[0] ^= 0x01;
                     assert!(
                         !verifier.verify_mmr_proof(
                             profile,
-                            &tampered_leaf_hex,
+                            &hex::encode(tampered_leaf),
                             index as u64,
                             leaves.len() as u64,
-                            &actual_hashes,
-                            &actual_dirs,
-                            &actual_root,
+                            &expected_hashes,
+                            &expected_dirs,
+                            expected_root,
                         ),
-                        "{name} verifier erroneously accepted tampered leaf on {}",
+                        "{name} accepted tampered leaf on {}",
                         v.id
                     );
                 }

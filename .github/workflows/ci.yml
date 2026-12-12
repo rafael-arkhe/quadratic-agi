@@ -7,6 +7,9 @@ on:
       - create-quadratic-agi-repo-10910192364603196741
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   ptbr-hygiene:
     name: pt-BR Hygiene Baseline Check
@@ -28,6 +31,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Check uv.lock consistency
         run: uv lock --check

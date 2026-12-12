@@ -108,7 +108,7 @@ impl WormGraph {
         verify_consistency_proof(old_root, new_root, proof)
     }
 
-    /// Alias for [`Self::verify_consistency`].
+    /// Alias for [`Self::verify_consistency`] matching `arkhe_mmr::verify_consistency_proof`.
     pub fn verify_consistency_proof(
         old_root: &[u8; 32],
         new_root: &[u8; 32],

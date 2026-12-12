@@ -1,0 +1,27 @@
+name: Guardrail Audit
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  guardrail-audit:
+    name: Guardrail Hub Audit (quadratic-agi)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-guardrail-audit.yml@9d52cac33de89ab6b46e070c888c63e6a6689c4d
+    with:
+      hub_ref: 9d52cac33de89ab6b46e070c888c63e6a6689c4d
+      validate_precommit: true
+      enforce_sha_pins: true
+      validate_agents_jobs: true
+      artifact_name: guardrail-audit-report-quadratic-agi
