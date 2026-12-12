@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arkhe_mmr::{
-    verify_consistency_proof, verify_inclusion_proof_bytes_checked, ConsistencyProof,
-    InclusionProof, Mmr,
+    verify_consistency_proof_checked, verify_inclusion_proof_checked, ConsistencyProof,
+    InclusionProof, Mmr, PROFILE_ID,
 };
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
@@ -25,6 +25,12 @@ pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
 const RECORD_HASH_DOMAIN: &[u8] = b"arkhe-evidence/record-hash/v1";
 const CHECKPOINT_DOMAIN: &[u8] = b"arkhe-evidential/checkpoint/v2-pqc";
 const ML_DSA_65_CTX: &[u8] = b"arkhe-evidential-v2";
+
+/// Derives the canonical 32-byte leaf digest for an evidential record before
+/// committing it to `AKG-MMR-v2` (`LeafHash = BLAKE3(0x00 || digest)`).
+pub fn record_leaf_digest(leaf_bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(leaf_bytes).as_bytes()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EvidentialError {
@@ -195,27 +201,32 @@ impl SignedCheckpoint {
 pub struct EvidentialReceipt {
     pub record: EvidentialRecord,
     pub tree_size: u64,
+    pub mmr_profile: String,
     pub mmr_root_hex: String,
-    pub inclusion_proof_hex: String,
+    pub leaf_digest_hex: String,
+    pub inclusion_proof: InclusionProof,
     pub checkpoint: SignedCheckpoint,
 }
 
 impl EvidentialReceipt {
-    pub fn decode_inclusion_proof(&self) -> Result<InclusionProof, EvidentialError> {
-        let proof_bytes = hex::decode(&self.inclusion_proof_hex).map_err(|e| {
-            EvidentialError::Serialization(format!("invalid inclusion proof hex: {e}"))
-        })?;
-        serde_json::from_slice(&proof_bytes).map_err(|e| {
-            EvidentialError::Serialization(format!("invalid inclusion proof json: {e}"))
-        })
-    }
-
     pub fn verify_inclusion(&self) -> Result<(), EvidentialError> {
-        let proof = self.decode_inclusion_proof()?;
+        if self.mmr_profile != PROFILE_ID {
+            return Err(EvidentialError::ChainIntegrity(format!(
+                "unexpected MMR profile: expected {PROFILE_ID}, got {}",
+                self.mmr_profile
+            )));
+        }
+        let expected_leaf = record_leaf_digest(&self.record.mmr_leaf_bytes());
+        let receipt_leaf = decode_32(&self.leaf_digest_hex)?;
+        if receipt_leaf != expected_leaf {
+            return Err(EvidentialError::ChainIntegrity(
+                "receipt leaf_digest_hex disagrees with record".to_string(),
+            ));
+        }
         let root = decode_32(&self.mmr_root_hex)?;
-        verify_inclusion_proof_bytes_checked(&self.record.mmr_leaf_bytes(), &proof, &root).map_err(
-            |e| EvidentialError::ChainIntegrity(format!("AKG-MMR-v2 inclusion proof failed: {e}")),
-        )
+        verify_inclusion_proof_checked(&receipt_leaf, &self.inclusion_proof, &root).map_err(|e| {
+            EvidentialError::ChainIntegrity(format!("AKG-MMR-v2 inclusion proof failed: {e}"))
+        })
     }
 }
 
@@ -334,6 +345,7 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
     }
 }
 
+#[allow(clippy::len_without_is_empty)]
 pub trait EvidentialLogClient: Send + Sync {
     fn append(
         &self,
@@ -430,7 +442,7 @@ impl IsolatedEvidentialDaemon {
                 }
                 let rec: EvidentialRecord = serde_json::from_str(&line)
                     .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
-                mmr.append_bytes(&rec.mmr_leaf_bytes());
+                mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
                 records.push(rec);
             }
             EvidentialRecord::verify_slice(&records)?;
@@ -469,7 +481,8 @@ impl IsolatedEvidentialDaemon {
                     return RpcResponse::Err(format!("wal write failed: {e}"));
                 }
 
-                state.mmr.append_bytes(&record.mmr_leaf_bytes());
+                let leaf_digest = record_leaf_digest(&record.mmr_leaf_bytes());
+                state.mmr.append(leaf_digest);
                 state.records.push(record.clone());
 
                 let tree_size = state.mmr.leaf_count();
@@ -477,12 +490,6 @@ impl IsolatedEvidentialDaemon {
                 let inclusion_proof = match state.mmr.generate_proof(index as usize) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::Err(format!("inclusion proof error: {e}")),
-                };
-                let inclusion_proof_bytes = match serde_json::to_vec(&inclusion_proof) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return RpcResponse::Err(format!("inclusion proof serialize error: {e}"))
-                    }
                 };
 
                 let msg =
@@ -511,13 +518,15 @@ impl IsolatedEvidentialDaemon {
                     }
                 }
 
-                RpcResponse::Receipt(EvidentialReceipt {
+                RpcResponse::Receipt(Box::new(EvidentialReceipt {
                     record,
                     tree_size,
+                    mmr_profile: PROFILE_ID.to_string(),
                     mmr_root_hex: hex::encode(mmr_root),
-                    inclusion_proof_hex: hex::encode(inclusion_proof_bytes),
+                    leaf_digest_hex: hex::encode(leaf_digest),
+                    inclusion_proof,
                     checkpoint,
-                })
+                }))
             }
             RpcRequest::Len => RpcResponse::Len(self.state.lock().unwrap().records.len()),
             RpcRequest::AllRecords => {
@@ -542,7 +551,7 @@ impl IsolatedEvidentialDaemon {
                 } else {
                     let mut prefix_mmr = Mmr::new();
                     for rec in &state.records[..second_size as usize] {
-                        prefix_mmr.append_bytes(&rec.mmr_leaf_bytes());
+                        prefix_mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
                     }
                     prefix_mmr.generate_consistency_proof(first_size as usize)
                 };
@@ -579,7 +588,7 @@ enum RpcRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum RpcResponse {
-    Receipt(EvidentialReceipt),
+    Receipt(Box<EvidentialReceipt>),
     Len(usize),
     Records(Vec<EvidentialRecord>),
     Checkpoint(Option<SignedCheckpoint>),
@@ -638,7 +647,7 @@ impl EvidentialLogClient for UnixEvidentialClient {
         timestamp: u64,
     ) -> Result<EvidentialReceipt, EvidentialError> {
         match self.rpc(RpcRequest::Append { payload, timestamp })? {
-            RpcResponse::Receipt(r) => Ok(r),
+            RpcResponse::Receipt(r) => Ok(*r),
             RpcResponse::Err(e) => Err(EvidentialError::Rejected(e)),
             _ => Err(EvidentialError::Rejected("unexpected response".to_string())),
         }
@@ -891,7 +900,7 @@ pub fn verify_records_against_anchor(
         None
     };
     for (idx, rec) in records.iter().enumerate() {
-        mmr.append_bytes(&rec.mmr_leaf_bytes());
+        mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
         if (idx as u64) + 1 == anchored.tree_size {
             prefix_root = Some(mmr.root());
         }
@@ -920,16 +929,14 @@ pub fn verify_records_against_anchor(
     if let Some(proof) = consistency_proof {
         if proof.old_size != anchored.tree_size || proof.new_size != current_size {
             return Err(EvidentialError::AnchorMismatch(format!(
-                "consistency proof size mismatch: expected {} -> {}, got {} -> {}",
+                "MMR consistency proof range mismatch: expected {} -> {}, got {} -> {}",
                 anchored.tree_size, current_size, proof.old_size, proof.new_size
             )));
         }
         let current_root = mmr.root();
-        if !verify_consistency_proof(&anchored_root, &current_root, proof) {
-            return Err(EvidentialError::AnchorMismatch(
-                "MMR consistency proof failed".to_string(),
-            ));
-        }
+        verify_consistency_proof_checked(&anchored_root, &current_root, proof).map_err(|e| {
+            EvidentialError::AnchorMismatch(format!("MMR consistency proof failed: {e}"))
+        })?;
     }
 
     Ok(())
@@ -946,7 +953,6 @@ fn decode_32(hex_str: &str) -> Result<[u8; 32], EvidentialError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_mmr::PROFILE_ID;
 
     #[test]
     fn isolated_daemon_emits_verifiable_akg_mmr_v2_inclusion_and_consistency_proofs() {
@@ -969,10 +975,8 @@ mod tests {
                 .checkpoint
                 .verify_signature()
                 .expect("valid ML-DSA-65 sig");
-            let proof = receipt
-                .decode_inclusion_proof()
-                .expect("decode inclusion proof");
-            assert_eq!(proof.profile, PROFILE_ID);
+            assert_eq!(receipt.mmr_profile, PROFILE_ID);
+            assert_eq!(receipt.inclusion_proof.profile, PROFILE_ID);
             receipt
                 .verify_inclusion()
                 .expect("AKG-MMR-v2 inclusion proof must pass");

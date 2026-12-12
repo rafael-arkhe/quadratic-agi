@@ -1,0 +1,35 @@
+# Baseado no template canônico em rafael-arkhe/arkhe/tools/scripts/pre-commit-config.template.yaml
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10 # v0.17.6
+    hooks:
+      - id: ruff-check
+        files: ^(tools/scripts|scripts|packages/agi-core|causal-topological-blockchain)/.*\.py$
+      - id: ruff-format
+        args: [--check]
+        files: ^(tools/scripts|scripts|packages/agi-core|causal-topological-blockchain)/.*\.py$
+
+  - repo: local
+    hooks:
+      - id: ptbr-hygiene
+        name: Verificador de higiene linguística pt-BR
+        entry: python3 tools/scripts/check_ptbr_hygiene.py
+        language: system
+        pass_filenames: false
+      - id: pt-br-locale
+        name: Guarda de regressão de locale pt-BR
+        entry: python3 scripts/check_pt_br_locale.py
+        language: system
+        pass_filenames: false
+      - id: rustfmt-workspaces
+        name: rustfmt (workspaces Rust)
+        entry: bash -c 'for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do (cd "$ws" && cargo fmt --check) || exit 1; done'
+        language: system
+        files: '\.rs$'
+        pass_filenames: false
+      - id: clippy-workspaces
+        name: clippy (workspaces Rust)
+        entry: bash -c 'for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do (cd "$ws" && cargo clippy --workspace -- -D warnings) || exit 1; done'
+        language: system
+        files: '\.(rs|toml)$'
+        pass_filenames: false

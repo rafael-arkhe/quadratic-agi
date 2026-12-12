@@ -385,7 +385,7 @@ fn load_golden_vectors() -> GoldenVectorSet {
     let json_data = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("Failed to read golden_vectors.json at {:?}: {}", path, e));
     assert!(
-        !json_data.trim().is_empty(),
+        !json_data.is_empty(),
         "golden_vectors.json must not be empty"
     );
     serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json")
@@ -510,6 +510,7 @@ fn run_golden_vectors_native_and_wasm() {
                         "{name} MMR proof verification failed on {}",
                         v.id
                     );
+                    // Negative check: mutated leaf must fail closed.
                     assert!(
                         !verifier.verify_mmr_proof(
                             profile,
@@ -631,6 +632,8 @@ fn run_golden_vectors_native_and_wasm() {
                     } else {
                         assert_eq!(result, expected, "{name} C2PA failed on {}", v.id);
                         let claim_bytes = hex::decode(&result).unwrap();
+                        arkhe_core::canonical::decode(&claim_bytes)
+                            .expect("C2PA canonical CBOR must decode under AKG-CBOR-v1");
                         assert_eq!(
                             verifier.blake3_hash(&claim_bytes),
                             expected_hash,
