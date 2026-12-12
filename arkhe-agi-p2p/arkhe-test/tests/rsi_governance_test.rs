@@ -29,6 +29,49 @@ fn fixture_pubkey() -> [u8; 32] {
         .expect("32-byte x-only pubkey")
 }
 
+fn recompute_bundle_hashes(bundle: &mut RsiEvidenceBundle) {
+    let mut prev_hash = Digest32::ZERO;
+    let mut winding_index: u64 = 0;
+    let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
+
+    for record in &mut bundle.steps {
+        record.payload.metric_delta_hash = record
+            .payload
+            .compute_metric_delta_hash()
+            .expect("canonical metric digest")
+            .to_hex();
+        let canonical_delta = record
+            .payload
+            .to_canonical_json_bytes()
+            .expect("canonical delta JSON");
+        let delta_digest = hash_blake3(&canonical_delta);
+        concatenated_delta_digests.extend_from_slice(delta_digest.as_bytes());
+
+        winding_index = (winding_index + 1) % bundle.quasi_periodic_modulus;
+        let mut transition_input = Vec::with_capacity(32 + 8 + canonical_delta.len());
+        transition_input.extend_from_slice(prev_hash.as_bytes());
+        transition_input.extend_from_slice(&winding_index.to_be_bytes());
+        transition_input.extend_from_slice(&canonical_delta);
+        let next_hash = hash_blake3(&transition_input);
+
+        record.previous_accumulator_hash = prev_hash.to_hex();
+        record.delta_digest = delta_digest.to_hex();
+        record.winding_index = winding_index;
+        record.accumulator_hash = next_hash.to_hex();
+        prev_hash = next_hash;
+    }
+
+    bundle.final_accumulator_hash = prev_hash.to_hex();
+    bundle.nostr_event.content.accumulator_hash = Some(prev_hash.to_hex());
+    bundle.nostr_event.content.delta_bundle_digest =
+        Some(hash_blake3(&concatenated_delta_digests).to_hex());
+    let created_at = bundle.nostr_event.created_at.unwrap_or(1_765_423_038);
+    bundle
+        .nostr_event
+        .sign(&fixture_signing_key(), created_at)
+        .expect("re-sign nostr telemetry");
+}
+
 /// Verifies cross-repository byte-identical canonical JSON and BLAKE3 parity between
 /// Python (`arkhe-rsi-jax/arkhe_rsi_v3_3.py`) and Rust (`arkhe-ann-spec`) under schema v2.
 #[test]
@@ -88,6 +131,7 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
         let next_hash = manual_acc
             .wind_step(&canonical_bytes, &metrics)
             .expect("wind_step must succeed");
+        prev_loss_e6 = Some(record.payload.loss_e6);
         assert_eq!(next_hash.to_hex(), record.accumulator_hash);
         assert_eq!(manual_acc.winding_index(), record.winding_index);
         assert!(

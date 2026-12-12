@@ -977,7 +977,6 @@ pub fn verify_rsi_evidence_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FIXED_POINT_SCALE;
 
     fn build_signed_bundle(
         steps_metrics: &[(i64, i64, i64)],
