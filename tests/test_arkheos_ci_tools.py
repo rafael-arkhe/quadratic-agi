@@ -14,7 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CHECK_SCRIPT = REPO_ROOT / "tools" / "check-reprotest-allowlist.py"
 MIGRATE_SCRIPT = REPO_ROOT / "tools" / "migrate-to-composefs.sh"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
+TOOLCHAIN_CONTAINERFILE = REPO_ROOT / "Containerfile.ci-toolchain"
 WORKFLOW_FILE = REPO_ROOT / ".github" / "workflows" / "arkheos-ci.yml"
+TOOLCHAIN_WORKFLOW_FILE = (
+    REPO_ROOT / ".github" / "workflows" / "arkheos-ci-toolchain.yml"
+)
+TOOLCHAIN_DOC_FILE = REPO_ROOT / "docs" / "arkheos-ci-toolchain.md"
 ALLOWLIST_FILE = REPO_ROOT / "reprotest-allowlist.toml"
 
 
@@ -402,3 +407,106 @@ class TestPipelineContracts:
         content = ALLOWLIST_FILE.read_text(encoding="utf-8")
         assert 'name = "arkhe-pix"' not in content
         assert 'name = "arkhe-gguf"' not in content
+
+    def test_containerfile_dracut_uses_reproducible_flag(self) -> None:
+        content = CONTAINERFILE.read_text(encoding="utf-8")
+        assert re.search(
+            r"dracut\b[^\n]*--reproducible",
+            content,
+        ), "Containerfile must invoke dracut with --reproducible"
+
+    def test_toolchain_containerfile_contracts(self) -> None:
+        assert TOOLCHAIN_CONTAINERFILE.is_file(), "Containerfile.ci-toolchain is missing"
+        os_content = CONTAINERFILE.read_text(encoding="utf-8")
+        tc_content = TOOLCHAIN_CONTAINERFILE.read_text(encoding="utf-8")
+
+        base_match = re.search(
+            r"^FROM (debian:trixie@sha256:[0-9a-f]{64}) AS rootfs$",
+            os_content,
+            re.MULTILINE,
+        )
+        assert base_match is not None
+        pinned_base = base_match.group(1)
+
+        snap_match = re.search(
+            r"^ARG DEBIAN_SNAPSHOT=(\S+)$",
+            os_content,
+            re.MULTILINE,
+        )
+        assert snap_match is not None
+        debian_snapshot = snap_match.group(1)
+
+        assert f"FROM {pinned_base} AS bootc-builder" in tc_content
+        assert f"FROM {pinned_base} AS toolchain" in tc_content
+        assert f"ARG DEBIAN_SNAPSHOT={debian_snapshot}" in tc_content
+        assert "http://snapshot.debian.org/debian trixie main" in tc_content
+        assert "/etc/apt/sources.list.d/debian.sources" in tc_content
+
+        for pkg in (
+            "diffoscope",
+            "reprotest",
+            "devscripts",
+            "qemu-system-x86",
+            "qemu-utils",
+            "ovmf",
+            "python3-pytest",
+        ):
+            assert re.search(rf"\b{re.escape(pkg)}\b", tc_content), (
+                f"Containerfile.ci-toolchain must install {pkg}"
+            )
+
+        assert re.search(r"^ARG BOOTC_VERSION=[0-9]+\.[0-9]+\.[0-9]+$", tc_content, re.MULTILINE)
+        assert re.search(r"^ARG BOOTC_SRC_SHA256=[0-9a-f]{64}$", tc_content, re.MULTILINE)
+        assert re.search(r"^ARG BOOTC_VENDOR_SHA256=[0-9a-f]{64}$", tc_content, re.MULTILINE)
+        assert "test -f Cargo.lock" in tc_content
+        assert "cargo build --release --locked --offline" in tc_content
+        assert "GITHUB_TOKEN" not in tc_content
+        assert "PRIVATE KEY" not in tc_content
+
+    def test_workflow_hermetic_toolchain_and_triggers_contracts(self) -> None:
+        content = WORKFLOW_FILE.read_text(encoding="utf-8")
+        os_content = CONTAINERFILE.read_text(encoding="utf-8")
+
+        snap_match = re.search(
+            r"^ARG DEBIAN_SNAPSHOT=(\S+)$",
+            os_content,
+            re.MULTILINE,
+        )
+        assert snap_match is not None
+        assert f'DEBIAN_SNAPSHOT: "{snap_match.group(1)}"' in content
+
+        # Active branch and unrestricted pull_request triggers
+        assert "create-quadratic-agi-repo-10910192364603196741" in content
+        assert re.search(r"^\s*pull_request:\s*$", content, re.MULTILINE)
+
+        # Pinned hermetic toolchain image by immutable @sha256: digest
+        assert re.search(
+            r'TOOLCHAIN_IMAGE:\s*"ghcr\.io/[^"]+@sha256:[0-9a-f]{64}"',
+            content,
+        )
+
+        # Zero unpinned apt-get install or cargo install steps in arkheos-ci.yml
+        assert "apt-get install" not in content
+        assert "cargo install" not in content
+
+        # Contract test suite executes in CI
+        assert "tests/test_arkheos_ci_tools.py" in content
+
+        # Fail-closed reprotest discovery (no silent exit 0 on empty packages)
+        assert "tools/check-reprotest-allowlist.py discover --fail-on-empty" in content
+        assert "skipping reprotest" not in content
+        assert "exit 0" not in content
+
+    def test_toolchain_publish_workflow_and_docs_exist(self) -> None:
+        assert TOOLCHAIN_WORKFLOW_FILE.is_file()
+        wf_content = TOOLCHAIN_WORKFLOW_FILE.read_text(encoding="utf-8")
+        assert "Containerfile.ci-toolchain" in wf_content
+        assert "ghcr.io/arkhe-os/arkhe-ci-toolchain" in wf_content
+        assert "--digestfile" in wf_content
+        assert "create-quadratic-agi-repo-10910192364603196741" in wf_content
+
+        assert TOOLCHAIN_DOC_FILE.is_file()
+        doc_content = TOOLCHAIN_DOC_FILE.read_text(encoding="utf-8")
+        assert "DEBIAN_SNAPSHOT" in doc_content
+        assert "Containerfile.ci-toolchain" in doc_content
+        assert "TOOLCHAIN_IMAGE" in doc_content
