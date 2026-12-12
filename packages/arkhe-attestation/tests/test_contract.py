@@ -1,4 +1,6 @@
 from dataclasses import FrozenInstanceError, replace
+import hashlib
+import json
 
 import pytest
 
@@ -34,7 +36,6 @@ def _valid_attestation(**overrides):
     sign = overrides.pop("sign", True)
     base_fields.update(overrides)
     att = Attestation(**base_fields)
-
     if sign:
         try:
             att = att.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
@@ -54,6 +55,20 @@ def test_evaluate_success():
         trusted_ed25519_keys=trusted_ed,
         trusted_mldsa65_keys=trusted_pq,
     )
+    assert dec == GateDecision(allowed=True, reason="ok")
+
+
+def test_evaluate_success_single_signatures():
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    base, _, _ = _valid_attestation(sign=False)
+    ed_att = base.with_ed25519_signature(ed_sk, public_key=ed_pk)
+    assert evaluate(ed_att, trusted_keys=[ed_pk]) == GateDecision(
+        allowed=True, reason="ok"
+    )
+
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    pq_att = base.with_mldsa65_signature(pq_pk, pq_sk)
+    dec = evaluate(pq_att, trusted_keys=[pq_pk])
     assert dec == GateDecision(allowed=True, reason="ok")
 
 
@@ -289,10 +304,53 @@ def test_evaluate_rejects_untrusted_keys_and_swapped_key_lists():
 
 
 def test_no_unkeyed_sha256_compute_record_hash():
-    assert not hasattr(Attestation, "compute_record_hash")
-    att, _, _ = _valid_attestation()
+    att, trusted_ed, trusted_pq = _valid_attestation()
     cbor_bytes, rfc0002_digest, sig_msg = att.canonicalize_rfc0002()
     assert len(cbor_bytes) > 0
     assert len(rfc0002_digest) == 64
     assert len(sig_msg) > 32
     assert att.record_hash == att.compute_digest()
+    assert att.compute_record_hash() == att.compute_digest()
+
+    forged_payload = {
+        "name": att.name,
+        "item_count": att.item_count,
+        "falsifier_count": att.falsifier_count,
+        "status": att.status,
+        "artifact_hash": att.artifact_hash,
+        "tree_commit": att.tree_commit,
+        "counterexamples_executed": att.counterexamples_executed,
+        "counterexamples_survived": att.counterexamples_survived,
+        "counterexamples_equivalent": att.counterexamples_equivalent,
+    }
+    sha256_hash = hashlib.sha256(
+        json.dumps(forged_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    forged = replace(att, record_hash=sha256_hash)
+    dec = evaluate(
+        forged,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec.allowed is False
+    assert "record_hash" in dec.reason
+
+
+def test_evaluate_rejects_unsigned_empty_trusted_keys_and_untrusted_key():
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    base, _, _ = _valid_attestation(sign=False)
+    unsigned = replace(base, record_hash=base.compute_digest())
+    assert evaluate(unsigned, trusted_keys=[ed_pk]).allowed is False
+
+    signed = base.with_ed25519_signature(ed_sk, public_key=ed_pk)
+    assert evaluate(signed).allowed is False
+    assert evaluate(signed, trusted_keys=[]).allowed is False
+
+    other_pk, _ = generate_ed25519_keypair()
+    assert evaluate(signed, trusted_keys=[other_pk]).allowed is False
+
+    tampered_sig = replace(
+        signed,
+        signature=bytes([signed.signature[0] ^ 0xFF]) + signed.signature[1:],
+    )
+    assert evaluate(tampered_sig, trusted_keys=[ed_pk]).allowed is False

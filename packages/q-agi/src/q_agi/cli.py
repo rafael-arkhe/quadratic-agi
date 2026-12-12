@@ -9,6 +9,7 @@ Uso:
     q-agi gate --attestation-file att.json --trusted-keys-file keys.json
 """
 import argparse
+from dataclasses import replace
 import hashlib
 import hmac
 import json
@@ -18,6 +19,7 @@ import sys
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from arkhe_attestation import (
+    derive_ed25519_public_key,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
 )
@@ -61,17 +63,24 @@ _ATTESTATION_RFC0002_FIELDS = (
     "rfc0002_digest",
 )
 
+_OPTIONAL_SIGNATURE_FIELDS = (
+    "signature_algorithm",
+    "signer_public_key",
+    "public_key",
+    "signature",
+)
+
 _ALL_ATTESTATION_FIELDS = (
     set(_ATTESTATION_CORE_FIELDS)
     | set(_ATTESTATION_HEX_FIELDS)
     | set(_ATTESTATION_RFC0002_FIELDS)
+    | set(_OPTIONAL_SIGNATURE_FIELDS)
 )
 
 
 def _resolve_git_commit() -> str:
     """Resolve o commit real do repositório git atual; falha fechado ('') se indisponível."""
-    search_dirs = [Path.cwd(), Path(__file__).resolve().parent]
-    for directory in search_dirs:
+    for directory in (Path.cwd(), Path(__file__).resolve().parent):
         try:
             proc = subprocess.run(
                 ["git", "rev-parse", "HEAD"],
@@ -96,6 +105,133 @@ def _compute_model_hash(payload: Dict[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _load_key_bytes(path: str) -> bytes:
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return raw
+    if text and len(text) % 2 == 0:
+        try:
+            return bytes.fromhex(text)
+        except ValueError:
+            pass
+    return raw
+
+
+def _load_signing_key(
+    signing_key_path: str,
+    public_key_path: Optional[str] = None,
+    algorithm: Optional[str] = None,
+) -> Tuple[str, bytes, bytes]:
+    raw = Path(signing_key_path).read_bytes()
+    explicit_pk = _load_key_bytes(public_key_path) if public_key_path else None
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = None
+
+    if isinstance(parsed, dict):
+        sk_hex = parsed.get("secret_key")
+        if not isinstance(sk_hex, str) or not sk_hex.strip():
+            raise ValueError("arquivo JSON de chave deve conter secret_key hexadecimal")
+        secret_key = bytes.fromhex(sk_hex.strip())
+        alg = (algorithm or parsed.get("algorithm") or "").strip().lower()
+        if not alg:
+            if len(secret_key) == 32:
+                alg = "ed25519"
+            elif len(secret_key) == 4032:
+                alg = "ml-dsa-65"
+            else:
+                raise ValueError("não foi possível inferir o algoritmo da chave de assinatura")
+        pk_hex = parsed.get("public_key")
+        if explicit_pk is not None:
+            public_key = explicit_pk
+        elif isinstance(pk_hex, str) and pk_hex.strip():
+            public_key = bytes.fromhex(pk_hex.strip())
+        elif alg == "ed25519":
+            public_key = derive_ed25519_public_key(secret_key)
+        else:
+            raise ValueError("public_key obrigatório para chaves ML-DSA-65")
+        return alg, public_key, secret_key
+
+    key_bytes = _load_key_bytes(signing_key_path)
+    alg = (algorithm or "").strip().lower()
+
+    if not alg:
+        if len(key_bytes) in (32, 64):
+            alg = "ed25519"
+        elif len(key_bytes) == 4032:
+            alg = "ml-dsa-65"
+        else:
+            raise ValueError(
+                f"tamanho de chave de assinatura não suportado: {len(key_bytes)} bytes"
+            )
+
+    if alg == "ed25519":
+        if len(key_bytes) == 64:
+            secret_key = key_bytes[:32]
+            public_key = explicit_pk if explicit_pk is not None else key_bytes[32:]
+        elif len(key_bytes) == 32:
+            secret_key = key_bytes
+            public_key = (
+                explicit_pk
+                if explicit_pk is not None
+                else derive_ed25519_public_key(secret_key)
+            )
+        else:
+            raise ValueError(
+                f"chave secreta Ed25519 inválida: esperado 32 ou 64 bytes, recebido {len(key_bytes)}"
+            )
+        return "ed25519", public_key, secret_key
+
+    if alg in ("ml-dsa-65", "mldsa65"):
+        if len(key_bytes) != 4032:
+            raise ValueError(
+                f"chave secreta ML-DSA-65 inválida: esperado 4032 bytes, recebido {len(key_bytes)}"
+            )
+        if explicit_pk is None:
+            raise ValueError(
+                "chave pública (--public-key ou arquivo JSON) obrigatória para ML-DSA-65"
+            )
+        return "ml-dsa-65", explicit_pk, key_bytes
+
+    raise ValueError(f"algoritmo de assinatura não suportado: {alg}")
+
+
+def _load_single_trusted_keys(path: str) -> Tuple[Optional[list[bytes]], str]:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        return None, f"erro ao ler arquivo de chaves confiáveis: {exc}"
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        if len(raw) in (32, 1952):
+            return [raw], ""
+        return None, "JSON inválido no arquivo de chaves confiáveis"
+
+    if isinstance(parsed, dict):
+        entries = parsed.get("trusted_keys", parsed.get("keys"))
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        return None, "arquivo de chaves confiáveis deve ser uma lista ou objeto JSON"
+
+    if not isinstance(entries, list):
+        return None, "trusted_keys deve ser uma lista de chaves hexadecimais"
+
+    keys: list[bytes] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            return None, "cada chave confiável deve ser uma string hexadecimal não vazia"
+        try:
+            keys.append(bytes.fromhex(entry.strip()))
+        except ValueError:
+            return None, "hexadecimal inválido em trusted_keys"
+    return keys, ""
 def _aggregate_status(report: Dict[str, Dict[str, Any]]) -> VerificationStatus:
     if not report:
         return VerificationStatus.CONJECTURE
@@ -176,18 +312,7 @@ def build_attestation_from_verification(
         counterexamples_survived=counterexamples_survived,
         counterexamples_equivalent=0,
     )
-    return AssumptionAttestation.from_domain(
-        name=base.name,
-        assumption_count=base.item_count,
-        falsifier_count=base.falsifier_count,
-        status=base.status,
-        model_hash=base.artifact_hash,
-        tree_commit=base.tree_commit,
-        counterexamples_executed=base.counterexamples_executed,
-        counterexamples_survived=base.counterexamples_survived,
-        counterexamples_equivalent=base.counterexamples_equivalent,
-        record_hash=base.compute_digest(),
-    )
+    return replace(base, record_hash=base.compute_digest())
 
 
 def serialize_attestation_bundle(att: AssumptionAttestation) -> Dict[str, Any]:
@@ -225,7 +350,7 @@ def _decode_optional_hex(data: Dict[str, Any], key: str) -> Tuple[Optional[bytes
     if not isinstance(val, str) or not val.strip():
         return None, f"campo hexadecimal inválido: {key}"
     try:
-        return bytes.fromhex(val), ""
+        return bytes.fromhex(val.strip()), ""
     except ValueError:
         return None, f"hexadecimal malformado em {key}"
 
@@ -259,6 +384,18 @@ def _load_attestation_file(path: str) -> Tuple[Optional[AssumptionAttestation], 
             return None, err
         decoded_hex[key] = decoded
 
+    sig_alg = data.get("signature_algorithm")
+    if sig_alg is not None and not isinstance(sig_alg, str):
+        return None, "campo signature_algorithm deve ser string"
+
+    pk_key = "signer_public_key" if data.get("signer_public_key") is not None else "public_key"
+    single_pk, pk_err = _decode_optional_hex(data, pk_key)
+    if pk_err:
+        return None, pk_err
+    single_sig, sig_err = _decode_optional_hex(data, "signature")
+    if sig_err:
+        return None, sig_err
+
     att = AssumptionAttestation(
         name=data["name"],
         item_count=data["item_count"],
@@ -270,6 +407,9 @@ def _load_attestation_file(path: str) -> Tuple[Optional[AssumptionAttestation], 
         counterexamples_survived=data["counterexamples_survived"],
         counterexamples_equivalent=data["counterexamples_equivalent"],
         record_hash=data["record_hash"],
+        signature_algorithm=sig_alg,
+        signer_public_key=single_pk,
+        signature=single_sig,
         ed25519_public_key=decoded_hex["ed25519_public_key_hex"],
         ed25519_signature=decoded_hex["ed25519_signature_hex"],
         mldsa65_public_key=decoded_hex["mldsa65_public_key_hex"],
@@ -353,6 +493,11 @@ def main(argv=None):
         metavar="PATH",
         help="Caminho para o arquivo JSON com chaves públicas confiáveis Ed25519 e ML-DSA-65",
     )
+    p_gate.add_argument(
+        "--trusted-keys",
+        metavar="PATH",
+        help="Caminho para o arquivo de chaves públicas confiáveis (JSON ou binário)",
+    )
 
     p_verify = sub.add_parser("verify", help="Executar falsificadores registrados")
     p_verify.add_argument(
@@ -376,6 +521,21 @@ def main(argv=None):
         "--attestation-out",
         metavar="PATH",
         help="Emitir atestação RFC-0002 assinada (Ed25519 + ML-DSA-65) para PATH (ou '-' para stdout)",
+    )
+    p_verify.add_argument(
+        "--signing-key",
+        metavar="PATH",
+        help="Caminho para a chave secreta Ed25519 ou ML-DSA-65 (binário ou JSON)",
+    )
+    p_verify.add_argument(
+        "--public-key",
+        metavar="PATH",
+        help="Caminho opcional para a chave pública correspondente à --signing-key",
+    )
+    p_verify.add_argument(
+        "--signature-algorithm",
+        choices=("ed25519", "ml-dsa-65"),
+        help="Algoritmo de assinatura (inferido automaticamente se omitido)",
     )
 
     p_mit = sub.add_parser(
@@ -412,33 +572,33 @@ def main(argv=None):
         if att is None:
             print(json.dumps({"allowed": False, "reason": err}, indent=2))
             return 1
-        trusted_ed, trusted_pq, key_err = _load_trusted_keys(
-            args.trusted_keys_file
-        )
-        if key_err:
-            print(json.dumps({"allowed": False, "reason": key_err}, indent=2))
-            return 1
-        d = evaluate_attestation(
-            att,
-            trusted_ed25519_keys=trusted_ed,
-            trusted_mldsa65_keys=trusted_pq,
-        )
+        if args.trusted_keys_file:
+            trusted_ed, trusted_pq, key_err = _load_trusted_keys(
+                args.trusted_keys_file
+            )
+            if key_err:
+                print(json.dumps({"allowed": False, "reason": key_err}, indent=2))
+                return 1
+            d = evaluate_attestation(
+                att,
+                trusted_ed25519_keys=trusted_ed,
+                trusted_mldsa65_keys=trusted_pq,
+            )
+        elif args.trusted_keys:
+            loaded_keys, key_err = _load_single_trusted_keys(args.trusted_keys)
+            if loaded_keys is None:
+                print(json.dumps({"allowed": False, "reason": key_err}, indent=2))
+                return 1
+            d = evaluate_attestation(att, trusted_keys=loaded_keys)
+        else:
+            d = evaluate_attestation(att)
+
         print(
             json.dumps(
                 {
                     "allowed": d.allowed,
                     "reason": d.reason,
-                    "attestation": {
-                        "name": att.name,
-                        "item_count": att.item_count,
-                        "falsifier_count": att.falsifier_count,
-                        "status": att.status,
-                        "artifact_hash": att.artifact_hash,
-                        "tree_commit": att.tree_commit,
-                        "counterexamples_executed": att.counterexamples_executed,
-                        "counterexamples_survived": att.counterexamples_survived,
-                        "counterexamples_equivalent": att.counterexamples_equivalent,
-                    },
+                    "attestation": att.to_dict(),
                 },
                 indent=2,
             )
@@ -470,29 +630,47 @@ def main(argv=None):
                 )
                 return 1
 
-            try:
-                if args.signing_keys_file:
-                    ed_pk, ed_sk, pq_pk, pq_sk = _load_signing_keys(
-                        args.signing_keys_file
+            if args.signing_key and not args.signing_keys_file:
+                try:
+                    alg, pk, sk = _load_signing_key(
+                        args.signing_key,
+                        public_key_path=args.public_key,
+                        algorithm=args.signature_algorithm,
                     )
-                else:
-                    ed_pk, ed_sk = generate_ed25519_keypair()
-                    pq_pk, pq_sk = generate_mldsa65_keypair()
-            except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
-                print(
-                    json.dumps(
-                        {"error": f"erro ao carregar chaves de assinatura: {exc}"},
-                        indent=2,
+                    if alg == "ed25519":
+                        signed_single = base_att.with_ed25519_signature(sk, public_key=pk)
+                    elif alg in ("ml-dsa-65", "mldsa65"):
+                        signed_single = base_att.with_mldsa65_signature(pk, sk)
+                    else:
+                        raise ValueError(f"algoritmo não suportado: {alg}")
+                except (OSError, ValueError) as exc:
+                    print(json.dumps({"error": str(exc)}, indent=2))
+                    return 1
+                payload = json.dumps(signed_single.to_dict(), indent=2, sort_keys=True)
+            else:
+                try:
+                    if args.signing_keys_file:
+                        ed_pk, ed_sk, pq_pk, pq_sk = _load_signing_keys(
+                            args.signing_keys_file
+                        )
+                    else:
+                        ed_pk, ed_sk = generate_ed25519_keypair()
+                        pq_pk, pq_sk = generate_mldsa65_keypair()
+                except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
+                    print(
+                        json.dumps(
+                            {"error": f"erro ao carregar chaves de assinatura: {exc}"},
+                            indent=2,
+                        )
                     )
-                )
-                return 1
+                    return 1
 
-            signed_att = base_att.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
-            payload = json.dumps(
-                serialize_attestation_bundle(signed_att),
-                indent=2,
-                sort_keys=True,
-            )
+                signed_att = base_att.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+                payload = json.dumps(
+                    serialize_attestation_bundle(signed_att),
+                    indent=2,
+                    sort_keys=True,
+                )
             if args.attestation_out == "-":
                 print(payload)
                 return 0

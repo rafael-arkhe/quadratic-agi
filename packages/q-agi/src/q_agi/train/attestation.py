@@ -8,8 +8,8 @@ Adaptado do VerifierAttestation do quadratic-agi:
 """
 
 from dataclasses import dataclass
-from typing import Optional, Sequence
-from arkhe_attestation import Attestation, GateDecision, evaluate
+from typing import Optional, Sequence, Union
+from arkhe_attestation import Attestation, GateDecision, SignedAttestation, evaluate
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,9 @@ class AssumptionAttestation(Attestation):
         counterexamples_survived=0,
         counterexamples_equivalent=0,
         record_hash: Optional[str] = None,
+        signature_algorithm: Optional[str] = None,
+        signer_public_key: Optional[bytes] = None,
+        signature: Optional[bytes] = None,
         ed25519_public_key: Optional[bytes] = None,
         ed25519_signature: Optional[bytes] = None,
         mldsa65_public_key: Optional[bytes] = None,
@@ -43,6 +46,9 @@ class AssumptionAttestation(Attestation):
             counterexamples_survived=counterexamples_survived,
             counterexamples_equivalent=counterexamples_equivalent,
             record_hash=record_hash,
+            signature_algorithm=signature_algorithm,
+            signer_public_key=signer_public_key,
+            signature=signature,
             ed25519_public_key=ed25519_public_key,
             ed25519_signature=ed25519_signature,
             mldsa65_public_key=mldsa65_public_key,
@@ -51,7 +57,8 @@ class AssumptionAttestation(Attestation):
 
 
 def evaluate_attestation(
-    att: AssumptionAttestation,
+    att: Union[AssumptionAttestation, SignedAttestation],
+    trusted_keys: Optional[Sequence[bytes]] = None,
     *,
     trusted_ed25519_keys: Sequence[bytes] = (),
     trusted_mldsa65_keys: Sequence[bytes] = (),
@@ -62,6 +69,7 @@ def evaluate_attestation(
 ) -> GateDecision:
     return evaluate(
         att,
+        trusted_keys=trusted_keys,
         trusted_ed25519_keys=trusted_ed25519_keys,
         trusted_mldsa65_keys=trusted_mldsa65_keys,
         ed25519_public_key=ed25519_public_key,

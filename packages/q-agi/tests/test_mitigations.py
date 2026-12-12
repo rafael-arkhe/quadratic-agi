@@ -249,10 +249,10 @@ def test_hourglass_not_adoptable():
     assert "fee_market_emerges" in critical
 
 
-def test_hourglass_no_confiscation_verified():
+def test_hourglass_no_confiscation_conjecture():
     m = make_hourglass_v2()
     a = next(a for a in m.assumptions if a.name == "no_confiscation")
-    assert a.status == "verified"
+    assert a.status == "conjecture"
 
 
 def test_hourglass_p2pk_count_partial():

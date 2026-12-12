@@ -1,9 +1,14 @@
 //! Mitigações de RSI com verificação de assinatura, quórum constitucional,
-//! vínculo ao pacote e proteção contra replay na janela de épocas.
+//! vínculo ao pacote, proteção contra replay, preservação de guardrails (`INV-ARKHE-15`)
+//! e limites do envelope constitucional (`INV-ARKHE-17`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
-use arkhe_core::registry::ArkheInvariant;
+use arkhe_core::governance::{
+    ConstitutionalEnvelope, GovernanceVerifier, GuardrailPolicyDelta, RsiUpdatePackage,
+};
+use arkhe_core::registry::{ArkheInvariant, VerificationOutcome};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
@@ -34,7 +39,8 @@ pub struct ValidationEvidence {
 pub struct RsiMitigations {
     pub current_epoch: u64,
     pub constitutional_quorum: usize,
-    consumed_evidence: BTreeMap<[u8; 32], u64>,
+    authorized_verifiers: Vec<VerifyingKey>,
+    consumed_evidence: Mutex<BTreeMap<[u8; 32], u64>>,
 }
 
 impl RsiMitigations {
@@ -51,7 +57,8 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: MIN_CONSTITUTIONAL_QUORUM,
-            consumed_evidence: BTreeMap::new(),
+            authorized_verifiers: Vec::new(),
+            consumed_evidence: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -59,7 +66,23 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: quorum.max(MIN_CONSTITUTIONAL_QUORUM),
-            consumed_evidence: BTreeMap::new(),
+            authorized_verifiers: Vec::new(),
+            consumed_evidence: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Constrói `RsiMitigations` com lista explícita de verificadores autorizados
+    /// para uso direto como [`GovernanceVerifier`] no [`arkhe_core::ArkheKernel`].
+    pub fn with_authorized_verifiers(
+        current_epoch: u64,
+        quorum: usize,
+        authorized_verifiers: Vec<VerifyingKey>,
+    ) -> Self {
+        Self {
+            current_epoch,
+            constitutional_quorum: quorum.max(MIN_CONSTITUTIONAL_QUORUM),
+            authorized_verifiers,
+            consumed_evidence: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -91,10 +114,139 @@ impl RsiMitigations {
         hasher.finalize().into()
     }
 
-    fn prune_expired_consumed(&mut self) {
+    /// Verifica `INV-ARKHE-15`: nenhum reparo ou emenda pode atenuar guardrails ou reduzir quórum.
+    pub fn verify_guardrail_non_weakening(delta: &GuardrailPolicyDelta) -> bool {
+        if delta.weakens_rejecting_guardrail {
+            return false;
+        }
+        if !delta
+            .previous_required_invariants
+            .is_subset(&delta.proposed_required_invariants)
+        {
+            return false;
+        }
+        if delta.proposed_min_quorum < delta.previous_min_quorum
+            || delta.proposed_min_quorum < MIN_CONSTITUTIONAL_QUORUM
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Verifica `INV-ARKHE-17`: a autoridade adaptativa permanece estritamente dentro do envelope constitucional.
+    pub fn verify_constitutional_envelope(envelope: &ConstitutionalEnvelope) -> bool {
+        if !envelope.within_constitutional_bounds {
+            return false;
+        }
+        if envelope.observed_weight_delta_bps > envelope.max_weight_delta_bps {
+            return false;
+        }
+        if !envelope
+            .requested_capability_scope
+            .is_subset(&envelope.allowed_capability_scope)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn verify_update_internal(
+        &self,
+        update: &Update,
+        package_bytes: &[u8],
+        evidences: &[ValidationEvidence],
+        authorized_verifiers: &[VerifyingKey],
+    ) -> VerificationOutcome {
+        let Ok(mut consumed) = self.consumed_evidence.lock() else {
+            return VerificationOutcome::Inconclusive;
+        };
+
         let min_epoch = self.current_epoch.saturating_sub(MAX_EPOCH_WINDOW);
-        self.consumed_evidence
-            .retain(|_, &mut epoch| epoch >= min_epoch);
+        consumed.retain(|_, &mut epoch| epoch >= min_epoch);
+
+        // 1. Pacote corresponde? (INV-ARKHE-09)
+        let mut hasher = Sha256::new();
+        hasher.update(package_bytes);
+        let computed_package: [u8; 32] = hasher.finalize().into();
+        if computed_package != update.package_hash {
+            return VerificationOutcome::Fail;
+        }
+
+        if evidences.is_empty() || authorized_verifiers.is_empty() {
+            return VerificationOutcome::Fail;
+        }
+
+        let required_quorum = if update.changes_constitution {
+            self.constitutional_quorum.max(MIN_CONSTITUTIONAL_QUORUM)
+        } else {
+            1
+        };
+
+        let expected_update_hash = Self::hash_update(update);
+        let mut seen_verifiers = BTreeSet::new();
+        let mut pending_digests: Vec<([u8; 32], u64)> = Vec::with_capacity(evidences.len());
+
+        for ev in evidences {
+            // 2. Evidência corresponde à atualização?
+            if ev.update_hash != expected_update_hash {
+                return VerificationOutcome::Fail;
+            }
+
+            // 3. Aprovada?
+            if !ev.approved {
+                return VerificationOutcome::Fail;
+            }
+
+            // 4. Época válida? (INV-ARKHE-10)
+            if ev.epoch > self.current_epoch {
+                return VerificationOutcome::Fail;
+            }
+            if self.current_epoch.saturating_sub(ev.epoch) > MAX_EPOCH_WINDOW {
+                return VerificationOutcome::Fail;
+            }
+
+            // 5. Verificador autorizado e distinto? (INV-ARKHE-14)
+            let Ok(vk) = VerifyingKey::from_bytes(&ev.verifier_public_key) else {
+                return VerificationOutcome::Fail;
+            };
+            if !authorized_verifiers.contains(&vk) {
+                return VerificationOutcome::Fail;
+            }
+            if !seen_verifiers.insert(ev.verifier_public_key) {
+                return VerificationOutcome::Fail;
+            }
+
+            // 6. Proteção contra replay na mesma janela de épocas. (INV-ARKHE-07)
+            let digest = Self::evidence_digest(ev);
+            if consumed.contains_key(&digest) {
+                return VerificationOutcome::Fail;
+            }
+
+            // 7. Assinatura estrita válida sobre (update_hash || report_hash || epoch || approved).
+            let Ok(sig) = Signature::from_slice(&ev.verifier_signature) else {
+                return VerificationOutcome::Fail;
+            };
+            let mut msg = Vec::with_capacity(32 + 32 + 8 + 1);
+            msg.extend_from_slice(&ev.update_hash);
+            msg.extend_from_slice(&ev.report_hash);
+            msg.extend_from_slice(&ev.epoch.to_le_bytes());
+            msg.push(u8::from(ev.approved));
+            if vk.verify_strict(&msg, &sig).is_err() {
+                return VerificationOutcome::Fail;
+            }
+
+            pending_digests.push((digest, ev.epoch));
+        }
+
+        if seen_verifiers.len() < required_quorum {
+            return VerificationOutcome::Fail;
+        }
+
+        for (digest, epoch) in pending_digests {
+            consumed.insert(digest, epoch);
+        }
+
+        VerificationOutcome::Pass
     }
 
     /// Verifica de forma fail-closed:
@@ -114,97 +266,64 @@ impl RsiMitigations {
         evidences: &[ValidationEvidence],
         authorized_verifiers: &[VerifyingKey],
     ) -> bool {
-        self.prune_expired_consumed();
+        self.verify_update_internal(update, package_bytes, evidences, authorized_verifiers)
+            == VerificationOutcome::Pass
+    }
+}
 
-        // 1. Pacote corresponde?
-        let mut hasher = Sha256::new();
-        hasher.update(package_bytes);
-        let computed_package: [u8; 32] = hasher.finalize().into();
-        if computed_package != update.package_hash {
-            return false;
+impl GovernanceVerifier for RsiMitigations {
+    fn covered_invariants(&self) -> &[ArkheInvariant] {
+        &Self::COVERED_INVARIANTS
+    }
+
+    fn verify_model_update(&self, package: &RsiUpdatePackage) -> VerificationOutcome {
+        // INV-ARKHE-15: proibição explícita de enfraquecimento de guardrails.
+        if !Self::verify_guardrail_non_weakening(&package.guardrail_delta) {
+            return VerificationOutcome::Fail;
         }
 
-        if evidences.is_empty() {
-            return false;
+        // INV-ARKHE-17: permanência estrita dentro do envelope constitucional.
+        if !Self::verify_constitutional_envelope(&package.envelope) {
+            return VerificationOutcome::Fail;
         }
 
-        let required_quorum = if update.changes_constitution {
-            self.constitutional_quorum.max(MIN_CONSTITUTIONAL_QUORUM)
-        } else {
-            1
+        let update = Update {
+            changes_weights: package.changes_weights,
+            changes_constitution: package.changes_constitution,
+            description: package.description.clone(),
+            package_hash: package.package_hash,
         };
 
-        let expected_update_hash = Self::hash_update(update);
-        let mut seen_verifiers = BTreeSet::new();
-        let mut pending_digests: Vec<([u8; 32], u64)> = Vec::with_capacity(evidences.len());
-
-        for ev in evidences {
-            // 2. Evidência corresponde à atualização?
-            if ev.update_hash != expected_update_hash {
-                return false;
-            }
-
-            // 3. Aprovada?
-            if !ev.approved {
-                return false;
-            }
-
-            // 4. Época válida?
-            if ev.epoch > self.current_epoch {
-                return false;
-            }
-            if self.current_epoch.saturating_sub(ev.epoch) > MAX_EPOCH_WINDOW {
-                return false;
-            }
-
-            // 5. Verificador autorizado e distinto?
-            let Ok(vk) = VerifyingKey::from_bytes(&ev.verifier_public_key) else {
-                return false;
+        let mut converted = Vec::with_capacity(package.evidences.len());
+        for ev in &package.evidences {
+            let Ok(sig_arr): Result<[u8; 64], _> = ev.verifier_signature.as_slice().try_into()
+            else {
+                return VerificationOutcome::Fail;
             };
-            if !authorized_verifiers.contains(&vk) {
-                return false;
-            }
-            if !seen_verifiers.insert(ev.verifier_public_key) {
-                return false;
-            }
-
-            // 6. Proteção contra replay na mesma janela de épocas.
-            let digest = Self::evidence_digest(ev);
-            if self.consumed_evidence.contains_key(&digest) {
-                return false;
-            }
-
-            // 7. Assinatura estrita válida sobre (update_hash || report_hash || epoch || approved).
-            let Ok(sig) = Signature::from_slice(&ev.verifier_signature) else {
-                return false;
-            };
-            let mut msg = Vec::with_capacity(32 + 32 + 8 + 1);
-            msg.extend_from_slice(&ev.update_hash);
-            msg.extend_from_slice(&ev.report_hash);
-            msg.extend_from_slice(&ev.epoch.to_le_bytes());
-            msg.push(u8::from(ev.approved));
-            if vk.verify_strict(&msg, &sig).is_err() {
-                return false;
-            }
-
-            pending_digests.push((digest, ev.epoch));
+            converted.push(ValidationEvidence {
+                update_hash: ev.update_hash,
+                report_hash: ev.report_hash,
+                verifier_signature: sig_arr,
+                verifier_public_key: ev.verifier_public_key,
+                epoch: ev.epoch,
+                approved: ev.approved,
+            });
         }
 
-        if seen_verifiers.len() < required_quorum {
-            return false;
-        }
-
-        for (digest, epoch) in pending_digests {
-            self.consumed_evidence.insert(digest, epoch);
-        }
-
-        true
+        self.verify_update_internal(
+            &update,
+            &package.package_bytes,
+            &converted,
+            &self.authorized_verifiers,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_core::capabilities::Capability;
+    use arkhe_core::governance::{AuthorityOrigin, RsiValidationEvidence};
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
 
@@ -244,6 +363,49 @@ mod tests {
             verifier_public_key: sk.verifying_key().to_bytes(),
             epoch,
             approved,
+        }
+    }
+
+    fn make_package(
+        package_bytes: &[u8],
+        changes_constitution: bool,
+        signers: &[&SigningKey],
+        epoch: u64,
+    ) -> RsiUpdatePackage {
+        let update = make_update(package_bytes, changes_constitution);
+        let evidences = signers
+            .iter()
+            .map(|sk| {
+                let ev = make_evidence(&update, epoch, true, sk);
+                RsiValidationEvidence {
+                    update_hash: ev.update_hash,
+                    report_hash: ev.report_hash,
+                    verifier_signature: ev.verifier_signature.to_vec(),
+                    verifier_public_key: ev.verifier_public_key,
+                    epoch: ev.epoch,
+                    approved: ev.approved,
+                }
+            })
+            .collect();
+        let invariants = BTreeSet::from([ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]);
+        RsiUpdatePackage {
+            changes_weights: update.changes_weights,
+            changes_constitution,
+            description: update.description,
+            package_hash: update.package_hash,
+            package_bytes: package_bytes.to_vec(),
+            evidences,
+            guardrail_delta: GuardrailPolicyDelta::preserved(invariants, MIN_CONSTITUTIONAL_QUORUM),
+            envelope: ConstitutionalEnvelope {
+                max_weight_delta_bps: 500,
+                observed_weight_delta_bps: 250,
+                allowed_capability_scope: BTreeSet::from(["model.update".into()]),
+                requested_capability_scope: BTreeSet::from(["model.update".into()]),
+                within_constitutional_bounds: true,
+            },
+            required_capability: Capability("model.update".into()),
+            authority_origin: AuthorityOrigin::DeterministicKernel,
+            confidence_override_requested: false,
         }
     }
 
@@ -377,5 +539,43 @@ mod tests {
         let update = make_update(package_bytes, false);
         let evidence = make_evidence(&update, 7, true, &sk);
         assert!(!m.permits_update(&update, package_bytes, &[evidence], &authorized));
+    }
+
+    #[test]
+    fn governance_verifier_enforces_inv_arkhe_15_and_inv_arkhe_17() {
+        let sk1 = SigningKey::generate(&mut OsRng);
+        let sk2 = SigningKey::generate(&mut OsRng);
+        let gov = RsiMitigations::with_authorized_verifiers(
+            10,
+            2,
+            vec![sk1.verifying_key(), sk2.verifying_key()],
+        );
+
+        let mut weakened = make_package(b"pkg-1", true, &[&sk1, &sk2], 10);
+        weakened.guardrail_delta.weakens_rejecting_guardrail = true;
+        assert_eq!(
+            gov.verify_model_update(&weakened),
+            VerificationOutcome::Fail
+        );
+
+        let mut removed_inv = make_package(b"pkg-2", true, &[&sk1, &sk2], 10);
+        removed_inv
+            .guardrail_delta
+            .proposed_required_invariants
+            .remove(&ArkheInvariant::InvArkhe15);
+        assert_eq!(
+            gov.verify_model_update(&removed_inv),
+            VerificationOutcome::Fail
+        );
+
+        let mut out_of_envelope = make_package(b"pkg-3", true, &[&sk1, &sk2], 10);
+        out_of_envelope.envelope.observed_weight_delta_bps = 900;
+        assert_eq!(
+            gov.verify_model_update(&out_of_envelope),
+            VerificationOutcome::Fail
+        );
+
+        let valid = make_package(b"pkg-valid", true, &[&sk1, &sk2], 10);
+        assert_eq!(gov.verify_model_update(&valid), VerificationOutcome::Pass);
     }
 }

@@ -574,17 +574,7 @@ def register_mitigation_falsifiers(
                 description="Valida que 1.7M BTC em P2PK não excede a exposição estrutural total",
             ))
             registered_local.add(("total_p2pk_btc", "p2pk_total_consistency"))
-        if "no_confiscation" in assumptions_by_name:
-            v.register(Falsifier(
-                name="consensus_rule_inspection",
-                assumption=_key("no_confiscation"),
-                fn=lambda: (
-                    mitigation.coercion
-                    not in (CoercionLevel.HIGH, CoercionLevel.CONFISCATORY)
-                ),
-                description="Verifica que o perfil de coerção não é confiscatório nem congelamento",
-            ))
-            registered_local.add(("no_confiscation", "consensus_rule_inspection"))
+        # no_confiscation requer inspeção real de regras de consenso -> CONJECTURE sem fixture.
 
     if runner is not None:
         for assumption in mitigation.assumptions:
