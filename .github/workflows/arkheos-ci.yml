@@ -2,9 +2,14 @@ name: ArkheOS CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
   pull_request:
-    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -12,13 +17,36 @@ permissions:
 env:
   DEBIAN_SNAPSHOT: "20261031T000000Z"
   IMAGE_NAME: "ghcr.io/arkhe-os/arkhe"
+  # Imagem hermética construída a partir de Containerfile.ci-toolchain (mesmo DEBIAN_SNAPSHOT).
+  # Atualize o digest @sha256: após publicação via .github/workflows/arkheos-ci-toolchain.yml (docs/arkheos-ci-toolchain.md).
+  TOOLCHAIN_IMAGE: "ghcr.io/arkhe-os/arkhe-ci-toolchain@sha256:ce8e368a6a8063f95b06da5e808cc4c6a6b0db55f694663e2806f828df18ecac"
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Contratos e ferramentas de CI do ArkheOS (pytest na imagem hermética)
+  # ---------------------------------------------------------------------------
+  ci-tools-tests:
+    name: ArkheOS CI Tools & Contract Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run ArkheOS CI contract tests inside pinned toolchain
+        run: |
+          podman run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            pytest -o cache_dir=/tmp/pytest_cache tests/test_arkheos_ci_tools.py -v
+
   # ---------------------------------------------------------------------------
   # 1. Build da imagem bootc (reprodutível)
   # ---------------------------------------------------------------------------
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +86,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-b:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -92,11 +121,12 @@ jobs:
           path: /tmp/arkhe-os-b.oci
 
   # ---------------------------------------------------------------------------
-  # 3. Diffoscope: compara build A vs build B
+  # 3. Diffoscope: compara build A vs build B (imagem hermética pinada)
   # ---------------------------------------------------------------------------
   reproducible-check:
     needs: [build, build-b]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -107,17 +137,18 @@ jobs:
           name: arkhe-os-oci-b
           path: /tmp/b
 
-      - name: Install diffoscope
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y diffoscope
-
-      - name: Compare OCI archives
+      - name: Compare OCI archives inside pinned toolchain
         run: |
           set +e
-          diffoscope \
-            --html diffoscope-report.html \
-            /tmp/a/arkhe-os.oci /tmp/b/arkhe-os-b.oci
+          podman run --rm \
+            -v /tmp/a:/tmp/a:ro \
+            -v /tmp/b:/tmp/b:ro \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            diffoscope \
+              --html diffoscope-report.html \
+              /tmp/a/arkhe-os.oci /tmp/b/arkhe-os-b.oci
           EXIT=$?
           set -e
           if [ "$EXIT" -ne 0 ]; then
@@ -134,41 +165,50 @@ jobs:
           path: diffoscope-report.html
 
   # ---------------------------------------------------------------------------
-  # 4. Boot test em QEMU (composefs backend)
+  # 4. Boot test em QEMU (composefs backend, imagem hermética pinada)
   # ---------------------------------------------------------------------------
   boot-test:
     needs: [build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: arkhe-os-oci
           path: /tmp/oci
 
-      - name: Install QEMU + bootc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
-          cargo install bootc
-
-      - name: Install to-disk (composefs backend)
+      - name: Install to-disk (composefs backend) inside pinned toolchain
         run: |
           truncate -s 4G /tmp/disk.img
-          sudo bootc install to-disk \
-            --composefs-backend \
-            --bootloader systemd \
-            --filesystem ext4 \
-            --target /tmp/disk.img \
-            oci-archive:/tmp/oci/arkhe-os.oci
+          sudo podman run --rm \
+            --privileged \
+            -v /tmp/oci:/tmp/oci:ro \
+            -v /tmp/disk.img:/tmp/disk.img \
+            -v /dev:/dev \
+            "${TOOLCHAIN_IMAGE}" \
+            bootc install to-disk \
+              --composefs-backend \
+              --bootloader systemd \
+              --filesystem ext4 \
+              --target /tmp/disk.img \
+              oci-archive:/tmp/oci/arkhe-os.oci
 
-      - name: Boot with QEMU + UEFI
+      - name: Boot with QEMU + UEFI inside pinned toolchain
         run: |
-          timeout 300 qemu-system-x86_64 \
-            -m 2048 \
-            -drive if=virtio,file=/tmp/disk.img,format=raw \
-            -bios /usr/share/OVMF/OVMF_CODE.fd \
-            -nographic \
-            -serial mon:stdio \
+          KVM_ARGS=()
+          if [ -e /dev/kvm ]; then
+            KVM_ARGS+=(--device /dev/kvm)
+          fi
+          timeout 300 podman run --rm \
+            "${KVM_ARGS[@]}" \
+            -v /tmp/disk.img:/tmp/disk.img \
+            "${TOOLCHAIN_IMAGE}" \
+            qemu-system-x86_64 \
+              -m 2048 \
+              -drive if=virtio,file=/tmp/disk.img,format=raw \
+              -bios /usr/share/OVMF/OVMF_CODE.fd \
+              -nographic \
+              -serial mon:stdio \
             > /tmp/boot.log 2>&1 || true
           test -s /tmp/boot.log
           # Verifica se o boot chegou a multi-user.target
@@ -182,67 +222,63 @@ jobs:
           path: /tmp/boot.log
 
   # ---------------------------------------------------------------------------
-  # 5. reprotest por pacote (allowlist)
+  # 5. reprotest por pacote (allowlist + modo fail-closed, imagem hermética)
+  #    Ferramentas reprotest, diffoscope e devscripts fornecidas pela TOOLCHAIN_IMAGE
   # ---------------------------------------------------------------------------
   reprotest:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate reprotest allowlist
+      - name: Validate allowlist, discover Debian packages (fail-closed) and run reprotest
         run: |
-          python3 tools/check-reprotest-allowlist.py validate
+          podman run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            bash -euo pipefail -c '
+              python3 tools/check-reprotest-allowlist.py validate
+              PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --fail-on-empty)
 
-      - name: Install reprotest + diffoscope + devscripts
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y reprotest diffoscope devscripts
+              mkdir -p diffoscope-reports
+              FAILED=0
 
-      - name: Discover and run reprotest on Debian packages
-        run: |
-          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
-          if [ -z "$PACKAGES" ]; then
-            echo "::notice::No Debian packages (packages/*/debian/control) found; skipping reprotest."
-            exit 0
-          fi
+              for pkg in $PACKAGES; do
+                echo "==> Running reprotest for package: $pkg"
+                STORE_DIR="/tmp/reprotest-store/$pkg"
+                rm -rf "$STORE_DIR"
+                set +e
+                (
+                  cd "packages/$pkg"
+                  reprotest \
+                    --variations=timezone,umask,hostname,user_group,fileordering \
+                    --store-dir="$STORE_DIR" \
+                    "dpkg-buildpackage -b -uc -us" \
+                    "../*.deb" \
+                    -- null
+                )
+                STATUS=$?
+                set -e
 
-          mkdir -p diffoscope-reports
-          FAILED=0
+                if [ "$STATUS" -ne 0 ]; then
+                  if [ -d "$STORE_DIR/control" ] && [ -d "$STORE_DIR/experiment-1" ]; then
+                    diffoscope \
+                      --html "diffoscope-reports/diffoscope-${pkg}.html" \
+                      "$STORE_DIR/control" "$STORE_DIR/experiment-1" || true
+                  fi
 
-          for pkg in $PACKAGES; do
-            echo "==> Running reprotest for package: $pkg"
-            STORE_DIR="/tmp/reprotest-store/$pkg"
-            rm -rf "$STORE_DIR"
-            set +e
-            (
-              cd "packages/$pkg"
-              reprotest \
-                --variations=timezone,umask,hostname,user_group,fileordering \
-                --store-dir="$STORE_DIR" \
-                'dpkg-buildpackage -b -uc -us' \
-                '../*.deb' \
-                -- null
-            )
-            STATUS=$?
-            set -e
+                  if ! python3 tools/check-reprotest-allowlist.py check-failure --package "$pkg"; then
+                    FAILED=1
+                  fi
+                fi
+              done
 
-            if [ "$STATUS" -ne 0 ]; then
-              if [ -d "$STORE_DIR/control" ] && [ -d "$STORE_DIR/experiment-1" ]; then
-                diffoscope \
-                  --html "diffoscope-reports/diffoscope-${pkg}.html" \
-                  "$STORE_DIR/control" "$STORE_DIR/experiment-1" || true
+              if [ "$FAILED" -ne 0 ]; then
+                echo "::error::One or more packages failed reprotest without an active allowlist entry."
+                exit 1
               fi
-
-              if ! python3 tools/check-reprotest-allowlist.py check-failure --package "$pkg"; then
-                FAILED=1
-              fi
-            fi
-          done
-
-          if [ "$FAILED" -ne 0 ]; then
-            echo "::error::One or more packages failed reprotest without an active allowlist entry."
-            exit 1
-          fi
+            '
 
       - name: Upload diffoscope reports
         if: failure()

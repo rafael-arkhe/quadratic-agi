@@ -77,7 +77,7 @@ EOF
 RUN KVER="$(ls -1 /usr/lib/modules | head -n 1)" && \
     test -n "${KVER}" && \
     mkdir -p "/usr/lib/modules/${KVER}" && \
-    dracut --force --no-hostonly \
+    dracut --force --no-hostonly --reproducible \
       --kver "${KVER}" \
       --add "composefs systemd" \
       --omit "nfs cifs iscsi" \
