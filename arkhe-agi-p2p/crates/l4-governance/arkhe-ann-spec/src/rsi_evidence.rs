@@ -8,6 +8,7 @@ pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v1";
 
 /// Fixed-point scaling factor (1e6) used to avoid cross-language float formatting drift.
 pub const METRIC_SCALE: f64 = 1_000_000.0;
+const I64_UPPER_BOUND_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
 
 #[derive(Error, Debug, PartialEq, Eq)]
 pub enum RsiEvidenceError {
@@ -57,6 +58,7 @@ pub enum RsiEvidenceError {
 /// produces byte-for-byte identical UTF-8 JSON to Python's
 /// `json.dumps(..., sort_keys=True, separators=(",", ":"))`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiStepDeltaPayload {
     pub effective_rank_e6: i64,
     pub entropy_e6: i64,
@@ -117,6 +119,7 @@ impl RsiStepDeltaPayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiStepDeltaRecord {
     pub accumulator_hash: String,
     pub delta_digest: String,
@@ -126,6 +129,7 @@ pub struct RsiStepDeltaRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiNostrContent {
     #[serde(default)]
     pub accumulator_hash: Option<String>,
@@ -148,12 +152,14 @@ pub struct RsiNostrContent {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiNostrEvent {
     pub content: RsiNostrContent,
     pub kind: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiEvidenceBundle {
     pub dim: u64,
     pub final_accumulator_hash: String,
@@ -169,6 +175,16 @@ pub struct RsiEvidenceBundle {
 }
 
 fn parse_digest(field: &'static str, hex_str: &str) -> Result<Digest32, RsiEvidenceError> {
+    if hex_str.len() != 64
+        || !hex_str
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(RsiEvidenceError::InvalidDigest {
+            field,
+            reason: "expected 64 lowercase hex characters".to_string(),
+        });
+    }
     Digest32::from_hex(hex_str).map_err(|e| RsiEvidenceError::InvalidDigest {
         field,
         reason: e.to_string(),
@@ -181,7 +197,13 @@ fn scale_metric(value: f64) -> Result<i64, RsiEvidenceError> {
             "non-finite metric in nostr_event".to_string(),
         ));
     }
-    Ok((value * METRIC_SCALE).round() as i64)
+    let scaled = (value * METRIC_SCALE).round_ties_even();
+    if !scaled.is_finite() || scaled < (i64::MIN as f64) || scaled >= I64_UPPER_BOUND_F64 {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "metric out of i64 range in nostr_event".to_string(),
+        ));
+    }
+    Ok(scaled as i64)
 }
 
 pub fn compute_nostr_state_digest(content: &RsiNostrContent) -> Result<Digest32, RsiEvidenceError> {
@@ -368,4 +390,218 @@ pub fn verify_rsi_evidence_bundle(
     }
 
     Ok(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_nostr_content() -> RsiNostrContent {
+        RsiNostrContent {
+            accumulator_hash: Some("00".repeat(32)),
+            delta_bundle_digest: Some("11".repeat(32)),
+            dim: 16,
+            effective_rank: 1.0000015,
+            lambda_ratio: None,
+            mode: "sharp".to_string(),
+            purity: 0.9999985,
+            s_measure: 5e-7,
+            schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.to_string()),
+            state_digest: None,
+            timestamp: "2026-12-12T00:00:00Z".to_string(),
+            version: "RSI-v3.3".to_string(),
+            visibility: 2.5e-6,
+        }
+    }
+
+    #[test]
+    fn test_scale_metric_round_half_to_even() {
+        assert_eq!(scale_metric(5e-7).unwrap(), 0);
+        assert_eq!(scale_metric(1.5e-6).unwrap(), 2);
+        assert_eq!(scale_metric(2.5e-6).unwrap(), 2);
+        assert_eq!(scale_metric(3.5e-6).unwrap(), 4);
+        assert_eq!(scale_metric(0.9999985).unwrap(), 999_998);
+        assert_eq!(scale_metric(1.0000015).unwrap(), 1_000_002);
+        assert_eq!(scale_metric(-5e-7).unwrap(), 0);
+        assert_eq!(scale_metric(-1.5e-6).unwrap(), -2);
+        assert_eq!(scale_metric(-2.5e-6).unwrap(), -2);
+    }
+
+    #[test]
+    fn test_scale_metric_rejects_non_finite_and_i64_overflow() {
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            -f64::MAX,
+            I64_UPPER_BOUND_F64 / METRIC_SCALE,
+            9_223_372_036_854.776,
+            -9_223_372_036_854.777,
+        ] {
+            assert!(
+                matches!(
+                    scale_metric(invalid),
+                    Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+                ),
+                "expected overflow/non-finite rejection for {invalid}"
+            );
+        }
+
+        // Exact i64::MIN boundary (-2^63) and largest f64 below 2^63 remain representable.
+        assert_eq!(
+            scale_metric((i64::MIN as f64) / METRIC_SCALE).unwrap(),
+            i64::MIN
+        );
+        assert_eq!(
+            scale_metric(9_223_372_036_854.774).unwrap(),
+            9_223_372_036_854_773_760
+        );
+    }
+
+    #[test]
+    fn test_parse_digest_enforces_lowercase_hex() {
+        let valid = "0123456789abcdef".repeat(4);
+        assert!(parse_digest("test", &valid).is_ok());
+
+        let uppercase = "0123456789ABCDEF".repeat(4);
+        assert!(matches!(
+            parse_digest("test", &uppercase),
+            Err(RsiEvidenceError::InvalidDigest { field: "test", .. })
+        ));
+
+        let mixed = format!("A{}", "0".repeat(63));
+        assert!(matches!(
+            parse_digest("test", &mixed),
+            Err(RsiEvidenceError::InvalidDigest { field: "test", .. })
+        ));
+
+        let short = "aa".repeat(31);
+        assert!(matches!(
+            parse_digest("test", &short),
+            Err(RsiEvidenceError::InvalidDigest { field: "test", .. })
+        ));
+
+        let non_hex = format!("g{}", "0".repeat(63));
+        assert!(matches!(
+            parse_digest("test", &non_hex),
+            Err(RsiEvidenceError::InvalidDigest { field: "test", .. })
+        ));
+    }
+
+    #[test]
+    fn test_compute_nostr_state_digest_matches_python_halfway_vector() {
+        // Must match Python `arkhe-rsi-jax/rsi_evidence.py::compute_nostr_state_digest`
+        // for half-way floats rounded via IEEE round-half-to-even.
+        let content = sample_nostr_content();
+        let digest = compute_nostr_state_digest(&content).expect("valid nostr state digest");
+        assert_eq!(
+            digest.to_hex(),
+            "51c7172271eb89fbbb39eaac0c1f8e31004d872444606f8091a422e19320e352"
+        );
+    }
+
+    #[test]
+    fn test_deny_unknown_fields_on_all_rsi_evidence_structs() {
+        let zero_hex = "00".repeat(32);
+
+        let payload_json = serde_json::json!({
+            "effective_rank_e6": 1_000_000,
+            "entropy_e6": 0,
+            "grad_norm_e6": 0,
+            "loss_e6": 0,
+            "metric_delta_hash": zero_hex,
+            "mode": "sharp",
+            "optimizer": "adam",
+            "param_delta_hash": zero_hex,
+            "purity_e6": 1_000_000,
+            "schema_version": RSI_STEP_DELTA_SCHEMA_VERSION,
+            "script_version": "RSI-v3.3",
+            "step_index": 1,
+            "visibility_e6": 0,
+            "extra_field": true
+        });
+        assert!(serde_json::from_value::<RsiStepDeltaPayload>(payload_json).is_err());
+
+        let record_json = serde_json::json!({
+            "accumulator_hash": zero_hex,
+            "delta_digest": zero_hex,
+            "payload": {
+                "effective_rank_e6": 1_000_000,
+                "entropy_e6": 0,
+                "grad_norm_e6": 0,
+                "loss_e6": 0,
+                "metric_delta_hash": zero_hex,
+                "mode": "sharp",
+                "optimizer": "adam",
+                "param_delta_hash": zero_hex,
+                "purity_e6": 1_000_000,
+                "schema_version": RSI_STEP_DELTA_SCHEMA_VERSION,
+                "script_version": "RSI-v3.3",
+                "step_index": 1,
+                "visibility_e6": 0
+            },
+            "previous_accumulator_hash": zero_hex,
+            "winding_index": 1,
+            "unexpected": 123
+        });
+        assert!(serde_json::from_value::<RsiStepDeltaRecord>(record_json).is_err());
+
+        let content_json = serde_json::json!({
+            "dim": 16,
+            "effective_rank": 1.0,
+            "mode": "sharp",
+            "purity": 1.0,
+            "s_measure": 0.0,
+            "timestamp": "2026-12-12T00:00:00Z",
+            "version": "RSI-v3.3",
+            "visibility": 0.5,
+            "rogue_field": "nope"
+        });
+        assert!(serde_json::from_value::<RsiNostrContent>(content_json).is_err());
+
+        let event_json = serde_json::json!({
+            "content": {
+                "dim": 16,
+                "effective_rank": 1.0,
+                "mode": "sharp",
+                "purity": 1.0,
+                "s_measure": 0.0,
+                "timestamp": "2026-12-12T00:00:00Z",
+                "version": "RSI-v3.3",
+                "visibility": 0.5
+            },
+            "kind": 39000,
+            "extra_event_field": 1
+        });
+        assert!(serde_json::from_value::<RsiNostrEvent>(event_json).is_err());
+
+        let bundle_json = serde_json::json!({
+            "dim": 16,
+            "final_accumulator_hash": zero_hex,
+            "mode": "sharp",
+            "n_samples": 8,
+            "nostr_event": {
+                "content": {
+                    "dim": 16,
+                    "effective_rank": 1.0,
+                    "mode": "sharp",
+                    "purity": 1.0,
+                    "s_measure": 0.0,
+                    "timestamp": "2026-12-12T00:00:00Z",
+                    "version": "RSI-v3.3",
+                    "visibility": 0.5
+                },
+                "kind": 39000
+            },
+            "optimizer": "adam",
+            "quasi_periodic_modulus": 1000,
+            "schema_version": RSI_STEP_DELTA_SCHEMA_VERSION,
+            "script_version": "RSI-v3.3",
+            "seed": 42,
+            "steps": [],
+            "unknown_bundle_field": "reject"
+        });
+        assert!(serde_json::from_value::<RsiEvidenceBundle>(bundle_json).is_err());
+    }
 }
