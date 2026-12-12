@@ -9,7 +9,7 @@ Adaptado do VerifierAttestation do quadratic-agi:
 
 from dataclasses import dataclass
 from typing import Optional, Sequence, Union
-from arkhe_attestation import Attestation, SignedAttestation, evaluate
+from arkhe_attestation import Attestation, GateDecision, SignedAttestation, evaluate
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,10 @@ class AssumptionAttestation(Attestation):
         signature_algorithm: Optional[str] = None,
         signer_public_key: Optional[bytes] = None,
         signature: Optional[bytes] = None,
+        ed25519_public_key: Optional[bytes] = None,
+        ed25519_signature: Optional[bytes] = None,
+        mldsa65_public_key: Optional[bytes] = None,
+        mldsa65_signature: Optional[bytes] = None,
     ):
         return cls(
             name=name,
@@ -45,11 +49,31 @@ class AssumptionAttestation(Attestation):
             signature_algorithm=signature_algorithm,
             signer_public_key=signer_public_key,
             signature=signature,
+            ed25519_public_key=ed25519_public_key,
+            ed25519_signature=ed25519_signature,
+            mldsa65_public_key=mldsa65_public_key,
+            mldsa65_signature=mldsa65_signature,
         )
 
 
 def evaluate_attestation(
     att: Union[AssumptionAttestation, SignedAttestation],
     trusted_keys: Optional[Sequence[bytes]] = None,
-):
-    return evaluate(att, trusted_keys=trusted_keys)
+    *,
+    trusted_ed25519_keys: Sequence[bytes] = (),
+    trusted_mldsa65_keys: Sequence[bytes] = (),
+    ed25519_public_key: Optional[bytes] = None,
+    ed25519_signature: Optional[bytes] = None,
+    mldsa65_public_key: Optional[bytes] = None,
+    mldsa65_signature: Optional[bytes] = None,
+) -> GateDecision:
+    return evaluate(
+        att,
+        trusted_keys=trusted_keys,
+        trusted_ed25519_keys=trusted_ed25519_keys,
+        trusted_mldsa65_keys=trusted_mldsa65_keys,
+        ed25519_public_key=ed25519_public_key,
+        ed25519_signature=ed25519_signature,
+        mldsa65_public_key=mldsa65_public_key,
+        mldsa65_signature=mldsa65_signature,
+    )

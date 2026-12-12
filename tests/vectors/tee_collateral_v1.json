@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "domain": "tee_collateral",
+  "manifest_id": "tee_collateral_v1",
+  "version": "1.0.0",
+  "platform": "intel-tdx-dcap",
+  "generator": "scripts/generate_tee_vectors.py",
+  "policy_contract": {
+    "select_collateral_preserved": true,
+    "verify_async_preserved": true,
+    "strict_entrypoint": "TdxVerifier::verify_async_strict",
+    "strict_rejects_on": [
+      "degraded == true",
+      "collateral_validity == StaleCache"
+    ]
+  },
+  "vectors": [
+    {
+      "id": "TEE-COL-001",
+      "description": "Colateral fresco obtido via PCCS online é aceito por verify_async e verify_async_strict",
+      "quote_sha256": "fec3a7cc638e66b09eb49b72f296fc3b9b19bf21071b8431bcd431e38f006d75",
+      "pccs_available": true,
+      "cache_state": "Fresh",
+      "collateral_validity": "Fresh",
+      "degraded": false,
+      "expected_verify_async": "accept",
+      "expected_verify_async_strict": "accept",
+      "expected_error": null
+    },
+    {
+      "id": "TEE-COL-002",
+      "description": "Cache local válido em modo degradado (PCCS indisponível) é aceito por verify_async e rejeitado por verify_async_strict",
+      "quote_sha256": "06a171396bd2d187fc78ad8ec3e3dec330127d5d7201f5905818bad9df9f40f6",
+      "pccs_available": false,
+      "cache_state": "LocalCache",
+      "collateral_validity": "LocalCache",
+      "degraded": true,
+      "expected_verify_async": "accept",
+      "expected_verify_async_strict": "reject",
+      "expected_error": "StrictCollateralRejected"
+    },
+    {
+      "id": "TEE-COL-003",
+      "description": "Cache expirado (StaleCache) em modo degradado é aceito por verify_async (testes offline) e rejeitado em fail-closed por verify_async_strict",
+      "quote_sha256": "5de7f61d0418064629a408897a8b02734cb105018a46bc13a54e7d2b5ec7c5e0",
+      "pccs_available": false,
+      "cache_state": "StaleCache",
+      "collateral_validity": "StaleCache",
+      "degraded": true,
+      "expected_verify_async": "accept",
+      "expected_verify_async_strict": "reject",
+      "expected_error": "StrictCollateralRejected"
+    },
+    {
+      "id": "TEE-COL-004",
+      "description": "Cache expirado (StaleCache) mesmo sem sinalização degraded=true é rejeitado em fail-closed por verify_async_strict",
+      "quote_sha256": "9df8f021769344135b415266217c45b52c1944da19d1c1ed21ac74739a82a93b",
+      "pccs_available": true,
+      "cache_state": "StaleCache",
+      "collateral_validity": "StaleCache",
+      "degraded": false,
+      "expected_verify_async": "accept",
+      "expected_verify_async_strict": "reject",
+      "expected_error": "StrictCollateralRejected"
+    },
+    {
+      "id": "TEE-COL-005",
+      "description": "Ausência total de colateral (PCCS indisponível e cache vazio) falha em ambos os modos com NoCollateralAvailable",
+      "quote_sha256": "21b2caab29473e5764ab254fd8b1394bfa962d321f42931679eea808905ed4c5",
+      "pccs_available": false,
+      "cache_state": "Missing",
+      "collateral_validity": null,
+      "degraded": true,
+      "expected_verify_async": "reject",
+      "expected_verify_async_strict": "reject",
+      "expected_error": "NoCollateralAvailable"
+    }
+  ]
+}
