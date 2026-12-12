@@ -1,14 +1,14 @@
-pub mod server;
-pub mod storage;
-
-use server::OmniNodeServer;
-use storage::ChunkStorage;
+use omninode_service::server::OmniNodeServer;
+use omninode_service::storage::ChunkStorage;
 
 #[tokio::main]
 async fn main() {
-    println!("Starting Arkhe OmniNode Service...");
+    println!("Iniciando serviço Arkhe OmniNode...");
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
-    println!("OmniNode P2P server initialized on port 9001");
-    server.run().await;
+    println!("Servidor OmniNode inicializado na porta 9001");
+    if let Err(err) = server.run().await {
+        eprintln!("Erro ao executar servidor OmniNode: {err}");
+        std::process::exit(1);
+    }
 }

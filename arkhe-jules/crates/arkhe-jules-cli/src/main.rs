@@ -1,3 +1,5 @@
+mod trust;
+
 use anyhow::Result;
 use arkhe_jules_client::{error::JulesError, session::Session, JulesClient};
 use arkhe_jules_core::{
@@ -9,15 +11,20 @@ use arkhe_jules_journal::{AdmissionResult, SqliteJournal, Status as JournalEntry
 use arkhe_jules_kernel::{
     approval_signing_payload, Binding, ContainmentGate, DispatchPermit, Evidence,
     EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore, PolicyError,
-    PolicyEvaluator, RequiredEvidence, SignerAttestation, TrustedKeyRegistry,
+    PolicyEvaluator, RequiredEvidence, SignerAttestation, SignerRole, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord, JULES_MODULE_ID};
 use clap::{Parser, Subcommand};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use trust::{
+    decode_fixed_hex, load_trust_bundle, load_worker_signing_key_from_env,
+    resolve_trust_bundle_path, verify_worker_key_matches_bundle, LoadedTrustBundle,
+    ENV_TRUST_BUNDLE_DIGEST,
+};
 
 #[derive(Parser)]
 #[command(
@@ -40,21 +47,18 @@ enum Cmd {
         branch: String,
         #[arg(long)]
         prompt: String,
+        /// Caminho do trust bundle JSON gerenciado pelo operador (ou ARKHE_TRUST_BUNDLE).
+        #[arg(long)]
+        trust_bundle: Option<PathBuf>,
         /// Chave opcional de idempotência para derivar a identidade da requisição.
         #[arg(long)]
         idempotency_key: Option<String>,
         /// Identificador do signatário confiável de aprovação pré-despacho.
         #[arg(long)]
         approval_signer: Option<String>,
-        /// Chave pública Ed25519 (32 bytes em hex) do signatário de aprovação.
-        #[arg(long)]
-        approval_pubkey: Option<String>,
         /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de aprovação.
         #[arg(long)]
         approval_signature: Option<String>,
-        /// Semente Ed25519 opcional (32 bytes em hex) para a chave local do worker.
-        #[arg(long)]
-        worker_signing_key: Option<String>,
         /// Caminho do banco SQLite local do journal de operações.
         #[arg(long, default_value = ".arkhe-jules-journal.db")]
         journal_path: PathBuf,
@@ -67,12 +71,12 @@ enum Cmd {
     },
     /// Reconcilia operações InFlight e ManualReconciliationRequired com session_name persistido.
     Reconcile {
+        /// Caminho do trust bundle JSON gerenciado pelo operador (ou ARKHE_TRUST_BUNDLE).
+        #[arg(long)]
+        trust_bundle: Option<PathBuf>,
         /// Caminho do banco SQLite local do journal de operações.
         #[arg(long, default_value = ".arkhe-jules-journal.db")]
         journal_path: PathBuf,
-        /// Semente Ed25519 opcional (32 bytes em hex) para a chave local do worker.
-        #[arg(long)]
-        worker_signing_key: Option<String>,
         /// URL base opcional da API Jules (padrão ou JULES_API_BASE_URL).
         #[arg(long)]
         api_base_url: Option<String>,
@@ -85,12 +89,12 @@ enum Cmd {
         /// Identificador operation_id (32 bytes em hex) da operação em AwaitingReview.
         #[arg(long)]
         operation_id: String,
+        /// Caminho do trust bundle JSON gerenciado pelo operador (ou ARKHE_TRUST_BUNDLE).
+        #[arg(long)]
+        trust_bundle: Option<PathBuf>,
         /// Identificador do signatário confiável de aprovação pós-execução.
         #[arg(long)]
         approval_signer: String,
-        /// Chave pública Ed25519 (32 bytes em hex) do signatário de aprovação.
-        #[arg(long)]
-        approval_pubkey: String,
         /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de promoção.
         #[arg(long)]
         approval_signature: String,
@@ -210,6 +214,10 @@ struct StoredExecutionOutput {
     wer: WorkerExecutionRecord,
     mmr_root: ContentHash,
     #[serde(default)]
+    worker_key_id: String,
+    #[serde(default)]
+    trust_bundle_digest: String,
+    #[serde(default)]
     promoted: bool,
     #[serde(default)]
     approved_by: Option<String>,
@@ -296,27 +304,23 @@ impl PolicyEvaluator for JulesPolicy {
     }
 }
 
-fn decode_fixed_hex<const N: usize>(input: &str, label: &str) -> Result<[u8; N]> {
-    let bytes = hex::decode(input)?;
-    if bytes.len() != N {
-        anyhow::bail!("{label} must be {N} bytes (got {})", bytes.len());
-    }
-    let mut arr = [0u8; N];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
-}
-
-fn load_or_generate_worker_key(hex_seed: Option<&str>) -> Result<SigningKey> {
-    let env_seed = std::env::var("ARKHE_WORKER_SIGNING_KEY").ok();
-    if let Some(seed_hex) = hex_seed.or(env_seed.as_deref()) {
-        let seed = decode_fixed_hex::<32>(seed_hex, "worker_signing_key")?;
-        return Ok(SigningKey::from_bytes(&seed));
-    }
-    let mut entropy = [0u8; 32];
-    entropy[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    entropy[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    let seed = ContentHash::hash(&entropy).0;
-    Ok(SigningKey::from_bytes(&seed))
+#[cfg(test)]
+fn build_run_output(
+    review_decision: &ReviewDecision,
+    record: &JulesWorkerRecord,
+    wer: &WorkerExecutionRecord,
+    mmr_root: ContentHash,
+    worker_key_id: &str,
+    trust_bundle_digest: &str,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "review_decision": review_decision,
+        "record": record,
+        "wer": wer,
+        "mmr_root": mmr_root,
+        "worker_key_id": worker_key_id,
+        "trust_bundle_digest": trust_bundle_digest,
+    }))?)
 }
 
 fn build_jules_client(api_key: String, api_base_url: Option<&str>) -> JulesClient {
@@ -382,20 +386,41 @@ fn build_execution_output(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_run(
+async fn execute_run<F>(
     repo: String,
     branch: String,
     prompt: String,
     idempotency_key: Option<String>,
+    loaded_bundle: LoadedTrustBundle,
+    worker_key: SigningKey,
     approval_signer: Option<String>,
-    approval_pubkey: Option<String>,
     approval_signature: Option<String>,
-    worker_signing_key: Option<String>,
     journal_path: &Path,
-    client: &JulesClient,
+    build_client: F,
     auto_accept: bool,
     max_polls: u32,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>>
+where
+    F: FnOnce() -> Result<JulesClient>,
+{
+    verify_worker_key_matches_bundle(&worker_key, &loaded_bundle.registry, JULES_MODULE_ID)?;
+
+    let approval_attestation = match (approval_signer, approval_signature) {
+        (Some(signer), Some(sig_hex)) => {
+            let sig_bytes = decode_fixed_hex::<64>(sig_hex.trim(), "approval_signature")?.to_vec();
+            Some(SignerAttestation {
+                key_id: signer,
+                signature: sig_bytes,
+            })
+        }
+        (None, None) => None,
+        _ => {
+            anyhow::bail!(
+                "both --approval-signer and --approval-signature must be provided together"
+            );
+        }
+    };
+
     let created_at = Timestamp::now();
     let intent = build_run_intent(
         &repo,
@@ -442,31 +467,16 @@ async fn execute_run(
     };
     journal.set_request_payload(op_id, serde_json::to_vec(&stored_req)?)?;
 
-    let worker_key = load_or_generate_worker_key(worker_signing_key.as_deref())?;
-    let mut keys = TrustedKeyRegistry::new();
-    keys.register(JULES_MODULE_ID, worker_key.verifying_key());
-
     let store = Arc::new(InMemoryEvidenceStore::new());
 
-    if let (Some(signer), Some(pubkey_hex), Some(sig_hex)) =
-        (approval_signer, approval_pubkey, approval_signature)
-    {
-        let pubkey_bytes = decode_fixed_hex::<32>(&pubkey_hex, "approval_pubkey")?;
-        let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
-            .map_err(|e| anyhow::anyhow!("invalid approval_pubkey: {e}"))?;
-        let sig_bytes = decode_fixed_hex::<64>(&sig_hex, "approval_signature")?.to_vec();
-        keys.register(signer.clone(), verifying_key);
-
+    if let Some(attestation) = approval_attestation {
         let approval_hash = approval_evidence_hash(&op_id, &params_digest, &policy_digest);
         store.insert(
             approval_hash,
             Evidence::Approval {
                 record_hash: approval_hash,
                 operation_id: op_id,
-                approvals: vec![SignerAttestation {
-                    key_id: signer,
-                    signature: sig_bytes,
-                }],
+                approvals: vec![attestation],
             },
         );
     }
@@ -476,7 +486,7 @@ async fn execute_run(
         policy: Box::new(JulesPolicy::new(policy_digest)),
         evidence: store.clone(),
         journal: journal.clone(),
-        keys,
+        keys: loaded_bundle.registry,
     };
 
     // Phase 1: Pre-dispatch authorization atomically transitions Admitted -> InFlight.
@@ -495,7 +505,16 @@ async fn execute_run(
         }
     };
 
-    let session = match dispatch_permitted_session(client, &permit, &prompt, &repo, &branch).await {
+    let client = match build_client() {
+        Ok(client) => client,
+        Err(err) => {
+            journal.mark_failed_with_reason(op_id, &err.to_string())?;
+            return Err(err);
+        }
+    };
+
+    let session = match dispatch_permitted_session(&client, &permit, &prompt, &repo, &branch).await
+    {
         Ok(session) => session,
         Err(err) => {
             if err.is_ambiguous() {
@@ -583,6 +602,8 @@ async fn execute_run(
         record,
         wer,
         mmr_root,
+        worker_key_id: JULES_MODULE_ID.to_string(),
+        trust_bundle_digest: loaded_bundle.sha256_digest,
         promoted: review_decision == ReviewDecision::AutoAccept,
         approved_by: None,
         promotion_approval_hash: None,
@@ -604,12 +625,14 @@ async fn execute_run(
 
 async fn execute_reconcile(
     journal_path: &Path,
-    worker_signing_key: Option<&str>,
+    loaded_bundle: &LoadedTrustBundle,
+    worker_key: &SigningKey,
     client: &JulesClient,
     auto_accept: bool,
 ) -> Result<Vec<ReconcileOutcome>> {
+    verify_worker_key_matches_bundle(worker_key, &loaded_bundle.registry, JULES_MODULE_ID)?;
+
     let journal = Arc::new(SqliteJournal::open(journal_path)?);
-    let worker_key = load_or_generate_worker_key(worker_signing_key)?;
     let rows = journal.list_reconcilable()?;
     let mut outcomes = Vec::with_capacity(rows.len());
 
@@ -672,20 +695,17 @@ async fn execute_reconcile(
                     .collect();
 
                 let (record, wer, mmr_root) =
-                    build_execution_output(op_id, &session, &diff, &tests, &worker_key)?;
+                    build_execution_output(op_id, &session, &diff, &tests, worker_key)?;
 
                 let store = Arc::new(InMemoryEvidenceStore::new());
                 store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
-
-                let mut keys = TrustedKeyRegistry::new();
-                keys.register(JULES_MODULE_ID, worker_key.verifying_key());
 
                 let gate = ContainmentGate {
                     policy_digest: stored_req.policy_digest,
                     policy: Box::new(JulesPolicy::new(stored_req.policy_digest)),
                     evidence: store,
                     journal: journal.clone(),
-                    keys,
+                    keys: loaded_bundle.registry.clone(),
                 };
 
                 let permit = match gate.authorize_reconciliation(&intent, &lease_id) {
@@ -754,6 +774,8 @@ async fn execute_reconcile(
                     record,
                     wer,
                     mmr_root,
+                    worker_key_id: JULES_MODULE_ID.to_string(),
+                    trust_bundle_digest: loaded_bundle.sha256_digest.clone(),
                     promoted: review_decision == ReviewDecision::AutoAccept,
                     approved_by: None,
                     promotion_approval_hash: None,
@@ -793,8 +815,8 @@ async fn execute_reconcile(
 
 fn execute_promote(
     operation_id_hex: &str,
+    registry: &TrustedKeyRegistry,
     approval_signer: &str,
-    approval_pubkey_hex: &str,
     approval_signature_hex: &str,
     journal_path: &Path,
 ) -> Result<Vec<u8>> {
@@ -828,18 +850,18 @@ fn execute_promote(
         anyhow::bail!("stored WorkerExecutionRecord is not bound to operation {op_id}");
     }
 
-    let pubkey_bytes = decode_fixed_hex::<32>(approval_pubkey_hex, "approval_pubkey")?;
-    let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
-        .map_err(|e| anyhow::anyhow!("invalid approval_pubkey: {e}"))?;
-    let sig_bytes = decode_fixed_hex::<64>(approval_signature_hex, "approval_signature")?;
-
-    let mut keys = TrustedKeyRegistry::new();
-    keys.register(approval_signer.to_string(), verifying_key);
+    let sig_bytes = decode_fixed_hex::<64>(approval_signature_hex.trim(), "approval_signature")?;
 
     let promo_hash =
         promotion_approval_hash(&op_id, &output.wer.record_hash, &output.policy_digest);
     let signing_payload = approval_signing_payload(&promo_hash, &op_id);
-    keys.verify_strict(approval_signer, signing_payload.as_bytes(), &sig_bytes)
+    registry
+        .verify_strict(
+            approval_signer,
+            SignerRole::Approver,
+            signing_payload.as_bytes(),
+            &sig_bytes,
+        )
         .map_err(|e| {
             anyhow::anyhow!("post-execution promotion approval verification failed: {e:?}")
         })?;
@@ -865,28 +887,41 @@ async fn main() -> Result<()> {
             repo,
             branch,
             prompt,
+            trust_bundle,
             idempotency_key,
             approval_signer,
-            approval_pubkey,
             approval_signature,
-            worker_signing_key,
             journal_path,
             api_base_url,
             auto_accept,
         } => {
-            let api_key = std::env::var("JULES_API_KEY")?;
-            let client = build_jules_client(api_key, api_base_url.as_deref());
+            // Fail closed at startup: load operator-managed trust bundle and verify local worker key.
+            let trust_bundle_path = resolve_trust_bundle_path(trust_bundle.as_deref())?;
+            let expected_bundle_digest = std::env::var(ENV_TRUST_BUNDLE_DIGEST).ok();
+            let loaded_bundle =
+                load_trust_bundle(&trust_bundle_path, expected_bundle_digest.as_deref())?;
+
+            let worker_key = load_worker_signing_key_from_env()?;
+            verify_worker_key_matches_bundle(
+                &worker_key,
+                &loaded_bundle.registry,
+                JULES_MODULE_ID,
+            )?;
+
             let response = execute_run(
                 repo,
                 branch,
                 prompt,
                 idempotency_key,
+                loaded_bundle,
+                worker_key,
                 approval_signer,
-                approval_pubkey,
                 approval_signature,
-                worker_signing_key,
                 &journal_path,
-                &client,
+                || {
+                    let api_key = std::env::var("JULES_API_KEY")?;
+                    Ok(build_jules_client(api_key, api_base_url.as_deref()))
+                },
                 auto_accept,
                 120,
             )
@@ -894,16 +929,29 @@ async fn main() -> Result<()> {
             println!("{}", String::from_utf8_lossy(&response));
         }
         Cmd::Reconcile {
+            trust_bundle,
             journal_path,
-            worker_signing_key,
             api_base_url,
             auto_accept,
         } => {
+            let trust_bundle_path = resolve_trust_bundle_path(trust_bundle.as_deref())?;
+            let expected_bundle_digest = std::env::var(ENV_TRUST_BUNDLE_DIGEST).ok();
+            let loaded_bundle =
+                load_trust_bundle(&trust_bundle_path, expected_bundle_digest.as_deref())?;
+
+            let worker_key = load_worker_signing_key_from_env()?;
+            verify_worker_key_matches_bundle(
+                &worker_key,
+                &loaded_bundle.registry,
+                JULES_MODULE_ID,
+            )?;
+
             let api_key = std::env::var("JULES_API_KEY")?;
             let client = build_jules_client(api_key, api_base_url.as_deref());
             let outcomes = execute_reconcile(
                 &journal_path,
-                worker_signing_key.as_deref(),
+                &loaded_bundle,
+                &worker_key,
                 &client,
                 auto_accept,
             )
@@ -912,15 +960,20 @@ async fn main() -> Result<()> {
         }
         Cmd::Promote {
             operation_id,
+            trust_bundle,
             approval_signer,
-            approval_pubkey,
             approval_signature,
             journal_path,
         } => {
+            let trust_bundle_path = resolve_trust_bundle_path(trust_bundle.as_deref())?;
+            let expected_bundle_digest = std::env::var(ENV_TRUST_BUNDLE_DIGEST).ok();
+            let loaded_bundle =
+                load_trust_bundle(&trust_bundle_path, expected_bundle_digest.as_deref())?;
+
             let promoted = execute_promote(
                 &operation_id,
+                &loaded_bundle.registry,
                 &approval_signer,
-                &approval_pubkey,
                 &approval_signature,
                 &journal_path,
             )?;
@@ -941,13 +994,35 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::{
+        load_worker_signing_key, verify_worker_record_offline, TrustBundleFile,
+        TrustBundleKeyEntry, TrustBundleRole,
+    };
     use arkhe_jules_journal::InMemoryJournal;
-    use arkhe_jules_kernel::{approval_signing_payload, ContainmentRejection};
-    use ed25519_dalek::Signer;
+    use arkhe_jules_kernel::{
+        approval_signing_payload, ContainmentRejection, SignerRole, TrustedKeyRegistry,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "arkhe-jules-cli-{label}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    fn write_bundle_file(path: &PathBuf, bundle: &TrustBundleFile) -> String {
+        let bytes = serde_json::to_vec_pretty(bundle).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        hex::encode(Sha256::digest(&bytes))
+    }
 
     fn sample_intent(intent_type: WorkIntentType) -> WorkIntent {
         WorkIntent {
@@ -962,11 +1037,7 @@ mod tests {
     }
 
     fn unique_db_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "arkhe-jules-cli-{label}-{}-{}.db",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ))
+        unique_temp_path(&format!("{label}.db"))
     }
 
     fn sign_pre_dispatch(
@@ -974,14 +1045,28 @@ mod tests {
         op_id: &ContentHash,
         params_digest: &ContentHash,
         policy_digest: &ContentHash,
-    ) -> (String, String) {
+    ) -> String {
         let approval_hash = approval_evidence_hash(op_id, params_digest, policy_digest);
         let payload = approval_signing_payload(&approval_hash, op_id);
         let sig = approver.sign(payload.as_bytes());
-        (
-            hex::encode(approver.verifying_key().to_bytes()),
-            hex::encode(sig.to_bytes()),
-        )
+        hex::encode(sig.to_bytes())
+    }
+
+    fn make_loaded_bundle(
+        approver: &SigningKey,
+        reviewer: Option<&SigningKey>,
+        worker: &SigningKey,
+    ) -> LoadedTrustBundle {
+        let mut registry = TrustedKeyRegistry::new();
+        registry.register("operator-1", SignerRole::Approver, approver.verifying_key());
+        if let Some(rev) = reviewer {
+            registry.register("reviewer-1", SignerRole::Approver, rev.verifying_key());
+        }
+        registry.register(JULES_MODULE_ID, SignerRole::Worker, worker.verifying_key());
+        LoadedTrustBundle {
+            registry,
+            sha256_digest: hex::encode(Sha256::digest(b"test-trust-bundle")),
+        }
     }
 
     #[test]
@@ -1015,8 +1100,12 @@ mod tests {
         let approver = SigningKey::from_bytes(&[7u8; 32]);
         let worker_key = SigningKey::from_bytes(&[9u8; 32]);
         let mut keys = TrustedKeyRegistry::new();
-        keys.register("operator-1", approver.verifying_key());
-        keys.register(JULES_MODULE_ID, worker_key.verifying_key());
+        keys.register("operator-1", SignerRole::Approver, approver.verifying_key());
+        keys.register(
+            JULES_MODULE_ID,
+            SignerRole::Worker,
+            worker_key.verifying_key(),
+        );
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let gate = ContainmentGate {
@@ -1036,8 +1125,30 @@ mod tests {
             })
         );
 
-        // With signed pre-dispatch approval, gate issues a sealed DispatchPermit.
+        // Worker key attempting to sign approval payload must be rejected with UnauthorizedRole.
         let sig_payload = approval_signing_payload(&approval_hash, &op_id);
+        let worker_approval_sig = worker_key.sign(sig_payload.as_bytes());
+        store.insert(
+            approval_hash,
+            Evidence::Approval {
+                record_hash: approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: JULES_MODULE_ID.into(),
+                    signature: worker_approval_sig.to_bytes().to_vec(),
+                }],
+            },
+        );
+        assert_eq!(
+            gate.authorize_dispatch(&intent),
+            GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+                key_id: JULES_MODULE_ID.into(),
+                expected: SignerRole::Approver,
+                actual: SignerRole::Worker,
+            })
+        );
+
+        // With signed pre-dispatch approval from Approver key, gate issues a sealed DispatchPermit.
         let sig = approver.sign(sig_payload.as_bytes());
         store.insert(
             approval_hash,
@@ -1126,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_run_parses_default_and_custom_journal_path() {
+    fn cli_run_parses_trust_bundle_and_rejects_removed_key_flags() {
         let default_cli = Cli::try_parse_from([
             "arkhe-jules",
             "run",
@@ -1137,8 +1248,13 @@ mod tests {
         ])
         .unwrap();
         match default_cli.cmd {
-            Cmd::Run { journal_path, .. } => {
+            Cmd::Run {
+                journal_path,
+                trust_bundle,
+                ..
+            } => {
                 assert_eq!(journal_path, PathBuf::from(".arkhe-jules-journal.db"));
+                assert!(trust_bundle.is_none());
             }
             _ => panic!("expected Cmd::Run"),
         }
@@ -1150,6 +1266,8 @@ mod tests {
             "owner/repo",
             "--prompt",
             "fix bug",
+            "--trust-bundle",
+            "/etc/arkhe/trust-bundle.json",
             "--journal-path",
             "/tmp/custom-journal.db",
             "--idempotency-key",
@@ -1159,14 +1277,313 @@ mod tests {
         match custom_cli.cmd {
             Cmd::Run {
                 journal_path,
+                trust_bundle,
                 idempotency_key,
                 ..
             } => {
                 assert_eq!(journal_path, PathBuf::from("/tmp/custom-journal.db"));
+                assert_eq!(
+                    trust_bundle,
+                    Some(PathBuf::from("/etc/arkhe/trust-bundle.json"))
+                );
                 assert_eq!(idempotency_key.as_deref(), Some("job-42"));
             }
             _ => panic!("expected Cmd::Run"),
         }
+
+        // Removed flags must be rejected by CLI parser across Run, Reconcile, and Promote.
+        assert!(Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix bug",
+            "--approval-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .is_err());
+
+        assert!(Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix bug",
+            "--worker-signing-key",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .is_err());
+
+        assert!(Cli::try_parse_from([
+            "arkhe-jules",
+            "reconcile",
+            "--worker-signing-key",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .is_err());
+
+        assert!(Cli::try_parse_from([
+            "arkhe-jules",
+            "promote",
+            "--operation-id",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--approval-signer",
+            "reviewer-1",
+            "--approval-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--approval-signature",
+            &"00".repeat(64),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn trust_bundle_loader_enforces_pinning_and_rejects_malformed_or_empty_files() {
+        let approver = SigningKey::from_bytes(&[10u8; 32]);
+        let worker = SigningKey::from_bytes(&[20u8; 32]);
+
+        let valid_path = unique_temp_path("bundle-valid.json");
+        let bundle = TrustBundleFile {
+            version: 1,
+            keys: vec![
+                TrustBundleKeyEntry {
+                    key_id: "operator-1".into(),
+                    role: TrustBundleRole::Approver,
+                    public_key: hex::encode(approver.verifying_key().to_bytes()),
+                },
+                TrustBundleKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: TrustBundleRole::Worker,
+                    public_key: hex::encode(worker.verifying_key().to_bytes()),
+                },
+            ],
+        };
+        let digest = write_bundle_file(&valid_path, &bundle);
+
+        // Valid load without pin and with exact SHA-256 pin (with and without prefix).
+        let loaded = load_trust_bundle(&valid_path, None).unwrap();
+        assert_eq!(loaded.sha256_digest, digest);
+        assert_eq!(loaded.registry.len(), 2);
+        assert!(load_trust_bundle(&valid_path, Some(&digest)).is_ok());
+        assert!(load_trust_bundle(&valid_path, Some(&format!("sha256:{digest}"))).is_ok());
+
+        // Mismatched or empty pin fails closed.
+        let wrong_digest = "00".repeat(32);
+        assert!(load_trust_bundle(&valid_path, Some(&wrong_digest)).is_err());
+        assert!(load_trust_bundle(&valid_path, Some("")).is_err());
+
+        // Missing file fails closed.
+        let missing_path = unique_temp_path("bundle-missing.json");
+        assert!(load_trust_bundle(&missing_path, None).is_err());
+
+        // Empty file fails closed.
+        let empty_path = unique_temp_path("bundle-empty.json");
+        std::fs::write(&empty_path, b"   \n").unwrap();
+        assert!(load_trust_bundle(&empty_path, None).is_err());
+
+        // Malformed JSON fails closed.
+        let bad_path = unique_temp_path("bundle-bad.json");
+        std::fs::write(&bad_path, b"{not valid json").unwrap();
+        assert!(load_trust_bundle(&bad_path, None).is_err());
+
+        // Empty keys list fails closed.
+        let empty_keys_path = unique_temp_path("bundle-empty-keys.json");
+        write_bundle_file(
+            &empty_keys_path,
+            &TrustBundleFile {
+                version: 1,
+                keys: vec![],
+            },
+        );
+        assert!(load_trust_bundle(&empty_keys_path, None).is_err());
+
+        // Duplicate key_id fails closed.
+        let dup_path = unique_temp_path("bundle-dup.json");
+        write_bundle_file(
+            &dup_path,
+            &TrustBundleFile {
+                version: 1,
+                keys: vec![
+                    TrustBundleKeyEntry {
+                        key_id: "operator-1".into(),
+                        role: TrustBundleRole::Approver,
+                        public_key: hex::encode(approver.verifying_key().to_bytes()),
+                    },
+                    TrustBundleKeyEntry {
+                        key_id: "operator-1".into(),
+                        role: TrustBundleRole::Worker,
+                        public_key: hex::encode(worker.verifying_key().to_bytes()),
+                    },
+                ],
+            },
+        );
+        assert!(load_trust_bundle(&dup_path, None).is_err());
+
+        for p in [valid_path, empty_path, bad_path, empty_keys_path, dup_path] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn worker_key_loader_fails_closed_on_missing_insecure_perms_or_bundle_mismatch() {
+        let worker_seed = [42u8; 32];
+        let worker_key = SigningKey::from_bytes(&worker_seed);
+        let other_key = SigningKey::from_bytes(&[99u8; 32]);
+
+        // Missing both file and env var fails closed (no ephemeral key generation).
+        assert!(load_worker_signing_key(None, None).is_err());
+
+        // Valid env seed loads cleanly.
+        let loaded_from_env =
+            load_worker_signing_key(None, Some(&hex::encode(worker_seed))).unwrap();
+        assert_eq!(loaded_from_env.verifying_key(), worker_key.verifying_key());
+
+        // Key file permissions check on Unix.
+        let key_path = unique_temp_path("worker-key.hex");
+        std::fs::write(&key_path, format!("{}\n", hex::encode(worker_seed))).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // World-readable (0644) and group-readable (0640) must be rejected.
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_worker_signing_key(Some(&key_path), None).is_err());
+
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(load_worker_signing_key(Some(&key_path), None).is_err());
+
+            // Owner-only (0600) succeeds.
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let loaded_from_file = load_worker_signing_key(Some(&key_path), None).unwrap();
+        assert_eq!(loaded_from_file.verifying_key(), worker_key.verifying_key());
+
+        // Bundle binding checks.
+        let mut registry = TrustedKeyRegistry::new();
+        assert!(verify_worker_key_matches_bundle(&worker_key, &registry, JULES_MODULE_ID).is_err());
+
+        // Wrong role (Approver instead of Worker) must fail.
+        registry.register(
+            JULES_MODULE_ID,
+            SignerRole::Approver,
+            worker_key.verifying_key(),
+        );
+        assert!(verify_worker_key_matches_bundle(&worker_key, &registry, JULES_MODULE_ID).is_err());
+
+        // Mismatched public key must fail.
+        registry.register(
+            JULES_MODULE_ID,
+            SignerRole::Worker,
+            other_key.verifying_key(),
+        );
+        assert!(verify_worker_key_matches_bundle(&worker_key, &registry, JULES_MODULE_ID).is_err());
+
+        // Matching Worker public key succeeds.
+        registry.register(
+            JULES_MODULE_ID,
+            SignerRole::Worker,
+            worker_key.verifying_key(),
+        );
+        assert!(verify_worker_key_matches_bundle(&worker_key, &registry, JULES_MODULE_ID).is_ok());
+
+        let _ = std::fs::remove_file(key_path);
+    }
+
+    #[test]
+    fn offline_auditor_verifies_emitted_worker_execution_record_using_only_trust_bundle() {
+        let bundle_path = unique_temp_path("offline-audit-bundle.json");
+        let worker_key_path = unique_temp_path("offline-audit-worker.hex");
+
+        let bundle_digest = {
+            let approver_key = SigningKey::from_bytes(&[55u8; 32]);
+            let worker_seed = [66u8; 32];
+            let worker_key = SigningKey::from_bytes(&worker_seed);
+
+            std::fs::write(&worker_key_path, hex::encode(worker_seed)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&worker_key_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+
+            let bundle = TrustBundleFile {
+                version: 1,
+                keys: vec![
+                    TrustBundleKeyEntry {
+                        key_id: "operator-1".into(),
+                        role: TrustBundleRole::Approver,
+                        public_key: hex::encode(approver_key.verifying_key().to_bytes()),
+                    },
+                    TrustBundleKeyEntry {
+                        key_id: JULES_MODULE_ID.into(),
+                        role: TrustBundleRole::Worker,
+                        public_key: hex::encode(worker_key.verifying_key().to_bytes()),
+                    },
+                ],
+            };
+            write_bundle_file(&bundle_path, &bundle)
+        };
+
+        // Simulate CLI process producing the JSON output, then dropping all in-memory keys.
+        let emitted_json = {
+            let loaded_bundle = load_trust_bundle(&bundle_path, Some(&bundle_digest)).unwrap();
+            let worker_key = load_worker_signing_key(Some(&worker_key_path), None).unwrap();
+            verify_worker_key_matches_bundle(&worker_key, &loaded_bundle.registry, JULES_MODULE_ID)
+                .unwrap();
+
+            let intent = sample_intent(WorkIntentType::RunJulesSession);
+            let op_id = intent.operation_id();
+            let tests = vec![JulesTestResult {
+                command: "cargo test".into(),
+                stdout: "ok".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            }];
+            let record = JulesWorkerRecord::from_session(
+                "sessions/audit-1".into(),
+                &serde_json::json!({"plan": "audit"}),
+                "diff --git a/src/lib.rs b/src/lib.rs",
+                &tests,
+                "attest",
+                Timestamp::from_secs(1_700_000_099),
+                op_id,
+            )
+            .unwrap();
+            let wer = record
+                .as_worker_execution_record(op_id, &tests, &worker_key)
+                .unwrap();
+            let mut mmr = arkhe_jules_wormgraph::Mmr::new();
+            mmr.append(wer.record_hash);
+
+            build_run_output(
+                &ReviewDecision::AutoAccept,
+                &record,
+                &wer,
+                mmr.root(),
+                JULES_MODULE_ID,
+                &loaded_bundle.sha256_digest,
+            )
+            .unwrap()
+        };
+
+        // External auditor verifies offline using ONLY the serialized JSON output and trust bundle file.
+        verify_worker_record_offline(&emitted_json, &bundle_path, Some(&bundle_digest)).unwrap();
+
+        // Tampering with the emitted WER output must fail offline verification.
+        let mut tampered: serde_json::Value = serde_json::from_slice(&emitted_json).unwrap();
+        tampered["wer"]["module_version"] = serde_json::json!("9.9.9-tampered");
+        let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+        assert!(
+            verify_worker_record_offline(&tampered_bytes, &bundle_path, Some(&bundle_digest))
+                .is_err()
+        );
+
+        let _ = std::fs::remove_file(bundle_path);
+        let _ = std::fs::remove_file(worker_key_path);
     }
 
     async fn spawn_mock_jules_server(
@@ -1197,8 +1614,9 @@ mod tests {
     async fn e2e_interrupted_run_reconciles_to_awaiting_review_and_promotes_to_completed() {
         let db_path = unique_db_path("e2e-reconcile-promote");
         let approver = SigningKey::from_bytes(&[21u8; 32]);
-        let worker_seed = [22u8; 32];
-        let worker_seed_hex = hex::encode(worker_seed);
+        let reviewer = SigningKey::from_bytes(&[33u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[22u8; 32]);
+        let loaded_bundle = make_loaded_bundle(&approver, Some(&reviewer), &worker_key);
 
         let repo = "owner/repo";
         let branch = "main";
@@ -1212,7 +1630,7 @@ mod tests {
         );
         let op_id = intent.operation_id();
         let policy_digest = ContentHash::hash(b"v1");
-        let (pubkey_hex, sig_hex) = sign_pre_dispatch(
+        let sig_hex = sign_pre_dispatch(
             &approver,
             &op_id,
             &intent.parameters_digest(),
@@ -1274,12 +1692,12 @@ mod tests {
             branch.into(),
             prompt.into(),
             None,
+            loaded_bundle.clone(),
+            worker_key.clone(),
             Some("operator-1".into()),
-            Some(pubkey_hex),
             Some(sig_hex),
-            Some(worker_seed_hex.clone()),
             &db_path,
-            &client,
+            || Ok(JulesClient::with_base_url("test-key".into(), &base_url)),
             false,
             1,
         )
@@ -1303,7 +1721,7 @@ mod tests {
         drop(journal);
 
         // Step 2: Run reconcile — should recover COMPLETED session into AwaitingReview.
-        let outcomes = execute_reconcile(&db_path, Some(&worker_seed_hex), &client, false)
+        let outcomes = execute_reconcile(&db_path, &loaded_bundle, &worker_key, &client, false)
             .await
             .unwrap();
         assert_eq!(
@@ -1322,17 +1740,29 @@ mod tests {
         let cached: StoredExecutionOutput =
             serde_json::from_slice(&journal.get_response(&op_id).unwrap().unwrap()).unwrap();
         assert!(!cached.promoted);
+        assert_eq!(cached.worker_key_id, JULES_MODULE_ID);
+        assert_eq!(cached.trust_bundle_digest, loaded_bundle.sha256_digest);
         drop(journal);
 
-        // Step 3: Promote with an INVALID signature must fail closed and keep AwaitingReview.
+        // Step 3: Promote with an INVALID signature or WRONG role (worker key) must fail closed and keep AwaitingReview.
         let bad_sig = hex::encode([0u8; 64]);
-        let reviewer = SigningKey::from_bytes(&[33u8; 32]);
-        let reviewer_pub_hex = hex::encode(reviewer.verifying_key().to_bytes());
         assert!(execute_promote(
             &op_id.to_hex(),
+            &loaded_bundle.registry,
             "reviewer-1",
-            &reviewer_pub_hex,
             &bad_sig,
+            &db_path
+        )
+        .is_err());
+
+        let promo_hash = promotion_approval_hash(&op_id, &cached.wer.record_hash, &policy_digest);
+        let promo_payload = approval_signing_payload(&promo_hash, &op_id);
+        let worker_promo_sig = hex::encode(worker_key.sign(promo_payload.as_bytes()).to_bytes());
+        assert!(execute_promote(
+            &op_id.to_hex(),
+            &loaded_bundle.registry,
+            JULES_MODULE_ID,
+            &worker_promo_sig,
             &db_path
         )
         .is_err());
@@ -1345,14 +1775,12 @@ mod tests {
         drop(journal);
 
         // Step 4: Promote with VALID Ed25519 post-execution approval signature advances to Completed.
-        let promo_hash = promotion_approval_hash(&op_id, &cached.wer.record_hash, &policy_digest);
-        let promo_payload = approval_signing_payload(&promo_hash, &op_id);
         let valid_sig_hex = hex::encode(reviewer.sign(promo_payload.as_bytes()).to_bytes());
 
         let promoted_bytes = execute_promote(
             &op_id.to_hex(),
+            &loaded_bundle.registry,
             "reviewer-1",
-            &reviewer_pub_hex,
             &valid_sig_hex,
             &db_path,
         )
@@ -1378,6 +1806,8 @@ mod tests {
     async fn reconcile_fails_closed_when_ambiguous_create_session_has_no_session_name() {
         let db_path = unique_db_path("ambiguous-no-session");
         let approver = SigningKey::from_bytes(&[41u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[42u8; 32]);
+        let loaded_bundle = make_loaded_bundle(&approver, None, &worker_key);
         let repo = "owner/repo";
         let branch = "main";
         let prompt = "timeout during create";
@@ -1390,7 +1820,7 @@ mod tests {
         );
         let op_id = intent.operation_id();
         let policy_digest = ContentHash::hash(b"v1");
-        let (pubkey_hex, sig_hex) = sign_pre_dispatch(
+        let sig_hex = sign_pre_dispatch(
             &approver,
             &op_id,
             &intent.parameters_digest(),
@@ -1421,12 +1851,20 @@ mod tests {
             branch.into(),
             prompt.into(),
             None,
+            loaded_bundle.clone(),
+            worker_key.clone(),
             Some("operator-1".into()),
-            Some(pubkey_hex),
             Some(sig_hex),
-            None,
             &db_path,
-            &client,
+            || {
+                JulesClient::with_config(
+                    "test-key".into(),
+                    format!("http://{addr}"),
+                    Duration::from_millis(200),
+                    Duration::from_millis(150),
+                )
+                .map_err(Into::into)
+            },
             false,
             1,
         )
@@ -1444,7 +1882,7 @@ mod tests {
 
         // Reconcile must NOT re-dispatch blindly and must report RequiresOperatorResolution.
         let before_count = request_count.load(Ordering::SeqCst);
-        let outcomes = execute_reconcile(&db_path, None, &client, false)
+        let outcomes = execute_reconcile(&db_path, &loaded_bundle, &worker_key, &client, false)
             .await
             .unwrap();
         assert_eq!(request_count.load(Ordering::SeqCst), before_count);
