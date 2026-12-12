@@ -15,6 +15,9 @@ on:
       - ".github/workflows/ci-t0.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verify_t0:
     name: Verify Arkhe T0 Manifest and Signatures
