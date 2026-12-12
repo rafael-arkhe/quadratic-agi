@@ -40,9 +40,13 @@ dependencies = [
 name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "rand",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -90,6 +94,7 @@ dependencies = [
  "blake3",
  "fips204",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
@@ -325,6 +330,7 @@ dependencies = [
  "arkhe-verify",
  "arkhe-wormgraph",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "rand",
  "serde",

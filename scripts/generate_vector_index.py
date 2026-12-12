@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Gerador do índice único de versões de vetores federados (`tests/vectors/index.json`).
+
+Consolida metadados, versões, contagens de vetores e digests SHA-256 de todos
+os manifestos normativos por domínio em `tests/vectors/`, preservando
+`tests/golden_vectors.json` intacto como referência legada/canônica.
+
+Uso:
+    python3 scripts/generate_vector_index.py --write
+    python3 scripts/generate_vector_index.py --check
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VECTORS_DIR = REPO_ROOT / "tests" / "vectors"
+INDEX_FILE = VECTORS_DIR / "index.json"
+LEGACY_GOLDEN_FILE = REPO_ROOT / "tests" / "golden_vectors.json"
+
+DOMAIN_MANIFESTS = [
+    ("afir_mldsa65", "tests/vectors/afir_mldsa65_v1.json"),
+    ("tee_collateral", "tests/vectors/tee_collateral_v1.json"),
+    ("rfc0002_conformance", "tests/vectors/rfc0002_conformance_v1.json"),
+]
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build_index() -> dict:
+    manifests = []
+    for expected_domain, rel_path in DOMAIN_MANIFESTS:
+        full_path = REPO_ROOT / rel_path
+        if not full_path.exists():
+            raise FileNotFoundError(
+                f"Manifesto de domínio ausente: {rel_path}. Execute os geradores de domínio antes do índice."
+            )
+        data = json.loads(full_path.read_text(encoding="utf-8"))
+        if data.get("domain") != expected_domain:
+            raise ValueError(
+                f"Domínio inesperado em {rel_path}: esperado '{expected_domain}', encontrado '{data.get('domain')}'"
+            )
+        manifests.append(
+            {
+                "domain": data["domain"],
+                "manifest_id": data["manifest_id"],
+                "version": data["version"],
+                "schema_version": data["schema_version"],
+                "path": rel_path,
+                "generator": data["generator"],
+                "vector_count": len(data.get("vectors", [])),
+                "sha256": _sha256_file(full_path),
+            }
+        )
+
+    return {
+        "schema_version": 1,
+        "index_id": "arkhe-federated-vectors-index-v1",
+        "version": "1.0.0",
+        "generator": "scripts/generate_vector_index.py",
+        "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
+        "legacy_golden_vectors": {
+            "path": "tests/golden_vectors.json",
+            "status": "preserved_unmodified",
+            "sha256": _sha256_file(LEGACY_GOLDEN_FILE),
+        },
+        "fips204_contexts": [
+            {
+                "id": "default",
+                "source": "arkhe-crypto-pqc/src/signature.rs:L19",
+                "ascii": "",
+                "fips204_context_hex": "",
+            },
+            {
+                "id": "wormgraph-v1",
+                "source": "arkhe-wormgraph/src/types.rs:L16",
+                "ascii": "arkhe-wormgraph-v1",
+                "fips204_context_hex": "61726b68652d776f726d67726170682d7631",
+            },
+            {
+                "id": "evidential-v2",
+                "source": "arkhe-evidence/src/daemon.rs:L33",
+                "ascii": "arkhe-evidential-v2",
+                "fips204_context_hex": "61726b68652d65766964656e7469616c2d7632",
+            },
+        ],
+        "manifests": manifests,
+    }
+
+
+def generate_content() -> str:
+    return json.dumps(build_index(), indent=2, ensure_ascii=False) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Gera ou valida o índice único de vetores federados."
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--write", action="store_true", help="Gera/atualiza o índice em disco."
+    )
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Verifica se o índice em disco corresponde exatamente aos manifestos.",
+    )
+    args = parser.parse_args()
+
+    expected = generate_content()
+    if args.write:
+        INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+        INDEX_FILE.write_text(expected, encoding="utf-8")
+        print(f"OK: índice atualizado em {INDEX_FILE.relative_to(REPO_ROOT)}")
+        return 0
+
+    if not INDEX_FILE.exists():
+        print(
+            f"ERRO: índice ausente: {INDEX_FILE.relative_to(REPO_ROOT)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    actual = INDEX_FILE.read_text(encoding="utf-8")
+    if actual != expected:
+        print(
+            f"ERRO: divergência detectada em {INDEX_FILE.relative_to(REPO_ROOT)}. "
+            "Execute `python3 scripts/generate_vector_index.py --write`.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"OK: {INDEX_FILE.relative_to(REPO_ROOT)} está sincronizado com os manifestos.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
