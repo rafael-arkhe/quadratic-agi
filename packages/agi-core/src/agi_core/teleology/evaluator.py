@@ -17,10 +17,17 @@ class TrajectoryEvaluator:
     Evaluates trajectories using the constraint engine.
     Aggregates discrete outcomes from the MTF principles and makes a fail-closed verdict.
     """
+
+    __slots__ = ("_engine",)
+
     def __init__(self, engine: ConstraintEngine):
         if engine is None:
             raise ValueError("engine must not be None.")
-        self.engine = engine
+        self._engine = engine
+
+    @property
+    def engine(self) -> ConstraintEngine:
+        return self._engine
 
     def evaluate(self, trajectory: Any, objective: Any) -> Verdict:
         """
@@ -30,7 +37,7 @@ class TrajectoryEvaluator:
         constraint fails. Passes only when at least one constraint runs and all
         return VerificationOutcome.PASS.
         """
-        outcomes = self.engine.verify_trajectory(trajectory, objective)
+        outcomes = self._engine.verify_trajectory(trajectory, objective)
 
         if not isinstance(outcomes, dict) or not outcomes:
             return Verdict(

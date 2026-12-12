@@ -22,6 +22,9 @@ class InterruptAuthority:
     interrupt signals on recovery failures, blind collapse, inconclusive outcomes,
     or invalid inputs.
     """
+
+    __slots__ = ()
+
     def __init__(self) -> None:
         pass
 
