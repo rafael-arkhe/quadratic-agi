@@ -1,7 +1,13 @@
+use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use subtle::ConstantTimeEq;
+
+/// Domain separation tag for L4 Governance Gateway RSI admission certificates.
+pub const RSI_ADMISSION_CERT_DOMAIN: &str = "ARKHE:L4_GATEWAY:RSI_ADMISSION_CERTIFICATE:v1";
 
 /// Byte length of a FIPS 204 ML-DSA-65 public key.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
@@ -109,7 +115,14 @@ impl DistributedHybridSignature {
         expected_pqc_pubkey: &MlDsa65PublicKey,
         expected_ed25519_pubkey: &[u8; 32],
     ) -> Result<(), CryptoError> {
-        if &self.strongbox_pqc_pubkey != expected_pqc_pubkey {
+        if self.strongbox_pqc_pubkey.key_bytes.len() != expected_pqc_pubkey.key_bytes.len()
+            || !bool::from(
+                self.strongbox_pqc_pubkey
+                    .key_bytes
+                    .as_slice()
+                    .ct_eq(expected_pqc_pubkey.key_bytes.as_slice()),
+            )
+        {
             return Err(CryptoError::UntrustedKey);
         }
 
@@ -117,7 +130,11 @@ impl DistributedHybridSignature {
             return Err(CryptoError::InvalidEd25519KeyLength);
         }
 
-        if self.tee_ed25519_pubkey.as_slice() != expected_ed25519_pubkey.as_slice() {
+        if !bool::from(
+            self.tee_ed25519_pubkey
+                .as_slice()
+                .ct_eq(expected_ed25519_pubkey.as_slice()),
+        ) {
             return Err(CryptoError::UntrustedKey);
         }
 
@@ -172,7 +189,7 @@ impl DistributedHybridSignature {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
     #[error("Assinatura PQC ML-DSA-65 inválida")]
     InvalidPqcSignature,
@@ -182,6 +199,197 @@ pub enum CryptoError {
     Ed25519(String),
     #[error("A chave pública incorporada não está presente na raiz confiável")]
     UntrustedKey,
+    #[error("Erro de serialização canônica do certificado: {0}")]
+    SerializationError(String),
+    #[error("Quórum de gateways insuficiente: exigido {required}, verificado {verified}")]
+    InsufficientGatewayQuorum { required: usize, verified: usize },
+    #[error("Política de confiança do gateway inválida ou não configurada")]
+    InvalidGatewayPolicy,
+    #[error("Divergência de vínculo no certificado de admissão RSI: {0}")]
+    CertificateBindingMismatch(&'static str),
+}
+
+/// Pinned cryptographic identity of a trusted L4 Governance Gateway instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayTrustRoot {
+    pub gateway_id: String,
+    pub pqc_pubkey: MlDsa65PublicKey,
+    pub ed25519_pubkey: [u8; 32],
+}
+
+/// Fail-closed gateway trust policy supporting single-gateway or k-of-n threshold quorums.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayTrustPolicy {
+    pub trusted_gateways: Vec<GatewayTrustRoot>,
+    pub required_quorum: usize,
+}
+
+impl GatewayTrustPolicy {
+    /// Creates a policy requiring a single pinned gateway.
+    pub fn single(root: GatewayTrustRoot) -> Self {
+        Self {
+            trusted_gateways: vec![root],
+            required_quorum: 1,
+        }
+    }
+
+    /// Creates a fail-closed threshold quorum policy across distinct trusted gateways.
+    pub fn quorum(
+        trusted_gateways: Vec<GatewayTrustRoot>,
+        required_quorum: usize,
+    ) -> Result<Self, CryptoError> {
+        if trusted_gateways.is_empty()
+            || required_quorum == 0
+            || required_quorum > trusted_gateways.len()
+        {
+            return Err(CryptoError::InvalidGatewayPolicy);
+        }
+        Ok(Self {
+            trusted_gateways,
+            required_quorum,
+        })
+    }
+
+    /// Verifies that `certs` contain at least `required_quorum` valid certificates from distinct
+    /// pinned gateways binding the exact `(proposal_id, final_accumulator_hash, delta_bundle_digest)`.
+    pub fn verify_certificates(
+        &self,
+        certs: &[RsiAdmissionCertificate],
+        expected_proposal_id: &Digest32,
+        expected_final_accumulator_hash: &Digest32,
+        expected_delta_bundle_digest: &Digest32,
+    ) -> Result<(), CryptoError> {
+        if self.trusted_gateways.is_empty()
+            || self.required_quorum == 0
+            || self.required_quorum > self.trusted_gateways.len()
+        {
+            return Err(CryptoError::InvalidGatewayPolicy);
+        }
+
+        let mut verified_gateways = HashSet::new();
+        for cert in certs {
+            if cert.proposal_id != *expected_proposal_id {
+                return Err(CryptoError::CertificateBindingMismatch("proposal_id"));
+            }
+            if cert.final_accumulator_hash != *expected_final_accumulator_hash {
+                return Err(CryptoError::CertificateBindingMismatch(
+                    "final_accumulator_hash",
+                ));
+            }
+            if cert.delta_bundle_digest != *expected_delta_bundle_digest {
+                return Err(CryptoError::CertificateBindingMismatch(
+                    "delta_bundle_digest",
+                ));
+            }
+
+            let Some(root) = self
+                .trusted_gateways
+                .iter()
+                .find(|g| g.gateway_id == cert.gateway_id)
+            else {
+                return Err(CryptoError::UntrustedKey);
+            };
+
+            cert.verify_with_root(root)?;
+            verified_gateways.insert(root.gateway_id.clone());
+        }
+
+        if verified_gateways.len() < self.required_quorum {
+            return Err(CryptoError::InsufficientGatewayQuorum {
+                required: self.required_quorum,
+                verified: verified_gateways.len(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct RsiAdmissionCertSigningPayload<'a> {
+    proposal_id: &'a Digest32,
+    final_accumulator_hash: &'a Digest32,
+    delta_bundle_digest: &'a Digest32,
+    nostr_event_id: &'a Digest32,
+    issued_at: u64,
+    gateway_id: &'a str,
+}
+
+/// Domain-separated hybrid-signed admission certificate issued by the L4 Governance Gateway.
+///
+/// Binds `proposal_id`, `final_accumulator_hash`, and `delta_bundle_digest` so P2P nodes
+/// (`hyperspace-node`, `omninode`) can verify RSI safety in constant time without Nostr or secp256k1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsiAdmissionCertificate {
+    pub proposal_id: Digest32,
+    pub final_accumulator_hash: Digest32,
+    pub delta_bundle_digest: Digest32,
+    pub nostr_event_id: Digest32,
+    pub issued_at: u64,
+    pub gateway_id: String,
+    pub signature: DistributedHybridSignature,
+}
+
+impl RsiAdmissionCertificate {
+    /// Computes the domain-separated canonical CBOR digest covered by `signature`.
+    pub fn signing_digest(&self) -> Result<Digest32, CryptoError> {
+        let payload = RsiAdmissionCertSigningPayload {
+            proposal_id: &self.proposal_id,
+            final_accumulator_hash: &self.final_accumulator_hash,
+            delta_bundle_digest: &self.delta_bundle_digest,
+            nostr_event_id: &self.nostr_event_id,
+            issued_at: self.issued_at,
+            gateway_id: &self.gateway_id,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| CryptoError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(RSI_ADMISSION_CERT_DOMAIN, &encoded))
+    }
+
+    /// Issues and signs a new admission certificate using the gateway's hybrid keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue(
+        proposal_id: Digest32,
+        final_accumulator_hash: Digest32,
+        delta_bundle_digest: Digest32,
+        nostr_event_id: Digest32,
+        issued_at: u64,
+        gateway_id: String,
+        pqc_key: &MlDsa65KeyPair,
+        ed_key: &SigningKey,
+    ) -> Result<Self, CryptoError> {
+        let payload = RsiAdmissionCertSigningPayload {
+            proposal_id: &proposal_id,
+            final_accumulator_hash: &final_accumulator_hash,
+            delta_bundle_digest: &delta_bundle_digest,
+            nostr_event_id: &nostr_event_id,
+            issued_at,
+            gateway_id: &gateway_id,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| CryptoError::SerializationError(e.to_string()))?;
+        let digest = arkhe_core::hash_domain(RSI_ADMISSION_CERT_DOMAIN, &encoded);
+        let signature = DistributedHybridSignature::sign(pqc_key, ed_key, digest.as_bytes());
+        Ok(Self {
+            proposal_id,
+            final_accumulator_hash,
+            delta_bundle_digest,
+            nostr_event_id,
+            issued_at,
+            gateway_id,
+            signature,
+        })
+    }
+
+    /// Verifies this certificate strictly against a single pinned `GatewayTrustRoot`.
+    pub fn verify_with_root(&self, root: &GatewayTrustRoot) -> Result<(), CryptoError> {
+        if self.gateway_id != root.gateway_id {
+            return Err(CryptoError::UntrustedKey);
+        }
+        let digest = self.signing_digest()?;
+        self.signature
+            .verify(digest.as_bytes(), &root.pqc_pubkey, &root.ed25519_pubkey)
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 pub mod rsi_evidence;
 pub use rsi_evidence::{
-    verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, RSI_STEP_DELTA_SCHEMA_VERSION,
+    compute_bundle_header_digest, compute_nostr_state_digest, verify_rsi_evidence_bundle,
+    verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle, RsiEvidenceError, RsiNostrContent,
+    RsiNostrEvent, RsiVerificationPolicy, VerifiedRsiBundle, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 
 /// Fixed-point scaling factor (10^6, micro-units) used for deterministic
@@ -98,6 +100,19 @@ impl Default for ConvergenceBounds {
     fn default() -> Self {
         Self {
             max_weight_norm_fp: 100 * FIXED_POINT_SCALE,
+            max_loss_delta_fp: 100_000, // +0.100000
+            min_entropy_fp: 0,
+            max_entropy_fp: 100 * FIXED_POINT_SCALE,
+        }
+    }
+}
+
+impl ConvergenceBounds {
+    /// Default convergence bounds calibrated for `arkhe-rsi-jax` training runs whose
+    /// initial pre-clipping gradient norm can spike before Adam warmup stabilizes.
+    pub fn rsi_training_default() -> Self {
+        Self {
+            max_weight_norm_fp: 10_000 * FIXED_POINT_SCALE,
             max_loss_delta_fp: 100_000, // +0.100000
             min_entropy_fp: 0,
             max_entropy_fp: 100 * FIXED_POINT_SCALE,
