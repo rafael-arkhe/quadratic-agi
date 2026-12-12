@@ -84,6 +84,7 @@ name = "arkhe-hyperspace-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-crypto",
  "chrono",
  "serde",
  "serde_json",
