@@ -22,7 +22,7 @@ pub use daemon::{
     IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, SignedCheckpoint,
     UnixEvidentialClient, GENESIS_HASH,
 };
-pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof};
+pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {

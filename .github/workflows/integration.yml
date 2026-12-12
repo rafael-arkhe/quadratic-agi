@@ -30,4 +30,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
       - run: uv run --frozen pytest tools/cross_verification/tests/ -v

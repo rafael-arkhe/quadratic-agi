@@ -490,7 +490,7 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
     let kernel = ArkheKernel::new(gate, limits, caps);
     let auth = kernel
         .authorize(&Action::new(Operation::WriteFile))
-        .expect("kernel should authorize write action");
+        .expect("kernel should authorize consequential action when explicitly enabled");
 
     let err = executor
         .run(auth, &Capability("write".into()))

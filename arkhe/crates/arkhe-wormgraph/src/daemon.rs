@@ -321,6 +321,9 @@ pub trait EvidentialLogClient: Send + Sync {
         timestamp: u64,
     ) -> Result<EvidentialReceipt, EvidentialError>;
     fn len(&self) -> Result<usize, EvidentialError>;
+    fn is_empty(&self) -> Result<bool, EvidentialError> {
+        Ok(self.len()? == 0)
+    }
     fn all_records(&self) -> Result<Vec<EvidentialRecord>, EvidentialError>;
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError>;
     fn consistency_proof(
@@ -472,8 +475,7 @@ impl IsolatedEvidentialDaemon {
                     signature_hex: hex::encode(sig),
                 };
 
-                #[allow(clippy::manual_is_multiple_of)]
-                let should_anchor = tree_size % state.anchor_every == 0;
+                let should_anchor = tree_size.is_multiple_of(state.anchor_every);
                 state.latest_checkpoint = Some(checkpoint.clone());
                 drop(state);
 

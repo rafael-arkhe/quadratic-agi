@@ -48,8 +48,7 @@ fn perfect_tree_root(leaf_hashes: &[[u8; BLAKE3_LEN]]) -> [u8; BLAKE3_LEN] {
     let mut level = leaf_hashes.to_vec();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len() / 2);
-        #[allow(clippy::chunks_exact_to_as_chunks)]
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             next.push(mmr_node_hash(&pair[0], &pair[1]));
         }
         level = next;
@@ -143,8 +142,7 @@ impl Blake3Mmr {
             let sibling_pos = pos ^ 1;
             proof.extend_from_slice(&level[sibling_pos]);
             let mut next = Vec::with_capacity(level.len() / 2);
-            #[allow(clippy::chunks_exact_to_as_chunks)]
-            for pair in level.chunks_exact(2) {
+            for pair in level.as_chunks::<2>().0 {
                 next.push(mmr_node_hash(&pair[0], &pair[1]));
             }
             level = next;
