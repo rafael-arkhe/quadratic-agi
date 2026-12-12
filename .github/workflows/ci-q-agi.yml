@@ -4,6 +4,10 @@ on:
     paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
   pull_request:
     paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
