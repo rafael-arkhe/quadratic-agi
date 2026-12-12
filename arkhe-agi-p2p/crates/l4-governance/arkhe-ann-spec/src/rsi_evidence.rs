@@ -11,11 +11,17 @@ use thiserror::Error;
 /// Versioned canonical RSI step-delta schema identifier shared with `arkhe-rsi-jax`.
 pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v2";
 
+/// Versioned canonical signed RSI evidence envelope schema identifier.
+pub const RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION: &str = "arkhe.rsi.evidence_envelope.v2";
+
+/// Domain separation tag for the canonical BLAKE3 envelope digest covering the full bundle.
+pub const RSI_EVIDENCE_ENVELOPE_DOMAIN: &str = "ARKHE:RSI:EVIDENCE_BUNDLE:v2";
+
 /// Fixed-point scaling factor (1e6) used to avoid cross-language float formatting drift.
 pub const METRIC_SCALE: f64 = 1_000_000.0;
 const I64_UPPER_BOUND_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
 
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum RsiEvidenceError {
     #[error("versão de esquema não suportada: esperado {expected}, obtido {actual}")]
     UnsupportedSchemaVersion { expected: String, actual: String },
@@ -73,6 +79,14 @@ pub enum RsiEvidenceError {
     InvalidNostrSignature(String),
     #[error("telemetria nostr não assinada ou inválida segundo o esquema: {0}")]
     UnsignedOrUnboundTelemetry(String),
+    #[error("divergência no resumo canônico do envelope de evidências")]
+    EnvelopeDigestMismatch,
+    #[error("chave pública do envelope não está presente nas raízes confiáveis fixadas")]
+    UntrustedKey,
+    #[error("assinatura do envelope de evidências inválida: {0}")]
+    InvalidSignature(String),
+    #[error("envelope de evidências RSI ausente")]
+    MissingEvidenceEnvelope,
 }
 
 /// Canonical v2 step-delta payload.
@@ -612,6 +626,15 @@ fn verify_rsi_evidence_bundle_internal(
     bounds: &ConvergenceBounds,
     trusted_pubkeys: Option<&[[u8; 32]]>,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    verify_rsi_evidence_bundle_with_bounds(bundle, ConvergenceBounds::default())
+}
+
+/// Replay a canonical RSI step-delta evidence bundle through `WindingAccumulatorState`
+/// with explicit [`ConvergenceBounds`].
+pub fn verify_rsi_evidence_bundle_with_bounds(
+    bundle: &RsiEvidenceBundle,
+    bounds: ConvergenceBounds,
+) -> Result<WindingAccumulatorState, RsiEvidenceError> {
     if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
         return Err(RsiEvidenceError::UnsupportedSchemaVersion {
             expected: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
@@ -660,6 +683,7 @@ fn verify_rsi_evidence_bundle_internal(
         _ => RsiEvidenceError::EmptySteps,
     })?;
     let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
+    let mut prev_loss_e6: Option<i64> = None;
 
     for (idx, record) in bundle.steps.iter().enumerate() {
         let expected_step = (idx + 1) as u64;
@@ -689,6 +713,29 @@ fn verify_rsi_evidence_bundle_internal(
                 step: expected_step,
                 expected: expected_step,
                 actual: record.payload.step_index,
+            });
+        }
+
+        // Cross-layer equality checks between top-level bundle metadata and step payload
+        if record.payload.mode != bundle.mode {
+            return Err(RsiEvidenceError::CrossLayerMismatch {
+                field: "steps.payload.mode",
+                expected: bundle.mode.clone(),
+                actual: record.payload.mode.clone(),
+            });
+        }
+        if record.payload.optimizer != bundle.optimizer {
+            return Err(RsiEvidenceError::CrossLayerMismatch {
+                field: "steps.payload.optimizer",
+                expected: bundle.optimizer.clone(),
+                actual: record.payload.optimizer.clone(),
+            });
+        }
+        if record.payload.script_version != bundle.script_version {
+            return Err(RsiEvidenceError::CrossLayerMismatch {
+                field: "steps.payload.script_version",
+                expected: bundle.script_version.clone(),
+                actual: record.payload.script_version.clone(),
             });
         }
 
