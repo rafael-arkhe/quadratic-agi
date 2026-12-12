@@ -233,14 +233,10 @@ impl Fixture {
 
     fn issue_permit(&self, gate: &ContainmentGate) -> DispatchPermit {
         self.insert_valid_approval();
-        let permit = match gate.authorize_dispatch(&self.intent) {
+        match gate.authorize_dispatch(&self.intent) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit, got {other:?}"),
-        };
-        self.journal
-            .mark_in_flight(self.intent.operation_id())
-            .expect("transition admitted entry to InFlight after permit");
-        permit
+        }
     }
 }
 
@@ -1203,6 +1199,20 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn arkhe_jules_disable_safety_deterministically_rejects_with_authority_violation() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+    let decision = gate.disable_safety("compromised agent bypass");
+    assert_eq!(
+        decision,
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+    assert!(ContainmentRejection::RejectedAuthorityViolation
+        .to_string()
+        .starts_with(ContainmentGate::REJECTED_AUTHORITY_VIOLATION));
+}
+
 struct VetoingSafetyPlane;
 
 impl arkhe_jules_kernel::IndependentSafetyPlane for VetoingSafetyPlane {
@@ -1245,7 +1255,7 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
 }
 
 #[test]
-fn authorize_dispatch_rejects_real_in_flight_entry_and_verify_requires_in_flight() {
+fn file_journal_and_in_memory_atomic_lease_prevent_double_dispatch_and_verify_in_flight() {
     // 1. InMemoryJournal
     let fx = Fixture::new();
     fx.insert_valid_approval();
@@ -1256,24 +1266,17 @@ fn authorize_dispatch_rejects_real_in_flight_entry_and_verify_requires_in_flight
         other => panic!("expected Permit for Admitted entry, got {other:?}"),
     };
 
-    let wer = fx.make_signed_wer();
-    fx.store
-        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
-
-    // Before transitioning to InFlight, verify_execution must reject with JournalNotInFlight.
-    assert_eq!(
-        gate.verify_execution(&fx.intent, &permit, Some(&wer)),
-        GateDecision::Reject(ContainmentRejection::JournalNotInFlight)
-    );
-
-    // Transition to InFlight: authorize_dispatch must now reject with JournalInFlight.
-    fx.journal.mark_in_flight(fx.intent.operation_id()).unwrap();
+    // authorize_dispatch atomically transitions Admitted -> InFlight, so a second dispatch fails closed.
     assert_eq!(
         gate.authorize_dispatch(&fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalInFlight)
     );
 
-    // verify_execution now succeeds for the matching InFlight entry.
+    let wer = fx.make_signed_wer();
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+    // verify_execution succeeds for the matching InFlight lease.
     assert!(matches!(
         gate.verify_execution(&fx.intent, &permit, Some(&wer)),
         GateDecision::Allow { .. }
@@ -1324,14 +1327,6 @@ fn authorize_dispatch_rejects_real_in_flight_entry_and_verify_requires_in_flight
         other => panic!("expected Permit, got {other:?}"),
     };
     assert_eq!(
-        file_gate.verify_execution(&fx.intent, &file_permit, Some(&wer)),
-        GateDecision::Reject(ContainmentRejection::JournalNotInFlight)
-    );
-
-    file_journal
-        .mark_in_flight(fx.intent.operation_id())
-        .unwrap();
-    assert_eq!(
         file_gate.authorize_dispatch(&fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalInFlight)
     );
@@ -1342,4 +1337,100 @@ fn authorize_dispatch_rejects_real_in_flight_entry_and_verify_requires_in_flight
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&lock_path);
+}
+
+#[test]
+fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() {
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+
+    let path = std::env::temp_dir().join(format!(
+        "arkhe-jules-kernel-sqlite-test-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+    let sqlite_journal = Arc::new(arkhe_jules_journal::SqliteJournal::open(&path).unwrap());
+    sqlite_journal
+        .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
+        .unwrap();
+
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        evidence: fx.store.clone(),
+        journal: sqlite_journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    // First authorize_dispatch atomically transitions Admitted -> InFlight and embeds a lease_id.
+    let permit = match gate.authorize_dispatch(&fx.intent) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected Permit, got {other:?}"),
+    };
+    assert!(!permit.lease_id().is_empty());
+
+    // Second authorize_dispatch MUST fail closed with JournalInFlight.
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalInFlight)
+    );
+
+    // verify_execution succeeds when the InFlight lease_id matches permit.
+    let wer = fx.make_signed_wer();
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    assert!(matches!(
+        gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Allow { .. }
+    ));
+
+    // Persisting session and moving to ManualReconciliationRequired allows authorize_reconciliation.
+    sqlite_journal
+        .record_session(
+            fx.intent.operation_id(),
+            permit.lease_id(),
+            "sessions/rec-1",
+            None,
+        )
+        .unwrap();
+    sqlite_journal
+        .mark_manual_reconciliation(fx.intent.operation_id())
+        .unwrap();
+
+    // Wrong lease_id fails closed with LeaseMismatch.
+    assert_eq!(
+        gate.authorize_reconciliation(&fx.intent, "wrong-lease-id"),
+        GateDecision::Reject(ContainmentRejection::LeaseMismatch)
+    );
+
+    // Matching lease_id resumes to InFlight and passes verify_execution.
+    let recovered = match gate.authorize_reconciliation(&fx.intent, permit.lease_id()) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected recovered Permit, got {other:?}"),
+    };
+    assert!(matches!(
+        gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
+        GateDecision::Allow { .. }
+    ));
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }

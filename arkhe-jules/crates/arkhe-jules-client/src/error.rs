@@ -1,11 +1,19 @@
+use arkhe_jules_core::ContentHash;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum JulesError {
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("http client build error: {0}")]
+    ClientBuild(String),
     #[error("decode error: {0}")]
     Decode(#[from] serde_json::Error),
+    #[error("dispatch permit parameters digest mismatch: expected {expected}, actual {actual}")]
+    PermitParametersMismatch {
+        expected: ContentHash,
+        actual: ContentHash,
+    },
     #[error("session failed: {0}")]
     SessionFailed(String),
     #[error("no diff produced")]
@@ -15,19 +23,41 @@ pub enum JulesError {
 }
 
 impl JulesError {
-    /// Returns `true` when the error outcome is ambiguous (remote session may have been created),
-    /// requiring `ManualReconciliationRequired`. Returns `false` for definite client rejections
-    /// (HTTP 4xx other than 408 Request Timeout).
+    /// Returns `true` when the remote side effect is ambiguous (e.g. transport drop,
+    /// request timeout, or 5xx server error where the session may have been created remotely).
+    pub fn is_ambiguous(&self) -> bool {
+        match self {
+            Self::Http(err) => {
+                err.is_timeout()
+                    || err.is_connect()
+                    || err.is_request()
+                    || err.is_body()
+                    || err.status().is_some_and(|s| {
+                        s.is_server_error() || s == reqwest::StatusCode::REQUEST_TIMEOUT
+                    })
+            }
+            Self::Timeout(_) => true,
+            Self::ClientBuild(_)
+            | Self::Decode(_)
+            | Self::PermitParametersMismatch { .. }
+            | Self::SessionFailed(_)
+            | Self::NoDiff => false,
+        }
+    }
+
+    /// Returns `true` when a dispatch failure has an ambiguous remote outcome
+    /// (requiring `ManualReconciliationRequired`), and `false` for definite rejections
+    /// (client build/permit mismatch or HTTP 4xx other than 408 Request Timeout).
     pub fn is_ambiguous_dispatch_failure(&self) -> bool {
         match self {
-            JulesError::Http(err) => match err.status() {
+            Self::Http(err) => match err.status() {
                 Some(status) => {
                     !(status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT)
                 }
                 None => true,
             },
-            JulesError::Decode(_) | JulesError::Timeout(_) => true,
-            JulesError::SessionFailed(_) | JulesError::NoDiff => true,
+            Self::ClientBuild(_) | Self::PermitParametersMismatch { .. } => false,
+            Self::Decode(_) | Self::Timeout(_) | Self::SessionFailed(_) | Self::NoDiff => true,
         }
     }
 }

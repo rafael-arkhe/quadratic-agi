@@ -305,8 +305,8 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         .reputation_tracker()
         .get(attacker_id)
         .expect("Equivocator should have a reputation record");
-    assert_eq!(rep.disputed_inferences, 1);
-    assert!(rep.reputation_score < 1.0);
+    assert_eq!(rep.disputed_inferences(), 1);
+    assert!(rep.reputation_score() < 1.0);
 
     // 4. Cross-round replay isolation: 14 honest votes in round 1 do not finalize round 2
     for (voter_id, signing_key) in &keys[0..14] {
