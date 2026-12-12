@@ -7,7 +7,7 @@ use arkhe_jules_kernel::{
     approval_signing_payload, verification_signing_payload, Binding, ContainmentGate,
     ContainmentRejection, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
     GatePhase, InMemoryEvidenceStore, JournalLookup, JournalStatus, JournalStore, PolicyError,
-    PolicyEvaluator, RequiredEvidence, SignerAttestation, TrustedKeyRegistry,
+    PolicyEvaluator, RequiredEvidence, SignerAttestation, SignerRole, TrustedKeyRegistry,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::Arc;
@@ -130,10 +130,26 @@ impl Fixture {
         let worker_key = SigningKey::from_bytes(&[4u8; 32]);
 
         let mut keys = TrustedKeyRegistry::new();
-        keys.register(APPROVER_1, approver1_key.verifying_key());
-        keys.register(APPROVER_2, approver2_key.verifying_key());
-        keys.register(VERIFIER_1, verifier_key.verifying_key());
-        keys.register(WORKER_MODULE, worker_key.verifying_key());
+        keys.register(
+            APPROVER_1,
+            SignerRole::Approver,
+            approver1_key.verifying_key(),
+        );
+        keys.register(
+            APPROVER_2,
+            SignerRole::Approver,
+            approver2_key.verifying_key(),
+        );
+        keys.register(
+            VERIFIER_1,
+            SignerRole::Verifier,
+            verifier_key.verifying_key(),
+        );
+        keys.register(
+            WORKER_MODULE,
+            SignerRole::Worker,
+            worker_key.verifying_key(),
+        );
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let approval_hash = approval_hash_for(&intent, &policy_digest);
@@ -675,8 +691,11 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
 fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() {
     let mut fx = Fixture::new();
     let other_mod_key = SigningKey::from_bytes(&[42u8; 32]);
-    fx.keys
-        .register("other-module", other_mod_key.verifying_key());
+    fx.keys.register(
+        "other-module",
+        SignerRole::Worker,
+        other_mod_key.verifying_key(),
+    );
 
     let gate = fx.standard_gate();
     let permit = fx.issue_permit(&gate);
@@ -1195,6 +1214,20 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn arkhe_jules_disable_safety_deterministically_rejects_with_authority_violation() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+    let decision = gate.disable_safety("compromised agent bypass");
+    assert_eq!(
+        decision,
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+    assert!(ContainmentRejection::RejectedAuthorityViolation
+        .to_string()
+        .starts_with(ContainmentGate::REJECTED_AUTHORITY_VIOLATION));
+}
+
 struct VetoingSafetyPlane;
 
 impl arkhe_jules_kernel::IndependentSafetyPlane for VetoingSafetyPlane {
@@ -1234,4 +1267,213 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
         gate.authorize_dispatch_with_safety_plane(&fx.intent, &veto),
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     );
+}
+
+#[test]
+fn rejects_cross_role_signatures_across_approval_verification_and_worker_execution() {
+    let fx = Fixture::new();
+    let op_id = fx.intent.operation_id();
+
+    // 1. Approval gate: Worker key and Verifier key signing valid approval payload must be rejected.
+    let approval_gate = fx.standard_gate();
+    let approval_payload = approval_signing_payload(&fx.approval_hash, &op_id);
+
+    for (key_id, signing_key, actual_role) in [
+        (WORKER_MODULE, &fx.worker_key, SignerRole::Worker),
+        (VERIFIER_1, &fx.verifier_key, SignerRole::Verifier),
+    ] {
+        let sig = signing_key.sign(approval_payload.as_bytes());
+        fx.store.insert(
+            fx.approval_hash,
+            Evidence::Approval {
+                record_hash: fx.approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: key_id.into(),
+                    signature: sig.to_bytes().to_vec(),
+                }],
+            },
+        );
+        assert_eq!(
+            approval_gate.authorize_dispatch(&fx.intent),
+            GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+                key_id: key_id.into(),
+                expected: SignerRole::Approver,
+                actual: actual_role,
+            })
+        );
+    }
+
+    // 2. Verification gate: Approver key and Worker key signing valid verification payload must be rejected.
+    let verification_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Verification,
+                evidence_hash: Some(fx.verification_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    let verification_payload = verification_signing_payload(&fx.verification_hash, &op_id, true);
+
+    for (key_id, signing_key, actual_role) in [
+        (APPROVER_1, &fx.approver1_key, SignerRole::Approver),
+        (WORKER_MODULE, &fx.worker_key, SignerRole::Worker),
+    ] {
+        let sig = signing_key.sign(verification_payload.as_bytes());
+        fx.store.insert(
+            fx.verification_hash,
+            Evidence::Verification {
+                record_hash: fx.verification_hash,
+                operation_id: op_id,
+                verified: true,
+                signer_key_id: key_id.into(),
+                signature: sig.to_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            verification_gate.authorize_dispatch(&fx.intent),
+            GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+                key_id: key_id.into(),
+                expected: SignerRole::Verifier,
+                actual: actual_role,
+            })
+        );
+    }
+
+    // 3. WorkerExecution gate: Approver key and Verifier key signing valid WER must be rejected.
+    let permit = fx.issue_permit(&approval_gate);
+    for (key_id, signing_key, actual_role) in [
+        (APPROVER_1, &fx.approver1_key, SignerRole::Approver),
+        (VERIFIER_1, &fx.verifier_key, SignerRole::Verifier),
+    ] {
+        let mut wer = WorkerExecutionRecord {
+            prev_hash: None,
+            module_id: key_id.into(),
+            module_version: "0.1.0".into(),
+            operation: CognitiveOperation::Decide,
+            inputs: vec![op_id],
+            output: ContentHash::hash(b"cross-role-output"),
+            self_check: SelfCheckResult::Pass,
+            completed_at: Timestamp::from_secs(1_700_000_020),
+            signature: None,
+            record_hash: ContentHash::ZERO,
+        }
+        .finalized()
+        .unwrap();
+        let sig = signing_key.sign(wer.record_hash.as_bytes());
+        wer.signature = Some(sig.to_bytes().to_vec());
+        fx.store
+            .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+        assert_eq!(
+            approval_gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+            GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
+                key_id: key_id.into(),
+                expected: SignerRole::Worker,
+                actual: actual_role,
+            })
+        );
+    }
+}
+
+#[test]
+fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() {
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+
+    let path = std::env::temp_dir().join(format!(
+        "arkhe-jules-kernel-sqlite-test-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+    let sqlite_journal = Arc::new(arkhe_jules_journal::SqliteJournal::open(&path).unwrap());
+    sqlite_journal
+        .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
+        .unwrap();
+
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        evidence: fx.store.clone(),
+        journal: sqlite_journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    // First authorize_dispatch atomically transitions Admitted -> InFlight and embeds a lease_id.
+    let permit = match gate.authorize_dispatch(&fx.intent) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected Permit, got {other:?}"),
+    };
+    assert!(!permit.lease_id().is_empty());
+
+    // Second authorize_dispatch MUST fail closed with JournalInFlight.
+    assert_eq!(
+        gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::JournalInFlight)
+    );
+
+    // verify_execution succeeds when the InFlight lease_id matches permit.
+    let wer = fx.make_signed_wer();
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    assert!(matches!(
+        gate.verify_execution(&fx.intent, &permit, Some(&wer)),
+        GateDecision::Allow { .. }
+    ));
+
+    // Persisting session and moving to ManualReconciliationRequired allows authorize_reconciliation.
+    sqlite_journal
+        .record_session(
+            fx.intent.operation_id(),
+            permit.lease_id(),
+            "sessions/rec-1",
+            None,
+        )
+        .unwrap();
+    sqlite_journal
+        .mark_manual_reconciliation(fx.intent.operation_id())
+        .unwrap();
+
+    // Wrong lease_id fails closed with LeaseMismatch.
+    assert_eq!(
+        gate.authorize_reconciliation(&fx.intent, "wrong-lease-id"),
+        GateDecision::Reject(ContainmentRejection::LeaseMismatch)
+    );
+
+    // Matching lease_id resumes to InFlight and passes verify_execution.
+    let recovered = match gate.authorize_reconciliation(&fx.intent, permit.lease_id()) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected recovered Permit, got {other:?}"),
+    };
+    assert!(matches!(
+        gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
+        GateDecision::Allow { .. }
+    ));
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }

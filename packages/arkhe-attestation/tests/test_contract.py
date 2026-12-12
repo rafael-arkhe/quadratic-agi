@@ -13,10 +13,14 @@ from arkhe_attestation import (
 )
 
 
-_ED25519_PK, _ED25519_SK = generate_ed25519_keypair()
+def _generate_hybrid_keys():
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    return ed_pk, ed_sk, pq_pk, pq_sk
 
 
-def _valid_attestation(sign: bool = True, **overrides) -> Attestation:
+def _valid_attestation(**overrides):
+    ed_pk, ed_sk, pq_pk, pq_sk = _generate_hybrid_keys()
     base_fields = {
         "name": "test",
         "item_count": 1,
@@ -29,41 +33,52 @@ def _valid_attestation(sign: bool = True, **overrides) -> Attestation:
         "counterexamples_equivalent": 0,
     }
     record_hash_override = overrides.pop("record_hash", "__AUTO__")
+    sign = overrides.pop("sign", True)
     base_fields.update(overrides)
     att = Attestation(**base_fields)
-    if sign and all(
-        isinstance(getattr(att, f), int) and not isinstance(getattr(att, f), bool) and getattr(att, f) >= 0
-        for f in (
-            "item_count",
-            "falsifier_count",
-            "counterexamples_executed",
-            "counterexamples_survived",
-            "counterexamples_equivalent",
-        )
-    ):
-        att = att.with_ed25519_signature(_ED25519_SK, public_key=_ED25519_PK)
+    if sign:
+        try:
+            att = att.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+        except (TypeError, ValueError, OverflowError):
+            pass
+
     if record_hash_override != "__AUTO__":
         att = replace(att, record_hash=record_hash_override)
-    return att
+
+    return att, [ed_pk], [pq_pk]
 
 
-def test_evaluate_success_ed25519():
-    att = _valid_attestation()
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+def test_evaluate_success():
+    att, trusted_ed, trusted_pq = _valid_attestation()
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec == GateDecision(allowed=True, reason="ok")
 
 
-def test_evaluate_success_mldsa65():
-    pk, sk = generate_mldsa65_keypair()
-    base = _valid_attestation(sign=False)
-    att = base.with_mldsa65_signature(pk, sk)
-    dec = evaluate(att, trusted_keys=[pk])
+def test_evaluate_success_single_signatures():
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    base, _, _ = _valid_attestation(sign=False)
+    ed_att = base.with_ed25519_signature(ed_sk, public_key=ed_pk)
+    assert evaluate(ed_att, trusted_keys=[ed_pk]) == GateDecision(
+        allowed=True, reason="ok"
+    )
+
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    pq_att = base.with_mldsa65_signature(pq_pk, pq_sk)
+    dec = evaluate(pq_att, trusted_keys=[pq_pk])
     assert dec == GateDecision(allowed=True, reason="ok")
 
 
 def test_attestation_and_decision_are_frozen():
-    att = _valid_attestation()
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    att, trusted_ed, trusted_pq = _valid_attestation()
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     with pytest.raises(FrozenInstanceError):
         att.status = "falsified"
     with pytest.raises(FrozenInstanceError):
@@ -71,8 +86,14 @@ def test_attestation_and_decision_are_frozen():
 
 
 def test_evaluate_rejects_zero_items():
-    att = _valid_attestation(item_count=0, falsifier_count=0)
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    att, trusted_ed, trusted_pq = _valid_attestation(
+        item_count=0, falsifier_count=0
+    )
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert "item_count" in dec.reason
 
@@ -88,8 +109,14 @@ def test_evaluate_rejects_zero_items():
     ],
 )
 def test_evaluate_rejects_negative_counts(field_name):
-    att = _valid_attestation(sign=False, **{field_name: -1})
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    att, trusted_ed, trusted_pq = _valid_attestation(
+        sign=False, **{field_name: -1}
+    )
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert field_name in dec.reason
 
@@ -105,85 +132,217 @@ def test_evaluate_rejects_negative_counts(field_name):
     ],
 )
 def test_evaluate_rejects_boolean_counts(field_name, value):
-    att = _valid_attestation(sign=False, **{field_name: value})
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    att, trusted_ed, trusted_pq = _valid_attestation(
+        sign=False, **{field_name: value}
+    )
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert field_name in dec.reason
 
 
 def test_evaluate_rejects_unexecuted_counterexamples():
-    att = _valid_attestation(counterexamples_executed=0)
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    att, trusted_ed, trusted_pq = _valid_attestation(
+        counterexamples_executed=0
+    )
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert "contraexemplo" in dec.reason
 
 
 def test_evaluate_rejects_survived_exceeding_executed():
-    att = _valid_attestation(
+    att, trusted_ed, trusted_pq = _valid_attestation(
         counterexamples_executed=2,
         counterexamples_survived=3,
         counterexamples_equivalent=3,
     )
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert "survived" in dec.reason
 
 
 @pytest.mark.parametrize("field_name", ["name", "artifact_hash", "tree_commit"])
 def test_evaluate_rejects_whitespace_strings(field_name):
-    att = _valid_attestation(**{field_name: "   \t\n  "})
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    att, trusted_ed, trusted_pq = _valid_attestation(**{field_name: "   \t\n  "})
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
 
 
 @pytest.mark.parametrize("record_hash", [None, "", "   "])
 def test_evaluate_rejects_missing_record_hash(record_hash):
-    att = _valid_attestation(record_hash=record_hash)
-    dec = evaluate(att, trusted_keys=[_ED25519_PK])
+    att, trusted_ed, trusted_pq = _valid_attestation(record_hash=record_hash)
+    dec = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert "record_hash" in dec.reason
 
 
-def test_evaluate_rejects_tampered_record_hash():
-    att = _valid_attestation()
+def test_evaluate_rejects_tampered_record_hash_and_fields():
+    att, trusted_ed, trusted_pq = _valid_attestation()
     tampered_hash = replace(att, record_hash="0" * 64)
-    dec = evaluate(tampered_hash, trusted_keys=[_ED25519_PK])
+    dec = evaluate(
+        tampered_hash,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert "record_hash" in dec.reason
 
-    tampered_field = replace(att, counterexamples_executed=att.counterexamples_executed + 1)
-    dec2 = evaluate(tampered_field, trusted_keys=[_ED25519_PK])
+    tampered_field = replace(
+        att, counterexamples_executed=att.counterexamples_executed + 1
+    )
+    dec2 = evaluate(
+        tampered_field,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec2.allowed is False
     assert "record_hash" in dec2.reason
 
 
-def test_evaluate_rejects_forged_sha256_hash():
-    base = _valid_attestation(sign=False)
+def test_evaluate_rejects_missing_signatures_or_trusted_keys():
+    att, trusted_ed, trusted_pq = _valid_attestation()
+
+    # Empty trusted keys -> fail closed
+    assert evaluate(att).allowed is False
+    assert evaluate(att, trusted_ed25519_keys=trusted_ed).allowed is False
+    assert evaluate(att, trusted_mldsa65_keys=trusted_pq).allowed is False
+
+    # Missing Ed25519 signature
+    no_ed = replace(att, ed25519_signature=None)
+    dec_ed = evaluate(
+        no_ed,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_ed.allowed is False
+    assert "Ed25519" in dec_ed.reason
+
+    # Missing ML-DSA-65 signature
+    no_pq = replace(att, mldsa65_signature=None)
+    dec_pq = evaluate(
+        no_pq,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_pq.allowed is False
+    assert "ML-DSA-65" in dec_pq.reason
+
+
+def test_evaluate_rejects_forged_ed25519_or_mldsa65_signature():
+    att, trusted_ed, trusted_pq = _valid_attestation()
+
+    # Flip a byte in Ed25519 signature -> rejected even though ML-DSA-65 is valid
+    bad_ed_sig = bytes([att.ed25519_signature[0] ^ 0xFF]) + att.ed25519_signature[1:]
+    dec_ed = evaluate(
+        replace(att, ed25519_signature=bad_ed_sig),
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_ed.allowed is False
+    assert "Ed25519" in dec_ed.reason
+
+    # Flip a byte in ML-DSA-65 signature -> rejected even though Ed25519 is valid
+    bad_pq_sig = bytes([att.mldsa65_signature[0] ^ 0xFF]) + att.mldsa65_signature[1:]
+    dec_pq = evaluate(
+        replace(att, mldsa65_signature=bad_pq_sig),
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_pq.allowed is False
+    assert "ML-DSA-65" in dec_pq.reason
+
+
+def test_evaluate_rejects_untrusted_keys_and_swapped_key_lists():
+    att, trusted_ed, trusted_pq = _valid_attestation()
+    other_ed_pk, _ = generate_ed25519_keypair()
+    other_pq_pk, _ = generate_mldsa65_keypair()
+
+    # Untrusted Ed25519 key
+    dec1 = evaluate(
+        att,
+        trusted_ed25519_keys=[other_ed_pk],
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec1.allowed is False
+    assert "Ed25519" in dec1.reason
+
+    # Untrusted ML-DSA-65 key
+    dec2 = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=[other_pq_pk],
+    )
+    assert dec2.allowed is False
+    assert "ML-DSA-65" in dec2.reason
+
+    # Swapped classical and post-quantum trust lists
+    dec3 = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_pq,
+        trusted_mldsa65_keys=trusted_ed,
+    )
+    assert dec3.allowed is False
+
+
+def test_no_unkeyed_sha256_compute_record_hash():
+    att, trusted_ed, trusted_pq = _valid_attestation()
+    cbor_bytes, rfc0002_digest, sig_msg = att.canonicalize_rfc0002()
+    assert len(cbor_bytes) > 0
+    assert len(rfc0002_digest) == 64
+    assert len(sig_msg) > 32
+    assert att.record_hash == att.compute_digest()
+    assert att.compute_record_hash() == att.compute_digest()
+
     forged_payload = {
-        "name": base.name,
-        "item_count": base.item_count,
-        "falsifier_count": base.falsifier_count,
-        "status": base.status,
-        "artifact_hash": base.artifact_hash,
-        "tree_commit": base.tree_commit,
-        "counterexamples_executed": base.counterexamples_executed,
-        "counterexamples_survived": base.counterexamples_survived,
-        "counterexamples_equivalent": base.counterexamples_equivalent,
+        "name": att.name,
+        "item_count": att.item_count,
+        "falsifier_count": att.falsifier_count,
+        "status": att.status,
+        "artifact_hash": att.artifact_hash,
+        "tree_commit": att.tree_commit,
+        "counterexamples_executed": att.counterexamples_executed,
+        "counterexamples_survived": att.counterexamples_survived,
+        "counterexamples_equivalent": att.counterexamples_equivalent,
     }
     sha256_hash = hashlib.sha256(
         json.dumps(forged_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    forged = replace(base, record_hash=sha256_hash)
-    dec = evaluate(forged, trusted_keys=[_ED25519_PK])
+    forged = replace(att, record_hash=sha256_hash)
+    dec = evaluate(
+        forged,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
     assert dec.allowed is False
     assert "record_hash" in dec.reason
 
 
 def test_evaluate_rejects_unsigned_empty_trusted_keys_and_untrusted_key():
-    unsigned = replace(_valid_attestation(sign=False), record_hash=_valid_attestation(sign=False).compute_digest())
-    assert evaluate(unsigned, trusted_keys=[_ED25519_PK]).allowed is False
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    base, _, _ = _valid_attestation(sign=False)
+    unsigned = replace(base, record_hash=base.compute_digest())
+    assert evaluate(unsigned, trusted_keys=[ed_pk]).allowed is False
 
-    signed = _valid_attestation()
+    signed = base.with_ed25519_signature(ed_sk, public_key=ed_pk)
     assert evaluate(signed).allowed is False
     assert evaluate(signed, trusted_keys=[]).allowed is False
 
@@ -194,4 +353,4 @@ def test_evaluate_rejects_unsigned_empty_trusted_keys_and_untrusted_key():
         signed,
         signature=bytes([signed.signature[0] ^ 0xFF]) + signed.signature[1:],
     )
-    assert evaluate(tampered_sig, trusted_keys=[_ED25519_PK]).allowed is False
+    assert evaluate(tampered_sig, trusted_keys=[ed_pk]).allowed is False
