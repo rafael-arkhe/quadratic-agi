@@ -146,6 +146,20 @@ pub fn verify_ed25519(
     vk.verify_strict(message, &sig).is_ok()
 }
 
+/// Strictly verifies an Ed25519 signature against a mandatory non-empty trust root (`trusted_keys`).
+/// Fails closed (`false`) if `trusted_keys` is empty or does not contain `public_key`.
+pub fn verify_ed25519_pinned(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+) -> bool {
+    if trusted_keys.is_empty() {
+        return false;
+    }
+    verify_ed25519(public_key, message, signature, Some(trusted_keys))
+}
+
 /// Generates a FIPS 204 ML-DSA-65 keypair as `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     let (pk, sk) =
@@ -196,6 +210,20 @@ pub fn verify_mldsa65(
         return false;
     };
     pk.verify(message, &sig_arr, &[])
+}
+
+/// Strictly verifies a FIPS 204 ML-DSA-65 signature against a mandatory non-empty trust root (`trusted_keys`).
+/// Fails closed (`false`) if `trusted_keys` is empty or does not contain `public_key`.
+pub fn verify_mldsa65_pinned(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+) -> bool {
+    if trusted_keys.is_empty() {
+        return false;
+    }
+    verify_mldsa65(public_key, message, signature, Some(trusted_keys))
 }
 
 /// Canonical Attestation Record shared across Rust and Python (`packages/arkhe-attestation`).
@@ -733,6 +761,45 @@ mod tests {
             Some(std::slice::from_ref(&pq_pk))
         ));
         assert!(!verify_mldsa65(&pq_pk, &msg, &pq_sig, Some(&[])));
+    }
+
+    #[test]
+    fn verify_pinned_enforces_mandatory_non_empty_trust_root() {
+        let msg = b"pinned-trust-root-message";
+
+        let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let (other_ed_pk, _) = generate_ed25519_keypair();
+        let ed_sig = sign_ed25519(&ed_sk, msg).unwrap();
+        assert!(verify_ed25519_pinned(
+            &ed_pk,
+            msg,
+            &ed_sig,
+            &[ed_pk.to_vec()]
+        ));
+        assert!(!verify_ed25519_pinned(&ed_pk, msg, &ed_sig, &[]));
+        assert!(!verify_ed25519_pinned(
+            &ed_pk,
+            msg,
+            &ed_sig,
+            &[other_ed_pk.to_vec()]
+        ));
+
+        let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let (other_pq_pk, _) = generate_mldsa65_keypair().unwrap();
+        let pq_sig = sign_mldsa65(&pq_sk, msg).unwrap();
+        assert!(verify_mldsa65_pinned(
+            &pq_pk,
+            msg,
+            &pq_sig,
+            std::slice::from_ref(&pq_pk)
+        ));
+        assert!(!verify_mldsa65_pinned(&pq_pk, msg, &pq_sig, &[]));
+        assert!(!verify_mldsa65_pinned(
+            &pq_pk,
+            msg,
+            &pq_sig,
+            std::slice::from_ref(&other_pq_pk)
+        ));
     }
 
     #[test]

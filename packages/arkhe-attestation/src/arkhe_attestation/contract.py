@@ -2,8 +2,12 @@ from dataclasses import dataclass
 import hashlib
 import json
 from typing import Optional, Sequence
+import warnings
 
 from . import _native
+
+SIGNATURE_ALGORITHM_MLDSA65 = "ml-dsa-65"
+SIGNATURE_ALGORITHM_ED25519 = "ed25519"
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,18 @@ class Attestation:
     record_hash: Optional[str] = None
 
     def compute_record_hash(self) -> str:
+        """
+        Depreciado: calcula o hash SHA-256 legado sobre JSON.
+
+        Utilize `compute_digest()` (BLAKE3-256 sobre CBOR canônico) em conjunto
+        com `SignedAttestation` e `evaluate_signed()`.
+        """
+        warnings.warn(
+            "Attestation.compute_record_hash() está depreciado; "
+            "utilize compute_digest() com SignedAttestation.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         payload = {
             "name": self.name,
             "item_count": self.item_count,
@@ -129,6 +145,84 @@ class Attestation:
             self.signing_message(),
             signature,
             list(trusted_keys),
+        )
+
+
+@dataclass(frozen=True)
+class SignedAttestation:
+    """
+    Envelope assinado imutável retrocompatível para `Attestation`.
+
+    Encapsula o digest BLAKE3-256 canônico e a assinatura criptográfica
+    (FIPS 204 ML-DSA-65 ou Ed25519) sem alterar o esquema CBOR base de
+    `AttestationRecord`.
+    """
+
+    attestation: Attestation
+    digest_blake3: str
+    signature_algorithm: str
+    signer_public_key: bytes
+    signature: bytes
+
+    @classmethod
+    def sign_mldsa65(
+        cls,
+        attestation: Attestation,
+        secret_key: bytes,
+        public_key: bytes,
+    ) -> "SignedAttestation":
+        digest = attestation.compute_digest()
+        sig = attestation.sign_mldsa65(secret_key)
+        return cls(
+            attestation=attestation,
+            digest_blake3=digest,
+            signature_algorithm=SIGNATURE_ALGORITHM_MLDSA65,
+            signer_public_key=bytes(public_key),
+            signature=sig,
+        )
+
+    @classmethod
+    def sign_ed25519(
+        cls,
+        attestation: Attestation,
+        secret_key: bytes,
+        public_key: bytes,
+    ) -> "SignedAttestation":
+        digest = attestation.compute_digest()
+        sig = attestation.sign_ed25519(secret_key)
+        return cls(
+            attestation=attestation,
+            digest_blake3=digest,
+            signature_algorithm=SIGNATURE_ALGORITHM_ED25519,
+            signer_public_key=bytes(public_key),
+            signature=sig,
+        )
+
+    def to_canonical_cbor(self) -> bytes:
+        return _native.encode_signed_attestation_cbor(
+            self.attestation.to_canonical_cbor(),
+            self.digest_blake3,
+            self.signature_algorithm,
+            self.signer_public_key,
+            self.signature,
+        )
+
+    @classmethod
+    def from_canonical_cbor(cls, data: bytes) -> "SignedAttestation":
+        (
+            att_json,
+            digest_blake3,
+            signature_algorithm,
+            signer_public_key,
+            signature,
+        ) = _native.decode_signed_attestation_cbor(data)
+        att = Attestation(**json.loads(att_json))
+        return cls(
+            attestation=att,
+            digest_blake3=digest_blake3,
+            signature_algorithm=signature_algorithm,
+            signer_public_key=signer_public_key,
+            signature=signature,
         )
 
 
