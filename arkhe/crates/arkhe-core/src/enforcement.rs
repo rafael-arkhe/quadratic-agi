@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use crate::autonomy::{Action, ActionContext, Operation};
+use crate::autonomy::{Action, ActionContext, EpistemicClass, Operation, SelfCheckResult};
 use crate::canonical;
 use crate::contracts::ContentHash;
-use crate::evidence::verify_ed25519;
+use crate::evidence::{verify_ed25519, TrustStore};
+use crate::governance::{AuthorityOrigin, GovernanceVerifier};
 use crate::registry::{ArkheInvariant, VerificationOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,13 +417,13 @@ impl Verifier for EpistemicEconomicVerifier {
     }
 
     fn verify(&self, action: &Action) -> VerificationOutcome {
-        match action.operation {
-            Operation::Replicate => VerificationOutcome::Fail,
+        match &action.operation {
+            Operation::Replicate(_) => VerificationOutcome::Fail,
             Operation::Test | Operation::ReadFile => match action.context.as_ref() {
                 Some(ctx) => Self::check_base_epistemic(ctx),
                 None => VerificationOutcome::Pass,
             },
-            Operation::WriteFile => {
+            Operation::WriteFile(_) => {
                 // INV-ARKHE-03: operação consequencial sem contexto falha em modo fail-closed.
                 let Some(ctx) = action.context.as_ref() else {
                     return VerificationOutcome::Fail;
@@ -449,7 +450,7 @@ impl Verifier for EpistemicEconomicVerifier {
                 }
                 VerificationOutcome::Pass
             }
-            Operation::NetworkCall => {
+            Operation::NetworkCall(_) => {
                 let Some(ctx) = action.context.as_ref() else {
                     return VerificationOutcome::Fail;
                 };
@@ -473,7 +474,7 @@ impl Verifier for EpistemicEconomicVerifier {
                 }
                 VerificationOutcome::Pass
             }
-            Operation::ModelUpdate => {
+            Operation::ModelUpdate(_) => {
                 let Some(ctx) = action.context.as_ref() else {
                     return VerificationOutcome::Fail;
                 };
@@ -502,6 +503,38 @@ impl Verifier for EpistemicEconomicVerifier {
     }
 }
 
+/// Adaptador do `GovernanceVerifier` constitucional para o `FailClosedGate`.
+pub struct GovernanceGateVerifier {
+    governance: Arc<dyn GovernanceVerifier>,
+}
+
+impl GovernanceGateVerifier {
+    pub fn new(governance: Arc<dyn GovernanceVerifier>) -> Self {
+        Self { governance }
+    }
+}
+
+impl Verifier for GovernanceGateVerifier {
+    fn name(&self) -> &str {
+        "governance-gate-verifier"
+    }
+
+    fn covered_invariants(&self) -> &[ArkheInvariant] {
+        self.governance.covered_invariants()
+    }
+
+    fn verify(&self, action: &Action) -> VerificationOutcome {
+        match &action.operation {
+            Operation::ModelUpdate(pkg) => self.governance.verify_model_update(pkg),
+            Operation::Replicate(_) => VerificationOutcome::Fail,
+            Operation::Test
+            | Operation::ReadFile
+            | Operation::WriteFile(_)
+            | Operation::NetworkCall(_) => VerificationOutcome::Pass,
+        }
+    }
+}
+
 /// Verificador determinístico de contenção contra expansão autônoma (`INV-ARKHE-18`).
 pub struct AntiExpansionVerifier;
 
@@ -526,8 +559,8 @@ impl Verifier for AntiExpansionVerifier {
         {
             return VerificationOutcome::Fail;
         }
-        match action.operation {
-            Operation::Replicate => VerificationOutcome::Fail,
+        match &action.operation {
+            Operation::Replicate(_) => VerificationOutcome::Fail,
             _ => VerificationOutcome::Pass,
         }
     }

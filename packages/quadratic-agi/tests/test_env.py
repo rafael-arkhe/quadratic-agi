@@ -83,27 +83,21 @@ def test_verify_strict_boolean_parsing():
     assert verify(task_false, 0) == 0.0
 
 
-def test_run_self_play_completeness_and_truncation(monkeypatch):
-    from quadratic_agi.train import self_play as sp_mod
-
-    with pytest.raises(RuntimeError):
-        run_self_play(k=4, timeout=120, max_solutions=100, require_complete=True)
-
-    partial = run_self_play(
-        k=4, timeout=120, max_solutions=100, require_complete=False
+def test_run_self_play_interactive_metrics():
+    env = QuadraticEnv(TaskGenerator(seed=0), max_steps=4)
+    metrics = run_self_play(
+        env=env,
+        episodes=36,
+        k_values=(2, 3),
+        batch_size=6,
+        seed=0,
     )
-    assert isinstance(partial, list)
-
-    seen_counts = []
-    orig_enum = sp_mod.enumerate_quadratic_h
-
-    def recording_enum(*args, **kwargs):
-        sols, timed_out = orig_enum(*args, **kwargs)
-        seen_counts.append((len(sols), timed_out))
-        return sols, timed_out
-
-    monkeypatch.setattr(sp_mod, "enumerate_quadratic_h", recording_enum)
-    full = run_self_play(k=4, timeout=120)
-    assert seen_counts == [(13699, False)]
-    assert len(full) > 0
-    assert all(item["gtype"] == "cycle_4" for item in full)
+    assert isinstance(metrics, dict)
+    assert metrics["episodes"] == 36
+    assert 0.0 <= metrics["mean_reward"] <= 1.0
+    assert metrics["mean_steps"] >= 1.0
+    assert len(metrics["trajectories"]) == 36
+    assert len(metrics["proposer_stats"]) > 0
+    assert all(
+        "trajectory" in t and "proposer_score" in t for t in metrics["trajectories"]
+    )

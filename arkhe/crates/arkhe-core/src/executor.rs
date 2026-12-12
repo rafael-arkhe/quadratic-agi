@@ -11,6 +11,7 @@ use arkhe_wormgraph::{
 
 use crate::autonomy::{Action, DefaultPolicy, Policy};
 use crate::capabilities::{Capability, CapabilityNamespace};
+use crate::contracts::ContentHash;
 use crate::enforcement::applicable_invariants;
 use crate::registry::ArkheInvariant;
 
@@ -38,7 +39,10 @@ const DOMAIN_AUTH_TOKEN: &[u8] = b"AKG:AUTH-TOKEN:v1\0";
 pub struct AuthorizedAction {
     pub(crate) action: Action,
     pub(crate) capabilities: CapabilityNamespace,
+    pub(crate) operation_digest: ContentHash,
     pub(crate) verified_invariants: BTreeSet<ArkheInvariant>,
+    pub(crate) required_capability: Option<Capability>,
+    pub(crate) proof_mac: ContentHash,
 }
 
 impl AuthorizedAction {
@@ -99,9 +103,66 @@ impl AuthorizedAction {
         &self.capabilities
     }
 
+    pub fn operation_digest(&self) -> ContentHash {
+        self.operation_digest
+    }
+
     /// Retorna o conjunto de invariantes verificados que respaldam esta autorização.
     pub fn verified_invariants(&self) -> &BTreeSet<ArkheInvariant> {
         &self.verified_invariants
+    }
+
+    pub fn required_capability(&self) -> Option<&Capability> {
+        self.required_capability.as_ref()
+    }
+
+    /// Verifica integralmente o vínculo do token antes de aplicar efeitos:
+    /// 1. Digest canônico (`AKG-CBOR-v1` + `BLAKE3`) da operação corresponde a `operation_digest`.
+    /// 2. Todos os `applicable_invariants(&action.operation)` constam em `verified_invariants`.
+    /// 3. Se a operação declara `required_capability`, ela coincide exatamente com `required`.
+    /// 4. A capacidade `required` foi explicitamente concedida em `capabilities`.
+    /// 5. O `proof_mac` coincide com o cálculo determinístico sobre os campos do token.
+    pub fn verify_binding(&self, required: &Capability) -> Result<(), String> {
+        let recomputed_digest = self
+            .action
+            .canonical_digest()
+            .map_err(|e| format!("failed to canonicalize action digest: {e}"))?;
+        if recomputed_digest != self.operation_digest {
+            return Err("authorized action digest mismatch".into());
+        }
+
+        for inv in applicable_invariants(&self.action.operation) {
+            if !self.verified_invariants.contains(inv) {
+                return Err(format!(
+                    "authorized action missing verified invariant {}",
+                    inv.id()
+                ));
+            }
+        }
+
+        if let Some(ref op_cap) = self.required_capability {
+            if op_cap != required {
+                return Err(format!(
+                    "capability binding mismatch: token bound to {}, executor requested {}",
+                    op_cap.0, required.0
+                ));
+            }
+        }
+
+        if !self.capabilities.has(required) {
+            return Err(format!("capability {} not granted", required.0));
+        }
+
+        let expected_mac = Self::compute_proof_mac(
+            &self.operation_digest,
+            &self.verified_invariants,
+            self.required_capability.as_ref(),
+        );
+        if expected_mac != self.proof_mac {
+            return Err("authorized action proof binding invalid".into());
+        }
+
+        Ok(())
     }
 }
 

@@ -1,9 +1,9 @@
 name: CI quadratic
 on:
   push:
-    paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**"]
+    paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**", "arkhe/crates/arkhe-core/**"]
   pull_request:
-    paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**"]
+    paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**", "arkhe/crates/arkhe-core/**"]
 
 permissions:
   contents: read
@@ -18,6 +18,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/arkhe-attestation
+      - run: cargo check --manifest-path arkhe/crates/arkhe-core/Cargo.toml
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"

@@ -102,18 +102,6 @@ impl<P: Policy> ArkheKernel<P> {
                 reason: "autonomy limit exceeded".into(),
             })
         } else {
-            match self.gate.evaluate_strict(action) {
-                Verdict::Allowed => Ok(AuthorizedAction {
-                    action: action.clone(),
-                    capabilities: self.capabilities.clone(),
-                    verified_invariants: self.gate.covered_invariants(),
-                }),
-                Verdict::Denied { reason } => Err(Verdict::Denied { reason }),
-                Verdict::NotEvaluated => Err(Verdict::Denied {
-                    reason: "verification not evaluated; fail-closed".into(),
-                }),
-            }
-        } else {
             self.evaluate_and_mint(action, operation_digest, required_capability.clone())
         };
 

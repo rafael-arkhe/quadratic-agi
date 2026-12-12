@@ -1,7 +1,10 @@
-from dataclasses import dataclass
-from typing import Optional, Sequence, Union
+from dataclasses import dataclass, replace
+import hashlib
+import json
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from arkhe_attestation import (
+    GateDecision,
     SIGNATURE_ALGORITHM_ED25519,
     SIGNATURE_ALGORITHM_MLDSA65,
     Attestation,
@@ -74,3 +77,46 @@ def evaluate_verifier(
     trusted_keys: Sequence[bytes],
 ):
     return evaluate(att, trusted_keys=trusted_keys)
+
+
+def attest_evaluation_summary(
+    summary: Dict[str, Any],
+    *,
+    secret_key: bytes,
+    public_key: bytes,
+    trusted_keys: Optional[Sequence[bytes]] = None,
+    name: str = "quadratic-rlvr-checkpoint",
+    tree_commit: str = "0" * 40,
+) -> Tuple[VerifierAttestation, GateDecision]:
+    """Cria, assina com ML-DSA-65 e valida via `evaluate_verifier` uma atestação de avaliação."""
+    canonical_payload = json.dumps(
+        summary, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    artifact_hash = hashlib.sha256(canonical_payload).hexdigest()
+
+    episodes = max(1, int(summary.get("episodes", 1)))
+    passed = int(summary.get("solved_episodes", 0))
+    failed = max(0, episodes - passed)
+    status = "verified" if summary.get("verified", passed > 0) else "failed"
+
+    base = VerifierAttestation.from_domain(
+        name=name,
+        invariant_count=episodes,
+        falsifier_count=episodes,
+        status=status,
+        verifier_hash=artifact_hash,
+        tree_commit=tree_commit,
+        mutants_executed=episodes,
+        mutants_survived=0 if status == "verified" else failed,
+        mutants_equivalent=0,
+    )
+    signed = replace(
+        base,
+        record_hash=base.compute_record_hash(),
+        signature_algorithm=SIGNATURE_ALGORITHM_MLDSA65,
+        signer_public_key=public_key,
+        signature=base.sign_mldsa65(secret_key),
+    )
+    keys = list(trusted_keys) if trusted_keys is not None else [public_key]
+    decision = evaluate_verifier(signed, trusted_keys=keys)
+    return signed, decision

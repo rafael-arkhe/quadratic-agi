@@ -1,12 +1,11 @@
 //! Limites de autonomia com classificação por política e contexto estruturado de ação.
 
-use crate::contracts::{to_vec_canonical, ContentHash, WorkerExecutionRecord};
+use crate::contracts::{to_vec_canonical, CanonicalError, ContentHash, WorkerExecutionRecord};
 use crate::registry::VerificationOutcome;
 
 use serde::{Deserialize, Serialize};
 
 use crate::capabilities::Capability;
-use crate::contracts::{CanonicalError, ContentHash, WorkerExecutionRecord};
 use crate::digest::{canonical_digest, EvidenceRef};
 use crate::evidence::{
     sign_ed25519, signature_message, EvidenceError, TrustStore, ED25519_SIGNATURE_LEN,
@@ -344,9 +343,10 @@ impl Default for ActionContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Action {
     pub operation: Operation,
+    #[serde(skip)]
     pub context: Option<ActionContext>,
 }
 
