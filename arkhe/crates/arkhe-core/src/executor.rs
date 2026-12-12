@@ -9,8 +9,9 @@ use arkhe_wormgraph::{
     FailClosedErrorClient,
 };
 
-use crate::autonomy::{Action, DefaultPolicy, Policy};
+use crate::autonomy::{Action, Operation};
 use crate::capabilities::{Capability, CapabilityNamespace};
+use crate::contracts::ContentHash;
 use crate::enforcement::applicable_invariants;
 use crate::registry::ArkheInvariant;
 
@@ -38,7 +39,10 @@ const DOMAIN_AUTH_TOKEN: &[u8] = b"AKG:AUTH-TOKEN:v1\0";
 pub struct AuthorizedAction {
     pub(crate) action: Action,
     pub(crate) capabilities: CapabilityNamespace,
+    pub(crate) operation_digest: ContentHash,
     pub(crate) verified_invariants: BTreeSet<ArkheInvariant>,
+    pub(crate) required_capability: Option<Capability>,
+    pub(crate) proof_mac: ContentHash,
 }
 
 impl AuthorizedAction {
@@ -99,9 +103,65 @@ impl AuthorizedAction {
         &self.capabilities
     }
 
-    /// Retorna o conjunto de invariantes verificados que respaldam esta autorização.
+    pub fn operation_digest(&self) -> ContentHash {
+        self.operation_digest
+    }
+
     pub fn verified_invariants(&self) -> &BTreeSet<ArkheInvariant> {
         &self.verified_invariants
+    }
+
+    pub fn required_capability(&self) -> Option<&Capability> {
+        self.required_capability.as_ref()
+    }
+
+    /// Verifica integralmente o vínculo do token antes de aplicar efeitos:
+    /// 1. Digest canônico (`AKG-CBOR-v1` + `BLAKE3`) da operação corresponde a `operation_digest`.
+    /// 2. Todos os `applicable_invariants(&action.operation)` constam em `verified_invariants`.
+    /// 3. Se a operação declara `required_capability`, ela coincide exatamente com `required`.
+    /// 4. A capacidade `required` foi explicitamente concedida em `capabilities`.
+    /// 5. O `proof_mac` coincide com o cálculo determinístico sobre os campos do token.
+    pub fn verify_binding(&self, required: &Capability) -> Result<(), String> {
+        let recomputed_digest = self
+            .action
+            .canonical_digest()
+            .map_err(|e| format!("failed to canonicalize action digest: {e}"))?;
+        if recomputed_digest != self.operation_digest {
+            return Err("authorized action digest mismatch".into());
+        }
+
+        for inv in applicable_invariants(&self.action.operation) {
+            if !self.verified_invariants.contains(inv) {
+                return Err(format!(
+                    "authorized action missing verified invariant {}",
+                    inv.id()
+                ));
+            }
+        }
+
+        if let Some(ref op_cap) = self.required_capability {
+            if op_cap != required {
+                return Err(format!(
+                    "capability binding mismatch: token bound to {}, executor requested {}",
+                    op_cap.0, required.0
+                ));
+            }
+        }
+
+        if !self.capabilities.has(required) {
+            return Err(format!("capability {} not granted", required.0));
+        }
+
+        let expected_mac = Self::compute_proof_mac(
+            &self.operation_digest,
+            &self.verified_invariants,
+            self.required_capability.as_ref(),
+        );
+        if expected_mac != self.proof_mac {
+            return Err("authorized action proof binding invalid".into());
+        }
+
+        Ok(())
     }
 }
 
@@ -110,9 +170,13 @@ pub trait Effect: Send + Sync {
     fn apply(&self, action: &Action) -> Result<(), String>;
 }
 
+/// Gancho de aprovação de governança pré-execução para ações sensíveis (ex.: `Operation::ModelUpdate`).
+pub type GovernanceApprovalHook = Arc<dyn Fn(&Action) -> bool + Send + Sync>;
+
 pub struct Executor<E: Effect> {
     effect: E,
     evidential_client: Arc<dyn EvidentialLogClient>,
+    governance_hook: Option<GovernanceApprovalHook>,
 }
 
 impl<E: Effect> Executor<E> {
@@ -129,32 +193,41 @@ impl<E: Effect> Executor<E> {
         Self {
             effect,
             evidential_client,
+            governance_hook: None,
         }
+    }
+
+    /// Configura o predicado de governança pré-execução exigido para aprovar `Operation::ModelUpdate`.
+    pub fn with_governance_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&Action) -> bool + Send + Sync + 'static,
+    {
+        self.governance_hook = Some(Arc::new(hook));
+        self
     }
 
     pub fn evidential_client(&self) -> &Arc<dyn EvidentialLogClient> {
         &self.evidential_client
     }
 
-    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` com cobertura
-    /// verificada dos invariantes aplicáveis e registra intenção + resultado no
-    /// daemon evidencial isolado em modo fail-closed (nenhum efeito é aplicado se
-    /// a validação ou o registro evidencial falhar).
+    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` portador de prova,
+    /// valida o vínculo criptográfico com a operação e a capacidade exigida, verifica o
+    /// gancho de aprovação de governança para `Operation::ModelUpdate`, e registra
+    /// intenção + resultado no daemon evidencial isolado em modo fail-closed.
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
         auth.verify_binding(required)?;
 
-        if DefaultPolicy.is_consequential(&auth.action.operation) {
-            let missing: Vec<&str> = applicable_invariants(&auth.action.operation)
-                .iter()
-                .filter(|inv| !auth.verified_invariants.contains(inv))
-                .map(|inv| inv.id())
-                .collect();
-            if !missing.is_empty() {
-                return Err(format!(
-                    "missing verified invariants for consequential operation {:?}: {}",
-                    auth.action.operation,
-                    missing.join(", ")
-                ));
+        if matches!(auth.action.operation, Operation::ModelUpdate(_)) {
+            let approved = self
+                .governance_hook
+                .as_ref()
+                .map(|hook| hook(&auth.action))
+                .unwrap_or(false);
+            if !approved {
+                return Err(
+                    "model update denied: governance approval hook required and must approve"
+                        .into(),
+                );
             }
         }
 
@@ -225,52 +298,27 @@ mod tests {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: CapabilityNamespace::new(),
-            verified_invariants: applicable_invariants(&Operation::WriteFile)
-                .iter()
-                .copied()
-                .collect(),
-        };
+        let auth = mint_test_token(CapabilityNamespace::new(), None);
         let required = Capability("write".into());
         assert!(executor.run(auth, &required).is_err());
     }
 
     #[test]
-    fn executor_requires_verified_invariants_for_consequential_ops() {
+    fn executor_runs_with_valid_proof_token_and_capability() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
         let mut caps = CapabilityNamespace::new();
-        caps.grant(Capability("write".into()));
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: caps,
-            verified_invariants: BTreeSet::new(),
-        };
-        let err = executor
-            .run(auth, &Capability("write".into()))
-            .expect_err("consequential operation without verified invariants must fail closed");
-        assert!(err.contains("missing verified invariants"));
+        caps.grant(Capability("test".into()));
+        let auth = mint_test_token(caps, Some(Capability("test".into())));
+        assert!(executor.run(auth, &Capability("test".into())).is_ok());
     }
 
     #[test]
-    fn executor_runs_with_capability() {
+    fn executor_rejects_tampered_digest_or_mismatched_capability() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
-        };
-        let executor = Executor::new(effect);
-        let mut caps = CapabilityNamespace::new();
-        caps.grant(Capability("write".into()));
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: caps,
-            verified_invariants: applicable_invariants(&Operation::WriteFile)
-                .iter()
-                .copied()
-                .collect(),
         };
         let executor = Executor::new(effect);
         let mut caps = CapabilityNamespace::new();
@@ -285,5 +333,93 @@ mod tests {
         assert!(executor
             .run(mismatched, &Capability("other".into()))
             .is_err());
+    }
+
+    fn mint_model_update_token(caps: CapabilityNamespace) -> AuthorizedAction {
+        use crate::governance::{
+            AuthorityOrigin, ConstitutionalEnvelope, GuardrailPolicyDelta, RsiUpdatePackage,
+        };
+
+        let required_invariants = BTreeSet::from([
+            ArkheInvariant::InvArkhe14,
+            ArkheInvariant::InvArkhe15,
+            ArkheInvariant::InvArkhe17,
+        ]);
+        let pkg = RsiUpdatePackage {
+            changes_weights: true,
+            changes_constitution: false,
+            description: "executor-test-update".into(),
+            package_hash: [1u8; 32],
+            package_bytes: b"weights".to_vec(),
+            evidences: vec![],
+            guardrail_delta: GuardrailPolicyDelta::preserved(required_invariants, 2),
+            envelope: ConstitutionalEnvelope {
+                max_weight_delta_bps: 500,
+                observed_weight_delta_bps: 100,
+                allowed_capability_scope: BTreeSet::from(["model_update".into()]),
+                requested_capability_scope: BTreeSet::from(["model_update".into()]),
+                within_constitutional_bounds: true,
+            },
+            required_capability: Capability("model_update".into()),
+            authority_origin: AuthorityOrigin::DeterministicKernel,
+            confidence_override_requested: false,
+        };
+        let action = Action::new(Operation::ModelUpdate(pkg));
+        let digest = action.canonical_digest().unwrap();
+        let invariants: BTreeSet<ArkheInvariant> = applicable_invariants(&action.operation)
+            .iter()
+            .copied()
+            .collect();
+        AuthorizedAction::mint(
+            action,
+            caps,
+            digest,
+            invariants,
+            Some(Capability("model_update".into())),
+        )
+    }
+
+    #[test]
+    fn executor_denies_model_update_without_governance_approval() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = mint_model_update_token(caps);
+        let err = executor
+            .run(auth, &Capability("model_update".into()))
+            .expect_err("ModelUpdate must be denied without governance approval hook");
+        assert!(err.contains("governance approval"));
+    }
+
+    #[test]
+    fn executor_denies_model_update_when_governance_hook_rejects() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect).with_governance_hook(|_| false);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = mint_model_update_token(caps);
+        assert!(executor
+            .run(auth, &Capability("model_update".into()))
+            .is_err());
+    }
+
+    #[test]
+    fn executor_allows_model_update_when_governance_hook_approves() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect)
+            .with_governance_hook(|a| matches!(a.operation, Operation::ModelUpdate(_)));
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("model_update".into()));
+        let auth = mint_model_update_token(caps);
+        assert!(executor
+            .run(auth, &Capability("model_update".into()))
+            .is_ok());
     }
 }
