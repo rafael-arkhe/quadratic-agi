@@ -33,15 +33,20 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "rand",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -87,6 +92,12 @@ version = "0.1.0"
 dependencies = [
  "arkhe-mmr",
  "blake3",
+ "fips204",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -319,6 +330,7 @@ dependencies = [
  "arkhe-verify",
  "arkhe-wormgraph",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "rand",
  "serde",

@@ -2,8 +2,21 @@ from dataclasses import FrozenInstanceError
 import json
 
 import pytest
-from q_agi.cli import main as cli_main
-from q_agi.core.quantum_threat import ShorResourceModel, VerificationStatus
+from arkhe_attestation import (
+    generate_ed25519_keypair,
+    generate_mldsa65_keypair,
+)
+from q_agi.cli import (
+    build_attestation_from_verification,
+    main as cli_main,
+    serialize_attestation_bundle,
+)
+from q_agi.core.epistemic import Assumption, VerificationStatus
+from q_agi.core.quantum_threat import (
+    Assumption as QuantumAssumption,
+    ShorResourceModel,
+    VerificationStatus as QuantumVerificationStatus,
+)
 from q_agi.core.exposure import ExposureModel
 from q_agi.core.mitigations import (
     Assumption as MitigationAssumption,
@@ -11,6 +24,36 @@ from q_agi.core.mitigations import (
 )
 from q_agi.core.verifier import AssumptionVerifier, Falsifier
 from q_agi.train.attestation import AssumptionAttestation, evaluate_attestation
+
+
+def _write_key_files(tmp_path):
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+
+    signing_file = tmp_path / "signing_keys.json"
+    signing_file.write_text(
+        json.dumps(
+            {
+                "ed25519_public_key_hex": ed_pk.hex(),
+                "ed25519_secret_key_hex": ed_sk.hex(),
+                "mldsa65_public_key_hex": pq_pk.hex(),
+                "mldsa65_secret_key_hex": pq_sk.hex(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    trusted_file = tmp_path / "trusted_keys.json"
+    trusted_file.write_text(
+        json.dumps(
+            {
+                "ed25519_public_keys": [ed_pk.hex()],
+                "mldsa65_public_keys": [pq_pk.hex()],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return (ed_pk, ed_sk, pq_pk, pq_sk), signing_file, trusted_file
 
 
 def test_shared_epistemic_definitions():
@@ -160,21 +203,32 @@ def test_gate_blocks_partial():
     assert d.allowed is False
 
 
-def test_gate_allows_verified():
+def test_gate_allows_verified_with_hybrid_signatures():
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+
     base = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=4,
         status="verified", model_hash="h", tree_commit="t",
         counterexamples_executed=4,
     )
-    att = AssumptionAttestation.from_domain(
-        name="x", assumption_count=4, falsifier_count=4,
-        status="verified", model_hash="h", tree_commit="t",
-        counterexamples_executed=4,
-        record_hash=base.compute_record_hash(),
+    att = base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+    d = evaluate_attestation(
+        att,
+        trusted_ed25519_keys=[ed_pk],
+        trusted_mldsa65_keys=[pq_pk],
     )
-    d = evaluate_attestation(att)
     assert d.allowed is True
     assert d.reason == "ok"
+
+    ed_single = base.with_ed25519_signature(ed_sk, public_key=ed_pk)
+    assert evaluate_attestation(ed_single, trusted_keys=[ed_pk]).allowed is True
+
+    mldsa_pk, mldsa_sk = generate_mldsa65_keypair()
+    mldsa_att = base.with_mldsa65_signature(mldsa_pk, mldsa_sk)
+    d2 = evaluate_attestation(mldsa_att, trusted_keys=[mldsa_pk])
+    assert d2.allowed is True
+    assert d2.reason == "ok"
 
 
 def test_assumption_attestation_is_frozen():
@@ -187,39 +241,195 @@ def test_assumption_attestation_is_frozen():
         att.status = "partial"
 
 
-def test_cli_verify_emits_attestation_and_gate_allows(tmp_path, capsys):
+def test_cli_verify_honors_model_and_emits_hybrid_rfc0002_attestation(tmp_path, capsys):
+    (_, _, _, _), signing_file, trusted_file = _write_key_files(tmp_path)
     att_file = tmp_path / "attestation.json"
-    rc_verify = cli_main(["verify", "--attestation-out", str(att_file)])
+
+    rc_verify = cli_main([
+        "verify",
+        "--model", "threat",
+        "--signing-keys-file", str(signing_file),
+        "--attestation-out", str(att_file),
+    ])
     assert rc_verify == 0
-    capsys.readouterr()
+    verify_out = json.loads(capsys.readouterr().out)
+    assert verify_out["logical_qubits"]["status"] == "partial"
+    assert verify_out["physical_per_logical"]["status"] == "conjecture"
+    assert verify_out["gate_time_ns"]["status"] == "conjecture"
+    assert verify_out["depth"]["status"] == "verified"
 
     payload = json.loads(att_file.read_text(encoding="utf-8"))
+    assert payload["name"] == "q_agi:threat"
+    assert payload["status"] == "partial"
     assert payload["artifact_hash"] != "demo"
     assert payload["tree_commit"] != "demo"
     assert len(payload["artifact_hash"]) == 64
     assert len(payload["record_hash"]) == 64
+    assert len(payload["rfc0002_digest"]) == 64
+    assert len(payload["canonical_cbor_hex"]) > 0
+    assert len(bytes.fromhex(payload["ed25519_public_key_hex"])) == 32
+    assert len(bytes.fromhex(payload["ed25519_signature_hex"])) == 64
+    assert len(bytes.fromhex(payload["mldsa65_public_key_hex"])) == 1952
+    assert len(bytes.fromhex(payload["mldsa65_signature_hex"])) == 3309
     assert payload["counterexamples_executed"] > 0
 
-    rc_gate = cli_main(["gate", "--attestation-file", str(att_file)])
+    # Gate fails closed on partial status emitted by real verification
+    rc_gate = cli_main([
+        "gate",
+        "--attestation-file", str(att_file),
+        "--trusted-keys-file", str(trusted_file),
+    ])
+    assert rc_gate == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["allowed"] is False
+
+
+def test_cli_verify_mitigations_has_no_tautological_verified(capsys):
+    rc = cli_main(["verify", "--model", "mitigations"])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    for key in (
+        "pacts.bip322_signing",
+        "pacts.opentimestamps_anchoring",
+        "hourglass_v2.no_confiscation",
+        "quantum_agile.multiple_pqc_families",
+        "quantum_agile.signature_size_overhead",
+    ):
+        assert report[key]["status"] != "verified", f"{key} should not be verified"
+
+
+def test_cli_gate_allows_signed_verified_attestation(tmp_path, capsys):
+    pk, sk = generate_ed25519_keypair()
+    base = AssumptionAttestation.from_domain(
+        name="q_agi:verified_fixture",
+        assumption_count=2,
+        falsifier_count=2,
+        status="verified",
+        model_hash="a" * 64,
+        tree_commit="b" * 40,
+        counterexamples_executed=2,
+        counterexamples_survived=0,
+        counterexamples_equivalent=0,
+    )
+    signed = base.with_ed25519_signature(sk, public_key=pk)
+
+    att_file = tmp_path / "verified.json"
+    att_file.write_text(json.dumps(signed.to_dict()), encoding="utf-8")
+    keys_file = tmp_path / "keys.json"
+    keys_file.write_text(json.dumps([pk.hex()]), encoding="utf-8")
+
+    rc_gate = cli_main([
+        "gate",
+        "--attestation-file", str(att_file),
+        "--trusted-keys", str(keys_file),
+    ])
     assert rc_gate == 0
     out = json.loads(capsys.readouterr().out)
-    assert out == {"allowed": True, "reason": "ok"}
+    assert out["allowed"] is True
+    assert out["reason"] == "ok"
+
+    # Without --trusted-keys it must fail closed
+    rc_no_keys = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc_no_keys == 1
+    out_no_keys = json.loads(capsys.readouterr().out)
+    assert out_no_keys["allowed"] is False
+
+
+def test_cli_gate_allows_verified_hybrid_attestation_and_rejects_forgery(tmp_path, capsys):
+    (ed_pk, ed_sk, pq_pk, pq_sk), _, trusted_file = _write_key_files(tmp_path)
+    att_file = tmp_path / "verified.json"
+
+    base = AssumptionAttestation.from_domain(
+        name="q_agi:release",
+        assumption_count=2,
+        falsifier_count=2,
+        status="verified",
+        model_hash="a" * 64,
+        tree_commit="b" * 40,
+        counterexamples_executed=2,
+        counterexamples_survived=0,
+        counterexamples_equivalent=0,
+    )
+    signed = base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+    bundle = serialize_attestation_bundle(signed)
+    att_file.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+
+    # Valid hybrid attestation passes gate
+    rc = cli_main([
+        "gate",
+        "--attestation-file", str(att_file),
+        "--trusted-keys-file", str(trusted_file),
+    ])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["allowed"] is True
+    assert out["reason"] == "ok"
+
+    # Without trusted keys -> fails closed
+    rc_no_keys = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc_no_keys == 1
+    assert json.loads(capsys.readouterr().out)["allowed"] is False
+
+    # Tampered ML-DSA-65 signature -> rejected
+    bad_pq = dict(bundle)
+    raw_pq = bytearray.fromhex(bad_pq["mldsa65_signature_hex"])
+    raw_pq[0] ^= 0xFF
+    bad_pq["mldsa65_signature_hex"] = raw_pq.hex()
+    bad_pq_file = tmp_path / "bad_pq.json"
+    bad_pq_file.write_text(json.dumps(bad_pq), encoding="utf-8")
+    rc_bad_pq = cli_main([
+        "gate",
+        "--attestation-file", str(bad_pq_file),
+        "--trusted-keys-file", str(trusted_file),
+    ])
+    assert rc_bad_pq == 1
+    out_bad_pq = json.loads(capsys.readouterr().out)
+    assert out_bad_pq["allowed"] is False
+    assert "ML-DSA-65" in out_bad_pq["reason"]
+
+    # Tampered Ed25519 signature -> rejected
+    bad_ed = dict(bundle)
+    raw_ed = bytearray.fromhex(bad_ed["ed25519_signature_hex"])
+    raw_ed[0] ^= 0xFF
+    bad_ed["ed25519_signature_hex"] = raw_ed.hex()
+    bad_ed_file = tmp_path / "bad_ed.json"
+    bad_ed_file.write_text(json.dumps(bad_ed), encoding="utf-8")
+    rc_bad_ed = cli_main([
+        "gate",
+        "--attestation-file", str(bad_ed_file),
+        "--trusted-keys-file", str(trusted_file),
+    ])
+    assert rc_bad_ed == 1
+    out_bad_ed = json.loads(capsys.readouterr().out)
+    assert out_bad_ed["allowed"] is False
+    assert "Ed25519" in out_bad_ed["reason"]
 
 
 def test_cli_gate_rejects_tampered_attestation(tmp_path, capsys):
+    (ed_pk, ed_sk, pq_pk, pq_sk), _, trusted_file = _write_key_files(tmp_path)
     att_file = tmp_path / "attestation.json"
-    assert cli_main(["verify", "--attestation-out", str(att_file)]) == 0
-    capsys.readouterr()
 
-    payload = json.loads(att_file.read_text(encoding="utf-8"))
-    payload["counterexamples_executed"] += 1
-    att_file.write_text(json.dumps(payload), encoding="utf-8")
+    base = AssumptionAttestation.from_domain(
+        name="q_agi:release",
+        assumption_count=2,
+        falsifier_count=2,
+        status="verified",
+        model_hash="a" * 64,
+        tree_commit="b" * 40,
+        counterexamples_executed=2,
+    )
+    bundle = serialize_attestation_bundle(base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk))
+    bundle["counterexamples_executed"] += 1
+    att_file.write_text(json.dumps(bundle), encoding="utf-8")
 
-    rc = cli_main(["gate", "--attestation-file", str(att_file)])
+    rc = cli_main([
+        "gate",
+        "--attestation-file", str(att_file),
+        "--trusted-keys-file", str(trusted_file),
+    ])
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is False
-    assert "record_hash" in out["reason"]
 
 
 def test_cli_gate_rejects_malformed_json(tmp_path, capsys):
@@ -234,7 +444,7 @@ def test_cli_gate_rejects_malformed_json(tmp_path, capsys):
 
 def test_cli_gate_rejects_missing_fields(tmp_path, capsys):
     att_file = tmp_path / "missing.json"
-    assert cli_main(["verify", "--attestation-out", str(att_file)]) == 0
+    assert cli_main(["verify", "--model", "threat", "--attestation-out", str(att_file)]) == 0
     capsys.readouterr()
 
     payload = json.loads(att_file.read_text(encoding="utf-8"))
@@ -249,7 +459,7 @@ def test_cli_gate_rejects_missing_fields(tmp_path, capsys):
 
 def test_cli_gate_rejects_boolean_count(tmp_path, capsys):
     att_file = tmp_path / "bool.json"
-    assert cli_main(["verify", "--attestation-out", str(att_file)]) == 0
+    assert cli_main(["verify", "--model", "threat", "--attestation-out", str(att_file)]) == 0
     capsys.readouterr()
 
     payload = json.loads(att_file.read_text(encoding="utf-8"))
@@ -260,3 +470,11 @@ def test_cli_gate_rejects_boolean_count(tmp_path, capsys):
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is False
+
+
+def test_build_attestation_from_verification_uses_blake3_digest():
+    att = build_attestation_from_verification("exposure")
+    assert att.name == "q_agi:exposure"
+    assert att.record_hash == att.compute_digest()
+    assert att.item_count == 5
+    assert att.counterexamples_executed > 0

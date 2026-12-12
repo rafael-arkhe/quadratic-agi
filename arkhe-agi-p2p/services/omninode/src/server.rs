@@ -1,3 +1,13 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use arkhe_core::Digest32;
+use arkhe_inference_router::{AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Mutex};
+
 use crate::storage::ChunkStorage;
 use arkhe_afir::{AfirReceipt, AfirSigner};
 use arkhe_core::Digest32;
@@ -17,370 +27,164 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Remote Mysticeti `hyperspace-node` endpoint used by OmniNode for DAG anchoring.
-#[derive(Clone, Debug)]
-pub struct HyperspaceAnchorTarget {
-    pub addr: SocketAddr,
-    pub pubkey: [u8; 32],
-}
+/// Limite máximo de bytes por requisição JSON-line recebida via TCP.
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
-/// Authenticated P2P request messages accepted by [`OmniNodeServer`].
+/// Requisições suportadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum OmniNodeRequest {
-    PutChunk {
-        cid: String,
-        data: Vec<u8>,
-    },
-    GetChunk {
-        cid: String,
-    },
-    ExecuteCriticalInference {
-        session_id: String,
-        sequence_number: u64,
-        nonce: [u8; 16],
-        model_weights_cid: String,
+    /// Consulta a próxima raiz candidata `inference_root` sem mutar a `InferenceChain`.
+    PreviewNextRoot {
         input_digest: Digest32,
         output_digest: Digest32,
-        proof: Box<AttestationProof>,
     },
-    AnchorMmrCheckpoint {
-        commitment: MmrAnchorCommitment,
+    /// Submete uma inferência autenticada para roteamento via `SemanticInferenceRouter::route_inference_async`.
+    RouteInference {
+        session_id: String,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        proof: AttestationProof,
     },
+    /// Consulta o estado atual da `InferenceChain`.
+    ChainStatus,
 }
 
-/// Authenticated P2P response messages returned by [`OmniNodeServer`].
+/// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum OmniNodeResponse {
-    ChunkStored {
-        cid: String,
+    NextRoot {
+        inference_root: Digest32,
+        chain_len: usize,
     },
-    ChunkData {
-        cid: String,
-        data: Vec<u8>,
+    Routed {
+        envelope: RoutedInferenceEnvelope,
     },
-    InferenceAnchored {
-        envelope: Box<RoutedInferenceEnvelope>,
-        afir_receipt: Box<AfirReceipt>,
-        dag_block_hash: Digest32,
-        dag_round: u64,
-        peer_acks: usize,
-    },
-    MmrAnchored {
-        dag_block_hash: Digest32,
-        dag_round: u64,
-        peer_acks: usize,
+    ChainStatus {
+        inference_root: Digest32,
+        chain_len: usize,
     },
     Error {
-        reason: String,
+        message: String,
     },
 }
 
-/// Real authenticated P2P OmniNode server enforcing mandatory `DualTeeZkml`
-/// routing for critical inferences and anchoring AFiR receipts & MMR roots
-/// into the Mysticeti DAG (`hyperspace-node`).
 #[derive(Clone)]
 pub struct OmniNodeServer {
     pub node_id: String,
     pub storage: ChunkStorage,
     pub port: u16,
-    signing_key: Arc<SigningKey>,
-    afir_signer: Arc<AfirSigner>,
-    router: Arc<tokio::sync::Mutex<SemanticInferenceRouter>>,
-    hyperspace_target: Arc<Mutex<Option<HyperspaceAnchorTarget>>>,
+    router: Arc<Mutex<SemanticInferenceRouter>>,
 }
 
 impl OmniNodeServer {
     pub fn new(storage: ChunkStorage, port: u16) -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let router = SemanticInferenceRouter::with_halo2_kzg(TeeQuoteVerifier::strict_default());
-        Self::with_components(
-            format!("omninode-{port}"),
-            storage,
-            port,
-            signing_key,
-            afir_signer,
-            router,
-            None,
-        )
+        Self::with_router(storage, port, SemanticInferenceRouter::new())
     }
 
-    pub fn with_components(
-        node_id: String,
-        storage: ChunkStorage,
-        port: u16,
-        signing_key: SigningKey,
-        afir_signer: AfirSigner,
-        router: SemanticInferenceRouter,
-        hyperspace_target: Option<HyperspaceAnchorTarget>,
-    ) -> Self {
+    pub fn with_router(storage: ChunkStorage, port: u16, router: SemanticInferenceRouter) -> Self {
         Self {
-            node_id,
             storage,
             port,
-            signing_key: Arc::new(signing_key),
-            afir_signer: Arc::new(afir_signer),
-            router: Arc::new(tokio::sync::Mutex::new(router)),
-            hyperspace_target: Arc::new(Mutex::new(hyperspace_target)),
+            router: Arc::new(Mutex::new(router)),
         }
     }
 
-    pub fn public_key_bytes(&self) -> [u8; 32] {
-        self.signing_key.verifying_key().to_bytes()
+    pub async fn router_snapshot(&self) -> (Digest32, usize) {
+        let router = self.router.lock().await;
+        (router.current_inference_root(), router.chain_len())
     }
 
-    pub fn afir_public_key(&self) -> MlDsa65PublicKey {
-        self.afir_signer.public_key().clone()
-    }
-
-    pub fn set_hyperspace_target(&self, target: HyperspaceAnchorTarget) {
-        *self.hyperspace_target.lock().unwrap() = Some(target);
-    }
-
-    /// Previews the next `inference_root` that will be committed by the internal
-    /// [`SemanticInferenceRouter`] without mutating chain state.
-    pub async fn preview_next_inference_root(
-        &self,
-        input_digest: Digest32,
-        output_digest: Digest32,
-    ) -> Digest32 {
-        self.router
-            .lock()
-            .await
-            .preview_next_root(input_digest, output_digest)
-    }
-
-    fn now_unix_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    }
-
-    /// Binds a real TCP listener and spawns the authenticated P2P server loop.
-    pub async fn bind_and_serve(
-        &self,
-        bind_addr: SocketAddr,
-    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
-        let listener = TcpListener::bind(bind_addr).await?;
-        let local_addr = listener.local_addr()?;
-        let server = self.clone();
-
-        let handle = tokio::spawn(async move {
-            while let Ok((stream, _remote)) = listener.accept().await {
-                let conn_server = server.clone();
-                tokio::spawn(async move {
-                    let _ = conn_server.handle_connection(stream).await;
-                });
-            }
-        });
-
-        Ok((local_addr, handle))
-    }
-
-    /// Runs the OmniNode P2P server on `0.0.0.0:<port>`.
-    pub async fn run(&self) -> Result<(), P2pError> {
-        let bind_addr: SocketAddr = format!("0.0.0.0:{}", self.port)
-            .parse()
-            .expect("valid bind address");
-        let (addr, handle) = self.bind_and_serve(bind_addr).await?;
-        println!(
-            "OmniNode server {} listening on {} (pubkey={})",
-            self.node_id,
-            addr,
-            hex::encode(self.public_key_bytes())
-        );
-        let _ = handle.await;
-        Ok(())
-    }
-
-    async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
-        let frame = match read_frame(&mut stream).await {
-            Ok(f) => f,
-            Err(err) => {
-                let resp = OmniNodeResponse::Error {
-                    reason: format!("Autenticação P2P falhou: {err}"),
-                };
-                let payload = serde_json::to_vec(&resp)?;
-                let signed = sign_frame(&self.node_id, &self.signing_key, payload);
-                let _ = write_frame(&mut stream, &signed).await;
-                return Err(err);
-            }
-        };
-
-        let request: OmniNodeRequest = match serde_json::from_slice(&frame.payload) {
-            Ok(r) => r,
-            Err(err) => {
-                let resp = OmniNodeResponse::Error {
-                    reason: format!("Requisição JSON inválida: {err}"),
-                };
-                let payload = serde_json::to_vec(&resp)?;
-                let signed = sign_frame(&self.node_id, &self.signing_key, payload);
-                write_frame(&mut stream, &signed).await?;
-                return Ok(());
-            }
-        };
-
-        let response = self.handle_request(request).await;
-        let payload = serde_json::to_vec(&response)?;
-        let signed = sign_frame(&self.node_id, &self.signing_key, payload);
-        write_frame(&mut stream, &signed).await?;
-        Ok(())
-    }
-
-    async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
+    pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
+        let mut router = self.router.lock().await;
         match request {
-            OmniNodeRequest::PutChunk { cid, data } => {
-                let cid_v1 = CidV1::from_bytes(&data);
-                let canonical = cid_v1.to_string_repr();
-                if !cid.is_empty() && cid != canonical {
-                    return OmniNodeResponse::Error {
-                        reason: format!(
-                            "CID divergente: esperado {canonical}, recebido {cid}"
-                        ),
-                    };
-                }
-                self.storage.put(cid_v1, data);
-                OmniNodeResponse::ChunkStored { cid: canonical }
-            }
-            OmniNodeRequest::GetChunk { cid } => match self.storage.get_by_cid_str(&cid) {
-                Some(data) => OmniNodeResponse::ChunkData { cid, data },
-                None => OmniNodeResponse::Error {
-                    reason: format!("Chunk `{cid}` não encontrado"),
-                },
+            OmniNodeRequest::PreviewNextRoot {
+                input_digest,
+                output_digest,
+            } => OmniNodeResponse::NextRoot {
+                inference_root: router.preview_next_root(input_digest, output_digest),
+                chain_len: router.chain_len(),
             },
-            OmniNodeRequest::ExecuteCriticalInference {
+            OmniNodeRequest::RouteInference {
                 session_id,
-                sequence_number,
-                nonce,
-                model_weights_cid,
                 input_digest,
                 output_digest,
                 proof,
-            } => {
-                // 1. Mandatory composite DualTeeZkml route (Intel TDX + real Halo2-KZG SNARK)
-                let envelope = {
-                    let mut router = self.router.lock().await;
-                    match router
-                        .route_critical_inference_async(
-                            &session_id,
-                            input_digest,
-                            output_digest,
-                            *proof,
-                        )
-                        .await
-                    {
-                        Ok(env) => env,
-                        Err(err) => {
-                            return OmniNodeResponse::Error {
-                                reason: format!("Roteamento crítico DualTeeZkml falhou: {err}"),
-                            };
-                        }
-                    }
-                };
-
-                // 2. Sign ML-DSA-65 AFiR receipt bound to committed inference_root
-                let receipt = match self.afir_signer.issue_receipt(
-                    &session_id,
-                    sequence_number,
-                    Self::now_unix_secs(),
-                    nonce,
-                    &model_weights_cid,
-                    input_digest,
-                    output_digest,
-                    envelope.inference_root,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        return OmniNodeResponse::Error {
-                            reason: format!("Falha ao assinar recibo AFiR: {err}"),
-                        };
-                    }
-                };
-
-                // 3. Anchor AFiR receipt in Mysticeti DAG over authenticated P2P transport
-                let target = match self.hyperspace_target.lock().unwrap().clone() {
-                    Some(t) => t,
-                    None => {
-                        return OmniNodeResponse::Error {
-                            reason: "Nenhum nó hyperspace-node configurado para ancoragem DAG"
-                                .to_string(),
-                        };
-                    }
-                };
-
-                match send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
-                    target.addr,
-                    Some(target.pubkey),
-                    &self.node_id,
-                    &self.signing_key,
-                    &HyperspaceMessage::SubmitAfirAnchor {
-                        receipt: Box::new(receipt.clone()),
-                    },
-                )
+            } => match router
+                .route_inference_async(&session_id, input_digest, output_digest, proof)
                 .await
-                {
-                    Ok(HyperspaceResponse::Anchored {
-                        block_hash,
-                        round,
-                        peer_acks,
-                    }) => OmniNodeResponse::InferenceAnchored {
-                        envelope: Box::new(envelope),
-                        afir_receipt: Box::new(receipt),
-                        dag_block_hash: block_hash,
-                        dag_round: round,
-                        peer_acks,
-                    },
-                    Ok(HyperspaceResponse::Rejected { reason }) => OmniNodeResponse::Error {
-                        reason: format!("Ancoragem Mysticeti rejeitada: {reason}"),
-                    },
-                    Ok(other) => OmniNodeResponse::Error {
-                        reason: format!("Resposta inesperada do hyperspace-node: {other:?}"),
-                    },
-                    Err(err) => OmniNodeResponse::Error {
-                        reason: format!("Erro P2P ao ancorar no hyperspace-node: {err}"),
-                    },
+            {
+                Ok(envelope) => OmniNodeResponse::Routed { envelope },
+                Err(err) => OmniNodeResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            OmniNodeRequest::ChainStatus => OmniNodeResponse::ChainStatus {
+                inference_root: router.current_inference_root(),
+                chain_len: router.chain_len(),
+            },
+        }
+    }
+
+    /// Abre o `TcpListener` no endereço configurado (`0.0.0.0:{port}`).
+    pub async fn bind(&self) -> std::io::Result<TcpListener> {
+        TcpListener::bind(("0.0.0.0", self.port)).await
+    }
+
+    /// Abre o `TcpListener` em `127.0.0.1:{port}` (ideal para testes locais com porta efêmera `0`).
+    pub async fn bind_loopback(&self) -> std::io::Result<TcpListener> {
+        TcpListener::bind(("127.0.0.1", self.port)).await
+    }
+
+    async fn handle_connection(server: OmniNodeServer, stream: TcpStream) {
+        let (reader, mut writer) = stream.into_split();
+        let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            let read_bytes = match buf_reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if read_bytes > MAX_REQUEST_BYTES {
+                let resp = OmniNodeResponse::Error {
+                    message: "Requisição excede o tamanho máximo permitido".to_string(),
+                };
+                if let Ok(encoded) = serde_json::to_string(&resp) {
+                    let _ = writer.write_all(encoded.as_bytes()).await;
+                    let _ = writer.write_all(b"\n").await;
+                    let _ = writer.flush().await;
                 }
+                break;
             }
-            OmniNodeRequest::AnchorMmrCheckpoint { commitment } => {
-                let target = match self.hyperspace_target.lock().unwrap().clone() {
-                    Some(t) => t,
-                    None => {
-                        return OmniNodeResponse::Error {
-                            reason: "Nenhum nó hyperspace-node configurado para ancoragem MMR"
-                                .to_string(),
-                        };
-                    }
-                };
 
-                match send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
-                    target.addr,
-                    Some(target.pubkey),
-                    &self.node_id,
-                    &self.signing_key,
-                    &HyperspaceMessage::SubmitMmrAnchor { commitment },
-                )
-                .await
-                {
-                    Ok(HyperspaceResponse::Anchored {
-                        block_hash,
-                        round,
-                        peer_acks,
-                    }) => OmniNodeResponse::MmrAnchored {
-                        dag_block_hash: block_hash,
-                        dag_round: round,
-                        peer_acks,
-                    },
-                    Ok(HyperspaceResponse::Rejected { reason }) => OmniNodeResponse::Error {
-                        reason: format!("Ancoragem MMR rejeitada: {reason}"),
-                    },
-                    Ok(other) => OmniNodeResponse::Error {
-                        reason: format!("Resposta inesperada do hyperspace-node: {other:?}"),
-                    },
-                    Err(err) => OmniNodeResponse::Error {
-                        reason: format!("Erro P2P ao ancorar MMR no hyperspace-node: {err}"),
-                    },
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let response = match serde_json::from_str::<OmniNodeRequest>(trimmed) {
+                Ok(req) => server.handle_request(req).await,
+                Err(err) => OmniNodeResponse::Error {
+                    message: format!("Requisição JSON inválida: {err}"),
+                },
+            };
+
+            match serde_json::to_string(&response) {
+                Ok(encoded) => {
+                    if writer.write_all(encoded.as_bytes()).await.is_err()
+                        || writer.write_all(b"\n").await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
         }
     }
@@ -631,8 +435,219 @@ mod tests {
             other => panic!("expected MmrAnchored, got {other:?}"),
         }
 
-        omni_h.abort();
-        hs1_h.abort();
-        hs2_h.abort();
+    /// Aceita conexões até receber o sinal de encerramento `shutdown`.
+    pub async fn serve_until(
+        &self,
+        listener: TcpListener,
+        mut shutdown: oneshot::Receiver<()>,
+    ) -> std::io::Result<()> {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let (stream, _addr) = accepted?;
+                    let server = self.clone();
+                    tokio::spawn(async move {
+                        Self::handle_connection(server, stream).await;
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn run(&self) -> std::io::Result<()> {
+        let listener = self.bind().await?;
+        let local_addr = listener.local_addr()?;
+        println!("Servidor OmniNode escutando em {local_addr}");
+        loop {
+            let (stream, _addr) = listener.accept().await?;
+            let server = self.clone();
+            tokio::spawn(async move {
+                Self::handle_connection(server, stream).await;
+            });
+        }
+    }
+}
+
+/// Cliente TCP auxiliar para enviar uma requisição JSON-line ao `OmniNodeServer`.
+pub async fn send_request(
+    addr: SocketAddr,
+    request: &OmniNodeRequest,
+) -> std::io::Result<OmniNodeResponse> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let payload = serde_json::to_string(request)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    stream.write_all(payload.as_bytes()).await?;
+    stream.write_all(b"\n").await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut response_line = String::new();
+    reader.read_line(&mut response_line).await?;
+    serde_json::from_str(response_line.trim())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_afir::{AfirSigner, ReplayPolicy};
+    use arkhe_crypto::MlDsa65KeyPair;
+    use arkhe_inference_router::{ProvenanceRoute, VerifiedProofArtifact};
+    use arkhe_spice::{TeeQuote, INTEL_TDX_VENDOR};
+
+    const TEST_NOW: u64 = 1_770_000_000;
+
+    #[tokio::test]
+    async fn tcp_server_routes_authenticated_afir_and_rejects_invalid_proofs_without_mutating_chain(
+    ) {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW);
+
+        let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
+        let listener = server.bind_loopback().await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let (tx, rx) = oneshot::channel();
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            async move { server.serve_until(listener, rx).await }
+        });
+
+        let in_d = arkhe_core::hash_blake3(b"prompt-omninode");
+        let out_d = arkhe_core::hash_blake3(b"completion-omninode");
+
+        // 1. Preview next root over TCP
+        let preview = send_request(
+            addr,
+            &OmniNodeRequest::PreviewNextRoot {
+                input_digest: in_d,
+                output_digest: out_d,
+            },
+        )
+        .await
+        .expect("preview request");
+        let candidate_root = match preview {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 0);
+                inference_root
+            }
+            other => panic!("expected NextRoot, got {other:?}"),
+        };
+
+        // 2. Valid AFiR receipt succeeds and mutates chain
+        let receipt = signer
+            .issue_receipt(
+                "sess-omni-1",
+                1,
+                TEST_NOW,
+                [0x55; 16],
+                "bafk2-llama3",
+                in_d,
+                out_d,
+                candidate_root,
+            )
+            .expect("valid receipt");
+
+        let routed = send_request(
+            addr,
+            &OmniNodeRequest::RouteInference {
+                session_id: "sess-omni-1".to_string(),
+                input_digest: in_d,
+                output_digest: out_d,
+                proof: AttestationProof::Afir(receipt.clone()),
+            },
+        )
+        .await
+        .expect("route request");
+
+        match routed {
+            OmniNodeResponse::Routed { envelope } => {
+                assert_eq!(envelope.route, ProvenanceRoute::AfirDefault);
+                assert_eq!(envelope.inference_root, candidate_root);
+                assert_eq!(envelope.proof, VerifiedProofArtifact::Afir(receipt.clone()));
+            }
+            other => panic!("expected Routed, got {other:?}"),
+        }
+
+        // 3. Replaying the same AFiR receipt must fail without mutating the chain
+        let replayed = send_request(
+            addr,
+            &OmniNodeRequest::RouteInference {
+                session_id: "sess-omni-1".to_string(),
+                input_digest: in_d,
+                output_digest: out_d,
+                proof: AttestationProof::Afir(receipt),
+            },
+        )
+        .await
+        .expect("replay request");
+        assert!(matches!(replayed, OmniNodeResponse::Error { .. }));
+
+        // 4. Forged TEE quote must fail without mutating the chain
+        let next_root = match send_request(
+            addr,
+            &OmniNodeRequest::PreviewNextRoot {
+                input_digest: in_d,
+                output_digest: out_d,
+            },
+        )
+        .await
+        .expect("preview 2")
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                inference_root
+            }
+            other => panic!("expected NextRoot, got {other:?}"),
+        };
+
+        let forged_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.to_string(),
+            enclave_measurement: Digest32::ZERO,
+            report_data: next_root,
+            raw_quote: b"forged-tdx-bytes".to_vec(),
+        };
+        let tee_resp = send_request(
+            addr,
+            &OmniNodeRequest::RouteInference {
+                session_id: "sess-omni-2".to_string(),
+                input_digest: in_d,
+                output_digest: out_d,
+                proof: AttestationProof::Tee(forged_tee),
+            },
+        )
+        .await
+        .expect("forged tee request");
+        assert!(matches!(tee_resp, OmniNodeResponse::Error { .. }));
+
+        // Chain length must still be 1 and root unchanged
+        let status = send_request(addr, &OmniNodeRequest::ChainStatus)
+            .await
+            .expect("chain status");
+        match status {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                assert_eq!(inference_root, candidate_root);
+            }
+            other => panic!("expected ChainStatus, got {other:?}"),
+        }
+
+        let _ = tx.send(());
+        server_task.await.expect("server join").expect("clean exit");
     }
 }

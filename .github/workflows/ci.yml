@@ -7,6 +7,9 @@ on:
       - create-quadratic-agi-repo-10910192364603196741
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   ptbr-hygiene:
     name: pt-BR Hygiene Baseline Check
@@ -14,7 +17,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Run pt-BR hygiene checker
         run: python3 tools/scripts/check_ptbr_hygiene.py
 
@@ -24,10 +27,15 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Check uv.lock consistency
+        run: uv lock --check
 
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
@@ -38,17 +46,36 @@ jobs:
       - name: Check pt-BR locale guard
         run: python3 scripts/check_pt_br_locale.py
 
+  actionlint:
+    name: Lint GitHub Actions Workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install and run actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash -o /tmp/download-actionlint.bash
+          bash /tmp/download-actionlint.bash 1.7.7 /tmp
+          /tmp/actionlint .github/workflows/ci.yml
+
   build_and_test:
-    name: Build and Test Rust Workspace
+    name: Build and Test Rust Workspace (${{ matrix.workspace }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        workspace:
-          - arkhe
-          - arkhe-agi-p2p
-          - arkhe-jules
-          - arkhe-linux/verify/arkhe-verify-host
+        include:
+          - workspace: arkhe
+            run_golden_vectors: true
+          - workspace: arkhe-agi-p2p
+            run_golden_vectors: false
+          - workspace: arkhe-jules
+            run_golden_vectors: false
+          - workspace: arkhe-linux/verify/arkhe-verify-host
+            run_golden_vectors: false
 
     defaults:
       run:
@@ -56,54 +83,101 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ${{ matrix.workspace }}
 
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Check all targets
+        run: cargo check --workspace --all-targets
+
       - name: Clippy checks
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build workspace
         run: cargo build --locked --workspace
 
       - name: Run golden vector verification suite
+        if: ${{ matrix.run_golden_vectors }}
         run: cargo test -p integration-tests --test golden_vectors
 
       - name: Run tests
         run: cargo test --locked --workspace
 
+      - name: Run doctests
+        run: cargo test --doc
+
   verify-maturity:
     name: Verify Maturity Claims
     runs-on: ubuntu-latest
-    needs: [rust-workspace]
+    needs: [build_and_test]
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Cache arkhe-jules dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: arkhe-jules
 
       - name: Verify arkhe-jules MATURITY.md claims
         run: python3 scripts/verify_maturity.py
+
+  pre-commit-validate:
+    name: Validate .pre-commit-config.yaml & SHA pinning
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pre-commit and PyYAML
+        run: python -m pip install --no-cache-dir pre-commit pyyaml
+      - name: Validate .pre-commit-config.yaml syntax
+        run: pre-commit validate-config
+      - name: Verify external pre-commit hooks use 40-char commit SHAs
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          import yaml
+
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          cfg = yaml.safe_load(Path(".pre-commit-config.yaml").read_text(encoding="utf-8")) or {}
+          errors = []
+          for repo in cfg.get("repos", []):
+              url = repo.get("repo", "")
+              if url in ("local", "meta"):
+                  continue
+              rev = str(repo.get("rev", ""))
+              if not sha_re.match(rev):
+                  errors.append(f"External repo {url!r} uses non-SHA rev {rev!r}; pin a 40-char commit SHA.")
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs.")
+          PY

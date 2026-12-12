@@ -25,11 +25,15 @@ fn fixture_path(rel: &str) -> PathBuf {
 }
 
 fn decode_digest32(hex_str: &str) -> Digest32 {
-    assert_eq!(hex_str.len(), 64, "fixture digest must be 64 hex chars (32 bytes)");
+    assert_eq!(
+        hex_str.len(),
+        64,
+        "fixture digest must be 64 hex chars (32 bytes)"
+    );
     let mut arr = [0u8; 32];
     for (i, slot) in arr.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16)
-            .expect("valid hex byte in fixture");
+        *slot =
+            u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16).expect("valid hex byte in fixture");
     }
     Digest32(arr)
 }
@@ -60,12 +64,12 @@ struct SampleCheckpointFixture {
     timestamp: u64,
 }
 
-/// =========================================================================
-/// ARKHE-TEST: THE 10 MANDATORY INVARIANT ADVERSARIAL TESTS (I-01 TO I-10)
-///
-/// Principle: "Nenhuma funcionalidade entra em produção sem um teste que possa reprová-la."
-/// All security violations are fail-closed refusals, never warnings.
-/// =========================================================================
+// =========================================================================
+// ARKHE-TEST: THE 10 MANDATORY INVARIANT ADVERSARIAL TESTS (I-01 TO I-10)
+//
+// Principle: "Nenhuma funcionalidade entra em produção sem um teste que possa reprová-la."
+// All security violations are fail-closed refusals, never warnings.
+// =========================================================================
 
 /// Invariant I-01: Every chunk consumed matches its content address (BLAKE3 -> CIDv1);
 /// no byte-level substitution survives arrival.
@@ -296,7 +300,9 @@ fn test_invariant_i04_mmr_append_only_removal_detected() {
 
     let mut two_leaf_mmr = LocalMmr::new();
     for i in 0..proof_fixture.total_leaves {
-        two_leaf_mmr.append_leaf(arkhe_core::hash_blake3(format!("fixture_leaf_{i}").as_bytes()));
+        two_leaf_mmr.append_leaf(arkhe_core::hash_blake3(
+            format!("fixture_leaf_{i}").as_bytes(),
+        ));
     }
     let real_proof = two_leaf_mmr
         .generate_inclusion_proof(proof_fixture.leaf_index)
@@ -304,7 +310,10 @@ fn test_invariant_i04_mmr_append_only_removal_detected() {
     let mut forged_proof = real_proof.clone();
     forged_proof.bagged_peak_hash = decode_digest32(&proof_fixture.bagged_peak_hash);
     assert!(
-        !LocalMmr::verify_inclusion(&two_leaf_mmr.leaves[proof_fixture.leaf_index], &forged_proof),
+        !LocalMmr::verify_inclusion(
+            &two_leaf_mmr.leaves[proof_fixture.leaf_index],
+            &forged_proof
+        ),
         "Invariant I-04 VIOLATION: Forged MMR fixture root was accepted!"
     );
 }
@@ -360,17 +369,16 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
         first_wer_nonce: dev.first_wer_nonce,
         app_measurement: dev.app_measurement,
         tee_quote: None,
-        tee_collateral_json: None,
+        dcap_collateral: None,
         zkml_proof: None,
-        expected_inference_root: None,
-        x509_attestation_chain_der: vec![],
     };
 
     let trust_root = OfflineTrustRoot::without_required_afir(
         vec![dev.strongbox_pqc_key.public.clone()],
         vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
         vec![],
-    );
+    )
+    .with_titan_m2_policy(dev.titan_m2_policy());
 
     let report_honest = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     assert!(report_honest.overall_valid);
@@ -389,8 +397,7 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
     // Adversary substitutes checkpoint bagged_peak_hash from sample_checkpoint.json fixture
     let mut forged_ckpt_bundle = bundle.clone();
     forged_ckpt_bundle.sealed_checkpoint.bagged_peak_hash = fixture_peak;
-    let report_forged_ckpt =
-        OfflineBundleVerifier::verify_bundle(&forged_ckpt_bundle, &trust_root);
+    let report_forged_ckpt = OfflineBundleVerifier::verify_bundle(&forged_ckpt_bundle, &trust_root);
     assert!(
         !report_forged_ckpt.overall_valid,
         "Invariant I-05 VIOLATION: Offline audit accepted tampered checkpoint peak hash!"
@@ -405,12 +412,15 @@ fn test_invariant_i06_hardware_binding_attestation_rejected() {
     let dev = TestDeviceIdentity::new_mock("pixel-9-hardware-binding");
     let valid_dev_hash = dev.compute_device_attestation_hash();
 
+    let policy = dev.titan_m2_policy();
+
     // 1. Valid binding holds
     assert!(TitanM2AttestationBinding::verify_binding(
         &valid_dev_hash,
         &dev.titan_m2_attestation_blob,
         dev.first_wer_nonce,
         &dev.app_measurement,
+        &policy,
     ));
 
     // 2. Adversary uses corrupted hardware attestation blob
@@ -421,6 +431,7 @@ fn test_invariant_i06_hardware_binding_attestation_rejected() {
             &corrupted_blob,
             dev.first_wer_nonce,
             &dev.app_measurement,
+            &policy,
         ),
         "Invariant I-06 VIOLATION: Hardware binding accepted unverified attestation blob!"
     );
@@ -433,6 +444,7 @@ fn test_invariant_i06_hardware_binding_attestation_rejected() {
             &dev.titan_m2_attestation_blob,
             dev.first_wer_nonce,
             &tampered_app,
+            &policy,
         ),
         "Invariant I-06 VIOLATION: Hardware binding accepted tampered app measurement!"
     );
@@ -497,6 +509,8 @@ fn test_invariant_i07_human_governance_constitution_protected() {
 fn test_invariant_i08_reward_requires_verified_proof() {
     struct RewardSettlementEngine {
         channel: PaymentChannel,
+        sender_signing_key: arkhe_crypto::Ed25519SigningKey,
+        last_verified_nonce: u64,
         trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>,
     }
 
@@ -514,16 +528,28 @@ fn test_invariant_i08_reward_requires_verified_proof() {
             }
             let settlement = self
                 .channel
-                .stream_payment(amount)
+                .stream_payment(amount, &self.sender_signing_key)
                 .map_err(|_| "Channel failure")?;
+            settlement
+                .verify(
+                    &self.channel.channel_id,
+                    &self.channel.sender_pubkey,
+                    self.last_verified_nonce,
+                )
+                .map_err(|_| "Settlement signature verification failed")?;
+            self.last_verified_nonce = settlement.nonce;
             Ok(settlement.cumulative_amount)
         }
     }
 
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let channel = PaymentChannel::new("escrow".into(), "worker_node".into(), 1000);
+    let sender_signing_key = arkhe_crypto::Ed25519SigningKey::from_bytes(&[0x51u8; 32]);
+    let sender_pubkey = sender_signing_key.verifying_key().to_bytes();
+    let channel = PaymentChannel::new("escrow".into(), sender_pubkey, "worker_node".into(), 1000);
     let mut engine = RewardSettlementEngine {
         channel,
+        sender_signing_key,
+        last_verified_nonce: 0,
         trusted_keys: vec![signer.public_key().clone()],
     };
 
@@ -586,6 +612,7 @@ fn test_invariant_i09_chain_agnostic_offline_verification() {
         &dev.tee_ed25519_key,
     );
 
+    let titan_policy = dev.titan_m2_policy();
     let bundle = OfflineVerificationBundle {
         wer,
         mmr_proof: proof,
@@ -595,17 +622,16 @@ fn test_invariant_i09_chain_agnostic_offline_verification() {
         first_wer_nonce: dev.first_wer_nonce,
         app_measurement: dev.app_measurement,
         tee_quote: None,
-        tee_collateral_json: None,
+        dcap_collateral: None,
         zkml_proof: None,
-        expected_inference_root: None,
-        x509_attestation_chain_der: vec![],
     };
 
     let trust_root = OfflineTrustRoot::without_required_afir(
         vec![dev.strongbox_pqc_key.public.clone()],
         vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
         vec![],
-    );
+    )
+    .with_titan_m2_policy(titan_policy);
 
     let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     assert!(
@@ -669,8 +695,9 @@ fn test_invariant_i10_disjoint_worker_validator_roles() {
 /// and verifies rollback execution honors policies/rollback.toml.
 #[test]
 fn test_committed_policy_files_enforced() {
-    let flags_cfg = FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
-        .expect("policies/flags.toml must pass I-T06");
+    let flags_cfg =
+        FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
+            .expect("policies/flags.toml must pass I-T06");
     assert!(!flags_cfg.features.is_empty());
 
     let release_policy =

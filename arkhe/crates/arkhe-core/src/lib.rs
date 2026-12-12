@@ -1,10 +1,11 @@
-//! Kernel fail-closed para agentes autónomos verificáveis.
+//! Kernel fail-closed para agentes autônomos verificáveis.
 
 pub mod artifact;
 pub mod canonical;
 pub mod contracts;
 pub mod digest;
 pub mod evidence;
+pub mod governance;
 
 pub mod autonomy;
 pub mod capabilities;
@@ -16,7 +17,11 @@ pub use artifact::{
     validate_file_path, ArkheFileExtension, ArtifactLayer, ExtensionStatus,
     FileClassificationError, FileValidationError, FileValidationOutcome,
 };
-pub use autonomy::{Action, AutonomyLimits, DefaultPolicy, Operation, Policy};
+pub use autonomy::{
+    Action, AutonomyLimits, DefaultPolicy, EpistemicClass, EpistemicEconomicTag,
+    NetworkCallPayload, Operation, Policy, ReplicatePayload, SelfCheckResult,
+    SignedWorkerExecutionRecord, WriteFilePayload, DOMAIN_ACTION, DOMAIN_WER_SIG,
+};
 pub use capabilities::{Capability, CapabilityNamespace};
 pub use contracts::{
     AuthorizationDecision, CanonicalError, ContentHash, MMRProfile, WorkIntent,
@@ -24,20 +29,23 @@ pub use contracts::{
 };
 pub use digest::{ContentAddressed, DigestError, EvidenceRef};
 pub use enforcement::{
-    applicable_invariants, AntiExpansionVerifier, FailClosedGate, KernelInvariantVerifier, Verdict,
-    Verifier,
+    applicable_invariants, AntiExpansionVerifier, ConfinementVerifier, EpistemicEconomicVerifier,
+    FailClosedGate, GovernanceGateVerifier, TcbEpistemicVerifier, Verdict, Verifier,
 };
-pub use executor::{AuthorizedAction, Effect, Executor};
+pub use evidence::{EvidenceVerifier, TrustStore, VerifiedRfc0002Record};
+pub use executor::{AuthorizedAction, Effect, Executor, GovernanceApprovalHook};
+pub use governance::{
+    AuthorityOrigin, ConstitutionalEnvelope, GovernanceVerifier, GuardrailPolicyDelta,
+    RsiUpdatePackage, RsiValidationEvidence,
+};
 pub use registry::{
     ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
 };
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arkhe_wormgraph::{
-    current_unix_timestamp, spawn_ephemeral_isolated_client, EvidentialLogClient,
-    FailClosedErrorClient,
-};
+use arkhe_wormgraph::{current_unix_timestamp, EvidentialLogClient, UnixEvidentialClient};
 
 pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     gate: FailClosedGate,
@@ -52,9 +60,7 @@ impl<P: Policy> ArkheKernel<P> {
         limits: AutonomyLimits<P>,
         capabilities: CapabilityNamespace,
     ) -> Self {
-        let evidential_client = spawn_ephemeral_isolated_client()
-            .unwrap_or_else(|e| Arc::new(FailClosedErrorClient::new(e.to_string())));
-        Self::with_evidential_client(gate, limits, capabilities, evidential_client)
+        Self::with_evidential_client(gate, limits, capabilities, UnixEvidentialClient::from_env())
     }
 
     pub fn with_evidential_client(
@@ -75,34 +81,46 @@ impl<P: Policy> ArkheKernel<P> {
         &self.evidential_client
     }
 
-    /// Autoriza uma ação. Retorna um token que o executor exige.
+    /// Autoriza uma ação executando sempre `evaluate_strict` e emitindo um token
+    /// `AuthorizedAction` portador de prova vinculado ao digest canônico e aos invariantes verificados.
     ///
-    /// Regista cada decisão de autorização no daemon evidencial isolado em modo
-    /// fail-closed: se o registo falhar, a autorização é negada.
+    /// Registra cada decisão de autorização no daemon evidencial isolado em modo
+    /// fail-closed: se o registro falhar, a autorização é negada.
     ///
     /// ATENÇÃO: este método NÃO executa efeitos. A execução obrigatória
-    /// é feita por `Executor::run`, que exige `AuthorizedAction`.
+    /// é feita por `Executor::run`, que valida e consome `AuthorizedAction`.
     pub fn authorize(&self, action: &Action) -> Result<AuthorizedAction, Verdict> {
+        let operation_digest = action.canonical_digest();
+        let required_capability = action.operation.required_capability().cloned();
+
         let decision = if !self.limits.permits(action) {
             Err(Verdict::Denied {
                 reason: "autonomy limit exceeded".into(),
             })
-        } else {
-            match self.gate.evaluate(action) {
-                Verdict::Allowed => Ok(AuthorizedAction {
-                    action: action.clone(),
-                    capabilities: self.capabilities.clone(),
-                }),
-                Verdict::Denied { reason } => Err(Verdict::Denied { reason }),
-                Verdict::NotEvaluated => Err(Verdict::Denied {
-                    reason: "verification not evaluated; fail-closed".into(),
-                }),
+        } else if let Some(ref cap) = required_capability {
+            if !self.capabilities.has(cap) {
+                Err(Verdict::Denied {
+                    reason: format!("missing required capability: {}", cap.0),
+                })
+            } else {
+                self.evaluate_and_mint(action, operation_digest, required_capability.clone())
             }
+        } else {
+            self.evaluate_and_mint(action, operation_digest, required_capability.clone())
+        };
+
+        let digest_hex = match &decision {
+            Ok(auth) => hex::encode(auth.operation_digest().0),
+            Err(_) => action
+                .canonical_digest()
+                .map(|d| hex::encode(d.0))
+                .unwrap_or_else(|_| "invalid-canonical".into()),
         };
 
         let event = serde_json::json!({
             "kind": "kernel.authorize",
-            "operation": format!("{:?}", action.operation),
+            "operation": action.operation.kind_name(),
+            "operation_digest": digest_hex,
             "outcome": match &decision {
                 Ok(_) => "allowed".to_string(),
                 Err(Verdict::Denied { reason }) => format!("denied:{reason}"),
@@ -113,37 +131,55 @@ impl<P: Policy> ArkheKernel<P> {
         let payload = serde_json::to_vec(&event).map_err(|e| Verdict::Denied {
             reason: format!("evidential serialization failed closed: {e}"),
         })?;
+        let ts = current_unix_timestamp().map_err(|e| Verdict::Denied {
+            reason: format!("evidential clock failed closed: {e}"),
+        })?;
         self.evidential_client
-            .append(payload, current_unix_timestamp())
+            .append(payload, ts)
             .map_err(|e| Verdict::Denied {
                 reason: format!("evidential log failed closed: {e}"),
             })?;
 
         decision
     }
+
+    fn evaluate_and_mint(
+        &self,
+        action: &Action,
+        operation_digest: Result<ContentHash, CanonicalError>,
+        required_capability: Option<Capability>,
+    ) -> Result<AuthorizedAction, Verdict> {
+        let digest = operation_digest.map_err(|e| Verdict::Denied {
+            reason: format!("canonical action digest failed closed: {e}"),
+        })?;
+
+        match self.gate.evaluate_strict(action) {
+            Verdict::Allowed => {
+                let mut verified_invariants: BTreeSet<ArkheInvariant> =
+                    self.gate.required_invariants().clone();
+                verified_invariants
+                    .extend(applicable_invariants(&action.operation).iter().copied());
+                Ok(AuthorizedAction::mint(
+                    action.clone(),
+                    self.capabilities.clone(),
+                    digest,
+                    verified_invariants,
+                    required_capability,
+                ))
+            }
+            Verdict::Denied { reason } => Err(Verdict::Denied { reason }),
+            Verdict::NotEvaluated => Err(Verdict::Denied {
+                reason: "verification not evaluated; fail-closed".into(),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::generate_ed25519_keypair;
     use std::sync::Mutex;
-
-    struct AlwaysAllowed;
-    impl Verifier for AlwaysAllowed {
-        fn name(&self) -> &str {
-            "always-allowed"
-        }
-        fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[
-                ArkheInvariant::InvArkhe01,
-                ArkheInvariant::InvArkhe02,
-                ArkheInvariant::InvArkhe03,
-            ]
-        }
-        fn verify(&self, _: &Action) -> VerificationOutcome {
-            VerificationOutcome::Pass
-        }
-    }
 
     struct AlwaysDenied;
     impl Verifier for AlwaysDenied {
@@ -190,27 +226,98 @@ mod tests {
         }
     }
 
-    fn allowing_gate() -> FailClosedGate {
+    fn make_signed_write_action(seed: &[u8]) -> (Action, TrustStore) {
+        let (pk, sk) = generate_ed25519_keypair();
+        let content = b"kernel-write-payload".to_vec();
+        let content_hash = ContentHash::blake3(&content);
+        let record = WorkerExecutionRecord {
+            record_hash: ContentHash::blake3(b"rec"),
+            prev_hash: ContentHash::blake3(b"prev"),
+            worker_id: DID("did:arkhe:worker-1".into()),
+            intent_digest: ContentHash::blake3(b"intent"),
+            execution_status: 0,
+            output_payload_hash: content_hash,
+            timestamp: 1_700_000_000,
+        };
+        let signed = SignedWorkerExecutionRecord::sign(
+            record,
+            SelfCheckResult::Pass,
+            EpistemicClass::VerifiedProof,
+            pk,
+            &sk,
+        )
+        .unwrap();
+        let action = Action::new(Operation::WriteFile(WriteFilePayload {
+            path: "/tmp/file.txt".into(),
+            content_hash,
+            content,
+            idempotency_key: ContentHash::blake3(seed),
+            worker_record: signed,
+            required_capability: Capability("write".into()),
+            authority_origin: AuthorityOrigin::DeterministicKernel,
+            confidence_override_requested: false,
+        }));
+        (action, TrustStore::from_ed25519_keys([pk]))
+    }
+
+    fn make_network_action() -> Action {
+        Action::new(Operation::NetworkCall(NetworkCallPayload {
+            endpoint: "https://api.arkhe.local/verify".into(),
+            payload_hash: ContentHash::blake3(b"payload"),
+            issued_epoch: 10,
+            separation_tag: EpistemicEconomicTag {
+                epistemic_evidence_ref: Some(EvidenceRef {
+                    domain: "AKG:ATTEST:v1".into(),
+                    digest: ContentHash::blake3(b"evidence"),
+                }),
+                epistemic_verified: true,
+                substitutes_economic_bond_for_proof: false,
+                treats_epistemic_proof_as_economic_security: false,
+                validity_depends_on_compensation: false,
+                auto_grants_economic_entitlement: false,
+                context_environment: "linux-x86_64".into(),
+            },
+            required_capability: Capability("net".into()),
+            authority_origin: AuthorityOrigin::DeterministicKernel,
+            confidence_override_requested: false,
+        }))
+    }
+
+    fn make_replicate_action() -> Action {
+        Action::new(Operation::Replicate(ReplicatePayload {
+            target_node: "node-2".into(),
+            requested_capabilities: vec![Capability("write".into())],
+            supervisor_attestation: None,
+            authority_origin: AuthorityOrigin::DeterministicKernel,
+            confidence_override_requested: false,
+        }))
+    }
+
+    fn standard_gate(trust_store: TrustStore) -> FailClosedGate {
         let mut gate = FailClosedGate::new();
-        gate.register(Box::new(AlwaysAllowed));
+        gate.register(Box::new(TcbEpistemicVerifier));
+        gate.register(Box::new(ConfinementVerifier::new(trust_store, 10, 2)));
+        gate.register(Box::new(EpistemicEconomicVerifier::new("linux-x86_64")));
+        gate.register(Box::new(AntiExpansionVerifier));
         gate
+    }
+
+    fn test_client() -> Arc<dyn EvidentialLogClient> {
+        arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("ephemeral test daemon")
     }
 
     #[test]
     fn default_autonomy_limits_deny_consequential_operations() {
-        let kernel = ArkheKernel::new(
-            allowing_gate(),
+        let (write_action, trust_store) = make_signed_write_action(b"deny-1");
+        let kernel = ArkheKernel::with_evidential_client(
+            standard_gate(trust_store),
             AutonomyLimits::default(),
             CapabilityNamespace::new(),
+            test_client(),
         );
 
-        for op in [
-            Operation::WriteFile,
-            Operation::NetworkCall,
-            Operation::ModelUpdate,
-            Operation::Replicate,
-        ] {
-            let verdict = kernel.authorize(&Action::new(op));
+        for action in [write_action, make_network_action(), make_replicate_action()] {
+            let verdict = kernel.authorize(&action);
             assert!(matches!(
                 verdict,
                 Err(Verdict::Denied { ref reason }) if reason == "autonomy limit exceeded"
@@ -222,14 +329,20 @@ mod tests {
     fn default_autonomy_limits_permit_non_consequential_operations() {
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("read".into()));
-        let kernel = ArkheKernel::new(allowing_gate(), AutonomyLimits::default(), caps);
+        let kernel = ArkheKernel::with_evidential_client(
+            standard_gate(TrustStore::new()),
+            AutonomyLimits::default(),
+            caps,
+            test_client(),
+        );
 
         for op in [Operation::Test, Operation::ReadFile] {
-            let action = Action::new(op.clone());
+            let action = Action::new(op);
             let auth = kernel
                 .authorize(&action)
                 .expect("non-consequential action should be authorized");
             assert_eq!(auth.action(), &action);
+            assert_eq!(auth.operation_digest(), action.canonical_digest().unwrap());
             assert!(auth.capabilities().has(&Capability("read".into())));
         }
     }
@@ -240,8 +353,13 @@ mod tests {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
-        let empty_kernel =
-            ArkheKernel::new(FailClosedGate::new(), limits, CapabilityNamespace::new());
+        let client = test_client();
+        let empty_kernel = ArkheKernel::with_evidential_client(
+            FailClosedGate::new(),
+            limits,
+            CapabilityNamespace::new(),
+            Arc::clone(&client),
+        );
         assert!(matches!(
             empty_kernel.authorize(&Action::new(Operation::Test)),
             Err(Verdict::Denied { .. })
@@ -249,10 +367,11 @@ mod tests {
 
         let mut denied_gate = FailClosedGate::new();
         denied_gate.register(Box::new(AlwaysDenied));
-        let denied_kernel = ArkheKernel::new(
+        let denied_kernel = ArkheKernel::with_evidential_client(
             denied_gate,
             AutonomyLimits::default(),
             CapabilityNamespace::new(),
+            Arc::clone(&client),
         );
         assert!(matches!(
             denied_kernel.authorize(&Action::new(Operation::Test)),
@@ -261,10 +380,11 @@ mod tests {
 
         let mut unevaluated_gate = FailClosedGate::new();
         unevaluated_gate.register(Box::new(NeverEvaluated));
-        let unevaluated_kernel = ArkheKernel::new(
+        let unevaluated_kernel = ArkheKernel::with_evidential_client(
             unevaluated_gate,
             AutonomyLimits::default(),
             CapabilityNamespace::new(),
+            client,
         );
         assert!(matches!(
             unevaluated_kernel.authorize(&Action::new(Operation::Test)),
@@ -274,22 +394,64 @@ mod tests {
 
     #[test]
     fn kernel_authorizes_consequential_when_explicitly_enabled_and_executes() {
+        let (write_action, trust_store) = make_signed_write_action(b"exec-1");
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("write".into()));
         let limits = AutonomyLimits {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
-        let kernel = ArkheKernel::new(allowing_gate(), limits, caps);
+        let client = test_client();
+        let kernel = ArkheKernel::with_evidential_client(
+            standard_gate(trust_store),
+            limits,
+            caps,
+            Arc::clone(&client),
+        );
 
         let auth = kernel
-            .authorize(&Action::new(Operation::WriteFile))
+            .authorize(&write_action)
             .expect("explicitly enabled consequential operation should be authorized");
+        assert_eq!(
+            auth.operation_digest(),
+            write_action.canonical_digest().unwrap()
+        );
 
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let executor = Executor::new(effect);
+        let executor = Executor::with_evidential_client(effect, client);
         assert!(executor.run(auth, &Capability("write".into())).is_ok());
+    }
+
+    #[test]
+    fn kernel_strict_gate_denies_consequential_ops_with_only_default_verifiers() {
+        let mut gate = FailClosedGate::new();
+        gate.register(Box::new(TcbEpistemicVerifier));
+        gate.register(Box::new(AntiExpansionVerifier));
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("write".into()));
+        caps.grant(Capability("net".into()));
+        let limits = AutonomyLimits {
+            policy: DefaultPolicy,
+            allow_consequential: true,
+        };
+        let kernel = ArkheKernel::new(gate, limits, caps);
+
+        assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
+        assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());
+
+        let (write_action, _) = make_signed_write_action(b"missing-verifiers-1");
+        for action in [write_action, make_network_action(), make_replicate_action()] {
+            let verdict = kernel.authorize(&action);
+            assert!(
+                matches!(
+                    verdict,
+                    Err(Verdict::Denied { ref reason })
+                        if reason.contains("missing verifiers for required invariants")
+                ),
+                "expected fail-closed denial for missing invariants, got {verdict:?}"
+            );
+        }
     }
 }

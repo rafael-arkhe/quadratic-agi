@@ -160,12 +160,8 @@ impl LocalMmr {
         new_root: &Digest32,
         proof: &ConsistencyProof,
     ) -> Result<(), MmrError> {
-        arkhe_mmr::verify_consistency_proof_checked(
-            old_root.as_bytes(),
-            new_root.as_bytes(),
-            proof,
-        )
-        .map_err(MmrError::from)
+        arkhe_mmr::verify_consistency_proof_checked(old_root.as_bytes(), new_root.as_bytes(), proof)
+            .map_err(MmrError::from)
     }
 }
 

@@ -1,26 +1,29 @@
 use anyhow::Result;
-use arkhe_jules_client::{session::Session, JulesClient};
+use arkhe_jules_client::{error::JulesError, session::Session, JulesClient};
 use arkhe_jules_core::{
-    CognitiveOperation, ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
+    canonical_session_parameters, canonical_session_parameters_digest, CognitiveOperation,
+    ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
+    WorkerExecutionRecord,
 };
-use arkhe_jules_journal::{AdmissionResult, FileJournal};
+use arkhe_jules_journal::{AdmissionResult, SqliteJournal, Status as JournalEntryStatus};
 use arkhe_jules_kernel::{
-    Binding, ContainmentGate, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
-    GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
-    SignerAttestation, TrustedKeyRegistry,
+    approval_signing_payload, Binding, ContainmentGate, DispatchPermit, Evidence,
+    EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore, PolicyError,
+    PolicyEvaluator, RequiredEvidence, SignerAttestation, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord, JULES_MODULE_ID};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
     name = "arkhe-jules",
     version,
-    about = "Arkhe kernel applied to Jules sessions"
+    about = "Kernel Arkhe aplicado a sessões Jules com journal SQLite transacional"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,7 +32,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Executa uma sessão Jules e produz um JulesWorkerRecord (completo end-to-end).
+    /// Executa uma sessão Jules e produz um JulesWorkerRecord verificado.
     Run {
         #[arg(long)]
         repo: String,
@@ -37,20 +40,62 @@ enum Cmd {
         branch: String,
         #[arg(long)]
         prompt: String,
-        /// Trusted approval signer identifier for pre-dispatch authorization.
+        /// Chave opcional de idempotência para derivar a identidade da requisição.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Identificador do signatário confiável de aprovação pré-despacho.
         #[arg(long)]
         approval_signer: Option<String>,
-        /// Hex-encoded 32-byte Ed25519 verifying key for the approval signer.
+        /// Chave pública Ed25519 (32 bytes em hex) do signatário de aprovação.
         #[arg(long)]
         approval_pubkey: Option<String>,
-        /// Hex-encoded 64-byte Ed25519 signature over the canonical approval payload.
+        /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de aprovação.
         #[arg(long)]
         approval_signature: Option<String>,
-        /// Optional hex-encoded 32-byte Ed25519 signing seed for the local worker key.
+        /// Semente Ed25519 opcional (32 bytes em hex) para a chave local do worker.
         #[arg(long)]
         worker_signing_key: Option<String>,
-        /// Path to the durable local operation journal file.
-        #[arg(long, default_value = ".arkhe-jules-journal.json")]
+        /// Caminho do banco SQLite local do journal de operações.
+        #[arg(long, default_value = ".arkhe-jules-journal.db")]
+        journal_path: PathBuf,
+        /// URL base opcional da API Jules (padrão ou JULES_API_BASE_URL).
+        #[arg(long)]
+        api_base_url: Option<String>,
+        /// Permite autoaceitação quando a política e todos os testes aprovarem.
+        #[arg(long, default_value_t = false)]
+        auto_accept: bool,
+    },
+    /// Reconcilia operações InFlight e ManualReconciliationRequired com session_name persistido.
+    Reconcile {
+        /// Caminho do banco SQLite local do journal de operações.
+        #[arg(long, default_value = ".arkhe-jules-journal.db")]
+        journal_path: PathBuf,
+        /// Semente Ed25519 opcional (32 bytes em hex) para a chave local do worker.
+        #[arg(long)]
+        worker_signing_key: Option<String>,
+        /// URL base opcional da API Jules (padrão ou JULES_API_BASE_URL).
+        #[arg(long)]
+        api_base_url: Option<String>,
+        /// Permite autoaceitação quando a política e todos os testes aprovarem.
+        #[arg(long, default_value_t = false)]
+        auto_accept: bool,
+    },
+    /// Promove uma operação em AwaitingReview para Completed após verificar aprovação pós-execução.
+    Promote {
+        /// Identificador operation_id (32 bytes em hex) da operação em AwaitingReview.
+        #[arg(long)]
+        operation_id: String,
+        /// Identificador do signatário confiável de aprovação pós-execução.
+        #[arg(long)]
+        approval_signer: String,
+        /// Chave pública Ed25519 (32 bytes em hex) do signatário de aprovação.
+        #[arg(long)]
+        approval_pubkey: String,
+        /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de promoção.
+        #[arg(long)]
+        approval_signature: String,
+        /// Caminho do banco SQLite local do journal de operações.
+        #[arg(long, default_value = ".arkhe-jules-journal.db")]
         journal_path: PathBuf,
     },
     /// Mostra o perfil MMR de uma sequência de hashes.
@@ -60,7 +105,7 @@ enum Cmd {
     },
 }
 
-/// Deterministic approval evidence hash derived solely from the intent and policy digest.
+/// Deterministic pre-dispatch approval evidence hash derived from the intent and policy digest.
 pub fn approval_evidence_hash(
     operation_id: &ContentHash,
     parameters_digest: &ContentHash,
@@ -74,6 +119,129 @@ pub fn approval_evidence_hash(
             policy_digest.as_bytes(),
         ],
     )
+}
+
+/// Deterministic post-execution promotion approval hash bound to `operation_id`,
+/// verified `WorkerExecutionRecord` hash, and `policy_digest`.
+pub fn promotion_approval_hash(
+    operation_id: &ContentHash,
+    wer_record_hash: &ContentHash,
+    policy_digest: &ContentHash,
+) -> ContentHash {
+    ContentHash::domain(
+        "ARKHE/JULES/PROMOTION_APPROVAL/v1",
+        &[
+            operation_id.as_bytes(),
+            wer_record_hash.as_bytes(),
+            policy_digest.as_bytes(),
+        ],
+    )
+}
+
+/// Derives `RequestIdentity` from an optional `--idempotency-key` or the canonical
+/// `(repo, branch, prompt)` digest so distinct prompts on the same branch do not collide.
+pub fn derive_request_identity(
+    idempotency_key: Option<&str>,
+    repo: &str,
+    branch: &str,
+    prompt: &str,
+) -> RequestIdentity {
+    match idempotency_key {
+        Some(key) => RequestIdentity(ContentHash::domain(
+            "ARKHE/JULES/IDEMPOTENCY/v1",
+            &[key.as_bytes()],
+        )),
+        None => RequestIdentity(canonical_session_parameters_digest(repo, branch, prompt)),
+    }
+}
+
+/// Builds a `WorkIntent` for a Jules session run.
+pub fn build_run_intent(
+    repo: &str,
+    branch: &str,
+    prompt: &str,
+    idempotency_key: Option<&str>,
+    created_at: Timestamp,
+) -> WorkIntent {
+    WorkIntent {
+        requested_by: Did("did:arkhe:user".into()),
+        intent_type: WorkIntentType::RunJulesSession,
+        target: ContentHash::hash(repo.as_bytes()),
+        parameters: canonical_session_parameters(repo, branch, prompt),
+        context: vec![],
+        request_identity: derive_request_identity(idempotency_key, repo, branch, prompt),
+        created_at,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRunRequest {
+    repo: String,
+    branch: String,
+    prompt: String,
+    request_identity: ContentHash,
+    policy_digest: ContentHash,
+    created_at_secs: i64,
+}
+
+impl StoredRunRequest {
+    fn to_intent(&self) -> WorkIntent {
+        WorkIntent {
+            requested_by: Did("did:arkhe:user".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(self.repo.as_bytes()),
+            parameters: canonical_session_parameters(&self.repo, &self.branch, &self.prompt),
+            context: vec![],
+            request_identity: RequestIdentity(self.request_identity),
+            created_at: Timestamp::from_secs(self.created_at_secs),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredExecutionOutput {
+    operation_id: ContentHash,
+    policy_digest: ContentHash,
+    session_name: String,
+    session_url: Option<String>,
+    diff: String,
+    review_decision: ReviewDecision,
+    record: JulesWorkerRecord,
+    wer: WorkerExecutionRecord,
+    mmr_root: ContentHash,
+    #[serde(default)]
+    promoted: bool,
+    #[serde(default)]
+    approved_by: Option<String>,
+    #[serde(default)]
+    promotion_approval_hash: Option<ContentHash>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReconcileOutcome {
+    AwaitingReview {
+        operation_id: String,
+        session_name: String,
+    },
+    Completed {
+        operation_id: String,
+        session_name: String,
+    },
+    Failed {
+        operation_id: String,
+        session_name: String,
+        reason: String,
+    },
+    StillRunning {
+        operation_id: String,
+        session_name: String,
+        state: String,
+    },
+    RequiresOperatorResolution {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 pub struct JulesPolicy {
@@ -151,6 +319,21 @@ fn load_or_generate_worker_key(hex_seed: Option<&str>) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
+fn build_jules_client(api_key: String, api_base_url: Option<&str>) -> JulesClient {
+    let env_url = std::env::var("JULES_API_BASE_URL").ok();
+    match api_base_url.or(env_url.as_deref()) {
+        Some(url) => JulesClient::with_base_url(api_key, url),
+        None => JulesClient::new(api_key),
+    }
+}
+
+fn review_policy(auto_accept: bool) -> ReviewPolicy {
+    ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: auto_accept,
+        ..ReviewPolicy::default()
+    }
+}
+
 /// Dispatch boundary requiring a sealed `DispatchPermit` before invoking `JulesClient::create_session`.
 async fn dispatch_permitted_session(
     client: &JulesClient,
@@ -158,13 +341,516 @@ async fn dispatch_permitted_session(
     prompt: &str,
     repo: &str,
     branch: &str,
-) -> Result<Session> {
+) -> Result<Session, JulesError> {
     tracing::info!(
         operation_id = %permit.operation_id(),
         policy_digest = %permit.policy_digest(),
+        lease_id = %permit.lease_id(),
         "dispatching permitted Jules session"
     );
-    Ok(client.create_session(prompt, repo, branch).await?)
+    client.create_session(permit, prompt, repo, branch).await
+}
+
+fn build_execution_output(
+    op_id: ContentHash,
+    session: &Session,
+    diff: &str,
+    tests: &[JulesTestResult],
+    worker_key: &SigningKey,
+) -> Result<(JulesWorkerRecord, WorkerExecutionRecord, ContentHash)> {
+    let completed_at = session
+        .update_time
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt: chrono::DateTime<chrono::FixedOffset>| Timestamp::from_secs(dt.timestamp()))
+        .unwrap_or_else(Timestamp::now);
+
+    let record = JulesWorkerRecord::from_session(
+        session.name.clone(),
+        &serde_json::json!({"plan": "from-activity"}),
+        diff,
+        tests,
+        "google-cloud-soc2-iso27001",
+        completed_at,
+        op_id,
+    )?;
+
+    let wer = record.as_worker_execution_record(op_id, tests, worker_key)?;
+    let mut mmr = arkhe_jules_wormgraph::Mmr::new();
+    mmr.append(wer.record_hash);
+    Ok((record, wer, mmr.root()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_run(
+    repo: String,
+    branch: String,
+    prompt: String,
+    idempotency_key: Option<String>,
+    approval_signer: Option<String>,
+    approval_pubkey: Option<String>,
+    approval_signature: Option<String>,
+    worker_signing_key: Option<String>,
+    journal_path: &Path,
+    client: &JulesClient,
+    auto_accept: bool,
+    max_polls: u32,
+) -> Result<Vec<u8>> {
+    let created_at = Timestamp::now();
+    let intent = build_run_intent(
+        &repo,
+        &branch,
+        &prompt,
+        idempotency_key.as_deref(),
+        created_at,
+    );
+
+    let op_id = intent.operation_id();
+    let params_digest = intent.parameters_digest();
+    let policy_digest = ContentHash::hash(b"v1");
+
+    let journal = Arc::new(SqliteJournal::open(journal_path)?);
+    match journal.admit_operation(op_id, params_digest)? {
+        AdmissionResult::New => {}
+        AdmissionResult::AlreadyCompleted { response, .. } => {
+            return Ok(response);
+        }
+        AdmissionResult::AwaitingReview { response, .. } => {
+            return Ok(response);
+        }
+        AdmissionResult::InFlight { .. } => {
+            anyhow::bail!("operation {op_id} is already in flight");
+        }
+        AdmissionResult::PriorFailure { .. } => {
+            anyhow::bail!("operation {op_id} previously failed");
+        }
+        AdmissionResult::ManualReconciliationRequired { .. } => {
+            anyhow::bail!("operation {op_id} requires manual reconciliation");
+        }
+        AdmissionResult::Conflict { .. } => {
+            anyhow::bail!("operation journal conflict for {op_id}");
+        }
+    }
+
+    let stored_req = StoredRunRequest {
+        repo: repo.clone(),
+        branch: branch.clone(),
+        prompt: prompt.clone(),
+        request_identity: intent.request_identity.0,
+        policy_digest,
+        created_at_secs: created_at.0,
+    };
+    journal.set_request_payload(op_id, serde_json::to_vec(&stored_req)?)?;
+
+    let worker_key = load_or_generate_worker_key(worker_signing_key.as_deref())?;
+    let mut keys = TrustedKeyRegistry::new();
+    keys.register(JULES_MODULE_ID, worker_key.verifying_key());
+
+    let store = Arc::new(InMemoryEvidenceStore::new());
+
+    if let (Some(signer), Some(pubkey_hex), Some(sig_hex)) =
+        (approval_signer, approval_pubkey, approval_signature)
+    {
+        let pubkey_bytes = decode_fixed_hex::<32>(&pubkey_hex, "approval_pubkey")?;
+        let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
+            .map_err(|e| anyhow::anyhow!("invalid approval_pubkey: {e}"))?;
+        let sig_bytes = decode_fixed_hex::<64>(&sig_hex, "approval_signature")?.to_vec();
+        keys.register(signer.clone(), verifying_key);
+
+        let approval_hash = approval_evidence_hash(&op_id, &params_digest, &policy_digest);
+        store.insert(
+            approval_hash,
+            Evidence::Approval {
+                record_hash: approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: signer,
+                    signature: sig_bytes,
+                }],
+            },
+        );
+    }
+
+    let gate = ContainmentGate {
+        policy_digest,
+        policy: Box::new(JulesPolicy::new(policy_digest)),
+        evidence: store.clone(),
+        journal: journal.clone(),
+        keys,
+    };
+
+    // Phase 1: Pre-dispatch authorization atomically transitions Admitted -> InFlight.
+    let permit = match gate.authorize_dispatch(&intent) {
+        GateDecision::Permit(permit) => permit,
+        GateDecision::Reject(r) => {
+            journal.mark_failed_with_reason(op_id, &format!("pre-dispatch gate rejected: {r}"))?;
+            anyhow::bail!("pre-dispatch gate rejected: {r}");
+        }
+        GateDecision::Allow { .. } => {
+            journal.mark_failed_with_reason(
+                op_id,
+                "unexpected Allow decision during pre-dispatch phase",
+            )?;
+            anyhow::bail!("unexpected Allow decision during pre-dispatch phase");
+        }
+    };
+
+    let session = match dispatch_permitted_session(client, &permit, &prompt, &repo, &branch).await {
+        Ok(session) => session,
+        Err(err) => {
+            if err.is_ambiguous() {
+                journal.mark_manual_reconciliation_with_reason(op_id, &err.to_string())?;
+            } else {
+                journal.mark_failed_with_reason(op_id, &err.to_string())?;
+            }
+            return Err(err.into());
+        }
+    };
+
+    // Persist session.name and session.url transactionally immediately after create_session returns.
+    journal.record_session(
+        op_id,
+        permit.lease_id(),
+        &session.name,
+        session.url.as_deref(),
+    )?;
+    tracing::info!(session = %session.name, url = ?session.url, "sessão criada e persistida");
+
+    let remote_result: Result<(Session, String, &'static str, Vec<_>), JulesError> = async {
+        let completed = client.wait_for_completion(&session.name, max_polls).await?;
+        let (diff, diff_source) = client.extract_diff(&completed, &session.name).await?;
+        let activities = client.get_activities(&session.name).await?;
+        Ok((completed, diff, diff_source, activities))
+    }
+    .await;
+
+    let (completed, diff, diff_source, activities) = match remote_result {
+        Ok(res) => res,
+        Err(JulesError::SessionFailed(reason)) => {
+            journal.mark_failed_with_reason(op_id, &reason)?;
+            return Err(JulesError::SessionFailed(reason).into());
+        }
+        Err(err) => {
+            journal.mark_manual_reconciliation_with_reason(op_id, &err.to_string())?;
+            return Err(err.into());
+        }
+    };
+
+    let tests: Vec<JulesTestResult> = JulesClient::extract_test_results(&activities)
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    tracing::info!(diff_source = diff_source, "diff extracted");
+
+    let (record, wer, mmr_root) =
+        build_execution_output(op_id, &completed, &diff, &tests, &worker_key)?;
+    store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+    // Phase 2: Post-execution verification against the sealed DispatchPermit and journal lease.
+    match gate.verify_execution(&intent, &permit, Some(&wer)) {
+        GateDecision::Allow { .. } => {}
+        GateDecision::Reject(r) => {
+            journal
+                .mark_failed_with_reason(op_id, &format!("post-execution gate rejected: {r}"))?;
+            anyhow::bail!("post-execution gate rejected: {r}");
+        }
+        GateDecision::Permit(_) => {
+            journal.mark_failed_with_reason(
+                op_id,
+                "unexpected Permit decision during post-execution phase",
+            )?;
+            anyhow::bail!("unexpected Permit decision during post-execution phase");
+        }
+    }
+
+    // Route review decision before transitioning journal state.
+    let router = ReviewRouter::new(review_policy(auto_accept));
+    let review_decision = router.decide(&record, &tests);
+    tracing::info!(?review_decision, "review decision");
+
+    if review_decision == ReviewDecision::AutoReject {
+        journal.mark_failed_with_reason(op_id, "review router rejected execution result")?;
+        anyhow::bail!("review router rejected execution result");
+    }
+
+    let output = StoredExecutionOutput {
+        operation_id: op_id,
+        policy_digest,
+        session_name: session.name.clone(),
+        session_url: session.url.clone(),
+        diff,
+        review_decision,
+        record,
+        wer,
+        mmr_root,
+        promoted: review_decision == ReviewDecision::AutoAccept,
+        approved_by: None,
+        promotion_approval_hash: None,
+    };
+    let response = serde_json::to_vec(&output)?;
+
+    match review_decision {
+        ReviewDecision::ReviewRequired => {
+            journal.mark_awaiting_review(op_id, response.clone())?;
+        }
+        ReviewDecision::AutoAccept => {
+            journal.mark_completed(op_id, response.clone())?;
+        }
+        ReviewDecision::AutoReject => unreachable!("handled above"),
+    }
+
+    Ok(response)
+}
+
+async fn execute_reconcile(
+    journal_path: &Path,
+    worker_signing_key: Option<&str>,
+    client: &JulesClient,
+    auto_accept: bool,
+) -> Result<Vec<ReconcileOutcome>> {
+    let journal = Arc::new(SqliteJournal::open(journal_path)?);
+    let worker_key = load_or_generate_worker_key(worker_signing_key)?;
+    let rows = journal.list_reconcilable()?;
+    let mut outcomes = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let op_id = row.operation_id;
+        let op_hex = op_id.to_hex();
+
+        // Fail closed when no session_name was persisted (e.g. ambiguous create_session timeout).
+        let Some(session_name) = row.session_name.clone() else {
+            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason: "no persisted session_name; operator resolution required".into(),
+            });
+            continue;
+        };
+
+        let Some(lease_id) = row.lease_id.clone() else {
+            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason: "no persisted lease_id; operator resolution required".into(),
+            });
+            continue;
+        };
+
+        let Some(req_bytes) = row.request_payload.as_deref() else {
+            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason: "no persisted request payload; operator resolution required".into(),
+            });
+            continue;
+        };
+
+        let stored_req: StoredRunRequest = serde_json::from_slice(req_bytes)?;
+        let intent = stored_req.to_intent();
+        if intent.operation_id() != op_id || intent.parameters_digest() != row.parameters_digest {
+            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason: "persisted request payload digest mismatch".into(),
+            });
+            continue;
+        }
+
+        let session = client.get_session(&session_name).await?;
+        match session.state.as_str() {
+            "FAILED" => {
+                let reason = "remote Jules session entered FAILED state".to_string();
+                journal.reconcile_to_failed(op_id, &reason)?;
+                outcomes.push(ReconcileOutcome::Failed {
+                    operation_id: op_hex,
+                    session_name,
+                    reason,
+                });
+            }
+            "COMPLETED" => {
+                let (diff, _) = client.extract_diff(&session, &session_name).await?;
+                let activities = client.get_activities(&session_name).await?;
+                let tests: Vec<JulesTestResult> = JulesClient::extract_test_results(&activities)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+
+                let (record, wer, mmr_root) =
+                    build_execution_output(op_id, &session, &diff, &tests, &worker_key)?;
+
+                let store = Arc::new(InMemoryEvidenceStore::new());
+                store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+                let mut keys = TrustedKeyRegistry::new();
+                keys.register(JULES_MODULE_ID, worker_key.verifying_key());
+
+                let gate = ContainmentGate {
+                    policy_digest: stored_req.policy_digest,
+                    policy: Box::new(JulesPolicy::new(stored_req.policy_digest)),
+                    evidence: store,
+                    journal: journal.clone(),
+                    keys,
+                };
+
+                let permit = match gate.authorize_reconciliation(&intent, &lease_id) {
+                    GateDecision::Permit(p) => p,
+                    GateDecision::Reject(r) => {
+                        let reason = format!("reconciliation lease authorization rejected: {r}");
+                        outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason,
+                        });
+                        continue;
+                    }
+                    GateDecision::Allow { .. } => {
+                        outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: "unexpected Allow during reconciliation lease recovery".into(),
+                        });
+                        continue;
+                    }
+                };
+
+                match gate.verify_execution(&intent, &permit, Some(&wer)) {
+                    GateDecision::Allow { .. } => {}
+                    GateDecision::Reject(r) => {
+                        let reason = format!("post-execution gate rejected: {r}");
+                        journal.reconcile_to_failed(op_id, &reason)?;
+                        outcomes.push(ReconcileOutcome::Failed {
+                            operation_id: op_hex,
+                            session_name,
+                            reason,
+                        });
+                        continue;
+                    }
+                    GateDecision::Permit(_) => {
+                        let reason = "unexpected Permit during verify_execution".to_string();
+                        journal.reconcile_to_failed(op_id, &reason)?;
+                        outcomes.push(ReconcileOutcome::Failed {
+                            operation_id: op_hex,
+                            session_name,
+                            reason,
+                        });
+                        continue;
+                    }
+                }
+
+                let router = ReviewRouter::new(review_policy(auto_accept));
+                let review_decision = router.decide(&record, &tests);
+                if review_decision == ReviewDecision::AutoReject {
+                    let reason = "review router rejected reconciled execution result".to_string();
+                    journal.reconcile_to_failed(op_id, &reason)?;
+                    outcomes.push(ReconcileOutcome::Failed {
+                        operation_id: op_hex,
+                        session_name,
+                        reason,
+                    });
+                    continue;
+                }
+
+                let output = StoredExecutionOutput {
+                    operation_id: op_id,
+                    policy_digest: stored_req.policy_digest,
+                    session_name: session_name.clone(),
+                    session_url: session.url.or(row.session_url),
+                    diff,
+                    review_decision,
+                    record,
+                    wer,
+                    mmr_root,
+                    promoted: review_decision == ReviewDecision::AutoAccept,
+                    approved_by: None,
+                    promotion_approval_hash: None,
+                };
+                let response = serde_json::to_vec(&output)?;
+
+                match review_decision {
+                    ReviewDecision::ReviewRequired => {
+                        journal.reconcile_to_awaiting_review(op_id, response)?;
+                        outcomes.push(ReconcileOutcome::AwaitingReview {
+                            operation_id: op_hex,
+                            session_name,
+                        });
+                    }
+                    ReviewDecision::AutoAccept => {
+                        journal.reconcile_to_completed(op_id, response)?;
+                        outcomes.push(ReconcileOutcome::Completed {
+                            operation_id: op_hex,
+                            session_name,
+                        });
+                    }
+                    ReviewDecision::AutoReject => unreachable!("handled above"),
+                }
+            }
+            other_state => {
+                outcomes.push(ReconcileOutcome::StillRunning {
+                    operation_id: op_hex,
+                    session_name,
+                    state: other_state.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(outcomes)
+}
+
+fn execute_promote(
+    operation_id_hex: &str,
+    approval_signer: &str,
+    approval_pubkey_hex: &str,
+    approval_signature_hex: &str,
+    journal_path: &Path,
+) -> Result<Vec<u8>> {
+    let op_bytes = decode_fixed_hex::<32>(operation_id_hex, "operation_id")?;
+    let op_id = ContentHash(op_bytes);
+
+    let journal = SqliteJournal::open(journal_path)?;
+    let entry = journal
+        .get_entry(&op_id)?
+        .ok_or_else(|| anyhow::anyhow!("operation {op_id} not found in journal"))?;
+    if entry.conflicted || entry.status != JournalEntryStatus::AwaitingReview {
+        anyhow::bail!(
+            "operation {op_id} is not in AwaitingReview state (current status: {:?})",
+            entry.status
+        );
+    }
+
+    let cached_bytes = journal
+        .get_response(&op_id)?
+        .ok_or_else(|| anyhow::anyhow!("operation {op_id} has no cached review payload"))?;
+    let mut output: StoredExecutionOutput = serde_json::from_slice(&cached_bytes)?;
+
+    if output.operation_id != op_id {
+        anyhow::bail!("cached output operation_id mismatch for {op_id}");
+    }
+    let computed_wer_hash = output.wer.compute_hash()?;
+    if computed_wer_hash != output.wer.record_hash {
+        anyhow::bail!("stored WorkerExecutionRecord hash integrity check failed");
+    }
+    if !output.wer.inputs.contains(&op_id) {
+        anyhow::bail!("stored WorkerExecutionRecord is not bound to operation {op_id}");
+    }
+
+    let pubkey_bytes = decode_fixed_hex::<32>(approval_pubkey_hex, "approval_pubkey")?;
+    let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
+        .map_err(|e| anyhow::anyhow!("invalid approval_pubkey: {e}"))?;
+    let sig_bytes = decode_fixed_hex::<64>(approval_signature_hex, "approval_signature")?;
+
+    let mut keys = TrustedKeyRegistry::new();
+    keys.register(approval_signer.to_string(), verifying_key);
+
+    let promo_hash =
+        promotion_approval_hash(&op_id, &output.wer.record_hash, &output.policy_digest);
+    let signing_payload = approval_signing_payload(&promo_hash, &op_id);
+    keys.verify_strict(approval_signer, signing_payload.as_bytes(), &sig_bytes)
+        .map_err(|e| {
+            anyhow::anyhow!("post-execution promotion approval verification failed: {e:?}")
+        })?;
+
+    output.promoted = true;
+    output.approved_by = Some(approval_signer.to_string());
+    output.promotion_approval_hash = Some(promo_hash);
+
+    let promoted_bytes = serde_json::to_vec(&output)?;
+    journal.promote_to_completed(op_id, promoted_bytes.clone())?;
+    Ok(promoted_bytes)
 }
 
 #[tokio::main]
@@ -179,201 +865,66 @@ async fn main() -> Result<()> {
             repo,
             branch,
             prompt,
+            idempotency_key,
             approval_signer,
             approval_pubkey,
             approval_signature,
             worker_signing_key,
             journal_path,
+            api_base_url,
+            auto_accept,
         } => {
-            let parameters_bytes = serde_json::to_vec(&serde_json::json!({
-                "repo": repo,
-                "branch": branch,
-                "prompt": prompt,
-            }))?;
-
-            let intent = WorkIntent {
-                requested_by: Did("did:arkhe:user".into()),
-                intent_type: WorkIntentType::RunJulesSession,
-                target: ContentHash::hash(repo.as_bytes()),
-                parameters: parameters_bytes,
-                context: vec![],
-                request_identity: RequestIdentity(ContentHash::hash(
-                    format!("{}:{}", repo, branch).as_bytes(),
-                )),
-                created_at: Timestamp::now(),
-            };
-
-            let op_id = intent.operation_id();
-            let params_digest = intent.parameters_digest();
-            let policy_digest = ContentHash::hash(b"v1");
-
-            let journal = Arc::new(FileJournal::open(&journal_path)?);
-            match journal.admit_operation(op_id, params_digest)? {
-                AdmissionResult::New => {}
-                AdmissionResult::AlreadyCompleted { response, .. } => {
-                    println!("{}", String::from_utf8_lossy(&response));
-                    return Ok(());
-                }
-                AdmissionResult::InFlight { .. } => {
-                    anyhow::bail!("operation {op_id} is already in flight");
-                }
-                AdmissionResult::PriorFailure { .. } => {
-                    anyhow::bail!("operation {op_id} previously failed");
-                }
-                AdmissionResult::ManualReconciliationRequired { .. } => {
-                    anyhow::bail!("operation {op_id} requires manual reconciliation");
-                }
-                AdmissionResult::Conflict { .. } => {
-                    anyhow::bail!("operation journal conflict for {op_id}");
-                }
-            }
-
-            let worker_key = load_or_generate_worker_key(worker_signing_key.as_deref())?;
-            let mut keys = TrustedKeyRegistry::new();
-            keys.register(JULES_MODULE_ID, worker_key.verifying_key());
-
-            let store = Arc::new(InMemoryEvidenceStore::new());
-
-            if let (Some(signer), Some(pubkey_hex), Some(sig_hex)) =
-                (approval_signer, approval_pubkey, approval_signature)
-            {
-                let pubkey_bytes = decode_fixed_hex::<32>(&pubkey_hex, "approval_pubkey")?;
-                let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
-                    .map_err(|e| anyhow::anyhow!("invalid approval_pubkey: {e}"))?;
-                let sig_bytes = decode_fixed_hex::<64>(&sig_hex, "approval_signature")?.to_vec();
-                keys.register(signer.clone(), verifying_key);
-
-                let approval_hash = approval_evidence_hash(&op_id, &params_digest, &policy_digest);
-                store.insert(
-                    approval_hash,
-                    Evidence::Approval {
-                        record_hash: approval_hash,
-                        operation_id: op_id,
-                        approvals: vec![SignerAttestation {
-                            key_id: signer,
-                            signature: sig_bytes,
-                        }],
-                    },
-                );
-            }
-
-            let gate = ContainmentGate {
-                policy_digest,
-                policy: Box::new(JulesPolicy::new(policy_digest)),
-                evidence: store.clone(),
-                journal: journal.clone(),
-                keys,
-            };
-
-            // Phase 1: Pre-dispatch authorization MUST succeed before any remote API call.
-            let permit = match gate.authorize_dispatch(&intent) {
-                GateDecision::Permit(permit) => permit,
-                GateDecision::Reject(r) => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("pre-dispatch gate rejected: {r}");
-                }
-                GateDecision::Allow { .. } => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("unexpected Allow decision during pre-dispatch phase");
-                }
-            };
-
-            let api_key = match std::env::var("JULES_API_KEY") {
-                Ok(key) => key,
-                Err(err) => {
-                    journal.mark_failed(op_id)?;
-                    return Err(err.into());
-                }
-            };
-            let client = JulesClient::new(api_key);
-
-            let session = match dispatch_permitted_session(&client, &permit, &prompt, &repo, &branch)
-                .await
-            {
-                Ok(session) => session,
-                Err(err) => {
-                    journal.mark_failed(op_id)?;
-                    return Err(err);
-                }
-            };
-            tracing::info!(session = %session.name, "sessão criada");
-            let remote_result = async {
-                let completed = client.wait_for_completion(&session.name, 120).await?;
-                let (diff, diff_source) = client.extract_diff(&completed, &session.name).await?;
-                let activities = client.get_activities(&session.name).await?;
-                Ok::<_, anyhow::Error>((completed, diff, diff_source, activities))
-            }
-            .await;
-
-            let (completed, diff, diff_source, activities) = match remote_result {
-                Ok(res) => res,
-                Err(err) => {
-                    journal.mark_manual_reconciliation(op_id)?;
-                    return Err(err);
-                }
-            };
-            let tests: Vec<JulesTestResult> = JulesClient::extract_test_results(&activities)
-                .into_iter()
-                .map(Into::into)
-                .collect();
-
-            tracing::info!(diff_source = diff_source, "diff extracted");
-
-            let completed_at = completed
-                .update_time
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt: chrono::DateTime<chrono::FixedOffset>| {
-                    Timestamp::from_secs(dt.timestamp())
-                })
-                .unwrap_or_else(Timestamp::now);
-
-            let record = JulesWorkerRecord::from_session(
-                session.name.clone(),
-                &serde_json::json!({"plan": "from-activity"}),
-                &diff,
-                &tests,
-                "google-cloud-soc2-iso27001",
-                completed_at,
-                op_id,
-            )?;
-
-            let wer = record.as_worker_execution_record(op_id, &tests, &worker_key)?;
-            store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
-
-            // Phase 2: Post-execution verification against the sealed DispatchPermit.
-            match gate.verify_execution(&intent, &permit, Some(&wer)) {
-                GateDecision::Allow { .. } => {}
-                GateDecision::Reject(r) => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("post-execution gate rejected: {r}");
-                }
-                GateDecision::Permit(_) => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("unexpected Permit decision during post-execution phase");
-                }
-            }
-
-            // Route review decision before committing MMR root and completing journal entry.
-            let router = ReviewRouter::new(ReviewPolicy::default());
-            let review_decision = router.decide(&record, &tests);
-            tracing::info!(?review_decision, "review decision");
-
-            if review_decision == ReviewDecision::AutoReject {
-                journal.mark_failed(op_id)?;
-                anyhow::bail!("review router rejected execution result");
-            }
-
-            let mut mmr = arkhe_jules_wormgraph::Mmr::new();
-            mmr.append(wer.record_hash);
-            let response = serde_json::to_vec(&serde_json::json!({
-                "review_decision": review_decision,
-                "record": record,
-                "wer": wer,
-                "mmr_root": mmr.root(),
-            }))?;
-            journal.mark_completed(op_id, response.clone())?;
+            let api_key = std::env::var("JULES_API_KEY")?;
+            let client = build_jules_client(api_key, api_base_url.as_deref());
+            let response = execute_run(
+                repo,
+                branch,
+                prompt,
+                idempotency_key,
+                approval_signer,
+                approval_pubkey,
+                approval_signature,
+                worker_signing_key,
+                &journal_path,
+                &client,
+                auto_accept,
+                120,
+            )
+            .await?;
             println!("{}", String::from_utf8_lossy(&response));
+        }
+        Cmd::Reconcile {
+            journal_path,
+            worker_signing_key,
+            api_base_url,
+            auto_accept,
+        } => {
+            let api_key = std::env::var("JULES_API_KEY")?;
+            let client = build_jules_client(api_key, api_base_url.as_deref());
+            let outcomes = execute_reconcile(
+                &journal_path,
+                worker_signing_key.as_deref(),
+                &client,
+                auto_accept,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        }
+        Cmd::Promote {
+            operation_id,
+            approval_signer,
+            approval_pubkey,
+            approval_signature,
+            journal_path,
+        } => {
+            let promoted = execute_promote(
+                &operation_id,
+                &approval_signer,
+                &approval_pubkey,
+                &approval_signature,
+                &journal_path,
+            )?;
+            println!("{}", String::from_utf8_lossy(&promoted));
         }
         Cmd::Mmr { hashes } => {
             let mut m = arkhe_jules_wormgraph::Mmr::new();
@@ -393,6 +944,10 @@ mod tests {
     use arkhe_jules_journal::InMemoryJournal;
     use arkhe_jules_kernel::{approval_signing_payload, ContainmentRejection};
     use ed25519_dalek::Signer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn sample_intent(intent_type: WorkIntentType) -> WorkIntent {
         WorkIntent {
@@ -404,6 +959,29 @@ mod tests {
             request_identity: RequestIdentity(ContentHash::hash(b"req-1")),
             created_at: Timestamp::from_secs(1_700_000_000),
         }
+    }
+
+    fn unique_db_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "arkhe-jules-cli-{label}-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    fn sign_pre_dispatch(
+        approver: &SigningKey,
+        op_id: &ContentHash,
+        params_digest: &ContentHash,
+        policy_digest: &ContentHash,
+    ) -> (String, String) {
+        let approval_hash = approval_evidence_hash(op_id, params_digest, policy_digest);
+        let payload = approval_signing_payload(&approval_hash, op_id);
+        let sig = approver.sign(payload.as_bytes());
+        (
+            hex::encode(approver.verifying_key().to_bytes()),
+            hex::encode(sig.to_bytes()),
+        )
     }
 
     #[test]
@@ -478,6 +1056,12 @@ mod tests {
             other => panic!("expected Permit, got {other:?}"),
         };
 
+        // Second authorize_dispatch on the same operation MUST fail closed with JournalInFlight.
+        assert_eq!(
+            gate.authorize_dispatch(&intent),
+            GateDecision::Reject(ContainmentRejection::JournalInFlight)
+        );
+
         // Post-execution verification with signed WorkerExecutionRecord succeeds.
         let tests = vec![JulesTestResult {
             command: "cargo test".into(),
@@ -507,6 +1091,41 @@ mod tests {
     }
 
     #[test]
+    fn different_prompts_on_same_branch_produce_distinct_operation_ids_without_conflict() {
+        let intent_a = build_run_intent(
+            "owner/repo",
+            "main",
+            "fix memory leak",
+            None,
+            Timestamp::from_secs(1_700_000_000),
+        );
+        let intent_b = build_run_intent(
+            "owner/repo",
+            "main",
+            "add retry backoff",
+            None,
+            Timestamp::from_secs(1_700_000_001),
+        );
+        assert_ne!(intent_a.operation_id(), intent_b.operation_id());
+
+        let db_path = unique_db_path("distinct-prompts");
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        assert_eq!(
+            journal
+                .admit_operation(intent_a.operation_id(), intent_a.parameters_digest())
+                .unwrap(),
+            AdmissionResult::New
+        );
+        assert_eq!(
+            journal
+                .admit_operation(intent_b.operation_id(), intent_b.parameters_digest())
+                .unwrap(),
+            AdmissionResult::New
+        );
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
     fn cli_run_parses_default_and_custom_journal_path() {
         let default_cli = Cli::try_parse_from([
             "arkhe-jules",
@@ -519,7 +1138,7 @@ mod tests {
         .unwrap();
         match default_cli.cmd {
             Cmd::Run { journal_path, .. } => {
-                assert_eq!(journal_path, PathBuf::from(".arkhe-jules-journal.json"));
+                assert_eq!(journal_path, PathBuf::from(".arkhe-jules-journal.db"));
             }
             _ => panic!("expected Cmd::Run"),
         }
@@ -532,14 +1151,314 @@ mod tests {
             "--prompt",
             "fix bug",
             "--journal-path",
-            "/tmp/custom-journal.json",
+            "/tmp/custom-journal.db",
+            "--idempotency-key",
+            "job-42",
         ])
         .unwrap();
         match custom_cli.cmd {
-            Cmd::Run { journal_path, .. } => {
-                assert_eq!(journal_path, PathBuf::from("/tmp/custom-journal.json"));
+            Cmd::Run {
+                journal_path,
+                idempotency_key,
+                ..
+            } => {
+                assert_eq!(journal_path, PathBuf::from("/tmp/custom-journal.db"));
+                assert_eq!(idempotency_key.as_deref(), Some("job-42"));
             }
             _ => panic!("expected Cmd::Run"),
         }
+    }
+
+    async fn spawn_mock_jules_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                captured.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn e2e_interrupted_run_reconciles_to_awaiting_review_and_promotes_to_completed() {
+        let db_path = unique_db_path("e2e-reconcile-promote");
+        let approver = SigningKey::from_bytes(&[21u8; 32]);
+        let worker_seed = [22u8; 32];
+        let worker_seed_hex = hex::encode(worker_seed);
+
+        let repo = "owner/repo";
+        let branch = "main";
+        let prompt = "harden sqlite journal";
+        let intent = build_run_intent(
+            repo,
+            branch,
+            prompt,
+            None,
+            Timestamp::from_secs(1_700_000_000),
+        );
+        let op_id = intent.operation_id();
+        let policy_digest = ContentHash::hash(b"v1");
+        let (pubkey_hex, sig_hex) = sign_pre_dispatch(
+            &approver,
+            &op_id,
+            &intent.parameters_digest(),
+            &policy_digest,
+        );
+
+        let completed_session_json = serde_json::json!({
+            "name": "sessions/reconcile-1",
+            "state": "COMPLETED",
+            "url": "https://jules.example/sessions/reconcile-1",
+            "updateTime": "2026-01-01T00:00:00Z",
+            "outputs": [
+                {
+                    "changeSet": {
+                        "gitPatch": {
+                            "unidiffPatch": "diff --git a/src/lib.rs b/src/lib.rs\n+ok\n"
+                        }
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let activities_json = serde_json::json!({
+            "activities": [
+                {
+                    "name": "sessions/reconcile-1/activities/1",
+                    "artifacts": [
+                        {
+                            "bashOutput": {
+                                "command": "cargo test",
+                                "stdout": "test result: ok",
+                                "stderr": "",
+                                "exitCode": 0
+                            }
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        // Step 1: create_session succeeds, then wait_for_completion hits a 503 network drop.
+        let (base_url, server_handle) = spawn_mock_jules_server(vec![
+            (
+                "200 OK",
+                r#"{"name":"sessions/reconcile-1","state":"IN_PROGRESS","url":"https://jules.example/sessions/reconcile-1"}"#.to_string(),
+            ),
+            ("503 Service Unavailable", "{}".to_string()),
+            // Step 2: reconcile polls get_session -> COMPLETED, then get_activities.
+            ("200 OK", completed_session_json),
+            ("200 OK", activities_json),
+        ])
+        .await;
+
+        let client = JulesClient::with_base_url("test-key".into(), &base_url);
+        let run_err = execute_run(
+            repo.into(),
+            branch.into(),
+            prompt.into(),
+            None,
+            Some("operator-1".into()),
+            Some(pubkey_hex),
+            Some(sig_hex),
+            Some(worker_seed_hex.clone()),
+            &db_path,
+            &client,
+            false,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(run_err.to_string().contains("503") || run_err.to_string().contains("http"));
+
+        // Verify session.name and session.url survived in SQLite under ManualReconciliationRequired!
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        let entry = journal.get_entry(&op_id).unwrap().unwrap();
+        assert_eq!(
+            entry.status,
+            JournalEntryStatus::ManualReconciliationRequired
+        );
+        assert_eq!(entry.session_name.as_deref(), Some("sessions/reconcile-1"));
+        assert_eq!(
+            entry.session_url.as_deref(),
+            Some("https://jules.example/sessions/reconcile-1")
+        );
+        assert!(entry.lease_id.is_some());
+        drop(journal);
+
+        // Step 2: Run reconcile — should recover COMPLETED session into AwaitingReview.
+        let outcomes = execute_reconcile(&db_path, Some(&worker_seed_hex), &client, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            vec![ReconcileOutcome::AwaitingReview {
+                operation_id: op_id.to_hex(),
+                session_name: "sessions/reconcile-1".into(),
+            }]
+        );
+
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        assert_eq!(
+            journal.get_status(&op_id).unwrap(),
+            Some(JournalEntryStatus::AwaitingReview)
+        );
+        let cached: StoredExecutionOutput =
+            serde_json::from_slice(&journal.get_response(&op_id).unwrap().unwrap()).unwrap();
+        assert!(!cached.promoted);
+        drop(journal);
+
+        // Step 3: Promote with an INVALID signature must fail closed and keep AwaitingReview.
+        let bad_sig = hex::encode([0u8; 64]);
+        let reviewer = SigningKey::from_bytes(&[33u8; 32]);
+        let reviewer_pub_hex = hex::encode(reviewer.verifying_key().to_bytes());
+        assert!(execute_promote(
+            &op_id.to_hex(),
+            "reviewer-1",
+            &reviewer_pub_hex,
+            &bad_sig,
+            &db_path
+        )
+        .is_err());
+
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        assert_eq!(
+            journal.get_status(&op_id).unwrap(),
+            Some(JournalEntryStatus::AwaitingReview)
+        );
+        drop(journal);
+
+        // Step 4: Promote with VALID Ed25519 post-execution approval signature advances to Completed.
+        let promo_hash = promotion_approval_hash(&op_id, &cached.wer.record_hash, &policy_digest);
+        let promo_payload = approval_signing_payload(&promo_hash, &op_id);
+        let valid_sig_hex = hex::encode(reviewer.sign(promo_payload.as_bytes()).to_bytes());
+
+        let promoted_bytes = execute_promote(
+            &op_id.to_hex(),
+            "reviewer-1",
+            &reviewer_pub_hex,
+            &valid_sig_hex,
+            &db_path,
+        )
+        .unwrap();
+        let promoted: StoredExecutionOutput = serde_json::from_slice(&promoted_bytes).unwrap();
+        assert!(promoted.promoted);
+        assert_eq!(promoted.approved_by.as_deref(), Some("reviewer-1"));
+
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        assert_eq!(
+            journal.get_status(&op_id).unwrap(),
+            Some(JournalEntryStatus::Completed)
+        );
+
+        let captured = server_handle.await.unwrap();
+        assert_eq!(captured.len(), 4);
+        assert!(!captured[0].contains("AUTO_CREATE_PR"));
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_closed_when_ambiguous_create_session_has_no_session_name() {
+        let db_path = unique_db_path("ambiguous-no-session");
+        let approver = SigningKey::from_bytes(&[41u8; 32]);
+        let repo = "owner/repo";
+        let branch = "main";
+        let prompt = "timeout during create";
+        let intent = build_run_intent(
+            repo,
+            branch,
+            prompt,
+            None,
+            Timestamp::from_secs(1_700_000_000),
+        );
+        let op_id = intent.operation_id();
+        let policy_digest = ContentHash::hash(b"v1");
+        let (pubkey_hex, sig_hex) = sign_pre_dispatch(
+            &approver,
+            &op_id,
+            &intent.parameters_digest(),
+            &policy_digest,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let count_clone = request_count.clone();
+        let _server = tokio::spawn(async move {
+            while let Ok((_socket, _)) = listener.accept().await {
+                count_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let client = JulesClient::with_config(
+            "test-key".into(),
+            format!("http://{addr}"),
+            Duration::from_millis(200),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+
+        let _ = execute_run(
+            repo.into(),
+            branch.into(),
+            prompt.into(),
+            None,
+            Some("operator-1".into()),
+            Some(pubkey_hex),
+            Some(sig_hex),
+            None,
+            &db_path,
+            &client,
+            false,
+            1,
+        )
+        .await
+        .unwrap_err();
+
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        let entry = journal.get_entry(&op_id).unwrap().unwrap();
+        assert_eq!(
+            entry.status,
+            JournalEntryStatus::ManualReconciliationRequired
+        );
+        assert!(entry.session_name.is_none());
+        drop(journal);
+
+        // Reconcile must NOT re-dispatch blindly and must report RequiresOperatorResolution.
+        let before_count = request_count.load(Ordering::SeqCst);
+        let outcomes = execute_reconcile(&db_path, None, &client, false)
+            .await
+            .unwrap();
+        assert_eq!(request_count.load(Ordering::SeqCst), before_count);
+        assert!(matches!(
+            outcomes.as_slice(),
+            [ReconcileOutcome::RequiresOperatorResolution { operation_id, .. }]
+                if operation_id == &op_id.to_hex()
+        ));
+
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        assert_eq!(
+            journal.get_status(&op_id).unwrap(),
+            Some(JournalEntryStatus::ManualReconciliationRequired)
+        );
+        let _ = std::fs::remove_file(&db_path);
     }
 }
