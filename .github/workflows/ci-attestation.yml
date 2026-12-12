@@ -11,9 +11,14 @@ on:
       - "arkhe/crates/arkhe-core/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12"]
@@ -21,9 +26,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/arkhe-attestation
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: packages/arkhe-attestation/pyproject.toml
       - name: Install maturin and pytest
         run: pip install "maturin>=1.4,<2.0" pytest
       - name: Build and install PyO3 package

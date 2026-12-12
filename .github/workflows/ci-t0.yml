@@ -15,6 +15,10 @@ on:
       - ".github/workflows/ci-t0.yml"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify_t0:
     name: Verify Arkhe T0 Manifest and Signatures

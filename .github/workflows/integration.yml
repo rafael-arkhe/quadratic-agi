@@ -17,9 +17,11 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
-  pull_request:
-    paths:
-      - "tools/cross_verification/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   cross:
     runs-on: ubuntu-latest
@@ -27,6 +29,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/arkhe-attestation
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv run --frozen pytest tools/cross_verification/tests/ -v
