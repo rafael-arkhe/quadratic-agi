@@ -299,8 +299,8 @@ mod tests {
     #[test]
     fn routes_verified_afir_receipt_and_attaches_artifact() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router =
-            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
+        let mut router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
         let receipt = make_valid_afir_receipt(&router, &signer, "sess-afir", in_d, out_d);
@@ -347,8 +347,8 @@ mod tests {
     #[test]
     fn rejects_tampered_afir_receipt_without_mutating_chain() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router =
-            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
+        let mut router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
         let mut tampered = make_valid_afir_receipt(&router, &signer, "sess-1", in_d, out_d);
@@ -366,8 +366,8 @@ mod tests {
     #[test]
     fn rejects_afir_binding_mismatches_without_mutating_chain() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router =
-            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
+        let mut router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
 

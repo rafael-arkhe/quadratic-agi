@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Domínio normativo do invariante conforme `docs/ARCHITECTURE.md` e RFC-0003.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InvariantDomain {
@@ -38,7 +40,7 @@ pub struct InvariantMetadata {
 }
 
 /// Enum fechado contendo todos os 18 invariantes constitucionais `INV-ARKHE-01` a `INV-ARKHE-18`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ArkheInvariant {
     InvArkhe01,
     InvArkhe02,
@@ -372,6 +374,33 @@ mod tests {
             ArkheInvariant::InvArkhe13,
         ] {
             assert_eq!(inv.domain(), InvariantDomain::EpistemicEconomicSeparation);
+        }
+    }
+
+    #[test]
+    fn title_key_and_description_key_have_parity_across_all_18_invariants() {
+        for (idx, inv) in ArkheInvariant::ALL.iter().enumerate() {
+            let expected_id = format!("INV-ARKHE-{:02}", idx + 1);
+            let expected_title_key = format!("invariant.{expected_id}.title");
+            let expected_description_key = format!("invariant.{expected_id}.description");
+
+            assert_eq!(inv.title_key(), expected_title_key);
+            assert_eq!(inv.description_key(), expected_description_key);
+            assert_eq!(
+                inv.title_key().strip_suffix(".title"),
+                inv.description_key().strip_suffix(".description")
+            );
+            assert!(arkhe_l10n::contains_key(inv.title_key()));
+            assert!(arkhe_l10n::contains_key(inv.description_key()));
+
+            for locale in [arkhe_l10n::Locale::PtBr, arkhe_l10n::Locale::EnUs] {
+                let title = inv.localized_title(locale);
+                let desc = inv.localized_description(locale);
+                assert!(!title.is_empty());
+                assert!(!desc.is_empty());
+                assert_ne!(title, inv.title_key());
+                assert_ne!(desc, inv.description_key());
+            }
         }
     }
 }

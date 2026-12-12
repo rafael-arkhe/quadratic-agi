@@ -292,8 +292,6 @@ def generate_golden_vectors():
     for size in [1, 2, 3, 4, 5, 7, 8]:
         leaves = seq_leaves(size)
         target_index = min(2, size - 1)
-        if target_index < 0:
-            target_index = 0
 
         root = mmr_root(leaves)
         proof_hashes, proof_directions = mmr_inclusion_proof(leaves, target_index)

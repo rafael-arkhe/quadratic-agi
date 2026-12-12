@@ -1,5 +1,7 @@
-//! Executor obrigatório com capacidades vinculadas à ação autorizada.
+//! Executor obrigatório com tokens `AuthorizedAction` portadores de prova
+//! vinculados ao digest canônico da operação, checklist de invariantes e capacidade.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arkhe_wormgraph::{
@@ -9,32 +11,157 @@ use arkhe_wormgraph::{
 
 use crate::autonomy::Action;
 use crate::capabilities::{Capability, CapabilityNamespace};
+use crate::contracts::ContentHash;
+use crate::enforcement::applicable_invariants;
+use crate::registry::ArkheInvariant;
 
-/// Token de autorização emitido exclusivamente por [`crate::ArkheKernel::authorize`].
+/// Separador de domínio para vínculo criptográfico do token [`AuthorizedAction`].
+const DOMAIN_AUTH_TOKEN: &[u8] = b"AKG:AUTH-TOKEN:v1\0";
+
+/// Token de autorização portador de prova emitido exclusivamente por [`crate::ArkheKernel::authorize`].
 ///
 /// Os campos são selados com `pub(crate)` para impedir construção externa:
 ///
 /// ```compile_fail
-/// use arkhe_core::{Action, AuthorizedAction, CapabilityNamespace, Operation};
+/// use arkhe_core::{Action, AuthorizedAction, CapabilityNamespace, ContentHash, Operation};
+/// use std::collections::BTreeSet;
 ///
 /// let _forged = AuthorizedAction {
-///     action: Action::new(Operation::WriteFile),
+///     action: Action::new(Operation::Test),
 ///     capabilities: CapabilityNamespace::new(),
+///     operation_digest: ContentHash([0u8; 32]),
+///     verified_invariants: BTreeSet::new(),
+///     required_capability: None,
+///     proof_mac: ContentHash([0u8; 32]),
 /// };
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AuthorizedAction {
     pub(crate) action: Action,
     pub(crate) capabilities: CapabilityNamespace,
+    pub(crate) operation_digest: ContentHash,
+    pub(crate) verified_invariants: BTreeSet<ArkheInvariant>,
+    pub(crate) required_capability: Option<Capability>,
+    pub(crate) proof_mac: ContentHash,
 }
 
 impl AuthorizedAction {
+    pub(crate) fn mint(
+        action: Action,
+        capabilities: CapabilityNamespace,
+        operation_digest: ContentHash,
+        verified_invariants: BTreeSet<ArkheInvariant>,
+        required_capability: Option<Capability>,
+    ) -> Self {
+        let proof_mac = Self::compute_proof_mac(
+            &operation_digest,
+            &verified_invariants,
+            required_capability.as_ref(),
+        );
+        Self {
+            action,
+            capabilities,
+            operation_digest,
+            verified_invariants,
+            required_capability,
+            proof_mac,
+        }
+    }
+
+    pub(crate) fn compute_proof_mac(
+        operation_digest: &ContentHash,
+        verified_invariants: &BTreeSet<ArkheInvariant>,
+        required_capability: Option<&Capability>,
+    ) -> ContentHash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DOMAIN_AUTH_TOKEN);
+        hasher.update(&operation_digest.0);
+        hasher.update(&(verified_invariants.len() as u64).to_le_bytes());
+        for inv in verified_invariants {
+            let id = inv.id().as_bytes();
+            hasher.update(&(id.len() as u64).to_le_bytes());
+            hasher.update(id);
+        }
+        match required_capability {
+            Some(cap) => {
+                hasher.update(&[1u8]);
+                hasher.update(&(cap.0.len() as u64).to_le_bytes());
+                hasher.update(cap.0.as_bytes());
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+        ContentHash(*hasher.finalize().as_bytes())
+    }
+
     pub fn action(&self) -> &Action {
         &self.action
     }
 
     pub fn capabilities(&self) -> &CapabilityNamespace {
         &self.capabilities
+    }
+
+    pub fn operation_digest(&self) -> ContentHash {
+        self.operation_digest
+    }
+
+    pub fn verified_invariants(&self) -> &BTreeSet<ArkheInvariant> {
+        &self.verified_invariants
+    }
+
+    pub fn required_capability(&self) -> Option<&Capability> {
+        self.required_capability.as_ref()
+    }
+
+    /// Verifica integralmente o vínculo do token antes de aplicar efeitos:
+    /// 1. Digest canônico (`AKG-CBOR-v1` + `BLAKE3`) da operação corresponde a `operation_digest`.
+    /// 2. Todos os `applicable_invariants(&action.operation)` constam em `verified_invariants`.
+    /// 3. Se a operação declara `required_capability`, ela coincide exatamente com `required`.
+    /// 4. A capacidade `required` foi explicitamente concedida em `capabilities`.
+    /// 5. O `proof_mac` coincide com o cálculo determinístico sobre os campos do token.
+    pub fn verify_binding(&self, required: &Capability) -> Result<(), String> {
+        let recomputed_digest = self
+            .action
+            .canonical_digest()
+            .map_err(|e| format!("failed to canonicalize action digest: {e}"))?;
+        if recomputed_digest != self.operation_digest {
+            return Err("authorized action digest mismatch".into());
+        }
+
+        for inv in applicable_invariants(&self.action.operation) {
+            if !self.verified_invariants.contains(inv) {
+                return Err(format!(
+                    "authorized action missing verified invariant {}",
+                    inv.id()
+                ));
+            }
+        }
+
+        if let Some(ref op_cap) = self.required_capability {
+            if op_cap != required {
+                return Err(format!(
+                    "capability binding mismatch: token bound to {}, executor requested {}",
+                    op_cap.0, required.0
+                ));
+            }
+        }
+
+        if !self.capabilities.has(required) {
+            return Err(format!("capability {} not granted", required.0));
+        }
+
+        let expected_mac = Self::compute_proof_mac(
+            &self.operation_digest,
+            &self.verified_invariants,
+            self.required_capability.as_ref(),
+        );
+        if expected_mac != self.proof_mac {
+            return Err("authorized action proof binding invalid".into());
+        }
+
+        Ok(())
     }
 }
 
@@ -69,17 +196,17 @@ impl<E: Effect> Executor<E> {
         &self.evidential_client
     }
 
-    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` e regista
-    /// intenção + resultado no daemon evidencial isolado em modo fail-closed
-    /// (nenhum efeito é aplicado se o registo evidencial falhar).
+    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` portador de prova,
+    /// valida o vínculo criptográfico com a operação e a capacidade exigida, e registra
+    /// intenção + resultado no daemon evidencial isolado em modo fail-closed.
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
-        if !auth.capabilities.has(required) {
-            return Err(format!("capability {} not granted", required.0));
-        }
+        auth.verify_binding(required)?;
 
         let intent_payload = serde_json::to_vec(&serde_json::json!({
             "kind": "executor.intent",
-            "operation": format!("{:?}", auth.action.operation),
+            "operation": auth.action.operation.kind_name(),
+            "operation_digest": hex::encode(auth.operation_digest.0),
+            "verified_invariants": auth.verified_invariants.len(),
             "required_capability": required.0,
         }))
         .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
@@ -92,7 +219,8 @@ impl<E: Effect> Executor<E> {
 
         let completion_payload = serde_json::to_vec(&serde_json::json!({
             "kind": "executor.completed",
-            "operation": format!("{:?}", auth.action.operation),
+            "operation": auth.action.operation.kind_name(),
+            "operation_digest": hex::encode(auth.operation_digest.0),
             "ok": result.is_ok(),
         }))
         .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
@@ -122,32 +250,59 @@ mod tests {
         }
     }
 
+    fn mint_test_token(
+        caps: CapabilityNamespace,
+        required_cap: Option<Capability>,
+    ) -> AuthorizedAction {
+        let action = Action::new(Operation::Test);
+        let digest = action.canonical_digest().unwrap();
+        let invariants: BTreeSet<ArkheInvariant> = applicable_invariants(&action.operation)
+            .iter()
+            .copied()
+            .collect();
+        AuthorizedAction::mint(action, caps, digest, invariants, required_cap)
+    }
+
     #[test]
     fn executor_requires_capability() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: CapabilityNamespace::new(),
-        };
+        let auth = mint_test_token(CapabilityNamespace::new(), None);
         let required = Capability("write".into());
         assert!(executor.run(auth, &required).is_err());
     }
 
     #[test]
-    fn executor_runs_with_capability() {
+    fn executor_runs_with_valid_proof_token_and_capability() {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
         let executor = Executor::new(effect);
         let mut caps = CapabilityNamespace::new();
-        caps.grant(Capability("write".into()));
-        let auth = AuthorizedAction {
-            action: Action::new(Operation::WriteFile),
-            capabilities: caps,
+        caps.grant(Capability("test".into()));
+        let auth = mint_test_token(caps, Some(Capability("test".into())));
+        assert!(executor.run(auth, &Capability("test".into())).is_ok());
+    }
+
+    #[test]
+    fn executor_rejects_tampered_digest_or_mismatched_capability() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
         };
-        assert!(executor.run(auth, &Capability("write".into())).is_ok());
+        let executor = Executor::new(effect);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("test".into()));
+        caps.grant(Capability("other".into()));
+
+        let mut tampered = mint_test_token(caps.clone(), Some(Capability("test".into())));
+        tampered.operation_digest.0[0] ^= 0xFF;
+        assert!(executor.run(tampered, &Capability("test".into())).is_err());
+
+        let mismatched = mint_test_token(caps, Some(Capability("test".into())));
+        assert!(executor
+            .run(mismatched, &Capability("other".into()))
+            .is_err());
     }
 }

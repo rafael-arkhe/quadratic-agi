@@ -2,6 +2,7 @@
   "name": "arkhe-agi-p2p-monorepo",
   "version": "0.1.0",
   "private": true,
+  "packageManager": "pnpm@9.15.0",
   "description": "Arkhe AGI-P2P: Defense-in-depth verification stack for decentralized AI",
   "scripts": {
     "build": "turbo run build",

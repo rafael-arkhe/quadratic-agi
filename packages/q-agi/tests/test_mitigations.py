@@ -32,17 +32,19 @@ def test_pacts_not_adoptable_without_stark():
     assert "stark_verification_support" in critical
 
 
-def test_pacts_bip322_verified():
+def test_pacts_bip322_partial():
     m = make_pacts()
     a = next(a for a in m.assumptions if a.name == "bip322_signing")
-    assert a.status == "verified"
-
-
-def test_pacts_privacy_partial():
-    m = make_pacts()
-    a = next(a for a in m.assumptions if a.name == "privacy_preservation")
     assert a.status == "partial"
-    assert len(a.falsifiers) > 0
+
+
+def test_pacts_opentimestamps_and_privacy_conjecture():
+    m = make_pacts()
+    ots = next(a for a in m.assumptions if a.name == "opentimestamps_anchoring")
+    assert ots.status == "conjecture"
+    privacy = next(a for a in m.assumptions if a.name == "privacy_preservation")
+    assert privacy.status == "conjecture"
+    assert len(privacy.falsifiers) > 0
 
 
 # ---------------------------------------------------------------------
@@ -64,10 +66,10 @@ def test_hourglass_not_adoptable():
     assert "fee_market_emerges" in critical
 
 
-def test_hourglass_no_confiscation_verified():
+def test_hourglass_no_confiscation_conjecture():
     m = make_hourglass_v2()
     a = next(a for a in m.assumptions if a.name == "no_confiscation")
-    assert a.status == "verified"
+    assert a.status == "conjecture"
 
 
 def test_hourglass_p2pk_count_partial():
@@ -92,12 +94,15 @@ def test_quantum_agile_not_adoptable():
     assert m.adoptable is False
 
 
-def test_quantum_agile_pqc_families_verified():
+def test_quantum_agile_pqc_assumptions_conjecture():
     m = make_quantum_agile()
-    a = next(a for a in m.assumptions
-             if a.name == "multiple_pqc_families")
-    assert a.status == "verified"
-    assert a.value == 3
+    families = next(a for a in m.assumptions
+                    if a.name == "multiple_pqc_families")
+    assert families.status == "conjecture"
+    assert families.value == 3
+    overhead = next(a for a in m.assumptions
+                    if a.name == "signature_size_overhead")
+    assert overhead.status == "conjecture"
 
 
 # ---------------------------------------------------------------------
