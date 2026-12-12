@@ -436,21 +436,8 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
     use arkhe_wormgraph::FailClosedErrorClient;
     use std::sync::Arc;
 
-    struct AllowAll;
-    impl Verifier for AllowAll {
-        fn name(&self) -> &str {
-            "allow-all"
-        }
-        fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[ArkheInvariant::InvArkhe01]
-        }
-        fn verify(&self, _action: &Action) -> VerificationOutcome {
-            VerificationOutcome::Pass
-        }
-    }
-
     let mut gate = FailClosedGate::new();
-    gate.register(Box::new(AllowAll));
+    gate.register(Box::new(AlwaysAllowVerifier));
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("read".into()));
 
@@ -656,19 +643,6 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct AllowAll;
-    impl Verifier for AllowAll {
-        fn name(&self) -> &str {
-            "allow-all"
-        }
-        fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[ArkheInvariant::InvArkhe01]
-        }
-        fn verify(&self, _action: &Action) -> VerificationOutcome {
-            VerificationOutcome::Pass
-        }
-    }
-
     struct Noop;
     impl Effect for Noop {
         fn apply(&self, _: &Action) -> Result<(), String> {
@@ -693,7 +667,7 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     let client: Arc<dyn EvidentialLogClient> = Arc::new(handle.client());
 
     let mut gate = FailClosedGate::new();
-    gate.register(Box::new(AllowAll));
+    gate.register(Box::new(AlwaysAllowVerifier));
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("write".into()));
 
