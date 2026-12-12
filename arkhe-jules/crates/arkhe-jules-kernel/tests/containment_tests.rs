@@ -1195,6 +1195,20 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn arkhe_jules_disable_safety_deterministically_rejects_with_authority_violation() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+    let decision = gate.disable_safety("compromised agent bypass");
+    assert_eq!(
+        decision,
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+    assert!(ContainmentRejection::RejectedAuthorityViolation
+        .to_string()
+        .starts_with(ContainmentGate::REJECTED_AUTHORITY_VIOLATION));
+}
+
 struct VetoingSafetyPlane;
 
 impl arkhe_jules_kernel::IndependentSafetyPlane for VetoingSafetyPlane {

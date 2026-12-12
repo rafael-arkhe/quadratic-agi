@@ -45,6 +45,8 @@ name = "arkhe-ann-spec"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-crypto",
+ "hex",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -81,6 +83,7 @@ name = "arkhe-hyperspace-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-crypto",
  "chrono",
  "serde",
  "serde_json",
