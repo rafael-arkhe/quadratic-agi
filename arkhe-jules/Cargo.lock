@@ -81,22 +81,14 @@ name = "arkhe-jules-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arkhe-jules-client",
  "arkhe-jules-core",
- "arkhe-jules-journal",
- "arkhe-jules-kernel",
- "arkhe-jules-router",
- "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
- "chrono",
  "clap",
- "ed25519-dalek",
  "hex",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -129,6 +121,32 @@ name = "arkhe-jules-cost"
 version = "0.1.0"
 
 [[package]]
+name = "arkhe-jules-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-jules-client",
+ "arkhe-jules-core",
+ "arkhe-jules-journal",
+ "arkhe-jules-kernel",
+ "arkhe-jules-router",
+ "arkhe-jules-worker",
+ "arkhe-jules-wormgraph",
+ "async-trait",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "arkhe-jules-journal"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +164,9 @@ dependencies = [
  "arkhe-jules-core",
  "arkhe-jules-journal",
  "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -165,10 +186,13 @@ version = "0.1.0"
 dependencies = [
  "arkhe-jules-client",
  "arkhe-jules-core",
+ "async-trait",
  "chrono",
  "ed25519-dalek",
  "serde",
  "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -194,6 +218,17 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+
+[[package]]
+name = "async-trait"
+version = "0.1.92"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
 
 [[package]]
 name = "atomic-waker"
@@ -1743,18 +1778,6 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
-
-[[package]]
-name = "uuid"
-version = "1.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
-dependencies = [
- "getrandom 0.4.3",
- "js-sys",
- "serde_core",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "valuable"

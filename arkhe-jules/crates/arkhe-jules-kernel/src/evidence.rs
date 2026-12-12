@@ -1,5 +1,6 @@
 use arkhe_jules_core::{ContentHash, WorkerExecutionRecord};
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -54,16 +55,39 @@ pub fn approval_signing_payload(
     )
 }
 
+/// Explicit cryptographic signer role enforced by `TrustedKeyRegistry` and `ContainmentGate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SignerRole {
+    Approver,
+    Verifier,
+    Worker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedKeyEntry {
+    pub role: SignerRole,
+    pub verifying_key: VerifyingKey,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyVerificationError {
     MissingSignature,
-    UntrustedSigner { key_id: String },
-    InvalidSignature { key_id: String },
+    UntrustedSigner {
+        key_id: String,
+    },
+    UnauthorizedRole {
+        key_id: String,
+        expected: SignerRole,
+        actual: SignerRole,
+    },
+    InvalidSignature {
+        key_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeyRegistry {
-    keys: HashMap<String, VerifyingKey>,
+    keys: HashMap<String, TrustedKeyEntry>,
 }
 
 impl TrustedKeyRegistry {
@@ -73,29 +97,56 @@ impl TrustedKeyRegistry {
         }
     }
 
-    pub fn register(&mut self, key_id: impl Into<String>, verifying_key: VerifyingKey) {
-        self.keys.insert(key_id.into(), verifying_key);
+    pub fn register(
+        &mut self,
+        key_id: impl Into<String>,
+        role: SignerRole,
+        verifying_key: VerifyingKey,
+    ) {
+        self.keys.insert(
+            key_id.into(),
+            TrustedKeyEntry {
+                role,
+                verifying_key,
+            },
+        );
     }
 
-    pub fn get(&self, key_id: &str) -> Option<&VerifyingKey> {
+    pub fn get(&self, key_id: &str) -> Option<&TrustedKeyEntry> {
         self.keys.get(key_id)
+    }
+
+    pub fn verifying_key(&self, key_id: &str) -> Option<&VerifyingKey> {
+        self.keys.get(key_id).map(|entry| &entry.verifying_key)
+    }
+
+    pub fn role_of(&self, key_id: &str) -> Option<SignerRole> {
+        self.keys.get(key_id).map(|entry| entry.role)
     }
 
     pub fn verify_strict(
         &self,
         key_id: &str,
+        expected_role: SignerRole,
         message: &[u8],
         signature_bytes: &[u8],
     ) -> Result<(), KeyVerificationError> {
         if signature_bytes.is_empty() {
             return Err(KeyVerificationError::MissingSignature);
         }
-        let verifying_key =
-            self.keys
-                .get(key_id)
-                .ok_or_else(|| KeyVerificationError::UntrustedSigner {
-                    key_id: key_id.to_string(),
-                })?;
+        let entry = self
+            .keys
+            .get(key_id)
+            .ok_or_else(|| KeyVerificationError::UntrustedSigner {
+                key_id: key_id.to_string(),
+            })?;
+        if entry.role != expected_role {
+            return Err(KeyVerificationError::UnauthorizedRole {
+                key_id: key_id.to_string(),
+                expected: expected_role,
+                actual: entry.role,
+            });
+        }
         let sig_array: [u8; 64] =
             signature_bytes
                 .try_into()
@@ -103,7 +154,8 @@ impl TrustedKeyRegistry {
                     key_id: key_id.to_string(),
                 })?;
         let signature = Signature::from_bytes(&sig_array);
-        verifying_key
+        entry
+            .verifying_key
             .verify_strict(message, &signature)
             .map_err(|_| KeyVerificationError::InvalidSignature {
                 key_id: key_id.to_string(),

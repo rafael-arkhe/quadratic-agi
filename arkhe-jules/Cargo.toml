@@ -9,6 +9,7 @@ members = [
     "crates/arkhe-jules-router",
     "crates/arkhe-jules-cost",
     "crates/arkhe-jules-wormgraph",
+    "crates/arkhe-jules-daemon",
     "crates/arkhe-jules-cli",
 ]
 

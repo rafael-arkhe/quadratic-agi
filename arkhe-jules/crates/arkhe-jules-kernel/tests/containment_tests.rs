@@ -4,10 +4,12 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_journal::{FileJournal, InMemoryJournal};
 use arkhe_jules_kernel::{
-    approval_signing_payload, verification_signing_payload, Binding, ContainmentGate,
-    ContainmentRejection, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
-    GatePhase, InMemoryEvidenceStore, JournalLookup, JournalStatus, JournalStore, PolicyError,
-    PolicyEvaluator, RequiredEvidence, SignerAttestation, TrustedKeyRegistry,
+    approval_signing_payload, verification_signing_payload, verify_worker_record_offline, Binding,
+    ContainmentGate, ContainmentRejection, DispatchPermit, Evidence, EvidenceKindRequirement,
+    GateDecision, GatePhase, InMemoryEvidenceStore, JournalLookup, JournalStatus, JournalStore,
+    KeyVerificationError, OfflineAuditError, PolicyError, PolicyEvaluator, RequiredEvidence,
+    SignerAttestation, SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    TrustedKeyRegistry,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::Arc;
@@ -130,10 +132,26 @@ impl Fixture {
         let worker_key = SigningKey::from_bytes(&[4u8; 32]);
 
         let mut keys = TrustedKeyRegistry::new();
-        keys.register(APPROVER_1, approver1_key.verifying_key());
-        keys.register(APPROVER_2, approver2_key.verifying_key());
-        keys.register(VERIFIER_1, verifier_key.verifying_key());
-        keys.register(WORKER_MODULE, worker_key.verifying_key());
+        keys.register(
+            APPROVER_1,
+            SignerRole::Approver,
+            approver1_key.verifying_key(),
+        );
+        keys.register(
+            APPROVER_2,
+            SignerRole::Approver,
+            approver2_key.verifying_key(),
+        );
+        keys.register(
+            VERIFIER_1,
+            SignerRole::Verifier,
+            verifier_key.verifying_key(),
+        );
+        keys.register(
+            WORKER_MODULE,
+            SignerRole::Worker,
+            worker_key.verifying_key(),
+        );
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let approval_hash = approval_hash_for(&intent, &policy_digest);
@@ -675,8 +693,11 @@ fn rejects_worker_execution_record_tampering_and_signature_failures() {
 fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() {
     let mut fx = Fixture::new();
     let other_mod_key = SigningKey::from_bytes(&[42u8; 32]);
-    fx.keys
-        .register("other-module", other_mod_key.verifying_key());
+    fx.keys.register(
+        "other-module",
+        SignerRole::Worker,
+        other_mod_key.verifying_key(),
+    );
 
     let gate = fx.standard_gate();
     let permit = fx.issue_permit(&gate);
@@ -1233,5 +1254,244 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
     assert_eq!(
         gate.authorize_dispatch_with_safety_plane(&fx.intent, &veto),
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+}
+
+#[test]
+fn enforces_strict_signer_role_isolation_across_all_evidence_types() {
+    let fx = Fixture::new();
+    let op_id = fx.intent.operation_id();
+
+    // 1. Worker key cannot sign pre-dispatch Approval evidence.
+    let approval_gate = fx.standard_gate();
+    let approval_payload = approval_signing_payload(&fx.approval_hash, &op_id);
+    let worker_signed_approval = fx
+        .worker_key
+        .sign(approval_payload.as_bytes())
+        .to_bytes()
+        .to_vec();
+    fx.store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: fx.approval_hash,
+            operation_id: op_id,
+            approvals: vec![SignerAttestation {
+                key_id: WORKER_MODULE.into(),
+                signature: worker_signed_approval,
+            }],
+        },
+    );
+    assert_eq!(
+        approval_gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
+            key_id: WORKER_MODULE.into(),
+            expected: SignerRole::Approver,
+            actual: SignerRole::Worker,
+        })
+    );
+
+    // 2. Verifier key cannot sign pre-dispatch Approval evidence.
+    let verifier_signed_approval = fx
+        .verifier_key
+        .sign(approval_payload.as_bytes())
+        .to_bytes()
+        .to_vec();
+    fx.store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: fx.approval_hash,
+            operation_id: op_id,
+            approvals: vec![SignerAttestation {
+                key_id: VERIFIER_1.into(),
+                signature: verifier_signed_approval,
+            }],
+        },
+    );
+    assert_eq!(
+        approval_gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
+            key_id: VERIFIER_1.into(),
+            expected: SignerRole::Approver,
+            actual: SignerRole::Verifier,
+        })
+    );
+
+    // 3. Approver key cannot sign Verification evidence.
+    let verification_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Verification,
+                evidence_hash: Some(fx.verification_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    let verif_payload = verification_signing_payload(&fx.verification_hash, &op_id, true);
+    fx.store.insert(
+        fx.verification_hash,
+        Evidence::Verification {
+            record_hash: fx.verification_hash,
+            operation_id: op_id,
+            verified: true,
+            signer_key_id: APPROVER_1.into(),
+            signature: fx
+                .approver1_key
+                .sign(verif_payload.as_bytes())
+                .to_bytes()
+                .to_vec(),
+        },
+    );
+    assert_eq!(
+        verification_gate.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
+            key_id: APPROVER_1.into(),
+            expected: SignerRole::Verifier,
+            actual: SignerRole::Approver,
+        })
+    );
+
+    // 4. Approver key cannot sign WorkerExecutionRecord even if module_id matches the approver's key_id.
+    let approver_module_gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![APPROVER_1.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    let permit = fx.issue_permit(&approver_module_gate);
+    let mut forged_wer = WorkerExecutionRecord {
+        prev_hash: None,
+        module_id: APPROVER_1.into(),
+        module_version: "0.1.0".into(),
+        operation: CognitiveOperation::Decide,
+        inputs: vec![op_id],
+        output: ContentHash::hash(b"forged"),
+        self_check: SelfCheckResult::Pass,
+        completed_at: Timestamp::from_secs(1_700_000_020),
+        signature: None,
+        record_hash: ContentHash::ZERO,
+    }
+    .finalized()
+    .unwrap();
+    forged_wer.signature = Some(
+        fx.approver1_key
+            .sign(forged_wer.record_hash.as_bytes())
+            .to_bytes()
+            .to_vec(),
+    );
+    fx.store.insert(
+        forged_wer.record_hash,
+        Evidence::WorkerExecution(forged_wer.clone()),
+    );
+    assert_eq!(
+        approver_module_gate.verify_execution(&fx.intent, &permit, Some(&forged_wer)),
+        GateDecision::Reject(ContainmentRejection::UnauthorizedSignerRole {
+            key_id: APPROVER_1.into(),
+            expected: SignerRole::Worker,
+            actual: SignerRole::Approver,
+        })
+    );
+}
+
+#[test]
+fn signed_trust_root_manifest_builds_role_registry_and_verifies_offline_audit() {
+    let fx = Fixture::new();
+    let root_signing_key = SigningKey::from_bytes(&[77u8; 32]);
+    let root_verifying_key = root_signing_key.verifying_key();
+
+    let manifest = TrustRootManifest::sign(
+        1,
+        Timestamp::from_secs(1_700_000_000),
+        vec![
+            TrustRootKeyEntry {
+                key_id: APPROVER_1.into(),
+                role: SignerRole::Approver,
+                verifying_key_hex: hex::encode(fx.approver1_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: WORKER_MODULE.into(),
+                role: SignerRole::Worker,
+                verifying_key_hex: hex::encode(fx.worker_key.verifying_key().as_bytes()),
+                kms_key_version: Some("projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1".into()),
+            },
+        ],
+        &root_signing_key,
+    )
+    .unwrap();
+
+    let (registry, trust_root_digest) = manifest
+        .verify_and_build_registry(&root_verifying_key)
+        .unwrap();
+    assert_eq!(registry.role_of(APPROVER_1), Some(SignerRole::Approver));
+    assert_eq!(registry.role_of(WORKER_MODULE), Some(SignerRole::Worker));
+
+    // Offline audit succeeds for valid worker record.
+    let wer = fx.make_signed_wer();
+    verify_worker_record_offline(
+        &wer,
+        &manifest,
+        &root_verifying_key,
+        &trust_root_digest,
+        Some(
+            "projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1",
+        ),
+    )
+    .unwrap();
+
+    // Tampering with manifest fails closed.
+    let mut tampered = manifest.clone();
+    tampered.version = 2;
+    assert_eq!(
+        tampered
+            .verify_and_build_registry(&root_verifying_key)
+            .unwrap_err(),
+        TrustRootError::InvalidManifestSignature
+    );
+
+    // Wrong KMS key version fails offline audit.
+    assert!(matches!(
+        verify_worker_record_offline(
+            &wer,
+            &manifest,
+            &root_verifying_key,
+            &trust_root_digest,
+            Some("projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/999"),
+        ),
+        Err(OfflineAuditError::KmsKeyVersionMismatch { .. })
+    ));
+
+    // Direct registry role check rejects wrong role.
+    assert_eq!(
+        registry.verify_strict(
+            APPROVER_1,
+            SignerRole::Worker,
+            wer.record_hash.as_bytes(),
+            wer.signature.as_deref().unwrap(),
+        ),
+        Err(KeyVerificationError::UnauthorizedRole {
+            key_id: APPROVER_1.into(),
+            expected: SignerRole::Worker,
+            actual: SignerRole::Approver,
+        })
     );
 }

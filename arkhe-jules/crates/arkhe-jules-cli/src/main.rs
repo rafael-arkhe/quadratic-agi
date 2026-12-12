@@ -1,26 +1,18 @@
-use anyhow::Result;
-use arkhe_jules_client::{session::Session, JulesClient};
+use anyhow::{Context, Result};
 use arkhe_jules_core::{
-    CognitiveOperation, ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
+    ApprovalSubmission, DaemonRequest, DaemonResponse, RunSessionRequest, RunSessionResult,
+    DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
-use arkhe_jules_journal::{AdmissionResult, FileJournal};
-use arkhe_jules_kernel::{
-    Binding, ContainmentGate, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
-    GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
-    SignerAttestation, TrustedKeyRegistry,
-};
-use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
-use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord, JULES_MODULE_ID};
 use clap::{Parser, Subcommand};
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 
 #[derive(Parser)]
 #[command(
     name = "arkhe-jules",
     version,
-    about = "Arkhe kernel applied to Jules sessions"
+    about = "Cliente fino para o serviço privilegiado arkhe-jules-daemon"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Executa uma sessão Jules e produz um JulesWorkerRecord (completo end-to-end).
+    /// Envia uma solicitação de sessão Jules ao arkhe-jules-daemon via socket Unix autenticado.
     Run {
         #[arg(long)]
         repo: String,
@@ -37,95 +29,21 @@ enum Cmd {
         branch: String,
         #[arg(long)]
         prompt: String,
-        /// Trusted approval signer identifier for pre-dispatch authorization.
+        /// Identificador do signatário de aprovação registrado no trust root do daemon.
         #[arg(long)]
         approval_signer: Option<String>,
-        /// Hex-encoded 32-byte Ed25519 verifying key for the approval signer.
-        #[arg(long)]
-        approval_pubkey: Option<String>,
-        /// Hex-encoded 64-byte Ed25519 signature over the canonical approval payload.
+        /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de aprovação.
         #[arg(long)]
         approval_signature: Option<String>,
-        /// Optional hex-encoded 32-byte Ed25519 signing seed for the local worker key.
+        /// Caminho do socket Unix restrito do arkhe-jules-daemon.
         #[arg(long)]
-        worker_signing_key: Option<String>,
-        /// Path to the durable local operation journal file.
-        #[arg(long, default_value = ".arkhe-jules-journal.json")]
-        journal_path: PathBuf,
+        socket: Option<PathBuf>,
     },
     /// Mostra o perfil MMR de uma sequência de hashes.
     Mmr {
         #[arg(long, value_delimiter = ',')]
         hashes: Vec<String>,
     },
-}
-
-/// Deterministic approval evidence hash derived solely from the intent and policy digest.
-pub fn approval_evidence_hash(
-    operation_id: &ContentHash,
-    parameters_digest: &ContentHash,
-    policy_digest: &ContentHash,
-) -> ContentHash {
-    ContentHash::domain(
-        "ARKHE/JULES/APPROVAL/v1",
-        &[
-            operation_id.as_bytes(),
-            parameters_digest.as_bytes(),
-            policy_digest.as_bytes(),
-        ],
-    )
-}
-
-pub struct JulesPolicy {
-    pub policy_digest: ContentHash,
-}
-
-impl JulesPolicy {
-    pub fn new(policy_digest: ContentHash) -> Self {
-        Self { policy_digest }
-    }
-}
-
-impl PolicyEvaluator for JulesPolicy {
-    fn policy_digest(&self) -> ContentHash {
-        self.policy_digest
-    }
-
-    fn required_evidence(
-        &self,
-        intent: &WorkIntent,
-        policy_digest: &ContentHash,
-        phase: GatePhase,
-    ) -> Result<Vec<RequiredEvidence>, PolicyError> {
-        if policy_digest != &self.policy_digest {
-            return Err(PolicyError::DigestMismatch);
-        }
-
-        match intent.intent_type {
-            WorkIntentType::RunJulesSession => match phase {
-                GatePhase::PreDispatch => {
-                    let approval_hash = approval_evidence_hash(
-                        &intent.operation_id(),
-                        &intent.parameters_digest(),
-                        policy_digest,
-                    );
-                    Ok(vec![RequiredEvidence {
-                        evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
-                        evidence_hash: Some(approval_hash),
-                    }])
-                }
-                GatePhase::PostExecution => Ok(vec![RequiredEvidence {
-                    evidence_kind: EvidenceKindRequirement::WorkerExecution {
-                        allowed_modules: vec![JULES_MODULE_ID.to_string()],
-                        allowed_operations: vec![CognitiveOperation::Decide],
-                        binding: Binding::OperationId,
-                    },
-                    evidence_hash: None,
-                }]),
-            },
-            _ => Err(PolicyError::UnmappedIntent),
-        }
-    }
 }
 
 fn decode_fixed_hex<const N: usize>(input: &str, label: &str) -> Result<[u8; N]> {
@@ -138,33 +56,81 @@ fn decode_fixed_hex<const N: usize>(input: &str, label: &str) -> Result<[u8; N]>
     Ok(arr)
 }
 
-fn load_or_generate_worker_key(hex_seed: Option<&str>) -> Result<SigningKey> {
-    let env_seed = std::env::var("ARKHE_WORKER_SIGNING_KEY").ok();
-    if let Some(seed_hex) = hex_seed.or(env_seed.as_deref()) {
-        let seed = decode_fixed_hex::<32>(seed_hex, "worker_signing_key")?;
-        return Ok(SigningKey::from_bytes(&seed));
-    }
-    let mut entropy = [0u8; 32];
-    entropy[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    entropy[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    let seed = ContentHash::hash(&entropy).0;
-    Ok(SigningKey::from_bytes(&seed))
+fn build_run_request(
+    repo: String,
+    branch: String,
+    prompt: String,
+    approval_signer: Option<String>,
+    approval_signature: Option<String>,
+) -> Result<DaemonRequest> {
+    let approvals = match (approval_signer, approval_signature) {
+        (Some(key_id), Some(signature_hex)) => {
+            // Validate 64-byte hex format locally before sending to daemon.
+            let _ = decode_fixed_hex::<64>(&signature_hex, "approval_signature")?;
+            vec![ApprovalSubmission {
+                key_id,
+                signature_hex,
+            }]
+        }
+        (None, None) => vec![],
+        _ => {
+            anyhow::bail!(
+                "--approval-signer e --approval-signature devem ser informados em conjunto"
+            );
+        }
+    };
+
+    Ok(DaemonRequest::RunSession(RunSessionRequest {
+        repo,
+        branch,
+        prompt,
+        approvals,
+    }))
 }
 
-/// Dispatch boundary requiring a sealed `DispatchPermit` before invoking `JulesClient::create_session`.
-async fn dispatch_permitted_session(
-    client: &JulesClient,
-    permit: &DispatchPermit,
-    prompt: &str,
-    repo: &str,
-    branch: &str,
-) -> Result<Session> {
-    tracing::info!(
-        operation_id = %permit.operation_id(),
-        policy_digest = %permit.policy_digest(),
-        "dispatching permitted Jules session"
-    );
-    Ok(client.create_session(prompt, repo, branch).await?)
+async fn send_daemon_request(
+    socket_path: &Path,
+    request: &DaemonRequest,
+) -> Result<RunSessionResult> {
+    let payload = serde_json::to_vec(request)?;
+    if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {
+        anyhow::bail!(
+            "tamanho da requisição IPC ({} bytes) excede o limite de {} bytes",
+            payload.len(),
+            MAX_IPC_FRAME_BYTES
+        );
+    }
+
+    let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
+        format!(
+            "falha ao conectar ao arkhe-jules-daemon em {}",
+            socket_path.display()
+        )
+    })?;
+
+    let req_len = u32::try_from(payload.len())?;
+    stream.write_all(&req_len.to_be_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+
+    let mut resp_len_buf = [0u8; 4];
+    stream.read_exact(&mut resp_len_buf).await?;
+    let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
+    if resp_len == 0 || resp_len > MAX_IPC_FRAME_BYTES {
+        anyhow::bail!(
+            "tamanho da resposta IPC ({resp_len} bytes) fora do limite permitido ({MAX_IPC_FRAME_BYTES} bytes)"
+        );
+    }
+
+    let mut resp_buf = vec![0u8; resp_len];
+    stream.read_exact(&mut resp_buf).await?;
+    let response: DaemonResponse = serde_json::from_slice(&resp_buf)?;
+    match response {
+        DaemonResponse::Ok(result) => Ok(*result),
+        DaemonResponse::Error { code, message } => {
+            anyhow::bail!("arkhe-jules-daemon rejeitou a solicitação [{code}]: {message}");
+        }
+    }
 }
 
 #[tokio::main]
@@ -180,199 +146,16 @@ async fn main() -> Result<()> {
             branch,
             prompt,
             approval_signer,
-            approval_pubkey,
             approval_signature,
-            worker_signing_key,
-            journal_path,
+            socket,
         } => {
-            let parameters_bytes = serde_json::to_vec(&serde_json::json!({
-                "repo": repo,
-                "branch": branch,
-                "prompt": prompt,
-            }))?;
-
-            let intent = WorkIntent {
-                requested_by: Did("did:arkhe:user".into()),
-                intent_type: WorkIntentType::RunJulesSession,
-                target: ContentHash::hash(repo.as_bytes()),
-                parameters: parameters_bytes,
-                context: vec![],
-                request_identity: RequestIdentity(ContentHash::hash(
-                    format!("{}:{}", repo, branch).as_bytes(),
-                )),
-                created_at: Timestamp::now(),
-            };
-
-            let op_id = intent.operation_id();
-            let params_digest = intent.parameters_digest();
-            let policy_digest = ContentHash::hash(b"v1");
-
-            let journal = Arc::new(FileJournal::open(&journal_path)?);
-            match journal.admit_operation(op_id, params_digest)? {
-                AdmissionResult::New => {}
-                AdmissionResult::AlreadyCompleted { response, .. } => {
-                    println!("{}", String::from_utf8_lossy(&response));
-                    return Ok(());
-                }
-                AdmissionResult::InFlight { .. } => {
-                    anyhow::bail!("operation {op_id} is already in flight");
-                }
-                AdmissionResult::PriorFailure { .. } => {
-                    anyhow::bail!("operation {op_id} previously failed");
-                }
-                AdmissionResult::ManualReconciliationRequired { .. } => {
-                    anyhow::bail!("operation {op_id} requires manual reconciliation");
-                }
-                AdmissionResult::Conflict { .. } => {
-                    anyhow::bail!("operation journal conflict for {op_id}");
-                }
-            }
-
-            let worker_key = load_or_generate_worker_key(worker_signing_key.as_deref())?;
-            let mut keys = TrustedKeyRegistry::new();
-            keys.register(JULES_MODULE_ID, worker_key.verifying_key());
-
-            let store = Arc::new(InMemoryEvidenceStore::new());
-
-            if let (Some(signer), Some(pubkey_hex), Some(sig_hex)) =
-                (approval_signer, approval_pubkey, approval_signature)
-            {
-                let pubkey_bytes = decode_fixed_hex::<32>(&pubkey_hex, "approval_pubkey")?;
-                let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
-                    .map_err(|e| anyhow::anyhow!("invalid approval_pubkey: {e}"))?;
-                let sig_bytes = decode_fixed_hex::<64>(&sig_hex, "approval_signature")?.to_vec();
-                keys.register(signer.clone(), verifying_key);
-
-                let approval_hash = approval_evidence_hash(&op_id, &params_digest, &policy_digest);
-                store.insert(
-                    approval_hash,
-                    Evidence::Approval {
-                        record_hash: approval_hash,
-                        operation_id: op_id,
-                        approvals: vec![SignerAttestation {
-                            key_id: signer,
-                            signature: sig_bytes,
-                        }],
-                    },
-                );
-            }
-
-            let gate = ContainmentGate {
-                policy_digest,
-                policy: Box::new(JulesPolicy::new(policy_digest)),
-                evidence: store.clone(),
-                journal: journal.clone(),
-                keys,
-            };
-
-            // Phase 1: Pre-dispatch authorization MUST succeed before any remote API call.
-            let permit = match gate.authorize_dispatch(&intent) {
-                GateDecision::Permit(permit) => permit,
-                GateDecision::Reject(r) => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("pre-dispatch gate rejected: {r}");
-                }
-                GateDecision::Allow { .. } => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("unexpected Allow decision during pre-dispatch phase");
-                }
-            };
-
-            let api_key = match std::env::var("JULES_API_KEY") {
-                Ok(key) => key,
-                Err(err) => {
-                    journal.mark_failed(op_id)?;
-                    return Err(err.into());
-                }
-            };
-            let client = JulesClient::new(api_key);
-
-            let session =
-                match dispatch_permitted_session(&client, &permit, &prompt, &repo, &branch).await {
-                    Ok(session) => session,
-                    Err(err) => {
-                        journal.mark_failed(op_id)?;
-                        return Err(err);
-                    }
-                };
-            tracing::info!(session = %session.name, "sessão criada");
-            let remote_result = async {
-                let completed = client.wait_for_completion(&session.name, 120).await?;
-                let (diff, diff_source) = client.extract_diff(&completed, &session.name).await?;
-                let activities = client.get_activities(&session.name).await?;
-                Ok::<_, anyhow::Error>((completed, diff, diff_source, activities))
-            }
-            .await;
-
-            let (completed, diff, diff_source, activities) = match remote_result {
-                Ok(res) => res,
-                Err(err) => {
-                    journal.mark_manual_reconciliation(op_id)?;
-                    return Err(err);
-                }
-            };
-            let tests: Vec<JulesTestResult> = JulesClient::extract_test_results(&activities)
-                .into_iter()
-                .map(Into::into)
-                .collect();
-
-            tracing::info!(diff_source = diff_source, "diff extracted");
-
-            let completed_at = completed
-                .update_time
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt: chrono::DateTime<chrono::FixedOffset>| {
-                    Timestamp::from_secs(dt.timestamp())
-                })
-                .unwrap_or_else(Timestamp::now);
-
-            let record = JulesWorkerRecord::from_session(
-                session.name.clone(),
-                &serde_json::json!({"plan": "from-activity"}),
-                &diff,
-                &tests,
-                "google-cloud-soc2-iso27001",
-                completed_at,
-                op_id,
-            )?;
-
-            let wer = record.as_worker_execution_record(op_id, &tests, &worker_key)?;
-            store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
-
-            // Phase 2: Post-execution verification against the sealed DispatchPermit.
-            match gate.verify_execution(&intent, &permit, Some(&wer)) {
-                GateDecision::Allow { .. } => {}
-                GateDecision::Reject(r) => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("post-execution gate rejected: {r}");
-                }
-                GateDecision::Permit(_) => {
-                    journal.mark_failed(op_id)?;
-                    anyhow::bail!("unexpected Permit decision during post-execution phase");
-                }
-            }
-
-            // Route review decision before committing MMR root and completing journal entry.
-            let router = ReviewRouter::new(ReviewPolicy::default());
-            let review_decision = router.decide(&record, &tests);
-            tracing::info!(?review_decision, "review decision");
-
-            if review_decision == ReviewDecision::AutoReject {
-                journal.mark_failed(op_id)?;
-                anyhow::bail!("review router rejected execution result");
-            }
-
-            let mut mmr = arkhe_jules_wormgraph::Mmr::new();
-            mmr.append(wer.record_hash);
-            let response = serde_json::to_vec(&serde_json::json!({
-                "review_decision": review_decision,
-                "record": record,
-                "wer": wer,
-                "mmr_root": mmr.root(),
-            }))?;
-            journal.mark_completed(op_id, response.clone())?;
-            println!("{}", String::from_utf8_lossy(&response));
+            let socket_path = socket
+                .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
+            let request =
+                build_run_request(repo, branch, prompt, approval_signer, approval_signature)?;
+            let result = send_daemon_request(&socket_path, &request).await?;
+            println!("{}", serde_json::to_string(&result)?);
         }
         Cmd::Mmr { hashes } => {
             let mut m = arkhe_jules_wormgraph::Mmr::new();
@@ -389,156 +172,113 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_jules_journal::InMemoryJournal;
-    use arkhe_jules_kernel::{approval_signing_payload, ContainmentRejection};
-    use ed25519_dalek::Signer;
 
-    fn sample_intent(intent_type: WorkIntentType) -> WorkIntent {
-        WorkIntent {
-            requested_by: Did("did:arkhe:user".into()),
-            intent_type,
-            target: ContentHash::hash(b"owner/repo"),
-            parameters: b"{\"prompt\":\"fix\"}".to_vec(),
-            context: vec![],
-            request_identity: RequestIdentity(ContentHash::hash(b"req-1")),
-            created_at: Timestamp::from_secs(1_700_000_000),
+    #[test]
+    fn cli_rejects_removed_approval_pubkey_and_worker_signing_key_flags() {
+        let with_pubkey = Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix bug",
+            "--approval-pubkey",
+            "00".repeat(32).as_str(),
+        ]);
+        assert!(
+            with_pubkey.is_err(),
+            "--approval-pubkey must be removed from CLI"
+        );
+
+        let with_worker_key = Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix bug",
+            "--worker-signing-key",
+            "11".repeat(32).as_str(),
+        ]);
+        assert!(
+            with_worker_key.is_err(),
+            "--worker-signing-key must be removed from CLI"
+        );
+    }
+
+    #[test]
+    fn cli_run_parses_thin_client_arguments_and_socket_path() {
+        let sig_hex = "ab".repeat(64);
+        let parsed = Cli::try_parse_from([
+            "arkhe-jules",
+            "run",
+            "--repo",
+            "owner/repo",
+            "--branch",
+            "develop",
+            "--prompt",
+            "fix bug",
+            "--approval-signer",
+            "approver-1",
+            "--approval-signature",
+            &sig_hex,
+            "--socket",
+            "/tmp/test-daemon.sock",
+        ])
+        .unwrap();
+
+        match parsed.cmd {
+            Cmd::Run {
+                repo,
+                branch,
+                prompt,
+                approval_signer,
+                approval_signature,
+                socket,
+            } => {
+                assert_eq!(repo, "owner/repo");
+                assert_eq!(branch, "develop");
+                assert_eq!(prompt, "fix bug");
+                assert_eq!(approval_signer.as_deref(), Some("approver-1"));
+                assert_eq!(approval_signature.as_deref(), Some(sig_hex.as_str()));
+                assert_eq!(socket, Some(PathBuf::from("/tmp/test-daemon.sock")));
+            }
+            _ => panic!("expected Cmd::Run"),
         }
     }
 
     #[test]
-    fn jules_policy_rejects_mismatched_digest_and_unmapped_intent() {
-        let digest = ContentHash::hash(b"v1");
-        let policy = JulesPolicy::new(digest);
-        let intent = sample_intent(WorkIntentType::RunJulesSession);
+    fn build_run_request_validates_paired_approval_arguments() {
+        let err = build_run_request(
+            "owner/repo".into(),
+            "main".into(),
+            "fix".into(),
+            Some("approver-1".into()),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--approval-signer"));
 
-        assert!(matches!(
-            policy.required_evidence(&intent, &ContentHash::hash(b"v2"), GatePhase::PreDispatch),
-            Err(PolicyError::DigestMismatch)
-        ));
-
-        let unmapped = sample_intent(WorkIntentType::RegisterAgent);
-        assert!(matches!(
-            policy.required_evidence(&unmapped, &digest, GatePhase::PreDispatch),
-            Err(PolicyError::UnmappedIntent)
-        ));
-    }
-
-    #[test]
-    fn cli_pre_dispatch_fails_without_approval_and_allows_with_signed_approval() {
-        let policy_digest = ContentHash::hash(b"v1");
-        let intent = sample_intent(WorkIntentType::RunJulesSession);
-        let op_id = intent.operation_id();
-        let params_digest = intent.parameters_digest();
-
-        let journal = Arc::new(InMemoryJournal::new());
-        journal.admit_operation(op_id, params_digest).unwrap();
-
-        let approver = SigningKey::from_bytes(&[7u8; 32]);
-        let worker_key = SigningKey::from_bytes(&[9u8; 32]);
-        let mut keys = TrustedKeyRegistry::new();
-        keys.register("operator-1", approver.verifying_key());
-        keys.register(JULES_MODULE_ID, worker_key.verifying_key());
-
-        let store = Arc::new(InMemoryEvidenceStore::new());
-        let gate = ContainmentGate {
-            policy_digest,
-            policy: Box::new(JulesPolicy::new(policy_digest)),
-            evidence: store.clone(),
-            journal: journal.clone(),
-            keys,
-        };
-
-        // Without pre-dispatch approval, gate rejects before any remote session creation.
-        let approval_hash = approval_evidence_hash(&op_id, &params_digest, &policy_digest);
-        assert_eq!(
-            gate.authorize_dispatch(&intent),
-            GateDecision::Reject(ContainmentRejection::MissingEvidence {
-                hash: approval_hash
-            })
-        );
-
-        // With signed pre-dispatch approval, gate issues a sealed DispatchPermit.
-        let sig_payload = approval_signing_payload(&approval_hash, &op_id);
-        let sig = approver.sign(sig_payload.as_bytes());
-        store.insert(
-            approval_hash,
-            Evidence::Approval {
-                record_hash: approval_hash,
-                operation_id: op_id,
-                approvals: vec![SignerAttestation {
-                    key_id: "operator-1".into(),
-                    signature: sig.to_bytes().to_vec(),
-                }],
-            },
-        );
-
-        let permit = match gate.authorize_dispatch(&intent) {
-            GateDecision::Permit(p) => p,
-            other => panic!("expected Permit, got {other:?}"),
-        };
-
-        // Post-execution verification with signed WorkerExecutionRecord succeeds.
-        let tests = vec![JulesTestResult {
-            command: "cargo test".into(),
-            stdout: "ok".into(),
-            stderr: String::new(),
-            exit_code: 0,
-        }];
-        let record = JulesWorkerRecord::from_session(
-            "sessions/abc".into(),
-            &serde_json::json!({"plan": "ok"}),
-            "diff --git a/lib.rs b/lib.rs",
-            &tests,
-            "attest",
-            Timestamp::from_secs(1_700_000_001),
-            op_id,
+        let sig_hex = "cd".repeat(64);
+        let req = build_run_request(
+            "owner/repo".into(),
+            "main".into(),
+            "fix".into(),
+            Some("approver-1".into()),
+            Some(sig_hex.clone()),
         )
         .unwrap();
-        let wer = record
-            .as_worker_execution_record(op_id, &tests, &worker_key)
-            .unwrap();
-        store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
-
-        assert!(matches!(
-            gate.verify_execution(&intent, &permit, Some(&wer)),
-            GateDecision::Allow { .. }
-        ));
-    }
-
-    #[test]
-    fn cli_run_parses_default_and_custom_journal_path() {
-        let default_cli = Cli::try_parse_from([
-            "arkhe-jules",
-            "run",
-            "--repo",
-            "owner/repo",
-            "--prompt",
-            "fix bug",
-        ])
-        .unwrap();
-        match default_cli.cmd {
-            Cmd::Run { journal_path, .. } => {
-                assert_eq!(journal_path, PathBuf::from(".arkhe-jules-journal.json"));
-            }
-            _ => panic!("expected Cmd::Run"),
-        }
-
-        let custom_cli = Cli::try_parse_from([
-            "arkhe-jules",
-            "run",
-            "--repo",
-            "owner/repo",
-            "--prompt",
-            "fix bug",
-            "--journal-path",
-            "/tmp/custom-journal.json",
-        ])
-        .unwrap();
-        match custom_cli.cmd {
-            Cmd::Run { journal_path, .. } => {
-                assert_eq!(journal_path, PathBuf::from("/tmp/custom-journal.json"));
-            }
-            _ => panic!("expected Cmd::Run"),
-        }
+        assert_eq!(
+            req,
+            DaemonRequest::RunSession(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt: "fix".into(),
+                approvals: vec![ApprovalSubmission {
+                    key_id: "approver-1".into(),
+                    signature_hex: sig_hex,
+                }],
+            })
+        );
     }
 }
