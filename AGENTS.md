@@ -20,3 +20,16 @@ python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**`)
+
+Todas as referências externas `uses:` em `.github/workflows/**` devem estar fixadas em SHAs de commit de 40 caracteres hexadecimais, sem pipes remotos não verificados (`curl | sh`) nem `git clone` não fixado em etapas shell.
+
+Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute na raiz do repositório:
+
+```bash
+python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
+zizmor --offline .github/workflows
+```
