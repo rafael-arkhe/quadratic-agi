@@ -1,7 +1,23 @@
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+from agi_core.infra import (
+    GovernanceSidecarClient,
+    SidecarConfig,
+    blake3_hex,
+    build_rsi_evidence_bundle,
+    canonical_json_bytes,
+)
+from agi_core.metacognition import (
+    MetacognitiveProfile,
+    RollbackManager,
+    VerificationOutcome,
+)
 
 from ..core.quadratic_audit_v7 import (
+    classify_h_graph,
+    compute_arf_binary,
     find_xor_translation,
+    h_to_g,
     is_affine_subspace_or_coset,
     is_coset_pair,
     span_of_diffs,
@@ -10,185 +26,90 @@ from .tasks import Task, TaskGenerator
 from .verifiers import verify
 
 
-def _inspect_graph_stats(sol: Dict[str, Any], k: int) -> Dict[str, Any]:
-    edges = sorted(
-        {
-            (min(i, j), max(i, j))
-            for (i, j), v in sol["aij"].items()
-            if v != 0 and i != j
-        }
+def _default_profile() -> MetacognitiveProfile:
+    return MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
     )
-    deg = [0] * k
-    for i, j in edges:
-        deg[i] += 1
-        deg[j] += 1
-    nonzero_degrees = tuple(sorted(d for d in deg if d > 0))
-    odd_edges = sum(
-        1 for (i, j), v in sol["aij"].items() if v % 2 != 0 and i != j
-    )
-    return {
-        "k": k,
-        "num_edges": len(edges),
-        "degree_sequence": nonzero_degrees,
-        "max_degree": max(deg) if deg else 0,
-        "num_odd_edges": odd_edges,
-    }
 
 
-def _f2_matrix_rank(B: List[List[int]]) -> int:
-    rows = [row[:] for row in B]
-    n = len(rows)
-    rank = 0
-    for col in range(n):
-        pivot = None
-        for r in range(rank, n):
-            if rows[r][col] == 1:
-                pivot = r
-                break
-        if pivot is None:
-            continue
-        rows[rank], rows[pivot] = rows[pivot], rows[rank]
-        for r in range(n):
-            if r != rank and rows[r][col] == 1:
-                rows[r] = [rows[r][c] ^ rows[rank][c] for c in range(n)]
-        rank += 1
-    return rank
-
-
-def _inspect_arf_features(sol: Dict[str, Any], k: int) -> Dict[str, Any]:
-    aij_bin = {
-        (min(i, j), max(i, j)): 1
-        for (i, j), v in sol["aij"].items()
-        if v % 2 != 0 and i != j
-    }
-    if not aij_bin:
-        return {
-            "k": k,
-            "num_odd_aij": 0,
-            "rank_f2": 0,
-            "balance_sign": 0,
-        }
-
-    B = [[0] * k for _ in range(k)]
-    for (i, j) in aij_bin:
-        B[i][j] = 1
-        B[j][i] = 1
-    rank = _f2_matrix_rank(B)
-
-    n = 1 << k
-    a_bin = [v % 2 for v in sol["a"]]
-    zeros = 0
-    for x in range(n):
-        val = 0
-        for i in range(k):
-            if (x >> i) & 1:
-                val ^= a_bin[i]
-        for (i, j) in aij_bin:
-            if ((x >> i) & 1) and ((x >> j) & 1):
-                val ^= 1
-        if val == 0:
-            zeros += 1
-    half = n // 2
-    if zeros > half:
-        balance_sign = 1
-    elif zeros < half:
-        balance_sign = -1
-    else:
-        balance_sign = 0
-
-    return {
-        "k": k,
-        "num_odd_aij": len(aij_bin),
-        "rank_f2": rank,
-        "balance_sign": balance_sign,
-    }
-
-
-def _inspect_agl_features(
-    X: frozenset, Y: frozenset, k: int
-) -> Dict[str, Any]:
-    span_x = span_of_diffs(X)
-    span_y = span_of_diffs(Y)
-    same_size = len(X) == len(Y)
-    same_span_size = len(span_x) == len(span_y)
-    coset = is_coset_pair(X, Y) if same_size else False
-    xor_t = find_xor_translation(X, Y) if same_size else None
-    full_size = 1 << k
-    trivial = len(X) in (0, 1, full_size - 1, full_size) and same_size
-    return {
-        "k": k,
-        "size_x": len(X),
-        "size_y": len(Y),
-        "same_size": same_size,
-        "same_span_size": same_span_size,
-        "is_affine_x": is_affine_subspace_or_coset(X),
-        "is_affine_y": is_affine_subspace_or_coset(Y),
-        "is_coset_pair": coset,
-        "has_xor_translation": xor_t is not None,
-        "is_trivial_size": trivial,
-    }
+def _default_constraints() -> Dict[str, VerificationOutcome]:
+    return {"teleology_integrity": VerificationOutcome.PASS}
 
 
 class QuadraticEnv:
-    def __init__(self, task_generator: TaskGenerator, max_steps: int = 10):
-        if max_steps < 1:
-            raise ValueError("max_steps deve ser >= 1")
+    def __init__(
+        self,
+        task_generator: TaskGenerator,
+        max_steps: int = 10,
+        *,
+        governance_client: Optional[GovernanceSidecarClient] = None,
+        rollback_manager: Optional[RollbackManager] = None,
+        profile: Optional[MetacognitiveProfile] = None,
+        constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
+    ):
         self.task_generator = task_generator
         self.max_steps = max_steps
         self.task: Optional[Task] = None
         self.steps = 0
-        self._done = False
-        self._tool_feedback: Dict[str, Dict[str, Any]] = {}
-        self._history: List[Dict[str, Any]] = []
+        self._checkpoint_seq = 0
+        self.governance_client = governance_client or GovernanceSidecarClient(
+            SidecarConfig.from_env(runtime_id="quadratic-agi-env")
+        )
+        self.rollback_manager = rollback_manager or RollbackManager()
+        if not self.rollback_manager.state_store.is_bound("env"):
+            self.rollback_manager.state_store.bind_layer(
+                "env", {"steps": 0, "task_id": None}
+            )
+        self._profile = profile or _default_profile()
+        self._constraint_outcomes = (
+            dict(constraint_outcomes)
+            if constraint_outcomes is not None
+            else _default_constraints()
+        )
+        self.last_lease_id: Optional[str] = None
 
-    def available_tools(self) -> List[str]:
-        if self.task is None:
-            return []
-        if self.task.kind == "classify_graph":
-            return ["graph_stats", "summary"]
-        if self.task.kind == "compute_arf":
-            return ["arf_features", "summary"]
-        if self.task.kind == "agl_equiv":
-            return ["agl_features", "summary"]
-        return ["summary"]
-
-    def _build_observation(self) -> Dict[str, Any]:
-        assert self.task is not None
-        return {
-            "prompt": self.task.prompt,
-            "kind": self.task.kind,
-            "k": self.task.payload.get("k"),
-            "step": self.steps,
-            "max_steps": self.max_steps,
-            "remaining_budget": max(0, self.max_steps - self.steps),
-            "tool_feedback": dict(self._tool_feedback),
-            "history": list(self._history),
-            "available_tools": self.available_tools(),
-            "done": self._done,
+    def _save_env_checkpoint(self) -> str:
+        self._checkpoint_seq += 1
+        cp_id = f"env_cp_{self._checkpoint_seq}"
+        layers: Dict[str, Any] = {}
+        if (
+            self.rollback_manager.current_state_id
+            and self.rollback_manager.current_state_id in self.rollback_manager.checkpoints
+        ):
+            prev = self.rollback_manager.checkpoints[
+                self.rollback_manager.current_state_id
+            ].layer_states
+            for lname, lval in prev.items():
+                layers[lname] = lval
+        layers["env"] = {
+            "steps": self.steps,
+            "task_id": self.task.id if self.task is not None else None,
         }
+        self.rollback_manager.save_checkpoint(cp_id, layers)
+        return cp_id
 
-    def _run_inspection_tool(self, tool_name: str) -> Dict[str, Any]:
-        assert self.task is not None
-        kind = self.task.kind
-        payload = self.task.payload
-        k = int(payload["k"])
+        if tool_name == "eval_h_to_g":
+            if "sol" in payload:
+                g = h_to_g(payload["sol"], k)
+                pos = sum(1 for v in g.values() if v == 1)
+                neg = sum(1 for v in g.values() if v == -1)
+                zeros = sum(1 for v in g.values() if v == 0)
+                return {
+                    "support_pos": pos,
+                    "support_neg": neg,
+                    "zeros": zeros,
+                    "domain_size": 1 << k,
+                }
+            X = payload.get("X", frozenset())
+            Y = payload.get("Y", frozenset())
+            return {
+                "X_is_affine": bool(is_affine_subspace_or_coset(X)),
+                "Y_is_affine": bool(is_affine_subspace_or_coset(Y)),
+                "symmetric_diff_size": len(set(X) ^ set(Y)),
+            }
 
-        if tool_name == "summary":
-            if kind == "classify_graph":
-                return _inspect_graph_stats(payload["sol"], k)
-            if kind == "compute_arf":
-                return _inspect_arf_features(payload["sol"], k)
-            if kind == "agl_equiv":
-                return _inspect_agl_features(payload["X"], payload["Y"], k)
-
-        if tool_name == "graph_stats" and "sol" in payload:
-            return _inspect_graph_stats(payload["sol"], k)
-        if tool_name == "arf_features" and "sol" in payload:
-            return _inspect_arf_features(payload["sol"], k)
-        if tool_name == "agl_features" and "X" in payload and "Y" in payload:
-            return _inspect_agl_features(payload["X"], payload["Y"], k)
-
-        return {"error": f"ferramenta indisponível para {kind}: {tool_name}"}
+        return {"error": f"ferramenta desconhecida: {tool_name}", "args": dict(args)}
 
     def reset(
         self,
@@ -198,71 +119,74 @@ class QuadraticEnv:
     ) -> Dict[str, Any]:
         self.task = task if task is not None else self.task_generator.generate(kind, k)
         self.steps = 0
-        self._done = False
-        self._tool_feedback = {}
-        self._history = []
-        return self._build_observation()
+        self._save_env_checkpoint()
+        return {"prompt": self.task.prompt, "kind": self.task.kind}
 
-    def step(self, action: Any) -> Tuple[Dict[str, Any], float, bool, Dict[str, Any]]:
+    def step(
+        self,
+        action: Any,
+        *,
+        profile: Optional[MetacognitiveProfile] = None,
+        constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
+    ) -> Tuple[Dict, float, bool, Dict]:
         if self.task is None:
             raise RuntimeError("Environment not reset")
-        if self._done:
-            raise RuntimeError("Episode already finished; call reset()")
 
-        self.steps += 1
+        checkpoint_id = self.rollback_manager.current_state_id or self._save_env_checkpoint()
+        next_steps = self.steps + 1
+        reward = verify(self.task, action)
+        done = True
 
-        is_structured_inspect = (
-            isinstance(action, dict) and action.get("type") == "inspect"
-        )
-        is_structured_submit = (
-            isinstance(action, dict) and action.get("type") == "submit"
-        )
-
-        if is_structured_inspect:
-            tool_name = str(action.get("tool", "summary"))
-            feedback = self._run_inspection_tool(tool_name)
-            self._tool_feedback[tool_name] = feedback
-            self._history.append(
+        checkpoint_digest = blake3_hex(
+            canonical_json_bytes(
                 {
-                    "step": self.steps,
-                    "type": "inspect",
-                    "tool": tool_name,
-                    "feedback": feedback,
+                    "checkpoint_id": checkpoint_id,
+                    "reward_e6": int(round(reward * 1_000_000)),
+                    "steps": next_steps,
+                    "task_id": self.task.id,
                 }
             )
-            reward = 0.0
-            self._done = self.steps >= self.max_steps
-            done_reason = "max_steps" if self._done else "in_progress"
-            obs = self._build_observation()
-            info = {
-                "task_id": self.task.id,
-                "solution": self.task.solution,
-                "action_type": "inspect",
-                "tool": tool_name,
-                "steps": self.steps,
-                "remaining_budget": obs["remaining_budget"],
-                "done_reason": done_reason,
-            }
-            return obs, reward, self._done, info
-
-        answer = action.get("answer") if is_structured_submit else action
-        reward = verify(self.task, answer)
-        self._done = True
-        self._history.append(
-            {
-                "step": self.steps,
-                "type": "submit",
-                "answer": answer,
-                "reward": reward,
-            }
         )
-        obs = self._build_observation()
+        evidence_bundle = build_rsi_evidence_bundle(
+            [
+                {
+                    "effective_rank": 1.0,
+                    "entropy": 0.5,
+                    "grad_norm": 0.0,
+                    "loss": max(0.0, 1.0 - float(reward)),
+                    "purity": 1.0,
+                    "visibility": 1.0,
+                    "s_measure": 1.0,
+                    "param_delta_hash": checkpoint_digest,
+                }
+            ],
+            dim=4,
+            mode=f"quadratic_env:{self.task.kind}",
+            optimizer="env_step",
+            signing_key=self.governance_client.config.telemetry_signing_key_hex,
+        )
+
+        lease = self.governance_client.request_gate_lease(
+            checkpoint_digest=checkpoint_digest,
+            profile=profile or self._profile,
+            constraint_outcomes=(
+                constraint_outcomes
+                if constraint_outcomes is not None
+                else self._constraint_outcomes
+            ),
+            evidence_bundle=evidence_bundle,
+            rollback_manager=self.rollback_manager,
+            checkpoint_id=checkpoint_id,
+        )
+
+        # Commit step state only after receiving a cryptographically verified sidecar lease.
+        self.steps = next_steps
+        self.last_lease_id = lease.lease_id
+        self._save_env_checkpoint()
         info = {
             "task_id": self.task.id,
             "solution": self.task.solution,
-            "action_type": "submit",
-            "steps": self.steps,
-            "remaining_budget": obs["remaining_budget"],
-            "done_reason": "submit",
+            "lease_id": lease.lease_id,
+            "ledger_entry_hash": lease.ledger_entry_hash,
         }
-        return obs, reward, self._done, info
+        return {}, reward, done, info

@@ -25,16 +25,24 @@ class Task:
 
 
 class TaskGenerator:
+    """Gerador híbrido de tarefas algébricas.
+
+    - Para ``k <= 4``, usa cache de enumeração CP-SAT completa.
+    - Para ``k >= 5``, usa amostragem CP-SAT limitada sob demanda, mantendo a
+      exigência de ``HAS_BOOLCRYPT`` para tarefas ``agl_equiv``.
+    """
+
     def __init__(
         self,
         seed: int = 0,
-        k5_timeout: int = 5,
-        k5_max_solutions: int = 200,
+        bounded_timeout: int = 10,
+        bounded_batch_size: int = 64,
     ):
         self.rng = random.Random(seed)
-        self.k5_timeout = k5_timeout
-        self.k5_max_solutions = k5_max_solutions
+        self.bounded_timeout = bounded_timeout
+        self.bounded_batch_size = bounded_batch_size
         self._sol_cache: Dict[int, List[dict]] = {}
+        self._bounded_pool: Dict[int, List[dict]] = {}
 
     def _get_solutions(
         self,
@@ -45,39 +53,34 @@ class TaskGenerator:
     ) -> List[dict]:
         if k <= 0:
             raise ValueError(f"Dimensão inválida k={k}; esperado k >= 1")
-        if k >= 5:
-            if not HAS_BOOLCRYPT:
-                raise ValueError(
-                    f"Amostragem CP-SAT em TaskGenerator para k={k} requer "
-                    "boolcrypt ativo para busca limitada explícita."
-                )
+        if k <= 4:
             if k not in self._sol_cache:
-                bounded_timeout = self.k5_timeout if timeout is None else timeout
-                bounded_max = (
-                    self.k5_max_solutions if max_solutions is None else max_solutions
-                )
-                sols, _ = enumerate_quadratic_h(
-                    k,
-                    timeout=bounded_timeout,
-                    max_solutions=bounded_max,
-                    verbose=False,
-                )
-                if not sols:
+                sols, timed_out = enumerate_quadratic_h(k, verbose=False)
+                if timed_out or not sols:
                     raise RuntimeError(
-                        f"Busca CP-SAT limitada não retornou soluções para k={k} "
-                        f"(timeout={bounded_timeout}s, max_solutions={bounded_max})"
+                        f"Falha ao enumerar soluções CP-SAT completas para k={k}"
                     )
                 self._sol_cache[k] = sols
             return self._sol_cache[k]
 
-        if k not in self._sol_cache:
-            sols, timed_out = enumerate_quadratic_h(k, verbose=False)
-            if timed_out or not sols:
+        return self._sample_bounded_pool(k)
+
+    def _sample_bounded_pool(self, k: int) -> List[dict]:
+        pool = self._bounded_pool.get(k)
+        if not pool:
+            sols, _ = enumerate_quadratic_h(
+                k,
+                timeout=self.bounded_timeout,
+                max_solutions=self.bounded_batch_size,
+                verbose=False,
+            )
+            if not sols:
                 raise RuntimeError(
-                    f"Falha ao enumerar soluções CP-SAT completas para k={k}"
+                    f"Falha na amostragem CP-SAT limitada sob demanda para k={k}"
                 )
-            self._sol_cache[k] = sols
-        return self._sol_cache[k]
+            self._bounded_pool[k] = sols
+            pool = sols
+        return pool
 
     def _sample_sol(
         self,

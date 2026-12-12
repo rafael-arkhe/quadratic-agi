@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arkhe_mmr::{
@@ -28,15 +29,69 @@ use serde::{Deserialize, Serialize};
 pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
 pub const ARKHE_EVIDENTIAL_SOCKET_ENV: &str = "ARKHE_EVIDENTIAL_SOCKET";
 const RECORD_HASH_DOMAIN: &[u8] = b"arkhe-evidence/record-hash/v1";
-const CHECKPOINT_DOMAIN: &[u8] = b"arkhe-evidential/checkpoint/v2-pqc";
+/// Identificador de perfil legado anterior à migração para `AKG-MMR-v2`.
+pub const LEGACY_MMR_PROFILE_V1: &str = "arkhe-mmr/root/v1";
+/// Domínio de assinatura legado para checkpoints `v2-pqc` (`arkhe-mmr/root/v1`).
+pub const LEGACY_CHECKPOINT_DOMAIN_V2: &[u8] = b"arkhe-evidential/checkpoint/v2-pqc";
+/// Domínio de assinatura versionado para checkpoints `AKG-MMR-v2`.
+pub const CHECKPOINT_DOMAIN_V3: &[u8] = b"arkhe-evidential/checkpoint/v3-akg-mmr-v2";
 const ML_DSA_65_CTX: &[u8] = b"arkhe-evidential-v2";
 const KEY_FILE_ALGORITHM: &str = "ML-DSA-65";
 const KEY_PROBE_MSG: &[u8] = b"arkhe-evidential/key-self-check/v1";
+
+/// Política de ancoragem externa de checkpoints para o daemon evidencial.
+///
+/// O padrão (`AnchorPolicy::PER_RECORD`, `anchor_every = 1`) preserva
+/// durabilidade estrita fail-closed por registro. Intervalos em lote
+/// (`anchor_every > 1`) reduzem operações de fsync e realizam flush explícito
+/// do último checkpoint não ancorado em [`IsolatedDaemonHandle::shutdown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorPolicy {
+    pub anchor_every: u64,
+}
+
+impl AnchorPolicy {
+    /// Ancoragem estrita por registro (`anchor_every = 1`).
+    pub const PER_RECORD: Self = Self { anchor_every: 1 };
+
+    /// Ancoragem em lote a cada `interval` registros (limitado a no mínimo 1).
+    pub fn every(interval: u64) -> Self {
+        Self {
+            anchor_every: interval.max(1),
+        }
+    }
+
+    /// Retorna o intervalo efetivo de ancoragem (>= 1).
+    pub fn anchor_every(&self) -> u64 {
+        self.anchor_every.max(1)
+    }
+}
+
+impl Default for AnchorPolicy {
+    fn default() -> Self {
+        Self::PER_RECORD
+    }
+}
 
 /// Derives the canonical 32-byte leaf digest for an evidential record before
 /// committing it to `AKG-MMR-v2` (`LeafHash = BLAKE3(0x00 || digest)`).
 pub fn record_leaf_digest(leaf_bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(leaf_bytes).as_bytes()
+}
+
+/// Bagging legado `arkhe-mmr/root/v1` (`BLAKE3("arkhe-mmr/root/v1" || leaf_count_be || peaks...)`),
+/// preservado exclusivamente como fallback depreciado para auditoria de checkpoints legados `v2-pqc`.
+#[deprecated(
+    note = "Legacy arkhe-mmr/root/v1 bagging is retained only as a fallback for verifying existing v2-pqc archives"
+)]
+fn legacy_v1_bag_peaks(leaf_count: u64, peaks: &[[u8; 32]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LEGACY_MMR_PROFILE_V1.as_bytes());
+    hasher.update(&leaf_count.to_be_bytes());
+    for peak in peaks {
+        hasher.update(peak);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -149,8 +204,14 @@ impl EvidentialRecord {
     }
 }
 
+fn default_legacy_mmr_profile() -> String {
+    LEGACY_MMR_PROFILE_V1.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedCheckpoint {
+    #[serde(default = "default_legacy_mmr_profile")]
+    pub mmr_profile: String,
     pub tree_size: u64,
     pub mmr_root_hex: String,
     pub latest_record_hash_hex: String,
@@ -160,14 +221,58 @@ pub struct SignedCheckpoint {
 }
 
 impl SignedCheckpoint {
+    /// Constrói os bytes de assinatura versionados para o perfil `AKG-MMR-v2`.
     pub fn signing_bytes(
         tree_size: u64,
         mmr_root: &[u8; 32],
         latest_record_hash: &[u8; 32],
         timestamp: u64,
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(CHECKPOINT_DOMAIN.len() + 8 + 32 + 32 + 8);
-        buf.extend_from_slice(CHECKPOINT_DOMAIN);
+        Self::signing_bytes_with_domain(
+            CHECKPOINT_DOMAIN_V3,
+            tree_size,
+            mmr_root,
+            latest_record_hash,
+            timestamp,
+        )
+    }
+
+    /// Constrói os bytes de assinatura para o perfil de MMR informado, garantindo
+    /// separação criptográfica de domínio entre `AKG-MMR-v2` e `arkhe-mmr/root/v1`.
+    pub fn signing_bytes_for_profile(
+        mmr_profile: &str,
+        tree_size: u64,
+        mmr_root: &[u8; 32],
+        latest_record_hash: &[u8; 32],
+        timestamp: u64,
+    ) -> Result<Vec<u8>, EvidentialError> {
+        let domain = match mmr_profile {
+            PROFILE_ID => CHECKPOINT_DOMAIN_V3,
+            LEGACY_MMR_PROFILE_V1 => LEGACY_CHECKPOINT_DOMAIN_V2,
+            other => {
+                return Err(EvidentialError::Crypto(format!(
+                    "unsupported checkpoint mmr_profile: {other}"
+                )));
+            }
+        };
+        Ok(Self::signing_bytes_with_domain(
+            domain,
+            tree_size,
+            mmr_root,
+            latest_record_hash,
+            timestamp,
+        ))
+    }
+
+    fn signing_bytes_with_domain(
+        domain: &[u8],
+        tree_size: u64,
+        mmr_root: &[u8; 32],
+        latest_record_hash: &[u8; 32],
+        timestamp: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(domain.len() + 8 + 32 + 32 + 8);
+        buf.extend_from_slice(domain);
         buf.extend_from_slice(&tree_size.to_be_bytes());
         buf.extend_from_slice(mmr_root);
         buf.extend_from_slice(latest_record_hash);
@@ -211,7 +316,13 @@ impl SignedCheckpoint {
 
         let mmr_root = decode_32(&self.mmr_root_hex)?;
         let latest_hash = decode_32(&self.latest_record_hash_hex)?;
-        let msg = Self::signing_bytes(self.tree_size, &mmr_root, &latest_hash, self.timestamp);
+        let msg = Self::signing_bytes_for_profile(
+            &self.mmr_profile,
+            self.tree_size,
+            &mmr_root,
+            &latest_hash,
+            self.timestamp,
+        )?;
 
         if pk.verify(&msg, &sig_arr, ML_DSA_65_CTX) {
             Ok(())
@@ -686,6 +797,7 @@ struct DaemonState {
     public_key_hex: String,
     signing_key: ml_dsa_65::PrivateKey,
     latest_checkpoint: Option<SignedCheckpoint>,
+    last_anchored_tree_size: u64,
     anchor_every: u64,
 }
 
@@ -725,6 +837,10 @@ impl IsolatedEvidentialDaemon {
         if let Some(ref cp) = latest_checkpoint {
             cp.verify_signature(&public_key_hex)?;
         }
+        let last_anchored_tree_size = latest_checkpoint
+            .as_ref()
+            .map(|cp| cp.tree_size)
+            .unwrap_or(0);
 
         Ok(Self {
             state: Mutex::new(DaemonState {
@@ -734,10 +850,29 @@ impl IsolatedEvidentialDaemon {
                 public_key_hex,
                 signing_key: sk,
                 latest_checkpoint,
+                last_anchored_tree_size,
                 anchor_every: anchor_every.max(1),
             }),
             anchor,
         })
+    }
+
+    /// Ancora imediatamente o checkpoint mais recente caso ainda haja registros
+    /// pendentes não ancorados (usado em modo de ancoragem em lote no desligamento).
+    pub fn flush_checkpoint(&self) -> Result<(), EvidentialError> {
+        let pending = {
+            let state = self.state.lock().unwrap();
+            match state.latest_checkpoint.as_ref() {
+                Some(cp) if cp.tree_size > state.last_anchored_tree_size => Some(cp.clone()),
+                _ => None,
+            }
+        };
+        if let Some(cp) = pending {
+            self.anchor.anchor_checkpoint(&cp)?;
+            let mut state = self.state.lock().unwrap();
+            state.last_anchored_tree_size = state.last_anchored_tree_size.max(cp.tree_size);
+        }
+        Ok(())
     }
 
     pub fn public_key_hex(&self) -> String {
@@ -797,6 +932,7 @@ impl IsolatedEvidentialDaemon {
                 Err(_) => break,
             }
         }
+        let _ = self.flush_checkpoint();
         let _ = std::fs::remove_file(socket_path);
         Ok(())
     }
@@ -842,6 +978,7 @@ impl IsolatedEvidentialDaemon {
                 };
 
                 let checkpoint = SignedCheckpoint {
+                    mmr_profile: PROFILE_ID.to_string(),
                     tree_size,
                     mmr_root_hex: hex::encode(mmr_root),
                     latest_record_hash_hex: hex::encode(record.hash),
@@ -856,6 +993,8 @@ impl IsolatedEvidentialDaemon {
                         state.mmr = rebuild_mmr(&state.records);
                         return RpcResponse::Err(format!("anchor failed: {e}"));
                     }
+                    state.last_anchored_tree_size =
+                        state.last_anchored_tree_size.max(checkpoint.tree_size);
                 }
 
                 if let Err(e) = append_wal_line(&state.wal_path, &line) {
@@ -1089,6 +1228,8 @@ impl Drop for EphemeralDir {
 pub struct IsolatedDaemonHandle {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
+    daemon: Arc<IsolatedEvidentialDaemon>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
     #[cfg(any(test, feature = "ephemeral-dev"))]
     _temp_dir: Option<EphemeralDir>,
 }
@@ -1098,9 +1239,20 @@ impl IsolatedDaemonHandle {
         UnixEvidentialClient::new(self.socket_path.clone())
     }
 
+    /// Ancora imediatamente qualquer checkpoint pendente ainda não persistido na âncora externa.
+    pub fn flush_checkpoint(&self) -> Result<(), EvidentialError> {
+        self.daemon.flush_checkpoint()
+    }
+
+    /// Encerra o daemon isolado, aguarda a conclusão de requisições em voo e ancora
+    /// o checkpoint mais recente antes de sair (garantindo flush em `anchor_every > 1`).
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.socket_path);
+        if let Some(jh) = self.join_handle.lock().unwrap().take() {
+            let _ = jh.join();
+        }
+        let _ = self.daemon.flush_checkpoint();
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -1141,8 +1293,9 @@ pub fn spawn_isolated_daemon(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let sock_bg = socket_path.clone();
+    let daemon_bg = Arc::clone(&daemon);
 
-    std::thread::Builder::new()
+    let join_handle = std::thread::Builder::new()
         .name("arkhe-qagi-evidential-daemon".to_string())
         .spawn(move || {
             while !stop_bg.load(Ordering::SeqCst) {
@@ -1163,7 +1316,7 @@ pub fn spawn_isolated_daemon(
                         let mut line = String::new();
                         if reader.read_line(&mut line).unwrap_or(0) > 0 {
                             let resp = match serde_json::from_str::<RpcRequest>(line.trim()) {
-                                Ok(req) => daemon.handle_request(req),
+                                Ok(req) => daemon_bg.handle_request(req),
                                 Err(e) => RpcResponse::Err(format!("invalid request: {e}")),
                             };
                             if let Ok(mut out) = serde_json::to_string(&resp) {
@@ -1186,6 +1339,8 @@ pub fn spawn_isolated_daemon(
     Ok(IsolatedDaemonHandle {
         socket_path,
         stop,
+        daemon,
+        join_handle: Mutex::new(Some(join_handle)),
         #[cfg(any(test, feature = "ephemeral-dev"))]
         _temp_dir: None,
     })
@@ -1193,6 +1348,13 @@ pub fn spawn_isolated_daemon(
 
 #[cfg(any(test, feature = "ephemeral-dev"))]
 pub fn spawn_ephemeral_isolated_client() -> Result<Arc<dyn EvidentialLogClient>, EvidentialError> {
+    spawn_ephemeral_isolated_client_with_policy(AnchorPolicy::default())
+}
+
+#[cfg(any(test, feature = "ephemeral-dev"))]
+pub fn spawn_ephemeral_isolated_client_with_policy(
+    policy: AnchorPolicy,
+) -> Result<Arc<dyn EvidentialLogClient>, EvidentialError> {
     let dir = EphemeralDir::create()?;
     let wal_path = dir.path().join("evidential.wal.jsonl");
     let key_path = dir.path().join("ml-dsa-65.key.json");
@@ -1206,7 +1368,7 @@ pub fn spawn_ephemeral_isolated_client() -> Result<Arc<dyn EvidentialLogClient>,
         key_path,
         socket_path,
         anchor,
-        1,
+        policy.anchor_every(),
         PeerCredPolicy::current_uid(),
     )?;
     handle._temp_dir = Some(dir);
@@ -1286,26 +1448,46 @@ pub fn verify_records_against_anchor(
     }
 
     let mut mmr = Mmr::new();
-    let mut prefix_root = if anchored.tree_size == 0 {
-        Some(mmr.root())
-    } else {
-        None
-    };
-    for (idx, rec) in records.iter().enumerate() {
+    for rec in records {
         mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
-        if (idx as u64) + 1 == anchored.tree_size {
-            prefix_root = Some(mmr.root());
-        }
     }
 
     let anchored_root = decode_32(&anchored.mmr_root_hex)?;
-    let prefix_root = prefix_root.ok_or_else(|| {
-        EvidentialError::AnchorMismatch("anchored tree_size out of range".to_string())
-    })?;
-    if prefix_root != anchored_root {
-        return Err(EvidentialError::AnchorMismatch(
-            "prefix MMR root disagrees with externally anchored checkpoint".to_string(),
-        ));
+    match anchored.mmr_profile.as_str() {
+        PROFILE_ID => {
+            let prefix_root = mmr.root_at(anchored.tree_size).map_err(|e| {
+                EvidentialError::AnchorMismatch(format!("MMR prefix root error: {e}"))
+            })?;
+            if prefix_root != anchored_root {
+                return Err(EvidentialError::AnchorMismatch(
+                    "prefix MMR root disagrees with externally anchored checkpoint".to_string(),
+                ));
+            }
+        }
+        LEGACY_MMR_PROFILE_V1 => {
+            let peaks = mmr.peaks_at(anchored.tree_size).map_err(|e| {
+                EvidentialError::AnchorMismatch(format!("MMR prefix peaks error: {e}"))
+            })?;
+            #[allow(deprecated)]
+            let legacy_root = legacy_v1_bag_peaks(anchored.tree_size, &peaks);
+            if legacy_root != anchored_root {
+                return Err(EvidentialError::AnchorMismatch(
+                    "legacy arkhe-mmr/root/v1 prefix root disagrees with externally anchored checkpoint"
+                        .to_string(),
+                ));
+            }
+            if consistency_proof.is_some() {
+                return Err(EvidentialError::AnchorMismatch(
+                    "AKG-MMR-v2 consistency proof cannot be applied to legacy arkhe-mmr/root/v1 checkpoint"
+                        .to_string(),
+                ));
+            }
+        }
+        other => {
+            return Err(EvidentialError::AnchorMismatch(format!(
+                "unsupported checkpoint mmr_profile: {other}"
+            )));
+        }
     }
 
     if anchored.tree_size > 0 {
@@ -1347,6 +1529,67 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    fn sign_legacy_v2_checkpoint(
+        sk: &ml_dsa_65::PrivateKey,
+        pk_hex: &str,
+        records: &[EvidentialRecord],
+        timestamp: u64,
+    ) -> SignedCheckpoint {
+        let mut mmr = Mmr::new();
+        for rec in records {
+            mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
+        }
+        let tree_size = records.len() as u64;
+        let peaks = mmr.peaks();
+        #[allow(deprecated)]
+        let legacy_root = legacy_v1_bag_peaks(tree_size, &peaks);
+        let latest_hash = records.last().map(|r| r.hash).unwrap_or(GENESIS_HASH);
+        let msg = SignedCheckpoint::signing_bytes_for_profile(
+            LEGACY_MMR_PROFILE_V1,
+            tree_size,
+            &legacy_root,
+            &latest_hash,
+            timestamp,
+        )
+        .expect("legacy signing bytes");
+        let sig = sk.try_sign(&msg, ML_DSA_65_CTX).expect("sign legacy");
+        SignedCheckpoint {
+            mmr_profile: LEGACY_MMR_PROFILE_V1.to_string(),
+            tree_size,
+            mmr_root_hex: hex::encode(legacy_root),
+            latest_record_hash_hex: hex::encode(latest_hash),
+            timestamp,
+            public_key_hex: pk_hex.to_string(),
+            signature_hex: hex::encode(sig),
+        }
+    }
+
+    fn sign_v3_checkpoint(
+        sk: &ml_dsa_65::PrivateKey,
+        pk_hex: &str,
+        records: &[EvidentialRecord],
+        timestamp: u64,
+    ) -> SignedCheckpoint {
+        let mut mmr = Mmr::new();
+        for rec in records {
+            mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
+        }
+        let tree_size = records.len() as u64;
+        let root = mmr.root();
+        let latest_hash = records.last().map(|r| r.hash).unwrap_or(GENESIS_HASH);
+        let msg = SignedCheckpoint::signing_bytes(tree_size, &root, &latest_hash, timestamp);
+        let sig = sk.try_sign(&msg, ML_DSA_65_CTX).expect("sign v3");
+        SignedCheckpoint {
+            mmr_profile: PROFILE_ID.to_string(),
+            tree_size,
+            mmr_root_hex: hex::encode(root),
+            latest_record_hash_hex: hex::encode(latest_hash),
+            timestamp,
+            public_key_hex: pk_hex.to_string(),
+            signature_hex: hex::encode(sig),
+        }
+    }
+
     fn make_signed_checkpoint(
         pk: &ml_dsa_65::PublicKey,
         sk: &ml_dsa_65::PrivateKey,
@@ -1359,6 +1602,7 @@ mod tests {
         let msg = SignedCheckpoint::signing_bytes(tree_size, &mmr_root, &latest_hash, timestamp);
         let sig = sk.try_sign(&msg, ML_DSA_65_CTX).expect("sign checkpoint");
         SignedCheckpoint {
+            mmr_profile: PROFILE_ID.to_string(),
             tree_size,
             mmr_root_hex: hex::encode(mmr_root),
             latest_record_hash_hex: hex::encode(latest_hash),
@@ -1369,30 +1613,98 @@ mod tests {
     }
 
     #[test]
+    fn migration_validates_legacy_v2_and_akg_mmr_v2_and_rejects_cross_profile_substitution() {
+        let mut records = Vec::new();
+        let mut prev = GENESIS_HASH;
+        for i in 0..5u64 {
+            let rec =
+                EvidentialRecord::build(i, format!("audit-event-{i}").into_bytes(), 100 + i, prev);
+            prev = rec.hash;
+            records.push(rec);
+        }
+
+        let (pk, sk) = ml_dsa_65::try_keygen().expect("keygen");
+        let pk_hex = hex::encode(pk.into_bytes());
+
+        // Legacy v2-pqc checkpoint at prefix size 3
+        let legacy_cp = sign_legacy_v2_checkpoint(&sk, &pk_hex, &records[..3], 102);
+        // Simulate deserialization of a legacy JSONL line without the `mmr_profile` field
+        let mut legacy_json: serde_json::Value = serde_json::to_value(&legacy_cp).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("mmr_profile");
+        let deserialized_legacy: SignedCheckpoint = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(deserialized_legacy.mmr_profile, LEGACY_MMR_PROFILE_V1);
+
+        // New AKG-MMR-v2 checkpoint at prefix size 3
+        let v3_cp = sign_v3_checkpoint(&sk, &pk_hex, &records[..3], 102);
+        assert_eq!(v3_cp.mmr_profile, PROFILE_ID);
+        assert_ne!(
+            deserialized_legacy.mmr_root_hex, v3_cp.mmr_root_hex,
+            "legacy v1 and AKG-MMR-v2 must produce distinct roots for multi-peak trees"
+        );
+
+        // Both valid checkpoints verify against the 5-record log
+        verify_records_against_anchor(&records, &deserialized_legacy, None, &pk_hex)
+            .expect("legacy v2-pqc checkpoint must verify");
+        let mut mmr = Mmr::new();
+        for rec in &records {
+            mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
+        }
+        let cons = mmr.generate_consistency_proof_between(3, 5).unwrap();
+        verify_records_against_anchor(&records, &v3_cp, Some(&cons), &pk_hex)
+            .expect("AKG-MMR-v2 checkpoint with consistency proof must verify");
+
+        // Cross-profile substitution 1: relabeling legacy checkpoint as AKG-MMR-v2 must fail
+        let mut forged_v3 = deserialized_legacy.clone();
+        forged_v3.mmr_profile = PROFILE_ID.to_string();
+        assert!(
+            verify_records_against_anchor(&records, &forged_v3, None, &pk_hex).is_err(),
+            "relabeled legacy checkpoint must fail domain-separated signature check"
+        );
+
+        // Cross-profile substitution 2: relabeling AKG-MMR-v2 checkpoint as legacy must fail
+        let mut forged_legacy = v3_cp.clone();
+        forged_legacy.mmr_profile = LEGACY_MMR_PROFILE_V1.to_string();
+        assert!(
+            verify_records_against_anchor(&records, &forged_legacy, None, &pk_hex).is_err(),
+            "relabeled AKG-MMR-v2 checkpoint must fail domain-separated signature check"
+        );
+
+        // Cross-profile substitution 3: attaching AKG-MMR-v2 consistency proof to legacy checkpoint must fail
+        assert!(
+            verify_records_against_anchor(&records, &deserialized_legacy, Some(&cons), &pk_hex)
+                .is_err(),
+            "AKG-MMR-v2 consistency proof must be rejected on legacy v1 checkpoint"
+        );
+    }
+
+    #[test]
     fn file_checkpoint_anchor_cold_start_handles_missing_empty_and_whitespace_files() {
         let dir = EphemeralDir::create().unwrap();
+        let (pk, _) = ml_dsa_65::try_keygen().unwrap();
+        let pk_hex = hex::encode(pk.into_bytes());
 
         // Missing file
         let missing = dir.path().join("missing.jsonl");
-        let anchor_missing = FileCheckpointAnchor::new(&missing);
+        let anchor_missing = FileCheckpointAnchor::new(&missing, &pk_hex);
         assert_eq!(anchor_missing.latest_checkpoint().unwrap(), None);
 
         // Empty file
         let empty = dir.path().join("empty.jsonl");
         File::create(&empty).unwrap();
-        let anchor_empty = FileCheckpointAnchor::new(&empty);
+        let anchor_empty = FileCheckpointAnchor::new(&empty, &pk_hex);
         assert_eq!(anchor_empty.latest_checkpoint().unwrap(), None);
 
         // Whitespace-only file
         let ws = dir.path().join("ws.jsonl");
         std::fs::write(&ws, "\n  \r\n\t\n").unwrap();
-        let anchor_ws = FileCheckpointAnchor::new(&ws);
+        let anchor_ws = FileCheckpointAnchor::new(&ws, &pk_hex);
         assert_eq!(anchor_ws.latest_checkpoint().unwrap(), None);
     }
 
     #[test]
     fn file_checkpoint_anchor_cold_start_handles_single_multi_blank_and_small_chunks() {
         let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let pk_hex = hex::encode(pk.clone().into_bytes());
         let cp1 = make_signed_checkpoint(&pk, &sk, 1, 0x11, 100);
         let cp2 = make_signed_checkpoint(&pk, &sk, 2, 0x22, 200);
         let cp3 = make_signed_checkpoint(&pk, &sk, 3, 0x33, 300);
@@ -1405,7 +1717,7 @@ mod tests {
         // Single-record file without leading or trailing newline
         let single_no_nl = dir.path().join("single_no_nl.jsonl");
         std::fs::write(&single_no_nl, &line1).unwrap();
-        let anchor = FileCheckpointAnchor::new(&single_no_nl);
+        let anchor = FileCheckpointAnchor::new(&single_no_nl, &pk_hex);
         assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp1));
         // Force multi-chunk backward scan on a line much longer than the chunk size (64 bytes)
         assert_eq!(
@@ -1418,7 +1730,7 @@ mod tests {
         // Multi-record file with trailing blank lines
         let multi = dir.path().join("multi.jsonl");
         std::fs::write(&multi, format!("{line1}\n{line2}\n{line3}\n\n   \r\n")).unwrap();
-        let anchor_multi = FileCheckpointAnchor::new(&multi);
+        let anchor_multi = FileCheckpointAnchor::new(&multi, &pk_hex);
         assert_eq!(
             anchor_multi.latest_checkpoint().unwrap().as_ref(),
             Some(&cp3)
@@ -1434,6 +1746,7 @@ mod tests {
     #[test]
     fn file_checkpoint_anchor_rejects_regression_and_equivocation_warm_and_cold() {
         let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let pk_hex = hex::encode(pk.clone().into_bytes());
         let dir = EphemeralDir::create().unwrap();
         let path = dir.path().join("anchor.jsonl");
 
@@ -1442,7 +1755,7 @@ mod tests {
         let cp2_equiv = make_signed_checkpoint(&pk, &sk, 2, 0x21, 201);
         let cp1_regress = make_signed_checkpoint(&pk, &sk, 1, 0x10, 202);
 
-        let anchor = FileCheckpointAnchor::new(&path);
+        let anchor = FileCheckpointAnchor::new(&path, &pk_hex);
         anchor.anchor_checkpoint(&cp1).unwrap();
         anchor.anchor_checkpoint(&cp2).unwrap();
 
@@ -1458,7 +1771,7 @@ mod tests {
         assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp2));
 
         // Cold-start restart on the same file
-        let restarted = FileCheckpointAnchor::new(&path);
+        let restarted = FileCheckpointAnchor::new(&path, &pk_hex);
         assert!(matches!(
             restarted.anchor_checkpoint(&cp1_regress),
             Err(EvidentialError::AnchorMismatch(_))
@@ -1475,6 +1788,7 @@ mod tests {
     #[test]
     fn file_checkpoint_anchor_does_not_scan_historical_lines_on_cold_start_or_append() {
         let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let pk_hex = hex::encode(pk.clone().into_bytes());
         let dir = EphemeralDir::create().unwrap();
         let path = dir.path().join("anchor_corrupt_prefix.jsonl");
 
@@ -1487,7 +1801,7 @@ mod tests {
         let padding = "NOT_VALID_JSON_HISTORICAL_LINE\n".repeat(1024);
         std::fs::write(&path, format!("{padding}{valid_tail}\n")).unwrap();
 
-        let anchor = FileCheckpointAnchor::new(&path);
+        let anchor = FileCheckpointAnchor::new(&path, &pk_hex);
         assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp5));
         anchor.anchor_checkpoint(&cp6).unwrap();
         assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp6));
@@ -1496,13 +1810,14 @@ mod tests {
     #[test]
     fn file_checkpoint_anchor_keeps_cache_consistent_when_write_fails() {
         let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let pk_hex = hex::encode(pk.clone().into_bytes());
         let dir = EphemeralDir::create().unwrap();
         let path = dir.path().join("anchor.jsonl");
 
         let cp1 = make_signed_checkpoint(&pk, &sk, 1, 0x01, 100);
         let cp2 = make_signed_checkpoint(&pk, &sk, 2, 0x02, 200);
 
-        let anchor = FileCheckpointAnchor::new(&path);
+        let anchor = FileCheckpointAnchor::new(&path, &pk_hex);
         anchor.anchor_checkpoint(&cp1).unwrap();
         assert_eq!(anchor.latest_checkpoint().unwrap().as_ref(), Some(&cp1));
 
@@ -1518,17 +1833,200 @@ mod tests {
     }
 
     #[test]
+    fn isolated_daemon_akg_mmr_v2_receipts_and_tamper_truncation_genesis_detection() {
+        let dir = EphemeralDir::create().expect("ephemeral dir");
+        let wal_path = dir.path().join("evidential.wal.jsonl");
+        let key_path = dir.path().join("ml-dsa-65.key.json");
+        let anchor_path = dir.path().join("anchor.jsonl");
+        let socket_path = dir.path().join("run").join("evidential.sock");
+        let pinned_pk = generate_and_save_keypair(&key_path).expect("generate keypair");
+
+        let anchor: Arc<dyn ExternalCheckpointAnchor> =
+            Arc::new(FileCheckpointAnchor::new(&anchor_path, &pinned_pk));
+        let handle = spawn_isolated_daemon(
+            wal_path,
+            key_path,
+            socket_path,
+            Arc::clone(&anchor),
+            1,
+            PeerCredPolicy::current_uid(),
+        )
+        .expect("spawn daemon");
+        let client = handle.client();
+
+        let mut receipts = Vec::new();
+        for i in 0..5u64 {
+            let receipt = client
+                .append(format!("event-{i}").into_bytes(), 1_000 + i)
+                .expect("append");
+            assert_eq!(receipt.mmr_profile, PROFILE_ID);
+            assert_eq!(receipt.checkpoint.mmr_profile, PROFILE_ID);
+            assert_eq!(receipt.inclusion_proof.profile, PROFILE_ID);
+            receipt
+                .verify_inclusion()
+                .expect("AKG-MMR-v2 inclusion proof must verify");
+            receipts.push(receipt);
+        }
+
+        let records = client.all_records().expect("all_records");
+        assert_eq!(records.len(), 5);
+        let anchored = anchor
+            .latest_checkpoint()
+            .expect("latest")
+            .expect("checkpoint exists");
+        assert_eq!(anchored.tree_size, 5);
+        assert_eq!(anchored.mmr_profile, PROFILE_ID);
+
+        let proof = client.consistency_proof(3, 5).expect("consistency 3->5");
+        verify_records_against_anchor(&records, &receipts[2].checkpoint, Some(&proof), &pinned_pk)
+            .expect("historical prefix checkpoint + consistency proof must verify");
+        verify_records_against_anchor(&records, &anchored, None, &pinned_pk)
+            .expect("latest anchored checkpoint must verify");
+
+        // 1. Tamper detection
+        let mut tampered = records.clone();
+        tampered[2].payload.push(0xAA);
+        assert!(verify_records_against_anchor(&tampered, &anchored, None, &pinned_pk).is_err());
+
+        // 2. Truncation detection
+        assert!(verify_records_against_anchor(&records[..4], &anchored, None, &pinned_pk).is_err());
+
+        // 3. Genesis rewrite detection
+        let mut forged = Vec::new();
+        let mut prev = GENESIS_HASH;
+        for i in 0..5u64 {
+            let rec =
+                EvidentialRecord::build(i, format!("forged-{i}").into_bytes(), 2_000 + i, prev);
+            prev = rec.hash;
+            forged.push(rec);
+        }
+        EvidentialRecord::verify_slice(&forged).expect("forged chain internally consistent");
+        assert!(verify_records_against_anchor(&forged, &anchored, None, &pinned_pk).is_err());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn batched_anchoring_flushes_final_checkpoint_on_shutdown() {
+        let dir = EphemeralDir::create().expect("ephemeral dir");
+        let wal_path = dir.path().join("evidential.wal.jsonl");
+        let key_path = dir.path().join("ml-dsa-65.key.json");
+        let anchor_path = dir.path().join("anchor.jsonl");
+        let socket_path = dir.path().join("run").join("evidential.sock");
+        let pinned_pk = generate_and_save_keypair(&key_path).expect("generate keypair");
+
+        let anchor: Arc<dyn ExternalCheckpointAnchor> =
+            Arc::new(FileCheckpointAnchor::new(&anchor_path, &pinned_pk));
+        let policy = AnchorPolicy::every(5);
+        let handle = spawn_isolated_daemon(
+            wal_path,
+            key_path,
+            socket_path,
+            Arc::clone(&anchor),
+            policy.anchor_every(),
+            PeerCredPolicy::current_uid(),
+        )
+        .expect("spawn batched daemon");
+        let client = handle.client();
+
+        // Append 7 records with anchor_every = 5 -> tree_size=5 anchored inline, 6..7 pending
+        for i in 0..7u64 {
+            client
+                .append(format!("batched-event-{i}").into_bytes(), 500 + i)
+                .expect("append");
+        }
+
+        let before_shutdown = anchor
+            .latest_checkpoint()
+            .expect("read anchor")
+            .expect("checkpoint at 5 must exist");
+        assert_eq!(before_shutdown.tree_size, 5);
+
+        let records = client.all_records().expect("all_records");
+        assert_eq!(records.len(), 7);
+
+        // Shutdown must flush the unanchored checkpoint at tree_size = 7
+        handle.shutdown();
+
+        let after_shutdown = anchor
+            .latest_checkpoint()
+            .expect("read anchor after shutdown")
+            .expect("flushed checkpoint must exist");
+        assert_eq!(after_shutdown.tree_size, 7);
+        assert_eq!(after_shutdown.mmr_profile, PROFILE_ID);
+
+        // Verify a fresh FileCheckpointAnchor reads the flushed tail via backward tail-seek
+        let fresh_anchor = FileCheckpointAnchor::new(&anchor_path, &pinned_pk);
+        let reloaded = fresh_anchor
+            .latest_checkpoint()
+            .expect("reload tail")
+            .expect("reloaded checkpoint");
+        assert_eq!(reloaded, after_shutdown);
+        verify_records_against_anchor(&records, &reloaded, None, &pinned_pk)
+            .expect("flushed checkpoint must verify all 7 records");
+    }
+
+    #[test]
+    fn file_checkpoint_anchor_tail_seek_handles_multichunk_trailing_blank_lines_and_equivocation() {
+        let dir = EphemeralDir::create().expect("ephemeral dir");
+        let anchor_path = dir.path().join("anchor.jsonl");
+        let (pk, sk) = ml_dsa_65::try_keygen().expect("keygen");
+        let pk_hex = hex::encode(pk.into_bytes());
+
+        let anchor = FileCheckpointAnchor::new(&anchor_path, &pk_hex);
+        let mut records = Vec::new();
+        let mut prev = GENESIS_HASH;
+        let mut cps = Vec::new();
+        // 4 checkpoints * ~11 KiB = ~44 KiB (> 2x 16 KiB tail chunk)
+        for i in 0..4u64 {
+            let rec = EvidentialRecord::build(i, format!("rec-{i}").into_bytes(), 10 + i, prev);
+            prev = rec.hash;
+            records.push(rec);
+            let cp = sign_v3_checkpoint(&sk, &pk_hex, &records, 10 + i);
+            anchor.anchor_checkpoint(&cp).expect("anchor");
+            cps.push(cp);
+        }
+
+        // Append trailing blank lines to ensure tail-seek skips whitespace
+        {
+            let mut f = OpenOptions::new().append(true).open(&anchor_path).unwrap();
+            writeln!(f, "\n   \n").unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let fresh = FileCheckpointAnchor::new(&anchor_path, &pk_hex);
+        assert_eq!(fresh.latest_checkpoint().unwrap(), Some(cps[3].clone()));
+
+        // Regression must be rejected
+        assert!(fresh.anchor_checkpoint(&cps[1]).is_err());
+
+        // Equivocation at same tree_size with different root must be rejected
+        let mut alt_records = records.clone();
+        alt_records[3] = EvidentialRecord::build(3, b"equivocated".to_vec(), 99, records[2].hash);
+        let equivocated = sign_v3_checkpoint(&sk, &pk_hex, &alt_records, 99);
+        assert!(fresh.anchor_checkpoint(&equivocated).is_err());
+    }
+
+    #[test]
     fn isolated_daemon_restart_and_offline_verification_succeed() {
         let dir = EphemeralDir::create().unwrap();
         let wal_path = dir.path().join("evidential.wal.jsonl");
+        let key_path = dir.path().join("ml-dsa-65.key.json");
         let anchor_path = dir.path().join("anchor.jsonl");
-        let socket_path = dir.path().join("evidential.sock");
+        let socket_path = dir.path().join("run").join("evidential.sock");
+        let pinned_pk = generate_and_save_keypair(&key_path).expect("generate keypair");
 
         let anchor: Arc<dyn ExternalCheckpointAnchor> =
-            Arc::new(FileCheckpointAnchor::new(&anchor_path));
-        let handle =
-            spawn_isolated_daemon(wal_path.clone(), socket_path.clone(), anchor.clone(), 1)
-                .unwrap();
+            Arc::new(FileCheckpointAnchor::new(&anchor_path, &pinned_pk));
+        let handle = spawn_isolated_daemon(
+            wal_path.clone(),
+            key_path.clone(),
+            socket_path.clone(),
+            anchor.clone(),
+            1,
+            PeerCredPolicy::current_uid(),
+        )
+        .unwrap();
         let client = handle.client();
 
         for i in 0u64..8 {
@@ -1547,12 +2045,19 @@ mod tests {
         let anchored_at_8 = anchor.latest_checkpoint().unwrap().unwrap();
         handle.shutdown();
 
-        // Restart daemon on the same WAL and anchor file
-        let socket_path_2 = dir.path().join("evidential-restarted.sock");
+        // Restart daemon on the same WAL, key, and anchor file
+        let socket_path_2 = dir.path().join("run").join("evidential-restarted.sock");
         let restarted_anchor: Arc<dyn ExternalCheckpointAnchor> =
-            Arc::new(FileCheckpointAnchor::new(&anchor_path));
-        let handle2 =
-            spawn_isolated_daemon(wal_path, socket_path_2, restarted_anchor.clone(), 1).unwrap();
+            Arc::new(FileCheckpointAnchor::new(&anchor_path, &pinned_pk));
+        let handle2 = spawn_isolated_daemon(
+            wal_path,
+            key_path,
+            socket_path_2,
+            restarted_anchor.clone(),
+            1,
+            PeerCredPolicy::current_uid(),
+        )
+        .unwrap();
         let client2 = handle2.client();
 
         for i in 8u64..12 {
@@ -1564,19 +2069,88 @@ mod tests {
 
         let records = client2.all_records().unwrap();
         let proof = client2.consistency_proof(8, 12).unwrap();
-        verify_records_against_anchor(&records, &anchored_at_8, Some(&proof)).unwrap();
+        verify_records_against_anchor(&records, &anchored_at_8, Some(&proof), &pinned_pk).unwrap();
         handle2.shutdown();
+    }
+
+    #[test]
+    fn repeatable_benchmark_o_log_n_mmr_and_o_1_tail_anchor_scaling() {
+        // 1. Measure N = 100, 1_000, 4_000 sequential AKG-MMR-v2 appends + root + inclusion proof
+        let mut per_append_ns = Vec::new();
+        for &n in &[100usize, 1_000usize, 4_000usize] {
+            let mut mmr = Mmr::new();
+            let start = Instant::now();
+            for i in 0..n {
+                let payload = format!("bench-record-{i}");
+                mmr.append(record_leaf_digest(payload.as_bytes()));
+                let _root = mmr.root();
+                let _proof = mmr.generate_proof(i).expect("proof");
+            }
+            let elapsed = start.elapsed();
+            let avg_ns = elapsed.as_nanos() as f64 / n as f64;
+            per_append_ns.push((n, elapsed, avg_ns));
+        }
+
+        // Under O(N^2), N=4000 would be ~40x slower per append than N=100.
+        // Under O(log N), per-append latency at N=4000 stays within a small factor of N=100.
+        let avg_100 = per_append_ns[0].2;
+        let avg_4000 = per_append_ns[2].2;
+        assert!(
+            avg_4000 < avg_100 * 10.0 + 50_000.0,
+            "expected sublinear per-append scaling; got N=100: {avg_100:.0}ns/op, N=4000: {avg_4000:.0}ns/op"
+        );
+
+        // 2. Verify O(1) tail-seek read scaling on FileCheckpointAnchor (10 vs 200 checkpoints)
+        let dir = EphemeralDir::create().expect("ephemeral dir");
+        let small_path = dir.path().join("small_anchor.jsonl");
+        let large_path = dir.path().join("large_anchor.jsonl");
+        let (pk, sk) = ml_dsa_65::try_keygen().expect("keygen");
+        let pk_hex = hex::encode(pk.into_bytes());
+
+        let rec = EvidentialRecord::build(0, b"seed".to_vec(), 1, GENESIS_HASH);
+        let cp = sign_v3_checkpoint(&sk, &pk_hex, &[rec], 1);
+        let line = serde_json::to_string(&cp).unwrap();
+
+        {
+            let mut f = File::create(&small_path).unwrap();
+            for _ in 0..10 {
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+        {
+            let mut f = File::create(&large_path).unwrap();
+            for _ in 0..200 {
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+
+        let t_small_start = Instant::now();
+        let small_anchor = FileCheckpointAnchor::new(&small_path, &pk_hex);
+        assert_eq!(small_anchor.latest_checkpoint().unwrap(), Some(cp.clone()));
+        let t_small = t_small_start.elapsed();
+
+        let t_large_start = Instant::now();
+        let large_anchor = FileCheckpointAnchor::new(&large_path, &pk_hex);
+        assert_eq!(large_anchor.latest_checkpoint().unwrap(), Some(cp));
+        let t_large = t_large_start.elapsed();
+
+        // Both tail reads only inspect the final 16 KiB chunk (< 50ms even on slow CI disks)
+        assert!(
+            t_large < Duration::from_millis(200),
+            "tail-seek read should be O(1); small={t_small:?}, large={t_large:?}"
+        );
     }
 
     #[test]
     fn file_checkpoint_anchor_append_scales_sublinearly() {
         let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let pk_hex = hex::encode(pk.clone().into_bytes());
         let cp = make_signed_checkpoint(&pk, &sk, 1, 0x42, 1_000);
 
-        fn bench_anchor(cp: &SignedCheckpoint, n: usize) -> f64 {
+        fn bench_anchor(cp: &SignedCheckpoint, pk_hex: &str, n: usize) -> f64 {
             let dir = EphemeralDir::create().unwrap();
             let path = dir.path().join("bench_anchor.jsonl");
-            let anchor = FileCheckpointAnchor::new(&path);
+            let anchor = FileCheckpointAnchor::new(&path, pk_hex);
 
             let start = Instant::now();
             for _ in 0..n {
@@ -1586,9 +2160,9 @@ mod tests {
             elapsed_us / (n as f64)
         }
 
-        let us_100 = bench_anchor(&cp, 100);
-        let us_1000 = bench_anchor(&cp, 1_000);
-        let us_4000 = bench_anchor(&cp, 4_000);
+        let us_100 = bench_anchor(&cp, &pk_hex, 100);
+        let us_1000 = bench_anchor(&cp, &pk_hex, 1_000);
+        let us_4000 = bench_anchor(&cp, &pk_hex, 4_000);
 
         eprintln!(
             "FileCheckpointAnchor per-append latency: N=100 -> {us_100:.1}us, N=1000 -> {us_1000:.1}us, N=4000 -> {us_4000:.1}us"

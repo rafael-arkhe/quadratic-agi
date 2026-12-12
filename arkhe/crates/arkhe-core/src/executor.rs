@@ -443,7 +443,9 @@ mod tests {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let executor = Executor::new(effect)
+        let client =
+            arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("ephemeral test daemon");
+        let executor = Executor::with_evidential_client(effect, client)
             .with_governance_hook(|a| matches!(a.operation, Operation::ModelUpdate(_)));
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("model_update".into()));

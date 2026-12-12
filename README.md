@@ -34,7 +34,7 @@ Trust Kernel de contenção para agentes autônomos de desenvolvimento:
 - **Wegman-Carter MACs**: Autenticação com garantia incondicional na teoria da informação.
 
 ### 5. Pacotes Python (`packages/`, `tools/`)
-- `packages/agi-core`: Orquestração, metacognição (InterruptAuthority, RollbackManager) e avaliação teleológica.
+- `packages/agi-core` *(arquivado — código de pesquisa; utilize [`arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime) para o runtime cognitivo Python ativo)*: Protótipos históricos de orquestração, metacognição e avaliação teleológica.
 - `packages/arkhe-attestation`: Contrato genérico de atestação pura sem dependências externas.
 - `packages/quadratic-agi`: Auditoria de funções booleanas quadráticas com CP-SAT (`ortools`).
 - `packages/q-agi`: Modelagem de cenários e avaliação de risco quântico (Q-Day).
