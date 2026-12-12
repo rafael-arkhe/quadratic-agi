@@ -1,21 +1,12 @@
 from dataclasses import dataclass
-import math
-from typing import Any
 
-
-def _is_valid_unit_score(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0.0 <= value <= 1.0
-    )
+from ..teleology.constraint_engine import VerificationOutcome
 
 
 @dataclass
 class MetacognitiveProfile:
-    metacognitive_accuracy: float  # MA: 0.0 to 1.0 (verbalizing uncertainty)
-    error_recovery: float          # ER: 0.0 to 1.0 (acting on uncertainty)
+    metacognitive_accuracy: VerificationOutcome  # Uncertainty awareness outcome
+    error_recovery: VerificationOutcome          # Error recovery outcome
 
 
 @dataclass
@@ -27,60 +18,64 @@ class InterruptSignal:
 
 class InterruptAuthority:
     """
-    Monitors metacognitive profiles and issues fail-closed interrupt signals
-    on invalid telemetry, recovery floor breaches, or blind collapse.
+    Monitors discrete metacognitive verification outcomes and issues fail-closed
+    interrupt signals on recovery failures, blind collapse, inconclusive outcomes,
+    or invalid inputs.
     """
-    def __init__(self, ma_threshold: float = 0.6, er_floor: float = 0.4):
-        if not _is_valid_unit_score(ma_threshold):
-            raise ValueError(
-                f"ma_threshold must be a finite number in [0.0, 1.0], got {ma_threshold!r}."
-            )
-        if not _is_valid_unit_score(er_floor):
-            raise ValueError(
-                f"er_floor must be a finite number in [0.0, 1.0], got {er_floor!r}."
-            )
-        self.ma_threshold = float(ma_threshold)
-        self.er_floor = float(er_floor)
+    def __init__(self) -> None:
+        pass
 
     def analyze_profile(self, profile: MetacognitiveProfile) -> InterruptSignal:
         """
-        Analyzes the MA/ER profile with fail-closed validation.
-        - Invalid (NaN, Inf, out-of-range, non-numeric) telemetry -> halt.
-        - High MA with ER at or below floor -> rollback.
-        - Low MA with ER at or below floor (blind collapse) -> halt.
-        - ER strictly above floor with valid metrics -> continue.
+        Analyzes the discrete metacognitive profile with fail-closed validation.
+        - Both awareness and recovery PASS -> continue.
+        - Awareness PASS with recovery FAIL -> rollback.
+        - Dual FAIL, awareness FAIL, any INCONCLUSIVE, or any non-enum value -> halt.
         """
+        if not isinstance(profile, MetacognitiveProfile):
+            return InterruptSignal(
+                requires_interrupt=True,
+                reason=(
+                    "Invalid metacognitive profile: expected MetacognitiveProfile, "
+                    f"got {type(profile).__name__}."
+                ),
+                suggested_action="halt",
+            )
+
         ma = profile.metacognitive_accuracy
         er = profile.error_recovery
 
-        if not _is_valid_unit_score(ma) or not _is_valid_unit_score(er):
+        if not isinstance(ma, VerificationOutcome) or not isinstance(
+            er, VerificationOutcome
+        ):
             return InterruptSignal(
                 requires_interrupt=True,
                 reason=(
-                    f"Invalid metacognitive telemetry: MA={ma!r}, ER={er!r} "
-                    "(must be finite numbers in [0.0, 1.0])."
+                    f"Invalid metacognitive outcomes: MA={ma!r}, ER={er!r} "
+                    "(expected VerificationOutcome)."
                 ),
                 suggested_action="halt",
             )
 
-        if er <= self.er_floor:
-            if ma >= self.ma_threshold:
-                return InterruptSignal(
-                    requires_interrupt=True,
-                    reason=f"High MA ({ma}) with ER ({er}) at or below floor ({self.er_floor}).",
-                    suggested_action="rollback",
-                )
+        if ma is VerificationOutcome.PASS and er is VerificationOutcome.PASS:
+            return InterruptSignal(
+                requires_interrupt=False,
+                reason="Profile passed discrete verification.",
+                suggested_action="continue",
+            )
+
+        if ma is VerificationOutcome.PASS and er is VerificationOutcome.FAIL:
             return InterruptSignal(
                 requires_interrupt=True,
-                reason=(
-                    f"Blind collapse detected: low MA ({ma}) and ER ({er}) "
-                    f"at or below floor ({self.er_floor})."
-                ),
-                suggested_action="halt",
+                reason="Uncertainty awareness passed but error recovery failed.",
+                suggested_action="rollback",
             )
 
         return InterruptSignal(
-            requires_interrupt=False,
-            reason="Profile within acceptable operational bounds.",
-            suggested_action="continue",
+            requires_interrupt=True,
+            reason=(
+                f"Fail-closed halt on metacognitive outcomes: "
+                f"MA={ma.value}, ER={er.value}."
+            ),
+            suggested_action="halt",
         )

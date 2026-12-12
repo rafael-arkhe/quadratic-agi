@@ -29,6 +29,9 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
+      - name: Check uv.lock consistency
+        run: uv lock --check
+
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
@@ -78,7 +81,7 @@ jobs:
         run: cargo build --locked --workspace
 
       - name: Run golden vector verification suite
-        if: ${{ matrix.workspace == 'arkhe' }}
+        if: matrix.workspace == 'arkhe'
         run: cargo test -p integration-tests --test golden_vectors
 
       - name: Run tests
