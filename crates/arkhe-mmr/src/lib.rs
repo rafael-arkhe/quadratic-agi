@@ -363,6 +363,11 @@ impl Mmr {
         self.leaf_count == 0
     }
 
+    /// Returns the number of stored post-order nodes (`2N - popcount(N)`).
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// Returns the current mountain peaks ordered left-to-right.
     pub fn peaks(&self) -> Vec<[u8; 32]> {
         self.mountains
@@ -374,10 +379,78 @@ impl Mmr {
             .collect()
     }
 
+    /// Returns the mountain peaks (left-to-right) for the historical prefix of `size` leaves
+    /// in O(log N) time without rebuilding the MMR.
+    pub fn peaks_at(&self, size: u64) -> Result<Vec<[u8; 32]>, MmrError> {
+        if size > self.leaf_count {
+            return Err(MmrError::IndexOutOfBounds {
+                index: size,
+                len: self.leaf_count,
+            });
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        if size == self.leaf_count {
+            return Ok(self.peaks());
+        }
+
+        let target_layout = mountain_layout(size);
+        let mut peaks = Vec::with_capacity(target_layout.len());
+        let mut m_idx = 0usize;
+        let mut m_leaf_start = 0u64;
+
+        for (p_start, _p_size, p_height) in target_layout {
+            while m_idx < self.mountains.len() {
+                let m_leaves = 1u64 << self.mountains[m_idx].1;
+                if p_start < m_leaf_start + m_leaves {
+                    break;
+                }
+                m_leaf_start += m_leaves;
+                m_idx += 1;
+            }
+            let (m_offset, m_height) = self.mountains[m_idx];
+            if p_height == m_height && p_start == m_leaf_start {
+                let subtree_nodes = (1usize << (m_height + 1)) - 1;
+                peaks.push(self.nodes[m_offset + subtree_nodes - 1]);
+            } else {
+                let local_start = p_start - m_leaf_start;
+                peaks.push(self.subtree_root(m_offset, m_height, local_start, p_height));
+            }
+        }
+
+        Ok(peaks)
+    }
+
     /// Computes the bagged `AKG-MMR-v2` root hash.
     pub fn root(&self) -> [u8; 32] {
         let peaks = self.peaks();
         bag_peaks(self.leaf_count, &peaks)
+    }
+
+    /// Computes the bagged `AKG-MMR-v2` root hash for the historical prefix of `size` leaves
+    /// in O(log N) time without rebuilding the MMR.
+    pub fn root_at(&self, size: u64) -> Result<[u8; 32], MmrError> {
+        let peaks = self.peaks_at(size)?;
+        Ok(bag_peaks(size, &peaks))
+    }
+
+    /// Returns the post-order start offset of a complete subtree at `(local_start, sub_height)`
+    /// inside the post-order mountain `(mountain_offset, mountain_height)`.
+    fn subtree_offset(
+        mountain_offset: usize,
+        mountain_height: u32,
+        local_start: u64,
+        sub_height: u32,
+    ) -> usize {
+        let mut offset = mountain_offset;
+        for h in (sub_height + 1..=mountain_height).rev() {
+            let child_nodes = (1usize << h) - 1;
+            if ((local_start >> (h - 1)) & 1) == 1 {
+                offset += child_nodes;
+            }
+        }
+        offset
     }
 
     /// Returns the root hash of a complete subtree at `(local_start, sub_height)`
@@ -389,19 +462,30 @@ impl Mmr {
         local_start: u64,
         sub_height: u32,
     ) -> [u8; 32] {
-        let mut offset = mountain_offset;
-        for h in (sub_height + 1..=mountain_height).rev() {
-            let child_nodes = (1usize << h) - 1;
-            if ((local_start >> (h - 1)) & 1) == 1 {
-                offset += child_nodes;
-            }
-        }
+        let offset =
+            Self::subtree_offset(mountain_offset, mountain_height, local_start, sub_height);
         let sub_nodes = (1usize << (sub_height + 1)) - 1;
         self.nodes[offset + sub_nodes - 1]
     }
 
-    /// Generates an O(log N) `AKG-MMR-v2` inclusion proof for `leaf_index`.
-    pub fn generate_proof(&self, leaf_index: usize) -> Result<InclusionProof, MmrError> {
+    /// Finds the enclosing mountain `(node_offset, height, mountain_leaf_start)` containing `leaf_idx`.
+    fn enclosing_mountain(&self, leaf_idx: u64) -> (usize, u32, u64) {
+        let mut leaf_start = 0u64;
+        for &(node_offset, height) in &self.mountains {
+            let mountain_leaves = 1u64 << height;
+            if leaf_idx >= leaf_start && leaf_idx - leaf_start < mountain_leaves {
+                return (node_offset, height, leaf_start);
+            }
+            leaf_start += mountain_leaves;
+        }
+        unreachable!("leaf_idx must be strictly less than self.leaf_count")
+    }
+
+    fn generate_proof_with_peaks(
+        &self,
+        leaf_index: usize,
+        peaks: &[[u8; 32]],
+    ) -> Result<InclusionProof, MmrError> {
         let target_idx = leaf_index as u64;
         if target_idx >= self.leaf_count {
             return Err(MmrError::IndexOutOfBounds {
@@ -452,11 +536,10 @@ impl Mmr {
         mountain_hashes.reverse();
         mountain_dirs.reverse();
 
-        let peaks = self.peaks();
         let mut hashes = mountain_hashes;
         let mut directions = mountain_dirs;
 
-        for (i, peak) in peaks.into_iter().enumerate() {
+        for (i, &peak) in peaks.iter().enumerate() {
             if i != target_peak_idx {
                 hashes.push(peak);
                 directions.push(format!("bag_peak_{i}"));
@@ -472,15 +555,55 @@ impl Mmr {
         })
     }
 
+    /// Generates an O(log N) `AKG-MMR-v2` inclusion proof for `leaf_index`.
+    pub fn generate_proof(&self, leaf_index: usize) -> Result<InclusionProof, MmrError> {
+        let target_idx = leaf_index as u64;
+        if target_idx >= self.leaf_count {
+            return Err(MmrError::IndexOutOfBounds {
+                index: target_idx,
+                len: self.leaf_count,
+            });
+        }
+        let peaks = self.peaks();
+        self.generate_proof_with_peaks(leaf_index, &peaks)
+    }
+
+    /// Computes both the bagged `AKG-MMR-v2` root and an O(log N) inclusion proof for
+    /// `leaf_index` in a single peak extraction pass.
+    pub fn root_and_proof(
+        &self,
+        leaf_index: usize,
+    ) -> Result<([u8; 32], InclusionProof), MmrError> {
+        let target_idx = leaf_index as u64;
+        if target_idx >= self.leaf_count {
+            return Err(MmrError::IndexOutOfBounds {
+                index: target_idx,
+                len: self.leaf_count,
+            });
+        }
+        let peaks = self.peaks();
+        let root = bag_peaks(self.leaf_count, &peaks);
+        let proof = self.generate_proof_with_peaks(leaf_index, &peaks)?;
+        Ok((root, proof))
+    }
+
     /// Generates an O(log N) `AKG-MMR-v2` append-only consistency proof showing that
     /// this MMR (of size `N = self.len()`) strictly extends the prefix MMR of size `old_size` (`M`).
     pub fn generate_consistency_proof(
         &self,
         old_size: usize,
     ) -> Result<ConsistencyProof, MmrError> {
-        let old_size = old_size as u64;
-        let new_size = self.leaf_count;
-        if old_size > new_size {
+        self.generate_consistency_proof_between(old_size as u64, self.leaf_count)
+    }
+
+    /// Generates an O(log N) `AKG-MMR-v2` append-only consistency proof between any two
+    /// prefix sizes `old_size <= new_size <= self.leaf_count()` without rebuilding the MMR.
+    pub fn generate_consistency_proof_between(
+        &self,
+        old_size: u64,
+        new_size: u64,
+    ) -> Result<ConsistencyProof, MmrError> {
+        if old_size > new_size || new_size > self.leaf_count {
             return Err(MmrError::InvalidConsistencyRange { old_size, new_size });
         }
 
@@ -497,7 +620,7 @@ impl Mmr {
 
         let old_layout = mountain_layout(old_size);
         let new_layout = mountain_layout(new_size);
-        let all_new_peaks = self.peaks();
+        let all_new_peaks = self.peaks_at(new_size)?;
 
         // Count leading mountains that are identical in both M and N.
         let mut common = 0usize;
@@ -520,7 +643,12 @@ impl Mmr {
         } else {
             // All remaining mountains of M lie inside the single mountain `new_layout[common]`.
             let (qc_leaf_start, _, qc_height) = new_layout[common];
-            let (qc_node_offset, _) = self.mountains[common];
+            let qc_node_offset = if new_size == self.leaf_count {
+                self.mountains[common].0
+            } else {
+                let (m_offset, m_height, m_leaf_start) = self.enclosing_mountain(qc_leaf_start);
+                Self::subtree_offset(m_offset, m_height, qc_leaf_start - m_leaf_start, qc_height)
+            };
 
             for &(p_start, _, p_height) in &old_layout[common..] {
                 let local_start = p_start - qc_leaf_start;
@@ -1350,6 +1478,58 @@ mod tests {
                     .collect(),
             };
             let _ = verify_consistency_proof_checked(&leaf, &root, &cproof);
+        }
+    }
+
+    #[test]
+    fn prefix_queries_and_root_and_proof_match_rebuilt_prefixes() {
+        let mut mmr = Mmr::new();
+        let mut leaves = Vec::new();
+        assert_eq!(mmr.node_count(), 0);
+        for i in 1usize..=65 {
+            let leaf = *blake3::hash(&i.to_le_bytes()).as_bytes();
+            mmr.append(leaf);
+            leaves.push(leaf);
+            assert_eq!(mmr.node_count(), 2 * i - (i.count_ones() as usize));
+        }
+
+        let total = leaves.len() as u64;
+        assert_eq!(
+            mmr.node_count(),
+            2 * leaves.len() - (leaves.len().count_ones() as usize)
+        );
+        assert!(mmr.peaks_at(total + 1).is_err());
+        assert!(mmr.root_at(total + 1).is_err());
+
+        for k in 0..=leaves.len() {
+            let prefix = Mmr::from_leaves(&leaves[..k]);
+            assert_eq!(mmr.peaks_at(k as u64).unwrap(), prefix.peaks());
+            assert_eq!(mmr.root_at(k as u64).unwrap(), prefix.root());
+        }
+
+        for i in [0usize, 1, 7, 31, 32, 63, 64] {
+            let (root, proof) = mmr.root_and_proof(i).unwrap();
+            assert_eq!(root, mmr.root());
+            assert_eq!(proof, mmr.generate_proof(i).unwrap());
+            assert!(verify_inclusion_proof(&leaves[i], &proof, &root));
+        }
+
+        for &(m, n) in &[
+            (0u64, 0u64),
+            (0, 17),
+            (1, 17),
+            (7, 17),
+            (15, 33),
+            (17, 64),
+            (32, 65),
+        ] {
+            let prefix = Mmr::from_leaves(&leaves[..n as usize]);
+            let expected = prefix.generate_consistency_proof(m as usize).unwrap();
+            let actual = mmr.generate_consistency_proof_between(m, n).unwrap();
+            assert_eq!(actual, expected);
+            let old_root = mmr.root_at(m).unwrap();
+            let new_root = mmr.root_at(n).unwrap();
+            assert!(verify_consistency_proof(&old_root, &new_root, &actual));
         }
     }
 }

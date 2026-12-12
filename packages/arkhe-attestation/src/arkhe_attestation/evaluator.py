@@ -94,9 +94,10 @@ def _evaluate_structural(att: Attestation) -> GateDecision:
         return GateDecision(False, "record_hash vazio")
 
     try:
+        att.canonicalize_rfc0002()
         expected_hash = att.compute_digest()
     except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
-        return GateDecision(False, f"erro ao calcular digest canônico: {exc}")
+        return GateDecision(False, f"falha na canonicalização RFC-0002: {exc}")
 
     if not hmac.compare_digest(att.record_hash, expected_hash):
         return GateDecision(False, "record_hash inválido")
@@ -178,12 +179,22 @@ def evaluate_signed(
 def evaluate(
     att: Union[SignedAttestation, Attestation],
     trusted_keys: Optional[Sequence[bytes]] = None,
+    *,
+    trusted_ed25519_keys: Sequence[bytes] = (),
+    trusted_mldsa65_keys: Sequence[bytes] = (),
+    ed25519_public_key: Optional[bytes] = None,
+    ed25519_signature: Optional[bytes] = None,
+    mldsa65_public_key: Optional[bytes] = None,
+    mldsa65_signature: Optional[bytes] = None,
 ) -> GateDecision:
     """
     Gate principal fail-closed.
 
-    Aceita `SignedAttestation` ou `Attestation` com assinatura embutida, sempre
-    exigindo `trusted_keys` não vazio e verificação criptográfica via `_native`.
+    Aceita:
+      - `SignedAttestation` com `trusted_keys` não vazio;
+      - `Attestation` com assinatura híbrida Ed25519 + ML-DSA-65 contra listas
+        separadas `trusted_ed25519_keys` e `trusted_mldsa65_keys`;
+      - `Attestation` com assinatura única embutida contra `trusted_keys`.
     """
     if isinstance(att, SignedAttestation):
         if trusted_keys is None:
@@ -200,6 +211,65 @@ def evaluate(
     structural = _evaluate_structural(att)
     if not structural.allowed:
         return structural
+
+    hybrid_mode = bool(
+        trusted_ed25519_keys
+        or trusted_mldsa65_keys
+        or ed25519_public_key is not None
+        or ed25519_signature is not None
+        or mldsa65_public_key is not None
+        or mldsa65_signature is not None
+        or att.ed25519_public_key is not None
+        or att.ed25519_signature is not None
+        or att.mldsa65_public_key is not None
+        or att.mldsa65_signature is not None
+    )
+
+    if hybrid_mode:
+        if not trusted_ed25519_keys:
+            return GateDecision(False, "chaves confiáveis Ed25519 ausentes")
+        if not trusted_mldsa65_keys:
+            return GateDecision(False, "chaves confiáveis ML-DSA-65 ausentes")
+
+        ed_pk = (
+            ed25519_public_key
+            if ed25519_public_key is not None
+            else att.ed25519_public_key
+        )
+        ed_sig = (
+            ed25519_signature
+            if ed25519_signature is not None
+            else att.ed25519_signature
+        )
+        pq_pk = (
+            mldsa65_public_key
+            if mldsa65_public_key is not None
+            else att.mldsa65_public_key
+        )
+        pq_sig = (
+            mldsa65_signature
+            if mldsa65_signature is not None
+            else att.mldsa65_signature
+        )
+
+        if not isinstance(ed_pk, bytes) or not ed_pk:
+            return GateDecision(False, "chave pública Ed25519 ausente")
+        if not isinstance(ed_sig, bytes) or not ed_sig:
+            return GateDecision(False, "assinatura Ed25519 ausente")
+        if not isinstance(pq_pk, bytes) or not pq_pk:
+            return GateDecision(False, "chave pública ML-DSA-65 ausente")
+        if not isinstance(pq_sig, bytes) or not pq_sig:
+            return GateDecision(False, "assinatura ML-DSA-65 ausente")
+
+        if not att.verify_ed25519(ed_pk, ed_sig, trusted_ed25519_keys):
+            return GateDecision(
+                False, "assinatura Ed25519 inválida ou chave não confiável"
+            )
+        if not att.verify_mldsa65(pq_pk, pq_sig, trusted_mldsa65_keys):
+            return GateDecision(
+                False, "assinatura ML-DSA-65 inválida ou chave não confiável"
+            )
+        return GateDecision(True, "ok")
 
     keys_bytes, err = _validate_trusted_keys(trusted_keys)
     if keys_bytes is None:

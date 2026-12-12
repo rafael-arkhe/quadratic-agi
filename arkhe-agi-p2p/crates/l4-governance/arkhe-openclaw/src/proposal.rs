@@ -37,7 +37,7 @@ struct ProposalHashPayload<'a> {
 }
 
 impl SelfImprovementProposal {
-    fn compute_id(
+    fn compute_id_from_fields(
         proposer_id: &str,
         description: &str,
         new_weights_cid: &str,
@@ -63,7 +63,7 @@ impl SelfImprovementProposal {
         eval_verdict_hash: Digest32,
         submitted_at: u64,
     ) -> Self {
-        let proposal_id = Self::compute_id(
+        let proposal_id = Self::compute_id_from_fields(
             &proposer_id,
             &description,
             &new_weights_cid,
@@ -97,7 +97,7 @@ impl SelfImprovementProposal {
                 reason: e.to_string(),
             }
         })?;
-        let proposal_id = Self::compute_id(
+        let proposal_id = Self::compute_id_from_fields(
             &proposer_id,
             &description,
             &new_weights_cid,
@@ -116,15 +116,25 @@ impl SelfImprovementProposal {
         })
     }
 
-    /// Recomputes the canonical proposal identifier from its header fields.
-    pub fn expected_proposal_id(&self) -> Digest32 {
-        Self::compute_id(
+    /// Recomputes the canonical domain-separated proposal identifier from this proposal's fields.
+    pub fn compute_id(&self) -> Digest32 {
+        Self::compute_id_from_fields(
             &self.proposer_id,
             &self.description,
             &self.new_weights_cid,
             &self.eval_verdict_hash,
             self.submitted_at,
         )
+    }
+
+    /// Recomputes the canonical proposal identifier from its header fields.
+    pub fn expected_proposal_id(&self) -> Digest32 {
+        self.compute_id()
+    }
+
+    /// Returns `true` iff `self.proposal_id` matches the canonical hash of the proposal fields.
+    pub fn verify_id(&self) -> bool {
+        self.proposal_id == self.compute_id()
     }
 
     /// Verifies the attached [`SignedRsiEvidenceEnvelope`] against pinned trust roots
