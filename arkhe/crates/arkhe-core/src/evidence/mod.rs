@@ -603,22 +603,24 @@ pub fn evaluate_rfc0002_conformance(
     case_input: &serde_json::Value,
     trusted_keys: &[Vec<u8>],
 ) -> Result<String, EvidenceError> {
-    // 1. Verificação criptográfica obrigatória no VerificationRecord primário
-    if let Some(vr) = case_input.get("verification_record") {
-        let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", vr)?;
-        let (Some(sig_hex), Some(pk_hex)) = (
-            vr.get("signature_hex").and_then(|v| v.as_str()),
-            vr.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
-        ) else {
-            return Ok("SIGNATURE_INVALID".into());
-        };
-        let sig = hex::decode(sig_hex)
-            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-        let pk = hex::decode(pk_hex)
-            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-        if !verify_ed25519(&pk, &sig_msg, &sig, trusted_keys) {
-            return Ok("SIGNATURE_INVALID".into());
+    let mut trust_store = TrustStore::new();
+    for key in trusted_keys {
+        if let Ok(arr) = <[u8; ED25519_PUBLIC_KEY_LEN]>::try_from(key.as_slice()) {
+            trust_store.add_ed25519_key(arr);
         }
+    }
+    EvidenceVerifier::new(trust_store).evaluate_rfc0002_conformance(case_input)
+}
+
+/// Armazenamento explícito de chaves confiáveis (Ed25519 e ML-DSA-65).
+///
+/// Opera em modo fail-closed: um `TrustStore` vazio rejeita toda assinatura e
+/// nunca aceita chaves autoconfiáveis embutidas no payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustStore {
+    ed25519_keys: BTreeSet<[u8; ED25519_PUBLIC_KEY_LEN]>,
+    mldsa65_keys: BTreeSet<Vec<u8>>,
+}
 
 impl TrustStore {
     pub fn new() -> Self {
@@ -675,48 +677,18 @@ impl TrustStore {
         self.mldsa65_keys.contains(public_key)
     }
 
-    // 3. Multiple competing evidence items (C20 / C21)
-    if let Some(items) = case_input.get("evidence_items").and_then(|v| v.as_array()) {
-        let mut has_valid_certified = false;
-        let mut has_valid_falsified = false;
-        for item in items {
-            // Verify signature against configured trust root; unsigned or invalid items are discarded (C21)
-            let sig_valid = if let (Some(sig_hex), Some(pk_hex)) = (
-                item.get("signature_hex").and_then(|v| v.as_str()),
-                item.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
-            ) {
-                let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", item)?;
-                let sig = hex::decode(sig_hex).unwrap_or_default();
-                let pk = hex::decode(pk_hex).unwrap_or_default();
-                verify_ed25519(&pk, &sig_msg, &sig, trusted_keys)
-            } else {
-                item.get("signature_valid")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            };
-            if !sig_valid {
-                continue;
-            }
-            match item.get("result").and_then(|v| v.as_str()) {
-                Some("CERTIFIED") => has_valid_certified = true,
-                Some("FALSIFIED") => has_valid_falsified = true,
-                _ => {}
-            }
+    pub fn verify_ed25519(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        if !self.contains_ed25519(public_key) {
+            return false;
         }
-        if has_valid_certified && has_valid_falsified {
-            return Ok("DISPUTED".into());
-        }
-        if has_valid_certified {
-            return Ok("ELIGIBLE".into());
-        }
-        verify_ed25519(public_key, message, signature, None)
+        verify_ed25519(public_key, message, signature, &[public_key.to_vec()])
     }
 
     pub fn verify_mldsa65(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
         if !self.contains_mldsa65(public_key) {
             return false;
         }
-        verify_mldsa65(public_key, message, signature, None)
+        verify_mldsa65(public_key, message, signature, &[public_key.to_vec()])
     }
 }
 

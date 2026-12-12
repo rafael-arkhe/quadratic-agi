@@ -18,8 +18,9 @@ pub use artifact::{
     FileClassificationError, FileValidationError, FileValidationOutcome,
 };
 pub use autonomy::{
-    Action, ActionContext, AutonomyLimits, DefaultPolicy, EpistemicEconomicContext, EpochMetadata,
-    ExecutionRecordProof, Operation, Policy, RsiEvidencePayload, RsiUpdatePayload, RsiUpdateSpec,
+    Action, AutonomyLimits, DefaultPolicy, EpistemicClass, EpistemicEconomicTag,
+    NetworkCallPayload, Operation, Policy, ReplicatePayload, SelfCheckResult,
+    SignedWorkerExecutionRecord, WriteFilePayload, DOMAIN_ACTION, DOMAIN_WER_SIG,
 };
 pub use capabilities::{Capability, CapabilityNamespace};
 pub use contracts::{
@@ -101,18 +102,6 @@ impl<P: Policy> ArkheKernel<P> {
             Err(Verdict::Denied {
                 reason: "autonomy limit exceeded".into(),
             })
-        } else {
-            match self.gate.evaluate_strict(action) {
-                Verdict::Allowed => Ok(AuthorizedAction {
-                    action: action.clone(),
-                    capabilities: self.capabilities.clone(),
-                    verified_invariants: self.gate.covered_invariants(),
-                }),
-                Verdict::Denied { reason } => Err(Verdict::Denied { reason }),
-                Verdict::NotEvaluated => Err(Verdict::Denied {
-                    reason: "verification not evaluated; fail-closed".into(),
-                }),
-            }
         } else {
             self.evaluate_and_mint(action, operation_digest, required_capability.clone())
         };
@@ -386,9 +375,6 @@ mod tests {
 
     #[test]
     fn kernel_authorizes_consequential_when_explicitly_enabled_and_executes() {
-        use crate::contracts::{to_vec_canonical, WorkerExecutionRecord, DID};
-        use crate::evidence::{generate_ed25519_keypair, sign_ed25519};
-
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("write".into()));
         let limits = AutonomyLimits {
@@ -396,16 +382,14 @@ mod tests {
             allow_consequential: true,
         };
 
-        // Gate parcial sem cobertura de WriteFile deve falhar em modo fail-closed.
-        let partial_kernel = ArkheKernel::new(allowing_gate(), limits, caps.clone());
-        assert!(partial_kernel
-            .authorize(&Action::new(Operation::WriteFile))
-            .is_err());
+        let (action, trust_store) = make_signed_write_action(b"journal-write-1");
 
-        let mut gate = FailClosedGate::new();
-        gate.register(Box::new(KernelInvariantVerifier));
+        // Gate parcial sem cobertura de WriteFile deve falhar em modo fail-closed.
+        let partial_kernel = ArkheKernel::new(FailClosedGate::new(), limits, caps.clone());
+        assert!(partial_kernel.authorize(&action).is_err());
+
         let kernel = ArkheKernel::new(
-            gate,
+            standard_gate(trust_store),
             AutonomyLimits {
                 policy: DefaultPolicy,
                 allow_consequential: true,
@@ -413,44 +397,10 @@ mod tests {
             caps,
         );
 
-        let (pk, sk) = generate_ed25519_keypair();
-        let record = WorkerExecutionRecord {
-            record_hash: ContentHash::blake3(b"rec-write"),
-            prev_hash: ContentHash::blake3(b"prev-write"),
-            worker_id: DID("did:arkhe:worker-1".into()),
-            intent_digest: ContentHash::blake3(b"intent-write"),
-            execution_status: 0,
-            output_payload_hash: ContentHash::blake3(b"out-write"),
-            timestamp: 1_790_000_000,
-        };
-        let mut proof = ExecutionRecordProof {
-            record,
-            self_check_passed: true,
-            signature: [0u8; 64],
-            signer_public_key: pk,
-            trusted_signers: vec![pk.to_vec()],
-        };
-        proof.signature = sign_ed25519(&sk, &proof.signing_message().unwrap()).unwrap();
-
-        let canonical_payload = to_vec_canonical(&"write-op").unwrap();
-        let payload_digest = ContentHash::blake3(&canonical_payload);
-        let action = Action::with_context(
-            Operation::WriteFile,
-            ActionContext {
-                required_capability: Some("write".into()),
-                proof_digest: Some(ContentHash::blake3(b"proof-write")),
-                canonical_payload: Some(canonical_payload),
-                payload_digest: Some(payload_digest),
-                journal_idempotency_id: Some("journal-write-1".into()),
-                execution_record: Some(proof),
-                ..ActionContext::default()
-            },
-        );
-
         let auth = kernel.authorize(&action).expect(
             "explicitly enabled consequential operation with valid context should be authorized",
         );
-        for inv in applicable_invariants(&Operation::WriteFile) {
+        for inv in applicable_invariants(&action.operation) {
             assert!(auth.verified_invariants().contains(inv));
         }
 
