@@ -1,4 +1,5 @@
 pub mod bft;
+pub mod gate;
 pub mod proposal;
 pub mod reputation;
 

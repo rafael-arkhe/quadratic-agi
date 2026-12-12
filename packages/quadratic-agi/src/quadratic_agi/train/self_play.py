@@ -21,6 +21,48 @@ from ..core.quadratic_audit_v7 import (
 )
 
 
+class _SelfPlayStateLayer:
+    """RestorableLayer wrapping the self-play results buffer for O(1) rollback."""
+
+    def __init__(self) -> None:
+        self._layer_name: str = "self_play"
+        self._state_store: Any = None
+        self.results: List[Dict[str, Any]] = []
+        self.processed_count: int = 0
+        self.agl_error_count: int = 0
+
+    @property
+    def layer_name(self) -> str:
+        return self._layer_name
+
+    def bind_store(self, store: Any) -> None:
+        store.bind_layer(self._layer_name)
+        self._state_store = store
+
+    def read_state(self) -> Any:
+        if (
+            self._state_store is not None
+            and self._state_store.active_snapshot is not None
+        ):
+            return self._state_store.get_layer_state(self._layer_name)
+        return self.snapshot_state()
+
+    def snapshot_state(self) -> Dict[str, Any]:
+        return {
+            "accepted_count": len(self.results),
+            "processed_count": int(self.processed_count),
+            "agl_error_count": int(self.agl_error_count),
+        }
+
+    def restore_state(self, state: Any) -> None:
+        if not isinstance(state, dict):
+            raise TypeError("_SelfPlayStateLayer.restore_state expects a dict.")
+        accepted = int(state["accepted_count"])
+        del self.results[accepted:]
+        self.processed_count = int(state["processed_count"])
+        self.agl_error_count = int(state["agl_error_count"])
+
+
 def run_self_play(
     k: int = 4,
     timeout: int = 60,

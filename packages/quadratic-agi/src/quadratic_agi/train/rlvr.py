@@ -19,6 +19,33 @@ from ..env.environment import QuadraticEnv
 from .policy import Policy
 
 
+def _compute_rlvr_profile(
+    trajectories: List[Dict[str, Any]],
+    *,
+    containment_halts: int,
+    non_finite_rewards: int,
+) -> MetacognitiveProfile:
+    if not trajectories:
+        return MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+            error_recovery=VerificationOutcome.INCONCLUSIVE,
+        )
+    if non_finite_rewards > 0:
+        return MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+            error_recovery=VerificationOutcome.INCONCLUSIVE,
+        )
+    if containment_halts > 0:
+        return MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.FAIL,
+            error_recovery=VerificationOutcome.FAIL,
+        )
+    return MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+
 def train_rlvr(
     policy: Policy,
     env: QuadraticEnv,
