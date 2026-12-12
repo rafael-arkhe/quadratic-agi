@@ -5,7 +5,7 @@ use arkhe_ann_spec::{
     RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::{hash_blake3, Digest32};
-use arkhe_crypto::MlDsa65KeyPair;
+use arkhe_crypto::{Ed25519SigningKey, MlDsa65KeyPair};
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
 
@@ -15,20 +15,27 @@ fn load_fixture() -> RsiEvidenceBundle {
     serde_json::from_str(REAL_RSI_FIXTURE).expect("valid canonical RSI evidence fixture JSON")
 }
 
+fn fixture_trusted_pubkey() -> [u8; 32] {
+    Ed25519SigningKey::from_bytes(&[0x42u8; 32])
+        .verifying_key()
+        .to_bytes()
+}
+
 /// Verifies cross-repository byte-identical canonical JSON and BLAKE3 parity between
 /// Python (`arkhe-rsi-jax/arkhe_rsi_v3_3.py`) and Rust (`arkhe-ann-spec`) under schema v2.
 #[test]
 fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     let bundle = load_fixture();
     let policy = ConvergenceBounds::default();
+    let trusted_pubkeys = [fixture_trusted_pubkey()];
     assert_eq!(bundle.schema_version, RSI_STEP_DELTA_SCHEMA_VERSION);
     assert_eq!(bundle.script_version, "RSI-v3.3");
     assert_eq!(bundle.steps.len(), 6);
 
     // 1. High-level canonical verifier replays all steps with exact StepMetrics and checks
-    //    convergence_bounds against policy ceiling + kind:39000 policy_digest binding.
-    let verified_acc = verify_rsi_evidence_bundle_with_policy(&bundle, &policy)
-        .expect("real RSI v2 fixture must verify cleanly");
+    //    convergence_bounds against policy ceiling + signed kind:39000 policy_digest binding.
+    let verified_acc = verify_rsi_evidence_bundle_with_policy(&bundle, &policy, &trusted_pubkeys)
+        .expect("real signed RSI v2 fixture must verify cleanly");
     assert_eq!(verified_acc.winding_index(), 6);
     assert_eq!(verified_acc.invariant_roots().len(), 6);
     assert_eq!(
@@ -80,16 +87,24 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
 }
 
 /// Fail-closed adversarial checks: tampered deltas, tampered digests, weakened convergence bounds,
-/// diverging metrics, and unsigned/unbound telemetry must all be rejected by L4 governance.
+/// diverging metrics, and unsigned/forged/untrusted telemetry must all be rejected by L4 governance.
 #[test]
 fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let policy = ConvergenceBounds::default();
+    let trusted_pubkeys = [fixture_trusted_pubkey()];
+
+    // 0. Legacy entrypoint without pinned trust roots fails closed
+    let baseline = load_fixture();
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&baseline, &policy),
+        Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
 
     // 1. Mutating a metric breaks metric_delta_hash / canonical digest
     let mut tampered_metric = load_fixture();
     tampered_metric.steps[2].payload.entropy_e6 += 1;
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_metric, &policy),
+        verify_rsi_evidence_bundle_with_policy(&tampered_metric, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::MetricDeltaHashMismatch { step: 3 })
     );
 
@@ -97,7 +112,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut tampered_param = load_fixture();
     tampered_param.steps[0].payload.param_delta_hash = "ff".repeat(32);
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_param, &policy),
+        verify_rsi_evidence_bundle_with_policy(&tampered_param, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::DeltaDigestMismatch { step: 1 })
     );
 
@@ -105,7 +120,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut tampered_acc = load_fixture();
     tampered_acc.steps[1].accumulator_hash = "aa".repeat(32);
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_acc, &policy),
+        verify_rsi_evidence_bundle_with_policy(&tampered_acc, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::AccumulatorHashMismatch { step: 2 })
     );
 
@@ -113,7 +128,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut tampered_winding = load_fixture();
     tampered_winding.steps[0].winding_index = 99;
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_winding, &policy),
+        verify_rsi_evidence_bundle_with_policy(&tampered_winding, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::WindingIndexMismatch {
             step: 1,
             expected: 1,
@@ -121,25 +136,47 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
         })
     );
 
-    // 5. Legacy unsigned / unbound kind:39000 telemetry without digest or policy_digest is rejected
+    // 5. Legacy unsigned / unbound kind:39000 telemetry without digest, policy_digest, or signature is rejected
     let mut unsigned_nostr = load_fixture();
     unsigned_nostr.nostr_event.content.state_digest = None;
     assert!(matches!(
-        verify_rsi_evidence_bundle(&unsigned_nostr, &policy),
+        verify_rsi_evidence_bundle_with_policy(&unsigned_nostr, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
     let mut unbound_nostr = load_fixture();
     unbound_nostr.nostr_event.content.accumulator_hash = None;
     assert!(matches!(
-        verify_rsi_evidence_bundle(&unbound_nostr, &policy),
+        verify_rsi_evidence_bundle_with_policy(&unbound_nostr, &policy, &trusted_pubkeys),
+        Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+
+    let mut missing_sig = load_fixture();
+    missing_sig.nostr_event.signature = None;
+    assert!(matches!(
+        verify_rsi_evidence_bundle_with_policy(&missing_sig, &policy, &trusted_pubkeys),
+        Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+
+    let mut forged_sig = load_fixture();
+    forged_sig.nostr_event.signature = Some("ab".repeat(64));
+    assert!(matches!(
+        verify_rsi_evidence_bundle_with_policy(&forged_sig, &policy, &trusted_pubkeys),
+        Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+
+    let untrusted_pk = Ed25519SigningKey::from_bytes(&[0x99u8; 32])
+        .verifying_key()
+        .to_bytes();
+    assert!(matches!(
+        verify_rsi_evidence_bundle_with_policy(&baseline, &policy, &[untrusted_pk]),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
     let mut bad_policy_digest = load_fixture();
     bad_policy_digest.nostr_event.content.policy_digest = Some("cc".repeat(32));
     assert!(matches!(
-        verify_rsi_evidence_bundle(&bad_policy_digest, &policy),
+        verify_rsi_evidence_bundle_with_policy(&bad_policy_digest, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
@@ -147,7 +184,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut drifted_schema = load_fixture();
     drifted_schema.schema_version = "arkhe.rsi.step_delta.v1".to_string();
     assert!(matches!(
-        verify_rsi_evidence_bundle(&drifted_schema, &policy),
+        verify_rsi_evidence_bundle_with_policy(&drifted_schema, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::UnsupportedSchemaVersion { .. })
     ));
 
@@ -161,7 +198,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     )
     .unwrap();
     assert_eq!(
-        verify_rsi_evidence_bundle(&bundle, &stricter_policy),
+        verify_rsi_evidence_bundle_with_policy(&bundle, &stricter_policy, &trusted_pubkeys),
         Err(RsiEvidenceError::PolicyCeilingExceeded)
     );
 
@@ -179,7 +216,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
         .unwrap();
     diverging.steps[0].delta_digest = hash_blake3(&delta0_bytes).to_hex();
     assert_eq!(
-        verify_rsi_evidence_bundle(&diverging, &policy),
+        verify_rsi_evidence_bundle_with_policy(&diverging, &policy, &trusted_pubkeys),
         Err(RsiEvidenceError::ConvergenceBoundsViolation { step: 1 })
     );
 
@@ -216,8 +253,12 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
 #[test]
 fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     let bundle = load_fixture();
-    let acc =
-        verify_rsi_evidence_bundle(&bundle, &ConvergenceBounds::default()).expect("valid fixture");
+    let acc = verify_rsi_evidence_bundle_with_policy(
+        &bundle,
+        &ConvergenceBounds::default(),
+        &[fixture_trusted_pubkey()],
+    )
+    .expect("valid signed v2 fixture");
     let keystore = StrongBoxKeyStore::init_keystore();
 
     let mut rollback_state = RollbackState::new("3.3.0");

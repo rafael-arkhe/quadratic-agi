@@ -1,9 +1,10 @@
 #[cfg(test)]
 mod tests {
     use arkhe_ann_spec::{
-        verify_rsi_evidence_bundle, ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
-        WindingAccumulatorState, FIXED_POINT_SCALE,
+        verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+        RsiEvidenceError, WindingAccumulatorState, FIXED_POINT_SCALE,
     };
+    use arkhe_crypto::Ed25519SigningKey;
 
     const RSI_STEP_DELTA_FIXTURE: &str = include_str!("../fixtures/rsi_step_delta_v3_3_sharp.json");
 
@@ -12,9 +13,12 @@ mod tests {
         let bundle: RsiEvidenceBundle =
             serde_json::from_str(RSI_STEP_DELTA_FIXTURE).expect("parse RSI fixture");
         let policy = ConvergenceBounds::default();
+        let trusted_pubkey = Ed25519SigningKey::from_bytes(&[0x42u8; 32])
+            .verifying_key()
+            .to_bytes();
 
-        let verified = verify_rsi_evidence_bundle(&bundle, &policy)
-            .expect("canonical RSI v2 step-delta fixture must verify cleanly");
+        let verified = verify_rsi_evidence_bundle_with_policy(&bundle, &policy, &[trusted_pubkey])
+            .expect("canonical signed RSI v2 step-delta fixture must verify cleanly");
 
         let mut acc = WindingAccumulatorState::try_new(
             bundle.quasi_periodic_modulus,
@@ -44,7 +48,7 @@ mod tests {
         let mut tampered = bundle.clone();
         tampered.nostr_event.content.accumulator_hash = Some("00".repeat(32));
         assert!(matches!(
-            verify_rsi_evidence_bundle(&tampered, &policy),
+            verify_rsi_evidence_bundle_with_policy(&tampered, &policy, &[trusted_pubkey]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
 
@@ -53,7 +57,7 @@ mod tests {
             ConvergenceBounds::try_new(10 * FIXED_POINT_SCALE, 100_000, 0, 100 * FIXED_POINT_SCALE)
                 .unwrap();
         assert_eq!(
-            verify_rsi_evidence_bundle(&bundle, &stricter_policy),
+            verify_rsi_evidence_bundle_with_policy(&bundle, &stricter_policy, &[trusted_pubkey]),
             Err(RsiEvidenceError::PolicyCeilingExceeded)
         );
     }

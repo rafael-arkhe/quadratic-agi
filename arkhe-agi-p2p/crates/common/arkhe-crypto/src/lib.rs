@@ -1,7 +1,49 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+pub use ed25519_dalek::{
+    Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use serde::{Deserialize, Serialize};
+
+/// Byte length of an Ed25519 public key.
+pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+
+/// Byte length of an Ed25519 signature.
+pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+/// Signs `message` with an Ed25519 signing key and returns the 64-byte signature.
+pub fn sign_ed25519(signing_key: &SigningKey, message: &[u8]) -> [u8; ED25519_SIGNATURE_LEN] {
+    signing_key.sign(message).to_bytes()
+}
+
+/// Verifies an Ed25519 signature strictly (`verify_strict`) against `public_key`.
+pub fn verify_ed25519_strict(
+    public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    message: &[u8],
+    signature: &[u8; ED25519_SIGNATURE_LEN],
+) -> Result<(), CryptoError> {
+    let verifying_key =
+        VerifyingKey::from_bytes(public_key).map_err(|e| CryptoError::Ed25519(e.to_string()))?;
+    let sig = Signature::from_bytes(signature);
+    verifying_key
+        .verify_strict(message, &sig)
+        .map_err(|e| CryptoError::Ed25519(e.to_string()))
+}
+
+/// Verifies an Ed25519 signature strictly against a non-empty list of pinned trust roots.
+pub fn verify_ed25519_against(
+    public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    message: &[u8],
+    signature: &[u8; ED25519_SIGNATURE_LEN],
+    trusted_keys: &[[u8; ED25519_PUBLIC_KEY_LEN]],
+) -> Result<(), CryptoError> {
+    if trusted_keys.is_empty() || !trusted_keys.contains(public_key) {
+        return Err(CryptoError::UntrustedKey);
+    }
+    verify_ed25519_strict(public_key, message, signature)
+}
 
 /// Byte length of a FIPS 204 ML-DSA-65 public key.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
@@ -127,18 +169,9 @@ impl DistributedHybridSignature {
         }
 
         // 2. Verify TEE Ed25519 signature strictly with the pinned key
-        let verifying_key = VerifyingKey::from_bytes(expected_ed25519_pubkey)
-            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
-
         let mut sig_bytes = [0u8; 64];
         sig_bytes.copy_from_slice(&self.tee_ed25519_sig);
-        let signature = Signature::from_bytes(&sig_bytes);
-
-        verifying_key
-            .verify_strict(message, &signature)
-            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
-
-        Ok(())
+        verify_ed25519_strict(expected_ed25519_pubkey, message, &sig_bytes)
     }
 
     /// Verifies both signatures strictly against externally pinned trust roots.
@@ -349,5 +382,38 @@ mod tests {
             attacker_hybrid.verify(msg, &pqc_key.public, &expected_ed),
             Err(CryptoError::UntrustedKey)
         ));
+    }
+
+    #[test]
+    fn test_ed25519_strict_helpers_and_trust_pinning() {
+        let signing_key = SigningKey::from_bytes(&[0x11u8; 32]);
+        let other_key = SigningKey::from_bytes(&[0x22u8; 32]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let other_pk = other_key.verifying_key().to_bytes();
+        let msg = b"arkhe:ed25519:strict";
+
+        let sig = sign_ed25519(&signing_key, msg);
+        assert!(verify_ed25519_strict(&pk, msg, &sig).is_ok());
+        assert!(verify_ed25519_against(&pk, msg, &sig, &[pk]).is_ok());
+
+        // Empty trusted list fails closed
+        assert!(matches!(
+            verify_ed25519_against(&pk, msg, &sig, &[]),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        // Untrusted key fails closed
+        assert!(matches!(
+            verify_ed25519_against(&pk, msg, &sig, &[other_pk]),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        // Tampered message fails
+        assert!(verify_ed25519_against(&pk, b"tampered", &sig, &[pk]).is_err());
+
+        // Tampered signature fails
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0xFF;
+        assert!(verify_ed25519_against(&pk, msg, &bad_sig, &[pk]).is_err());
     }
 }
