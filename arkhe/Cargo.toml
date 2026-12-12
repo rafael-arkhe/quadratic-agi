@@ -1,13 +1,10 @@
 [workspace]
 members = [
     "crates/arkhe-l10n",
-    "crates/arkhe-core",
     "crates/arkhe-verify",
     "crates/arkhe-crypto",
-    "crates/arkhe-governance",
-    "crates/arkhe-wormgraph",
-    "crates/integration-tests", "crates/arkhe-agents",
     "crates/arkhe-boot",
+    "crates/integration-tests",
 ]
 resolver = "2"
 
@@ -18,9 +15,14 @@ license = "MIT"
 
 [workspace.dependencies]
 arkhe-mmr = { path = "../crates/arkhe-mmr" }
-blake3 = "1"
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
+blake3 = "1.5"
 sha2 = "0.10"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-fips204 = "0.5"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+fips204 = "0.4"
 rand = "0.8"
 hex = "0.4"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

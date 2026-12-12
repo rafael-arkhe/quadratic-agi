@@ -1,7 +1,11 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/common/arkhe-core",
+# Serviços P2P quebrados e a cópia divergente local `crates/common/arkhe-core`
+# foram arquivados conforme `architecture-registry.toml`. Os contratos centrais
+# da AGI agora são consumidos exclusivamente de `rafael-arkhe/arkhe-chain`.
+members = []
+exclude = [
+    "crates/l4-governance/arkhe-ann-spec",
     "crates/common/arkhe-crypto",
     "crates/common/arkhe-test-utils",
     "crates/l1-distribution/arkhe-omninode-client",
@@ -14,11 +18,11 @@ members = [
     "crates/l3-evidence/arkhe-mobile-mmr",
     "crates/l3-evidence/arkhe-mobile-verify",
     "crates/l4-governance/arkhe-openclaw",
-    "crates/l4-governance/arkhe-ann-spec",
     "crates/l4-governance/arkhe-ann-py",
     "services/omninode",
     "services/hyperspace-node",
     "services/l4-governance-gateway",
+    "services/governance-sidecar",
     "mobile/native",
     "tests",
     "arkhe-test",
@@ -32,7 +36,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 arkhe-mmr = { path = "../crates/arkhe-mmr" }
-arkhe-core = { path = "crates/common/arkhe-core" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
 arkhe-crypto = { path = "crates/common/arkhe-crypto" }
 arkhe-test-utils = { path = "crates/common/arkhe-test-utils" }
 arkhe-omninode-client = { path = "crates/l1-distribution/arkhe-omninode-client" }

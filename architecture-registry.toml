@@ -1,0 +1,132 @@
+# Registro Arquitetural Canônico do Ecossistema Arkhe
+#
+# Define a fonte única de verdade por camada arquitetural entre os cinco
+# repositórios Arkhe, preservando as fronteiras de licença existentes.
+
+[registry]
+schema_version = 1
+canonical_source = "rafael-arkhe/arkhe-chain"
+canonical_registry_path = "architecture-registry.toml"
+
+[toolchain]
+rust_edition = "2021"
+baremetal_edition = "2024"
+ed25519_dalek = "2.2"
+sha2 = "0.10"
+rand = "0.8"
+rusqlite = "0.32"
+
+[repositories.arkhe-chain]
+repo = "rafael-arkhe/arkhe-chain"
+license = "Apache-2.0 OR MIT"
+role = "Fonte canônica das seis camadas centrais de execução da AGI e da pilha de cognição"
+min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+
+[repositories.arkhe]
+repo = "rafael-arkhe/arkhe"
+license = "MIT OR Apache-2.0"
+role = "Fonte canônica para verificação formal em Lean, primitivas OVB/PQC e kernel bare-metal no_std"
+min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
+formal_verification_paths = [
+    "lean-llm-agi/AGIKernel.lean",
+    "lean-llm-agi/Boundary.lean",
+]
+ovb_pqc_workspace = "crates"
+
+[repositories.quadratic-agi]
+repo = "rafael-arkhe/quadratic-agi"
+license = "MIT"
+role = "Fonte canônica para pesquisa, especificações de protocolo e arkhe-mmr"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+
+[repositories.arkhe-os]
+repo = "rafael-arkhe/arkhe-os"
+license = "AGPL-3.0-only"
+role = "Consumidor de sistema operacional integrado aos contratos canônicos de arkhe-chain"
+min_rev = "484a096409bc3b242061fd405c623249b563f61a"
+
+[repositories.arkhe-solana]
+repo = "rafael-arkhe/arkhe-solana"
+license = "Apache-2.0 OR MIT"
+role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing)"
+min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
+
+[reserved_crates.arkhe-core]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "kernel/arkhe-core"
+min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+license = "Apache-2.0 OR MIT"
+layer = "kernel"
+description = "Contratos canônicos de WorkIntent, codificação AKG-CBOR-v1 e FormalPredicate"
+
+[reserved_crates.arkhe-kernel]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "kernel/arkhe-kernel"
+min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+license = "Apache-2.0 OR MIT"
+layer = "kernel"
+description = "Portão de contenção e corretor de ações canônico da AGI"
+
+[reserved_crates.arkhe-governance]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-governance"
+min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+license = "Apache-2.0 OR MIT"
+layer = "governance"
+description = "Motor de governança e políticas canônico da AGI"
+
+[reserved_crates.arkhe-verify-core]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "verification/crates/arkhe-verify-core"
+min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+license = "Apache-2.0 OR MIT"
+layer = "verification"
+description = "Núcleo de verificação criptográfica e políticas canônico"
+
+[reserved_crates.arkhe-wormgraph]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "evidence/arkhe-wormgraph"
+min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+license = "Apache-2.0 OR MIT"
+layer = "evidence"
+description = "Grafo de evidências WORM e trilha de proveniência canônica"
+
+[reserved_crates.arkhe-runtime]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "orchestration/arkhe-runtime"
+min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+license = "Apache-2.0 OR MIT"
+layer = "orchestration"
+description = "Runtime unificado de orquestração das camadas da AGI"
+
+[domain_crates.arkhe-kernel-baremetal]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "kernel"
+min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
+description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
+
+[domain_crates.arkhe-mmr]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "crates/arkhe-mmr"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+description = "Implementação normativa no_std AKG-MMR-v2"
+
+[domain_crates.arkhe-solana-billing]
+owner_repo = "rafael-arkhe/arkhe-solana"
+canonical_path = "crates/arkhe-solana-billing"
+min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
+description = "Integração Stripe Connect desambiguada de arkhe-core"
+
+[domain_crates.arkhe-os-wormgraph]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-os-wormgraph"
+min_rev = "484a096409bc3b242061fd405c623249b563f61a"
+license = "AGPL-3.0-only"
+description = "Adaptador de proveniência do arkhe-os integrado ao arkhe-wormgraph canônico"
+
+[domain_crates.arkhe-os-governance]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-os-governance"
+min_rev = "484a096409bc3b242061fd405c623249b563f61a"
+license = "AGPL-3.0-only"
+description = "Quórum local de governança do arkhe-os desambiguado de arkhe-governance"
