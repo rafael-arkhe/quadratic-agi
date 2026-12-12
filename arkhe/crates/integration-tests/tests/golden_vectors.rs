@@ -504,6 +504,24 @@ fn run_golden_vectors_native_and_wasm() {
                         "{name} MMR proof verification failed on {}",
                         v.id
                     );
+
+                    // Negative check: mutated leaf must fail closed.
+                    let mut tampered_leaf =
+                        decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
+                    tampered_leaf[0] ^= 0x01;
+                    assert!(
+                        !verifier.verify_mmr_proof(
+                            profile,
+                            &hex::encode(tampered_leaf),
+                            index as u64,
+                            leaves.len() as u64,
+                            &expected_hashes,
+                            &expected_dirs,
+                            expected_root,
+                        ),
+                        "{name} accepted tampered leaf on {}",
+                        v.id
+                    );
                 }
                 mmr_inclusion_checked += 1;
             }
@@ -612,6 +630,8 @@ fn run_golden_vectors_native_and_wasm() {
                     } else {
                         assert_eq!(result, expected, "{name} C2PA failed on {}", v.id);
                         let claim_bytes = hex::decode(&result).unwrap();
+                        arkhe_core::canonical::decode(&claim_bytes)
+                            .expect("C2PA canonical CBOR must decode under AKG-CBOR-v1");
                         assert_eq!(
                             verifier.blake3_hash(&claim_bytes),
                             expected_hash,

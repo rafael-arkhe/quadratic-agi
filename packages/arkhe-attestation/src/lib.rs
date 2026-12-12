@@ -18,6 +18,9 @@ fn build_record(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> AttestationRecord {
     AttestationRecord {
         name,
@@ -30,11 +33,14 @@ fn build_record(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     }
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode_attestation_cbor<'py>(
     py: Python<'py>,
@@ -48,6 +54,9 @@ fn encode_attestation_cbor<'py>(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -60,6 +69,9 @@ fn encode_attestation_cbor<'py>(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     );
     PyBytes::new(py, &rec.to_canonical_cbor())
 }
@@ -72,7 +84,7 @@ fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_digest(
     name: String,
@@ -85,6 +97,9 @@ fn attestation_digest(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> String {
     let rec = build_record(
         name,
@@ -97,12 +112,15 @@ fn attestation_digest(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     );
     hex::encode(rec.compute_digest())
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_signing_message<'py>(
     py: Python<'py>,
@@ -116,6 +134,9 @@ fn attestation_signing_message<'py>(
     counterexamples_survived: u64,
     counterexamples_equivalent: u64,
     record_hash: Option<String>,
+    signature_algorithm: Option<String>,
+    signer_public_key: Option<Vec<u8>>,
+    signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -128,6 +149,9 @@ fn attestation_signing_message<'py>(
         counterexamples_survived,
         counterexamples_equivalent,
         record_hash,
+        signature_algorithm,
+        signer_public_key,
+        signature,
     );
     PyBytes::new(py, &rec.signing_message())
 }
@@ -157,7 +181,7 @@ fn verify_ed25519(
     signature: &[u8],
     trusted_keys: Vec<Vec<u8>>,
 ) -> bool {
-    evidence::verify_ed25519_pinned(public_key, message, signature, &trusted_keys)
+    evidence::verify_ed25519(public_key, message, signature, &trusted_keys)
 }
 
 #[pyfunction]
@@ -188,115 +212,7 @@ fn verify_mldsa65(
     signature: &[u8],
     trusted_keys: Vec<Vec<u8>>,
 ) -> bool {
-    evidence::verify_mldsa65_pinned(public_key, message, signature, &trusted_keys)
-}
-
-#[pyfunction]
-fn encode_signed_attestation_cbor<'py>(
-    py: Python<'py>,
-    attestation_cbor: &[u8],
-    digest_blake3: String,
-    signature_algorithm: String,
-    signer_public_key: &[u8],
-    signature: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    // Validate embedded attestation CBOR before wrapping in the signed envelope.
-    let rec = AttestationRecord::from_canonical_cbor(attestation_cbor)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let mut map = BTreeMap::new();
-    map.insert(
-        CborValue::Text("attestation".into()),
-        CborValue::Bytes(rec.to_canonical_cbor()),
-    );
-    map.insert(
-        CborValue::Text("digest_blake3".into()),
-        CborValue::Text(digest_blake3),
-    );
-    map.insert(
-        CborValue::Text("signature_algorithm".into()),
-        CborValue::Text(signature_algorithm),
-    );
-    map.insert(
-        CborValue::Text("signer_public_key".into()),
-        CborValue::Bytes(signer_public_key.to_vec()),
-    );
-    map.insert(
-        CborValue::Text("signature".into()),
-        CborValue::Bytes(signature.to_vec()),
-    );
-    let encoded = canonical::encode(&CborValue::Map(map))
-        .map_err(|e| PyValueError::new_err(format!("canonical CBOR encode error: {:?}", e)))?;
-    Ok(PyBytes::new(py, &encoded))
-}
-
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-fn decode_signed_attestation_cbor<'py>(
-    py: Python<'py>,
-    data: &[u8],
-) -> PyResult<(
-    String,
-    String,
-    String,
-    Bound<'py, PyBytes>,
-    Bound<'py, PyBytes>,
-)> {
-    let val = canonical::decode(data)
-        .map_err(|e| PyValueError::new_err(format!("canonical CBOR decode error: {:?}", e)))?;
-    let CborValue::Map(map) = val else {
-        return Err(PyValueError::new_err(
-            "signed attestation root must be a CBOR map",
-        ));
-    };
-    if map.len() != 5 {
-        return Err(PyValueError::new_err(format!(
-            "signed attestation must have exactly 5 fields, got {}",
-            map.len()
-        )));
-    }
-    let get_text = |key: &str| -> PyResult<String> {
-        match map.get(&CborValue::Text(key.into())) {
-            Some(CborValue::Text(s)) => Ok(s.clone()),
-            Some(_) => Err(PyValueError::new_err(format!(
-                "invalid type for field: {}",
-                key
-            ))),
-            None => Err(PyValueError::new_err(format!(
-                "missing required field: {}",
-                key
-            ))),
-        }
-    };
-    let get_bytes = |key: &str| -> PyResult<Vec<u8>> {
-        match map.get(&CborValue::Text(key.into())) {
-            Some(CborValue::Bytes(b)) => Ok(b.clone()),
-            Some(_) => Err(PyValueError::new_err(format!(
-                "invalid type for field: {}",
-                key
-            ))),
-            None => Err(PyValueError::new_err(format!(
-                "missing required field: {}",
-                key
-            ))),
-        }
-    };
-
-    let att_cbor = get_bytes("attestation")?;
-    let rec = AttestationRecord::from_canonical_cbor(&att_cbor)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let att_json = serde_json::to_string(&rec).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let digest_blake3 = get_text("digest_blake3")?;
-    let signature_algorithm = get_text("signature_algorithm")?;
-    let signer_public_key = get_bytes("signer_public_key")?;
-    let signature = get_bytes("signature")?;
-
-    Ok((
-        att_json,
-        digest_blake3,
-        signature_algorithm,
-        PyBytes::new(py, &signer_public_key),
-        PyBytes::new(py, &signature),
-    ))
+    evidence::verify_mldsa65(public_key, message, signature, &trusted_keys)
 }
 
 #[pyfunction]

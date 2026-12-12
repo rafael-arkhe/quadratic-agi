@@ -1,15 +1,6 @@
 from dataclasses import dataclass
-from typing import Optional, Sequence, Union
-
-from arkhe_attestation import (
-    SIGNATURE_ALGORITHM_ED25519,
-    SIGNATURE_ALGORITHM_MLDSA65,
-    Attestation,
-    GateDecision,
-    SignedAttestation,
-    evaluate,
-    evaluate_signed,
-)
+from typing import Optional, Sequence
+from arkhe_attestation import Attestation, evaluate
 
 
 @dataclass(frozen=True)
@@ -27,6 +18,9 @@ class VerifierAttestation(Attestation):
         mutants_survived=0,
         mutants_equivalent=0,
         record_hash: Optional[str] = None,
+        signature_algorithm: Optional[str] = None,
+        signer_public_key: Optional[bytes] = None,
+        signature: Optional[bytes] = None,
     ):
         return cls(
             name=name,
@@ -39,6 +33,9 @@ class VerifierAttestation(Attestation):
             counterexamples_survived=mutants_survived,
             counterexamples_equivalent=mutants_equivalent,
             record_hash=record_hash,
+            signature_algorithm=signature_algorithm,
+            signer_public_key=signer_public_key,
+            signature=signature,
         )
 
     def to_signed_mldsa65(
@@ -66,14 +63,7 @@ def sign_verifier_attestation(
 
 
 def evaluate_verifier(
-    att: Union[SignedAttestation, VerifierAttestation],
-    trusted_keys: Optional[Sequence[bytes]] = None,
-) -> GateDecision:
-    if isinstance(att, SignedAttestation):
-        if trusted_keys is None:
-            return GateDecision(
-                False,
-                "trusted_keys obrigatório para avaliar SignedAttestation",
-            )
-        return evaluate_signed(att, trusted_keys)
+    att: VerifierAttestation,
+    trusted_keys: Sequence[bytes],
+):
     return evaluate(att, trusted_keys=trusted_keys)
