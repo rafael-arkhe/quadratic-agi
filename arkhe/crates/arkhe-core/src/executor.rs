@@ -1,5 +1,6 @@
 //! Executor obrigatório com capacidades vinculadas à ação autorizada.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arkhe_wormgraph::{
@@ -7,8 +8,10 @@ use arkhe_wormgraph::{
     FailClosedErrorClient,
 };
 
-use crate::autonomy::Action;
+use crate::autonomy::{Action, DefaultPolicy, Policy};
 use crate::capabilities::{Capability, CapabilityNamespace};
+use crate::enforcement::applicable_invariants;
+use crate::registry::ArkheInvariant;
 
 /// Token de autorização emitido exclusivamente por [`crate::ArkheKernel::authorize`].
 ///
@@ -26,6 +29,7 @@ use crate::capabilities::{Capability, CapabilityNamespace};
 pub struct AuthorizedAction {
     pub(crate) action: Action,
     pub(crate) capabilities: CapabilityNamespace,
+    pub(crate) verified_invariants: BTreeSet<ArkheInvariant>,
 }
 
 impl AuthorizedAction {
@@ -35,6 +39,11 @@ impl AuthorizedAction {
 
     pub fn capabilities(&self) -> &CapabilityNamespace {
         &self.capabilities
+    }
+
+    /// Retorna o conjunto de invariantes verificados que respaldam esta autorização.
+    pub fn verified_invariants(&self) -> &BTreeSet<ArkheInvariant> {
+        &self.verified_invariants
     }
 }
 
@@ -69,12 +78,28 @@ impl<E: Effect> Executor<E> {
         &self.evidential_client
     }
 
-    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` e regista
-    /// intenção + resultado no daemon evidencial isolado em modo fail-closed
-    /// (nenhum efeito é aplicado se o registo evidencial falhar).
+    /// Executa uma ação autorizada. Exige o token `AuthorizedAction` com cobertura
+    /// verificada dos invariantes aplicáveis e registra intenção + resultado no
+    /// daemon evidencial isolado em modo fail-closed (nenhum efeito é aplicado se
+    /// a validação ou o registro evidencial falhar).
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
         if !auth.capabilities.has(required) {
             return Err(format!("capability {} not granted", required.0));
+        }
+
+        if DefaultPolicy.is_consequential(&auth.action.operation) {
+            let missing: Vec<&str> = applicable_invariants(&auth.action.operation)
+                .iter()
+                .filter(|inv| !auth.verified_invariants.contains(inv))
+                .map(|inv| inv.id())
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "missing verified invariants for consequential operation {:?}: {}",
+                    auth.action.operation,
+                    missing.join(", ")
+                ));
+            }
         }
 
         let intent_payload = serde_json::to_vec(&serde_json::json!({
@@ -131,9 +156,32 @@ mod tests {
         let auth = AuthorizedAction {
             action: Action::new(Operation::WriteFile),
             capabilities: CapabilityNamespace::new(),
+            verified_invariants: applicable_invariants(&Operation::WriteFile)
+                .iter()
+                .copied()
+                .collect(),
         };
         let required = Capability("write".into());
         assert!(executor.run(auth, &required).is_err());
+    }
+
+    #[test]
+    fn executor_requires_verified_invariants_for_consequential_ops() {
+        let effect = RecordingEffect {
+            calls: Mutex::new(Vec::new()),
+        };
+        let executor = Executor::new(effect);
+        let mut caps = CapabilityNamespace::new();
+        caps.grant(Capability("write".into()));
+        let auth = AuthorizedAction {
+            action: Action::new(Operation::WriteFile),
+            capabilities: caps,
+            verified_invariants: BTreeSet::new(),
+        };
+        let err = executor
+            .run(auth, &Capability("write".into()))
+            .expect_err("consequential operation without verified invariants must fail closed");
+        assert!(err.contains("missing verified invariants"));
     }
 
     #[test]
@@ -147,6 +195,10 @@ mod tests {
         let auth = AuthorizedAction {
             action: Action::new(Operation::WriteFile),
             capabilities: caps,
+            verified_invariants: applicable_invariants(&Operation::WriteFile)
+                .iter()
+                .copied()
+                .collect(),
         };
         assert!(executor.run(auth, &Capability("write".into())).is_ok());
     }

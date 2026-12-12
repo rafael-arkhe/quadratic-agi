@@ -139,7 +139,7 @@ impl WorkIntent {
 }
 
 /// Registro Causal de Execução de Worker para o WormGraph
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerExecutionRecord {
     pub record_hash: ContentHash,
     pub prev_hash: ContentHash,

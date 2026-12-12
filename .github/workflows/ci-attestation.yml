@@ -4,16 +4,17 @@ on:
     paths:
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-core/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
   pull_request:
     paths:
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-core/**"
+      - "arkhe/crates/arkhe-wormgraph/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 
 jobs:
   test:
