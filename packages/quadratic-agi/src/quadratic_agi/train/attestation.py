@@ -1,5 +1,7 @@
-from dataclasses import dataclass
-from typing import Optional, Sequence, Union
+from dataclasses import dataclass, replace
+import hashlib
+import json
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from arkhe_attestation import (
     SIGNATURE_ALGORITHM_ED25519,
@@ -91,6 +93,70 @@ def evaluate_verifier(
 ) -> GateDecision:
     return evaluate(
         att,
+        trusted_keys=trusted_keys,
+        trusted_ed25519_keys=trusted_ed25519_keys,
+        trusted_mldsa65_keys=trusted_mldsa65_keys,
+        ed25519_public_key=ed25519_public_key,
+        ed25519_signature=ed25519_signature,
+        mldsa65_public_key=mldsa65_public_key,
+        mldsa65_signature=mldsa65_signature,
+    )
+
+
+def attest_checkpoint_evaluation(
+    name: str,
+    eval_results: dict,
+    checkpoint_hash: str,
+    tree_commit: str,
+    secret_key: bytes,
+    public_key: bytes,
+    algorithm: str = SIGNATURE_ALGORITHM_MLDSA65,
+) -> SignedAttestation:
+    """Cria e assina uma atestação criptográfica para avaliação de checkpoint treinado."""
+    total = int(eval_results.get("total", 0))
+    failed = int(eval_results.get("failed", 0))
+    passed = int(eval_results.get("passed", max(0, total - failed)))
+    per_kind = eval_results.get("per_kind_accuracy") or {}
+    invariant_count = max(1, len(per_kind)) if per_kind else max(1, total)
+    falsifier_count = max(invariant_count, total)
+    status = "verified" if total > 0 and failed == 0 and passed == total else "failed"
+
+    from dataclasses import replace
+
+    base = VerifierAttestation.from_domain(
+        name=name,
+        invariant_count=invariant_count,
+        falsifier_count=falsifier_count,
+        status=status,
+        verifier_hash=checkpoint_hash,
+        tree_commit=tree_commit,
+        mutants_executed=total,
+        mutants_survived=failed,
+        mutants_equivalent=0,
+    )
+    base_with_hash = replace(base, record_hash=base.compute_record_hash())
+    return sign_verifier_attestation(
+        base_with_hash,
+        secret_key=secret_key,
+        public_key=public_key,
+        algorithm=algorithm,
+    )
+
+
+def verify_checkpoint_attestation(
+    signed_att: Union[VerifierAttestation, SignedAttestation],
+    trusted_keys: Optional[Sequence[bytes]] = None,
+    *,
+    trusted_ed25519_keys: Sequence[bytes] = (),
+    trusted_mldsa65_keys: Sequence[bytes] = (),
+    ed25519_public_key: Optional[bytes] = None,
+    ed25519_signature: Optional[bytes] = None,
+    mldsa65_public_key: Optional[bytes] = None,
+    mldsa65_signature: Optional[bytes] = None,
+) -> GateDecision:
+    """Valida a atestação de checkpoint em modo fail-closed via evaluate_verifier."""
+    return evaluate_verifier(
+        signed_att,
         trusted_keys=trusted_keys,
         trusted_ed25519_keys=trusted_ed25519_keys,
         trusted_mldsa65_keys=trusted_mldsa65_keys,

@@ -47,6 +47,14 @@ use std::sync::Arc;
 
 use arkhe_wormgraph::{current_unix_timestamp, EvidentialLogClient, UnixEvidentialClient};
 
+/// **Legado fora do caminho canônico da AGI.**
+///
+/// O binário canônico de produção da AGI (conectando Cognição, Verificação Formal Lean 4,
+/// Contenção fail-closed, Proveniência `PgWormGraph` e Execução `LiveDispatchPipeline`)
+/// está consolidado em `arkhe-chain/orchestration/arkhe-runtime`.
+#[deprecated(
+    note = "Legado fora do caminho canônico; utilize arkhe-chain/orchestration/arkhe-runtime como runtime canônico da AGI."
+)]
 pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     gate: FailClosedGate,
     limits: AutonomyLimits<P>,
@@ -54,6 +62,7 @@ pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     evidential_client: Arc<dyn EvidentialLogClient>,
 }
 
+#[allow(deprecated)]
 impl<P: Policy> ArkheKernel<P> {
     pub fn new(
         gate: FailClosedGate,
@@ -401,6 +410,17 @@ mod tests {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
+        // Gate parcial sem cobertura de WriteFile deve falhar em modo fail-closed.
+        let partial_kernel = ArkheKernel::new(
+            FailClosedGate::new(),
+            AutonomyLimits {
+                policy: DefaultPolicy,
+                allow_consequential: true,
+            },
+            caps.clone(),
+        );
+        assert!(partial_kernel.authorize(&write_action).is_err());
+
         let client = test_client();
         let kernel = ArkheKernel::with_evidential_client(
             standard_gate(trust_store),
@@ -416,6 +436,9 @@ mod tests {
             auth.operation_digest(),
             write_action.canonical_digest().unwrap()
         );
+        for inv in applicable_invariants(&write_action.operation) {
+            assert!(auth.verified_invariants().contains(inv));
+        }
 
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
@@ -436,7 +459,7 @@ mod tests {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
-        let kernel = ArkheKernel::new(gate, limits, caps);
+        let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, test_client());
 
         assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
         assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());

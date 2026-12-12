@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 import random
 
 from ..core.quadratic_audit_v7 import (
@@ -10,6 +10,8 @@ from ..core.quadratic_audit_v7 import (
     h_to_g,
     is_agl_equivalent,
 )
+
+DEFAULT_TASK_KINDS = ("classify_graph", "compute_arf", "agl_equiv")
 
 
 @dataclass
@@ -23,30 +25,73 @@ class Task:
 
 
 class TaskGenerator:
-    def __init__(self, seed: int = 0):
-        self.rng = random.Random(seed)
-        self._sol_cache: Dict[int, List[dict]] = {}
+    """Gerador híbrido de tarefas algébricas.
 
-    def _get_solutions(self, k: int) -> List[dict]:
+    - Para ``k <= 4``, usa cache de enumeração CP-SAT completa.
+    - Para ``k >= 5``, usa amostragem CP-SAT limitada sob demanda, mantendo a
+      exigência de ``HAS_BOOLCRYPT`` para tarefas ``agl_equiv``.
+    """
+
+    def __init__(
+        self,
+        seed: int = 0,
+        bounded_timeout: int = 10,
+        bounded_batch_size: int = 64,
+    ):
+        self.rng = random.Random(seed)
+        self.bounded_timeout = bounded_timeout
+        self.bounded_batch_size = bounded_batch_size
+        self._sol_cache: Dict[int, List[dict]] = {}
+        self._bounded_pool: Dict[int, List[dict]] = {}
+
+    def _get_solutions(
+        self,
+        k: int,
+        *,
+        timeout: Optional[int] = None,
+        max_solutions: Optional[int] = None,
+    ) -> List[dict]:
         if k <= 0:
             raise ValueError(f"Dimensão inválida k={k}; esperado k >= 1")
-        if k > 4:
-            raise ValueError(
-                f"Amostragem CP-SAT em TaskGenerator suporta apenas k <= 4 "
-                f"(recebido k={k}); para k >= 5 não há cache completo nem "
-                "oráculo AGL garantido."
-            )
-        if k not in self._sol_cache:
-            sols, timed_out = enumerate_quadratic_h(k, verbose=False)
-            if timed_out or not sols:
-                raise RuntimeError(
-                    f"Falha ao enumerar soluções CP-SAT completas para k={k}"
-                )
-            self._sol_cache[k] = sols
-        return self._sol_cache[k]
+        if k <= 4:
+            if k not in self._sol_cache:
+                sols, timed_out = enumerate_quadratic_h(k, verbose=False)
+                if timed_out or not sols:
+                    raise RuntimeError(
+                        f"Falha ao enumerar soluções CP-SAT completas para k={k}"
+                    )
+                self._sol_cache[k] = sols
+            return self._sol_cache[k]
 
-    def _sample_sol(self, k: int) -> dict:
-        sols = self._get_solutions(k)
+        return self._sample_bounded_pool(k)
+
+    def _sample_bounded_pool(self, k: int) -> List[dict]:
+        pool = self._bounded_pool.get(k)
+        if not pool:
+            sols, _ = enumerate_quadratic_h(
+                k,
+                timeout=self.bounded_timeout,
+                max_solutions=self.bounded_batch_size,
+                verbose=False,
+            )
+            if not sols:
+                raise RuntimeError(
+                    f"Falha na amostragem CP-SAT limitada sob demanda para k={k}"
+                )
+            self._bounded_pool[k] = sols
+            pool = sols
+        return pool
+
+    def _sample_sol(
+        self,
+        k: int,
+        *,
+        timeout: Optional[int] = None,
+        max_solutions: Optional[int] = None,
+    ) -> dict:
+        sols = self._get_solutions(
+            k, timeout=timeout, max_solutions=max_solutions
+        )
         sol = self.rng.choice(sols)
         return {
             "a0": sol["a0"],
@@ -54,9 +99,46 @@ class TaskGenerator:
             "aij": dict(sol["aij"]),
         }
 
-    def generate(self, kind: str, k: int = 4) -> Task:
+    def curriculum_k(
+        self,
+        step: int,
+        total_steps: int,
+        k_schedule: Sequence[int] = (2, 3, 4),
+    ) -> int:
+        if not k_schedule:
+            raise ValueError("k_schedule não pode ser vazio")
+        if total_steps <= 1:
+            return int(k_schedule[-1])
+        progress = max(0.0, min(0.999999, step / float(total_steps)))
+        idx = int(progress * len(k_schedule))
+        return int(k_schedule[idx])
+
+    def sample_curriculum(
+        self,
+        step: int,
+        total_steps: int,
+        kinds: Sequence[str] = DEFAULT_TASK_KINDS,
+        k_schedule: Sequence[int] = (2, 3, 4),
+    ) -> Task:
+        k = self.curriculum_k(step, total_steps, k_schedule=k_schedule)
+        kind = self.rng.choice(list(kinds))
+        task = self.generate(kind=kind, k=k)
+        task.metadata["curriculum_step"] = step
+        task.metadata["curriculum_k"] = k
+        return task
+
+    def generate(
+        self,
+        kind: str,
+        k: int = 4,
+        *,
+        timeout: Optional[int] = None,
+        max_solutions: Optional[int] = None,
+    ) -> Task:
         if kind == "classify_graph":
-            sol = self._sample_sol(k)
+            sol = self._sample_sol(
+                k, timeout=timeout, max_solutions=max_solutions
+            )
             gtype, cycles = classify_h_graph(sol, k)
             return Task(
                 id=f"classify_{k}_{self.rng.randint(0, 10**9)}",
@@ -64,10 +146,13 @@ class TaskGenerator:
                 prompt=f"Classifique o grafo de h: {sol}",
                 payload={"sol": sol, "k": k},
                 solution=(gtype, list(cycles)),
+                metadata={"k": k, "bounded_search": k >= 5},
             )
 
         if kind == "compute_arf":
-            sol = self._sample_sol(k)
+            sol = self._sample_sol(
+                k, timeout=timeout, max_solutions=max_solutions
+            )
             rank, arf = compute_arf_binary(sol, k)
             return Task(
                 id=f"arf_{k}_{self.rng.randint(0, 10**9)}",
@@ -75,6 +160,7 @@ class TaskGenerator:
                 prompt=f"Calcule (rank, Arf) para h: {sol}",
                 payload={"sol": sol, "k": k},
                 solution=(rank, arf),
+                metadata={"k": k, "bounded_search": k >= 5},
             )
 
         if kind == "agl_equiv":
@@ -82,8 +168,12 @@ class TaskGenerator:
                 raise ValueError(
                     f"Oráculo AGL indisponível para k={k} (boolcrypt não instalado)"
                 )
-            sol1 = self._sample_sol(k)
-            sol2 = self._sample_sol(k)
+            sol1 = self._sample_sol(
+                k, timeout=timeout, max_solutions=max_solutions
+            )
+            sol2 = self._sample_sol(
+                k, timeout=timeout, max_solutions=max_solutions
+            )
             g1 = h_to_g(sol1, k)
             g2 = h_to_g(sol2, k)
             X = frozenset(x for x, v in g1.items() if v == 1)
@@ -100,6 +190,7 @@ class TaskGenerator:
                 prompt=f"X e Y são AGL-equivalentes? X={sorted(X)}, Y={sorted(Y)}",
                 payload={"X": X, "Y": Y, "k": k},
                 solution=bool(answer),
+                metadata={"k": k, "bounded_search": k >= 5},
             )
 
         raise ValueError(f"Unknown task kind: {kind}")

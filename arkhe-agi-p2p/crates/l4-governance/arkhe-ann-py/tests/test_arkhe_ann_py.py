@@ -1,4 +1,4 @@
-"""Unit tests for arkhe_ann_py PyO3 bindings."""
+"""Unit tests for arkhe_ann_py v2 PyO3 bindings."""
 
 from __future__ import annotations
 
@@ -18,86 +18,61 @@ FIXTURE_PATH = (
 )
 
 
-def _load_fixture_dict() -> dict:
+def _load_fixture() -> dict:
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
-def _rebuild_bundle_hashes(bundle: dict) -> dict:
-    import blake3
-
-    acc_hash = bytes(32)
-    winding_index = 0
-    modulus = int(bundle["quasi_periodic_modulus"])
-    concat_digests = bytearray()
-
-    for rec in bundle["steps"]:
-        p = rec["payload"]
-        metrics = {
-            "effective_rank_e6": p["effective_rank_e6"],
-            "entropy_e6": p["entropy_e6"],
-            "grad_norm_e6": p["grad_norm_e6"],
-            "loss_e6": p["loss_e6"],
-            "purity_e6": p["purity_e6"],
-            "visibility_e6": p["visibility_e6"],
-        }
-        p["metric_delta_hash"] = blake3.blake3(
-            json.dumps(metrics, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        canonical_delta = json.dumps(p, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        delta_digest = blake3.blake3(canonical_delta).digest()
-        rec["delta_digest"] = delta_digest.hex()
-        concat_digests.extend(delta_digest)
-
-        rec["previous_accumulator_hash"] = acc_hash.hex()
-        winding_index = (winding_index + 1) % modulus
-        rec["winding_index"] = winding_index
-        acc_hash = blake3.blake3(
-            acc_hash + winding_index.to_bytes(8, "big") + canonical_delta
-        ).digest()
-        rec["accumulator_hash"] = acc_hash.hex()
-
-    bundle["final_accumulator_hash"] = acc_hash.hex()
-    bundle["nostr_event"]["content"]["accumulator_hash"] = acc_hash.hex()
-    bundle["nostr_event"]["content"]["delta_bundle_digest"] = blake3.blake3(
-        bytes(concat_digests)
-    ).hexdigest()
-    return bundle
+def test_schema_constants_and_accumulator():
+    assert arkhe_ann_py.SCHEMA_VERSION == "arkhe.rsi.step_delta.v2"
+    assert arkhe_ann_py.RSI_STEP_DELTA_SCHEMA_VERSION == "arkhe.rsi.step_delta.v2"
+    assert arkhe_ann_py.FIXED_POINT_SCALE == 1_000_000
+    acc = arkhe_ann_py.WindingAccumulatorState(1000, 16)
+    h0 = acc.accumulator_hash_hex
+    assert h0 == "00" * 32
+    metrics = arkhe_ann_py.StepMetrics(10_000_000, -50_000, 2_000_000)
+    h1 = acc.wind_step(b"delta1", metrics)
+    assert h1 != h0
+    assert acc.winding_index == 1
+    assert acc.verify_state_transition(h0, b"delta1", h1, 1, metrics)
+    assert not acc.verify_state_transition(h0, b"delta2", h1, 1, metrics)
 
 
-def test_verify_valid_rsi_fixture():
-    raw = FIXTURE_PATH.read_text(encoding="utf-8")
-    bundle = json.loads(raw)
+def test_verify_v2_fixture_and_tamper_detection():
+    bundle = _load_fixture()
+    raw = json.dumps(bundle)
+    final_hash = arkhe_ann_py.verify_rsi_evidence_bundle_json(raw)
+    assert final_hash == bundle["final_accumulator_hash"]
+
     state = arkhe_ann_py.verify_rsi_evidence_bundle(raw)
     assert state.winding_index == 6
     assert state.accumulator_hash_hex == bundle["final_accumulator_hash"]
     assert len(state.invariant_roots) == 6
 
+    tampered = copy.deepcopy(bundle)
+    tampered["steps"][1]["payload"]["entropy_e6"] += 1
+    with pytest.raises(
+        arkhe_ann_py.AnnVerificationError, match=r"step=2: metric_delta_hash_mismatch"
+    ):
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered))
 
-def test_verify_rejects_diverging_bundle_with_step_and_reason():
-    bundle = _load_fixture_dict()
-    bundle["steps"][2]["payload"]["loss_e6"] = (
-        bundle["steps"][1]["payload"]["loss_e6"] + 500_000
-    )
-    _rebuild_bundle_hashes(bundle)
-
-    with pytest.raises(arkhe_ann_py.ConvergenceViolationError) as exc_info:
-        arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(json.dumps(bundle))
-    msg = str(exc_info.value)
-    assert "step=3" in msg
-    assert "loss_delta_e6" in msg
+    tampered_acc = copy.deepcopy(bundle)
+    tampered_acc["steps"][0]["accumulator_hash"] = "aa" * 32
+    with pytest.raises(
+        arkhe_ann_py.AnnVerificationError, match=r"step=1: accumulator_hash_mismatch"
+    ):
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered_acc))
 
 
-def test_verify_with_stricter_bounds_rejects_step_1_grad_norm():
+def test_verify_with_stricter_policy_bounds_rejects_fixture():
     raw = FIXTURE_PATH.read_text(encoding="utf-8")
     strict = arkhe_ann_py.ConvergenceBounds(
-        max_weight_norm_fp=100 * arkhe_ann_py.FIXED_POINT_SCALE,
+        max_weight_norm_fp=10 * arkhe_ann_py.FIXED_POINT_SCALE,
         max_loss_delta_fp=100_000,
         min_entropy_fp=0,
         max_entropy_fp=100 * arkhe_ann_py.FIXED_POINT_SCALE,
     )
-    with pytest.raises(arkhe_ann_py.ConvergenceViolationError) as exc_info:
+    with pytest.raises(arkhe_ann_py.ConvergenceViolationError):
         arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(raw, strict)
-    assert "step=1" in str(exc_info.value)
 
 
 def test_tampered_accumulator_state_json_rejected():

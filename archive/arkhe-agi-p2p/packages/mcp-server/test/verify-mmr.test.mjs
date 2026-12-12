@@ -18,7 +18,7 @@ const wasm = require("../wasm/arkhe_mmr.js");
 
 const goldenVectorsPath = path.resolve(
   __dirname,
-  "../../../../tests/golden_vectors.json"
+  "../../../../../tests/golden_vectors.json"
 );
 const goldenVectors = JSON.parse(fs.readFileSync(goldenVectorsPath, "utf8"));
 const emptyMmrVector = goldenVectors.vectors.find(

@@ -13,6 +13,15 @@ from agi_core.metacognition import (
     VerificationOutcome,
 )
 
+from ..core.quadratic_audit_v7 import (
+    classify_h_graph,
+    compute_arf_binary,
+    find_xor_translation,
+    h_to_g,
+    is_affine_subspace_or_coset,
+    is_coset_pair,
+    span_of_diffs,
+)
 from .tasks import Task, TaskGenerator
 from .verifiers import verify
 
@@ -80,8 +89,35 @@ class QuadraticEnv:
         self.rollback_manager.save_checkpoint(cp_id, layers)
         return cp_id
 
-    def reset(self, kind: str = "classify_graph", k: int = 4) -> Dict[str, Any]:
-        self.task = self.task_generator.generate(kind, k)
+        if tool_name == "eval_h_to_g":
+            if "sol" in payload:
+                g = h_to_g(payload["sol"], k)
+                pos = sum(1 for v in g.values() if v == 1)
+                neg = sum(1 for v in g.values() if v == -1)
+                zeros = sum(1 for v in g.values() if v == 0)
+                return {
+                    "support_pos": pos,
+                    "support_neg": neg,
+                    "zeros": zeros,
+                    "domain_size": 1 << k,
+                }
+            X = payload.get("X", frozenset())
+            Y = payload.get("Y", frozenset())
+            return {
+                "X_is_affine": bool(is_affine_subspace_or_coset(X)),
+                "Y_is_affine": bool(is_affine_subspace_or_coset(Y)),
+                "symmetric_diff_size": len(set(X) ^ set(Y)),
+            }
+
+        return {"error": f"ferramenta desconhecida: {tool_name}", "args": dict(args)}
+
+    def reset(
+        self,
+        kind: str = "classify_graph",
+        k: int = 4,
+        task: Optional[Task] = None,
+    ) -> Dict[str, Any]:
+        self.task = task if task is not None else self.task_generator.generate(kind, k)
         self.steps = 0
         self._save_env_checkpoint()
         return {"prompt": self.task.prompt, "kind": self.task.kind}
