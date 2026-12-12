@@ -7,11 +7,22 @@
 //! pode reescrever a cadeia inteira. Deteção de reescrita requer
 //! âncora externa (log de transparência).
 
+pub mod daemon;
+pub mod mmr;
+
 pub use arkhe_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
     verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
     PROFILE_DIGEST_HEX, PROFILE_ID,
 };
+pub use daemon::{
+    current_unix_timestamp, spawn_ephemeral_isolated_client, spawn_isolated_daemon,
+    verify_records_against_anchor, EvidentialError, EvidentialLogClient, EvidentialReceipt,
+    EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient, FileCheckpointAnchor,
+    IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, SignedCheckpoint,
+    UnixEvidentialClient, GENESIS_HASH,
+};
+pub use mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof};
 
 #[derive(Debug, Clone)]
 pub struct AuditNode {
