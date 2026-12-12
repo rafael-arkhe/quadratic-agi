@@ -6,15 +6,23 @@ license.workspace = true
 
 [dependencies]
 arkhe-core.workspace = true
-arkhe-tee.workspace = true
+blake3.workspace = true
+hex.workspace = true
+dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+halo2-axiom = { version = "0.5.3", default-features = false, features = ["circuit-params"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arkhe-tee.workspace = true
 
 [features]
-default = []
+default = ["zkml-halo2"]
+zkml-halo2 = ["dep:halo2-axiom"]
 pccs = ["arkhe-tee/pccs"]
+zkml-halo2 = []
+zkml-risc0 = []
 
 [dev-dependencies]
-dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }

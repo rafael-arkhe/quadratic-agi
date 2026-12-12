@@ -24,5 +24,6 @@ jobs:
           cache: pip
           cache-dependency-path: packages/quadratic-agi/pyproject.toml
       - run: pip install -e packages/arkhe-attestation
+      - run: pip install -e packages/agi-core
       - run: pip install -e "packages/quadratic-agi[dev]"
       - run: pytest packages/quadratic-agi/ -m "not very_slow"

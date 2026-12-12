@@ -1,8 +1,28 @@
+import copy
 import importlib.metadata
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Protocol, runtime_checkable
 
 from .state_store import StateSnapshot, StateStore
+
+
+def _clone_state(value: Any) -> Any:
+    """Recursively clones state containers, converting read-only mappings to dicts."""
+    if isinstance(value, Mapping):
+        return {k: _clone_state(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_state(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_state(v) for v in value)
+    return copy.deepcopy(value)
+
+
+class RollbackCompensationError(RuntimeError):
+    """Raised when compensating rollback after a mid-restore failure fails."""
+
+
+class RollbackVerificationError(RuntimeError):
+    """Raised when post-restore live state fails verification against target state."""
 
 
 @runtime_checkable
@@ -20,6 +40,19 @@ class RestorableLayer(Protocol):
 
     def read_state(self) -> Any:
         """Reads the layer's active frozen state from the bound StateStore."""
+        ...
+
+
+@runtime_checkable
+class CaptureRestoreLayer(Protocol):
+    """Protocol for registered layer plugins that support imperative state capture and restoration."""
+
+    def capture_state(self) -> Any:
+        """Captures and returns the layer's current live state."""
+        ...
+
+    def restore_state(self, state: Any) -> None:
+        """Restores the layer's live state from the given snapshot."""
         ...
 
 
@@ -114,6 +147,12 @@ class Registry:
             plugin.bind_store(self._state_store)
         self._plugins[name] = plugin
 
+    def has_plugin(self, name: str) -> bool:
+        """
+        Returns True if a plugin with the given name is registered.
+        """
+        return name in self._plugins
+
     def resolve(self, name: str) -> Any:
         """
         Resolves and returns a registered plugin.
@@ -122,20 +161,54 @@ class Registry:
             raise KeyError(f"Plugin '{name}' not found in registry.")
         return self._plugins[name]
 
+    @staticmethod
+    def _compensate(
+        mutated: list[tuple[str, CaptureRestoreLayer, Any]],
+        trigger_error: Exception,
+    ) -> None:
+        comp_errors: list[str] = []
+        for layer_name, plugin, pre_state in reversed(mutated):
+            try:
+                plugin.restore_state(_clone_state(pre_state))
+                restored_pre = _clone_state(plugin.capture_state())
+                if restored_pre != pre_state:
+                    comp_errors.append(
+                        f"layer '{layer_name}' did not match pre-rollback snapshot after compensation"
+                    )
+            except Exception as comp_exc:
+                comp_errors.append(f"layer '{layer_name}': {comp_exc}")
+        if comp_errors:
+            raise RollbackCompensationError(
+                f"Compensating restore failed after '{trigger_error}': {'; '.join(comp_errors)}"
+            ) from trigger_error
+
+    @staticmethod
+    def _compensate_best_effort(
+        mutated: list[tuple[str, CaptureRestoreLayer, Any]],
+    ) -> None:
+        for _, plugin, pre_state in reversed(mutated):
+            try:
+                plugin.restore_state(_clone_state(pre_state))
+            except Exception:
+                pass
+
     def validate_layers(self, layer_names: Any) -> None:
         """
-        Validates that every layer name is registered, implements RestorableLayer,
-        and is bound in StateStore.
+        Validates that every layer name is registered and implements either
+        RestorableLayer (and is bound in StateStore) or CaptureRestoreLayer.
         """
         for layer_name in layer_names:
             plugin = self.resolve(layer_name)
-            if not isinstance(plugin, RestorableLayer):
+            if isinstance(plugin, RestorableLayer):
+                if not self._state_store.is_bound(layer_name):
+                    raise KeyError(
+                        f"Layer '{layer_name}' is not bound in Registry StateStore."
+                    )
+            elif isinstance(plugin, CaptureRestoreLayer):
+                continue
+            else:
                 raise TypeError(
                     f"Plugin '{layer_name}' does not implement RestorableLayer."
-                )
-            if not self._state_store.is_bound(layer_name):
-                raise KeyError(
-                    f"Layer '{layer_name}' is not bound in Registry StateStore."
                 )
 
     def restore_layers(
@@ -143,16 +216,76 @@ class Registry:
         layer_states: Mapping[str, Any],
         *,
         state_id: str = "restore",
-    ) -> StateSnapshot:
+    ) -> Optional[StateSnapshot]:
         """
-        Validates all target plugins and atomically swaps the active StateStore
-        snapshot pointer so every registered layer observes the restored state
-        simultaneously. Raises KeyError if a layer is missing/unbound or
-        TypeError if a plugin does not implement RestorableLayer, without
-        changing the active snapshot pointer.
+        Validates all target plugins and restores them:
+        - StateStore-backed RestorableLayer plugins are updated via a single
+          atomic StateStore snapshot pointer swap.
+        - Imperative CaptureRestoreLayer plugins are restored in four phases
+          (pre-capture, apply with reverse-order compensation, post-restore
+          verification).
+        Raises KeyError if a layer is missing/unbound or TypeError if a plugin
+        does not implement a restorable protocol, without mutating any layer.
         """
         if not isinstance(layer_states, Mapping):
             raise TypeError("layer_states must be a mapping.")
-        self.validate_layers(layer_states.keys())
-        snapshot = StateSnapshot(state_id=state_id, layer_states=layer_states)
-        return self._state_store.swap_active(snapshot, require_bound=True)
+
+        store_layers: Dict[str, Any] = {}
+        imperative_targets: list[tuple[str, CaptureRestoreLayer, Any]] = []
+        for layer_name, state in layer_states.items():
+            plugin = self.resolve(layer_name)
+            if isinstance(plugin, RestorableLayer):
+                if not self._state_store.is_bound(layer_name):
+                    raise KeyError(
+                        f"Layer '{layer_name}' is not bound in Registry StateStore."
+                    )
+                store_layers[layer_name] = state
+            elif isinstance(plugin, CaptureRestoreLayer):
+                imperative_targets.append((layer_name, plugin, _clone_state(state)))
+            else:
+                raise TypeError(
+                    f"Plugin '{layer_name}' does not implement RestorableLayer."
+                )
+
+        mutated: list[tuple[str, CaptureRestoreLayer, Any]] = []
+        if imperative_targets:
+            # Phase 1: Capture pre-rollback live state for all imperative target layers.
+            snapshots: list[tuple[str, CaptureRestoreLayer, Any, Any]] = []
+            for layer_name, plugin, state_copy in imperative_targets:
+                pre_state = _clone_state(plugin.capture_state())
+                snapshots.append((layer_name, plugin, state_copy, pre_state))
+
+            # Phase 2: Apply target states with compensating rollback on failure.
+            for layer_name, plugin, state_copy, pre_state in snapshots:
+                try:
+                    plugin.restore_state(_clone_state(state_copy))
+                except Exception as apply_exc:
+                    self._compensate(mutated, trigger_error=apply_exc)
+                    raise
+                mutated.append((layer_name, plugin, pre_state))
+
+            # Phase 3: Post-restore live state verification.
+            for layer_name, plugin, state_copy, _ in snapshots:
+                try:
+                    live_state = _clone_state(plugin.capture_state())
+                except Exception as capture_exc:
+                    self._compensate_best_effort(mutated)
+                    raise RollbackVerificationError(
+                        f"Post-restore capture failed for layer '{layer_name}': {capture_exc}"
+                    ) from capture_exc
+                if live_state != state_copy:
+                    self._compensate_best_effort(mutated)
+                    raise RollbackVerificationError(
+                        f"Post-restore state mismatch for layer '{layer_name}'."
+                    )
+
+        if store_layers:
+            try:
+                snapshot = StateSnapshot(state_id=state_id, layer_states=store_layers)
+                return self._state_store.swap_active(snapshot, require_bound=True)
+            except Exception as swap_exc:
+                if mutated:
+                    self._compensate(mutated, trigger_error=swap_exc)
+                raise
+
+        return None

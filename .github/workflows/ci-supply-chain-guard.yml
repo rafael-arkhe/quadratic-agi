@@ -1,0 +1,27 @@
+name: CI Supply Chain Guard
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+  push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
+    paths:
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  supply-chain-guard:
+    name: CI Supply Chain Audit
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@7128bd67a85e844e8cd36fea0856cec52ad9043e # supply-chain-guard-v1.0.0
+    with:
+      artifact_name: ci-supply-chain-report-quadratic-agi

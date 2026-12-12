@@ -32,6 +32,14 @@ class MetacognitiveGate:
     InterruptAuthority, TrajectoryEvaluator, and RollbackManager.
     """
 
+    __slots__ = (
+        "_interrupt_authority",
+        "_rollback_manager",
+        "_trajectory_evaluator",
+        "_halted",
+        "_halt_reason",
+    )
+
     def __init__(
         self,
         interrupt_authority: InterruptAuthority,
@@ -97,12 +105,11 @@ class MetacognitiveGate:
             return restored, None
         except RollbackVerificationError as exc:
             err = f"Rollback to checkpoint '{target_id}' failed: {exc}"
-            self._latch_halt(err)
+            if not self._rollback_manager.is_halted:
+                self._latch_halt(err)
             return None, err
         except Exception as exc:
             err = f"Rollback to checkpoint '{target_id}' failed: {exc}"
-            if self._rollback_manager.is_halted:
-                self._latch_halt(self._rollback_manager.halt_reason or err)
             return None, err
 
     def enforce(
@@ -115,21 +122,21 @@ class MetacognitiveGate:
         """
         Enforces L4 metacognitive and teleological invariants.
 
-        - If a persistent halt state is latched, immediately returns a fail-closed halt.
+        - If a persistent halt / tainted state is latched, immediately returns a
+          fail-closed halt decision without executing further checks.
         - If InterruptAuthority interrupts or TrajectoryEvaluator vetoes, executes
-          atomic rollback to the target checkpoint (or latest saved checkpoint) and
-          returns a non-allowed decision.
-        - If no checkpoint exists, rollback fails, or any authority/evaluator/constraint
-          raises an exception, returns a fail-closed halt decision preserving both the
-          primary error and any rollback error.
+          verified/atomic rollback to the target checkpoint (or latest saved checkpoint)
+          and returns a non-allowed decision.
+        - If no checkpoint exists, rollback fails, or any authority/evaluator/constraint/
+          callback raises an exception, returns a fail-closed halt decision preserving
+          both the triggering error and any rollback error.
         """
         if self.is_halted:
-            halt_msg = self.halt_reason or "Persistent halt state latched."
-            self._latch_halt(halt_msg)
+            halt_msg = self.halt_reason or "RollbackManager is tainted."
             return GateDecision(
                 allowed=False,
                 action="halt",
-                reason=f"Fail-closed persistent halt: {halt_msg}",
+                reason=f"Fail-closed persistent halt: RollbackManager is tainted ({halt_msg})",
                 restored_checkpoint=None,
                 error=halt_msg,
             )

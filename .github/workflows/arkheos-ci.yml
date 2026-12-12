@@ -2,9 +2,10 @@ name: ArkheOS CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -12,13 +13,36 @@ permissions:
 env:
   DEBIAN_SNAPSHOT: "20261031T000000Z"
   IMAGE_NAME: "ghcr.io/arkhe-os/arkhe"
+  # Imagem hermética construída a partir de Containerfile.ci-toolchain (mesmo DEBIAN_SNAPSHOT).
+  # Atualize o digest @sha256: após publicação via .github/workflows/arkheos-ci-toolchain.yml (docs/arkheos-ci-toolchain.md).
+  TOOLCHAIN_IMAGE: "ghcr.io/arkhe-os/arkhe-ci-toolchain@sha256:ce8e368a6a8063f95b06da5e808cc4c6a6b0db55f694663e2806f828df18ecac"
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Contratos das ferramentas de CI do ArkheOS
+  # ---------------------------------------------------------------------------
+  ci-tools-contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python3 -m pip install --no-cache-dir pytest
+
+      - name: Run ArkheOS CI tools contract tests
+        run: pytest tests/test_arkheos_ci_tools.py -v
+
   # ---------------------------------------------------------------------------
   # 1. Build da imagem bootc (reprodutível)
   # ---------------------------------------------------------------------------
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -58,6 +82,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-b:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -92,11 +117,12 @@ jobs:
           path: /tmp/arkhe-os-b.oci
 
   # ---------------------------------------------------------------------------
-  # 3. Diffoscope: compara build A vs build B
+  # 3. Diffoscope: compara build A vs build B (imagem hermética pinada)
   # ---------------------------------------------------------------------------
   reproducible-check:
     needs: [build, build-b]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -107,17 +133,18 @@ jobs:
           name: arkhe-os-oci-b
           path: /tmp/b
 
-      - name: Install diffoscope
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y diffoscope
-
-      - name: Compare OCI archives
+      - name: Compare OCI archives inside pinned toolchain
         run: |
           set +e
-          diffoscope \
-            --html diffoscope-report.html \
-            /tmp/a/arkhe-os.oci /tmp/b/arkhe-os-b.oci
+          podman run --rm \
+            -v /tmp/a:/tmp/a:ro \
+            -v /tmp/b:/tmp/b:ro \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            diffoscope \
+              --html diffoscope-report.html \
+              /tmp/a/arkhe-os.oci /tmp/b/arkhe-os-b.oci
           EXIT=$?
           set -e
           if [ "$EXIT" -ne 0 ]; then
@@ -134,11 +161,12 @@ jobs:
           path: diffoscope-report.html
 
   # ---------------------------------------------------------------------------
-  # 4. Boot test em QEMU (composefs backend)
+  # 4. Boot test em QEMU (composefs backend, imagem hermética pinada)
   # ---------------------------------------------------------------------------
   boot-test:
     needs: [build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -149,26 +177,40 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
-          cargo install bootc
+          cargo install --locked bootc --version 1.17.6
 
       - name: Install to-disk (composefs backend)
         run: |
           truncate -s 4G /tmp/disk.img
-          sudo bootc install to-disk \
-            --composefs-backend \
-            --bootloader systemd \
-            --filesystem ext4 \
-            --target /tmp/disk.img \
-            oci-archive:/tmp/oci/arkhe-os.oci
+          sudo podman run --rm \
+            --privileged \
+            -v /tmp/oci:/tmp/oci:ro \
+            -v /tmp/disk.img:/tmp/disk.img \
+            -v /dev:/dev \
+            "${TOOLCHAIN_IMAGE}" \
+            bootc install to-disk \
+              --composefs-backend \
+              --bootloader systemd \
+              --filesystem ext4 \
+              --target /tmp/disk.img \
+              oci-archive:/tmp/oci/arkhe-os.oci
 
-      - name: Boot with QEMU + UEFI
+      - name: Boot with QEMU + UEFI inside pinned toolchain
         run: |
-          timeout 300 qemu-system-x86_64 \
-            -m 2048 \
-            -drive if=virtio,file=/tmp/disk.img,format=raw \
-            -bios /usr/share/OVMF/OVMF_CODE.fd \
-            -nographic \
-            -serial mon:stdio \
+          KVM_ARGS=()
+          if [ -e /dev/kvm ]; then
+            KVM_ARGS+=(--device /dev/kvm)
+          fi
+          timeout 300 podman run --rm \
+            "${KVM_ARGS[@]}" \
+            -v /tmp/disk.img:/tmp/disk.img \
+            "${TOOLCHAIN_IMAGE}" \
+            qemu-system-x86_64 \
+              -m 2048 \
+              -drive if=virtio,file=/tmp/disk.img,format=raw \
+              -bios /usr/share/OVMF/OVMF_CODE.fd \
+              -nographic \
+              -serial mon:stdio \
             > /tmp/boot.log 2>&1 || true
           test -s /tmp/boot.log
           # Verifica se o boot chegou a multi-user.target
@@ -182,9 +224,49 @@ jobs:
           path: /tmp/boot.log
 
   # ---------------------------------------------------------------------------
-  # 5. reprotest por pacote (allowlist)
+  # 5. Descoberta de pacotes Debian e validação da allowlist (sempre executa)
+  # ---------------------------------------------------------------------------
+  detect-debian-packages:
+    runs-on: ubuntu-24.04
+    outputs:
+      package_count: ${{ steps.discover.outputs.package_count }}
+      has_packages: ${{ steps.discover.outputs.has_packages }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate allowlist, discover Debian packages (fail-closed) and run reprotest
+        run: |
+          podman run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            "${TOOLCHAIN_IMAGE}" \
+            bash -euo pipefail -c '
+              python3 tools/check-reprotest-allowlist.py validate
+              PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --fail-on-empty)
+
+      - name: Discover Debian packages
+        id: discover
+        run: |
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
+          if [ -z "$PACKAGES" ]; then
+            COUNT=0
+            HAS_PACKAGES="false"
+            echo "::notice::No Debian packages (packages/*/debian/control) found; reprotest job will be skipped."
+          else
+            COUNT=$(printf '%s\n' "$PACKAGES" | wc -l | tr -d ' ')
+            HAS_PACKAGES="true"
+            echo "Discovered $COUNT Debian package(s):"
+            printf '%s\n' "$PACKAGES"
+          fi
+          echo "package_count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "has_packages=$HAS_PACKAGES" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 6. reprotest por pacote (allowlist, fail-closed)
   # ---------------------------------------------------------------------------
   reprotest:
+    needs: [detect-debian-packages]
+    if: needs.detect-debian-packages.outputs.package_count != '0'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -200,16 +282,13 @@ jobs:
 
       - name: Discover and run reprotest on Debian packages
         run: |
-          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover)
-          if [ -z "$PACKAGES" ]; then
-            echo "::notice::No Debian packages (packages/*/debian/control) found; skipping reprotest."
-            exit 0
-          fi
+          PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --require-packages)
 
           mkdir -p diffoscope-reports
           FAILED=0
 
-          for pkg in $PACKAGES; do
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
             echo "==> Running reprotest for package: $pkg"
             STORE_DIR="/tmp/reprotest-store/$pkg"
             rm -rf "$STORE_DIR"
@@ -237,12 +316,13 @@ jobs:
                 FAILED=1
               fi
             fi
-          done
+          done <<< "$PACKAGES"
 
-          if [ "$FAILED" -ne 0 ]; then
-            echo "::error::One or more packages failed reprotest without an active allowlist entry."
-            exit 1
-          fi
+              if [ "$FAILED" -ne 0 ]; then
+                echo "::error::One or more packages failed reprotest without an active allowlist entry."
+                exit 1
+              fi
+            '
 
       - name: Upload diffoscope reports
         if: failure()
