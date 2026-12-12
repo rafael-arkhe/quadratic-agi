@@ -10,16 +10,16 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// =========================================================================
-/// ROADMAP F1–F5 FALSIFIABLE CRITERIA TEST SUITE
-///
-/// Each roadmap phase ends in a falsifiable criterion that external parties can check:
-/// - F1: A node discovers 10 peers and downloads a model chunk by CIDv1 in under 5 seconds
-/// - F2: 100 nodes download model weights; each node's upload is proportional to download (reciprocity)
-/// - F3: A mobile device registers 1,000 inferences, builds the MMR, and verifies historical consistency offline
-/// - F4: A third party verifies the bundle offline and detects an attempt to rewrite history (removal of 1 MobileWER)
-/// - F5: A 20-node network reaches consensus on a protocol update with 20% byzantine nodes (supermajority commit)
-/// =========================================================================
+// =========================================================================
+// ROADMAP F1–F5 FALSIFIABLE CRITERIA TEST SUITE
+//
+// Each roadmap phase ends in a falsifiable criterion that external parties can check:
+// - F1: A node discovers 10 peers and downloads a model chunk by CIDv1 in under 5 seconds
+// - F2: 100 nodes download model weights; each node's upload is proportional to download (reciprocity)
+// - F3: A mobile device registers 1,000 inferences, builds the MMR, and verifies historical consistency offline
+// - F4: A third party verifies the bundle offline and detects an attempt to rewrite history (removal of 1 MobileWER)
+// - F5: A 20-node network reaches consensus on a protocol update with 20% byzantine nodes (supermajority commit)
+// =========================================================================
 
 /// F1 Criterion: Peer discovery & chunk download by CIDv1 in < 5 seconds.
 #[test]
@@ -305,8 +305,8 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         .reputation_tracker()
         .get(attacker_id)
         .expect("Equivocator should have a reputation record");
-    assert_eq!(rep.disputed_inferences, 1);
-    assert!(rep.reputation_score < 1.0);
+    assert_eq!(rep.disputed_inferences(), 1);
+    assert!(rep.reputation_score() < 1.0);
 
     // 4. Cross-round replay isolation: 14 honest votes in round 1 do not finalize round 2
     for (voter_id, signing_key) in &keys[0..14] {

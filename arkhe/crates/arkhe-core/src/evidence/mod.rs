@@ -40,6 +40,8 @@ pub enum EvidenceError {
     CanonicalCbor(canonical::Error),
     MissingField(&'static str),
     InvalidFieldType(&'static str),
+    UnknownField(String),
+    InvalidRecordHash { expected: String, got: String },
     InvalidKeyLength { expected: usize, got: usize },
     InvalidSignatureLength { expected: usize, got: usize },
     InvalidCryptoMaterial(String),
@@ -53,6 +55,14 @@ impl std::fmt::Display for EvidenceError {
             Self::CanonicalCbor(e) => write!(f, "canonical CBOR error: {:?}", e),
             Self::MissingField(k) => write!(f, "missing required field: {}", k),
             Self::InvalidFieldType(k) => write!(f, "invalid type for field: {}", k),
+            Self::UnknownField(k) => write!(f, "unknown field in canonical CBOR: {}", k),
+            Self::InvalidRecordHash { expected, got } => {
+                write!(
+                    f,
+                    "record_hash mismatch: expected {}, got {}",
+                    expected, got
+                )
+            }
             Self::InvalidKeyLength { expected, got } => {
                 write!(f, "invalid key length: expected {}, got {}", expected, got)
             }
@@ -68,6 +78,17 @@ impl std::fmt::Display for EvidenceError {
             Self::UnsupportedJsonType => write!(f, "unsupported JSON type (floats forbidden)"),
         }
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl std::error::Error for EvidenceError {}
@@ -101,6 +122,21 @@ pub fn generate_ed25519_keypair() -> ([u8; ED25519_PUBLIC_KEY_LEN], [u8; ED25519
     (pk, sk.to_bytes())
 }
 
+/// Derives the 32-byte Ed25519 public key from a 32-byte secret key.
+pub fn derive_ed25519_public_key(
+    secret_key: &[u8],
+) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], EvidenceError> {
+    let sk_arr: [u8; ED25519_SECRET_KEY_LEN] =
+        secret_key
+            .try_into()
+            .map_err(|_| EvidenceError::InvalidKeyLength {
+                expected: ED25519_SECRET_KEY_LEN,
+                got: secret_key.len(),
+            })?;
+    let sk = SigningKey::from_bytes(&sk_arr);
+    Ok(sk.verifying_key().to_bytes())
+}
+
 /// Signs `message` with a 32-byte Ed25519 secret key.
 pub fn sign_ed25519(
     secret_key: &[u8],
@@ -117,21 +153,23 @@ pub fn sign_ed25519(
     Ok(sk.sign(message).to_bytes())
 }
 
-/// Strictly verifies an Ed25519 signature against `public_key` and an optional external trust root.
-/// If `trusted_keys` is provided, `public_key` MUST be present in `trusted_keys` (fail-closed).
+/// Strictly verifies an Ed25519 signature against `public_key` and a mandatory external trust root.
+/// `trusted_keys` MUST be non-empty and contain `public_key` (fail-closed).
 pub fn verify_ed25519(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
-    trusted_keys: Option<&[Vec<u8>]>,
+    trusted_keys: &[Vec<u8>],
 ) -> bool {
     if public_key.len() != ED25519_PUBLIC_KEY_LEN || signature.len() != ED25519_SIGNATURE_LEN {
         return false;
     }
-    if let Some(trusted) = trusted_keys {
-        if trusted.is_empty() || !trusted.iter().any(|k| k.as_slice() == public_key) {
-            return false;
-        }
+    if trusted_keys.is_empty()
+        || !trusted_keys
+            .iter()
+            .any(|k| constant_time_eq(k.as_slice(), public_key))
+    {
+        return false;
     }
     let Ok(pk_arr): Result<[u8; ED25519_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
         return false;
@@ -144,6 +182,20 @@ pub fn verify_ed25519(
     };
     let sig = Ed25519Signature::from_bytes(&sig_arr);
     vk.verify_strict(message, &sig).is_ok()
+}
+
+/// Strictly verifies an Ed25519 signature against a mandatory non-empty trust root (`trusted_keys`).
+/// Fails closed (`false`) if `trusted_keys` is empty or does not contain `public_key`.
+pub fn verify_ed25519_pinned(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+) -> bool {
+    if trusted_keys.is_empty() {
+        return false;
+    }
+    verify_ed25519(public_key, message, signature, trusted_keys)
 }
 
 /// Generates a FIPS 204 ML-DSA-65 keypair as `(public_key_bytes, secret_key_bytes)`.
@@ -171,20 +223,22 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
 }
 
 /// Strictly verifies a FIPS 204 ML-DSA-65 signature (1952-byte pubkey, 3309-byte signature).
-/// If `trusted_keys` is provided, `public_key` MUST be present in `trusted_keys` (fail-closed).
+/// `trusted_keys` MUST be non-empty and contain `public_key` (fail-closed).
 pub fn verify_mldsa65(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
-    trusted_keys: Option<&[Vec<u8>]>,
+    trusted_keys: &[Vec<u8>],
 ) -> bool {
     if public_key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
         return false;
     }
-    if let Some(trusted) = trusted_keys {
-        if trusted.is_empty() || !trusted.iter().any(|k| k.as_slice() == public_key) {
-            return false;
-        }
+    if trusted_keys.is_empty()
+        || !trusted_keys
+            .iter()
+            .any(|k| constant_time_eq(k.as_slice(), public_key))
+    {
+        return false;
     }
     let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
         return false;
@@ -196,6 +250,20 @@ pub fn verify_mldsa65(
         return false;
     };
     pk.verify(message, &sig_arr, &[])
+}
+
+/// Strictly verifies a FIPS 204 ML-DSA-65 signature against a mandatory non-empty trust root (`trusted_keys`).
+/// Fails closed (`false`) if `trusted_keys` is empty or does not contain `public_key`.
+pub fn verify_mldsa65_pinned(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+) -> bool {
+    if trusted_keys.is_empty() {
+        return false;
+    }
+    verify_mldsa65(public_key, message, signature, trusted_keys)
 }
 
 /// Canonical Attestation Record shared across Rust and Python (`packages/arkhe-attestation`).
@@ -211,6 +279,12 @@ pub struct AttestationRecord {
     pub counterexamples_survived: u64,
     pub counterexamples_equivalent: u64,
     pub record_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Vec<u8>>,
 }
 
 impl AttestationRecord {
@@ -256,7 +330,7 @@ impl AttestationRecord {
         CborValue::Map(map)
     }
 
-    /// Encodes the full record (omitting `record_hash` when `None` per AKG-CBOR-v1) to RFC 8949 canonical CBOR.
+    /// Encodes the full record (omitting optional fields when `None` per AKG-CBOR-v1) to RFC 8949 canonical CBOR.
     pub fn to_canonical_cbor(&self) -> Vec<u8> {
         let CborValue::Map(mut map) = self.to_unsigned_cbor_value() else {
             unreachable!("to_unsigned_cbor_value always returns a Map");
@@ -267,8 +341,26 @@ impl AttestationRecord {
                 CborValue::Text(rh.clone()),
             );
         }
+        if let Some(ref alg) = self.signature_algorithm {
+            map.insert(
+                CborValue::Text("signature_algorithm".into()),
+                CborValue::Text(alg.clone()),
+            );
+        }
+        if let Some(ref pk) = self.signer_public_key {
+            map.insert(
+                CborValue::Text("signer_public_key".into()),
+                CborValue::Bytes(pk.clone()),
+            );
+        }
+        if let Some(ref sig) = self.signature {
+            map.insert(
+                CborValue::Text("signature".into()),
+                CborValue::Bytes(sig.clone()),
+            );
+        }
         canonical::encode(&CborValue::Map(map))
-            .expect("AttestationRecord contains only valid Text and Unsigned CBOR values")
+            .expect("AttestationRecord contains only valid Text, Bytes, and Unsigned CBOR values")
     }
 
     /// Encodes the unsigned payload (always excluding `record_hash`) to RFC 8949 canonical CBOR.
@@ -288,12 +380,36 @@ impl AttestationRecord {
         signature_message(DOMAIN_ATTESTATION_SIG, &self.compute_digest())
     }
 
-    /// Strictly decodes an `AttestationRecord` from RFC 8949 canonical CBOR bytes.
+    /// Strictly decodes an `AttestationRecord` from RFC 8949 canonical CBOR bytes,
+    /// validating strict schema membership and confirming `record_hash == compute_digest()` when present.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, EvidenceError> {
         let val = canonical::decode(bytes)?;
         let CborValue::Map(map) = val else {
             return Err(EvidenceError::InvalidFieldType("root"));
         };
+
+        const ALLOWED_KEYS: &[&str] = &[
+            "name",
+            "item_count",
+            "falsifier_count",
+            "status",
+            "artifact_hash",
+            "tree_commit",
+            "counterexamples_executed",
+            "counterexamples_survived",
+            "counterexamples_equivalent",
+            "record_hash",
+            "signature_algorithm",
+            "signer_public_key",
+            "signature",
+        ];
+        for key in map.keys() {
+            match key {
+                CborValue::Text(k) if ALLOWED_KEYS.contains(&k.as_str()) => {}
+                CborValue::Text(k) => return Err(EvidenceError::UnknownField(k.clone())),
+                _ => return Err(EvidenceError::InvalidFieldType("map_key")),
+            }
+        }
 
         let get_text = |key: &'static str| -> Result<String, EvidenceError> {
             match map.get(&CborValue::Text(key.into())) {
@@ -309,13 +425,22 @@ impl AttestationRecord {
                 None => Err(EvidenceError::MissingField(key)),
             }
         };
-        let record_hash = match map.get(&CborValue::Text("record_hash".into())) {
-            Some(CborValue::Text(s)) => Some(s.clone()),
-            Some(_) => return Err(EvidenceError::InvalidFieldType("record_hash")),
-            None => None,
+        let get_opt_text = |key: &'static str| -> Result<Option<String>, EvidenceError> {
+            match map.get(&CborValue::Text(key.into())) {
+                Some(CborValue::Text(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(EvidenceError::InvalidFieldType(key)),
+                None => Ok(None),
+            }
+        };
+        let get_opt_bytes = |key: &'static str| -> Result<Option<Vec<u8>>, EvidenceError> {
+            match map.get(&CborValue::Text(key.into())) {
+                Some(CborValue::Bytes(b)) => Ok(Some(b.clone())),
+                Some(_) => Err(EvidenceError::InvalidFieldType(key)),
+                None => Ok(None),
+            }
         };
 
-        Ok(Self {
+        let rec = Self {
             name: get_text("name")?,
             item_count: get_u64("item_count")?,
             falsifier_count: get_u64("falsifier_count")?,
@@ -325,8 +450,23 @@ impl AttestationRecord {
             counterexamples_executed: get_u64("counterexamples_executed")?,
             counterexamples_survived: get_u64("counterexamples_survived")?,
             counterexamples_equivalent: get_u64("counterexamples_equivalent")?,
-            record_hash,
-        })
+            record_hash: get_opt_text("record_hash")?,
+            signature_algorithm: get_opt_text("signature_algorithm")?,
+            signer_public_key: get_opt_bytes("signer_public_key")?,
+            signature: get_opt_bytes("signature")?,
+        };
+
+        if let Some(ref rh) = rec.record_hash {
+            let expected = hex::encode(rec.compute_digest());
+            if !constant_time_eq(rh.as_bytes(), expected.as_bytes()) {
+                return Err(EvidenceError::InvalidRecordHash {
+                    expected,
+                    got: rh.clone(),
+                });
+            }
+        }
+
+        Ok(rec)
     }
 }
 
@@ -457,227 +597,390 @@ pub fn canonicalize_rfc0002_object(
     Ok((cbor_bytes, digest, sig_msg))
 }
 
-/// Evaluates an RFC-0002 Appendix B.1 conformance case (C01..C21) deterministically from its JSON spec.
+/// Avalia deterministicamente um caso de conformidade RFC-0002 Apêndice B.1 (C01..C21)
+/// verificando assinaturas Ed25519 estritamente contra o conjunto explícito `trusted_keys`.
 pub fn evaluate_rfc0002_conformance(
     case_input: &serde_json::Value,
+    trusted_keys: &[Vec<u8>],
 ) -> Result<String, EvidenceError> {
-    // 1. Optional cryptographic signature verification on primary VerificationRecord
-    if let Some(vr) = case_input.get("verification_record") {
-        let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", vr)?;
-        if let (Some(sig_hex), Some(pk_hex)) = (
-            vr.get("signature_hex").and_then(|v| v.as_str()),
-            vr.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
-        ) {
-            let sig = hex::decode(sig_hex)
-                .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-            let pk = hex::decode(pk_hex)
-                .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-            let trusted = vec![pk.clone()];
-            if !verify_ed25519(&pk, &sig_msg, &sig, Some(&trusted)) {
-                return Ok("SIGNATURE_INVALID".into());
+    let mut store = TrustStore::new();
+    for key in trusted_keys {
+        if let Ok(arr) = <[u8; ED25519_PUBLIC_KEY_LEN]>::try_from(key.as_slice()) {
+            store.add_ed25519_key(arr);
+        }
+    }
+    EvidenceVerifier::new(store).evaluate_rfc0002_conformance(case_input)
+}
+
+/// Armazenamento explícito de chaves confiáveis (Ed25519 e ML-DSA-65).
+///
+/// Opera em modo fail-closed: um `TrustStore` vazio rejeita toda assinatura e
+/// nunca aceita chaves autoconfiáveis embutidas no payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustStore {
+    ed25519_keys: BTreeSet<[u8; ED25519_PUBLIC_KEY_LEN]>,
+    mldsa65_keys: BTreeSet<Vec<u8>>,
+}
+
+impl TrustStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_ed25519_keys<I>(keys: I) -> Self
+    where
+        I: IntoIterator<Item = [u8; ED25519_PUBLIC_KEY_LEN]>,
+    {
+        Self {
+            ed25519_keys: keys.into_iter().collect(),
+            mldsa65_keys: BTreeSet::new(),
+        }
+    }
+
+    pub fn add_ed25519_key(&mut self, key: [u8; ED25519_PUBLIC_KEY_LEN]) {
+        self.ed25519_keys.insert(key);
+    }
+
+    pub fn add_ed25519_hex(&mut self, key_hex: &str) -> Result<(), EvidenceError> {
+        let bytes = hex::decode(key_hex)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        let arr: [u8; ED25519_PUBLIC_KEY_LEN] =
+            bytes
+                .try_into()
+                .map_err(|v: Vec<u8>| EvidenceError::InvalidKeyLength {
+                    expected: ED25519_PUBLIC_KEY_LEN,
+                    got: v.len(),
+                })?;
+        self.ed25519_keys.insert(arr);
+        Ok(())
+    }
+
+    pub fn add_mldsa65_key(&mut self, key: Vec<u8>) -> Result<(), EvidenceError> {
+        if key.len() != MLDSA65_PUBLIC_KEY_LEN {
+            return Err(EvidenceError::InvalidKeyLength {
+                expected: MLDSA65_PUBLIC_KEY_LEN,
+                got: key.len(),
+            });
+        }
+        self.mldsa65_keys.insert(key);
+        Ok(())
+    }
+
+    pub fn contains_ed25519(&self, public_key: &[u8]) -> bool {
+        let Ok(arr): Result<[u8; ED25519_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
+            return false;
+        };
+        self.ed25519_keys.contains(&arr)
+    }
+
+    pub fn contains_mldsa65(&self, public_key: &[u8]) -> bool {
+        self.mldsa65_keys.contains(public_key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ed25519_keys.is_empty() && self.mldsa65_keys.is_empty()
+    }
+
+    pub fn verify_ed25519(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        if !self.contains_ed25519(public_key) {
+            return false;
+        }
+        verify_ed25519(public_key, message, signature, &[public_key.to_vec()])
+    }
+
+    pub fn verify_mldsa65(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        if !self.contains_mldsa65(public_key) {
+            return false;
+        }
+        verify_mldsa65(public_key, message, signature, &[public_key.to_vec()])
+    }
+}
+
+/// Registro de verificação assinado validado contra um [`TrustStore`] explícito.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRfc0002Record {
+    pub verifier_public_key: [u8; ED25519_PUBLIC_KEY_LEN],
+    pub digest: [u8; 32],
+    pub result: Option<String>,
+}
+
+/// Verificador tipado de evidências RFC-0002 vinculado a um [`TrustStore`] explícito.
+///
+/// Rejeita chaves não presentes no `TrustStore` e registros sem assinatura criptográfica.
+#[derive(Debug, Clone)]
+pub struct EvidenceVerifier {
+    trust_store: TrustStore,
+}
+
+impl EvidenceVerifier {
+    pub fn new(trust_store: TrustStore) -> Self {
+        Self { trust_store }
+    }
+
+    pub fn trust_store(&self) -> &TrustStore {
+        &self.trust_store
+    }
+
+    /// Valida assinatura Ed25519 e confiança da chave para um `VerificationRecord` RFC-0002.
+    /// Rejeita registros sem `signature_hex` ou `verifier_pubkey_hex` e chaves fora do `TrustStore`.
+    pub fn verify_rfc0002_record(
+        &self,
+        vr: &serde_json::Value,
+    ) -> Result<VerifiedRfc0002Record, EvidenceError> {
+        let sig_hex = vr
+            .get("signature_hex")
+            .and_then(|v| v.as_str())
+            .ok_or(EvidenceError::MissingField("signature_hex"))?;
+        let pk_hex = vr
+            .get("verifier_pubkey_hex")
+            .and_then(|v| v.as_str())
+            .ok_or(EvidenceError::MissingField("verifier_pubkey_hex"))?;
+
+        let sig = hex::decode(sig_hex)
+            .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+        let pk =
+            hex::decode(pk_hex).map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+
+        let pk_arr: [u8; ED25519_PUBLIC_KEY_LEN] =
+            pk.try_into()
+                .map_err(|v: Vec<u8>| EvidenceError::InvalidKeyLength {
+                    expected: ED25519_PUBLIC_KEY_LEN,
+                    got: v.len(),
+                })?;
+        if sig.len() != ED25519_SIGNATURE_LEN {
+            return Err(EvidenceError::InvalidSignatureLength {
+                expected: ED25519_SIGNATURE_LEN,
+                got: sig.len(),
+            });
+        }
+
+        let (_, digest, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", vr)?;
+        if !self.trust_store.verify_ed25519(&pk_arr, &sig_msg, &sig) {
+            return Err(EvidenceError::InvalidCryptoMaterial(
+                "untrusted verifier key or invalid Ed25519 signature".into(),
+            ));
+        }
+
+        Ok(VerifiedRfc0002Record {
+            verifier_public_key: pk_arr,
+            digest,
+            result: vr
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
+        })
+    }
+
+    /// Avalia um caso de conformidade RFC-0002 Appendix B.1 (C01..C21) de forma determinística
+    /// usando o [`TrustStore`] explícito, rejeitando chaves não confiáveis e registros sem assinatura.
+    pub fn evaluate_rfc0002_conformance(
+        &self,
+        case_input: &serde_json::Value,
+    ) -> Result<String, EvidenceError> {
+        // 1. Verificação criptográfica obrigatória do VerificationRecord primário contra o TrustStore
+        if let Some(vr) = case_input.get("verification_record") {
+            match self.verify_rfc0002_record(vr) {
+                Ok(_) => {}
+                Err(
+                    EvidenceError::MissingField("signature_hex")
+                    | EvidenceError::MissingField("verifier_pubkey_hex")
+                    | EvidenceError::InvalidKeyLength { .. }
+                    | EvidenceError::InvalidSignatureLength { .. }
+                    | EvidenceError::InvalidCryptoMaterial(_),
+                ) => return Ok("SIGNATURE_INVALID".into()),
+                Err(e) => return Err(e),
+            }
+
+            // C03: intent_digest mismatch against target intent
+            if let (Some(vr_intent), Some(target_intent)) = (
+                vr.get("intent_digest").and_then(|v| v.as_str()),
+                case_input
+                    .get("target_intent_digest")
+                    .and_then(|v| v.as_str()),
+            ) {
+                if vr_intent != target_intent {
+                    return Ok("EVIDENCE_INVALID".into());
+                }
+            }
+
+            // C04: author == verifier principal -> REJECTED
+            if let (Some(author), Some(verifier)) = (
+                case_input.get("author_principal").and_then(|v| v.as_str()),
+                vr.get("verifier_principal").and_then(|v| v.as_str()),
+            ) {
+                if author == verifier {
+                    return Ok("REJECTED".into());
+                }
+            }
+
+            // C05: environment materially different -> RECORD_INSUFFICIENT
+            if let (Some(vr_env), Some(req_env)) = (
+                vr.get("environment").and_then(|v| v.as_str()),
+                case_input
+                    .get("required_environment")
+                    .and_then(|v| v.as_str()),
+            ) {
+                if vr_env != req_env {
+                    return Ok("RECORD_INSUFFICIENT".into());
+                }
+            }
+
+            // C06 / C07: freshness policy check (deterministic, no wall clock)
+            if let (Some(issued_at), Some(min_issued_at)) = (
+                vr.get("issued_at").and_then(|v| v.as_u64()),
+                case_input
+                    .get("freshness_min_issued_at")
+                    .and_then(|v| v.as_u64()),
+            ) {
+                if issued_at < min_issued_at {
+                    return Ok("RECORD_INSUFFICIENT".into());
+                }
+                if case_input
+                    .get("expect_sufficiency_check")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    return Ok("EVIDENCE_SUFFICIENT".into());
+                }
+            }
+
+            // C17: frontier changed -> prior eligibility not inherited
+            if let (Some(vr_frontier), Some(current_frontier)) = (
+                vr.get("base_frontier_digest").and_then(|v| v.as_str()),
+                case_input
+                    .get("current_frontier_digest")
+                    .and_then(|v| v.as_str()),
+            ) {
+                if vr_frontier != current_frontier {
+                    return Ok("NEEDS_TARGETED_REVERIFICATION".into());
+                }
+            }
+
+            // If only a standalone valid VerificationRecord check (C01)
+            if case_input.get("composition").is_none()
+                && case_input.get("ancestors").is_none()
+                && case_input.get("evidence_items").is_none()
+            {
+                return Ok("VALID".into());
             }
         }
 
-        // C03: intent_digest mismatch against target intent
-        if let (Some(vr_intent), Some(target_intent)) = (
-            vr.get("intent_digest").and_then(|v| v.as_str()),
-            case_input
-                .get("target_intent_digest")
-                .and_then(|v| v.as_str()),
-        ) {
-            if vr_intent != target_intent {
-                return Ok("EVIDENCE_INVALID".into());
+        // 2. Multiple maximal common ancestors (C14)
+        if let Some(ancestors) = case_input.get("ancestors").and_then(|v| v.as_array()) {
+            if ancestors.len() > 1 {
+                return Ok("NEEDS_EXPLICIT_ORDER".into());
             }
         }
 
-        // C04: author == verifier principal -> REJECTED
-        if let (Some(author), Some(verifier)) = (
-            case_input.get("author_principal").and_then(|v| v.as_str()),
-            vr.get("verifier_principal").and_then(|v| v.as_str()),
-        ) {
-            if author == verifier {
+        // 3. Multiple competing evidence items (C20 / C21) — assinatura obrigatória contra TrustStore
+        if let Some(items) = case_input.get("evidence_items").and_then(|v| v.as_array()) {
+            let mut has_valid_certified = false;
+            let mut has_valid_falsified = false;
+            for item in items {
+                let Ok(verified) = self.verify_rfc0002_record(item) else {
+                    // Itens sem assinatura, com chave fora do TrustStore ou assinatura inválida são descartados (fail-closed).
+                    continue;
+                };
+                match verified.result.as_deref() {
+                    Some("CERTIFIED") => has_valid_certified = true,
+                    Some("FALSIFIED") => has_valid_falsified = true,
+                    _ => {}
+                }
+            }
+            if has_valid_certified && has_valid_falsified {
+                return Ok("DISPUTED".into());
+            }
+            if has_valid_certified {
+                return Ok("ELIGIBLE".into());
+            }
+            if has_valid_falsified {
                 return Ok("REJECTED".into());
             }
+            return Ok("NEEDS_VERIFICATION".into());
         }
 
-        // C05: environment materially different -> RECORD_INSUFFICIENT
-        if let (Some(vr_env), Some(req_env)) = (
-            vr.get("environment").and_then(|v| v.as_str()),
-            case_input
-                .get("required_environment")
-                .and_then(|v| v.as_str()),
-        ) {
-            if vr_env != req_env {
-                return Ok("RECORD_INSUFFICIENT".into());
+        // 4. Composition & Footprint evaluation (C08..C13, C15..C16, C18..C19)
+        if let Some(comp) = case_input.get("composition") {
+            let mode = comp
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("production");
+            let evidence_kind = comp
+                .get("evidence_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let evidence_tier = comp
+                .get("evidence_tier")
+                .and_then(|v| v.as_str())
+                .unwrap_or("standard");
+
+            // C16: bootstrap evidence in production -> REJECTED
+            if mode == "production" && evidence_tier == "bootstrap" {
+                return Ok("REJECTED".into());
             }
-        }
 
-        // C06 / C07: freshness policy check (deterministic, no wall clock)
-        if let (Some(issued_at), Some(min_issued_at)) = (
-            vr.get("issued_at").and_then(|v| v.as_u64()),
-            case_input
-                .get("freshness_min_issued_at")
-                .and_then(|v| v.as_u64()),
-        ) {
-            if issued_at < min_issued_at {
-                return Ok("RECORD_INSUFFICIENT".into());
-            }
-            if case_input
-                .get("expect_sufficiency_check")
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                return Ok("EVIDENCE_SUFFICIENT".into());
-            }
-        }
-
-        // C17: frontier changed -> prior eligibility not inherited
-        if let (Some(vr_frontier), Some(current_frontier)) = (
-            vr.get("base_frontier_digest").and_then(|v| v.as_str()),
-            case_input
-                .get("current_frontier_digest")
-                .and_then(|v| v.as_str()),
-        ) {
-            if vr_frontier != current_frontier {
-                return Ok("NEEDS_TARGETED_REVERIFICATION".into());
-            }
-        }
-
-        // If only a standalone valid VerificationRecord check (C01)
-        if case_input.get("composition").is_none()
-            && case_input.get("ancestors").is_none()
-            && case_input.get("evidence_items").is_none()
-        {
-            return Ok("VALID".into());
-        }
-    }
-
-    // 2. Multiple maximal common ancestors (C14)
-    if let Some(ancestors) = case_input.get("ancestors").and_then(|v| v.as_array()) {
-        if ancestors.len() > 1 {
-            return Ok("NEEDS_EXPLICIT_ORDER".into());
-        }
-    }
-
-    // 3. Multiple competing evidence items (C20 / C21)
-    if let Some(items) = case_input.get("evidence_items").and_then(|v| v.as_array()) {
-        let mut has_valid_certified = false;
-        let mut has_valid_falsified = false;
-        for item in items {
-            // Verify signature if present; invalid signature evidence is discarded (C21)
-            let sig_valid = if let (Some(sig_hex), Some(pk_hex)) = (
-                item.get("signature_hex").and_then(|v| v.as_str()),
-                item.get("verifier_pubkey_hex").and_then(|v| v.as_str()),
-            ) {
-                let (_, _, sig_msg) = canonicalize_rfc0002_object("VerificationRecord", item)?;
-                let sig = hex::decode(sig_hex).unwrap_or_default();
-                let pk = hex::decode(pk_hex).unwrap_or_default();
-                let trusted = vec![pk.clone()];
-                verify_ed25519(&pk, &sig_msg, &sig, Some(&trusted))
-            } else {
-                item.get("signature_valid")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
-            };
-            if !sig_valid {
-                continue;
-            }
-            match item.get("result").and_then(|v| v.as_str()) {
-                Some("CERTIFIED") => has_valid_certified = true,
-                Some("FALSIFIED") => has_valid_falsified = true,
-                _ => {}
-            }
-        }
-        if has_valid_certified && has_valid_falsified {
-            return Ok("DISPUTED".into());
-        }
-        if has_valid_certified {
-            return Ok("ELIGIBLE".into());
-        }
-        if has_valid_falsified {
-            return Ok("REJECTED".into());
-        }
-        return Ok("NEEDS_VERIFICATION".into());
-    }
-
-    // 4. Composition & Footprint evaluation (C08..C13, C15..C16, C18..C19)
-    if let Some(comp) = case_input.get("composition") {
-        let mode = comp
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("production");
-        let evidence_kind = comp
-            .get("evidence_kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let evidence_tier = comp
-            .get("evidence_tier")
-            .and_then(|v| v.as_str())
-            .unwrap_or("standard");
-
-        // C16: bootstrap evidence in production -> REJECTED
-        if mode == "production" && evidence_tier == "bootstrap" {
-            return Ok("REJECTED".into());
-        }
-
-        // C09: footprint PARTIAL -> INCONCLUSIVE
-        if let Some(fp) = comp.get("footprint_completeness").and_then(|v| v.as_str()) {
-            match fp {
-                "PARTIAL" => return Ok("INCONCLUSIVE".into()),
-                "DECLARED_BY_AUTHOR" if mode == "production" => return Ok("INCONCLUSIVE".into()),
-                "COMPLETE" | "CONSERVATIVE"
-                    if comp.get("disjoint_footprint").and_then(|v| v.as_bool()) == Some(true) =>
-                {
-                    return Ok("COMPOSITION_PASS".into());
+            // C09: footprint PARTIAL -> INCONCLUSIVE
+            if let Some(fp) = comp.get("footprint_completeness").and_then(|v| v.as_str()) {
+                match fp {
+                    "PARTIAL" => return Ok("INCONCLUSIVE".into()),
+                    "DECLARED_BY_AUTHOR" if mode == "production" => {
+                        return Ok("INCONCLUSIVE".into());
+                    }
+                    "COMPLETE" | "CONSERVATIVE"
+                        if comp.get("disjoint_footprint").and_then(|v| v.as_bool())
+                            == Some(true) =>
+                    {
+                        return Ok("COMPOSITION_PASS".into());
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        // C11: observed disagreement -> BLOCKING
-        if evidence_kind == "OBSERVED_PAIRWISE_DISAGREEMENT" {
-            return Ok("BLOCKING".into());
-        }
-
-        // C10 / C15: observed agreement
-        if evidence_kind == "OBSERVED_PAIRWISE_AGREEMENT" {
-            if mode == "bootstrap" {
-                return Ok("POC_ELIGIBLE".into());
+            // C11: observed disagreement -> BLOCKING
+            if evidence_kind == "OBSERVED_PAIRWISE_DISAGREEMENT" {
+                return Ok("BLOCKING".into());
             }
-            return Ok("NEEDS_EXPLICIT_ORDER".into());
-        }
 
-        // C12: semantic commutation certificate
-        if evidence_kind == "SEMANTIC_COMMUTATION" {
-            return Ok("COMPOSITION_PASS".into());
-        }
+            // C10 / C15: observed agreement
+            if evidence_kind == "OBSERVED_PAIRWISE_AGREEMENT" {
+                if mode == "bootstrap" {
+                    return Ok("POC_ELIGIBLE".into());
+                }
+                return Ok("NEEDS_EXPLICIT_ORDER".into());
+            }
 
-        // C13: explicit ordering
-        if evidence_kind == "EXPLICIT_ORDERING" {
-            return Ok("EXPLICIT_ORDER_ONLY".into());
-        }
-
-        // C18 / C19: higher-order closure pair coverage
-        if let (Some(pairs), Some(covered)) = (
-            comp.get("incomparable_pairs").and_then(|v| v.as_array()),
-            comp.get("covered_pairs").and_then(|v| v.as_array()),
-        ) {
-            let covered_set: BTreeSet<String> = covered
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            let all_covered = pairs
-                .iter()
-                .filter_map(|v| v.as_str())
-                .all(|p| covered_set.contains(p));
-            if all_covered {
+            // C12: semantic commutation certificate
+            if evidence_kind == "SEMANTIC_COMMUTATION" {
                 return Ok("COMPOSITION_PASS".into());
             }
-            return Ok("NEEDS_EXPLICIT_ORDER".into());
-        }
-    }
 
-    Ok("INCONCLUSIVE".into())
+            // C13: explicit ordering
+            if evidence_kind == "EXPLICIT_ORDERING" {
+                return Ok("EXPLICIT_ORDER_ONLY".into());
+            }
+
+            // C18 / C19: higher-order closure pair coverage
+            if let (Some(pairs), Some(covered)) = (
+                comp.get("incomparable_pairs").and_then(|v| v.as_array()),
+                comp.get("covered_pairs").and_then(|v| v.as_array()),
+            ) {
+                let covered_set: BTreeSet<String> = covered
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                let all_covered = pairs
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .all(|p| covered_set.contains(p));
+                if all_covered {
+                    return Ok("COMPOSITION_PASS".into());
+                }
+                return Ok("NEEDS_EXPLICIT_ORDER".into());
+            }
+        }
+
+        Ok("INCONCLUSIVE".into())
+    }
 }
 
 #[cfg(test)]
@@ -686,7 +989,7 @@ mod tests {
 
     #[test]
     fn attestation_record_canonical_cbor_roundtrip_and_signing() {
-        let rec = AttestationRecord {
+        let mut rec = AttestationRecord {
             name: "verifier-v1".into(),
             item_count: 5,
             falsifier_count: 5,
@@ -697,6 +1000,9 @@ mod tests {
             counterexamples_survived: 0,
             counterexamples_equivalent: 0,
             record_hash: None,
+            signature_algorithm: None,
+            signer_public_key: None,
+            signature: None,
         };
 
         let cbor = rec.to_canonical_cbor();
@@ -705,18 +1011,21 @@ mod tests {
 
         // Ed25519 sign + verify
         let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let (other_ed_pk, _) = generate_ed25519_keypair();
         let msg = rec.signing_message();
         let ed_sig = sign_ed25519(&ed_sk, &msg).unwrap();
-        assert!(verify_ed25519(
+        assert!(verify_ed25519(&ed_pk, &msg, &ed_sig, &[ed_pk.to_vec()]));
+        assert!(!verify_ed25519(&ed_pk, &msg, &ed_sig, &[]));
+        assert!(!verify_ed25519(
             &ed_pk,
             &msg,
             &ed_sig,
-            Some(&[ed_pk.to_vec()])
+            &[other_ed_pk.to_vec()]
         ));
-        assert!(!verify_ed25519(&ed_pk, &msg, &ed_sig, Some(&[])));
 
         // FIPS 204 ML-DSA-65 sign + verify
         let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let (other_pq_pk, _) = generate_mldsa65_keypair().unwrap();
         assert_eq!(pq_pk.len(), MLDSA65_PUBLIC_KEY_LEN);
         let pq_sig = sign_mldsa65(&pq_sk, &msg).unwrap();
         assert_eq!(pq_sig.len(), MLDSA65_SIGNATURE_LEN);
@@ -724,15 +1033,84 @@ mod tests {
             &pq_pk,
             &msg,
             &pq_sig,
-            Some(std::slice::from_ref(&pq_pk))
+            std::slice::from_ref(&pq_pk)
         ));
         assert!(!verify_mldsa65(
             &pq_pk,
             b"forged",
             &pq_sig,
-            Some(std::slice::from_ref(&pq_pk))
+            std::slice::from_ref(&pq_pk)
         ));
-        assert!(!verify_mldsa65(&pq_pk, &msg, &pq_sig, Some(&[])));
+        assert!(!verify_mldsa65(&pq_pk, &msg, &pq_sig, &[]));
+        assert!(!verify_mldsa65(
+            &pq_pk,
+            &msg,
+            &pq_sig,
+            std::slice::from_ref(&other_pq_pk)
+        ));
+
+        // Signed record with valid record_hash roundtrips cleanly in canonical CBOR
+        rec.record_hash = Some(hex::encode(rec.compute_digest()));
+        rec.signature_algorithm = Some("ml-dsa-65".into());
+        rec.signer_public_key = Some(pq_pk.clone());
+        rec.signature = Some(pq_sig.clone());
+        let signed_cbor = rec.to_canonical_cbor();
+        let decoded_signed = AttestationRecord::from_canonical_cbor(&signed_cbor).unwrap();
+        assert_eq!(rec, decoded_signed);
+        assert_eq!(decoded_signed.compute_digest(), rec.compute_digest());
+
+        // Tampered record_hash in canonical CBOR is rejected immediately
+        let mut tampered_hash = rec.clone();
+        tampered_hash.record_hash = Some("0".repeat(64));
+        let bad_cbor = tampered_hash.to_canonical_cbor();
+        let err = AttestationRecord::from_canonical_cbor(&bad_cbor).unwrap_err();
+        assert!(matches!(err, EvidenceError::InvalidRecordHash { .. }));
+
+        // Tampered payload field with original record_hash is rejected immediately
+        let mut tampered_payload = rec.clone();
+        tampered_payload.counterexamples_executed += 1;
+        let bad_payload_cbor = tampered_payload.to_canonical_cbor();
+        let err2 = AttestationRecord::from_canonical_cbor(&bad_payload_cbor).unwrap_err();
+        assert!(matches!(err2, EvidenceError::InvalidRecordHash { .. }));
+    }
+
+    #[test]
+    fn verify_pinned_enforces_mandatory_non_empty_trust_root() {
+        let msg = b"pinned-trust-root-message";
+
+        let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let (other_ed_pk, _) = generate_ed25519_keypair();
+        let ed_sig = sign_ed25519(&ed_sk, msg).unwrap();
+        assert!(verify_ed25519_pinned(
+            &ed_pk,
+            msg,
+            &ed_sig,
+            &[ed_pk.to_vec()]
+        ));
+        assert!(!verify_ed25519_pinned(&ed_pk, msg, &ed_sig, &[]));
+        assert!(!verify_ed25519_pinned(
+            &ed_pk,
+            msg,
+            &ed_sig,
+            &[other_ed_pk.to_vec()]
+        ));
+
+        let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let (other_pq_pk, _) = generate_mldsa65_keypair().unwrap();
+        let pq_sig = sign_mldsa65(&pq_sk, msg).unwrap();
+        assert!(verify_mldsa65_pinned(
+            &pq_pk,
+            msg,
+            &pq_sig,
+            std::slice::from_ref(&pq_pk)
+        ));
+        assert!(!verify_mldsa65_pinned(&pq_pk, msg, &pq_sig, &[]));
+        assert!(!verify_mldsa65_pinned(
+            &pq_pk,
+            msg,
+            &pq_sig,
+            std::slice::from_ref(&other_pq_pk)
+        ));
     }
 
     #[test]
@@ -750,25 +1128,39 @@ mod tests {
             counterexamples_survived: 0,
             counterexamples_equivalent: 0,
             record_hash: None,
+            signature_algorithm: None,
+            signer_public_key: None,
+            signature: None,
         };
 
-        // Content-addressed identity is identical whether `record_hash` is populated or not.
+        // Content-addressed identity is identical whether `record_hash` / signature fields are populated or not.
         let mut rec_with_hash = rec.clone();
         rec_with_hash.record_hash = Some("external-annotation".into());
+        rec_with_hash.signature_algorithm = Some("ed25519".into());
+        rec_with_hash.signer_public_key = Some(vec![7u8; 32]);
+        rec_with_hash.signature = Some(vec![9u8; 64]);
 
         let ref_a = EvidenceRef::from_addressed(&rec).unwrap();
         let ref_b = EvidenceRef::from_addressed(&rec_with_hash).unwrap();
         assert_eq!(ref_a, ref_b);
         assert_eq!(ref_a.digest.0, rec.compute_digest());
 
-        // Sufficiency is contextual: the same verification record is sufficient under a matching
+        // Sufficiency is contextual: the same signed verification record is sufficient under a matching
         // environment and insufficient when evaluated under a different required environment.
-        let base_record = serde_json::json!({
+        let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let mut base_record = serde_json::json!({
             "intent_digest": "intent-1",
             "verifier_principal": "verifier-a",
             "environment": "linux-x86_64",
             "issued_at": 1000
         });
+        let (_, _, sig_msg) =
+            canonicalize_rfc0002_object("VerificationRecord", &base_record).unwrap();
+        let sig = sign_ed25519(&ed_sk, &sig_msg).unwrap();
+        base_record["verifier_pubkey_hex"] = serde_json::json!(hex::encode(ed_pk));
+        base_record["signature_hex"] = serde_json::json!(hex::encode(sig));
+
+        let trusted = vec![ed_pk.to_vec()];
         let sufficient_ctx = serde_json::json!({
             "verification_record": base_record,
             "required_environment": "linux-x86_64",
@@ -783,12 +1175,117 @@ mod tests {
         });
 
         assert_eq!(
-            evaluate_rfc0002_conformance(&sufficient_ctx).unwrap(),
+            evaluate_rfc0002_conformance(&sufficient_ctx, &trusted).unwrap(),
             "EVIDENCE_SUFFICIENT"
         );
         assert_eq!(
-            evaluate_rfc0002_conformance(&insufficient_ctx).unwrap(),
+            evaluate_rfc0002_conformance(&insufficient_ctx, &trusted).unwrap(),
             "RECORD_INSUFFICIENT"
+        );
+        // Untrusted key set must reject even a validly self-signed record.
+        assert_eq!(
+            evaluate_rfc0002_conformance(&sufficient_ctx, &[]).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+    }
+
+    #[test]
+    fn rfc0002_rejects_unsigned_primary_record_and_unsigned_evidence_items() {
+        let unsigned_primary = serde_json::json!({
+            "verification_record": {
+                "intent_digest": "intent-1",
+                "verifier_principal": "verifier-a",
+                "environment": "linux-x86_64",
+                "issued_at": 1000
+            }
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&unsigned_primary, &[]).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        let unsigned_items = serde_json::json!({
+            "evidence_items": [
+                {
+                    "intent_digest": "intent-1",
+                    "verifier_principal": "verifier-a",
+                    "result": "CERTIFIED"
+                }
+            ]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&unsigned_items, &[]).unwrap(),
+            "NEEDS_VERIFICATION"
+        );
+    }
+
+    #[test]
+    fn rfc0002_rejects_untrusted_self_signed_keys_and_unsigned_records() {
+        let (trusted_pk, _trusted_sk) = generate_ed25519_keypair();
+        let (untrusted_pk, untrusted_sk) = generate_ed25519_keypair();
+        let trusted = vec![trusted_pk.to_vec()];
+
+        let unsigned_record = serde_json::json!({
+            "intent_digest": "intent-1",
+            "verifier_principal": "verifier-a",
+            "result": "CERTIFIED",
+            "environment": "linux-x86_64",
+            "issued_at": 1000
+        });
+
+        // 1. Primary record without signature -> SIGNATURE_INVALID
+        let missing_sig_case = serde_json::json!({
+            "verification_record": unsigned_record
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&missing_sig_case, &trusted).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 2. Self-signed primary record with key absent from trusted_keys -> SIGNATURE_INVALID
+        let (_, _, sig_msg) =
+            canonicalize_rfc0002_object("VerificationRecord", &unsigned_record).unwrap();
+        let untrusted_sig = sign_ed25519(&untrusted_sk, &sig_msg).unwrap();
+        let mut self_signed_record = unsigned_record.clone();
+        self_signed_record["verifier_pubkey_hex"] = serde_json::json!(hex::encode(untrusted_pk));
+        self_signed_record["signature_hex"] = serde_json::json!(hex::encode(untrusted_sig));
+
+        let untrusted_case = serde_json::json!({
+            "verification_record": self_signed_record
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_case, &trusted).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 3. No trusted_keys supplied at all -> SIGNATURE_INVALID
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_case, &[]).unwrap(),
+            "SIGNATURE_INVALID"
+        );
+
+        // 4. Unsigned item in evidence_items is discarded (defaults to false) -> NEEDS_VERIFICATION
+        let unsigned_items_case = serde_json::json!({
+            "evidence_items": [
+                {
+                    "intent_digest": "intent-1",
+                    "verifier_principal": "verifier-a",
+                    "result": "CERTIFIED"
+                }
+            ]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&unsigned_items_case, &trusted).unwrap(),
+            "NEEDS_VERIFICATION"
+        );
+
+        // 5. Self-signed item with untrusted key in evidence_items is discarded -> NEEDS_VERIFICATION
+        let untrusted_items_case = serde_json::json!({
+            "evidence_items": [self_signed_record]
+        });
+        assert_eq!(
+            evaluate_rfc0002_conformance(&untrusted_items_case, &trusted).unwrap(),
+            "NEEDS_VERIFICATION"
         );
     }
 }

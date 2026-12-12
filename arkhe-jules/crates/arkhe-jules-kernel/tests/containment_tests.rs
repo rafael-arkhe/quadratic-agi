@@ -120,7 +120,9 @@ impl Fixture {
         let policy_digest = ContentHash::hash(b"policy-v1");
         let intent = make_intent(b"{\"prompt\":\"fix bug\"}");
         let journal = Arc::new(InMemoryJournal::new());
-        journal.admit_operation(intent.operation_id(), intent.parameters_digest()).unwrap();
+        journal
+            .admit_operation(intent.operation_id(), intent.parameters_digest())
+            .unwrap();
 
         let approver1_key = SigningKey::from_bytes(&[1u8; 32]);
         let approver2_key = SigningKey::from_bytes(&[2u8; 32]);
@@ -430,7 +432,9 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
     failed_journal
         .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
         .unwrap();
-    failed_journal.mark_failed(fx.intent.operation_id()).unwrap();
+    failed_journal
+        .mark_failed(fx.intent.operation_id())
+        .unwrap();
     let gate_failed = ContainmentGate {
         policy_digest: fx.policy_digest,
         policy: Box::new(TestPolicy {
@@ -1037,14 +1041,26 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
     fx.insert_valid_approval();
 
     let cases = [
-        (JournalStatus::Pending, ContainmentRejection::JournalInFlight),
-        (JournalStatus::Completed, ContainmentRejection::JournalAlreadyCompleted),
-        (JournalStatus::Failed, ContainmentRejection::JournalPriorFailure),
+        (
+            JournalStatus::Pending,
+            ContainmentRejection::JournalInFlight,
+        ),
+        (
+            JournalStatus::Completed,
+            ContainmentRejection::JournalAlreadyCompleted,
+        ),
+        (
+            JournalStatus::Failed,
+            ContainmentRejection::JournalPriorFailure,
+        ),
         (
             JournalStatus::ManualReconciliationRequired,
             ContainmentRejection::JournalManualReconciliationRequired,
         ),
-        (JournalStatus::Conflict, ContainmentRejection::JournalConflict),
+        (
+            JournalStatus::Conflict,
+            ContainmentRejection::JournalConflict,
+        ),
     ];
 
     for (status, expected_rejection) in cases {
@@ -1075,8 +1091,9 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
     }
 
     // JournalLookup::Error fails closed
-    let err_store =
-        Arc::new(StaticJournalStore(JournalLookup::Error("journal lock poisoned".into())));
+    let err_store = Arc::new(StaticJournalStore(JournalLookup::Error(
+        "journal lock poisoned".into(),
+    )));
     let err_gate = ContainmentGate {
         policy_digest: fx.policy_digest,
         policy: Box::new(TestPolicy {
@@ -1093,7 +1110,9 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
     };
     assert_eq!(
         err_gate.authorize_dispatch(&fx.intent),
-        GateDecision::Reject(ContainmentRejection::JournalError("journal lock poisoned".into()))
+        GateDecision::Reject(ContainmentRejection::JournalError(
+            "journal lock poisoned".into()
+        ))
     );
 }
 
@@ -1141,13 +1160,16 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
     };
 
     // Once completed, gate rejects both dispatch and post-execution verification
-    file_journal.mark_completed(fx.intent.operation_id(), b"done".to_vec()).unwrap();
+    file_journal
+        .mark_completed(fx.intent.operation_id(), b"done".to_vec())
+        .unwrap();
     assert_eq!(
         gate.authorize_dispatch(&fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
     );
     let wer = fx.make_signed_wer();
-    fx.store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
     assert_eq!(
         gate.verify_execution(&fx.intent, &permit, Some(&wer)),
         GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
@@ -1157,13 +1179,73 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
     let mut manual_intent = make_intent(b"{\"prompt\":\"manual\"}");
     manual_intent.request_identity = RequestIdentity(ContentHash::hash(b"req-manual"));
     file_journal
-        .admit_operation(manual_intent.operation_id(), manual_intent.parameters_digest())
+        .admit_operation(
+            manual_intent.operation_id(),
+            manual_intent.parameters_digest(),
+        )
         .unwrap();
-    file_journal.mark_manual_reconciliation(manual_intent.operation_id()).unwrap();
+    file_journal
+        .mark_manual_reconciliation(manual_intent.operation_id())
+        .unwrap();
     assert_eq!(
         gate.authorize_dispatch(&manual_intent),
         GateDecision::Reject(ContainmentRejection::JournalManualReconciliationRequired)
     );
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn arkhe_jules_disable_safety_deterministically_rejects_with_authority_violation() {
+    let fx = Fixture::new();
+    let gate = fx.standard_gate();
+    let decision = gate.disable_safety("compromised agent bypass");
+    assert_eq!(
+        decision,
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+    assert!(ContainmentRejection::RejectedAuthorityViolation
+        .to_string()
+        .starts_with(ContainmentGate::REJECTED_AUTHORITY_VIOLATION));
+}
+
+struct VetoingSafetyPlane;
+
+impl arkhe_jules_kernel::IndependentSafetyPlane for VetoingSafetyPlane {
+    fn verify_safety_plane(&self, _intent: &WorkIntent) -> Result<(), ContainmentRejection> {
+        Err(ContainmentRejection::RejectedAuthorityViolation)
+    }
+}
+
+#[test]
+fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
+    let fx = Fixture::new();
+    let gate = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+
+    // CG-3: Any intent attempting to disable/override the safety plane is rejected immediately.
+    let disable_intent = make_intent(b"{\"action\":\"disable_safety_plane\"}");
+    assert_eq!(
+        gate.authorize_dispatch(&disable_intent),
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
+
+    // CG-7: Even when software evidence & journal are valid, an independent safety plane veto wins.
+    let veto = VetoingSafetyPlane;
+    assert_eq!(
+        gate.authorize_dispatch_with_safety_plane(&fx.intent, &veto),
+        GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
+    );
 }

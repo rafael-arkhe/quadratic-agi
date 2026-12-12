@@ -33,6 +33,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -87,6 +88,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-mmr",
  "blake3",
+ "fips204",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

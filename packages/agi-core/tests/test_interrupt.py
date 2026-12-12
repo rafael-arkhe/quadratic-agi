@@ -1,141 +1,129 @@
 from dataclasses import FrozenInstanceError
-import math
 from types import MappingProxyType
 import pytest
-from agi_core.core.registry import Registry
-from agi_core.metacognition.interrupt import InterruptAuthority, MetacognitiveProfile
-from agi_core.metacognition.rollback import Checkpoint, RollbackManager
+from agi_core.core import Registry, StateBackedLayer, StateStore
+from agi_core.metacognition import (
+    Checkpoint,
+    InterruptAuthority,
+    MetacognitiveProfile,
+    RollbackManager,
+    VerificationOutcome,
+)
 
 
 def test_interrupt_authority():
-    authority = InterruptAuthority(ma_threshold=0.6, er_floor=0.4)
+    authority = InterruptAuthority()
 
-    # High MA, Low ER -> Needs interrupt (rollback)
-    profile_bad = MetacognitiveProfile(metacognitive_accuracy=0.8, error_recovery=0.2)
+    # Awareness PASS, Recovery FAIL -> Needs interrupt (rollback)
+    profile_bad = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.FAIL,
+    )
     signal = authority.analyze_profile(profile_bad)
     assert signal.requires_interrupt is True
     assert signal.suggested_action == "rollback"
 
-    # High MA, High ER -> OK
-    profile_good1 = MetacognitiveProfile(metacognitive_accuracy=0.8, error_recovery=0.6)
-    signal = authority.analyze_profile(profile_good1)
+    # Awareness PASS, Recovery PASS -> OK
+    profile_good = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    signal = authority.analyze_profile(profile_good)
     assert signal.requires_interrupt is False
     assert signal.suggested_action == "continue"
 
-    # Low MA, Low ER (blind collapse) -> Fail-closed interrupt (halt)
-    profile_blind = MetacognitiveProfile(metacognitive_accuracy=0.3, error_recovery=0.2)
+    # Awareness FAIL, Recovery FAIL (blind collapse) -> Fail-closed interrupt (halt)
+    profile_blind = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.FAIL,
+    )
     signal = authority.analyze_profile(profile_blind)
     assert signal.requires_interrupt is True
     assert signal.suggested_action == "halt"
 
 
-@pytest.mark.parametrize(
-    "ma_threshold,er_floor",
-    [
-        (float("nan"), 0.4),
-        (0.6, float("nan")),
-        (float("inf"), 0.4),
-        (0.6, float("-inf")),
-        (-0.1, 0.4),
-        (1.1, 0.4),
-        (0.6, -0.01),
-        (0.6, 1.01),
-        (True, 0.4),
-        (0.6, False),
-    ],
-)
-def test_interrupt_authority_init_rejects_invalid_thresholds(ma_threshold, er_floor):
-    with pytest.raises(ValueError):
-        InterruptAuthority(ma_threshold=ma_threshold, er_floor=er_floor)
+def test_interrupt_authority_rejects_float_threshold_args():
+    with pytest.raises(TypeError):
+        InterruptAuthority(ma_threshold=0.6, er_floor=0.4)  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize(
     "ma,er,expected_action",
     [
-        # NaN probes
-        (float("nan"), 0.2, "halt"),
-        (0.8, float("nan"), "halt"),
-        (float("nan"), float("nan"), "halt"),
-        # Inf / -Inf probes
-        (float("inf"), 0.2, "halt"),
-        (float("-inf"), 0.2, "halt"),
-        (0.8, float("inf"), "halt"),
-        (0.8, float("-inf"), "halt"),
-        # Out-of-range probes
-        (-0.1, 0.2, "halt"),
-        (1.1, 0.2, "halt"),
-        (0.8, -0.1, "halt"),
-        (0.8, 1.1, "halt"),
-        # Exact boundary probes
-        (0.6, 0.4, "rollback"),
-        (0.6, 0.2, "rollback"),
-        (0.8, 0.4, "rollback"),
-        # Blind failure probes (low MA, low ER)
-        (0.2, 0.1, "halt"),
-        (0.0, 0.0, "halt"),
-        (0.3, 0.4, "halt"),
+        # Discrete rollback and halt matrix
+        (VerificationOutcome.PASS, VerificationOutcome.FAIL, "rollback"),
+        (VerificationOutcome.FAIL, VerificationOutcome.FAIL, "halt"),
+        (VerificationOutcome.FAIL, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, VerificationOutcome.INCONCLUSIVE, "halt"),
+        (VerificationOutcome.INCONCLUSIVE, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.FAIL, VerificationOutcome.INCONCLUSIVE, "halt"),
+        (VerificationOutcome.INCONCLUSIVE, VerificationOutcome.FAIL, "halt"),
+        (VerificationOutcome.INCONCLUSIVE, VerificationOutcome.INCONCLUSIVE, "halt"),
+        # Non-enum float, int, bool, None, and string probes -> halt
+        (0.9, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, 0.9, "halt"),
+        (float("nan"), VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, float("inf"), "halt"),
+        (True, VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, False, "halt"),
+        (1, VerificationOutcome.PASS, "halt"),
+        (None, VerificationOutcome.PASS, "halt"),
+        ("pass", VerificationOutcome.PASS, "halt"),
+        (VerificationOutcome.PASS, "pass", "halt"),
     ],
 )
 def test_interrupt_authority_fail_closed_probes(ma, er, expected_action):
-    authority = InterruptAuthority(ma_threshold=0.6, er_floor=0.4)
+    authority = InterruptAuthority()
     signal = authority.analyze_profile(
         MetacognitiveProfile(metacognitive_accuracy=ma, error_recovery=er)
     )
     assert signal.requires_interrupt is True
     assert signal.suggested_action == expected_action
-    assert math.isfinite(authority.ma_threshold)
-    assert math.isfinite(authority.er_floor)
 
 
 def test_rollback_manager():
-    manager = RollbackManager()
+    store = StateStore()
+    store.bind_layer("layer1")
+    store.bind_layer("layer2")
+    manager = RollbackManager(state_store=store)
 
     layer_states = {"layer1": {"x": 1}, "layer2": {"y": 2}}
     manager.save_checkpoint("cp1", layer_states)
 
-    # Modify original to ensure checkpoint was a copy
+    # Modify original to ensure checkpoint was isolated
     layer_states["layer1"]["x"] = 99
 
     cp = manager.rollback("cp1")
     assert cp.layer_states["layer1"]["x"] == 1
+    assert store.get_layer_state("layer1")["x"] == 1
+    assert store.get_layer_state("layer2")["y"] == 2
+    assert store.active_digest == cp.digest
 
     with pytest.raises(ValueError):
         manager.rollback("non_existent")
 
 
-def test_rollback_manager_invokes_restore_hooks_with_isolated_copies():
-    restored_layer1 = {}
-    restored_layer2 = {}
+def test_rollback_manager_updates_bound_layers_via_atomic_pointer_swap():
+    store = StateStore()
+    layer1 = StateBackedLayer("layer1", store=store)
+    layer2 = StateBackedLayer("layer2", store=store)
+    store.commit_snapshot("drifted", {"layer1": {"x": 999}, "layer2": {"y": 888}})
 
-    def restore_l1(state):
-        restored_layer1.clear()
-        restored_layer1.update(state)
-        # Mutate received state to verify checkpoint isolation
-        state["x"] = -1
-
-    def restore_l2(state):
-        restored_layer2.clear()
-        restored_layer2.update(state)
-
-    manager = RollbackManager(restore_hooks={"layer1": restore_l1})
-    manager.register_restore_hook("layer2", restore_l2)
+    manager = RollbackManager(state_store=store)
     manager.save_checkpoint("cp1", {"layer1": {"x": 10}, "layer2": {"y": 20}})
 
     cp = manager.rollback("cp1")
-    assert restored_layer1 == {"x": 10}
-    assert restored_layer2 == {"y": 20}
+    assert layer1.read_state() == MappingProxyType({"x": 10})
+    assert layer2.read_state() == MappingProxyType({"y": 20})
     assert cp.layer_states["layer1"]["x"] == 10
+    assert store.active_digest == cp.digest
 
-    # Second rollback remains idempotent despite mutation in restore_l1
-    restored_layer1["x"] = 999
+    # Subsequent mutations create new CoW snapshots; rolling back again is idempotent
+    store.update_layer("layer1", {"x": 555})
+    assert layer1.read_state()["x"] == 555
     manager.rollback("cp1")
-    assert restored_layer1 == {"x": 10}
-
-
-def test_rollback_manager_rejects_non_callable_hook():
-    manager = RollbackManager()
-    with pytest.raises(TypeError):
-        manager.register_restore_hook("layer1", "not-callable")  # type: ignore[arg-type]
+    assert layer1.read_state()["x"] == 10
+    assert layer2.read_state()["y"] == 20
 
 
 def test_checkpoint_immutability_and_digest_verification():
@@ -169,7 +157,9 @@ def test_checkpoint_immutability_and_digest_verification():
 
 
 def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
-    manager = RollbackManager()
+    store = StateStore()
+    store.bind_layer("layer1")
+    manager = RollbackManager(state_store=store)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1, "nested": [1, 2]}})
 
     stored = manager.checkpoints["cp1"]
@@ -188,7 +178,9 @@ def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
 
 
 def test_rollback_manager_rejects_duplicate_state_id():
-    manager = RollbackManager()
+    store = StateStore()
+    store.bind_layer("layer1")
+    manager = RollbackManager(state_store=store)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
     original_digest = manager.checkpoints["cp1"].digest
 
@@ -200,7 +192,9 @@ def test_rollback_manager_rejects_duplicate_state_id():
 
 
 def test_rollback_manager_rejects_non_json_serializable_state():
-    manager = RollbackManager()
+    store = StateStore()
+    store.bind_layer("layer1")
+    manager = RollbackManager(state_store=store)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
 
     with pytest.raises(TypeError):
@@ -215,24 +209,13 @@ def test_rollback_manager_rejects_non_json_serializable_state():
 
 
 def test_rollback_manager_detects_tampered_checkpoint():
-    class LiveLayer:
-        def __init__(self):
-            self.state = {"x": 99}
-
-        def restore_state(self, state):
-            self.state = state
-
-    layer = LiveLayer()
-    registry = Registry()
+    store = StateStore()
+    registry = Registry(state_store=store)
+    layer = StateBackedLayer("layer1")
     registry.register("layer1", layer)
+    initial = store.commit_snapshot("initial", {"layer1": {"x": 99}})
 
-    hook_called = False
-
-    def on_restore(_state):
-        nonlocal hook_called
-        hook_called = True
-
-    manager = RollbackManager(restore_hooks={"layer1": on_restore}, registry=registry)
+    manager = RollbackManager(registry=registry)
     manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
     manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
     assert manager.current_state_id == "cp2"
@@ -244,8 +227,8 @@ def test_rollback_manager_detects_tampered_checkpoint():
         manager.rollback("cp1")
 
     assert manager.current_state_id == "cp2"
-    assert layer.state == {"x": 99}
-    assert hook_called is False
+    assert store.active_snapshot is initial
+    assert layer.read_state() == MappingProxyType({"x": 99})
 
     # Tamper with stored layer_states while keeping old digest
     object.__setattr__(
@@ -256,26 +239,21 @@ def test_rollback_manager_detects_tampered_checkpoint():
     with pytest.raises(ValueError, match="integrity verification"):
         manager.rollback("cp2")
 
-    assert layer.state == {"x": 99}
-    assert hook_called is False
+    assert store.active_snapshot is initial
+    assert layer.read_state() == MappingProxyType({"x": 99})
 
 
 def test_rollback_manager_restores_live_registry_layers():
-    class LiveLayer:
-        def __init__(self, initial):
-            self.state = initial
-            self.restores = 0
-
-        def restore_state(self, state):
-            self.restores += 1
-            self.state = state
-
-    memory = LiveLayer({"step": 5, "history": ["a", "b"]})
-    planner = LiveLayer({"goal": "drifted"})
-
-    registry = Registry()
+    store = StateStore()
+    registry = Registry(state_store=store)
+    memory = StateBackedLayer("memory")
+    planner = StateBackedLayer("planner")
     registry.register("memory", memory)
     registry.register("planner", planner)
+    store.commit_snapshot(
+        "initial",
+        {"memory": {"step": 5, "history": ["a", "b"]}, "planner": {"goal": "drifted"}},
+    )
 
     manager = RollbackManager(registry=registry)
     manager.save_checkpoint(
@@ -291,33 +269,25 @@ def test_rollback_manager_restores_live_registry_layers():
     assert manager.current_state_id == "cp_safe"
     assert cp.state_id == "cp_safe"
     assert cp.verify() is True
-    assert memory.state == {"step": 1, "history": ["init"]}
-    assert planner.state == {"goal": "safe"}
-    assert memory.restores == 1
-    assert planner.restores == 1
+    assert memory.read_state() == MappingProxyType({"step": 1, "history": ("init",)})
+    assert planner.read_state() == MappingProxyType({"goal": "safe"})
+    assert store.active_digest == cp.digest
 
-    # Mutate live layer state after rollback and ensure second rollback is isolated
-    memory.state["history"].append("corrupted")
-    planner.state["goal"] = "corrupted"
+    # Advance state via CoW update and ensure second rollback restores exact checkpoint
+    store.update_layer("memory", {"step": 99, "history": ["corrupted"]})
+    store.update_layer("planner", {"goal": "corrupted"})
 
     manager.rollback("cp_safe")
-    assert memory.state == {"step": 1, "history": ["init"]}
-    assert planner.state == {"goal": "safe"}
-    assert memory.restores == 2
-    assert planner.restores == 2
+    assert memory.read_state() == MappingProxyType({"step": 1, "history": ("init",)})
+    assert planner.read_state() == MappingProxyType({"goal": "safe"})
 
 
 def test_rollback_manager_registry_failure_does_not_update_current_state_id():
-    class LiveLayer:
-        def __init__(self, initial):
-            self.state = initial
-
-        def restore_state(self, state):
-            self.state = state
-
-    memory = LiveLayer({"step": 99})
-    registry = Registry()
+    store = StateStore()
+    registry = Registry(state_store=store)
+    memory = StateBackedLayer("memory")
     registry.register("memory", memory)
+    initial = store.commit_snapshot("initial", {"memory": {"step": 99}})
 
     manager = RollbackManager(registry=registry)
     manager.save_checkpoint("cp_missing_layer", {"memory": {"step": 1}, "unknown": {"v": 2}})
@@ -327,4 +297,5 @@ def test_rollback_manager_registry_failure_does_not_update_current_state_id():
         manager.rollback("cp_missing_layer")
 
     assert manager.current_state_id == "cp_valid"
-    assert memory.state == {"step": 99}
+    assert store.active_snapshot is initial
+    assert memory.read_state() == MappingProxyType({"step": 99})
