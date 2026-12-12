@@ -7,8 +7,20 @@ pub use inference_chain::{
     MerkleProofStep, SiblingSide,
 };
 pub use tee::{
-    evaluate_verification_policies, AllowedTdxMeasurement, CollateralPolicy, TcbPolicy,
-    TdxMeasurementAllowlist, TeeQuote, TeeQuoteVerifier, TeeVerificationError, TeeVerifierConfig,
-    VerifiedTeeAttestation, INTEL_TDX_VENDOR,
+    derive_tdx_report_data, verify_tdx_quote_offline, AllowedTdxMeasurement, Digest48,
+    EmbeddedDcapCollateral, OfflineTdxVerification, OfflineTeeVerificationError, TcbPolicy,
+    TdxMeasurementAllowlist, TeeQuote, INTEL_TDX_VENDOR,
 };
-pub use zkml::{FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tee::{
+    evaluate_verification_policies, CollateralPolicy, TeeQuoteVerifier, TeeVerificationError,
+    TeeVerifierConfig, VerifiedTeeAttestation,
+};
+#[cfg(feature = "zkml-halo2")]
+pub use zkml::Halo2ZkmlBackend;
+#[cfg(feature = "zkml-risc0")]
+pub use zkml::Risc0ZkmlBackend;
+pub use zkml::{
+    FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_PROOF_SYSTEM,
+    RISC0_PROOF_SYSTEM,
+};
