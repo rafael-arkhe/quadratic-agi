@@ -1,0 +1,6 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: quadratic-agi
+
+Files: *
+Copyright: 2026 ArkheOS Maintainers
+License: MIT OR Apache-2.0

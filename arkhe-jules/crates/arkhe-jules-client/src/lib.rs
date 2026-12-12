@@ -7,7 +7,7 @@ use arkhe_jules_core::canonical_session_parameters_digest;
 use arkhe_jules_kernel::DispatchPermit;
 use error::JulesError;
 use reqwest::Client;
-use session::{CreateSessionRequest, GithubRepoContext, Session, SessionOutput, SourceContext};
+use session::{CreateSessionRequest, Session, SessionOutput};
 use std::time::Duration;
 
 const BASE_URL: &str = "https://jules.googleapis.com/v1alpha";
@@ -18,6 +18,8 @@ pub struct JulesClient {
     http: Client,
     api_key: String,
     base_url: String,
+    connect_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl JulesClient {
@@ -56,7 +58,17 @@ impl JulesClient {
             http,
             api_key,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
+            connect_timeout,
+            request_timeout,
         })
+    }
+
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// Creates a remote Jules session in patch-only mode (`automation_mode: None`).
@@ -85,18 +97,7 @@ impl JulesClient {
             });
         }
 
-        let req = CreateSessionRequest {
-            prompt,
-            title: Some("Arkhe session"),
-            source_context: SourceContext {
-                source: format!("sources/github-{}", repo),
-                github_repo_context: GithubRepoContext {
-                    starting_branch: branch,
-                },
-            },
-            require_plan_approval: false,
-            automation_mode: None,
-        };
+        let req = CreateSessionRequest::new(prompt, repo, branch);
         let resp = self
             .http
             .post(format!("{}/sessions", self.base_url))
@@ -224,6 +225,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn create_session_request_omits_automation_mode_by_default() {
+        let req = CreateSessionRequest::new("fix bug", "owner/repo", "main");
+        assert_eq!(req.automation_mode, None);
+        let serialized = serde_json::to_value(&req).unwrap();
+        let obj = serialized.as_object().unwrap();
+        assert!(
+            !obj.contains_key("automationMode"),
+            "automationMode must be absent by default, got: {serialized}"
+        );
+    }
+
+    #[test]
+    fn jules_client_configures_non_zero_http_timeouts() {
+        let client = JulesClient::new("test-key".into());
+        assert!(client.connect_timeout() > Duration::ZERO);
+        assert!(client.request_timeout() > Duration::ZERO);
+        assert_eq!(client.connect_timeout(), DEFAULT_CONNECT_TIMEOUT);
+        assert_eq!(client.request_timeout(), DEFAULT_REQUEST_TIMEOUT);
+    }
+
     struct SingleApprovalPolicy {
         digest: ContentHash,
         approval_hash: ContentHash,
@@ -320,6 +342,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, JulesError::PermitParametersMismatch { .. }));
         assert!(!err.is_ambiguous());
+        assert!(!err.is_ambiguous_dispatch_failure());
     }
 
     #[tokio::test]
@@ -393,6 +416,7 @@ mod tests {
             err.is_ambiguous(),
             "timeout must be classified as ambiguous"
         );
+        assert!(err.is_ambiguous_dispatch_failure());
     }
 
     #[tokio::test]
@@ -423,6 +447,11 @@ mod tests {
                 err.is_ambiguous(),
                 expect_ambiguous,
                 "status {status_line} ambiguity mismatch"
+            );
+            assert_eq!(
+                err.is_ambiguous_dispatch_failure(),
+                expect_ambiguous,
+                "status {status_line} dispatch ambiguity mismatch"
             );
         }
     }

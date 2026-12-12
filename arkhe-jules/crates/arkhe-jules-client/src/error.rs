@@ -32,7 +32,9 @@ impl JulesError {
                     || err.is_connect()
                     || err.is_request()
                     || err.is_body()
-                    || err.status().is_some_and(|s| s.is_server_error())
+                    || err.status().is_some_and(|s| {
+                        s.is_server_error() || s == reqwest::StatusCode::REQUEST_TIMEOUT
+                    })
             }
             Self::Timeout(_) => true,
             Self::ClientBuild(_)
@@ -40,6 +42,22 @@ impl JulesError {
             | Self::PermitParametersMismatch { .. }
             | Self::SessionFailed(_)
             | Self::NoDiff => false,
+        }
+    }
+
+    /// Returns `true` when a dispatch failure has an ambiguous remote outcome
+    /// (requiring `ManualReconciliationRequired`), and `false` for definite rejections
+    /// (client build/permit mismatch or HTTP 4xx other than 408 Request Timeout).
+    pub fn is_ambiguous_dispatch_failure(&self) -> bool {
+        match self {
+            Self::Http(err) => match err.status() {
+                Some(status) => {
+                    !(status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT)
+                }
+                None => true,
+            },
+            Self::ClientBuild(_) | Self::PermitParametersMismatch { .. } => false,
+            Self::Decode(_) | Self::Timeout(_) | Self::SessionFailed(_) | Self::NoDiff => true,
         }
     }
 }

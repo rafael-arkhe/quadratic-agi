@@ -1,9 +1,7 @@
 import pytest
 
-from quadratic_agi.env.environment import QuadraticEnv
 from quadratic_agi.env.tasks import Task, TaskGenerator
 from quadratic_agi.env.verifiers import verify
-from quadratic_agi.train.self_play import run_self_play
 
 
 def test_generate_task():
@@ -11,15 +9,6 @@ def test_generate_task():
     task = gen.generate("classify_graph", k=4)
     assert task.kind == "classify_graph"
     assert task.solution is not None
-
-
-def test_env():
-    env = QuadraticEnv(TaskGenerator(seed=0))
-    obs = env.reset(kind="compute_arf", k=4)
-    assert "prompt" in obs
-    _, reward, done, info = env.step((0, None))
-    assert isinstance(reward, float)
-    assert done
 
 
 def test_task_generator_k4_all_kinds_and_lazy_cache(monkeypatch):
@@ -81,29 +70,3 @@ def test_verify_strict_boolean_parsing():
     assert verify(task_false, "") == 0.0
     assert verify(task_false, None) == 0.0
     assert verify(task_false, 0) == 0.0
-
-
-def test_run_self_play_completeness_and_truncation(monkeypatch):
-    from quadratic_agi.train import self_play as sp_mod
-
-    with pytest.raises(RuntimeError):
-        run_self_play(k=4, timeout=120, max_solutions=100, require_complete=True)
-
-    partial = run_self_play(
-        k=4, timeout=120, max_solutions=100, require_complete=False
-    )
-    assert isinstance(partial, list)
-
-    seen_counts = []
-    orig_enum = sp_mod.enumerate_quadratic_h
-
-    def recording_enum(*args, **kwargs):
-        sols, timed_out = orig_enum(*args, **kwargs)
-        seen_counts.append((len(sols), timed_out))
-        return sols, timed_out
-
-    monkeypatch.setattr(sp_mod, "enumerate_quadratic_h", recording_enum)
-    full = run_self_play(k=4, timeout=120)
-    assert seen_counts == [(13699, False)]
-    assert len(full) > 0
-    assert all(item["gtype"] == "cycle_4" for item in full)

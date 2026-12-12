@@ -1,0 +1,26 @@
+[package]
+name = "omninode-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arkhe-ann-spec.workspace = true
+arkhe-core.workspace = true
+arkhe-crypto.workspace = true
+arkhe-afir.workspace = true
+arkhe-spice.workspace = true
+arkhe-inference-router.workspace = true
+arkhe-omninode-client.workspace = true
+hyperspace-node-service = { path = "../hyperspace-node" }
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+arkhe-tee.workspace = true
+async-trait.workspace = true

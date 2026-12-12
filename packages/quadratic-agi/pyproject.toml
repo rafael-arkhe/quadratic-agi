@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quadratic-agi"
 version = "0.7.3"
-description = "Auditoria quadrática e ambiente de treino para raciocínio algébrico"
+description = "Auditoria quadrática CP-SAT e verificadores algébricos"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -15,6 +15,9 @@ dependencies = [
 
 [project.optional-dependencies]
 # boolcrypt = ["boolcrypt"]
+train = [
+    "torch>=2.0",
+]
 dev = [
     "pytest",
 ]

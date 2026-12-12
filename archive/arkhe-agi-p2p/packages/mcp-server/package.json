@@ -1,0 +1,20 @@
+{
+  "name": "@arkhe/mcp-server",
+  "version": "0.1.0",
+  "description": "Model Context Protocol (MCP) server for AGI-P2P verification",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "check:wasm": "bash scripts/check-wasm-drift.sh",
+    "test": "tsc && node --test test/verify-mmr.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^0.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "typescript": "^5.4.0"
+  }
+}

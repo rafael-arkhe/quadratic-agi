@@ -47,6 +47,12 @@ use std::sync::Arc;
 
 use arkhe_evidence_client::EvidentialLogClient;
 
+/// **Legado fora do caminho canônico da AGI.**
+///
+/// O binário canônico de produção da AGI (conectando Cognição, Verificação Formal Lean 4,
+/// Contenção fail-closed, Proveniência `PgWormGraph` e Execução `LiveDispatchPipeline`)
+/// está consolidado em `arkhe-chain/orchestration/arkhe-runtime`.
+///
 /// Kernel fail-closed vinculado a um cliente remoto [`EvidentialLogClient`].
 ///
 /// Crates operacionais (`arkhe-core`) não têm acesso ao servidor do daemon
@@ -59,6 +65,9 @@ use arkhe_evidence_client::EvidentialLogClient;
 /// ```compile_fail
 /// use arkhe_evidence_client::EvidenceChain;
 /// ```
+#[deprecated(
+    note = "Legado fora do caminho canônico; utilize arkhe-chain/orchestration/arkhe-runtime como runtime canônico da AGI."
+)]
 pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     gate: FailClosedGate,
     limits: AutonomyLimits<P>,
@@ -66,6 +75,7 @@ pub struct ArkheKernel<P: Policy = DefaultPolicy> {
     evidential_client: Arc<dyn EvidentialLogClient>,
 }
 
+#[allow(deprecated)]
 impl<P: Policy> ArkheKernel<P> {
     /// Cria o kernel exigindo explicitamente um cliente remoto compartilhado
     /// [`EvidentialLogClient`] (sem daemon em processo).
@@ -189,6 +199,7 @@ impl<P: Policy> ArkheKernel<P> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::evidence::generate_ed25519_keypair;
@@ -413,6 +424,18 @@ mod tests {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
+        // Gate parcial sem cobertura de WriteFile deve falhar em modo fail-closed.
+        let partial_kernel = ArkheKernel::new(
+            FailClosedGate::new(),
+            AutonomyLimits {
+                policy: DefaultPolicy,
+                allow_consequential: true,
+            },
+            caps.clone(),
+            Arc::clone(&client),
+        );
+        assert!(partial_kernel.authorize(&write_action).is_err());
+
         let kernel = ArkheKernel::new(
             standard_gate(trust_store),
             limits,
@@ -427,6 +450,9 @@ mod tests {
             auth.operation_digest(),
             write_action.canonical_digest().unwrap()
         );
+        for inv in applicable_invariants(&write_action.operation) {
+            assert!(auth.verified_invariants().contains(inv));
+        }
 
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),

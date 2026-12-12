@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "arkhe-ann-py"
 version = "0.1.0"
-description = "PyO3 Rust bindings for arkhe-ann-spec RSI evidence verification"
+description = "PyO3 Rust bindings for arkhe-ann-spec v2 RSI evidence verification"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 
