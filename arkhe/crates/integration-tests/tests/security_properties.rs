@@ -442,11 +442,7 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
             "allow-all"
         }
         fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[
-                ArkheInvariant::InvArkhe01,
-                ArkheInvariant::InvArkhe02,
-                ArkheInvariant::InvArkhe03,
-            ]
+            &[ArkheInvariant::InvArkhe01]
         }
         fn verify(&self, _action: &Action) -> VerificationOutcome {
             VerificationOutcome::Pass
@@ -528,7 +524,7 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
     let kernel = ArkheKernel::new(gate, limits, caps);
     let auth = kernel
         .authorize(&Action::new(Operation::WriteFile))
-        .expect("kernel should authorize WriteFile");
+        .expect("kernel should authorize consequential action when explicitly enabled");
 
     let err = executor
         .run(auth, &Capability("write".into()))
@@ -666,11 +662,7 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
             "allow-all"
         }
         fn covered_invariants(&self) -> &[ArkheInvariant] {
-            &[
-                ArkheInvariant::InvArkhe01,
-                ArkheInvariant::InvArkhe02,
-                ArkheInvariant::InvArkhe03,
-            ]
+            &[ArkheInvariant::InvArkhe01]
         }
         fn verify(&self, _action: &Action) -> VerificationOutcome {
             VerificationOutcome::Pass
@@ -705,15 +697,11 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("write".into()));
 
-    let kernel = ArkheKernel::with_evidential_client(
-        gate,
-        AutonomyLimits {
-            policy: DefaultPolicy,
-            allow_consequential: true,
-        },
-        caps,
-        Arc::clone(&client),
-    );
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
+    };
+    let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, Arc::clone(&client));
     let executor = Executor::with_evidential_client(Noop, Arc::clone(&client));
 
     // Authorize + Execute -> appends 3 records (kernel.authorize, executor.intent, executor.completed).

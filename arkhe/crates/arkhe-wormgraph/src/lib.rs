@@ -245,18 +245,18 @@ mod tests {
                 &proof
             ));
 
-            if old_size > 0 {
-                let mut bad_root = final_root;
-                bad_root[0] ^= 0xFF;
-                assert!(!WormGraph::verify_consistency(&old_root, &bad_root, &proof));
-            } else {
-                let mut bad_old = old_root;
-                bad_old[0] ^= 0xFF;
+            if old_size == 0 {
+                let mut bad_old_root = old_root;
+                bad_old_root[0] ^= 0xFF;
                 assert!(!WormGraph::verify_consistency(
-                    &bad_old,
+                    &bad_old_root,
                     &final_root,
                     &proof
                 ));
+            } else {
+                let mut bad_root = final_root;
+                bad_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency(&old_root, &bad_root, &proof));
             }
         }
     }
