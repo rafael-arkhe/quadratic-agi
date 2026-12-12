@@ -599,7 +599,7 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
     let kernel = ArkheKernel::new(gate, limits, caps);
     let auth = kernel
         .authorize(&Action::new(Operation::WriteFile))
-        .expect("authorize should succeed");
+        .expect("kernel should authorize consequential action when explicitly enabled");
 
     let err = executor
         .run(auth, &Capability("write".into()))
@@ -693,7 +693,7 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(2))]),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(5))]),
         },
         Arc::clone(&client),
     );

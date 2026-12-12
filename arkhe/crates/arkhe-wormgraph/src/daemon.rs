@@ -321,6 +321,9 @@ pub trait EvidentialLogClient: Send + Sync {
         timestamp: u64,
     ) -> Result<EvidentialReceipt, EvidentialError>;
     fn len(&self) -> Result<usize, EvidentialError>;
+    fn is_empty(&self) -> Result<bool, EvidentialError> {
+        Ok(self.len()? == 0)
+    }
     fn all_records(&self) -> Result<Vec<EvidentialRecord>, EvidentialError>;
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError>;
     fn consistency_proof(

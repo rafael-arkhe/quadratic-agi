@@ -6,6 +6,7 @@ use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
 };
+use arkhe_wormgraph::WormGraph;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,7 +100,7 @@ impl ArkheVerifier for NativeVerifier {
     }
 
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
-        let mut wg = arkhe_wormgraph::WormGraph::new();
+        let mut wg = WormGraph::new();
         for leaf in leaves {
             wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
         }
@@ -147,7 +148,7 @@ impl ArkheVerifier for NativeVerifier {
         leaves: &[String],
         old_size: usize,
     ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
-        let mut wg = arkhe_wormgraph::WormGraph::new();
+        let mut wg = WormGraph::new();
         let mut old_root = wg.root();
         for (idx, leaf) in leaves.iter().enumerate() {
             wg.append_leaf(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
@@ -667,9 +668,10 @@ fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|s| decode_hex_32(s.as_str().unwrap()).unwrap())
+                .map(|s| decode_hex_32(s.as_str().unwrap()).expect("valid 32-byte leaf hex"))
                 .collect();
-            let root = decode_hex_32(v.expected_output["root_hash_hex"].as_str().unwrap()).unwrap();
+            let root = decode_hex_32(v.expected_output["root_hash_hex"].as_str().unwrap())
+                .expect("valid 32-byte root hex");
             if leaves.len() > full_leaves.len() {
                 full_leaves = leaves.clone();
             }
@@ -688,7 +690,7 @@ fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
             .generate_consistency_proof(old_size)
             .expect("consistency proof for golden prefix");
         assert!(
-            arkhe_wormgraph::WormGraph::verify_consistency(&old_root, &final_root, &proof),
+            WormGraph::verify_consistency(&old_root, &final_root, &proof),
             "offline consistency proof failed for golden prefix size={old_size}"
         );
     }
