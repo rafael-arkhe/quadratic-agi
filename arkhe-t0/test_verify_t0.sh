@@ -241,6 +241,86 @@ else
     echo "⚠️  Skipping full cosign/ssh-keygen crypto fixture tests (cosign or ssh-keygen not in PATH)."
 fi
 
+# 10. Parametrized manifest support (--manifest and MANIFEST_FILE)
+FIX10="$TMP_ROOT/parametrized_t1"
+make_base_fixture "$FIX10"
+mv "$FIX10/T0.json" "$FIX10/T1.json"
+assert_fail "default manifest name fails closed when only T1.json exists" \
+    env T0_DIR="$FIX10" "$VERIFY_SCRIPT" --hashes-only
+assert_pass "--manifest T1.json passes on valid T1 manifest" \
+    env T0_DIR="$FIX10" "$VERIFY_SCRIPT" --manifest T1.json --hashes-only
+assert_pass "MANIFEST_FILE=T1.json passes on valid T1 manifest" \
+    env T0_DIR="$FIX10" MANIFEST_FILE="T1.json" "$VERIFY_SCRIPT" --hashes-only
+
+# 11. Sealed-path diff guard regression tests (check_sealed_diff.sh)
+DIFF_SCRIPT="${SCRIPT_DIR}/check_sealed_diff.sh"
+FIX11="$TMP_ROOT/sealed_diff_repo"
+mkdir -p "$FIX11/arkhe-t0" "$FIX11/spec"
+git -C "$FIX11" init -q
+git -C "$FIX11" config user.name "T0 Diff Test"
+git -C "$FIX11" config user.email "t0-diff@example.com"
+
+printf 'sealed readme\n' > "$FIX11/arkhe-t0/README.md"
+printf 'sealed spec v1\n' > "$FIX11/spec/mmr-profile-v1.md"
+printf 'unsealed note\n' > "$FIX11/NOTES.md"
+printf '{}' > "$FIX11/arkhe-t0/T0.json.bundle"
+
+README_SHA="$(sha256_of "$FIX11/arkhe-t0/README.md")"
+SPEC_V1_SHA="$(sha256_of "$FIX11/spec/mmr-profile-v1.md")"
+
+cat > "$FIX11/arkhe-t0/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "artifacts": [
+    { "path": "README.md", "sha256": "${README_SHA}", "normative": false },
+    { "path": "../spec/mmr-profile-v1.md", "sha256": "${SPEC_V1_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T0.json.bundle"
+  }
+}
+EOF
+
+git -C "$FIX11" add .
+git -C "$FIX11" commit -q --no-gpg-sign -m "base sealed state"
+BASE_SHA="$(git -C "$FIX11" rev-parse HEAD)"
+
+# 11a. Editing an unsealed file passes
+printf 'updated unsealed note\n' > "$FIX11/NOTES.md"
+git -C "$FIX11" add NOTES.md
+git -C "$FIX11" commit -q --no-gpg-sign -m "edit unsealed file"
+UNSEALED_EDIT_SHA="$(git -C "$FIX11" rev-parse HEAD)"
+assert_pass "sealed-diff allows editing unsealed files" \
+    "$DIFF_SCRIPT" --repo-root "$FIX11" --base-ref "$BASE_SHA" --head-ref "$UNSEALED_EDIT_SHA"
+
+# 11b. Editing a sealed artifact fails closed
+git -C "$FIX11" checkout -q "$BASE_SHA"
+printf 'tampered readme\n' >> "$FIX11/arkhe-t0/README.md"
+git -C "$FIX11" add arkhe-t0/README.md
+git -C "$FIX11" commit -q --no-gpg-sign -m "tamper sealed readme"
+TAMPER_ARTIFACT_SHA="$(git -C "$FIX11" rev-parse HEAD)"
+assert_fail "sealed-diff blocks editing sealed artifact (arkhe-t0/README.md)" \
+    "$DIFF_SCRIPT" --repo-root "$FIX11" --base-ref "$BASE_SHA" --head-ref "$TAMPER_ARTIFACT_SHA"
+
+# 11c. Restoring a corrupted sealed artifact back to its exact sealed hash is allowed
+printf 'sealed readme\n' > "$FIX11/arkhe-t0/README.md"
+git -C "$FIX11" add arkhe-t0/README.md
+git -C "$FIX11" commit -q --no-gpg-sign -m "restore sealed readme"
+RESTORE_SHA="$(git -C "$FIX11" rev-parse HEAD)"
+assert_pass "sealed-diff allows restoring corrupted artifact to exact sealed SHA-256" \
+    "$DIFF_SCRIPT" --repo-root "$FIX11" --base-ref "$TAMPER_ARTIFACT_SHA" --head-ref "$RESTORE_SHA"
+
+# 11d. Editing a sealed manifest itself fails closed
+git -C "$FIX11" checkout -q "$BASE_SHA"
+jq '.schema_version = "tampered"' "$FIX11/arkhe-t0/T0.json" > "$FIX11/arkhe-t0/T0.json.tmp"
+mv "$FIX11/arkhe-t0/T0.json.tmp" "$FIX11/arkhe-t0/T0.json"
+git -C "$FIX11" add arkhe-t0/T0.json
+git -C "$FIX11" commit -q --no-gpg-sign -m "tamper sealed manifest"
+TAMPER_MANIFEST_SHA="$(git -C "$FIX11" rev-parse HEAD)"
+assert_fail "sealed-diff blocks editing frozen manifest (arkhe-t0/T0.json)" \
+    "$DIFF_SCRIPT" --repo-root "$FIX11" --base-ref "$BASE_SHA" --head-ref "$TAMPER_MANIFEST_SHA"
+
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."
 if [ "$FAIL_COUNT" -ne 0 ]; then
