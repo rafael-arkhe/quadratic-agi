@@ -1,9 +1,8 @@
 from .contract import (
     Attestation,
     GateDecision,
-    SIGNED_ATTESTATION_SCHEMA,
-    SUPPORTED_SIGNATURE_ALGORITHMS,
-    SignedAttestation,
+    SIG_ALG_ED25519,
+    SIG_ALG_MLDSA65,
     canonicalize_rfc0002_object,
     evaluate_rfc0002_conformance,
     generate_ed25519_keypair,
@@ -14,9 +13,8 @@ from .evaluator import evaluate, evaluate_signed
 __all__ = [
     "Attestation",
     "GateDecision",
-    "SIGNED_ATTESTATION_SCHEMA",
-    "SUPPORTED_SIGNATURE_ALGORITHMS",
-    "SignedAttestation",
+    "SIG_ALG_ED25519",
+    "SIG_ALG_MLDSA65",
     "canonicalize_rfc0002_object",
     "evaluate",
     "evaluate_rfc0002_conformance",

@@ -4,6 +4,10 @@ on:
     paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**"]
   pull_request:
     paths: ["packages/quadratic-agi/**", "packages/arkhe-attestation/**"]
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest

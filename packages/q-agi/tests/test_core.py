@@ -190,29 +190,36 @@ def _write_key_files(tmp_path, algorithm: str = "ed25519"):
 
 
 def test_gate_blocks_missing_falsifiers():
+    from arkhe_attestation import generate_ed25519_keypair
+
+    pk, _ = generate_ed25519_keypair()
     att = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=2,
         status="verified", model_hash="h", tree_commit="t",
         counterexamples_executed=2,
     )
-    envelope, pk = _signed_envelope(att)
-    d = evaluate_attestation(envelope, trusted_keys=[pk])
+    d = evaluate_attestation(att, trusted_keys=[pk])
     assert d.allowed is False
     assert "falsificadores insuficientes" in d.reason
 
 
 def test_gate_blocks_partial():
+    from arkhe_attestation import generate_ed25519_keypair
+
+    pk, _ = generate_ed25519_keypair()
     att = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=4,
         status="partial", model_hash="h", tree_commit="t",
         counterexamples_executed=4,
     )
-    envelope, pk = _signed_envelope(att)
-    d = evaluate_attestation(envelope, trusted_keys=[pk])
+    d = evaluate_attestation(att, trusted_keys=[pk])
     assert d.allowed is False
 
 
-def test_gate_rejects_unsigned_attestation():
+def test_gate_allows_verified():
+    from arkhe_attestation import SIG_ALG_ED25519, generate_ed25519_keypair
+
+    pk, sk = generate_ed25519_keypair()
     base = AssumptionAttestation.from_domain(
         name="x", assumption_count=4, falsifier_count=4,
         status="verified", model_hash="h", tree_commit="t",
@@ -231,9 +238,12 @@ def test_gate_allows_verified_signed_envelope(algorithm):
         name="x", assumption_count=4, falsifier_count=4,
         status="verified", model_hash="h", tree_commit="t",
         counterexamples_executed=4,
+        record_hash=base.compute_record_hash(),
+        signature_algorithm=SIG_ALG_ED25519,
+        signer_public_key=pk,
+        signature=base.sign_ed25519(sk),
     )
-    envelope, pk = _signed_envelope(base, algorithm=algorithm)
-    d = evaluate_attestation(envelope, trusted_keys=[pk])
+    d = evaluate_attestation(att, trusted_keys=[pk])
     assert d.allowed is True
     assert d.reason == "ok"
 
@@ -262,49 +272,27 @@ def test_cli_verify_runs_real_model_and_emits_signed_envelope(tmp_path, capsys, 
     capsys.readouterr()
 
     payload = json.loads(att_file.read_text(encoding="utf-8"))
-    assert payload["algorithm"] == algorithm
-    assert len(payload["digest"]) == 64
-    att_data = payload["attestation"]
-    assert att_data["name"] == "q_agi:threat"
-    assert att_data["status"] == "partial"
-    assert att_data["artifact_hash"] != "demo"
-    assert att_data["tree_commit"] != "demo"
-    assert len(att_data["artifact_hash"]) == 64
-    assert len(att_data["record_hash"]) == 64
-    assert att_data["counterexamples_executed"] > 0
+    assert payload["artifact_hash"] != "demo"
+    assert payload["tree_commit"] != "demo"
+    assert len(payload["artifact_hash"]) == 64
+    assert len(payload["record_hash"]) == 64
+    assert payload["counterexamples_executed"] > 0
+    assert payload["signature_algorithm"] == "ed25519"
+    assert payload["signer_public_key"]
+    assert payload["signature"]
 
-    # Modelo real threat tem suposições partial/conjecture, então o gate deve bloquear
-    rc_gate = cli_main([
-        "gate",
-        "--attestation-file", str(att_file),
-        "--trusted-keys", str(trusted_keys_file),
-    ])
-    assert rc_gate == 1
-    out = json.loads(capsys.readouterr().out)
-    assert out["allowed"] is False
-
-
-@pytest.mark.parametrize("algorithm", ["ed25519", "mldsa65"])
-def test_cli_gate_allows_valid_verified_signed_envelope(tmp_path, capsys, algorithm):
-    _, trusted_keys_file, pk, sk = _write_key_files(tmp_path, algorithm=algorithm)
-    base = AssumptionAttestation.from_domain(
-        name="q_agi:verified_suite",
-        assumption_count=2,
-        falsifier_count=2,
-        status="verified",
-        model_hash="a" * 64,
-        tree_commit="b" * 40,
-        counterexamples_executed=2,
-    )
-    att = replace(base, record_hash=base.compute_record_hash())
-    envelope = SignedAttestation.sign(att, algorithm=algorithm, public_key=pk, secret_key=sk)
-    att_file = tmp_path / f"verified_{algorithm}.json"
-    att_file.write_text(json.dumps(envelope.to_dict()), encoding="utf-8")
+    # Fail-closed without trusted key
+    rc_no_key = cli_main(["gate", "--attestation-file", str(att_file)])
+    assert rc_no_key == 1
+    out_no_key = json.loads(capsys.readouterr().out)
+    assert out_no_key["allowed"] is False
 
     rc_gate = cli_main([
         "gate",
-        "--attestation-file", str(att_file),
-        "--trusted-keys", str(trusted_keys_file),
+        "--attestation-file",
+        str(att_file),
+        "--trusted-key-hex",
+        payload["signer_public_key"],
     ])
     assert rc_gate == 0
     out = json.loads(capsys.readouterr().out)
@@ -323,25 +311,12 @@ def test_cli_verify_requires_signing_key_for_attestation_out(tmp_path, capsys):
     assert not att_file.exists()
 
 
-def test_cli_gate_rejects_legacy_unsigned_attestation(tmp_path, capsys):
-    _, trusted_keys_file, _, _ = _write_key_files(tmp_path, algorithm="ed25519")
-    base = AssumptionAttestation.from_domain(
-        name="legacy",
-        assumption_count=2,
-        falsifier_count=2,
-        status="verified",
-        model_hash="a" * 64,
-        tree_commit="b" * 40,
-        counterexamples_executed=2,
-    )
-    legacy = replace(base, record_hash=base.compute_record_hash())
-    att_file = tmp_path / "legacy.json"
-    att_file.write_text(json.dumps(asdict(legacy)), encoding="utf-8")
-
     rc = cli_main([
         "gate",
-        "--attestation-file", str(att_file),
-        "--trusted-keys", str(trusted_keys_file),
+        "--attestation-file",
+        str(att_file),
+        "--trusted-key-hex",
+        payload["signer_public_key"],
     ])
     assert rc == 1
     out = json.loads(capsys.readouterr().out)

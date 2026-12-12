@@ -4,6 +4,9 @@ import pytest
 
 from arkhe_attestation import (
     Attestation,
+    SIG_ALG_ED25519,
+    SIG_ALG_MLDSA65,
+    _native,
     evaluate,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
@@ -27,16 +30,67 @@ def _sample_attestation() -> Attestation:
 
 def test_attestation_canonical_cbor_roundtrip_and_digest():
     att = _sample_attestation()
+    assert att.compute_record_hash() == att.compute_digest()
+    assert len(att.compute_digest()) == 64
+
     cbor = att.to_canonical_cbor()
     decoded = Attestation.from_canonical_cbor(cbor)
     assert decoded == att
-    assert len(att.compute_digest()) == 64
     assert att.compute_digest() == decoded.compute_digest()
+
+
+def test_attestation_cbor_roundtrip_with_signature_and_rejects_tampered_record_hash():
+    att = _sample_attestation()
+    pk, sk = generate_mldsa65_keypair()
+    sig = att.sign_mldsa65(sk)
+    signed = replace(
+        att,
+        signature_algorithm=SIG_ALG_MLDSA65,
+        signer_public_key=pk,
+        signature=sig,
+    )
+    cbor = signed.to_canonical_cbor()
+    decoded = Attestation.from_canonical_cbor(cbor)
+    assert decoded == signed
+    assert evaluate(decoded, trusted_keys=[pk]).allowed is True
+
+    # Tampering record_hash in canonical CBOR must fail decoding
+    tampered = replace(signed, record_hash="0" * 64)
+    tampered_cbor = tampered.to_canonical_cbor()
+    with pytest.raises(ValueError, match="record_hash"):
+        Attestation.from_canonical_cbor(tampered_cbor)
+
+    # Tampering payload field while keeping old record_hash must fail decoding
+    tampered_field = replace(signed, item_count=signed.item_count + 1)
+    tampered_field_cbor = tampered_field.to_canonical_cbor()
+    with pytest.raises(ValueError, match="record_hash"):
+        Attestation.from_canonical_cbor(tampered_field_cbor)
 
 
 def test_attestation_rejects_malformed_cbor():
     with pytest.raises(ValueError):
         Attestation.from_canonical_cbor(b"\xff\xfe\xfd")
+
+
+def test_native_verify_requires_trusted_keys_argument():
+    att = _sample_attestation()
+    msg = att.signing_message()
+
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    ed_sig = att.sign_ed25519(ed_sk)
+    with pytest.raises(TypeError):
+        _native.verify_ed25519(ed_pk, msg, ed_sig)
+    with pytest.raises(TypeError):
+        _native.verify_ed25519(ed_pk, msg, ed_sig, None)
+    assert _native.verify_ed25519(ed_pk, msg, ed_sig, []) is False
+
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    pq_sig = att.sign_mldsa65(pq_sk)
+    with pytest.raises(TypeError):
+        _native.verify_mldsa65(pq_pk, msg, pq_sig)
+    with pytest.raises(TypeError):
+        _native.verify_mldsa65(pq_pk, msg, pq_sig, None)
+    assert _native.verify_mldsa65(pq_pk, msg, pq_sig, []) is False
 
 
 def test_attestation_ed25519_sign_verify_and_trust_root():
@@ -48,6 +102,16 @@ def test_attestation_ed25519_sign_verify_and_trust_root():
     assert len(pk) == 32
     assert len(sig) == 64
     assert att.verify_ed25519(pk, sig, trusted_keys=[pk]) is True
+
+    signed = replace(
+        att,
+        signature_algorithm=SIG_ALG_ED25519,
+        signer_public_key=pk,
+        signature=sig,
+    )
+    assert evaluate(signed, trusted_keys=[pk]).allowed is True
+    assert evaluate(signed, trusted_keys=[]).allowed is False
+    assert evaluate(signed, trusted_keys=[other_pk]).allowed is False
 
     # Untrusted key rejected (fail-closed)
     assert att.verify_ed25519(pk, sig, trusted_keys=[]) is False
@@ -67,8 +131,16 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
     sig = att.sign_mldsa65(sk)
     assert len(sig) == 3309
 
+    signed = replace(
+        att,
+        signature_algorithm=SIG_ALG_MLDSA65,
+        signer_public_key=pk,
+        signature=sig,
+    )
     assert att.verify_mldsa65(pk, sig, trusted_keys=[pk]) is True
-    assert evaluate(att).allowed is True
+    assert evaluate(signed, trusted_keys=[pk]).allowed is True
+    assert evaluate(signed, trusted_keys=[]).allowed is False
+    assert evaluate(signed, trusted_keys=[other_pk]).allowed is False
 
     # Untrusted key rejected
     assert att.verify_mldsa65(pk, sig, trusted_keys=[]) is False
