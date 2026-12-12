@@ -1,13 +1,68 @@
+use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+pub use ed25519_dalek::{
+    Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
+use k256::schnorr::{Signature as SchnorrSignature, VerifyingKey as SchnorrVerifyingKey};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use subtle::ConstantTimeEq;
+
+/// Domain separation tag for L4 Governance Gateway RSI admission certificates.
+pub const RSI_ADMISSION_CERT_DOMAIN: &str = "ARKHE:L4_GATEWAY:RSI_ADMISSION_CERTIFICATE:v1";
+
+/// Byte length of an Ed25519 public key.
+pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+
+/// Byte length of an Ed25519 signature.
+pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+/// Signs `message` with an Ed25519 signing key and returns the 64-byte signature.
+pub fn sign_ed25519(signing_key: &SigningKey, message: &[u8]) -> [u8; ED25519_SIGNATURE_LEN] {
+    signing_key.sign(message).to_bytes()
+}
+
+/// Verifies an Ed25519 signature strictly (`verify_strict`) against `public_key`.
+pub fn verify_ed25519_strict(
+    public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    message: &[u8],
+    signature: &[u8; ED25519_SIGNATURE_LEN],
+) -> Result<(), CryptoError> {
+    let verifying_key =
+        VerifyingKey::from_bytes(public_key).map_err(|e| CryptoError::Ed25519(e.to_string()))?;
+    let sig = Signature::from_bytes(signature);
+    verifying_key
+        .verify_strict(message, &sig)
+        .map_err(|e| CryptoError::Ed25519(e.to_string()))
+}
+
+/// Verifies an Ed25519 signature strictly against a non-empty list of pinned trust roots.
+pub fn verify_ed25519_against(
+    public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    message: &[u8],
+    signature: &[u8; ED25519_SIGNATURE_LEN],
+    trusted_keys: &[[u8; ED25519_PUBLIC_KEY_LEN]],
+) -> Result<(), CryptoError> {
+    if trusted_keys.is_empty() || !trusted_keys.contains(public_key) {
+        return Err(CryptoError::UntrustedKey);
+    }
+    verify_ed25519_strict(public_key, message, signature)
+}
 
 /// Byte length of a FIPS 204 ML-DSA-65 public key.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 
 /// Byte length of a FIPS 204 ML-DSA-65 signature.
 pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+
+/// Byte length of a BIP-340 x-only secp256k1 public key.
+pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
+
+/// Byte length of a BIP-340 Schnorr signature.
+pub const BIP340_SIGNATURE_LEN: usize = 64;
 
 /// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
 const ML_DSA_CONTEXT: &[u8] = &[];
@@ -109,7 +164,14 @@ impl DistributedHybridSignature {
         expected_pqc_pubkey: &MlDsa65PublicKey,
         expected_ed25519_pubkey: &[u8; 32],
     ) -> Result<(), CryptoError> {
-        if &self.strongbox_pqc_pubkey != expected_pqc_pubkey {
+        if self.strongbox_pqc_pubkey.key_bytes.len() != expected_pqc_pubkey.key_bytes.len()
+            || !bool::from(
+                self.strongbox_pqc_pubkey
+                    .key_bytes
+                    .as_slice()
+                    .ct_eq(expected_pqc_pubkey.key_bytes.as_slice()),
+            )
+        {
             return Err(CryptoError::UntrustedKey);
         }
 
@@ -117,7 +179,11 @@ impl DistributedHybridSignature {
             return Err(CryptoError::InvalidEd25519KeyLength);
         }
 
-        if self.tee_ed25519_pubkey.as_slice() != expected_ed25519_pubkey.as_slice() {
+        if !bool::from(
+            self.tee_ed25519_pubkey
+                .as_slice()
+                .ct_eq(expected_ed25519_pubkey.as_slice()),
+        ) {
             return Err(CryptoError::UntrustedKey);
         }
 
@@ -127,18 +193,9 @@ impl DistributedHybridSignature {
         }
 
         // 2. Verify TEE Ed25519 signature strictly with the pinned key
-        let verifying_key = VerifyingKey::from_bytes(expected_ed25519_pubkey)
-            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
-
         let mut sig_bytes = [0u8; 64];
         sig_bytes.copy_from_slice(&self.tee_ed25519_sig);
-        let signature = Signature::from_bytes(&sig_bytes);
-
-        verifying_key
-            .verify_strict(message, &signature)
-            .map_err(|e| CryptoError::Ed25519(e.to_string()))?;
-
-        Ok(())
+        verify_ed25519_strict(expected_ed25519_pubkey, message, &sig_bytes)
     }
 
     /// Verifies both signatures strictly against externally pinned trust roots.
@@ -172,16 +229,342 @@ impl DistributedHybridSignature {
     }
 }
 
+/// Verifies a BIP-340 Schnorr signature over raw message bytes against a 32-byte x-only
+/// secp256k1 public key (used by Nostr NIP-01 over the 32-byte SHA-256 event ID).
+pub fn verify_bip340_schnorr(
+    xonly_pubkey: &[u8; BIP340_PUBLIC_KEY_LEN],
+    message: &[u8],
+    signature_bytes: &[u8; BIP340_SIGNATURE_LEN],
+) -> Result<(), CryptoError> {
+    let verifying_key = SchnorrVerifyingKey::from_bytes(xonly_pubkey)
+        .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
+    let signature = SchnorrSignature::try_from(signature_bytes.as_slice())
+        .map_err(|e| CryptoError::InvalidSchnorrSignature(e.to_string()))?;
+    verifying_key
+        .verify_raw(message, &signature)
+        .map_err(|e| CryptoError::InvalidSchnorrSignature(e.to_string()))
+}
+
+/// Shared registry of pinned cryptographic trust roots across L1 and L4 crates.
+///
+/// Manages pinned ML-DSA-65 (FIPS 204), Ed25519, and x-only secp256k1 (BIP-340 / NIP-01)
+/// public keys for strictly offline verification.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustRootRegistry {
+    mldsa65_keys: Vec<MlDsa65PublicKey>,
+    ed25519_keys: Vec<[u8; 32]>,
+    secp256k1_xonly_keys: Vec<[u8; BIP340_PUBLIC_KEY_LEN]>,
+}
+
+impl TrustRootRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_mldsa65(&mut self, key: MlDsa65PublicKey) -> Result<(), CryptoError> {
+        let pk_bytes: [u8; ml_dsa_65::PK_LEN] = key
+            .key_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        if !self.mldsa65_keys.contains(&key) {
+            self.mldsa65_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn register_ed25519(&mut self, key: [u8; 32]) -> Result<(), CryptoError> {
+        VerifyingKey::from_bytes(&key).map_err(|e| CryptoError::Ed25519(e.to_string()))?;
+        if !self.ed25519_keys.contains(&key) {
+            self.ed25519_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn register_secp256k1_xonly(
+        &mut self,
+        key: [u8; BIP340_PUBLIC_KEY_LEN],
+    ) -> Result<(), CryptoError> {
+        SchnorrVerifyingKey::from_bytes(&key)
+            .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
+        if !self.secp256k1_xonly_keys.contains(&key) {
+            self.secp256k1_xonly_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn is_mldsa65_trusted(&self, key: &MlDsa65PublicKey) -> bool {
+        self.mldsa65_keys.contains(key)
+    }
+
+    pub fn is_ed25519_trusted(&self, key: &[u8; 32]) -> bool {
+        self.ed25519_keys.contains(key)
+    }
+
+    pub fn is_secp256k1_xonly_trusted(&self, key: &[u8; BIP340_PUBLIC_KEY_LEN]) -> bool {
+        self.secp256k1_xonly_keys.contains(key)
+    }
+
+    pub fn mldsa65_keys(&self) -> &[MlDsa65PublicKey] {
+        &self.mldsa65_keys
+    }
+
+    pub fn ed25519_keys(&self) -> &[[u8; 32]] {
+        &self.ed25519_keys
+    }
+
+    pub fn secp256k1_xonly_keys(&self) -> &[[u8; BIP340_PUBLIC_KEY_LEN]] {
+        &self.secp256k1_xonly_keys
+    }
+
+    /// Verifies an ML-DSA-65 signature offline strictly against a pinned trust root.
+    pub fn verify_mldsa65(
+        &self,
+        public_key: &MlDsa65PublicKey,
+        message: &[u8],
+        signature: &MlDsa65Signature,
+    ) -> Result<(), CryptoError> {
+        if !self.is_mldsa65_trusted(public_key) {
+            return Err(CryptoError::UntrustedKey);
+        }
+        if !public_key.verify(message, signature) {
+            return Err(CryptoError::InvalidPqcSignature);
+        }
+        Ok(())
+    }
+
+    /// Verifies a hybrid ML-DSA-65 + Ed25519 signature strictly against pinned trust roots.
+    pub fn verify_hybrid(
+        &self,
+        message: &[u8],
+        signature: &DistributedHybridSignature,
+    ) -> Result<(), CryptoError> {
+        signature.verify_against(message, &self.mldsa65_keys, &self.ed25519_keys)
+    }
+
+    /// Verifies a BIP-340 Schnorr signature strictly against a pinned x-only secp256k1 key.
+    pub fn verify_bip340_schnorr(
+        &self,
+        xonly_pubkey: &[u8; BIP340_PUBLIC_KEY_LEN],
+        message: &[u8],
+        signature_bytes: &[u8; BIP340_SIGNATURE_LEN],
+    ) -> Result<(), CryptoError> {
+        if !self.is_secp256k1_xonly_trusted(xonly_pubkey) {
+            return Err(CryptoError::UntrustedKey);
+        }
+        verify_bip340_schnorr(xonly_pubkey, message, signature_bytes)
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum CryptoError {
     #[error("Assinatura PQC ML-DSA-65 inválida")]
     InvalidPqcSignature,
+    #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
+    InvalidPqcKeyLength,
     #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
     #[error("Erro Ed25519: {0}")]
     Ed25519(String),
+    #[error("Chave pública x-only secp256k1 inválida: {0}")]
+    InvalidSecp256k1Key(String),
+    #[error("Assinatura BIP-340 Schnorr inválida: {0}")]
+    InvalidSchnorrSignature(String),
     #[error("A chave pública incorporada não está presente na raiz confiável")]
     UntrustedKey,
+    #[error("Erro de serialização canônica do certificado: {0}")]
+    SerializationError(String),
+    #[error("Quórum de gateways insuficiente: exigido {required}, verificado {verified}")]
+    InsufficientGatewayQuorum { required: usize, verified: usize },
+    #[error("Política de confiança do gateway inválida ou não configurada")]
+    InvalidGatewayPolicy,
+    #[error("Divergência de vínculo no certificado de admissão RSI: {0}")]
+    CertificateBindingMismatch(&'static str),
+}
+
+/// Pinned cryptographic identity of a trusted L4 Governance Gateway instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayTrustRoot {
+    pub gateway_id: String,
+    pub pqc_pubkey: MlDsa65PublicKey,
+    pub ed25519_pubkey: [u8; 32],
+}
+
+/// Fail-closed gateway trust policy supporting single-gateway or k-of-n threshold quorums.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayTrustPolicy {
+    pub trusted_gateways: Vec<GatewayTrustRoot>,
+    pub required_quorum: usize,
+}
+
+impl GatewayTrustPolicy {
+    /// Creates a policy requiring a single pinned gateway.
+    pub fn single(root: GatewayTrustRoot) -> Self {
+        Self {
+            trusted_gateways: vec![root],
+            required_quorum: 1,
+        }
+    }
+
+    /// Creates a fail-closed threshold quorum policy across distinct trusted gateways.
+    pub fn quorum(
+        trusted_gateways: Vec<GatewayTrustRoot>,
+        required_quorum: usize,
+    ) -> Result<Self, CryptoError> {
+        if trusted_gateways.is_empty()
+            || required_quorum == 0
+            || required_quorum > trusted_gateways.len()
+        {
+            return Err(CryptoError::InvalidGatewayPolicy);
+        }
+        Ok(Self {
+            trusted_gateways,
+            required_quorum,
+        })
+    }
+
+    /// Verifies that `certs` contain at least `required_quorum` valid certificates from distinct
+    /// pinned gateways binding the exact `(proposal_id, final_accumulator_hash, delta_bundle_digest)`.
+    pub fn verify_certificates(
+        &self,
+        certs: &[RsiAdmissionCertificate],
+        expected_proposal_id: &Digest32,
+        expected_final_accumulator_hash: &Digest32,
+        expected_delta_bundle_digest: &Digest32,
+    ) -> Result<(), CryptoError> {
+        if self.trusted_gateways.is_empty()
+            || self.required_quorum == 0
+            || self.required_quorum > self.trusted_gateways.len()
+        {
+            return Err(CryptoError::InvalidGatewayPolicy);
+        }
+
+        let mut verified_gateways = HashSet::new();
+        for cert in certs {
+            if cert.proposal_id != *expected_proposal_id {
+                return Err(CryptoError::CertificateBindingMismatch("proposal_id"));
+            }
+            if cert.final_accumulator_hash != *expected_final_accumulator_hash {
+                return Err(CryptoError::CertificateBindingMismatch(
+                    "final_accumulator_hash",
+                ));
+            }
+            if cert.delta_bundle_digest != *expected_delta_bundle_digest {
+                return Err(CryptoError::CertificateBindingMismatch(
+                    "delta_bundle_digest",
+                ));
+            }
+
+            let Some(root) = self
+                .trusted_gateways
+                .iter()
+                .find(|g| g.gateway_id == cert.gateway_id)
+            else {
+                return Err(CryptoError::UntrustedKey);
+            };
+
+            cert.verify_with_root(root)?;
+            verified_gateways.insert(root.gateway_id.clone());
+        }
+
+        if verified_gateways.len() < self.required_quorum {
+            return Err(CryptoError::InsufficientGatewayQuorum {
+                required: self.required_quorum,
+                verified: verified_gateways.len(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct RsiAdmissionCertSigningPayload<'a> {
+    proposal_id: &'a Digest32,
+    final_accumulator_hash: &'a Digest32,
+    delta_bundle_digest: &'a Digest32,
+    nostr_event_id: &'a Digest32,
+    issued_at: u64,
+    gateway_id: &'a str,
+}
+
+/// Domain-separated hybrid-signed admission certificate issued by the L4 Governance Gateway.
+///
+/// Binds `proposal_id`, `final_accumulator_hash`, and `delta_bundle_digest` so P2P nodes
+/// (`hyperspace-node`, `omninode`) can verify RSI safety in constant time without Nostr or secp256k1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsiAdmissionCertificate {
+    pub proposal_id: Digest32,
+    pub final_accumulator_hash: Digest32,
+    pub delta_bundle_digest: Digest32,
+    pub nostr_event_id: Digest32,
+    pub issued_at: u64,
+    pub gateway_id: String,
+    pub signature: DistributedHybridSignature,
+}
+
+impl RsiAdmissionCertificate {
+    /// Computes the domain-separated canonical CBOR digest covered by `signature`.
+    pub fn signing_digest(&self) -> Result<Digest32, CryptoError> {
+        let payload = RsiAdmissionCertSigningPayload {
+            proposal_id: &self.proposal_id,
+            final_accumulator_hash: &self.final_accumulator_hash,
+            delta_bundle_digest: &self.delta_bundle_digest,
+            nostr_event_id: &self.nostr_event_id,
+            issued_at: self.issued_at,
+            gateway_id: &self.gateway_id,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| CryptoError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(RSI_ADMISSION_CERT_DOMAIN, &encoded))
+    }
+
+    /// Issues and signs a new admission certificate using the gateway's hybrid keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue(
+        proposal_id: Digest32,
+        final_accumulator_hash: Digest32,
+        delta_bundle_digest: Digest32,
+        nostr_event_id: Digest32,
+        issued_at: u64,
+        gateway_id: String,
+        pqc_key: &MlDsa65KeyPair,
+        ed_key: &SigningKey,
+    ) -> Result<Self, CryptoError> {
+        let payload = RsiAdmissionCertSigningPayload {
+            proposal_id: &proposal_id,
+            final_accumulator_hash: &final_accumulator_hash,
+            delta_bundle_digest: &delta_bundle_digest,
+            nostr_event_id: &nostr_event_id,
+            issued_at,
+            gateway_id: &gateway_id,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| CryptoError::SerializationError(e.to_string()))?;
+        let digest = arkhe_core::hash_domain(RSI_ADMISSION_CERT_DOMAIN, &encoded);
+        let signature = DistributedHybridSignature::sign(pqc_key, ed_key, digest.as_bytes());
+        Ok(Self {
+            proposal_id,
+            final_accumulator_hash,
+            delta_bundle_digest,
+            nostr_event_id,
+            issued_at,
+            gateway_id,
+            signature,
+        })
+    }
+
+    /// Verifies this certificate strictly against a single pinned `GatewayTrustRoot`.
+    pub fn verify_with_root(&self, root: &GatewayTrustRoot) -> Result<(), CryptoError> {
+        if self.gateway_id != root.gateway_id {
+            return Err(CryptoError::UntrustedKey);
+        }
+        let digest = self.signing_digest()?;
+        self.signature
+            .verify(digest.as_bytes(), &root.pqc_pubkey, &root.ed25519_pubkey)
+    }
 }
 
 #[cfg(test)]
@@ -349,5 +732,116 @@ mod tests {
             attacker_hybrid.verify(msg, &pqc_key.public, &expected_ed),
             Err(CryptoError::UntrustedKey)
         ));
+    }
+
+    #[test]
+    fn test_bip340_schnorr_official_vector_and_registry() {
+        // BIP-340 official test vector 0:
+        // secret key = 0000000000000000000000000000000000000000000000000000000000000003
+        // public key = F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9
+        // message    = 0000000000000000000000000000000000000000000000000000000000000000
+        // signature  = E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA8215
+        //              25F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0
+        let pk_bytes: [u8; 32] =
+            hex::decode("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let msg: [u8; 32] = [0u8; 32];
+        let sig_bytes: [u8; 64] = hex::decode(
+            "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215\
+             25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        assert!(verify_bip340_schnorr(&pk_bytes, &msg, &sig_bytes).is_ok());
+
+        // Tampered message fails
+        let mut bad_msg = msg;
+        bad_msg[0] = 1;
+        assert!(matches!(
+            verify_bip340_schnorr(&pk_bytes, &bad_msg, &sig_bytes),
+            Err(CryptoError::InvalidSchnorrSignature(_))
+        ));
+
+        // Registry enforces pinned key
+        let mut registry = TrustRootRegistry::new();
+        assert!(matches!(
+            registry.verify_bip340_schnorr(&pk_bytes, &msg, &sig_bytes),
+            Err(CryptoError::UntrustedKey)
+        ));
+        registry.register_secp256k1_xonly(pk_bytes).unwrap();
+        assert!(registry
+            .verify_bip340_schnorr(&pk_bytes, &msg, &sig_bytes)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_trust_root_registry_mldsa65_and_hybrid() {
+        let pqc_key = MlDsa65KeyPair::generate();
+        let untrusted_pqc = MlDsa65KeyPair::generate();
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let msg = b"shared-l1-l4-trust-root-payload";
+
+        let pqc_sig = pqc_key.sign(msg);
+        let hybrid_sig = DistributedHybridSignature::sign(&pqc_key, &ed_key, msg);
+
+        let mut registry = TrustRootRegistry::new();
+        assert!(matches!(
+            registry.verify_mldsa65(&pqc_key.public, msg, &pqc_sig),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        registry.register_mldsa65(pqc_key.public.clone()).unwrap();
+        registry
+            .register_ed25519(ed_key.verifying_key().to_bytes())
+            .unwrap();
+
+        assert!(registry
+            .verify_mldsa65(&pqc_key.public, msg, &pqc_sig)
+            .is_ok());
+        assert!(registry.verify_hybrid(msg, &hybrid_sig).is_ok());
+
+        let untrusted_sig = untrusted_pqc.sign(msg);
+        assert!(matches!(
+            registry.verify_mldsa65(&untrusted_pqc.public, msg, &untrusted_sig),
+            Err(CryptoError::UntrustedKey)
+        ));
+    }
+
+    #[test]
+    fn test_ed25519_strict_helpers_and_trust_pinning() {
+        let signing_key = SigningKey::from_bytes(&[0x11u8; 32]);
+        let other_key = SigningKey::from_bytes(&[0x22u8; 32]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let other_pk = other_key.verifying_key().to_bytes();
+        let msg = b"arkhe:ed25519:strict";
+
+        let sig = sign_ed25519(&signing_key, msg);
+        assert!(verify_ed25519_strict(&pk, msg, &sig).is_ok());
+        assert!(verify_ed25519_against(&pk, msg, &sig, &[pk]).is_ok());
+
+        // Empty trusted list fails closed
+        assert!(matches!(
+            verify_ed25519_against(&pk, msg, &sig, &[]),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        // Untrusted key fails closed
+        assert!(matches!(
+            verify_ed25519_against(&pk, msg, &sig, &[other_pk]),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        // Tampered message fails
+        assert!(verify_ed25519_against(&pk, b"tampered", &sig, &[pk]).is_err());
+
+        // Tampered signature fails
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0xFF;
+        assert!(verify_ed25519_against(&pk, msg, &bad_sig, &[pk]).is_err());
     }
 }
