@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod rsi_evidence;
 pub use rsi_evidence::{
-    default_v1_convergence_bounds, verify_rsi_evidence_bundle,
-    verify_rsi_evidence_bundle_with_bounds, RsiEvidenceBundle, RsiEvidenceError,
+    default_v1_convergence_bounds, extract_step_metrics, verify_rsi_evidence_bundle,
+    verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle, RsiEvidenceError, RsiNostrEvent,
     DEFAULT_V1_MAX_GRAD_NORM_FP, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 
