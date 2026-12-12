@@ -189,6 +189,7 @@ impl ArkheVerifier for NativeVerifier {
         let proof = wg
             .generate_consistency_proof(old_size)
             .expect("valid consistency range");
+        assert_eq!(proof.profile, PROFILE_ID);
         (
             hex::encode(old_root),
             hex::encode(new_root),
@@ -475,7 +476,7 @@ fn run_golden_vectors_native_and_wasm() {
 
     let native = NativeVerifier::new();
     let wasm = WasmVerifier::new();
-    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("native", &native), ("wasm", &wasm)];
+    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("Native", &native), ("WASM", &wasm)];
 
     let mut mmr_empty_checked = 0usize;
     let mut mmr_inclusion_checked = 0usize;
@@ -542,6 +543,10 @@ fn run_golden_vectors_native_and_wasm() {
                 let expected_hashes = json_str_array(&v.expected_output["inclusion_proof_hashes"]);
                 let expected_dirs =
                     json_str_array(&v.expected_output["inclusion_proof_directions"]);
+                let mut tampered_leaf =
+                    decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
+                tampered_leaf[0] ^= 0x01;
+                let tampered_leaf_hex = hex::encode(tampered_leaf);
 
                 for (name, verifier) in verifiers {
                     let (actual_root, actual_hashes, actual_dirs) =
@@ -574,22 +579,18 @@ fn run_golden_vectors_native_and_wasm() {
                         "{name} MMR proof verification failed on {}",
                         v.id
                     );
-
                     // Negative check: mutated leaf must fail closed.
-                    let mut tampered_leaf =
-                        decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
-                    tampered_leaf[0] ^= 0x01;
                     assert!(
                         !verifier.verify_mmr_proof(
                             profile,
-                            &hex::encode(tampered_leaf),
+                            &tampered_leaf_hex,
                             index as u64,
                             leaves.len() as u64,
-                            &expected_hashes,
-                            &expected_dirs,
-                            expected_root,
+                            &actual_hashes,
+                            &actual_dirs,
+                            &actual_root,
                         ),
-                        "{name} accepted tampered leaf on {}",
+                        "{name} verifier accepted tampered leaf on {}",
                         v.id
                     );
                 }

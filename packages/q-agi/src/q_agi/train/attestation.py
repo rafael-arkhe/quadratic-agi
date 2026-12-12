@@ -8,8 +8,8 @@ Adaptado do VerifierAttestation do quadratic-agi:
 """
 
 from dataclasses import dataclass
-from typing import Optional, Sequence
-from arkhe_attestation import Attestation, evaluate
+from typing import Optional, Sequence, Union
+from arkhe_attestation import Attestation, SignedAttestation, evaluate
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ class AssumptionAttestation(Attestation):
 
 
 def evaluate_attestation(
-    att: AssumptionAttestation,
-    trusted_keys: Sequence[bytes],
+    att: Union[AssumptionAttestation, SignedAttestation],
+    trusted_keys: Optional[Sequence[bytes]] = None,
 ):
     return evaluate(att, trusted_keys=trusted_keys)

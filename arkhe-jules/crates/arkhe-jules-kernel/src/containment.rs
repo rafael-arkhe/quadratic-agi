@@ -311,7 +311,11 @@ impl ContainmentGate {
             JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
             JournalLookup::Conflict => Err(ContainmentRejection::JournalConflict),
             JournalLookup::Error(msg) => Err(ContainmentRejection::JournalError(msg)),
-            JournalLookup::Admitted { operation_id, parameters_digest, status } => {
+            JournalLookup::Admitted {
+                operation_id,
+                parameters_digest,
+                status,
+            } => {
                 match status {
                     JournalStatus::New => {}
                     JournalStatus::Pending => return Err(ContainmentRejection::JournalInFlight),

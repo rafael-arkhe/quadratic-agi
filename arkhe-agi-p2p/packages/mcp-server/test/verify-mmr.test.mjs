@@ -88,7 +88,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     const expectedDirs = v.expected_output.inclusion_proof_directions;
     const profile = v.expected_output.profile;
 
-    // 1. Direct WASM root & proof generation matches golden vector
+    // 1. Direct WASM root & proof generation matches golden vector under AKG-MMR-v2
     const generated = JSON.parse(
       wasm.mmr_root_and_proof_json(JSON.stringify(leaves), targetIndex)
     );
@@ -395,4 +395,56 @@ test("Node verifier validates AFiR ML-DSA-65, TEE fail-closed, and RFC-0002 v2 v
   const c20 = rfc0002Vectors.find((v) => v.id === "RFC0002-C20");
   assert.equal(c20.expected_output.decision, "DISPUTED");
   assert.equal(c20.expected_output.reason, "CE-4a");
+});
+
+test("verifyMmrTool and WASM verifier reject superseded AKG-MMR-v1 proof (MMR-NEG-004)", async () => {
+  const negVector = goldenVectors.vectors.find((v) => v.id === "MMR-NEG-004");
+  assert.ok(negVector, "MMR-NEG-004 golden vector must exist");
+  assert.equal(negVector.expected_output.valid, false);
+
+  const {
+    profile,
+    leaf_hex,
+    leaf_index,
+    total_leaves,
+    hashes,
+    directions,
+    expected_root_hex,
+  } = negVector.input;
+
+  assert.equal(profile, "AKG-MMR-v1");
+
+  const rawProofJson = JSON.stringify({
+    profile,
+    leaf_index,
+    total_leaves,
+    hashes,
+    directions,
+  });
+  assert.equal(
+    wasm.verify_inclusion_proof_json(leaf_hex, rawProofJson, expected_root_hex),
+    false,
+    "WASM verifier must reject MMR-NEG-004 (AKG-MMR-v1)"
+  );
+
+  const v1Bundle = {
+    mmr_proof: {
+      profile,
+      leaf: leaf_hex,
+      leaf_index,
+      total_leaves,
+      bagged_peak_hash: expected_root_hex,
+      siblings: hashes,
+      directions,
+    },
+    sealed_checkpoint: {
+      total_leaves,
+      bagged_peak_hash: expected_root_hex,
+    },
+  };
+  assert.deepEqual(
+    await verifyMmrTool(JSON.stringify(v1Bundle)),
+    { valid: false },
+    "verifyMmrTool must reject MMR-NEG-004 (AKG-MMR-v1)"
+  );
 });

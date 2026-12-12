@@ -163,6 +163,16 @@ fn generate_ed25519_keypair<'py>(py: Python<'py>) -> (Bound<'py, PyBytes>, Bound
 }
 
 #[pyfunction]
+fn derive_ed25519_public_key<'py>(
+    py: Python<'py>,
+    secret_key: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let pk = evidence::derive_ed25519_public_key(secret_key)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &pk))
+}
+
+#[pyfunction]
 fn sign_ed25519<'py>(
     py: Python<'py>,
     secret_key: &[u8],
@@ -233,10 +243,15 @@ fn canonicalize_rfc0002_object<'py>(
 }
 
 #[pyfunction]
-fn evaluate_rfc0002_conformance(case_json: &str) -> PyResult<String> {
+#[pyo3(signature = (case_json, trusted_keys=None))]
+fn evaluate_rfc0002_conformance(
+    case_json: &str,
+    trusted_keys: Option<Vec<Vec<u8>>>,
+) -> PyResult<String> {
     let parsed: serde_json::Value =
         serde_json::from_str(case_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    evidence::evaluate_rfc0002_conformance(&parsed)
+    let keys = trusted_keys.unwrap_or_default();
+    evidence::evaluate_rfc0002_conformance(&parsed, &keys)
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -247,13 +262,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(attestation_digest, m)?)?;
     m.add_function(wrap_pyfunction!(attestation_signing_message, m)?)?;
     m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_ed25519_public_key, m)?)?;
     m.add_function(wrap_pyfunction!(sign_ed25519, m)?)?;
     m.add_function(wrap_pyfunction!(verify_ed25519, m)?)?;
     m.add_function(wrap_pyfunction!(generate_mldsa65_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(sign_mldsa65, m)?)?;
     m.add_function(wrap_pyfunction!(verify_mldsa65, m)?)?;
-    m.add_function(wrap_pyfunction!(encode_signed_attestation_cbor, m)?)?;
-    m.add_function(wrap_pyfunction!(decode_signed_attestation_cbor, m)?)?;
     m.add_function(wrap_pyfunction!(canonicalize_rfc0002_object, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_rfc0002_conformance, m)?)?;
     Ok(())
