@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Versioned canonical RSI step-delta schema identifier shared with `arkhe-rsi-jax`.
-pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v1";
+pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v2";
 
 /// Domain-separation tag for canonical Ed25519 signatures on `RsiNostrEvent`.
 pub const NOSTR_EVENT_SIGNING_DOMAIN: &str = "arkhe.rsi.nostr_event.ed25519.v1";
@@ -25,6 +25,12 @@ pub enum RsiEvidenceError {
     InvalidModulus,
     #[error("o pacote de evidências não contém registros de passo")]
     EmptySteps,
+    #[error("limites de convergência inválidos no pacote ou política")]
+    InvalidConvergenceBounds,
+    #[error("os limites de convergência do pacote excedem o teto de política do nó")]
+    PolicyCeilingExceeded,
+    #[error("violação dos limites de convergência no passo {step}")]
+    ConvergenceBoundsViolation { step: u64 },
     #[error("erro de serialização canônica: {0}")]
     Serialization(String),
     #[error("resumo hexadecimal inválido para {field}: {reason}")]
@@ -61,7 +67,7 @@ pub enum RsiEvidenceError {
     UnsignedOrUnboundTelemetry(String),
 }
 
-/// Canonical step-delta payload.
+/// Canonical v2 step-delta payload.
 ///
 /// Field declaration order is strictly lexicographical so `serde_json::to_vec`
 /// produces byte-for-byte identical UTF-8 JSON to Python's
@@ -72,6 +78,7 @@ pub struct RsiStepDeltaPayload {
     pub effective_rank_e6: i64,
     pub entropy_e6: i64,
     pub grad_norm_e6: i64,
+    pub loss_delta_e6: i64,
     pub loss_e6: i64,
     pub metric_delta_hash: String,
     pub mode: String,
@@ -82,6 +89,7 @@ pub struct RsiStepDeltaPayload {
     pub script_version: String,
     pub step_index: u64,
     pub visibility_e6: i64,
+    pub weight_norm_e6: i64,
 }
 
 #[derive(Serialize)]
@@ -89,9 +97,11 @@ struct CanonicalMetrics {
     effective_rank_e6: i64,
     entropy_e6: i64,
     grad_norm_e6: i64,
+    loss_delta_e6: i64,
     loss_e6: i64,
     purity_e6: i64,
     visibility_e6: i64,
+    weight_norm_e6: i64,
 }
 
 #[derive(Serialize)]
@@ -117,13 +127,28 @@ impl RsiStepDeltaPayload {
             effective_rank_e6: self.effective_rank_e6,
             entropy_e6: self.entropy_e6,
             grad_norm_e6: self.grad_norm_e6,
+            loss_delta_e6: self.loss_delta_e6,
             loss_e6: self.loss_e6,
             purity_e6: self.purity_e6,
             visibility_e6: self.visibility_e6,
+            weight_norm_e6: self.weight_norm_e6,
         };
         let bytes = serde_json::to_vec(&metrics)
             .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
         Ok(hash_blake3(&bytes))
+    }
+
+    /// Convert this v2 payload's exact fixed-point fields directly into [`StepMetrics`].
+    pub fn to_step_metrics(&self, step: u64) -> Result<StepMetrics, RsiEvidenceError> {
+        let weight_norm_fp = u64::try_from(self.weight_norm_e6)
+            .map_err(|_| RsiEvidenceError::ConvergenceBoundsViolation { step })?;
+        let entropy_fp = u64::try_from(self.entropy_e6)
+            .map_err(|_| RsiEvidenceError::ConvergenceBoundsViolation { step })?;
+        Ok(StepMetrics::new(
+            weight_norm_fp,
+            self.loss_delta_e6,
+            entropy_fp,
+        ))
     }
 }
 
@@ -149,6 +174,8 @@ pub struct RsiNostrContent {
     #[serde(default)]
     pub lambda_ratio: Option<f64>,
     pub mode: String,
+    #[serde(default)]
+    pub policy_digest: Option<String>,
     pub purity: f64,
     pub s_measure: f64,
     #[serde(default)]
@@ -180,6 +207,7 @@ struct CanonicalSignedNostrEvent<'a> {
     delta_bundle_digest: &'a str,
     domain: &'a str,
     kind: u64,
+    policy_digest: &'a str,
     pubkey: &'a str,
     schema_version: &'a str,
     state_digest: &'a str,
@@ -212,6 +240,9 @@ impl RsiNostrEvent {
                 "missing nostr delta_bundle_digest".to_string(),
             )
         })?;
+        let policy_digest = self.content.policy_digest.as_deref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr policy_digest".to_string())
+        })?;
 
         let canonical = CanonicalSignedNostrEvent {
             accumulator_hash,
@@ -219,6 +250,7 @@ impl RsiNostrEvent {
             delta_bundle_digest,
             domain: NOSTR_EVENT_SIGNING_DOMAIN,
             kind: self.kind,
+            policy_digest,
             pubkey,
             schema_version,
             state_digest,
@@ -289,6 +321,7 @@ impl RsiNostrEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsiEvidenceBundle {
+    pub convergence_bounds: ConvergenceBounds,
     pub dim: u64,
     pub final_accumulator_hash: String,
     pub mode: String,
@@ -332,6 +365,16 @@ fn scale_metric(value: f64) -> Result<i64, RsiEvidenceError> {
         ));
     }
     Ok(scaled as i64)
+}
+
+/// Compute the deterministic BLAKE3 digest over canonical `convergence_bounds` JSON.
+pub fn compute_policy_digest(bounds: &ConvergenceBounds) -> Result<Digest32, RsiEvidenceError> {
+    bounds
+        .validate()
+        .map_err(|_| RsiEvidenceError::InvalidConvergenceBounds)?;
+    let bytes =
+        serde_json::to_vec(bounds).map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+    Ok(hash_blake3(&bytes))
 }
 
 pub fn compute_nostr_state_digest(content: &RsiNostrContent) -> Result<Digest32, RsiEvidenceError> {
@@ -416,7 +459,7 @@ fn describe_convergence_breach(metrics: &StepMetrics, bounds: &ConvergenceBounds
 /// enforcing explicit `ConvergenceBounds` and pinned Ed25519 telemetry trust roots.
 pub fn verify_rsi_evidence_bundle_with_policy(
     bundle: &RsiEvidenceBundle,
-    bounds: ConvergenceBounds,
+    policy_ceiling: &ConvergenceBounds,
     trusted_pubkeys: &[[u8; 32]],
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
     verify_rsi_evidence_bundle_internal(bundle, &bounds, Some(trusted_pubkeys))
@@ -449,7 +492,12 @@ fn verify_rsi_evidence_bundle_internal(
     if bundle.steps.is_empty() {
         return Err(RsiEvidenceError::EmptySteps);
     }
-    bounds
+
+    policy_ceiling
+        .validate()
+        .map_err(|_| RsiEvidenceError::InvalidConvergenceBounds)?;
+    bundle
+        .convergence_bounds
         .validate()
         .map_err(|_| RsiEvidenceError::ConvergenceViolation {
             step: 0,
@@ -464,9 +512,12 @@ fn verify_rsi_evidence_bundle_internal(
         bundle.steps.len().max(1),
         *bounds,
     )
-    .map_err(|_| RsiEvidenceError::InvalidModulus)?;
+    .map_err(|err| match err {
+        AnnSpecError::ZeroModulus => RsiEvidenceError::InvalidModulus,
+        AnnSpecError::ConvergenceViolation => RsiEvidenceError::InvalidConvergenceBounds,
+        _ => RsiEvidenceError::EmptySteps,
+    })?;
     let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
-    let mut previous_loss_e6: Option<i64> = None;
 
     for (idx, record) in bundle.steps.iter().enumerate() {
         let expected_step = (idx + 1) as u64;
@@ -513,7 +564,7 @@ fn verify_rsi_evidence_bundle_internal(
             "previous_accumulator_hash",
             &record.previous_accumulator_hash,
         )?;
-        if declared_prev_hash != acc.accumulator_hash {
+        if declared_prev_hash != acc.accumulator_hash() {
             return Err(RsiEvidenceError::PreviousAccumulatorHashMismatch {
                 step: expected_step,
             });
@@ -536,7 +587,7 @@ fn verify_rsi_evidence_bundle_internal(
         if record.winding_index != acc.winding_index {
             return Err(RsiEvidenceError::WindingIndexMismatch {
                 step: expected_step,
-                expected: acc.winding_index,
+                expected: acc.winding_index(),
                 actual: record.winding_index,
             });
         }
@@ -548,24 +599,26 @@ fn verify_rsi_evidence_bundle_internal(
             });
         }
 
-        if acc
-            .verify_state_transition(
-                &prev_hash,
-                &canonical_delta,
-                &next_hash,
-                record.winding_index,
-            )
-            .is_err()
-        {
-            return Err(RsiEvidenceError::StateTransitionVerificationFailed {
+        acc.verify_state_transition(
+            &prev_hash,
+            &canonical_delta,
+            &next_hash,
+            record.winding_index,
+            &metrics,
+        )
+        .map_err(|err| match err {
+            AnnSpecError::ConvergenceViolation => RsiEvidenceError::ConvergenceBoundsViolation {
                 step: expected_step,
-            });
-        }
+            },
+            _ => RsiEvidenceError::StateTransitionVerificationFailed {
+                step: expected_step,
+            },
+        })?;
     }
 
     let declared_final_hash =
         parse_digest("final_accumulator_hash", &bundle.final_accumulator_hash)?;
-    if declared_final_hash != acc.accumulator_hash {
+    if declared_final_hash != acc.accumulator_hash() {
         return Err(RsiEvidenceError::FinalAccumulatorHashMismatch);
     }
 
@@ -598,7 +651,7 @@ fn verify_rsi_evidence_bundle_internal(
         RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr accumulator_hash".to_string())
     })?;
     let declared_nostr_acc = parse_digest("nostr_event.accumulator_hash", declared_nostr_acc)?;
-    if declared_nostr_acc != acc.accumulator_hash {
+    if declared_nostr_acc != acc.accumulator_hash() {
         return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
             "nostr accumulator_hash does not match final accumulator hash".to_string(),
         ));
@@ -618,6 +671,17 @@ fn verify_rsi_evidence_bundle_internal(
         ));
     }
 
+    let declared_policy_digest = content.policy_digest.as_deref().ok_or_else(|| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("missing nostr policy_digest".to_string())
+    })?;
+    let declared_policy_digest = parse_digest("nostr_event.policy_digest", declared_policy_digest)?;
+    let computed_policy_digest = compute_policy_digest(&bundle.convergence_bounds)?;
+    if declared_policy_digest != computed_policy_digest {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "nostr policy_digest mismatch".to_string(),
+        ));
+    }
+
     // Verify strict Ed25519 signature over canonical serialized event bytes against pinned trust roots
     if let Some(pubkeys) = trusted_pubkeys {
         bundle.nostr_event.verify_signature(pubkeys)?;
@@ -626,14 +690,16 @@ fn verify_rsi_evidence_bundle_internal(
     Ok(acc)
 }
 
-/// Replay a canonical RSI step-delta evidence bundle through `WindingAccumulatorState`,
-/// enforcing real `StepMetrics` and failing closed because no trusted Ed25519 keys are supplied.
+/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
+/// enforcing exact `StepMetrics` and `policy_ceiling`, and failing closed because no trusted
+/// Ed25519 keys are supplied.
 ///
 /// Callers with pinned governance trust roots must use [`verify_rsi_evidence_bundle_with_policy`].
 pub fn verify_rsi_evidence_bundle(
     bundle: &RsiEvidenceBundle,
+    policy_ceiling: &ConvergenceBounds,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    verify_rsi_evidence_bundle_with_policy(bundle, ConvergenceBounds::default(), &[])
+    verify_rsi_evidence_bundle_with_policy(bundle, policy_ceiling, &[])
 }
 
 #[cfg(test)]
@@ -643,21 +709,34 @@ mod tests {
 
     fn build_signed_bundle(
         steps_metrics: &[(i64, i64, i64)],
+        bundle_bounds: ConvergenceBounds,
         signing_key: &Ed25519SigningKey,
     ) -> RsiEvidenceBundle {
         let modulus = 1000;
-        let bounds = ConvergenceBounds::try_new(u64::MAX, i64::MAX, 0, u64::MAX).unwrap();
-        let mut acc =
-            WindingAccumulatorState::try_new(modulus, steps_metrics.len().max(1), bounds).unwrap();
+        let permissive_bounds =
+            ConvergenceBounds::try_new(u64::MAX, i64::MAX, 0, u64::MAX).unwrap();
+        let mut acc = WindingAccumulatorState::try_new(
+            modulus,
+            steps_metrics.len().max(1),
+            permissive_bounds,
+        )
+        .unwrap();
         let mut records = Vec::new();
         let mut concat_digests = Vec::new();
+        let mut prev_loss_e6: Option<i64> = None;
 
-        for (idx, &(grad_norm_e6, loss_e6, entropy_e6)) in steps_metrics.iter().enumerate() {
+        for (idx, &(weight_norm_e6, loss_e6, entropy_e6)) in steps_metrics.iter().enumerate() {
             let step_index = (idx + 1) as u64;
+            let loss_delta_e6 = match prev_loss_e6 {
+                Some(prev) => loss_e6 - prev,
+                None => 0,
+            };
+            prev_loss_e6 = Some(loss_e6);
             let mut payload = RsiStepDeltaPayload {
                 effective_rank_e6: 1_000_000,
                 entropy_e6,
-                grad_norm_e6,
+                grad_norm_e6: 1_000_000,
+                loss_delta_e6,
                 loss_e6,
                 metric_delta_hash: String::new(),
                 mode: "sharp".to_string(),
@@ -668,13 +747,14 @@ mod tests {
                 script_version: "RSI-v3.3".to_string(),
                 step_index,
                 visibility_e6: 800_000,
+                weight_norm_e6,
             };
             payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
             let canonical_delta = payload.to_canonical_json_bytes().unwrap();
             let delta_digest = hash_blake3(&canonical_delta);
             concat_digests.extend_from_slice(delta_digest.as_bytes());
 
-            let prev_hash = acc.accumulator_hash;
+            let prev_hash = acc.accumulator_hash();
             let next_hash = acc
                 .wind_step(&canonical_delta, &StepMetrics::new(0, 0, 0))
                 .unwrap();
@@ -684,17 +764,19 @@ mod tests {
                 delta_digest: delta_digest.to_hex(),
                 payload,
                 previous_accumulator_hash: prev_hash.to_hex(),
-                winding_index: acc.winding_index,
+                winding_index: acc.winding_index(),
             });
         }
 
+        let policy_digest = compute_policy_digest(&bundle_bounds).unwrap().to_hex();
         let mut content = RsiNostrContent {
-            accumulator_hash: Some(acc.accumulator_hash.to_hex()),
+            accumulator_hash: Some(acc.accumulator_hash().to_hex()),
             delta_bundle_digest: Some(hash_blake3(&concat_digests).to_hex()),
             dim: 16,
             effective_rank: 1.0,
             lambda_ratio: None,
             mode: "sharp".to_string(),
+            policy_digest: Some(policy_digest),
             purity: 0.999,
             s_measure: 0.0001,
             schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.to_string()),
@@ -715,8 +797,9 @@ mod tests {
         nostr_event.sign(signing_key, 1_765_423_038).unwrap();
 
         RsiEvidenceBundle {
+            convergence_bounds: bundle_bounds,
             dim: 16,
-            final_accumulator_hash: acc.accumulator_hash.to_hex(),
+            final_accumulator_hash: acc.accumulator_hash().to_hex(),
             mode: "sharp".to_string(),
             n_samples: 8,
             nostr_event,
@@ -730,16 +813,21 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_step_metrics_checks_negatives_and_checked_sub() {
+    fn test_payload_to_step_metrics_checks_negatives() {
         let sk = Ed25519SigningKey::from_bytes(&[0x55u8; 32]);
-        let bundle = build_signed_bundle(&[(1_500_000, 1_000_000, 500_000)], &sk);
-        let mut payload = bundle.steps[0].payload.clone();
+        let bounds = ConvergenceBounds::default();
+        let bundle = build_signed_bundle(
+            &[
+                (1_500_000, 1_200_000, 500_000),
+                (1_500_000, 1_000_000, 500_000),
+            ],
+            bounds,
+            &sk,
+        );
+        let mut payload = bundle.steps[1].payload.clone();
 
-        let m = extract_step_metrics(&payload, None).unwrap();
-        assert_eq!(m, StepMetrics::new(1_500_000, 0, 500_000));
-
-        let m2 = extract_step_metrics(&payload, Some(1_200_000)).unwrap();
-        assert_eq!(m2, StepMetrics::new(1_500_000, -200_000, 500_000));
+        let m = payload.to_step_metrics(2).unwrap();
+        assert_eq!(m, StepMetrics::new(1_500_000, -200_000, 500_000));
 
         // Negative grad_norm_e6 rejected
         payload.grad_norm_e6 = -1;
@@ -772,29 +860,45 @@ mod tests {
         let other_sk = Ed25519SigningKey::from_bytes(&[0x77u8; 32]);
         let other_pk = other_sk.verifying_key().to_bytes();
 
-        let bounds =
+        let policy_ceiling =
             ConvergenceBounds::try_new(10 * FIXED_POINT_SCALE, 100_000, 0, 5 * FIXED_POINT_SCALE)
                 .unwrap();
 
-        // Valid bundle verifies cleanly with pinned key and bounds
+        // Valid bundle verifies cleanly with pinned key and policy ceiling
         let valid = build_signed_bundle(
             &[
                 (2 * FIXED_POINT_SCALE as i64, 1_500_000, 1_000_000),
                 (FIXED_POINT_SCALE as i64, 1_400_000, 900_000),
             ],
+            policy_ceiling,
             &sk,
         );
-        assert!(verify_rsi_evidence_bundle_with_policy(&valid, bounds, &[pk]).is_ok());
+        assert!(verify_rsi_evidence_bundle_with_policy(&valid, &policy_ceiling, &[pk]).is_ok());
 
         // Legacy entrypoint without trusted keys fails closed
         assert!(matches!(
-            verify_rsi_evidence_bundle(&valid),
+            verify_rsi_evidence_bundle(&valid, &policy_ceiling),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
 
-        // Out-of-bounds grad_norm_e6 fails
-        let bad_grad = build_signed_bundle(
+        // Bundle with weaker committed bounds than policy ceiling fails closed
+        let weaker_bounds =
+            ConvergenceBounds::try_new(20 * FIXED_POINT_SCALE, 100_000, 0, 5 * FIXED_POINT_SCALE)
+                .unwrap();
+        let weaker_bundle = build_signed_bundle(
+            &[(2 * FIXED_POINT_SCALE as i64, 1_500_000, 1_000_000)],
+            weaker_bounds,
+            &sk,
+        );
+        assert_eq!(
+            verify_rsi_evidence_bundle_with_policy(&weaker_bundle, &policy_ceiling, &[pk]),
+            Err(RsiEvidenceError::PolicyCeilingExceeded)
+        );
+
+        // Out-of-bounds weight_norm_e6 fails
+        let bad_weight = build_signed_bundle(
             &[(11 * FIXED_POINT_SCALE as i64, 1_500_000, 1_000_000)],
+            policy_ceiling,
             &sk,
         );
         assert!(matches!(
@@ -802,12 +906,13 @@ mod tests {
             Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
         ));
 
-        // Out-of-bounds loss_e6 delta fails on step 2
+        // Out-of-bounds loss_delta_e6 fails on step 2
         let bad_loss_delta = build_signed_bundle(
             &[
                 (FIXED_POINT_SCALE as i64, 1_000_000, 1_000_000),
                 (FIXED_POINT_SCALE as i64, 1_200_000, 1_000_000), // +200_000 > +100_000
             ],
+            policy_ceiling,
             &sk,
         );
         assert!(matches!(
@@ -822,6 +927,7 @@ mod tests {
                 1_000_000,
                 6 * FIXED_POINT_SCALE as i64,
             )],
+            policy_ceiling,
             &sk,
         );
         assert!(matches!(
@@ -833,7 +939,7 @@ mod tests {
         let mut unsigned = valid.clone();
         unsigned.nostr_event.signature = None;
         assert!(matches!(
-            verify_rsi_evidence_bundle_with_policy(&unsigned, bounds, &[pk]),
+            verify_rsi_evidence_bundle_with_policy(&unsigned, &policy_ceiling, &[pk]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
 
@@ -841,13 +947,13 @@ mod tests {
         let mut forged = valid.clone();
         forged.nostr_event.signature = Some("00".repeat(64));
         assert!(matches!(
-            verify_rsi_evidence_bundle_with_policy(&forged, bounds, &[pk]),
+            verify_rsi_evidence_bundle_with_policy(&forged, &policy_ceiling, &[pk]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
 
         // Untrusted pubkey fails
         assert!(matches!(
-            verify_rsi_evidence_bundle_with_policy(&valid, bounds, &[other_pk]),
+            verify_rsi_evidence_bundle_with_policy(&valid, &policy_ceiling, &[other_pk]),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
     }
