@@ -714,3 +714,176 @@ fn test_committed_policy_files_enforced() {
     .expect("rollback with committed allow_mmr_rewrite=false must succeed");
     assert_eq!(rolled.version, "0.0.9");
 }
+
+/// Production Invariant I-07 integration test exercising `GovernanceExecutionGate`
+/// with `BftConsensusSimulator` and Ed25519 human quorum attestations.
+#[test]
+fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum() {
+    use arkhe_openclaw::{
+        BftConsensusSimulator, BftRoundState, BftVote, GovernanceExecutionGate,
+        GovernanceGateError, HumanQuorumAttestation, ProposalScope,
+    };
+    use ed25519_dalek::{SigningKey, VerifyingKey};
+    use std::collections::HashMap;
+
+    let mut validators: HashMap<String, VerifyingKey> = HashMap::new();
+    let mut val_keys = Vec::new();
+    for i in 0..4u64 {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&(i + 1).to_le_bytes());
+        let sk = SigningKey::from_bytes(&seed);
+        let id = format!("val_{i}");
+        validators.insert(id.clone(), sk.verifying_key());
+        val_keys.push((id, sk));
+    }
+    let mut bft = BftConsensusSimulator::new(validators, 1).expect("valid 4-node BFT");
+
+    let mut humans: HashMap<String, VerifyingKey> = HashMap::new();
+    let mut human_keys = Vec::new();
+    for i in 0..3u64 {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&(i + 200).to_le_bytes());
+        let sk = SigningKey::from_bytes(&seed);
+        let id = format!("guardian_{i}");
+        humans.insert(id.clone(), sk.verifying_key());
+        human_keys.push((id, sk));
+    }
+    let gate = GovernanceExecutionGate::new(humans, 2).expect("valid 2-of-3 human quorum");
+
+    let proposal = SelfImprovementProposal::new(
+        "autonomous_agent_42".into(),
+        "Emenda constitucional e atualização de pesos protegidos".into(),
+        "bafk2-protected-weights-v2".into(),
+        arkhe_core::hash_blake3(b"canonical_python_rlvr_evidence"),
+        1770000000,
+    );
+
+    // 3 of 4 validators commit in BFT
+    for (vid, sk) in &val_keys[0..3] {
+        let vote = BftVote::new_signed(vid.clone(), proposal.proposal_id, true, 1, sk).unwrap();
+        bft.cast_vote(vote).unwrap();
+    }
+    let round_state = bft.evaluate_proposal(&proposal.proposal_id, 1);
+    assert_eq!(round_state, BftRoundState::FinalizedCommit);
+
+    // Verdict for constitutional amendment must be RequiresHumanQuorum, never ApprovedByBft
+    assert_eq!(
+        gate.evaluate_verdict(&round_state, ProposalScope::ConstitutionalAmendment),
+        ProposalVerdict::RequiresHumanQuorum
+    );
+
+    // Explicitly passing ApprovedByBft for a protected proposal must be rejected
+    assert_eq!(
+        gate.authorize_with_verdict(
+            &proposal,
+            ProposalVerdict::ApprovedByBft,
+            ProposalScope::ConstitutionalAmendment,
+            &[],
+        )
+        .unwrap_err(),
+        GovernanceGateError::BftApprovalInsufficientForProtectedScope {
+            scope: ProposalScope::ConstitutionalAmendment,
+            verdict: ProposalVerdict::RequiresHumanQuorum,
+        }
+    );
+
+    // Without human quorum signatures -> blocked
+    assert_eq!(
+        gate.authorize_execution(
+            &proposal,
+            &round_state,
+            ProposalScope::ConstitutionalAmendment,
+            &[],
+        )
+        .unwrap_err(),
+        GovernanceGateError::HumanQuorumRequired {
+            verdict: ProposalVerdict::RequiresHumanQuorum,
+            verified: 0,
+            required: 2,
+        }
+    );
+
+    // With 2 valid Ed25519 human attestations -> execution permitted
+    let att0 = HumanQuorumAttestation::new_signed(
+        human_keys[0].0.clone(),
+        &proposal,
+        true,
+        1770000050,
+        &human_keys[0].1,
+    )
+    .unwrap();
+    let att1 = HumanQuorumAttestation::new_signed(
+        human_keys[1].0.clone(),
+        &proposal,
+        true,
+        1770000051,
+        &human_keys[1].1,
+    )
+    .unwrap();
+
+    let permit = gate
+        .authorize_execution(
+            &proposal,
+            &round_state,
+            ProposalScope::ConstitutionalAmendment,
+            &[att0, att1],
+        )
+        .expect("2-of-3 valid Ed25519 human attestations must authorize execution");
+    assert_eq!(permit.proposal_id, proposal.proposal_id);
+    assert_eq!(permit.eval_verdict_hash, proposal.eval_verdict_hash);
+    assert_eq!(permit.verified_human_signers.len(), 2);
+}
+
+/// Cross-language verification: verifies a canonical `RsiEvidenceBundle` emitted by
+/// Python `quadratic_agi.train.evidence::build_rsi_evidence_bundle` using Rust
+/// `arkhe_ann_spec::verify_rsi_evidence_bundle_with_policy` and binds its digest to a governance proposal.
+#[test]
+fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
+    use arkhe_ann_spec::{
+        verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_policy, ConvergenceBounds,
+        RsiEvidenceBundle, RsiEvidenceError, FIXED_POINT_SCALE,
+    };
+    use ed25519_dalek::SigningKey;
+
+    let python_bundle_json = r#"{"dim":4,"final_accumulator_hash":"7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40","mode":"rlvr","n_samples":3,"nostr_event":{"content":{"accumulator_hash":"7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40","delta_bundle_digest":"0a5ef5a0dff12a3069c8d5b14a312dec65f11fb0504ddf698b32b93792f6e438","dim":4,"effective_rank":4.0,"lambda_ratio":null,"mode":"rlvr","purity":1.0,"s_measure":1.0,"schema_version":"arkhe.rsi.step_delta.v1","state_digest":"a7e095bb6b22eedcb9425fad2e84465e119d5ebac24a59806e7c35d48946b2d7","timestamp":"2026-01-01T00:00:00Z","version":"0.7.3","visibility":1.0},"kind":39000},"optimizer":"quadratic_rlvr","quasi_periodic_modulus":1024,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","seed":42,"steps":[{"accumulator_hash":"11435aaf6d08b3a7af2499a02d9d0472f98eb637215bd74049970e62d5a0d331","delta_digest":"f8dd2d82b1fea5349cc0ed07c8c64d7ab80c22ea5046959d032076a2366d0b40","payload":{"effective_rank_e6":4000000,"entropy_e6":100000,"grad_norm_e6":0,"loss_e6":0,"metric_delta_hash":"dfd036046de83157912c19930874a7774262e1872175c6abefd24900e6972315","mode":"rlvr","optimizer":"quadratic_rlvr","param_delta_hash":"0bfc015579dcdfd8f87955b0bb0a61769b53d938e0c96333b9af91eb90d27613","purity_e6":1000000,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","step_index":1,"visibility_e6":1000000},"previous_accumulator_hash":"0000000000000000000000000000000000000000000000000000000000000000","winding_index":1},{"accumulator_hash":"8544fd7c5c68f17843ae71ca2bea3539f4ccd94044d34a9427b59808bd916d21","delta_digest":"e45d809c395f507e6febcf133ae6b4a432f5c6de163fc3bef3b3e5b2f5cb22f5","payload":{"effective_rank_e6":4000000,"entropy_e6":500000,"grad_norm_e6":1000000,"loss_e6":1000000,"metric_delta_hash":"ccee27e0eb55fa0afee95efe5cc7849cd75f389c99a21be48b141dc7680cca11","mode":"rlvr","optimizer":"quadratic_rlvr","param_delta_hash":"4217370e33a5de5978c126b196554d4ea41cba996aba620e4b693372954f1316","purity_e6":500000,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","step_index":2,"visibility_e6":1000000},"previous_accumulator_hash":"11435aaf6d08b3a7af2499a02d9d0472f98eb637215bd74049970e62d5a0d331","winding_index":2},{"accumulator_hash":"7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40","delta_digest":"1f45c6b4d126cc43d639e42c8766987b256659c7e27b14a122ef3ff467fb9447","payload":{"effective_rank_e6":4000000,"entropy_e6":100000,"grad_norm_e6":0,"loss_e6":0,"metric_delta_hash":"dfd036046de83157912c19930874a7774262e1872175c6abefd24900e6972315","mode":"rlvr","optimizer":"quadratic_rlvr","param_delta_hash":"d906013df2b44f0029975dabea91f081446cbfdac4722f0b3288b6500c7af342","purity_e6":1000000,"schema_version":"arkhe.rsi.step_delta.v1","script_version":"0.7.3","step_index":3,"visibility_e6":1000000},"previous_accumulator_hash":"8544fd7c5c68f17843ae71ca2bea3539f4ccd94044d34a9427b59808bd916d21","winding_index":3}]}"#;
+
+    let mut bundle: RsiEvidenceBundle =
+        serde_json::from_str(python_bundle_json).expect("valid Python RsiEvidenceBundle JSON");
+
+    // Unsigned telemetry must fail closed on the legacy entrypoint.
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&bundle),
+        Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+            | Err(RsiEvidenceError::StateTransitionVerificationFailed { .. })
+    ));
+
+    // Sign the Nostr telemetry event with a pinned Ed25519 key and verify under policy bounds.
+    let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    bundle.nostr_event.sign(&sk, 1_765_423_038).unwrap();
+
+    let bounds = ConvergenceBounds::try_new(
+        10 * FIXED_POINT_SCALE,
+        2 * FIXED_POINT_SCALE as i64,
+        0,
+        5 * FIXED_POINT_SCALE,
+    )
+    .unwrap();
+    let acc = verify_rsi_evidence_bundle_with_policy(&bundle, bounds, &[pk])
+        .expect("Python-generated RsiEvidenceBundle must pass signed policy verification");
+
+    let expected_digest =
+        Digest32::from_hex("7f45f43b3b2ac93491840b0ead70d6032e113ed976307b6931724a3299c29a40")
+            .unwrap();
+    assert_eq!(acc.accumulator_hash, expected_digest);
+    assert_eq!(acc.winding_index, 3);
+
+    let proposal = SelfImprovementProposal::new(
+        "quadratic_rlvr_agent".into(),
+        "Proposta vinculada a evidência canônica Python".into(),
+        "bafk2-python-rlvr-weights".into(),
+        acc.accumulator_hash,
+        1770000100,
+    );
+    assert_eq!(proposal.eval_verdict_hash, expected_digest);
+}

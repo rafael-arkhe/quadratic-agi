@@ -401,6 +401,17 @@ mod tests {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
+        // Gate parcial sem cobertura de WriteFile deve falhar em modo fail-closed.
+        let partial_kernel = ArkheKernel::new(
+            FailClosedGate::new(),
+            AutonomyLimits {
+                policy: DefaultPolicy,
+                allow_consequential: true,
+            },
+            caps.clone(),
+        );
+        assert!(partial_kernel.authorize(&write_action).is_err());
+
         let client = test_client();
         let kernel = ArkheKernel::with_evidential_client(
             standard_gate(trust_store),
@@ -416,6 +427,9 @@ mod tests {
             auth.operation_digest(),
             write_action.canonical_digest().unwrap()
         );
+        for inv in applicable_invariants(&write_action.operation) {
+            assert!(auth.verified_invariants().contains(inv));
+        }
 
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
@@ -436,7 +450,7 @@ mod tests {
             policy: DefaultPolicy,
             allow_consequential: true,
         };
-        let kernel = ArkheKernel::new(gate, limits, caps);
+        let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, test_client());
 
         assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
         assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());

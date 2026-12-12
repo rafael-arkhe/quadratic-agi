@@ -858,9 +858,136 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     Ok(acc)
 }
 
+/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
+/// enforcing exact `StepMetrics` and `policy_ceiling`, and failing closed because no trusted
+/// Ed25519 keys are supplied.
+///
+/// Callers with pinned governance trust roots must use [`verify_rsi_evidence_bundle_with_bounds`]
+/// or [`verify_rsi_evidence_bundle_with_policy`].
+pub fn verify_rsi_evidence_bundle(
+    bundle: &RsiEvidenceBundle,
+    policy_ceiling: &ConvergenceBounds,
+) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    verify_rsi_evidence_bundle_with_policy(bundle, policy_ceiling, &[])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_signed_bundle(
+        steps_metrics: &[(i64, i64, i64)],
+        bundle_bounds: ConvergenceBounds,
+        signing_key: &Ed25519SigningKey,
+    ) -> RsiEvidenceBundle {
+        let modulus = 1000;
+        let permissive_bounds =
+            ConvergenceBounds::try_new(u64::MAX, i64::MAX, 0, u64::MAX).unwrap();
+        let mut acc = WindingAccumulatorState::try_new(
+            modulus,
+            steps_metrics.len().max(1),
+            permissive_bounds,
+        )
+        .unwrap();
+        let mut records = Vec::new();
+        let mut concat_digests = Vec::new();
+        let mut prev_loss_e6: Option<i64> = None;
+
+        for (idx, &(weight_norm_e6, loss_e6, entropy_e6)) in steps_metrics.iter().enumerate() {
+            let step_index = (idx + 1) as u64;
+            let loss_delta_e6 = match prev_loss_e6 {
+                Some(prev) => loss_e6 - prev,
+                None => 0,
+            };
+            prev_loss_e6 = Some(loss_e6);
+            let mut payload = RsiStepDeltaPayload {
+                effective_rank_e6: 1_000_000,
+                entropy_e6,
+                grad_norm_e6: 1_000_000,
+                loss_delta_e6,
+                loss_e6,
+                metric_delta_hash: String::new(),
+                mode: "sharp".to_string(),
+                optimizer: "adam".to_string(),
+                param_delta_hash: hash_blake3(format!("param-{step_index}").as_bytes()).to_hex(),
+                purity_e6: 999_000,
+                schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
+                script_version: "RSI-v3.3".to_string(),
+                step_index,
+                visibility_e6: 800_000,
+                weight_norm_e6,
+            };
+            payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
+            let canonical_delta = payload.to_canonical_json_bytes().unwrap();
+            let delta_digest = hash_blake3(&canonical_delta);
+            concat_digests.extend_from_slice(delta_digest.as_bytes());
+
+            let prev_hash = acc.accumulator_hash();
+            let next_hash = acc
+                .wind_step(&canonical_delta, &StepMetrics::new(0, 0, 0))
+                .unwrap();
+
+            records.push(RsiStepDeltaRecord {
+                accumulator_hash: next_hash.to_hex(),
+                delta_digest: delta_digest.to_hex(),
+                payload,
+                previous_accumulator_hash: prev_hash.to_hex(),
+                winding_index: acc.winding_index(),
+            });
+        }
+        let tags = bundle.nostr_event.tags.as_ref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.tags".to_string())
+        })?;
+        let declared_id_hex = bundle.nostr_event.id.as_deref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.id".to_string())
+        })?;
+        let declared_id = parse_digest("nostr_event.id", declared_id_hex)?;
+        let sig_hex = bundle.nostr_event.sig.as_deref().ok_or_else(|| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.sig".to_string())
+        })?;
+
+        let policy_digest = compute_policy_digest(&bundle_bounds).unwrap().to_hex();
+        let mut content = RsiNostrContent {
+            accumulator_hash: Some(acc.accumulator_hash().to_hex()),
+            delta_bundle_digest: Some(hash_blake3(&concat_digests).to_hex()),
+            dim: 16,
+            effective_rank: 1.0,
+            lambda_ratio: None,
+            mode: "sharp".to_string(),
+            policy_digest: Some(policy_digest),
+            purity: 0.999,
+            s_measure: 0.0001,
+            schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.to_string()),
+            state_digest: None,
+            timestamp: "2026-12-11T03:17:18.000000Z".to_string(),
+            version: "RSI-v3.3".to_string(),
+            visibility: 0.8,
+        };
+        content.state_digest = Some(compute_nostr_state_digest(&content).unwrap().to_hex());
+
+        let mut nostr_event = RsiNostrEvent {
+            content,
+            created_at: None,
+            kind: 39000,
+            pubkey: None,
+            signature: None,
+        };
+        nostr_event.sign(signing_key, 1_765_423_038).unwrap();
+
+        RsiEvidenceBundle {
+            convergence_bounds: bundle_bounds,
+            dim: 16,
+            final_accumulator_hash: acc.accumulator_hash().to_hex(),
+            mode: "sharp".to_string(),
+            n_samples: 8,
+            nostr_event,
+            optimizer: "adam".to_string(),
+            quasi_periodic_modulus: modulus,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
+            script_version: "RSI-v3.3".to_string(),
+            seed: 42,
+            steps: records,
+        }
 
     #[test]
     fn test_scale_metric_round_half_to_even() {

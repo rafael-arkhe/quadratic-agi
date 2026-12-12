@@ -23,27 +23,56 @@ class Task:
 
 
 class TaskGenerator:
-    def __init__(self, seed: int = 0):
+    """Gerador híbrido de tarefas algébricas.
+
+    - Para ``k <= 4``, usa cache de enumeração CP-SAT completa.
+    - Para ``k >= 5``, usa amostragem CP-SAT limitada sob demanda, mantendo a
+      exigência de ``HAS_BOOLCRYPT`` para tarefas ``agl_equiv``.
+    """
+
+    def __init__(
+        self,
+        seed: int = 0,
+        bounded_timeout: int = 10,
+        bounded_batch_size: int = 64,
+    ):
         self.rng = random.Random(seed)
+        self.bounded_timeout = bounded_timeout
+        self.bounded_batch_size = bounded_batch_size
         self._sol_cache: Dict[int, List[dict]] = {}
+        self._bounded_pool: Dict[int, List[dict]] = {}
 
     def _get_solutions(self, k: int) -> List[dict]:
         if k <= 0:
             raise ValueError(f"Dimensão inválida k={k}; esperado k >= 1")
-        if k > 4:
-            raise ValueError(
-                f"Amostragem CP-SAT em TaskGenerator suporta apenas k <= 4 "
-                f"(recebido k={k}); para k >= 5 não há cache completo nem "
-                "oráculo AGL garantido."
+        if k <= 4:
+            if k not in self._sol_cache:
+                sols, timed_out = enumerate_quadratic_h(k, verbose=False)
+                if timed_out or not sols:
+                    raise RuntimeError(
+                        f"Falha ao enumerar soluções CP-SAT completas para k={k}"
+                    )
+                self._sol_cache[k] = sols
+            return self._sol_cache[k]
+
+        return self._sample_bounded_pool(k)
+
+    def _sample_bounded_pool(self, k: int) -> List[dict]:
+        pool = self._bounded_pool.get(k)
+        if not pool:
+            sols, _ = enumerate_quadratic_h(
+                k,
+                timeout=self.bounded_timeout,
+                max_solutions=self.bounded_batch_size,
+                verbose=False,
             )
-        if k not in self._sol_cache:
-            sols, timed_out = enumerate_quadratic_h(k, verbose=False)
-            if timed_out or not sols:
+            if not sols:
                 raise RuntimeError(
-                    f"Falha ao enumerar soluções CP-SAT completas para k={k}"
+                    f"Falha na amostragem CP-SAT limitada sob demanda para k={k}"
                 )
-            self._sol_cache[k] = sols
-        return self._sol_cache[k]
+            self._bounded_pool[k] = sols
+            pool = sols
+        return pool
 
     def _sample_sol(self, k: int) -> dict:
         sols = self._get_solutions(k)

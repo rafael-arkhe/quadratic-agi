@@ -24,6 +24,8 @@ class InterruptAuthority:
     or invalid inputs.
     """
 
+    __slots__ = ()
+
     def __init__(self) -> None:
         pass
 

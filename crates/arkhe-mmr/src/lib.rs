@@ -1482,6 +1482,110 @@ mod tests {
     }
 
     #[test]
+    fn historical_peaks_at_root_at_and_consistency_between_exhaustive() {
+        let leaves = make_seq_leaves(33);
+        let mut snapshots_peaks = Vec::with_capacity(34);
+        let mut snapshots_roots = Vec::with_capacity(34);
+        let mut mmr = Mmr::new();
+        snapshots_peaks.push(mmr.peaks());
+        snapshots_roots.push(mmr.root());
+
+        for leaf in &leaves {
+            mmr.append(*leaf);
+            snapshots_peaks.push(mmr.peaks());
+            snapshots_roots.push(mmr.root());
+        }
+
+        // Verify peaks_at and root_at for every historical prefix 0..=33
+        for size in 0..=33u64 {
+            assert_eq!(
+                mmr.peaks_at(size).unwrap(),
+                snapshots_peaks[size as usize],
+                "peaks_at mismatch at size={size}"
+            );
+            assert_eq!(
+                mmr.root_at(size).unwrap(),
+                snapshots_roots[size as usize],
+                "root_at mismatch at size={size}"
+            );
+        }
+
+        // Verify out-of-bounds rejection
+        assert_eq!(
+            mmr.peaks_at(34),
+            Err(MmrError::IndexOutOfBounds { index: 34, len: 33 })
+        );
+        assert_eq!(
+            mmr.root_at(34),
+            Err(MmrError::IndexOutOfBounds { index: 34, len: 33 })
+        );
+        assert_eq!(
+            mmr.generate_consistency_proof_between(10, 5),
+            Err(MmrError::InvalidConsistencyRange {
+                old_size: 10,
+                new_size: 5
+            })
+        );
+        assert_eq!(
+            mmr.generate_consistency_proof_between(5, 34),
+            Err(MmrError::InvalidConsistencyRange {
+                old_size: 5,
+                new_size: 34
+            })
+        );
+
+        // Verify golden vectors via root_at on the full 33-leaf tree
+        let golden_roots: &[(u64, &str)] = &[
+            (
+                0,
+                "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            ),
+            (
+                1,
+                "60499eb380feaca0c5b5385982e20abe3b4b3ef7ff5037dfad344b5f8a802c7b",
+            ),
+            (
+                3,
+                "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
+            ),
+            (
+                4,
+                "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+            ),
+            (
+                5,
+                "0fe4f06ecbc8bde7d1b8ce50c19575f050d1d69110f1112a3109e7fccc86582f",
+            ),
+            (
+                7,
+                "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+            ),
+        ];
+        for &(size, expected_hex) in golden_roots {
+            assert_eq!(hex::encode(mmr.root_at(size).unwrap()), expected_hex);
+        }
+
+        // Verify generate_consistency_proof_between for every (first_size, second_size) pair
+        for second_size in 0..=33u64 {
+            let new_root = snapshots_roots[second_size as usize];
+            for first_size in 0..=second_size {
+                let old_root = snapshots_roots[first_size as usize];
+                let proof = mmr
+                    .generate_consistency_proof_between(first_size, second_size)
+                    .unwrap();
+                assert_eq!(proof.profile, PROFILE_ID);
+                assert_eq!(proof.old_size, first_size);
+                assert_eq!(proof.new_size, second_size);
+                assert_eq!(
+                    verify_consistency_proof_checked(&old_root, &new_root, &proof),
+                    Ok(()),
+                    "consistency_between failed for ({first_size}, {second_size})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn prefix_queries_and_root_and_proof_match_rebuilt_prefixes() {
         let mut mmr = Mmr::new();
         let mut leaves = Vec::new();

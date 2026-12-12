@@ -16,6 +16,9 @@ dependencies = [
 
 [project.optional-dependencies]
 # boolcrypt = ["boolcrypt"]
+train = [
+    "torch>=2.0",
+]
 dev = [
     "pytest",
 ]

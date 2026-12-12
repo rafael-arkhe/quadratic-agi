@@ -1,5 +1,6 @@
 use arkhe_jules_core::{ContentHash, WorkerExecutionRecord};
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 

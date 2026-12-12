@@ -5,11 +5,13 @@ on:
     paths:
       - "arkhe-agi-p2p/**"
       - "crates/arkhe-mmr/**"
+      - "tests/golden_vectors.json"
       - ".github/workflows/p2p-ci.yml"
   pull_request:
     paths:
       - "arkhe-agi-p2p/**"
       - "crates/arkhe-mmr/**"
+      - "tests/golden_vectors.json"
       - ".github/workflows/p2p-ci.yml"
 
 concurrency:
@@ -88,3 +90,34 @@ jobs:
 
       - name: Test @arkhe/mcp-server
         run: pnpm --filter @arkhe/mcp-server test
+
+  wasm-drift-check:
+    name: WASM Artifact Drift Check (AKG-MMR-v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (pinned for deterministic WASM)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/arkhe-mmr
+
+      - name: Install pinned wasm-bindgen-cli
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [[ "$(wasm-bindgen --version | awk '{print $2}')" != "0.2.130" ]]; then
+            cargo install wasm-bindgen-cli --version 0.2.130 --locked --force
+          fi
+
+      - name: Verify WASM parity with crates/arkhe-mmr
+        run: bash arkhe-agi-p2p/packages/mcp-server/scripts/check-wasm-drift.sh

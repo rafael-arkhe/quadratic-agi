@@ -1,3 +1,4 @@
+import copy
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
 import pytest
@@ -6,9 +7,32 @@ from agi_core.metacognition import (
     Checkpoint,
     InterruptAuthority,
     MetacognitiveProfile,
+    RollbackCompensationError,
     RollbackManager,
+    RollbackTaintedError,
+    RollbackVerificationError,
     VerificationOutcome,
 )
+
+
+def _make_hooked_manager(layers: dict):
+    """Helper creating a RollbackManager with restore+capture hook pairs backed by `layers`."""
+    restore_hooks = {}
+    capture_hooks = {}
+    for name in layers:
+        def _make_pair(layer_name: str):
+            def restore(state):
+                layers[layer_name] = copy.deepcopy(state)
+
+            def capture():
+                return copy.deepcopy(layers[layer_name])
+
+            return restore, capture
+
+        r_fn, c_fn = _make_pair(name)
+        restore_hooks[name] = r_fn
+        capture_hooks[name] = c_fn
+    return RollbackManager(restore_hooks=restore_hooks, capture_hooks=capture_hooks)
 
 
 def test_interrupt_authority():
@@ -126,6 +150,58 @@ def test_rollback_manager_updates_bound_layers_via_atomic_pointer_swap():
     assert layer2.read_state()["y"] == 20
 
 
+def test_rollback_manager_invokes_restore_and_capture_hooks():
+    restored_layer1 = {"x": 999}
+    restored_layer2 = {"y": 888}
+
+    def restore_l1(state):
+        restored_layer1.clear()
+        restored_layer1.update(state)
+        # Mutate received state to verify checkpoint isolation
+        state["x"] = -1
+
+    def capture_l1():
+        return copy.deepcopy(restored_layer1)
+
+    def restore_l2(state):
+        restored_layer2.clear()
+        restored_layer2.update(state)
+
+    def capture_l2():
+        return copy.deepcopy(restored_layer2)
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": capture_l1},
+    )
+    manager.register_restore_hook("layer2", restore_l2, capture_l2)
+    manager.save_checkpoint("cp1", {"layer1": {"x": 10}, "layer2": {"y": 20}})
+
+    cp = manager.rollback("cp1")
+    assert restored_layer1 == {"x": 10}
+    assert restored_layer2 == {"y": 20}
+    assert cp.layer_states["layer1"]["x"] == 10
+
+    # Rolling back again still sees clean unmutated state
+    restored_layer1["x"] = 555
+    manager.rollback("cp1")
+    assert restored_layer1 == {"x": 10}
+
+
+def test_rollback_manager_rejects_non_callable_or_missing_capture_hook():
+    manager = RollbackManager()
+    with pytest.raises(TypeError):
+        manager.register_restore_hook("layer1", "not-callable", lambda: {})  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        manager.register_restore_hook("layer1", lambda _s: None, "not-callable")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        manager.register_restore_hook("layer1", lambda _s: None)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="matching capture hook"):
+        RollbackManager(restore_hooks={"layer1": lambda _s: None})
+    with pytest.raises(ValueError, match="without matching restore hooks"):
+        RollbackManager(capture_hooks={"layer1": lambda: {}})
+
+
 def test_checkpoint_immutability_and_digest_verification():
     raw = {"layer1": {"x": 1, "items": [1, 2, {"k": "v"}]}}
     cp = Checkpoint("cp1", raw)
@@ -154,6 +230,20 @@ def test_checkpoint_immutability_and_digest_verification():
     # Tampered digest fails verify()
     bad_cp = Checkpoint("cp1", raw, digest="0" * 64)
     assert bad_cp.verify() is False
+
+
+@pytest.mark.parametrize(
+    "bad_states",
+    [
+        {1: {"x": "a"}},
+        {"layer1": {1: "a"}},
+        {"layer1": {"nested": [{2: "b"}]}},
+        {"layer1": {True: "c"}},
+    ],
+)
+def test_checkpoint_rejects_non_string_mapping_keys(bad_states):
+    with pytest.raises(TypeError, match="must be str"):
+        Checkpoint("cp_bad_keys", bad_states)  # type: ignore[arg-type]
 
 
 def test_rollback_manager_defensive_copy_isolation_across_repeated_rollbacks():
@@ -299,3 +389,138 @@ def test_rollback_manager_registry_failure_does_not_update_current_state_id():
     assert manager.current_state_id == "cp_valid"
     assert store.active_snapshot is initial
     assert memory.read_state() == MappingProxyType({"step": 99})
+    assert manager.is_tainted is False
+
+
+def test_rollback_manager_rejects_unhooked_layers_without_mutation():
+    live = {"layer1": {"step": 42}}
+    manager = _make_hooked_manager(live)
+    manager.save_checkpoint("cp_partial", {"layer1": {"step": 1}, "unhooked": {"step": 2}})
+
+    with pytest.raises(KeyError, match="unhooked"):
+        manager.rollback("cp_partial")
+
+    assert live["layer1"] == {"step": 42}
+    assert manager.is_tainted is False
+
+
+def test_rollback_manager_compensates_layer1_when_layer2_raises():
+    live = {"layer1": {"step": 100}, "layer2": {"step": 200}}
+
+    def restore_l1(state):
+        live["layer1"] = copy.deepcopy(state)
+
+    def restore_l2(_state):
+        raise RuntimeError("layer2 failure")
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_l1, "layer2": restore_l2},
+        capture_hooks={
+            "layer1": lambda: copy.deepcopy(live["layer1"]),
+            "layer2": lambda: copy.deepcopy(live["layer2"]),
+        },
+    )
+    manager.save_checkpoint("cp1", {"layer1": {"step": 1}, "layer2": {"step": 2}})
+    manager.save_checkpoint("cp2", {"layer1": {"step": 10}, "layer2": {"step": 20}})
+    assert manager.current_state_id == "cp2"
+
+    with pytest.raises(RuntimeError, match="layer2 failure"):
+        manager.rollback("cp1")
+
+    # Layer 1 compensated back to pre-rollback state and current_state_id preserved
+    assert live["layer1"] == {"step": 100}
+    assert live["layer2"] == {"step": 200}
+    assert manager.current_state_id == "cp2"
+    assert manager.is_tainted is False
+
+
+def test_rollback_manager_latches_taint_when_compensation_fails():
+    live = {"layer1": {"step": 100}, "layer2": {"step": 200}}
+    l1_calls = 0
+
+    def restore_l1(state):
+        nonlocal l1_calls
+        l1_calls += 1
+        if l1_calls == 2:
+            raise RuntimeError("layer1 compensation exploded")
+        live["layer1"] = copy.deepcopy(state)
+
+    def restore_l2(_state):
+        raise RuntimeError("layer2 failure")
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_l1, "layer2": restore_l2},
+        capture_hooks={
+            "layer1": lambda: copy.deepcopy(live["layer1"]),
+            "layer2": lambda: copy.deepcopy(live["layer2"]),
+        },
+    )
+    manager.save_checkpoint("cp1", {"layer1": {"step": 1}, "layer2": {"step": 2}})
+    manager.save_checkpoint("cp2", {"layer1": {"step": 10}, "layer2": {"step": 20}})
+
+    with pytest.raises(RollbackCompensationError, match="layer1 compensation exploded"):
+        manager.rollback("cp1")
+
+    assert manager.current_state_id == "cp2"
+    assert manager.is_tainted is True
+    assert manager.taint_reason is not None
+
+    # Subsequent rollbacks and checkpoints are blocked until operator reset
+    with pytest.raises(RollbackTaintedError):
+        manager.rollback("cp2")
+    with pytest.raises(RollbackTaintedError):
+        manager.save_checkpoint("cp3", {"layer1": {"step": 3}, "layer2": {"step": 4}})
+
+    # Explicit operator reset clears taint
+    manager.reset_taint("verified state manually")
+    assert manager.is_tainted is False
+    assert manager.taint_reason is None
+
+
+def test_rollback_manager_latches_taint_on_silent_noop_or_altered_restore():
+    live = {"layer1": {"step": 99}}
+
+    def silent_alter_restore(_state):
+        # Alters state instead of restoring target
+        live["layer1"] = {"step": 777}
+
+    manager = RollbackManager(
+        restore_hooks={"layer1": silent_alter_restore},
+        capture_hooks={"layer1": lambda: copy.deepcopy(live["layer1"])},
+    )
+    manager.save_checkpoint("cp_safe", {"layer1": {"step": 1}})
+    manager.save_checkpoint("cp_curr", {"layer1": {"step": 2}})
+
+    with pytest.raises(RollbackVerificationError, match="Post-restore digest mismatch"):
+        manager.rollback("cp_safe")
+
+    assert manager.current_state_id == "cp_curr"
+    assert manager.is_tainted is True
+
+    with pytest.raises(RollbackTaintedError):
+        manager.rollback("cp_safe")
+
+
+def test_interrupt_authority_and_rollback_manager_attributes_are_sealed():
+    authority = InterruptAuthority()
+    with pytest.raises(AttributeError):
+        authority.ma_threshold = 0.0  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        authority.er_floor = 0.0  # type: ignore[attr-defined]
+
+    live = {"layer1": {"x": 1}}
+    manager = _make_hooked_manager(live)
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+
+    with pytest.raises(AttributeError):
+        manager.checkpoints = {}  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        manager.checkpoints["cp_injected"] = Checkpoint("cp_injected", {"layer1": {"x": 9}})  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        manager.current_state_id = "tampered"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        manager.is_tainted = False  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        manager.registry = Registry()  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        manager.restore_hooks["layer1"] = lambda _s: None  # type: ignore[index]
