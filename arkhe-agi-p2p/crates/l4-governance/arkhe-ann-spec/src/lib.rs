@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod rsi_evidence;
 pub use rsi_evidence::{
-    verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, RSI_STEP_DELTA_SCHEMA_VERSION,
+    verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds, RsiConvergencePolicy,
+    RsiEvidenceBundle, RsiEvidenceError, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 
 /// Fixed-point scaling factor (10^6, micro-units) used for deterministic
@@ -88,6 +89,25 @@ impl ConvergenceBounds {
             return Err(AnnSpecError::ConvergenceViolation);
         }
         if metrics.entropy_fp < self.min_entropy_fp || metrics.entropy_fp > self.max_entropy_fp {
+            return Err(AnnSpecError::ConvergenceViolation);
+        }
+        Ok(())
+    }
+
+    /// Validates that these bounds are at least as strict as `policy` (no weakened limits).
+    pub fn validate_against_policy(&self, policy: &ConvergenceBounds) -> Result<(), AnnSpecError> {
+        self.validate()?;
+        policy.validate()?;
+        if self.max_weight_norm_fp > policy.max_weight_norm_fp {
+            return Err(AnnSpecError::ConvergenceViolation);
+        }
+        if self.max_loss_delta_fp > policy.max_loss_delta_fp {
+            return Err(AnnSpecError::ConvergenceViolation);
+        }
+        if self.min_entropy_fp < policy.min_entropy_fp {
+            return Err(AnnSpecError::ConvergenceViolation);
+        }
+        if self.max_entropy_fp > policy.max_entropy_fp {
             return Err(AnnSpecError::ConvergenceViolation);
         }
         Ok(())
@@ -175,7 +195,7 @@ pub fn f64_to_fixed_i64(value: f64) -> Result<i64, AnnSpecError> {
 /// Represents the formal model with no central weight authority, where trust
 /// is established strictly through cryptographic verification against a quasi-periodic
 /// winding accumulator state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WindingAccumulatorState {
     pub winding_index: u64,
     pub accumulator_hash: Digest32,
@@ -184,6 +204,37 @@ pub struct WindingAccumulatorState {
     pub invariant_roots: VecDeque<Digest32>,
     pub checkpoint_root: Digest32,
     pub convergence_bounds: ConvergenceBounds,
+}
+
+#[derive(Deserialize)]
+struct WindingAccumulatorStateUnchecked {
+    winding_index: u64,
+    accumulator_hash: Digest32,
+    quasi_periodic_modulus: u64,
+    max_history: usize,
+    invariant_roots: VecDeque<Digest32>,
+    checkpoint_root: Digest32,
+    convergence_bounds: ConvergenceBounds,
+}
+
+impl<'de> Deserialize<'de> for WindingAccumulatorState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = WindingAccumulatorStateUnchecked::deserialize(deserializer)?;
+        let state = Self {
+            winding_index: raw.winding_index,
+            accumulator_hash: raw.accumulator_hash,
+            quasi_periodic_modulus: raw.quasi_periodic_modulus,
+            max_history: raw.max_history,
+            invariant_roots: raw.invariant_roots,
+            checkpoint_root: raw.checkpoint_root,
+            convergence_bounds: raw.convergence_bounds,
+        };
+        state.validate().map_err(serde::de::Error::custom)?;
+        Ok(state)
+    }
 }
 
 impl WindingAccumulatorState {
@@ -220,8 +271,28 @@ impl WindingAccumulatorState {
         if self.max_history == 0 || self.invariant_roots.len() > self.max_history {
             return Err(AnnSpecError::InvalidHistoryLimit);
         }
+        if self.winding_index >= self.quasi_periodic_modulus {
+            return Err(AnnSpecError::InvalidStep);
+        }
+        if self.invariant_roots.is_empty() {
+            if self.winding_index != 0
+                || self.accumulator_hash != Digest32::ZERO
+                || self.checkpoint_root != Digest32::ZERO
+            {
+                return Err(AnnSpecError::InvalidStep);
+            }
+        } else if self.invariant_roots.back() != Some(&self.accumulator_hash) {
+            return Err(AnnSpecError::InvalidStep);
+        }
         self.convergence_bounds.validate()?;
         Ok(())
+    }
+
+    /// Validates structural invariants and ensures `self.convergence_bounds` are at least as
+    /// strict as `policy` (rejecting weakened bounds after deserialization).
+    pub fn validate_against_policy(&self, policy: &ConvergenceBounds) -> Result<(), AnnSpecError> {
+        self.validate()?;
+        self.convergence_bounds.validate_against_policy(policy)
     }
 
     /// Advances the winding accumulator by one step after validating state invariants
@@ -255,15 +326,18 @@ impl WindingAccumulatorState {
     }
 
     /// Verifies a state transition against `self`, enforcing modulus bounds,
-    /// consecutive winding index progression, `previous_hash` provenance, and BLAKE3 digest equality.
+    /// convergence metrics, consecutive winding index progression, `previous_hash` provenance,
+    /// and BLAKE3 digest equality.
     pub fn verify_state_transition(
         &self,
         previous_hash: &Digest32,
         delta: &[u8],
         expected_hash: &Digest32,
         step: u64,
+        metrics: &StepMetrics,
     ) -> Result<(), AnnSpecError> {
         self.validate()?;
+        self.convergence_bounds.validate_metrics(metrics)?;
 
         if step >= self.quasi_periodic_modulus {
             return Err(AnnSpecError::InvalidStep);
@@ -378,7 +452,7 @@ mod tests {
         assert_eq!(state.winding_index, 1);
         assert_eq!(state.invariant_roots.len(), 1);
         assert_eq!(
-            state.verify_state_transition(&h0, b"delta1", &h1, 1),
+            state.verify_state_transition(&h0, b"delta1", &h1, 1, &valid_metrics()),
             Ok(())
         );
     }
@@ -410,14 +484,22 @@ mod tests {
     fn test_u64_max_winding_index_no_overflow() {
         let mut state =
             WindingAccumulatorState::try_new(u64::MAX, 8, ConvergenceBounds::default()).unwrap();
-        state.winding_index = u64::MAX;
+        // Establish a valid non-genesis root, then set winding_index to the maximum valid
+        // index below the u64::MAX modulus (u64::MAX - 1).
+        state.wind_step(b"init-delta", &valid_metrics()).unwrap();
+        state.winding_index = u64::MAX - 1;
 
         let h = state
             .wind_step(b"max-index-delta", &valid_metrics())
             .unwrap();
-        // ((2^64 - 1) + 1) % (2^64 - 1) == 1
-        assert_eq!(state.winding_index, 1);
+        // ((2^64 - 2) + 1) % (2^64 - 1) == 0
+        assert_eq!(state.winding_index, 0);
         assert_eq!(state.accumulator_hash, h);
+        // Also verify u128 modular arithmetic directly for u64::MAX without overflow.
+        assert_eq!(
+            WindingAccumulatorState::next_winding_index(u64::MAX, u64::MAX),
+            Ok(1)
+        );
     }
 
     #[test]
@@ -430,7 +512,7 @@ mod tests {
         // Pre-step verification from genesis with modulus 1 expects step 0.
         let expected_h1 = WindingAccumulatorState::compute_transition_hash(&h0, 0, b"d1");
         assert_eq!(
-            state.verify_state_transition(&h0, b"d1", &expected_h1, 0),
+            state.verify_state_transition(&h0, b"d1", &expected_h1, 0, &valid_metrics()),
             Ok(())
         );
 
@@ -438,15 +520,21 @@ mod tests {
         assert_eq!(h1, expected_h1);
         assert_eq!(state.winding_index, 0);
         // Post-step verification of step 1 from genesis.
-        assert_eq!(state.verify_state_transition(&h0, b"d1", &h1, 0), Ok(()));
+        assert_eq!(
+            state.verify_state_transition(&h0, b"d1", &h1, 0, &valid_metrics()),
+            Ok(())
+        );
 
         // Next transition from h1 also wraps to step 0.
         let h2 = state.wind_step(b"d2", &valid_metrics()).unwrap();
         assert_eq!(state.winding_index, 0);
-        assert_eq!(state.verify_state_transition(&h1, b"d2", &h2, 0), Ok(()));
+        assert_eq!(
+            state.verify_state_transition(&h1, b"d2", &h2, 0, &valid_metrics()),
+            Ok(())
+        );
         // Step 1 is out of range for modulus 1.
         assert_eq!(
-            state.verify_state_transition(&h2, b"d3", &h2, 1),
+            state.verify_state_transition(&h2, b"d3", &h2, 1, &valid_metrics()),
             Err(AnnSpecError::InvalidStep)
         );
     }
@@ -473,11 +561,17 @@ mod tests {
         assert_eq!(state.checkpoint_root, expected_checkpoint);
 
         // Retained transitions still verify.
-        assert_eq!(state.verify_state_transition(&h2, b"d3", &h3, 3), Ok(()));
-        assert_eq!(state.verify_state_transition(&h3, b"d4", &h4, 4), Ok(()));
+        assert_eq!(
+            state.verify_state_transition(&h2, b"d3", &h3, 3, &valid_metrics()),
+            Ok(())
+        );
+        assert_eq!(
+            state.verify_state_transition(&h3, b"d4", &h4, 4, &valid_metrics()),
+            Ok(())
+        );
         // Evicted root h1 is no longer accepted as a retained previous_hash.
         assert_eq!(
-            state.verify_state_transition(&h1, b"d2", &h2, 2),
+            state.verify_state_transition(&h1, b"d2", &h2, 2, &valid_metrics()),
             Err(AnnSpecError::UnknownPreviousHash)
         );
     }
@@ -493,41 +587,47 @@ mod tests {
         let forged_prev = arkhe_core::hash_blake3(b"attacker-root");
         let forged_next = WindingAccumulatorState::compute_transition_hash(&forged_prev, 3, b"d3");
         assert_eq!(
-            state.verify_state_transition(&forged_prev, b"d3", &forged_next, 3),
+            state.verify_state_transition(&forged_prev, b"d3", &forged_next, 3, &valid_metrics()),
             Err(AnnSpecError::UnknownPreviousHash)
         );
 
         // Out-of-range step (>= modulus) must be rejected.
         let oob_next = WindingAccumulatorState::compute_transition_hash(&h2, 10, b"d3");
         assert_eq!(
-            state.verify_state_transition(&h2, b"d3", &oob_next, 10),
+            state.verify_state_transition(&h2, b"d3", &oob_next, 10, &valid_metrics()),
             Err(AnnSpecError::InvalidStep)
         );
 
         // Skipped step (step 4 instead of 3) must be rejected.
         let skipped_next = WindingAccumulatorState::compute_transition_hash(&h2, 4, b"d3");
         assert_eq!(
-            state.verify_state_transition(&h2, b"d3", &skipped_next, 4),
+            state.verify_state_transition(&h2, b"d3", &skipped_next, 4, &valid_metrics()),
             Err(AnnSpecError::InvalidStep)
         );
 
         // Tampered expected_hash for a valid next step must be rejected.
         let tampered_hash = arkhe_core::hash_blake3(b"wrong-digest");
         assert_eq!(
-            state.verify_state_transition(&h2, b"d3", &tampered_hash, 3),
+            state.verify_state_transition(&h2, b"d3", &tampered_hash, 3, &valid_metrics()),
             Err(AnnSpecError::InvalidStep)
         );
 
-        // Valid candidate next step (step 3 from h2) passes.
+        // Valid candidate next step (step 3 from h2) passes with valid metrics...
         let valid_h3 = WindingAccumulatorState::compute_transition_hash(&h2, 3, b"d3");
         assert_eq!(
-            state.verify_state_transition(&h2, b"d3", &valid_h3, 3),
+            state.verify_state_transition(&h2, b"d3", &valid_h3, 3, &valid_metrics()),
             Ok(())
+        );
+        // ...but is rejected when metrics violate convergence bounds.
+        let bad_metrics = StepMetrics::new(101 * FIXED_POINT_SCALE, 0, FIXED_POINT_SCALE);
+        assert_eq!(
+            state.verify_state_transition(&h2, b"d3", &valid_h3, 3, &bad_metrics),
+            Err(AnnSpecError::ConvergenceViolation)
         );
 
         // Genesis Digest32::ZERO is no longer accepted after step 2.
         assert_eq!(
-            state.verify_state_transition(&Digest32::ZERO, b"d1", &h1, 1),
+            state.verify_state_transition(&Digest32::ZERO, b"d1", &h1, 1, &valid_metrics()),
             Err(AnnSpecError::UnknownPreviousHash)
         );
     }
@@ -616,35 +716,124 @@ mod tests {
             WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
         let h1 = state.wind_step(b"d1", &valid_metrics()).unwrap();
 
-        // Tamper modulus to 0 via JSON round-trip.
+        // 1. Tamper modulus to 0: rejected directly on JSON deserialization and validate().
         let mut zero_mod_state = state.clone();
         zero_mod_state.quasi_periodic_modulus = 0;
+        assert_eq!(zero_mod_state.validate(), Err(AnnSpecError::ZeroModulus));
+        assert_eq!(
+            zero_mod_state.wind_step(b"d2", &valid_metrics()),
+            Err(AnnSpecError::ZeroModulus)
+        );
+        assert_eq!(
+            zero_mod_state.verify_state_transition(&h1, b"d2", &h1, 0, &valid_metrics()),
+            Err(AnnSpecError::ZeroModulus)
+        );
         let json = serde_json::to_string(&zero_mod_state).unwrap();
-        let mut decoded: WindingAccumulatorState = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.validate(), Err(AnnSpecError::ZeroModulus));
-        assert_eq!(
-            decoded.wind_step(b"d2", &valid_metrics()),
-            Err(AnnSpecError::ZeroModulus)
-        );
-        assert_eq!(
-            decoded.verify_state_transition(&h1, b"d2", &h1, 0),
-            Err(AnnSpecError::ZeroModulus)
-        );
+        let err = serde_json::from_str::<WindingAccumulatorState>(&json).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&AnnSpecError::ZeroModulus.to_string()));
 
-        // Tamper invariant_roots to exceed max_history.
+        // 2. Tamper invariant_roots to exceed max_history: rejected on CBOR deserialization.
         let mut overfull_state = state.clone();
         overfull_state.invariant_roots.push_back(h1);
         overfull_state.invariant_roots.push_back(h1);
-        let cbor = arkhe_core::to_canonical_cbor(&overfull_state).unwrap();
-        let mut decoded_cbor: WindingAccumulatorState =
-            arkhe_core::from_canonical_cbor(&cbor).unwrap();
         assert_eq!(
-            decoded_cbor.validate(),
+            overfull_state.validate(),
             Err(AnnSpecError::InvalidHistoryLimit)
         );
+        let cbor = arkhe_core::to_canonical_cbor(&overfull_state).unwrap();
+        assert!(arkhe_core::from_canonical_cbor::<WindingAccumulatorState>(&cbor).is_err());
+
+        // 3. Out-of-range winding_index (>= quasi_periodic_modulus) rejected on deserialize.
+        let mut oob_index_state = state.clone();
+        oob_index_state.winding_index = oob_index_state.quasi_periodic_modulus;
+        assert_eq!(oob_index_state.validate(), Err(AnnSpecError::InvalidStep));
+        let oob_json = serde_json::to_string(&oob_index_state).unwrap();
+        let oob_err = serde_json::from_str::<WindingAccumulatorState>(&oob_json).unwrap_err();
+        assert!(oob_err
+            .to_string()
+            .contains(&AnnSpecError::InvalidStep.to_string()));
+
+        // 4. Mismatched head hash (invariant_roots.back() != Some(&accumulator_hash)) rejected.
+        let mut head_mismatch = state.clone();
+        head_mismatch.accumulator_hash = arkhe_core::hash_blake3(b"forged-head");
+        assert_eq!(head_mismatch.validate(), Err(AnnSpecError::InvalidStep));
+        let head_json = serde_json::to_string(&head_mismatch).unwrap();
+        let head_err = serde_json::from_str::<WindingAccumulatorState>(&head_json).unwrap_err();
+        assert!(head_err
+            .to_string()
+            .contains(&AnnSpecError::InvalidStep.to_string()));
+
+        // 5. Non-zero genesis hash, index, or checkpoint_root with empty invariant_roots rejected.
+        let mut bad_genesis =
+            WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
+        bad_genesis.accumulator_hash = arkhe_core::hash_blake3(b"non-zero-genesis");
+        assert_eq!(bad_genesis.validate(), Err(AnnSpecError::InvalidStep));
+        let genesis_json = serde_json::to_string(&bad_genesis).unwrap();
+        assert!(serde_json::from_str::<WindingAccumulatorState>(&genesis_json).is_err());
+
+        let mut bad_genesis_idx =
+            WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
+        bad_genesis_idx.winding_index = 1;
+        assert_eq!(bad_genesis_idx.validate(), Err(AnnSpecError::InvalidStep));
+        let genesis_idx_json = serde_json::to_string(&bad_genesis_idx).unwrap();
+        assert!(serde_json::from_str::<WindingAccumulatorState>(&genesis_idx_json).is_err());
+
+        let mut bad_genesis_ckpt =
+            WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
+        bad_genesis_ckpt.checkpoint_root = arkhe_core::hash_blake3(b"non-zero-ckpt");
+        assert_eq!(bad_genesis_ckpt.validate(), Err(AnnSpecError::InvalidStep));
+        let genesis_ckpt_json = serde_json::to_string(&bad_genesis_ckpt).unwrap();
+        assert!(serde_json::from_str::<WindingAccumulatorState>(&genesis_ckpt_json).is_err());
+    }
+
+    #[test]
+    fn test_validate_against_policy_rejects_weakened_bounds() {
+        let policy = ConvergenceBounds::default();
+
+        // State with weakened max_weight_norm_fp = u64::MAX
+        let weak_norm_bounds = ConvergenceBounds {
+            max_weight_norm_fp: u64::MAX,
+            ..policy
+        };
+        let weak_norm_state = WindingAccumulatorState::try_new(100, 4, weak_norm_bounds).unwrap();
+        let json = serde_json::to_string(&weak_norm_state).unwrap();
+        let decoded: WindingAccumulatorState = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            decoded_cbor.wind_step(b"d2", &valid_metrics()),
-            Err(AnnSpecError::InvalidHistoryLimit)
+            decoded.validate_against_policy(&policy),
+            Err(AnnSpecError::ConvergenceViolation)
+        );
+
+        // State with weakened max_loss_delta_fp = i64::MAX
+        let weak_loss_bounds = ConvergenceBounds {
+            max_loss_delta_fp: i64::MAX,
+            ..policy
+        };
+        let weak_loss_state = WindingAccumulatorState::try_new(100, 4, weak_loss_bounds).unwrap();
+        let json = serde_json::to_string(&weak_loss_state).unwrap();
+        let decoded: WindingAccumulatorState = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            decoded.validate_against_policy(&policy),
+            Err(AnnSpecError::ConvergenceViolation)
+        );
+
+        // State with stricter bounds passes policy check
+        let strict_bounds = ConvergenceBounds::try_new(
+            50 * FIXED_POINT_SCALE,
+            50_000,
+            FIXED_POINT_SCALE,
+            50 * FIXED_POINT_SCALE,
+        )
+        .unwrap();
+        let strict_state = WindingAccumulatorState::try_new(100, 4, strict_bounds).unwrap();
+        assert_eq!(strict_state.validate_against_policy(&policy), Ok(()));
+
+        // Lowered min_entropy_fp or raised max_entropy_fp relative to stricter policy fails
+        let lowered_min_state = WindingAccumulatorState::try_new(100, 4, policy).unwrap();
+        assert_eq!(
+            lowered_min_state.validate_against_policy(&strict_bounds),
+            Err(AnnSpecError::ConvergenceViolation)
         );
     }
 

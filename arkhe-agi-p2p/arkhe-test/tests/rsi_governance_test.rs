@@ -1,9 +1,10 @@
 use arkhe_afir::AfirSigner;
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle, ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
-    StepMetrics, WindingAccumulatorState, RSI_STEP_DELTA_SCHEMA_VERSION,
+    verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds, ConvergenceBounds,
+    RsiConvergencePolicy, RsiEvidenceBundle, RsiEvidenceError, WindingAccumulatorState,
+    FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
-use arkhe_core::Digest32;
+use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
@@ -34,22 +35,28 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     );
 
     // 2. Direct manual replay through WindingAccumulatorState::wind_step + verify_state_transition
+    let policy = RsiConvergencePolicy::default();
     let mut manual_acc = WindingAccumulatorState::try_new(
         bundle.quasi_periodic_modulus,
         bundle.steps.len().max(1),
-        ConvergenceBounds::default(),
+        policy.accumulator_bounds,
     )
     .expect("valid accumulator state");
+    let mut prev_loss_e6: Option<i64> = None;
     for record in &bundle.steps {
         let canonical_bytes = record
             .payload
             .to_canonical_json_bytes()
             .expect("canonical serialization");
+        let metrics = record
+            .payload
+            .to_step_metrics(prev_loss_e6, bundle.dim, &policy)
+            .expect("fixture payload must satisfy default convergence policy");
         let prev_hash = manual_acc.accumulator_hash;
         assert_eq!(prev_hash.to_hex(), record.previous_accumulator_hash);
 
         let next_hash = manual_acc
-            .wind_step(&canonical_bytes, &StepMetrics::new(0, 0, 0))
+            .wind_step(&canonical_bytes, &metrics)
             .expect("wind_step must succeed");
         assert_eq!(next_hash.to_hex(), record.accumulator_hash);
         assert_eq!(manual_acc.winding_index, record.winding_index);
@@ -60,11 +67,13 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
                     &canonical_bytes,
                     &next_hash,
                     record.winding_index,
+                    &metrics,
                 )
                 .is_ok(),
             "verify_state_transition failed at step {}",
             record.payload.step_index
         );
+        prev_loss_e6 = Some(record.payload.loss_e6);
     }
     assert_eq!(manual_acc, verified_acc);
 }
@@ -134,23 +143,147 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
 
     // 7. Direct WindingAccumulatorState::verify_state_transition rejects tampered delta bytes
     let bundle = load_fixture();
+    let policy = RsiConvergencePolicy::default();
     let mut acc = WindingAccumulatorState::try_new(
         bundle.quasi_periodic_modulus,
         bundle.steps.len().max(1),
-        ConvergenceBounds::default(),
+        policy.accumulator_bounds,
     )
     .expect("valid accumulator state");
     let step0 = &bundle.steps[0];
     let delta0 = step0.payload.to_canonical_json_bytes().unwrap();
+    let metrics0 = step0
+        .payload
+        .to_step_metrics(None, bundle.dim, &policy)
+        .expect("step 1 metrics valid");
     let h0 = acc.accumulator_hash;
     let h1 = acc
-        .wind_step(&delta0, &StepMetrics::new(0, 0, 0))
+        .wind_step(&delta0, &metrics0)
         .expect("wind_step must succeed");
     let mut corrupted_delta = delta0.clone();
     corrupted_delta[0] ^= 0x01;
     assert!(acc
-        .verify_state_transition(&h0, &corrupted_delta, &h1, step0.winding_index)
+        .verify_state_transition(&h0, &corrupted_delta, &h1, step0.winding_index, &metrics0)
         .is_err());
+}
+
+/// Recomputes all cryptographic hashes (metric_delta_hash, delta_digest, accumulator chain,
+/// and kind:39000 telemetry bindings) after mutating payload metrics, producing a syntactically
+/// and cryptographically valid v1 bundle for adversarial convergence testing.
+fn rehash_bundle(bundle: &mut RsiEvidenceBundle) {
+    let mut prev_hash = Digest32::ZERO;
+    let mut winding_index: u64 = 0;
+    let mut concat_digests = Vec::with_capacity(bundle.steps.len() * 32);
+
+    for record in &mut bundle.steps {
+        record.payload.metric_delta_hash = record
+            .payload
+            .compute_metric_delta_hash()
+            .expect("metric hash")
+            .to_hex();
+        let canonical = record
+            .payload
+            .to_canonical_json_bytes()
+            .expect("canonical json");
+        let delta_digest = hash_blake3(&canonical);
+        record.delta_digest = delta_digest.to_hex();
+        concat_digests.extend_from_slice(delta_digest.as_bytes());
+
+        winding_index =
+            ((winding_index as u128 + 1) % (bundle.quasi_periodic_modulus as u128)) as u64;
+        record.previous_accumulator_hash = prev_hash.to_hex();
+        record.winding_index = winding_index;
+
+        let mut data = Vec::with_capacity(32 + 8 + canonical.len());
+        data.extend_from_slice(prev_hash.as_bytes());
+        data.extend_from_slice(&winding_index.to_be_bytes());
+        data.extend_from_slice(&canonical);
+        let next_hash = hash_blake3(&data);
+        record.accumulator_hash = next_hash.to_hex();
+        prev_hash = next_hash;
+    }
+
+    bundle.final_accumulator_hash = prev_hash.to_hex();
+    bundle.nostr_event.content.accumulator_hash = Some(prev_hash.to_hex());
+    bundle.nostr_event.content.delta_bundle_digest = Some(hash_blake3(&concat_digests).to_hex());
+}
+
+/// Adversarial convergence tests: syntactically and cryptographically valid v1 bundles with
+/// diverging or unphysical metrics must be rejected with `RsiEvidenceError::ConvergenceViolation`.
+#[test]
+fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
+    // 1. Negative entropy (-999.0)
+    let mut neg_entropy = load_fixture();
+    neg_entropy.steps[0].payload.entropy_e6 = -999 * FIXED_POINT_SCALE as i64;
+    rehash_bundle(&mut neg_entropy);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&neg_entropy),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
+
+    // 2. Exploding loss delta on step 2 (loss = 999999.0)
+    let mut exploding_loss = load_fixture();
+    exploding_loss.steps[1].payload.loss_e6 = 999_999 * FIXED_POINT_SCALE as i64;
+    rehash_bundle(&mut exploding_loss);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&exploding_loss),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 2, .. })
+    ));
+
+    // 3. Excessive gradient norm (1e9) and negative gradient norm
+    let mut huge_grad = load_fixture();
+    huge_grad.steps[0].payload.grad_norm_e6 = 1_000_000_000 * FIXED_POINT_SCALE as i64;
+    rehash_bundle(&mut huge_grad);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&huge_grad),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
+
+    let mut neg_grad = load_fixture();
+    neg_grad.steps[0].payload.grad_norm_e6 = -1;
+    rehash_bundle(&mut neg_grad);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&neg_grad),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
+
+    // 4. Unphysical effective_rank (-50.0), purity (> 1.0), and visibility (< 0.0)
+    let mut bad_rank = load_fixture();
+    bad_rank.steps[0].payload.effective_rank_e6 = -50 * FIXED_POINT_SCALE as i64;
+    rehash_bundle(&mut bad_rank);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&bad_rank),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
+
+    let mut bad_purity = load_fixture();
+    bad_purity.steps[0].payload.purity_e6 = FIXED_POINT_SCALE as i64 + 1;
+    rehash_bundle(&mut bad_purity);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&bad_purity),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
+
+    let mut bad_visibility = load_fixture();
+    bad_visibility.steps[0].payload.visibility_e6 = -1;
+    rehash_bundle(&mut bad_visibility);
+    assert!(matches!(
+        verify_rsi_evidence_bundle(&bad_visibility),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
+
+    // 5. Policy injection: tightening max_grad_norm_fp below fixture's step-1 gradient (~3028.51)
+    // rejects the otherwise valid fixture at step 1.
+    let valid_bundle = load_fixture();
+    let tight_grad_policy = RsiConvergencePolicy::try_new(
+        ConvergenceBounds::default(),
+        1_000 * FIXED_POINT_SCALE, // 1000.0 < 3028.51
+    )
+    .expect("valid policy");
+    assert!(matches!(
+        verify_rsi_evidence_bundle_with_bounds(&valid_bundle, &tight_grad_policy),
+        Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+    ));
 }
 
 /// Invariant I-T05 + L4 Winding Accumulator:

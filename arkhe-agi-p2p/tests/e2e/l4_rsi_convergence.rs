@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
     use arkhe_ann_spec::{
-        verify_rsi_evidence_bundle, ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
-        StepMetrics, WindingAccumulatorState,
+        verify_rsi_evidence_bundle, RsiConvergencePolicy, RsiEvidenceBundle, RsiEvidenceError,
+        WindingAccumulatorState,
     };
 
     const RSI_STEP_DELTA_FIXTURE: &str = include_str!("../fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -15,21 +15,28 @@ mod tests {
         let verified = verify_rsi_evidence_bundle(&bundle)
             .expect("canonical RSI step-delta fixture must verify cleanly");
 
+        let policy = RsiConvergencePolicy::default();
         let mut acc = WindingAccumulatorState::try_new(
             bundle.quasi_periodic_modulus,
             bundle.steps.len().max(1),
-            ConvergenceBounds::default(),
+            policy.accumulator_bounds,
         )
         .expect("valid accumulator state");
+        let mut prev_loss_e6: Option<i64> = None;
         for rec in &bundle.steps {
             let delta = rec.payload.to_canonical_json_bytes().unwrap();
+            let metrics = rec
+                .payload
+                .to_step_metrics(prev_loss_e6, bundle.dim, &policy)
+                .expect("fixture metrics must satisfy default convergence policy");
             let prev = acc.accumulator_hash;
             let next = acc
-                .wind_step(&delta, &StepMetrics::new(0, 0, 0))
+                .wind_step(&delta, &metrics)
                 .expect("wind_step must succeed");
             assert!(acc
-                .verify_state_transition(&prev, &delta, &next, rec.winding_index)
+                .verify_state_transition(&prev, &delta, &next, rec.winding_index, &metrics)
                 .is_ok());
+            prev_loss_e6 = Some(rec.payload.loss_e6);
         }
 
         assert_eq!(acc.accumulator_hash, verified.accumulator_hash);
