@@ -47,17 +47,16 @@ impl FeatureFlagPolicyChecker {
         for (flag_name, enabled) in &config.features {
             let lower = flag_name.to_lowercase();
             for &forbidden in FORBIDDEN_SECURITY_GATES {
-                if lower.contains(forbidden) {
-                    if !enabled
+                if lower.contains(forbidden)
+                    && (!enabled
                         || lower.contains("disable")
                         || lower.contains("bypass")
-                        || lower.contains("skip")
-                    {
-                        return Err(FlagPolicyError::SecurityGateWeakened {
-                            flag: flag_name.clone(),
-                            gate: forbidden.to_string(),
-                        });
-                    }
+                        || lower.contains("skip"))
+                {
+                    return Err(FlagPolicyError::SecurityGateWeakened {
+                        flag: flag_name.clone(),
+                        gate: forbidden.to_string(),
+                    });
                 }
             }
         }

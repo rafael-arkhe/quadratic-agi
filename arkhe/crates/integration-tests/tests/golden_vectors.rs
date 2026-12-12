@@ -473,6 +473,11 @@ fn run_golden_vectors_native_and_wasm() {
                 let expected_dirs =
                     json_str_array(&v.expected_output["inclusion_proof_directions"]);
 
+                let mut tampered_leaf =
+                    decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
+                tampered_leaf[0] ^= 0x01;
+                let tampered_leaf_hex = hex::encode(tampered_leaf);
+
                 for (name, verifier) in verifiers {
                     let (actual_root, actual_hashes, actual_dirs) =
                         verifier.mmr_root(&leaves, index);

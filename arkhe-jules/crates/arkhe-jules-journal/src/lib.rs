@@ -23,7 +23,11 @@ pub enum JournalError {
     #[error(
         "invalid journal state transition for {operation_id}: cannot transition from {from:?} to {to:?}"
     )]
-    InvalidTransition { operation_id: ContentHash, from: Status, to: Status },
+    InvalidTransition {
+        operation_id: ContentHash,
+        from: Status,
+        to: Status,
+    },
 }
 
 impl From<serde_json::Error> for JournalError {
@@ -106,13 +110,19 @@ fn admit_in_map(
         }
         Some(e) => {
             let result = match e.status {
-                Status::Pending => AdmissionResult::InFlight { operation_id, parameters_digest },
+                Status::Pending => AdmissionResult::InFlight {
+                    operation_id,
+                    parameters_digest,
+                },
                 Status::Completed => AdmissionResult::AlreadyCompleted {
                     operation_id,
                     parameters_digest,
                     response: e.response.clone().unwrap_or_default(),
                 },
-                Status::Failed => AdmissionResult::PriorFailure { operation_id, parameters_digest },
+                Status::Failed => AdmissionResult::PriorFailure {
+                    operation_id,
+                    parameters_digest,
+                },
                 Status::ManualReconciliationRequired => {
                     AdmissionResult::ManualReconciliationRequired {
                         operation_id,
@@ -131,7 +141,9 @@ fn transition_in_map(
     target: Status,
     response: Option<Vec<u8>>,
 ) -> Result<(), JournalError> {
-    let entry = map.get_mut(&operation_id).ok_or(JournalError::OperationNotFound { operation_id })?;
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
     if entry.conflicted || entry.status != Status::Pending {
         return Err(JournalError::InvalidTransition {
             operation_id,
@@ -164,7 +176,9 @@ pub struct InMemoryJournal {
 
 impl InMemoryJournal {
     pub fn new() -> Self {
-        Self { inner: Mutex::new(HashMap::new()) }
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn admit_operation(
@@ -177,7 +191,10 @@ impl InMemoryJournal {
         Ok(result)
     }
 
-    pub fn get_entry(&self, operation_id: &ContentHash) -> Result<Option<JournalEntry>, JournalError> {
+    pub fn get_entry(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<JournalEntry>, JournalError> {
         let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         Ok(get_entry_in_map(&g, operation_id))
     }
@@ -187,7 +204,10 @@ impl InMemoryJournal {
         Ok(g.get(operation_id).map(|e| e.status))
     }
 
-    pub fn get_response(&self, operation_id: &ContentHash) -> Result<Option<Vec<u8>>, JournalError> {
+    pub fn get_response(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
         let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         Ok(g.get(operation_id).and_then(|e| e.response.clone()))
     }
@@ -211,7 +231,12 @@ impl InMemoryJournal {
         operation_id: ContentHash,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        transition_in_map(&mut g, operation_id, Status::ManualReconciliationRequired, None)
+        transition_in_map(
+            &mut g,
+            operation_id,
+            Status::ManualReconciliationRequired,
+            None,
+        )
     }
 }
 
@@ -253,7 +278,10 @@ impl FileJournal {
             Err(err) => return Err(JournalError::Io(err)),
         };
 
-        Ok(Self { path, inner: Mutex::new(entries) })
+        Ok(Self {
+            path,
+            inner: Mutex::new(entries),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -282,8 +310,10 @@ impl FileJournal {
         let tmp_path = dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
         let write_result = (|| -> Result<(), JournalError> {
-            let mut file =
-                OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
@@ -325,7 +355,10 @@ impl FileJournal {
         Ok(result)
     }
 
-    pub fn get_entry(&self, operation_id: &ContentHash) -> Result<Option<JournalEntry>, JournalError> {
+    pub fn get_entry(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<JournalEntry>, JournalError> {
         let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         Ok(get_entry_in_map(&g, operation_id))
     }
@@ -335,7 +368,10 @@ impl FileJournal {
         Ok(g.get(operation_id).map(|e| e.status))
     }
 
-    pub fn get_response(&self, operation_id: &ContentHash) -> Result<Option<Vec<u8>>, JournalError> {
+    pub fn get_response(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
         let g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         Ok(g.get(operation_id).and_then(|e| e.response.clone()))
     }
@@ -399,16 +435,27 @@ mod tests {
 
         // New -> InFlight
         let op_inflight = ContentHash::hash(b"op-inflight");
-        assert_eq!(journal.admit_operation(op_inflight, params).unwrap(), AdmissionResult::New);
         assert_eq!(
             journal.admit_operation(op_inflight, params).unwrap(),
-            AdmissionResult::InFlight { operation_id: op_inflight, parameters_digest: params }
+            AdmissionResult::New
+        );
+        assert_eq!(
+            journal.admit_operation(op_inflight, params).unwrap(),
+            AdmissionResult::InFlight {
+                operation_id: op_inflight,
+                parameters_digest: params
+            }
         );
 
         // Completed -> AlreadyCompleted with cached response
         let op_done = ContentHash::hash(b"op-done");
-        assert_eq!(journal.admit_operation(op_done, params).unwrap(), AdmissionResult::New);
-        journal.mark_completed(op_done, b"{\"ok\":true}".to_vec()).unwrap();
+        assert_eq!(
+            journal.admit_operation(op_done, params).unwrap(),
+            AdmissionResult::New
+        );
+        journal
+            .mark_completed(op_done, b"{\"ok\":true}".to_vec())
+            .unwrap();
         assert_eq!(
             journal.admit_operation(op_done, params).unwrap(),
             AdmissionResult::AlreadyCompleted {
@@ -420,16 +467,25 @@ mod tests {
 
         // Failed -> PriorFailure
         let op_failed = ContentHash::hash(b"op-failed");
-        assert_eq!(journal.admit_operation(op_failed, params).unwrap(), AdmissionResult::New);
+        assert_eq!(
+            journal.admit_operation(op_failed, params).unwrap(),
+            AdmissionResult::New
+        );
         journal.mark_failed(op_failed).unwrap();
         assert_eq!(
             journal.admit_operation(op_failed, params).unwrap(),
-            AdmissionResult::PriorFailure { operation_id: op_failed, parameters_digest: params }
+            AdmissionResult::PriorFailure {
+                operation_id: op_failed,
+                parameters_digest: params
+            }
         );
 
         // ManualReconciliationRequired -> ManualReconciliationRequired
         let op_manual = ContentHash::hash(b"op-manual");
-        assert_eq!(journal.admit_operation(op_manual, params).unwrap(), AdmissionResult::New);
+        assert_eq!(
+            journal.admit_operation(op_manual, params).unwrap(),
+            AdmissionResult::New
+        );
         journal.mark_manual_reconciliation(op_manual).unwrap();
         assert_eq!(
             journal.admit_operation(op_manual, params).unwrap(),
@@ -441,14 +497,21 @@ mod tests {
 
         // Different parameters -> Conflict (and sticky on subsequent calls even with original params)
         let op_conflict = ContentHash::hash(b"op-conflict");
-        assert_eq!(journal.admit_operation(op_conflict, params).unwrap(), AdmissionResult::New);
+        assert_eq!(
+            journal.admit_operation(op_conflict, params).unwrap(),
+            AdmissionResult::New
+        );
         assert_eq!(
             journal.admit_operation(op_conflict, other_params).unwrap(),
-            AdmissionResult::Conflict { operation_id: op_conflict }
+            AdmissionResult::Conflict {
+                operation_id: op_conflict
+            }
         );
         assert_eq!(
             journal.admit_operation(op_conflict, params).unwrap(),
-            AdmissionResult::Conflict { operation_id: op_conflict }
+            AdmissionResult::Conflict {
+                operation_id: op_conflict
+            }
         );
     }
 
@@ -529,7 +592,9 @@ mod tests {
         // Conflicted entry cannot transition even if status is Pending
         let op_conf = ContentHash::hash(b"conf");
         journal.admit_operation(op_conf, params).unwrap();
-        journal.admit_operation(op_conf, ContentHash::hash(b"other")).unwrap();
+        journal
+            .admit_operation(op_conf, ContentHash::hash(b"other"))
+            .unwrap();
         assert!(matches!(
             journal.mark_completed(op_conf, b"ok".to_vec()),
             Err(JournalError::InvalidTransition { .. })
@@ -548,15 +613,30 @@ mod tests {
 
         let op = ContentHash::hash(b"op");
         let params = ContentHash::hash(b"params");
-        assert!(matches!(journal.admit_operation(op, params), Err(JournalError::LockPoisoned)));
-        assert!(matches!(journal.get_entry(&op), Err(JournalError::LockPoisoned)));
-        assert!(matches!(journal.get_status(&op), Err(JournalError::LockPoisoned)));
-        assert!(matches!(journal.get_response(&op), Err(JournalError::LockPoisoned)));
+        assert!(matches!(
+            journal.admit_operation(op, params),
+            Err(JournalError::LockPoisoned)
+        ));
+        assert!(matches!(
+            journal.get_entry(&op),
+            Err(JournalError::LockPoisoned)
+        ));
+        assert!(matches!(
+            journal.get_status(&op),
+            Err(JournalError::LockPoisoned)
+        ));
+        assert!(matches!(
+            journal.get_response(&op),
+            Err(JournalError::LockPoisoned)
+        ));
         assert!(matches!(
             journal.mark_completed(op, b"resp".to_vec()),
             Err(JournalError::LockPoisoned)
         ));
-        assert!(matches!(journal.mark_failed(op), Err(JournalError::LockPoisoned)));
+        assert!(matches!(
+            journal.mark_failed(op),
+            Err(JournalError::LockPoisoned)
+        ));
         assert!(matches!(
             journal.mark_manual_reconciliation(op),
             Err(JournalError::LockPoisoned)
@@ -577,21 +657,42 @@ mod tests {
 
         {
             let journal = FileJournal::open(&path).unwrap();
-            assert_eq!(journal.admit_operation(op_completed, params).unwrap(), AdmissionResult::New);
-            journal.mark_completed(op_completed, b"cached-payload".to_vec()).unwrap();
+            assert_eq!(
+                journal.admit_operation(op_completed, params).unwrap(),
+                AdmissionResult::New
+            );
+            journal
+                .mark_completed(op_completed, b"cached-payload".to_vec())
+                .unwrap();
 
-            assert_eq!(journal.admit_operation(op_failed, params).unwrap(), AdmissionResult::New);
+            assert_eq!(
+                journal.admit_operation(op_failed, params).unwrap(),
+                AdmissionResult::New
+            );
             journal.mark_failed(op_failed).unwrap();
 
-            assert_eq!(journal.admit_operation(op_manual, params).unwrap(), AdmissionResult::New);
+            assert_eq!(
+                journal.admit_operation(op_manual, params).unwrap(),
+                AdmissionResult::New
+            );
             journal.mark_manual_reconciliation(op_manual).unwrap();
 
-            assert_eq!(journal.admit_operation(op_pending, params).unwrap(), AdmissionResult::New);
-
-            assert_eq!(journal.admit_operation(op_conflict, params).unwrap(), AdmissionResult::New);
             assert_eq!(
-                journal.admit_operation(op_conflict, ContentHash::hash(b"different")).unwrap(),
-                AdmissionResult::Conflict { operation_id: op_conflict }
+                journal.admit_operation(op_pending, params).unwrap(),
+                AdmissionResult::New
+            );
+
+            assert_eq!(
+                journal.admit_operation(op_conflict, params).unwrap(),
+                AdmissionResult::New
+            );
+            assert_eq!(
+                journal
+                    .admit_operation(op_conflict, ContentHash::hash(b"different"))
+                    .unwrap(),
+                AdmissionResult::Conflict {
+                    operation_id: op_conflict
+                }
             );
         }
 
@@ -607,7 +708,10 @@ mod tests {
         );
         assert_eq!(
             reopened.admit_operation(op_failed, params).unwrap(),
-            AdmissionResult::PriorFailure { operation_id: op_failed, parameters_digest: params }
+            AdmissionResult::PriorFailure {
+                operation_id: op_failed,
+                parameters_digest: params
+            }
         );
         assert_eq!(
             reopened.admit_operation(op_manual, params).unwrap(),
@@ -618,13 +722,21 @@ mod tests {
         );
         assert_eq!(
             reopened.admit_operation(op_pending, params).unwrap(),
-            AdmissionResult::InFlight { operation_id: op_pending, parameters_digest: params }
+            AdmissionResult::InFlight {
+                operation_id: op_pending,
+                parameters_digest: params
+            }
         );
         assert_eq!(
             reopened.admit_operation(op_conflict, params).unwrap(),
-            AdmissionResult::Conflict { operation_id: op_conflict }
+            AdmissionResult::Conflict {
+                operation_id: op_conflict
+            }
         );
-        assert_eq!(reopened.get_response(&op_completed).unwrap(), Some(b"cached-payload".to_vec()));
+        assert_eq!(
+            reopened.get_response(&op_completed).unwrap(),
+            Some(b"cached-payload".to_vec())
+        );
 
         let _ = fs::remove_file(&path);
     }
@@ -634,13 +746,19 @@ mod tests {
         let path = unique_temp_path("corrupt");
         fs::write(&path, b"{not valid json").unwrap();
 
-        assert!(matches!(FileJournal::open(&path), Err(JournalError::Serialization(_))));
+        assert!(matches!(
+            FileJournal::open(&path),
+            Err(JournalError::Serialization(_))
+        ));
         // Ensure corrupt file was not overwritten
         assert_eq!(fs::read(&path).unwrap(), b"{not valid json");
 
         // Truncated (empty) file must also fail closed
         fs::write(&path, b"").unwrap();
-        assert!(matches!(FileJournal::open(&path), Err(JournalError::Serialization(_))));
+        assert!(matches!(
+            FileJournal::open(&path),
+            Err(JournalError::Serialization(_))
+        ));
 
         // Invalid hex key must also fail closed
         fs::write(
@@ -648,7 +766,10 @@ mod tests {
             br#"{"not-hex":{"parameters_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"status":"Pending","conflicted":false,"response":null}}"#,
         )
         .unwrap();
-        assert!(matches!(FileJournal::open(&path), Err(JournalError::Serialization(_))));
+        assert!(matches!(
+            FileJournal::open(&path),
+            Err(JournalError::Serialization(_))
+        ));
 
         let _ = fs::remove_file(&path);
     }
@@ -670,7 +791,10 @@ mod tests {
             journal.admit_operation(op, ContentHash::hash(b"p")),
             Err(JournalError::LockPoisoned)
         ));
-        assert!(matches!(journal.get_entry(&op), Err(JournalError::LockPoisoned)));
+        assert!(matches!(
+            journal.get_entry(&op),
+            Err(JournalError::LockPoisoned)
+        ));
         let _ = fs::remove_file(&path);
     }
 }
