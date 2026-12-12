@@ -17,19 +17,55 @@ repos:
         language: system
         pass_filenames: false
       - id: pt-br-locale
-        name: Guarda de regressão de locale pt-BR
+        name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
         language: system
         pass_filenames: false
-      - id: rustfmt-workspaces
-        name: rustfmt (workspaces Rust)
-        entry: bash -c 'for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do (cd "$ws" && cargo fmt --check) || exit 1; done'
+      - id: rustfmt-arkhe
+        name: rustfmt (arkhe)
+        entry: bash -c 'cd arkhe && cargo fmt --check'
         language: system
-        files: '\.rs$'
+        files: '^arkhe/.*\.rs$'
         pass_filenames: false
-      - id: clippy-workspaces
-        name: clippy (workspaces Rust)
-        entry: bash -c 'for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do (cd "$ws" && cargo clippy --workspace -- -D warnings) || exit 1; done'
+      - id: clippy-arkhe
+        name: clippy (arkhe)
+        entry: bash -c 'cd arkhe && cargo clippy --workspace -- -D warnings'
         language: system
-        files: '\.(rs|toml)$'
+        files: '^arkhe/.*\.(rs|toml)$'
+        pass_filenames: false
+      - id: rustfmt-arkhe-agi-p2p
+        name: rustfmt (arkhe-agi-p2p)
+        entry: bash -c 'cd arkhe-agi-p2p && cargo fmt --check'
+        language: system
+        files: '^arkhe-agi-p2p/.*\.rs$'
+        pass_filenames: false
+      - id: clippy-arkhe-agi-p2p
+        name: clippy (arkhe-agi-p2p)
+        entry: bash -c 'cd arkhe-agi-p2p && cargo clippy --workspace -- -D warnings'
+        language: system
+        files: '^arkhe-agi-p2p/.*\.(rs|toml)$'
+        pass_filenames: false
+      - id: rustfmt-arkhe-jules
+        name: rustfmt (arkhe-jules)
+        entry: bash -c 'cd arkhe-jules && cargo fmt --check'
+        language: system
+        files: '^arkhe-jules/.*\.rs$'
+        pass_filenames: false
+      - id: clippy-arkhe-jules
+        name: clippy (arkhe-jules)
+        entry: bash -c 'cd arkhe-jules && cargo clippy --workspace -- -D warnings'
+        language: system
+        files: '^arkhe-jules/.*\.(rs|toml)$'
+        pass_filenames: false
+      - id: rustfmt-arkhe-verify-host
+        name: rustfmt (arkhe-linux/verify/arkhe-verify-host)
+        entry: bash -c 'cd arkhe-linux/verify/arkhe-verify-host && cargo fmt --check'
+        language: system
+        files: '^arkhe-linux/verify/arkhe-verify-host/.*\.rs$'
+        pass_filenames: false
+      - id: clippy-arkhe-verify-host
+        name: clippy (arkhe-linux/verify/arkhe-verify-host)
+        entry: bash -c 'cd arkhe-linux/verify/arkhe-verify-host && cargo clippy --workspace -- -D warnings'
+        language: system
+        files: '^arkhe-linux/verify/arkhe-verify-host/.*\.(rs|toml)$'
         pass_filenames: false

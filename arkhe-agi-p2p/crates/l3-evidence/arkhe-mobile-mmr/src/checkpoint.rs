@@ -1,4 +1,5 @@
 use crate::mmr::LocalMmr;
+use crate::strongbox::HardwareKeyProvider;
 use arkhe_core::Digest32;
 use arkhe_crypto::{DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use ed25519_dalek::SigningKey;
@@ -43,6 +44,47 @@ impl SealedCheckpoint {
             sealed_at,
             distributed_sig,
         }
+    }
+
+    /// Seals an MMR checkpoint using a [`HardwareKeyProvider`] (Android KeyMint / Titan M2 StrongBox)
+    /// without ever exporting private key material out of hardware.
+    pub fn create_and_seal_with_provider(
+        checkpoint_seq: u64,
+        mmr: &LocalMmr,
+        sealed_at: u64,
+        provider: &dyn HardwareKeyProvider,
+    ) -> Result<Self, CheckpointError> {
+        let bagged_peak_hash = mmr.compute_bagged_peak();
+        let payload =
+            Self::signing_payload(checkpoint_seq, mmr.len(), &bagged_peak_hash, sealed_at);
+
+        let strongbox_pqc_pubkey = provider
+            .strongbox_pqc_public_key()
+            .map_err(|e| CheckpointError::Crypto(e.to_string()))?;
+        let strongbox_pqc_sig = provider
+            .sign_strongbox_pqc(&payload)
+            .map_err(|e| CheckpointError::Crypto(e.to_string()))?;
+        let tee_ed25519_pubkey = provider
+            .tee_ed25519_public_key()
+            .map_err(|e| CheckpointError::Crypto(e.to_string()))?;
+        let tee_ed25519_sig = provider
+            .sign_tee_ed25519(&payload)
+            .map_err(|e| CheckpointError::Crypto(e.to_string()))?;
+
+        let distributed_sig = DistributedHybridSignature {
+            strongbox_pqc_sig,
+            strongbox_pqc_pubkey,
+            tee_ed25519_sig: tee_ed25519_sig.to_vec(),
+            tee_ed25519_pubkey: tee_ed25519_pubkey.to_vec(),
+        };
+
+        Ok(Self {
+            checkpoint_seq,
+            total_leaves: mmr.len(),
+            bagged_peak_hash,
+            sealed_at,
+            distributed_sig,
+        })
     }
 
     pub fn signing_payload(

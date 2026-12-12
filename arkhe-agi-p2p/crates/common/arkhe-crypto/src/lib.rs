@@ -6,6 +6,7 @@ pub use ed25519_dalek::{
 };
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
+use k256::schnorr::{Signature as SchnorrSignature, VerifyingKey as SchnorrVerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
@@ -56,6 +57,12 @@ pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 
 /// Byte length of a FIPS 204 ML-DSA-65 signature.
 pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+
+/// Byte length of a BIP-340 x-only secp256k1 public key.
+pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
+
+/// Byte length of a BIP-340 Schnorr signature.
+pub const BIP340_SIGNATURE_LEN: usize = 64;
 
 /// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
 const ML_DSA_CONTEXT: &[u8] = &[];
@@ -222,14 +229,149 @@ impl DistributedHybridSignature {
     }
 }
 
-#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+/// Verifies a BIP-340 Schnorr signature over raw message bytes against a 32-byte x-only
+/// secp256k1 public key (used by Nostr NIP-01 over the 32-byte SHA-256 event ID).
+pub fn verify_bip340_schnorr(
+    xonly_pubkey: &[u8; BIP340_PUBLIC_KEY_LEN],
+    message: &[u8],
+    signature_bytes: &[u8; BIP340_SIGNATURE_LEN],
+) -> Result<(), CryptoError> {
+    let verifying_key = SchnorrVerifyingKey::from_bytes(xonly_pubkey)
+        .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
+    let signature = SchnorrSignature::try_from(signature_bytes.as_slice())
+        .map_err(|e| CryptoError::InvalidSchnorrSignature(e.to_string()))?;
+    verifying_key
+        .verify_raw(message, &signature)
+        .map_err(|e| CryptoError::InvalidSchnorrSignature(e.to_string()))
+}
+
+/// Shared registry of pinned cryptographic trust roots across L1 and L4 crates.
+///
+/// Manages pinned ML-DSA-65 (FIPS 204), Ed25519, and x-only secp256k1 (BIP-340 / NIP-01)
+/// public keys for strictly offline verification.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustRootRegistry {
+    mldsa65_keys: Vec<MlDsa65PublicKey>,
+    ed25519_keys: Vec<[u8; 32]>,
+    secp256k1_xonly_keys: Vec<[u8; BIP340_PUBLIC_KEY_LEN]>,
+}
+
+impl TrustRootRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_mldsa65(&mut self, key: MlDsa65PublicKey) -> Result<(), CryptoError> {
+        let pk_bytes: [u8; ml_dsa_65::PK_LEN] = key
+            .key_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        if !self.mldsa65_keys.contains(&key) {
+            self.mldsa65_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn register_ed25519(&mut self, key: [u8; 32]) -> Result<(), CryptoError> {
+        VerifyingKey::from_bytes(&key).map_err(|e| CryptoError::Ed25519(e.to_string()))?;
+        if !self.ed25519_keys.contains(&key) {
+            self.ed25519_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn register_secp256k1_xonly(
+        &mut self,
+        key: [u8; BIP340_PUBLIC_KEY_LEN],
+    ) -> Result<(), CryptoError> {
+        SchnorrVerifyingKey::from_bytes(&key)
+            .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
+        if !self.secp256k1_xonly_keys.contains(&key) {
+            self.secp256k1_xonly_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn is_mldsa65_trusted(&self, key: &MlDsa65PublicKey) -> bool {
+        self.mldsa65_keys.contains(key)
+    }
+
+    pub fn is_ed25519_trusted(&self, key: &[u8; 32]) -> bool {
+        self.ed25519_keys.contains(key)
+    }
+
+    pub fn is_secp256k1_xonly_trusted(&self, key: &[u8; BIP340_PUBLIC_KEY_LEN]) -> bool {
+        self.secp256k1_xonly_keys.contains(key)
+    }
+
+    pub fn mldsa65_keys(&self) -> &[MlDsa65PublicKey] {
+        &self.mldsa65_keys
+    }
+
+    pub fn ed25519_keys(&self) -> &[[u8; 32]] {
+        &self.ed25519_keys
+    }
+
+    pub fn secp256k1_xonly_keys(&self) -> &[[u8; BIP340_PUBLIC_KEY_LEN]] {
+        &self.secp256k1_xonly_keys
+    }
+
+    /// Verifies an ML-DSA-65 signature offline strictly against a pinned trust root.
+    pub fn verify_mldsa65(
+        &self,
+        public_key: &MlDsa65PublicKey,
+        message: &[u8],
+        signature: &MlDsa65Signature,
+    ) -> Result<(), CryptoError> {
+        if !self.is_mldsa65_trusted(public_key) {
+            return Err(CryptoError::UntrustedKey);
+        }
+        if !public_key.verify(message, signature) {
+            return Err(CryptoError::InvalidPqcSignature);
+        }
+        Ok(())
+    }
+
+    /// Verifies a hybrid ML-DSA-65 + Ed25519 signature strictly against pinned trust roots.
+    pub fn verify_hybrid(
+        &self,
+        message: &[u8],
+        signature: &DistributedHybridSignature,
+    ) -> Result<(), CryptoError> {
+        signature.verify_against(message, &self.mldsa65_keys, &self.ed25519_keys)
+    }
+
+    /// Verifies a BIP-340 Schnorr signature strictly against a pinned x-only secp256k1 key.
+    pub fn verify_bip340_schnorr(
+        &self,
+        xonly_pubkey: &[u8; BIP340_PUBLIC_KEY_LEN],
+        message: &[u8],
+        signature_bytes: &[u8; BIP340_SIGNATURE_LEN],
+    ) -> Result<(), CryptoError> {
+        if !self.is_secp256k1_xonly_trusted(xonly_pubkey) {
+            return Err(CryptoError::UntrustedKey);
+        }
+        verify_bip340_schnorr(xonly_pubkey, message, signature_bytes)
+    }
+}
+
+#[derive(thiserror::Error, Debug)]
 pub enum CryptoError {
     #[error("Assinatura PQC ML-DSA-65 inválida")]
     InvalidPqcSignature,
+    #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
+    InvalidPqcKeyLength,
     #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
     #[error("Erro Ed25519: {0}")]
     Ed25519(String),
+    #[error("Chave pública x-only secp256k1 inválida: {0}")]
+    InvalidSecp256k1Key(String),
+    #[error("Assinatura BIP-340 Schnorr inválida: {0}")]
+    InvalidSchnorrSignature(String),
     #[error("A chave pública incorporada não está presente na raiz confiável")]
     UntrustedKey,
     #[error("Erro de serialização canônica do certificado: {0}")]
@@ -588,6 +730,84 @@ mod tests {
         let attacker_hybrid = DistributedHybridSignature::sign(&other_pqc_key, &other_ed_key, msg);
         assert!(matches!(
             attacker_hybrid.verify(msg, &pqc_key.public, &expected_ed),
+            Err(CryptoError::UntrustedKey)
+        ));
+    }
+
+    #[test]
+    fn test_bip340_schnorr_official_vector_and_registry() {
+        // BIP-340 official test vector 0:
+        // secret key = 0000000000000000000000000000000000000000000000000000000000000003
+        // public key = F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9
+        // message    = 0000000000000000000000000000000000000000000000000000000000000000
+        // signature  = E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA8215
+        //              25F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0
+        let pk_bytes: [u8; 32] =
+            hex::decode("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let msg: [u8; 32] = [0u8; 32];
+        let sig_bytes: [u8; 64] = hex::decode(
+            "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215\
+             25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        assert!(verify_bip340_schnorr(&pk_bytes, &msg, &sig_bytes).is_ok());
+
+        // Tampered message fails
+        let mut bad_msg = msg;
+        bad_msg[0] = 1;
+        assert!(matches!(
+            verify_bip340_schnorr(&pk_bytes, &bad_msg, &sig_bytes),
+            Err(CryptoError::InvalidSchnorrSignature(_))
+        ));
+
+        // Registry enforces pinned key
+        let mut registry = TrustRootRegistry::new();
+        assert!(matches!(
+            registry.verify_bip340_schnorr(&pk_bytes, &msg, &sig_bytes),
+            Err(CryptoError::UntrustedKey)
+        ));
+        registry.register_secp256k1_xonly(pk_bytes).unwrap();
+        assert!(registry
+            .verify_bip340_schnorr(&pk_bytes, &msg, &sig_bytes)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_trust_root_registry_mldsa65_and_hybrid() {
+        let pqc_key = MlDsa65KeyPair::generate();
+        let untrusted_pqc = MlDsa65KeyPair::generate();
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let msg = b"shared-l1-l4-trust-root-payload";
+
+        let pqc_sig = pqc_key.sign(msg);
+        let hybrid_sig = DistributedHybridSignature::sign(&pqc_key, &ed_key, msg);
+
+        let mut registry = TrustRootRegistry::new();
+        assert!(matches!(
+            registry.verify_mldsa65(&pqc_key.public, msg, &pqc_sig),
+            Err(CryptoError::UntrustedKey)
+        ));
+
+        registry.register_mldsa65(pqc_key.public.clone()).unwrap();
+        registry
+            .register_ed25519(ed_key.verifying_key().to_bytes())
+            .unwrap();
+
+        assert!(registry
+            .verify_mldsa65(&pqc_key.public, msg, &pqc_sig)
+            .is_ok());
+        assert!(registry.verify_hybrid(msg, &hybrid_sig).is_ok());
+
+        let untrusted_sig = untrusted_pqc.sign(msg);
+        assert!(matches!(
+            registry.verify_mldsa65(&untrusted_pqc.public, msg, &untrusted_sig),
             Err(CryptoError::UntrustedKey)
         ));
     }
