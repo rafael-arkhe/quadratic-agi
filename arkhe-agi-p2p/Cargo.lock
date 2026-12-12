@@ -35,6 +35,10 @@ name = "arkhe-ann-spec"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-crypto",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -171,7 +175,9 @@ dependencies = [
 name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
+ "arkhe-ann-spec",
  "arkhe-core",
+ "arkhe-crypto",
  "ed25519-dalek",
  "rand 0.8.8",
  "serde",
@@ -1446,8 +1452,12 @@ dependencies = [
 name = "hyperspace-node-service"
 version = "0.1.0"
 dependencies = [
+ "arkhe-ann-spec",
  "arkhe-core",
+ "arkhe-crypto",
  "arkhe-hyperspace-sdk",
+ "arkhe-openclaw",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -1811,8 +1821,12 @@ dependencies = [
 name = "omninode-service"
 version = "0.1.0"
 dependencies = [
+ "arkhe-ann-spec",
  "arkhe-core",
+ "arkhe-crypto",
  "arkhe-omninode-client",
+ "arkhe-openclaw",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

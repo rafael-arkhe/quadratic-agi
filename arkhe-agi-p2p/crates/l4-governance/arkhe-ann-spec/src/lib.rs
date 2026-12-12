@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 
 pub mod rsi_evidence;
 pub use rsi_evidence::{
-    verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, RSI_STEP_DELTA_SCHEMA_VERSION,
+    compute_envelope_digest, compute_nostr_state_digest, verify_rsi_evidence_bundle,
+    verify_rsi_evidence_bundle_with_bounds, verify_signed_rsi_evidence_envelope,
+    Ed25519Attestation, RsiEnvelopeAttestation, RsiEvidenceBundle, RsiEvidenceError, RsiTrustRoots,
+    SignedRsiEvidenceEnvelope, RSI_EVIDENCE_ENVELOPE_DOMAIN, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 
 /// Fixed-point scaling factor (10^6, micro-units) used for deterministic

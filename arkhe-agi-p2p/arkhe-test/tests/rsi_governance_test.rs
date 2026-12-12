@@ -208,3 +208,39 @@ fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     let forbidden = RollbackSimulator::execute_rollback("3.1.0", rolled_back, true);
     assert_eq!(forbidden, Err(RollbackError::EvidenceMutationForbidden));
 }
+
+#[test]
+fn test_python_signed_envelope_and_hybrid_envelope_parity() {
+    use arkhe_ann_spec::{
+        verify_signed_rsi_evidence_envelope, RsiTrustRoots, SignedRsiEvidenceEnvelope,
+    };
+    use ed25519_dalek::SigningKey;
+
+    const PYTHON_ENVELOPE_FIXTURE: &str =
+        include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp_envelope.json");
+
+    let py_envelope: SignedRsiEvidenceEnvelope =
+        serde_json::from_str(PYTHON_ENVELOPE_FIXTURE).expect("parse Python envelope");
+    let ed_key = SigningKey::from_bytes(&[7u8; 32]);
+    let ed_roots = RsiTrustRoots::ed25519_only(vec![ed_key.verifying_key().to_bytes()]);
+
+    let verified_acc =
+        verify_signed_rsi_evidence_envelope(&py_envelope, &ed_roots, ConvergenceBounds::default())
+            .expect("Python Ed25519 envelope must verify in Rust");
+    assert_eq!(
+        verified_acc.accumulator_hash.to_hex(),
+        py_envelope.bundle.final_accumulator_hash
+    );
+
+    // Hybrid ML-DSA-65 + Ed25519 envelope over the same bundle
+    let pqc_key = MlDsa65KeyPair::generate();
+    let hybrid_env =
+        SignedRsiEvidenceEnvelope::sign_hybrid(py_envelope.bundle, &pqc_key, &ed_key).unwrap();
+    let hybrid_roots = RsiTrustRoots::hybrid(
+        vec![pqc_key.public.clone()],
+        vec![ed_key.verifying_key().to_bytes()],
+    );
+    assert!(hybrid_env
+        .verify_against(&hybrid_roots, ConvergenceBounds::default())
+        .is_ok());
+}

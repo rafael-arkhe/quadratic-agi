@@ -5,8 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-ann-spec.workspace = true
 arkhe-core.workspace = true
+arkhe-crypto.workspace = true
 arkhe-hyperspace-sdk.workspace = true
+arkhe-openclaw.workspace = true
+ed25519-dalek.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
