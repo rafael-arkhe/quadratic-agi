@@ -106,6 +106,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
 
+      - name: Verify no tracked WASM binaries
+        run: |
+          tracked="$(git ls-files packages/mcp-server/wasm/)"
+          if [ -n "$tracked" ]; then
+            echo "Erro: artefatos WASM não devem ser versionados no Git:" >&2
+            echo "$tracked" >&2
+            exit 1
+          fi
+
       - name: Build @arkhe/mcp-server
         run: pnpm --filter @arkhe/mcp-server build
 

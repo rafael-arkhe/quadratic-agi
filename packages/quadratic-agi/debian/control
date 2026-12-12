@@ -1,0 +1,14 @@
+Source: quadratic-agi
+Section: python
+Priority: optional
+Maintainer: ArkheOS Maintainers <maintainers@arkhe.os>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: python3-quadratic-agi
+Architecture: all
+Depends: ${misc:Depends}, python3
+Description: Auditoria quadrática e ambiente de treino para raciocínio algébrico
+ Biblioteca Python e ferramenta de linha de comando quadratic-agi para auditoria
+ de funções quadráticas e ambiente de raciocínio algébrico no ArkheOS.

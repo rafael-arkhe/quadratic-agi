@@ -1,6 +1,6 @@
 use crate::evidence::{
     approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
-    KeyVerificationError, TrustedKeyRegistry,
+    KeyVerificationError, SignerRole, TrustedKeyRegistry,
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
 use arkhe_jules_core::{ContentHash, WorkIntent, WorkerExecutionRecord};
@@ -393,6 +393,8 @@ pub enum ContainmentRejection {
     JournalParametersMismatch,
     #[error("journal entry is already in flight")]
     JournalInFlight,
+    #[error("journal entry is not in flight for post-execution verification")]
+    JournalNotInFlight,
     #[error("journal entry is awaiting review")]
     JournalAwaitingReview,
     #[error("journal entry is already completed")]
@@ -415,6 +417,12 @@ pub enum ContainmentRejection {
     MissingSignature,
     #[error("untrusted signer '{key_id}' not in key registry")]
     UntrustedSigner { key_id: String },
+    #[error("signer '{key_id}' has unauthorized role {actual:?}, expected {expected:?}")]
+    UnauthorizedRole {
+        key_id: String,
+        expected: SignerRole,
+        actual: SignerRole,
+    },
     #[error("invalid Ed25519 signature from signer '{key_id}'")]
     InvalidSignature { key_id: String },
     #[error("verification evidence reports verified=false")]
@@ -454,6 +462,15 @@ impl From<KeyVerificationError> for ContainmentRejection {
             KeyVerificationError::UntrustedSigner { key_id } => {
                 ContainmentRejection::UntrustedSigner { key_id }
             }
+            KeyVerificationError::UnauthorizedRole {
+                key_id,
+                expected,
+                actual,
+            } => ContainmentRejection::UnauthorizedRole {
+                key_id,
+                expected,
+                actual,
+            },
             KeyVerificationError::InvalidSignature { key_id } => {
                 ContainmentRejection::InvalidSignature { key_id }
             }
@@ -501,7 +518,7 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        if let Err(rejection) = self.verify_journal(intent) {
+        if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
             return GateDecision::Reject(rejection);
         }
 
@@ -597,7 +614,11 @@ impl ContainmentGate {
         }
     }
 
-    fn verify_journal(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection> {
+    fn verify_journal(
+        &self,
+        intent: &WorkIntent,
+        phase: GatePhase,
+    ) -> Result<(), ContainmentRejection> {
         let op_id = intent.operation_id();
         match self.journal.lookup(&op_id) {
             JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
@@ -608,20 +629,30 @@ impl ContainmentGate {
                 parameters_digest,
                 status,
             } => {
-                match status {
-                    JournalStatus::New => {}
-                    JournalStatus::Pending => return Err(ContainmentRejection::JournalInFlight),
-                    JournalStatus::AwaitingReview => {
+                match (phase, status) {
+                    (GatePhase::PreDispatch, JournalStatus::New) => {}
+                    (GatePhase::PreDispatch, JournalStatus::Pending) => {
+                        return Err(ContainmentRejection::JournalInFlight)
+                    }
+                    (GatePhase::PostExecution, JournalStatus::Pending) => {}
+                    (GatePhase::PostExecution, JournalStatus::New) => {
+                        return Err(ContainmentRejection::JournalNotInFlight)
+                    }
+                    (_, JournalStatus::AwaitingReview) => {
                         return Err(ContainmentRejection::JournalAwaitingReview)
                     }
-                    JournalStatus::Completed => {
+                    (_, JournalStatus::Completed) => {
                         return Err(ContainmentRejection::JournalAlreadyCompleted)
                     }
-                    JournalStatus::Failed => return Err(ContainmentRejection::JournalPriorFailure),
-                    JournalStatus::ManualReconciliationRequired => {
+                    (_, JournalStatus::Failed) => {
+                        return Err(ContainmentRejection::JournalPriorFailure)
+                    }
+                    (_, JournalStatus::ManualReconciliationRequired) => {
                         return Err(ContainmentRejection::JournalManualReconciliationRequired)
                     }
-                    JournalStatus::Conflict => return Err(ContainmentRejection::JournalConflict),
+                    (_, JournalStatus::Conflict) => {
+                        return Err(ContainmentRejection::JournalConflict)
+                    }
                 }
                 if operation_id != op_id {
                     return Err(ContainmentRejection::JournalOperationIdMismatch);
@@ -731,6 +762,7 @@ impl ContainmentGate {
                         .ok_or(ContainmentRejection::MissingSignature)?;
                     self.keys.verify_strict(
                         &stored.module_id,
+                        SignerRole::Worker,
                         stored.record_hash.as_bytes(),
                         sig_bytes,
                     )?;
@@ -812,8 +844,12 @@ impl ContainmentGate {
 
                     let payload =
                         verification_signing_payload(&record_hash, &operation_id, verified);
-                    self.keys
-                        .verify_strict(&signer_key_id, payload.as_bytes(), &signature)?;
+                    self.keys.verify_strict(
+                        &signer_key_id,
+                        SignerRole::Verifier,
+                        payload.as_bytes(),
+                        &signature,
+                    )?;
 
                     evidence_refs.push(req_hash);
                 }
@@ -855,8 +891,12 @@ impl ContainmentGate {
                     let payload = approval_signing_payload(&record_hash, &operation_id);
                     let mut verified_signers = HashSet::new();
                     for att in &approvals {
-                        self.keys
-                            .verify_strict(&att.key_id, payload.as_bytes(), &att.signature)?;
+                        self.keys.verify_strict(
+                            &att.key_id,
+                            SignerRole::Approver,
+                            payload.as_bytes(),
+                            &att.signature,
+                        )?;
                         verified_signers.insert(att.key_id.as_str());
                     }
 

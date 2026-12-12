@@ -1,6 +1,9 @@
 import * as path from "path";
 
-interface WasmMmrVerifier {
+export interface WasmMmrVerifier {
+  compute_mmr_root_json(leavesHexJson: string): string;
+  mmr_root_and_proof_json(leavesHexJson: string, targetIndex: number): string;
+  mmr_consistency_proof_json(leavesHexJson: string, oldSize: number): string;
   verify_inclusion_proof_json(
     leafHex: string,
     proofJson: string,
@@ -67,6 +70,21 @@ function normalizeDigest32Hex(value: unknown): string | null {
   return null;
 }
 
+function normalizeDigest32Array(value: unknown): string[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const normalized: string[] = [];
+  for (const item of value) {
+    const hex = normalizeDigest32Hex(item);
+    if (!hex) {
+      return null;
+    }
+    normalized.push(hex);
+  }
+  return normalized;
+}
+
 export async function verifyMmrTool(
   bundleJson: string
 ): Promise<{ valid: boolean; baggedPeak?: string }> {
@@ -86,7 +104,7 @@ export async function verifyMmrTool(
     const proof = parsed.mmr_proof as Record<string, unknown>;
     const checkpoint = parsed.sealed_checkpoint as Record<string, unknown>;
 
-    // Require explicit AKG-MMR-v2 profile versioning so legacy AKG-MMR-v1 or unversioned proofs are rejected cleanly.
+    // Exige perfil explícito AKG-MMR-v2 para rejeitar provas AKG-MMR-v1 ou sem versão.
     if (proof.profile !== PROFILE_ID) {
       return { valid: false };
     }
@@ -103,7 +121,7 @@ export async function verifyMmrTool(
       return { valid: false };
     }
 
-    // If the proof carries bagged_peak_hash, it must match the sealed checkpoint root.
+    // Se a prova carregar bagged_peak_hash, deve coincidir com a raiz do checkpoint selado.
     if (proof.bagged_peak_hash !== undefined) {
       const proofRootHex = normalizeDigest32Hex(proof.bagged_peak_hash);
       if (!proofRootHex || proofRootHex !== expectedRootHex) {
@@ -111,7 +129,7 @@ export async function verifyMmrTool(
       }
     }
 
-    // If the checkpoint carries total_leaves, it must match the proof's total_leaves.
+    // Se o checkpoint carregar total_leaves, deve coincidir com total_leaves da prova.
     if (
       checkpoint.total_leaves !== undefined &&
       checkpoint.total_leaves !== proof.total_leaves
@@ -128,7 +146,7 @@ export async function verifyMmrTool(
       return { valid: false };
     }
 
-    // If both bundle-level leaf and proof.leaf are provided, they must agree.
+    // Se o bundle e proof.leaf forem informados, ambos devem concordar.
     if (proof.leaf !== undefined) {
       const proofLeafHex = normalizeDigest32Hex(proof.leaf);
       if (!proofLeafHex || proofLeafHex !== leafHex) {
@@ -162,125 +180,182 @@ export async function verifyMmrConsistencyTool(
       return { valid: false };
     }
 
-    const rootObj = parsed as Record<string, unknown>;
-    let proof: Record<string, unknown>;
-    if (rootObj.consistency_proof !== undefined) {
+    const raw = parsed as Record<string, unknown>;
+    let proofSource: Record<string, unknown>;
+    if (raw.consistency_proof !== undefined) {
       if (
-        !rootObj.consistency_proof ||
-        typeof rootObj.consistency_proof !== "object" ||
-        Array.isArray(rootObj.consistency_proof)
+        !raw.consistency_proof ||
+        typeof raw.consistency_proof !== "object" ||
+        Array.isArray(raw.consistency_proof)
       ) {
         return { valid: false };
       }
-      proof = rootObj.consistency_proof as Record<string, unknown>;
+      proofSource = raw.consistency_proof as Record<string, unknown>;
+    } else if (raw.mmr_consistency_proof !== undefined) {
+      if (
+        !raw.mmr_consistency_proof ||
+        typeof raw.mmr_consistency_proof !== "object" ||
+        Array.isArray(raw.mmr_consistency_proof)
+      ) {
+        return { valid: false };
+      }
+      proofSource = raw.mmr_consistency_proof as Record<string, unknown>;
     } else {
-      proof = rootObj;
-    }
-
-    // Require explicit AKG-MMR-v2 profile versioning so legacy AKG-MMR-v1 or unversioned proofs are rejected cleanly.
-    if (proof.profile !== PROFILE_ID) {
-      return { valid: false };
+      proofSource = raw;
     }
 
     let oldCheckpoint: Record<string, unknown> | null = null;
-    if (rootObj.old_checkpoint !== undefined) {
+    if (raw.old_checkpoint !== undefined) {
       if (
-        !rootObj.old_checkpoint ||
-        typeof rootObj.old_checkpoint !== "object" ||
-        Array.isArray(rootObj.old_checkpoint)
+        !raw.old_checkpoint ||
+        typeof raw.old_checkpoint !== "object" ||
+        Array.isArray(raw.old_checkpoint)
       ) {
         return { valid: false };
       }
-      oldCheckpoint = rootObj.old_checkpoint as Record<string, unknown>;
-      if (
-        oldCheckpoint.profile !== undefined &&
-        oldCheckpoint.profile !== PROFILE_ID
-      ) {
-        return { valid: false };
-      }
-      if (
-        oldCheckpoint.total_leaves !== undefined &&
-        oldCheckpoint.total_leaves !== proof.old_size
-      ) {
-        return { valid: false };
-      }
+      oldCheckpoint = raw.old_checkpoint as Record<string, unknown>;
     }
 
     let newCheckpoint: Record<string, unknown> | null = null;
-    if (rootObj.new_checkpoint !== undefined) {
+    if (raw.new_checkpoint !== undefined) {
       if (
-        !rootObj.new_checkpoint ||
-        typeof rootObj.new_checkpoint !== "object" ||
-        Array.isArray(rootObj.new_checkpoint)
+        !raw.new_checkpoint ||
+        typeof raw.new_checkpoint !== "object" ||
+        Array.isArray(raw.new_checkpoint)
       ) {
         return { valid: false };
       }
-      newCheckpoint = rootObj.new_checkpoint as Record<string, unknown>;
-      if (
-        newCheckpoint.profile !== undefined &&
-        newCheckpoint.profile !== PROFILE_ID
-      ) {
-        return { valid: false };
-      }
-      if (
-        newCheckpoint.total_leaves !== undefined &&
-        newCheckpoint.total_leaves !== proof.new_size
-      ) {
-        return { valid: false };
-      }
+      newCheckpoint = raw.new_checkpoint as Record<string, unknown>;
+    }
+
+    // Exige perfil explícito AKG-MMR-v2 para rejeitar provas AKG-MMR-v1 ou sem versão.
+    if (proofSource.profile !== PROFILE_ID) {
+      return { valid: false };
+    }
+    if (
+      oldCheckpoint?.profile !== undefined &&
+      oldCheckpoint.profile !== PROFILE_ID
+    ) {
+      return { valid: false };
+    }
+    if (
+      newCheckpoint?.profile !== undefined &&
+      newCheckpoint.profile !== PROFILE_ID
+    ) {
+      return { valid: false };
+    }
+
+    if (
+      typeof proofSource.old_size !== "number" ||
+      !Number.isSafeInteger(proofSource.old_size) ||
+      proofSource.old_size < 0 ||
+      typeof proofSource.new_size !== "number" ||
+      !Number.isSafeInteger(proofSource.new_size) ||
+      proofSource.new_size < 0
+    ) {
+      return { valid: false };
+    }
+
+    if (
+      oldCheckpoint?.total_leaves !== undefined &&
+      oldCheckpoint.total_leaves !== proofSource.old_size
+    ) {
+      return { valid: false };
+    }
+    if (
+      newCheckpoint?.total_leaves !== undefined &&
+      newCheckpoint.total_leaves !== proofSource.new_size
+    ) {
+      return { valid: false };
     }
 
     const oldRootFromCheckpoint = oldCheckpoint
       ? normalizeDigest32Hex(oldCheckpoint.bagged_peak_hash)
       : null;
-    const oldRootFromPayload =
-      normalizeDigest32Hex(rootObj.old_root_hex) ??
-      normalizeDigest32Hex(rootObj.old_root) ??
-      normalizeDigest32Hex(proof.old_root_hex) ??
-      normalizeDigest32Hex(proof.old_root);
-
     if (oldCheckpoint && !oldRootFromCheckpoint) {
+      return { valid: false };
+    }
+    const oldRootFromProof =
+      normalizeDigest32Hex(proofSource.old_root_hex) ??
+      normalizeDigest32Hex(proofSource.old_root);
+    const oldRootFromBundle =
+      normalizeDigest32Hex(raw.old_root_hex) ??
+      normalizeDigest32Hex(raw.old_root);
+
+    if (
+      oldRootFromCheckpoint &&
+      oldRootFromProof &&
+      oldRootFromCheckpoint !== oldRootFromProof
+    ) {
       return { valid: false };
     }
     if (
       oldRootFromCheckpoint &&
-      oldRootFromPayload &&
-      oldRootFromCheckpoint !== oldRootFromPayload
+      oldRootFromBundle &&
+      oldRootFromCheckpoint !== oldRootFromBundle
     ) {
       return { valid: false };
     }
-    const oldRootHex = oldRootFromCheckpoint ?? oldRootFromPayload;
+    const oldRootHex =
+      oldRootFromCheckpoint ?? oldRootFromBundle ?? oldRootFromProof;
+    if (!oldRootHex) {
+      return { valid: false };
+    }
 
     const newRootFromCheckpoint = newCheckpoint
       ? normalizeDigest32Hex(newCheckpoint.bagged_peak_hash)
       : null;
-    const newRootFromPayload =
-      normalizeDigest32Hex(rootObj.new_root_hex) ??
-      normalizeDigest32Hex(rootObj.new_root) ??
-      normalizeDigest32Hex(proof.new_root_hex) ??
-      normalizeDigest32Hex(proof.new_root);
-
     if (newCheckpoint && !newRootFromCheckpoint) {
+      return { valid: false };
+    }
+    const newRootFromProof =
+      normalizeDigest32Hex(proofSource.new_root_hex) ??
+      normalizeDigest32Hex(proofSource.new_root);
+    const newRootFromBundle =
+      normalizeDigest32Hex(raw.new_root_hex) ??
+      normalizeDigest32Hex(raw.new_root);
+
+    if (
+      newRootFromCheckpoint &&
+      newRootFromProof &&
+      newRootFromCheckpoint !== newRootFromProof
+    ) {
       return { valid: false };
     }
     if (
       newRootFromCheckpoint &&
-      newRootFromPayload &&
-      newRootFromCheckpoint !== newRootFromPayload
+      newRootFromBundle &&
+      newRootFromCheckpoint !== newRootFromBundle
     ) {
       return { valid: false };
     }
-    const newRootHex = newRootFromCheckpoint ?? newRootFromPayload;
-
-    if (!oldRootHex || !newRootHex) {
+    const newRootHex =
+      newRootFromCheckpoint ?? newRootFromBundle ?? newRootFromProof;
+    if (!newRootHex) {
       return { valid: false };
     }
+
+    const oldPeaks = normalizeDigest32Array(proofSource.old_peaks);
+    const rightSiblings = normalizeDigest32Array(proofSource.right_siblings);
+    const newPeaks = normalizeDigest32Array(proofSource.new_peaks);
+    if (!oldPeaks || !rightSiblings || !newPeaks) {
+      return { valid: false };
+    }
+
+    const normalizedProof = {
+      profile: PROFILE_ID,
+      old_size: proofSource.old_size,
+      new_size: proofSource.new_size,
+      old_peaks: oldPeaks,
+      right_siblings: rightSiblings,
+      new_peaks: newPeaks,
+    };
 
     const wasm = loadWasmVerifier();
     const isValid = wasm.verify_consistency_proof_json(
       oldRootHex,
       newRootHex,
-      JSON.stringify(proof)
+      JSON.stringify(normalizedProof)
     );
 
     if (!isValid) {

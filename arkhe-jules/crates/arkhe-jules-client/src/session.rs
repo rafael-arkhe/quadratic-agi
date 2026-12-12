@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize)]
 pub struct CreateSessionRequest<'a> {
     pub prompt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<&'a str>,
     #[serde(rename = "sourceContext")]
     pub source_context: SourceContext<'a>,
@@ -10,6 +11,23 @@ pub struct CreateSessionRequest<'a> {
     pub require_plan_approval: bool,
     #[serde(rename = "automationMode", skip_serializing_if = "Option::is_none")]
     pub automation_mode: Option<&'a str>,
+}
+
+impl<'a> CreateSessionRequest<'a> {
+    pub fn new(prompt: &'a str, repo: &'a str, branch: &'a str) -> Self {
+        Self {
+            prompt,
+            title: Some("Arkhe session"),
+            source_context: SourceContext {
+                source: format!("sources/github-{}", repo),
+                github_repo_context: GithubRepoContext {
+                    starting_branch: branch,
+                },
+            },
+            require_plan_approval: false,
+            automation_mode: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

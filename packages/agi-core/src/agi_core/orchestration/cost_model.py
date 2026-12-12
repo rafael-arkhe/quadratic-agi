@@ -42,6 +42,8 @@ class CostModel:
     the energy budget, fall below the MFU floor, or contain invalid numeric values.
     """
 
+    __slots__ = ("_lock", "_energy_budget_twh", "_min_mfu", "_current_energy_usage_twh")
+
     def __init__(self, energy_budget_twh: float, min_mfu: float):
         validated_budget = _validate_non_negative_number(
             energy_budget_twh, "energy_budget_twh"
