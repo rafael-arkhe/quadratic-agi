@@ -20,3 +20,43 @@ python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Guardrails de `pre-commit` e Auditoria Centralizada
+
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
+
+```bash
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+```
+
+## Verificações Locais de Rust e Python
+
+### Rust (`build_and_test`)
+
+Workflow de CI: job `build_and_test` em `.github/workflows/ci.yml` (executado nos workspaces `arkhe`, `arkhe-agi-p2p`, `arkhe-jules` e `arkhe-linux/verify/arkhe-verify-host`).
+
+```bash
+for ws in arkhe arkhe-agi-p2p arkhe-jules arkhe-linux/verify/arkhe-verify-host; do
+  (
+    cd "$ws"
+    cargo fmt --check
+    cargo clippy --workspace -- -D warnings
+    cargo build --locked --workspace
+    cargo test --locked --workspace
+  ) || exit 1
+done
+```
+
+### Python (`verify_golden_vectors` e subsistemas Python)
+
+Workflows de CI: job `verify_golden_vectors` em `.github/workflows/ci.yml` e job `test` em `.github/workflows/ci-python.yml`.
+
+```bash
+uv sync --frozen --only-group dev --no-install-workspace
+uv run --offline --no-sync python scripts/generate_vectors.py --check
+python3 scripts/check_pt_br_locale.py
+pytest packages/agi-core/tests/ -v
+pytest causal-topological-blockchain/tests/ -v
+```
