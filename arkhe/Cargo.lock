@@ -87,6 +87,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-mmr",
  "blake3",
+ "fips204",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

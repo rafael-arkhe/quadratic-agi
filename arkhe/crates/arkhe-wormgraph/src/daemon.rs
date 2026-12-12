@@ -9,15 +9,17 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arkhe_mmr::{
+    verify_consistency_proof, verify_inclusion_proof_bytes_checked, ConsistencyProof,
+    InclusionProof, Mmr,
+};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
-
-use crate::mmr::{verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN};
 
 pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
 const RECORD_HASH_DOMAIN: &[u8] = b"arkhe-evidence/record-hash/v1";
@@ -147,7 +149,7 @@ pub struct SignedCheckpoint {
 impl SignedCheckpoint {
     pub fn signing_bytes(
         tree_size: u64,
-        mmr_root: &[u8; BLAKE3_LEN],
+        mmr_root: &[u8; 32],
         latest_record_hash: &[u8; 32],
         timestamp: u64,
     ) -> Vec<u8> {
@@ -198,6 +200,25 @@ pub struct EvidentialReceipt {
     pub checkpoint: SignedCheckpoint,
 }
 
+impl EvidentialReceipt {
+    pub fn decode_inclusion_proof(&self) -> Result<InclusionProof, EvidentialError> {
+        let proof_bytes = hex::decode(&self.inclusion_proof_hex).map_err(|e| {
+            EvidentialError::Serialization(format!("invalid inclusion proof hex: {e}"))
+        })?;
+        serde_json::from_slice(&proof_bytes).map_err(|e| {
+            EvidentialError::Serialization(format!("invalid inclusion proof json: {e}"))
+        })
+    }
+
+    pub fn verify_inclusion(&self) -> Result<(), EvidentialError> {
+        let proof = self.decode_inclusion_proof()?;
+        let root = decode_32(&self.mmr_root_hex)?;
+        verify_inclusion_proof_bytes_checked(&self.record.mmr_leaf_bytes(), &proof, &root).map_err(
+            |e| EvidentialError::ChainIntegrity(format!("AKG-MMR-v2 inclusion proof failed: {e}")),
+        )
+    }
+}
+
 pub trait ExternalCheckpointAnchor: Send + Sync {
     fn anchor_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<(), EvidentialError>;
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError>;
@@ -225,7 +246,8 @@ impl ExternalCheckpointAnchor for MemoryCheckpointAnchor {
                     checkpoint.tree_size, prev.tree_size
                 )));
             }
-            if checkpoint.tree_size == prev.tree_size && checkpoint.mmr_root_hex != prev.mmr_root_hex
+            if checkpoint.tree_size == prev.tree_size
+                && checkpoint.mmr_root_hex != prev.mmr_root_hex
             {
                 return Err(EvidentialError::AnchorMismatch(
                     "equivocation detected".to_string(),
@@ -285,7 +307,8 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
                     checkpoint.tree_size, prev.tree_size
                 )));
             }
-            if checkpoint.tree_size == prev.tree_size && checkpoint.mmr_root_hex != prev.mmr_root_hex
+            if checkpoint.tree_size == prev.tree_size
+                && checkpoint.mmr_root_hex != prev.mmr_root_hex
             {
                 return Err(EvidentialError::AnchorMismatch(
                     "equivocation detected".to_string(),
@@ -300,7 +323,8 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
         let line = serde_json::to_string(checkpoint)
             .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
         writeln!(file, "{line}").map_err(|e| EvidentialError::Io(e.to_string()))?;
-        file.sync_all().map_err(|e| EvidentialError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| EvidentialError::Io(e.to_string()))?;
         Ok(())
     }
 
@@ -311,16 +335,22 @@ impl ExternalCheckpointAnchor for FileCheckpointAnchor {
 }
 
 pub trait EvidentialLogClient: Send + Sync {
-    fn append(&self, payload: Vec<u8>, timestamp: u64)
-        -> Result<EvidentialReceipt, EvidentialError>;
+    fn append(
+        &self,
+        payload: Vec<u8>,
+        timestamp: u64,
+    ) -> Result<EvidentialReceipt, EvidentialError>;
     fn len(&self) -> Result<usize, EvidentialError>;
+    fn is_empty(&self) -> Result<bool, EvidentialError> {
+        Ok(self.len()? == 0)
+    }
     fn all_records(&self) -> Result<Vec<EvidentialRecord>, EvidentialError>;
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError>;
     fn consistency_proof(
         &self,
         first_size: u64,
         second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError>;
+    ) -> Result<ConsistencyProof, EvidentialError>;
     fn public_key_hex(&self) -> Result<String, EvidentialError>;
 }
 
@@ -358,7 +388,7 @@ impl EvidentialLogClient for FailClosedErrorClient {
         &self,
         _first_size: u64,
         _second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError> {
+    ) -> Result<ConsistencyProof, EvidentialError> {
         Err(EvidentialError::Unavailable(self.reason.clone()))
     }
     fn public_key_hex(&self) -> Result<String, EvidentialError> {
@@ -369,7 +399,7 @@ impl EvidentialLogClient for FailClosedErrorClient {
 struct DaemonState {
     wal_path: PathBuf,
     records: Vec<EvidentialRecord>,
-    mmr: Blake3Mmr,
+    mmr: Mmr,
     public_key_hex: String,
     signing_key: ml_dsa_65::PrivateKey,
     latest_checkpoint: Option<SignedCheckpoint>,
@@ -389,7 +419,7 @@ impl IsolatedEvidentialDaemon {
     ) -> Result<Self, EvidentialError> {
         let wal_path = wal_path.into();
         let mut records = Vec::new();
-        let mut mmr = Blake3Mmr::new();
+        let mut mmr = Mmr::new();
 
         if wal_path.exists() {
             let file = File::open(&wal_path).map_err(|e| EvidentialError::Io(e.to_string()))?;
@@ -400,7 +430,7 @@ impl IsolatedEvidentialDaemon {
                 }
                 let rec: EvidentialRecord = serde_json::from_str(&line)
                     .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
-                mmr.push(&rec.mmr_leaf_bytes());
+                mmr.append_bytes(&rec.mmr_leaf_bytes());
                 records.push(rec);
             }
             EvidentialRecord::verify_slice(&records)?;
@@ -439,14 +469,20 @@ impl IsolatedEvidentialDaemon {
                     return RpcResponse::Err(format!("wal write failed: {e}"));
                 }
 
-                state.mmr.push(&record.mmr_leaf_bytes());
+                state.mmr.append_bytes(&record.mmr_leaf_bytes());
                 state.records.push(record.clone());
 
-                let tree_size = state.mmr.len();
+                let tree_size = state.mmr.leaf_count();
                 let mmr_root = state.mmr.root();
-                let inclusion_proof = match state.mmr.inclusion_proof(index) {
-                    Some(p) => p,
-                    None => return RpcResponse::Err("inclusion proof error".to_string()),
+                let inclusion_proof = match state.mmr.generate_proof(index as usize) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::Err(format!("inclusion proof error: {e}")),
+                };
+                let inclusion_proof_bytes = match serde_json::to_vec(&inclusion_proof) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return RpcResponse::Err(format!("inclusion proof serialize error: {e}"))
+                    }
                 };
 
                 let msg =
@@ -465,7 +501,7 @@ impl IsolatedEvidentialDaemon {
                     signature_hex: hex::encode(sig),
                 };
 
-                let should_anchor = tree_size % state.anchor_every == 0;
+                let should_anchor = tree_size.is_multiple_of(state.anchor_every);
                 state.latest_checkpoint = Some(checkpoint.clone());
                 drop(state);
 
@@ -479,7 +515,7 @@ impl IsolatedEvidentialDaemon {
                     record,
                     tree_size,
                     mmr_root_hex: hex::encode(mmr_root),
-                    inclusion_proof_hex: hex::encode(inclusion_proof),
+                    inclusion_proof_hex: hex::encode(inclusion_proof_bytes),
                     checkpoint,
                 })
             }
@@ -495,10 +531,25 @@ impl IsolatedEvidentialDaemon {
                 second_size,
             } => {
                 let state = self.state.lock().unwrap();
-                match state.mmr.consistency_proof(first_size, second_size) {
-                    Some(p) => RpcResponse::ConsistencyProof(p),
-                    None => RpcResponse::Err(format!(
+                let total = state.mmr.leaf_count();
+                if first_size > second_size || second_size > total {
+                    return RpcResponse::Err(format!(
                         "cannot prove consistency {first_size} -> {second_size}"
+                    ));
+                }
+                let proof_res = if second_size == total {
+                    state.mmr.generate_consistency_proof(first_size as usize)
+                } else {
+                    let mut prefix_mmr = Mmr::new();
+                    for rec in &state.records[..second_size as usize] {
+                        prefix_mmr.append_bytes(&rec.mmr_leaf_bytes());
+                    }
+                    prefix_mmr.generate_consistency_proof(first_size as usize)
+                };
+                match proof_res {
+                    Ok(p) => RpcResponse::ConsistencyProof(p),
+                    Err(e) => RpcResponse::Err(format!(
+                        "cannot prove consistency {first_size} -> {second_size}: {e}"
                     )),
                 }
             }
@@ -532,7 +583,7 @@ enum RpcResponse {
     Len(usize),
     Records(Vec<EvidentialRecord>),
     Checkpoint(Option<SignedCheckpoint>),
-    ConsistencyProof(MmrConsistencyProof),
+    ConsistencyProof(ConsistencyProof),
     PublicKeyHex(String),
     Err(String),
 }
@@ -576,8 +627,7 @@ impl UnixEvidentialClient {
                 "daemon closed connection".to_string(),
             ));
         }
-        serde_json::from_str(line.trim())
-            .map_err(|e| EvidentialError::Serialization(e.to_string()))
+        serde_json::from_str(line.trim()).map_err(|e| EvidentialError::Serialization(e.to_string()))
     }
 }
 
@@ -622,7 +672,7 @@ impl EvidentialLogClient for UnixEvidentialClient {
         &self,
         first_size: u64,
         second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError> {
+    ) -> Result<ConsistencyProof, EvidentialError> {
         match self.rpc(RpcRequest::ConsistencyProof {
             first_size,
             second_size,
@@ -642,10 +692,40 @@ impl EvidentialLogClient for UnixEvidentialClient {
     }
 }
 
+static EPHEMERAL_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct EphemeralDir {
+    path: PathBuf,
+}
+
+impl EphemeralDir {
+    fn create() -> Result<Self, EvidentialError> {
+        let seq = EPHEMERAL_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("arkhe-evidential-{pid}-{nanos}-{seq}"));
+        std::fs::create_dir_all(&path).map_err(|e| EvidentialError::Io(e.to_string()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 pub struct IsolatedDaemonHandle {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
-    _temp_dir: Option<tempfile::TempDir>,
+    _temp_dir: Option<EphemeralDir>,
 }
 
 impl IsolatedDaemonHandle {
@@ -672,7 +752,11 @@ pub fn spawn_isolated_daemon(
     anchor: Arc<dyn ExternalCheckpointAnchor>,
     anchor_every: u64,
 ) -> Result<IsolatedDaemonHandle, EvidentialError> {
-    let daemon = Arc::new(IsolatedEvidentialDaemon::open(wal_path, anchor, anchor_every)?);
+    let daemon = Arc::new(IsolatedEvidentialDaemon::open(
+        wal_path,
+        anchor,
+        anchor_every,
+    )?);
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
     }
@@ -728,11 +812,12 @@ pub fn spawn_isolated_daemon(
 }
 
 pub fn spawn_ephemeral_isolated_client() -> Result<Arc<dyn EvidentialLogClient>, EvidentialError> {
-    let dir = tempfile::tempdir().map_err(|e| EvidentialError::Io(e.to_string()))?;
+    let dir = EphemeralDir::create()?;
     let wal_path = dir.path().join("evidential.wal.jsonl");
     let anchor_path = dir.path().join("anchor.jsonl");
     let socket_path = dir.path().join("evidential.sock");
-    let anchor: Arc<dyn ExternalCheckpointAnchor> = Arc::new(FileCheckpointAnchor::new(anchor_path));
+    let anchor: Arc<dyn ExternalCheckpointAnchor> =
+        Arc::new(FileCheckpointAnchor::new(anchor_path));
     let mut handle = spawn_isolated_daemon(wal_path, socket_path, anchor, 1)?;
     handle._temp_dir = Some(dir);
     let inner = handle.client();
@@ -768,7 +853,7 @@ impl EvidentialLogClient for ManagedUnixClient {
         &self,
         first_size: u64,
         second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError> {
+    ) -> Result<ConsistencyProof, EvidentialError> {
         self.inner.consistency_proof(first_size, second_size)
     }
     fn public_key_hex(&self) -> Result<String, EvidentialError> {
@@ -786,7 +871,7 @@ pub fn current_unix_timestamp() -> u64 {
 pub fn verify_records_against_anchor(
     records: &[EvidentialRecord],
     anchored: &SignedCheckpoint,
-    consistency_proof: Option<&MmrConsistencyProof>,
+    consistency_proof: Option<&ConsistencyProof>,
 ) -> Result<(), EvidentialError> {
     anchored.verify_signature()?;
     EvidentialRecord::verify_slice(records)?;
@@ -799,13 +884,23 @@ pub fn verify_records_against_anchor(
         )));
     }
 
-    let mut mmr = Blake3Mmr::new();
-    for rec in records {
-        mmr.push(&rec.mmr_leaf_bytes());
+    let mut mmr = Mmr::new();
+    let mut prefix_root = if anchored.tree_size == 0 {
+        Some(mmr.root())
+    } else {
+        None
+    };
+    for (idx, rec) in records.iter().enumerate() {
+        mmr.append_bytes(&rec.mmr_leaf_bytes());
+        if (idx as u64) + 1 == anchored.tree_size {
+            prefix_root = Some(mmr.root());
+        }
     }
 
     let anchored_root = decode_32(&anchored.mmr_root_hex)?;
-    let prefix_root = mmr.root_at(anchored.tree_size);
+    let prefix_root = prefix_root.ok_or_else(|| {
+        EvidentialError::AnchorMismatch("anchored tree_size out of range".to_string())
+    })?;
     if prefix_root != anchored_root {
         return Err(EvidentialError::AnchorMismatch(
             "prefix MMR root disagrees with externally anchored checkpoint".to_string(),
@@ -823,14 +918,14 @@ pub fn verify_records_against_anchor(
     }
 
     if let Some(proof) = consistency_proof {
+        if proof.old_size != anchored.tree_size || proof.new_size != current_size {
+            return Err(EvidentialError::AnchorMismatch(format!(
+                "consistency proof size mismatch: expected {} -> {}, got {} -> {}",
+                anchored.tree_size, current_size, proof.old_size, proof.new_size
+            )));
+        }
         let current_root = mmr.root();
-        if !verify_mmr_consistency(
-            anchored.tree_size,
-            current_size,
-            &anchored_root,
-            &current_root,
-            proof,
-        ) {
+        if !verify_consistency_proof(&anchored_root, &current_root, proof) {
             return Err(EvidentialError::AnchorMismatch(
                 "MMR consistency proof failed".to_string(),
             ));
@@ -846,4 +941,62 @@ fn decode_32(hex_str: &str) -> Result<[u8; 32], EvidentialError> {
     bytes
         .try_into()
         .map_err(|_| EvidentialError::Crypto("expected 32-byte digest".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_mmr::PROFILE_ID;
+
+    #[test]
+    fn isolated_daemon_emits_verifiable_akg_mmr_v2_inclusion_and_consistency_proofs() {
+        let dir = EphemeralDir::create().expect("ephemeral dir");
+        let wal_path = dir.path().join("evidential.wal.jsonl");
+        let socket_path = dir.path().join("evidential.sock");
+        let anchor = Arc::new(MemoryCheckpointAnchor::new());
+
+        let handle = spawn_isolated_daemon(wal_path, socket_path, Arc::clone(&anchor) as _, 2)
+            .expect("spawn daemon");
+        let client = handle.client();
+
+        let r1 = client.append(b"event-1".to_vec(), 10).expect("append 1");
+        let r2 = client.append(b"event-2".to_vec(), 20).expect("append 2");
+        let r3 = client.append(b"event-3".to_vec(), 30).expect("append 3");
+        let r4 = client.append(b"event-4".to_vec(), 40).expect("append 4");
+
+        for receipt in [&r1, &r2, &r3, &r4] {
+            receipt
+                .checkpoint
+                .verify_signature()
+                .expect("valid ML-DSA-65 sig");
+            let proof = receipt
+                .decode_inclusion_proof()
+                .expect("decode inclusion proof");
+            assert_eq!(proof.profile, PROFILE_ID);
+            receipt
+                .verify_inclusion()
+                .expect("AKG-MMR-v2 inclusion proof must pass");
+        }
+
+        let records = client.all_records().expect("all_records");
+        assert_eq!(records.len(), 4);
+
+        let anchored_at_2 = r2.checkpoint.clone();
+        let cons_2_to_4 = client.consistency_proof(2, 4).expect("consistency 2->4");
+        assert_eq!(cons_2_to_4.profile, PROFILE_ID);
+        verify_records_against_anchor(&records, &anchored_at_2, Some(&cons_2_to_4))
+            .expect("2->4 consistency proof against anchor must pass");
+
+        let cons_1_to_3 = client.consistency_proof(1, 3).expect("consistency 1->3");
+        assert_eq!(cons_1_to_3.old_size, 1);
+        assert_eq!(cons_1_to_3.new_size, 3);
+        verify_records_against_anchor(&records[..3], &r1.checkpoint, Some(&cons_1_to_3))
+            .expect("1->3 prefix consistency proof must pass");
+
+        let mut tampered = records.clone();
+        tampered[0].payload.push(0xAA);
+        assert!(
+            verify_records_against_anchor(&tampered, &anchored_at_2, Some(&cons_2_to_4)).is_err()
+        );
+    }
 }
