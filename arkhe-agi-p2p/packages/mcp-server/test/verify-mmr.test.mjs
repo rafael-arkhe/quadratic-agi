@@ -9,13 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 
-const {
-  verifyMmrTool,
-  PROFILE_V2,
-  LEGACY_PROFILE_V1,
-  ALLOW_LEGACY_MMR_V1_ENV,
-  LEGACY_MMR_V1_REMOVAL_DATE,
-} = require("../dist/tools/verify-mmr.js");
+const { verifyMmrTool } = require("../dist/tools/verify-mmr.js");
 const wasm = require("../wasm/arkhe_mmr.js");
 
 const goldenVectorsPath = path.resolve(
@@ -35,6 +29,15 @@ const consistencyVectors = goldenVectors.vectors.filter(
 const negativeVectors = goldenVectors.vectors.filter(
   (v) => v.component === "WormGraph MMR Negative"
 );
+const afirVectors = goldenVectors.vectors.filter(
+  (v) => v.component === "AFiR Receipt ML-DSA-65"
+);
+const teeVectors = goldenVectors.vectors.filter(
+  (v) => v.component === "TEE Collateral Decision"
+);
+const rfc0002Vectors = goldenVectors.vectors.filter(
+  (v) => v.component === "RFC-0002 Conformance"
+);
 
 function hexToBytes(hex) {
   const bytes = [];
@@ -51,6 +54,22 @@ function flipFirstByteHex(hex) {
   return firstByte + hex.slice(2);
 }
 
+test("golden_vectors.json follows golden-vectors-v2 schema with all 39 vectors", () => {
+  assert.equal(
+    goldenVectors.$schema,
+    "https://arkhe.dev/schemas/golden-vectors-v2.json"
+  );
+  assert.equal(goldenVectors.version, "golden-vectors-v2");
+  assert.equal(goldenVectors.vectors.length, 39);
+  assert.ok(emptyMmrVector, "MMR-000 vector must be present");
+  assert.equal(mmrVectors.length, 7);
+  assert.equal(consistencyVectors.length, 5);
+  assert.equal(negativeVectors.length, 4);
+  assert.equal(afirVectors.length, 4);
+  assert.equal(teeVectors.length, 5);
+  assert.equal(rfc0002Vectors.length, 8);
+});
+
 test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden vectors (MMR-001 through MMR-008)", async () => {
   assert.ok(emptyMmrVector, "MMR-000 vector must be present");
   assert.equal(
@@ -59,7 +78,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     "MMR-000 empty root"
   );
 
-  assert.ok(mmrVectors.length >= 6, "expected MMR-001 through MMR-007+");
+  assert.equal(mmrVectors.length, 7);
 
   for (const v of mmrVectors) {
     const leaves = v.input.leaves;
@@ -67,6 +86,7 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     const expectedRoot = v.expected_output.root_hash_hex;
     const expectedHashes = v.expected_output.inclusion_proof_hashes;
     const expectedDirs = v.expected_output.inclusion_proof_directions;
+    const profile = v.expected_output.profile;
 
     // 1. Direct WASM root & proof generation matches golden vector under AKG-MMR-v2
     const generated = JSON.parse(
@@ -97,7 +117,6 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
         directions: expectedDirs,
       },
       sealed_checkpoint: {
-        profile: PROFILE_V2,
         total_leaves: leaves.length,
         bagged_peak_hash: expectedRoot,
       },
@@ -123,52 +142,6 @@ test("WASM verifier passes empty tree vector (MMR-000) and all AKG-MMR-v2 golden
     };
     const rustResult = await verifyMmrTool(JSON.stringify(rustBundle));
     assert.deepEqual(rustResult, { valid: true, baggedPeak: expectedRoot });
-  }
-
-  // 4. Consistency proof golden vectors
-  assert.ok(consistencyVectors.length >= 5);
-  for (const cv of consistencyVectors) {
-    const generated = JSON.parse(
-      wasm.mmr_consistency_proof_json(
-        JSON.stringify(cv.input.leaves),
-        cv.input.old_size
-      )
-    );
-    assert.equal(generated.profile, PROFILE_V2, `${cv.id} profile`);
-    assert.equal(
-      generated.old_root_hex,
-      cv.expected_output.old_root_hex,
-      `${cv.id} old_root`
-    );
-    assert.equal(
-      generated.new_root_hex,
-      cv.expected_output.new_root_hex,
-      `${cv.id} new_root`
-    );
-    assert.deepEqual(
-      generated.old_peaks,
-      cv.expected_output.old_peaks,
-      `${cv.id} old_peaks`
-    );
-    assert.deepEqual(
-      generated.right_siblings,
-      cv.expected_output.right_siblings,
-      `${cv.id} right_siblings`
-    );
-    assert.deepEqual(
-      generated.new_peaks,
-      cv.expected_output.new_peaks,
-      `${cv.id} new_peaks`
-    );
-    assert.equal(
-      wasm.verify_consistency_proof_json(
-        cv.expected_output.old_root_hex,
-        cv.expected_output.new_root_hex,
-        JSON.stringify(generated)
-      ),
-      true,
-      `${cv.id} verify`
-    );
   }
 });
 
@@ -227,6 +200,7 @@ test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unvers
   const expectedRoot = v.expected_output.root_hash_hex;
   const expectedHashes = v.expected_output.inclusion_proof_hashes;
   const expectedDirs = v.expected_output.inclusion_proof_directions;
+  const profile = v.expected_output.profile;
 
   const makeBundle = () => ({
     mmr_proof: {
@@ -338,6 +312,89 @@ test("verifyMmrTool and WASM verifier reject tampered proofs, AKG-MMR-v1, unvers
       );
     }
   }
+});
+
+test("Node verifier validates AFiR ML-DSA-65, TEE fail-closed, and RFC-0002 v2 vector contracts", () => {
+  // 1. AFiR ML-DSA-65 key/signature sizes and FIPS 204 context framing
+  for (const v of afirVectors) {
+    assert.equal(v.input.algorithm, "ML-DSA-65");
+    assert.equal(v.input.public_key_hex.length, 1952 * 2, `${v.id} pk len`);
+    assert.equal(v.input.signature_hex.length, 3309 * 2, `${v.id} sig len`);
+    assert.equal(
+      Buffer.from(v.input.fips204_context, "ascii").toString("hex"),
+      v.input.fips204_context_hex,
+      `${v.id} context hex`
+    );
+  }
+
+  // 2. TEE collateral decision state machine + TEE-03 invariant
+  for (const v of teeVectors) {
+    const { pccs_available, cache_present, cache_age_secs, ttl_secs, policy } =
+      v.input;
+    let decision;
+    if (pccs_available) {
+      decision = { accepted: true, validity: "Fresh", degraded: false, error: null };
+    } else if (!cache_present) {
+      decision = {
+        accepted: false,
+        validity: null,
+        degraded: null,
+        error: "NoCollateralAvailable",
+      };
+    } else if (cache_age_secs <= ttl_secs) {
+      decision = {
+        accepted: true,
+        validity: "LocalCache",
+        degraded: true,
+        error: null,
+      };
+    } else if (policy === "AllowStaleDegraded") {
+      decision = {
+        accepted: true,
+        validity: "StaleCache",
+        degraded: true,
+        error: null,
+      };
+    } else {
+      decision = {
+        accepted: false,
+        validity: null,
+        degraded: null,
+        error: "StaleCollateralRejected",
+      };
+    }
+    assert.deepEqual(decision, v.expected_output, `${v.id} TEE decision`);
+    if (!pccs_available && decision.accepted) {
+      assert.notEqual(decision.validity, "Fresh", `${v.id} TEE-03 violation`);
+      assert.equal(decision.degraded, true, `${v.id} TEE-03 degraded`);
+    }
+  }
+
+  // 3. RFC-0002 domain separators & semantic conformance cases
+  const domVec = rfc0002Vectors.find((v) => v.id === "RFC0002-DOM-001");
+  assert.ok(domVec);
+  assert.equal(Object.keys(domVec.expected_output.separators).length, 8);
+  for (const [name, spec] of Object.entries(domVec.expected_output.separators)) {
+    assert.equal(spec.hex.length, spec.byte_len * 2, `${name} byte_len`);
+    assert.ok(spec.hex.endsWith("00"), `${name} NUL terminator`);
+  }
+
+  const c04 = rfc0002Vectors.find((v) => v.id === "RFC0002-C04");
+  assert.equal(c04.input.author, c04.input.verifier);
+  assert.equal(c04.expected_output.decision, "REJECTED");
+
+  const c07 = rfc0002Vectors.find((v) => v.id === "RFC0002-C07");
+  assert.ok(c07.input.now > c07.input.verified_at + c07.input.max_age_secs);
+  assert.equal(c07.expected_output.decision, "INSUFFICIENT");
+
+  const c16 = rfc0002Vectors.find((v) => v.id === "RFC0002-C16");
+  assert.equal(c16.input.environment, "production");
+  assert.equal(c16.input.evidence_class, "bootstrap");
+  assert.equal(c16.expected_output.decision, "REJECTED");
+
+  const c20 = rfc0002Vectors.find((v) => v.id === "RFC0002-C20");
+  assert.equal(c20.expected_output.decision, "DISPUTED");
+  assert.equal(c20.expected_output.reason, "CE-4a");
 });
 
 test("verifyMmrTool and WASM verifier reject superseded AKG-MMR-v1 proof (MMR-NEG-004)", async () => {

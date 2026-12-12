@@ -55,8 +55,7 @@ pub fn approval_signing_payload(
     )
 }
 
-/// Explicit cryptographic signer role enforced by `TrustedKeyRegistry` and `ContainmentGate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignerRole {
     Approver,
     Verifier,
@@ -64,7 +63,7 @@ pub enum SignerRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedKeyEntry {
+pub struct TrustedKey {
     pub role: SignerRole,
     pub verifying_key: VerifyingKey,
 }
@@ -87,7 +86,7 @@ pub enum KeyVerificationError {
 
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeyRegistry {
-    keys: HashMap<String, TrustedKeyEntry>,
+    keys: HashMap<String, TrustedKey>,
 }
 
 impl TrustedKeyRegistry {
@@ -105,23 +104,23 @@ impl TrustedKeyRegistry {
     ) {
         self.keys.insert(
             key_id.into(),
-            TrustedKeyEntry {
+            TrustedKey {
                 role,
                 verifying_key,
             },
         );
     }
 
-    pub fn get(&self, key_id: &str) -> Option<&TrustedKeyEntry> {
+    pub fn get(&self, key_id: &str) -> Option<&TrustedKey> {
         self.keys.get(key_id)
     }
 
-    pub fn verifying_key(&self, key_id: &str) -> Option<&VerifyingKey> {
-        self.keys.get(key_id).map(|entry| &entry.verifying_key)
+    pub fn len(&self) -> usize {
+        self.keys.len()
     }
 
-    pub fn role_of(&self, key_id: &str) -> Option<SignerRole> {
-        self.keys.get(key_id).map(|entry| entry.role)
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     pub fn verify_strict(
@@ -134,17 +133,17 @@ impl TrustedKeyRegistry {
         if signature_bytes.is_empty() {
             return Err(KeyVerificationError::MissingSignature);
         }
-        let entry = self
-            .keys
-            .get(key_id)
-            .ok_or_else(|| KeyVerificationError::UntrustedSigner {
-                key_id: key_id.to_string(),
-            })?;
-        if entry.role != expected_role {
+        let trusted =
+            self.keys
+                .get(key_id)
+                .ok_or_else(|| KeyVerificationError::UntrustedSigner {
+                    key_id: key_id.to_string(),
+                })?;
+        if trusted.role != expected_role {
             return Err(KeyVerificationError::UnauthorizedRole {
                 key_id: key_id.to_string(),
                 expected: expected_role,
-                actual: entry.role,
+                actual: trusted.role,
             });
         }
         let sig_array: [u8; 64] =
@@ -154,7 +153,7 @@ impl TrustedKeyRegistry {
                     key_id: key_id.to_string(),
                 })?;
         let signature = Signature::from_bytes(&sig_array);
-        entry
+        trusted
             .verifying_key
             .verify_strict(message, &signature)
             .map_err(|_| KeyVerificationError::InvalidSignature {
@@ -198,5 +197,84 @@ impl Default for InMemoryEvidenceStore {
 impl EvidenceStore for InMemoryEvidenceStore {
     fn get(&self, hash: &ContentHash) -> Option<Evidence> {
         self.inner.lock().unwrap().get(hash).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn trusted_key_registry_enforces_signer_roles() {
+        let approver_key = SigningKey::from_bytes(&[11u8; 32]);
+        let verifier_key = SigningKey::from_bytes(&[22u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[33u8; 32]);
+
+        let mut registry = TrustedKeyRegistry::new();
+        assert!(registry.is_empty());
+
+        registry.register(
+            "approver-1",
+            SignerRole::Approver,
+            approver_key.verifying_key(),
+        );
+        registry.register(
+            "verifier-1",
+            SignerRole::Verifier,
+            verifier_key.verifying_key(),
+        );
+        registry.register("worker-1", SignerRole::Worker, worker_key.verifying_key());
+        assert_eq!(registry.len(), 3);
+        assert_eq!(
+            registry.get("approver-1").unwrap().role,
+            SignerRole::Approver
+        );
+        assert_eq!(
+            registry.get("verifier-1").unwrap().role,
+            SignerRole::Verifier
+        );
+        assert_eq!(registry.get("worker-1").unwrap().role, SignerRole::Worker);
+
+        let msg = b"canonical-payload";
+        let approver_sig = approver_key.sign(msg).to_bytes();
+        let verifier_sig = verifier_key.sign(msg).to_bytes();
+        let worker_sig = worker_key.sign(msg).to_bytes();
+
+        assert!(registry
+            .verify_strict("approver-1", SignerRole::Approver, msg, &approver_sig)
+            .is_ok());
+        assert!(registry
+            .verify_strict("verifier-1", SignerRole::Verifier, msg, &verifier_sig)
+            .is_ok());
+        assert!(registry
+            .verify_strict("worker-1", SignerRole::Worker, msg, &worker_sig)
+            .is_ok());
+
+        // Cross-role signatures must be rejected with UnauthorizedRole
+        assert_eq!(
+            registry.verify_strict("worker-1", SignerRole::Approver, msg, &worker_sig),
+            Err(KeyVerificationError::UnauthorizedRole {
+                key_id: "worker-1".into(),
+                expected: SignerRole::Approver,
+                actual: SignerRole::Worker,
+            })
+        );
+        assert_eq!(
+            registry.verify_strict("approver-1", SignerRole::Verifier, msg, &approver_sig),
+            Err(KeyVerificationError::UnauthorizedRole {
+                key_id: "approver-1".into(),
+                expected: SignerRole::Verifier,
+                actual: SignerRole::Approver,
+            })
+        );
+        assert_eq!(
+            registry.verify_strict("verifier-1", SignerRole::Worker, msg, &verifier_sig),
+            Err(KeyVerificationError::UnauthorizedRole {
+                key_id: "verifier-1".into(),
+                expected: SignerRole::Worker,
+                actual: SignerRole::Verifier,
+            })
+        );
     }
 }

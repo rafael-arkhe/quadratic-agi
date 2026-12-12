@@ -1,5 +1,174 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use crate::receipt::{AfirReceipt, ReceiptError, AFIR_RECEIPT_VERSION};
 use arkhe_crypto::MlDsa65PublicKey;
+use serde::{Deserialize, Serialize};
+
+/// Política de proteção contra replay para verificação de recibos AFiR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayPolicy {
+    /// Número máximo de nonces ativos mantidos por `session_id`.
+    pub max_nonces_per_session: usize,
+    /// Número máximo de sessões rastreadas simultaneamente no cache.
+    pub max_sessions: usize,
+    /// Tolerância máxima de atraso do `timestamp` em relação ao relógio atual (em segundos).
+    pub max_past_skew_secs: u64,
+    /// Tolerância máxima de avanço do `timestamp` no futuro (em segundos).
+    pub max_future_skew_secs: u64,
+}
+
+impl ReplayPolicy {
+    pub fn new(
+        max_nonces_per_session: usize,
+        max_sessions: usize,
+        max_past_skew_secs: u64,
+        max_future_skew_secs: u64,
+    ) -> Self {
+        Self {
+            max_nonces_per_session,
+            max_sessions,
+            max_past_skew_secs,
+            max_future_skew_secs,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), VerificationError> {
+        if self.max_nonces_per_session == 0 || self.max_sessions == 0 {
+            return Err(VerificationError::InvalidReplayPolicy);
+        }
+        Ok(())
+    }
+}
+
+impl Default for ReplayPolicy {
+    fn default() -> Self {
+        Self {
+            max_nonces_per_session: 1024,
+            max_sessions: 1024,
+            max_past_skew_secs: 300,
+            max_future_skew_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SessionNonceWindow {
+    order: VecDeque<[u8; 16]>,
+    seen: HashSet<[u8; 16]>,
+}
+
+impl SessionNonceWindow {
+    fn contains(&self, nonce: &[u8; 16]) -> bool {
+        self.seen.contains(nonce)
+    }
+
+    fn insert(&mut self, nonce: [u8; 16], max_entries: usize) {
+        if self.seen.insert(nonce) {
+            self.order.push_back(nonce);
+            while self.order.len() > max_entries {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.seen.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
+/// Guarda de replay com cache limitado de nonces por `session_id` e validação de janela temporal.
+#[derive(Debug)]
+pub struct AfirReplayGuard {
+    policy: ReplayPolicy,
+    session_order: VecDeque<String>,
+    sessions: HashMap<String, SessionNonceWindow>,
+}
+
+impl AfirReplayGuard {
+    pub fn new(policy: ReplayPolicy) -> Self {
+        Self {
+            policy,
+            session_order: VecDeque::new(),
+            sessions: HashMap::new(),
+        }
+    }
+
+    pub fn policy(&self) -> &ReplayPolicy {
+        &self.policy
+    }
+
+    pub fn tracked_sessions(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn tracked_nonces_for_session(&self, session_id: &str) -> usize {
+        self.sessions
+            .get(session_id)
+            .map(|window| window.seen.len())
+            .unwrap_or(0)
+    }
+
+    fn check_timestamp(
+        &self,
+        receipt_timestamp: u64,
+        now_unix_secs: u64,
+    ) -> Result<(), VerificationError> {
+        let min_allowed = now_unix_secs.saturating_sub(self.policy.max_past_skew_secs);
+        if receipt_timestamp < min_allowed {
+            return Err(VerificationError::ExpiredTimestamp {
+                timestamp: receipt_timestamp,
+                now_unix_secs,
+                max_past_skew_secs: self.policy.max_past_skew_secs,
+            });
+        }
+
+        let max_allowed = now_unix_secs.saturating_add(self.policy.max_future_skew_secs);
+        if receipt_timestamp > max_allowed {
+            return Err(VerificationError::FutureTimestamp {
+                timestamp: receipt_timestamp,
+                now_unix_secs,
+                max_future_skew_secs: self.policy.max_future_skew_secs,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Verifica e registra o nonce de um recibo já autenticado criptograficamente.
+    pub fn check_and_record(
+        &mut self,
+        receipt: &AfirReceipt,
+        now_unix_secs: u64,
+    ) -> Result<(), VerificationError> {
+        self.policy.validate()?;
+        self.check_timestamp(receipt.timestamp, now_unix_secs)?;
+
+        if let Some(window) = self.sessions.get(&receipt.session_id) {
+            if window.contains(&receipt.nonce) {
+                return Err(VerificationError::ReplayedNonce {
+                    session_id: receipt.session_id.clone(),
+                });
+            }
+        }
+
+        if !self.sessions.contains_key(&receipt.session_id) {
+            while self.sessions.len() >= self.policy.max_sessions {
+                if let Some(evicted_session) = self.session_order.pop_front() {
+                    self.sessions.remove(&evicted_session);
+                } else {
+                    break;
+                }
+            }
+            self.session_order.push_back(receipt.session_id.clone());
+            self.sessions
+                .insert(receipt.session_id.clone(), SessionNonceWindow::default());
+        }
+
+        if let Some(window) = self.sessions.get_mut(&receipt.session_id) {
+            window.insert(receipt.nonce, self.policy.max_nonces_per_session);
+        }
+
+        Ok(())
+    }
+}
 
 pub struct AfirVerifier;
 
@@ -48,6 +217,19 @@ impl AfirVerifier {
     ) -> Result<(), VerificationError> {
         Self::verify_offline(receipt, trusted_keys)
     }
+
+    /// Verifica assinatura ML-DSA-65, chave confiável, janela de `timestamp` e unicidade de `nonce` por `session_id`.
+    ///
+    /// A assinatura é verificada antes de mutar o cache de replay para impedir envenenamento por recibos forjados.
+    pub fn verify_with_replay_guard(
+        receipt: &AfirReceipt,
+        trusted_keys: &[MlDsa65PublicKey],
+        replay_guard: &mut AfirReplayGuard,
+        now_unix_secs: u64,
+    ) -> Result<(), VerificationError> {
+        Self::verify_offline(receipt, trusted_keys)?;
+        replay_guard.check_and_record(receipt, now_unix_secs)
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -62,6 +244,24 @@ pub enum VerificationError {
     UntrustedSigner,
     #[error("Enquadramento de payload inválido no recibo AFiR: {0}")]
     InvalidPayload(#[from] ReceiptError),
+    #[error(
+        "Política de replay inválida: capacidade do cache de nonces ou sessões não pode ser zero"
+    )]
+    InvalidReplayPolicy,
+    #[error("Nonce AFiR reutilizado na sessão '{session_id}'")]
+    ReplayedNonce { session_id: String },
+    #[error("Timestamp do recibo AFiR ({timestamp}) expirado para o instante {now_unix_secs} (tolerância máxima: {max_past_skew_secs}s)")]
+    ExpiredTimestamp {
+        timestamp: u64,
+        now_unix_secs: u64,
+        max_past_skew_secs: u64,
+    },
+    #[error("Timestamp do recibo AFiR ({timestamp}) está além da tolerância futura para o instante {now_unix_secs} (tolerância máxima: {max_future_skew_secs}s)")]
+    FutureTimestamp {
+        timestamp: u64,
+        now_unix_secs: u64,
+        max_future_skew_secs: u64,
+    },
 }
 
 #[cfg(test)]
@@ -283,6 +483,134 @@ mod tests {
         assert!(matches!(
             AfirVerifier::verify_offline(&forged_receipt, &trusted_keys),
             Err(VerificationError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn test_afir_replay_guard_rejects_duplicate_nonce_and_out_of_window_timestamps() {
+        let keypair = MlDsa65KeyPair::generate();
+        let trusted_keys = vec![keypair.public.clone()];
+        let signer = AfirSigner::new(keypair);
+
+        let d1 = hash_blake3(b"in");
+        let d2 = hash_blake3(b"out");
+        let d3 = hash_blake3(b"root");
+
+        let mut guard = AfirReplayGuard::new(ReplayPolicy::new(2, 2, 60, 10));
+
+        let r1 = signer
+            .issue_receipt("sess-a", 1, TEST_TIMESTAMP, [0x11; 16], "cid", d1, d2, d3)
+            .unwrap();
+        assert!(AfirVerifier::verify_with_replay_guard(
+            &r1,
+            &trusted_keys,
+            &mut guard,
+            TEST_TIMESTAMP + 5
+        )
+        .is_ok());
+
+        // Same nonce in same session must be rejected
+        assert!(matches!(
+            AfirVerifier::verify_with_replay_guard(
+                &r1,
+                &trusted_keys,
+                &mut guard,
+                TEST_TIMESTAMP + 6
+            ),
+            Err(VerificationError::ReplayedNonce { ref session_id }) if session_id == "sess-a"
+        ));
+
+        // Same nonce in a different session is allowed
+        let r_other_session = signer
+            .issue_receipt("sess-b", 1, TEST_TIMESTAMP, [0x11; 16], "cid", d1, d2, d3)
+            .unwrap();
+        assert!(AfirVerifier::verify_with_replay_guard(
+            &r_other_session,
+            &trusted_keys,
+            &mut guard,
+            TEST_TIMESTAMP + 6
+        )
+        .is_ok());
+
+        // Expired timestamp must be rejected
+        let r_expired = signer
+            .issue_receipt(
+                "sess-a",
+                2,
+                TEST_TIMESTAMP - 120,
+                [0x22; 16],
+                "cid",
+                d1,
+                d2,
+                d3,
+            )
+            .unwrap();
+        assert!(matches!(
+            AfirVerifier::verify_with_replay_guard(
+                &r_expired,
+                &trusted_keys,
+                &mut guard,
+                TEST_TIMESTAMP
+            ),
+            Err(VerificationError::ExpiredTimestamp { .. })
+        ));
+
+        // Future timestamp beyond skew must be rejected
+        let r_future = signer
+            .issue_receipt(
+                "sess-a",
+                3,
+                TEST_TIMESTAMP + 30,
+                [0x33; 16],
+                "cid",
+                d1,
+                d2,
+                d3,
+            )
+            .unwrap();
+        assert!(matches!(
+            AfirVerifier::verify_with_replay_guard(
+                &r_future,
+                &trusted_keys,
+                &mut guard,
+                TEST_TIMESTAMP
+            ),
+            Err(VerificationError::FutureTimestamp { .. })
+        ));
+
+        // Bounded per-session nonce eviction: max_nonces_per_session = 2
+        let r2 = signer
+            .issue_receipt("sess-a", 4, TEST_TIMESTAMP, [0x44; 16], "cid", d1, d2, d3)
+            .unwrap();
+        let r3 = signer
+            .issue_receipt("sess-a", 5, TEST_TIMESTAMP, [0x55; 16], "cid", d1, d2, d3)
+            .unwrap();
+        assert!(AfirVerifier::verify_with_replay_guard(
+            &r2,
+            &trusted_keys,
+            &mut guard,
+            TEST_TIMESTAMP
+        )
+        .is_ok());
+        assert!(AfirVerifier::verify_with_replay_guard(
+            &r3,
+            &trusted_keys,
+            &mut guard,
+            TEST_TIMESTAMP
+        )
+        .is_ok());
+        assert_eq!(guard.tracked_nonces_for_session("sess-a"), 2);
+
+        // Zero-capacity replay policy fails closed
+        let mut bad_guard = AfirReplayGuard::new(ReplayPolicy::new(0, 10, 60, 10));
+        assert!(matches!(
+            AfirVerifier::verify_with_replay_guard(
+                &r3,
+                &trusted_keys,
+                &mut bad_guard,
+                TEST_TIMESTAMP
+            ),
+            Err(VerificationError::InvalidReplayPolicy)
         ));
     }
 }

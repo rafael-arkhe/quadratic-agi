@@ -415,8 +415,8 @@ pub enum ContainmentRejection {
     MissingSignature,
     #[error("untrusted signer '{key_id}' not in key registry")]
     UntrustedSigner { key_id: String },
-    #[error("signer '{key_id}' has role {actual:?}, expected {expected:?}")]
-    UnauthorizedSignerRole {
+    #[error("signer '{key_id}' has unauthorized role {actual:?}, expected {expected:?}")]
+    UnauthorizedRole {
         key_id: String,
         expected: SignerRole,
         actual: SignerRole,
@@ -464,7 +464,7 @@ impl From<KeyVerificationError> for ContainmentRejection {
                 key_id,
                 expected,
                 actual,
-            } => ContainmentRejection::UnauthorizedSignerRole {
+            } => ContainmentRejection::UnauthorizedRole {
                 key_id,
                 expected,
                 actual,

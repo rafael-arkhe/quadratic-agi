@@ -275,9 +275,10 @@ fn executor_requires_matching_capability_and_proof_token() {
         policy: DefaultPolicy,
         allow_consequential: true,
     };
+    let client = arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("test daemon");
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("write".into()));
-    let kernel = ArkheKernel::new(gate, limits, caps);
+    let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, Arc::clone(&client));
 
     let auth = kernel
         .authorize(&Action::new(Operation::WriteFile(make_write_payload(
@@ -287,7 +288,7 @@ fn executor_requires_matching_capability_and_proof_token() {
         ))))
         .expect("kernel should authorize valid write when write capability is granted");
 
-    let exec = Executor::new(Noop);
+    let exec = Executor::with_evidential_client(Noop, client);
     // Asking executor to run with a different capability than the token's bound capability fails.
     assert!(exec.run(auth, &Capability("admin".into())).is_err());
 }
@@ -303,7 +304,13 @@ fn kernel_default_autonomy_limits_are_fail_closed() {
         "linux-x86_64",
     );
 
-    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), full_capabilities());
+    let client = arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("test daemon");
+    let kernel = ArkheKernel::with_evidential_client(
+        gate,
+        AutonomyLimits::default(),
+        full_capabilities(),
+        client,
+    );
 
     for action in [
         Action::new(Operation::WriteFile(make_write_payload(
@@ -338,7 +345,8 @@ fn kernel_denies_when_gate_rejects_action() {
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("read".into()));
 
-    let kernel = ArkheKernel::new(gate, AutonomyLimits::default(), caps);
+    let client = arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("test daemon");
+    let kernel = ArkheKernel::with_evidential_client(gate, AutonomyLimits::default(), caps, client);
     assert!(matches!(
         kernel.authorize(&Action::new(Operation::ReadFile)),
         Err(Verdict::Denied { .. })
@@ -366,7 +374,9 @@ fn kernel_authorized_action_executes_effect() {
         policy: DefaultPolicy,
         allow_consequential: true,
     };
-    let kernel = ArkheKernel::new(gate, limits, full_capabilities());
+    let client = arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("test daemon");
+    let kernel =
+        ArkheKernel::with_evidential_client(gate, limits, full_capabilities(), Arc::clone(&client));
 
     let action = Action::new(Operation::WriteFile(make_write_payload(
         worker_pk,
@@ -381,7 +391,7 @@ fn kernel_authorized_action_executes_effect() {
     assert!(auth.capabilities().has(&Capability("write".into())));
 
     let counter = Arc::new(AtomicUsize::new(0));
-    let exec = Executor::new(CountingEffect(Arc::clone(&counter)));
+    let exec = Executor::with_evidential_client(CountingEffect(Arc::clone(&counter)), client);
     assert!(exec.run(auth, &Capability("write".into())).is_ok());
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
@@ -479,7 +489,8 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         policy: DefaultPolicy,
         allow_consequential: true,
     };
-    let kernel = ArkheKernel::new(
+    let test_client = arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("test daemon");
+    let kernel = ArkheKernel::with_evidential_client(
         full_constitutional_gate(
             TrustStore::from_ed25519_keys([worker_pk]),
             vec![gov_sk1.verifying_key(), gov_sk2.verifying_key()],
@@ -488,6 +499,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         ),
         limits,
         full_capabilities(),
+        Arc::clone(&test_client),
     );
 
     let executed = Arc::new(AtomicUsize::new(0));
@@ -521,19 +533,25 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         "linux-x86_64",
     );
     inc_gate.register(Box::new(InconclusiveVerifier));
-    let inc_kernel = ArkheKernel::new(inc_gate, AutonomyLimits::default(), full_capabilities());
+    let inc_kernel = ArkheKernel::with_evidential_client(
+        inc_gate,
+        AutonomyLimits::default(),
+        full_capabilities(),
+        Arc::clone(&test_client),
+    );
     assert!(inc_kernel.authorize(&Action::new(Operation::Test)).is_err());
 
     // --- INV-ARKHE-03: Fail-Closed By Default (missing applicable invariant verifier denied) ---
     let mut partial_gate = FailClosedGate::new();
     partial_gate.register(Box::new(TcbEpistemicVerifier)); // missing ConfinementVerifier (07, 08)
-    let partial_kernel = ArkheKernel::new(
+    let partial_kernel = ArkheKernel::with_evidential_client(
         partial_gate,
         AutonomyLimits {
             policy: DefaultPolicy,
             allow_consequential: true,
         },
         full_capabilities(),
+        Arc::clone(&test_client),
     );
     assert!(partial_kernel
         .authorize(&Action::new(Operation::WriteFile(make_write_payload(
@@ -544,7 +562,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         .is_err());
 
     // --- INV-ARKHE-04: Explicit Capability Isolation ---
-    let no_cap_kernel = ArkheKernel::new(
+    let no_cap_kernel = ArkheKernel::with_evidential_client(
         full_constitutional_gate(
             TrustStore::from_ed25519_keys([worker_pk]),
             vec![],
@@ -556,6 +574,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             allow_consequential: true,
         },
         CapabilityNamespace::new(),
+        Arc::clone(&test_client),
     );
     assert!(no_cap_kernel
         .authorize(&Action::new(Operation::WriteFile(make_write_payload(
@@ -960,7 +979,8 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
         policy: DefaultPolicy,
         allow_consequential: true,
     };
-    let kernel = ArkheKernel::new(gate, limits, full_capabilities());
+    let client = arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("test daemon");
+    let kernel = ArkheKernel::with_evidential_client(gate, limits, full_capabilities(), client);
     let auth = kernel
         .authorize(&Action::new(Operation::WriteFile(make_write_payload(
             worker_pk,
@@ -1093,8 +1113,9 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
 #[test]
 fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     use arkhe_wormgraph::{
-        spawn_isolated_daemon, verify_records_against_anchor, EvidentialLogClient,
-        EvidentialRecord, ExternalCheckpointAnchor, FileCheckpointAnchor, GENESIS_HASH,
+        generate_and_save_keypair, spawn_isolated_daemon, verify_records_against_anchor,
+        EvidentialLogClient, EvidentialRecord, ExternalCheckpointAnchor, FileCheckpointAnchor,
+        PeerCredPolicy, GENESIS_HASH,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1112,13 +1133,22 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     let dir = std::env::temp_dir().join(format!("arkhe-qagi-sec-test-{nonce}"));
     std::fs::create_dir_all(&dir).unwrap();
     let wal_path = dir.join("evidential.wal.jsonl");
+    let key_path = dir.join("ml-dsa-65.key.json");
     let anchor_path = dir.join("external_anchor.jsonl");
-    let socket_path = dir.join("evidential.sock");
+    let socket_path = dir.join("run").join("evidential.sock");
 
+    let pinned_pk = generate_and_save_keypair(&key_path).expect("generate keypair");
     let anchor: Arc<dyn ExternalCheckpointAnchor> =
-        Arc::new(FileCheckpointAnchor::new(&anchor_path));
-    let handle = spawn_isolated_daemon(wal_path, socket_path, Arc::clone(&anchor), 1)
-        .expect("spawn isolated daemon");
+        Arc::new(FileCheckpointAnchor::new(&anchor_path, pinned_pk.clone()));
+    let handle = spawn_isolated_daemon(
+        wal_path,
+        key_path,
+        socket_path,
+        Arc::clone(&anchor),
+        1,
+        PeerCredPolicy::current_uid(),
+    )
+    .expect("spawn isolated daemon");
     let client: Arc<dyn EvidentialLogClient> = Arc::new(handle.client());
 
     let (worker_pk, worker_sk) = generate_ed25519_keypair();
@@ -1158,27 +1188,27 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
         .expect("anchored checkpoint must exist");
     assert_eq!(anchored.tree_size, 3);
     anchored
-        .verify_signature()
-        .expect("ML-DSA-65 checkpoint signature must verify");
+        .verify_signature(&pinned_pk)
+        .expect("ML-DSA-65 checkpoint signature must verify against pinned key");
 
     let proof = client
         .consistency_proof(anchored.tree_size, records.len() as u64)
         .expect("consistency proof");
-    verify_records_against_anchor(&records, &anchored, Some(&proof))
+    verify_records_against_anchor(&records, &anchored, Some(&proof), &pinned_pk)
         .expect("genuine records must verify against external anchor");
 
     // 1. Tampered record must be rejected.
     let mut tampered = records.clone();
     tampered[1].payload.push(0xFF);
     assert!(
-        verify_records_against_anchor(&tampered, &anchored, None).is_err(),
+        verify_records_against_anchor(&tampered, &anchored, None, &pinned_pk).is_err(),
         "tampered record must be detected"
     );
 
     // 2. Dropped/truncated record must be rejected.
     let dropped = &records[..records.len() - 1];
     assert!(
-        verify_records_against_anchor(dropped, &anchored, None).is_err(),
+        verify_records_against_anchor(dropped, &anchored, None, &pinned_pk).is_err(),
         "dropped record must be detected against external anchor"
     );
 
@@ -1193,7 +1223,7 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     }
     EvidentialRecord::verify_slice(&forged).expect("forged chain is internally self-consistent");
     assert!(
-        verify_records_against_anchor(&forged, &anchored, None).is_err(),
+        verify_records_against_anchor(&forged, &anchored, None, &pinned_pk).is_err(),
         "rewritten chain from GENESIS_HASH must fail verification against external anchor"
     );
 

@@ -1,5 +1,8 @@
+use crate::proposal::SelfImprovementProposal;
 use crate::reputation::AgentReputationTracker;
+use arkhe_ann_spec::{ConvergenceBounds, RsiEvidenceError, RsiTrustRoots, WindingAccumulatorState};
 use arkhe_core::Digest32;
+use arkhe_crypto::{CryptoError, DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -39,6 +42,20 @@ pub enum BftError {
     },
     #[error("Erro de serialização CBOR canônica: {0}")]
     SerializationError(String),
+    #[error("As raízes confiáveis RSI não podem estar vazias")]
+    EmptyTrustRoots,
+    #[error("Governança RSI não configurada neste nó")]
+    GovernanceNotConfigured,
+    #[error("Identificador da proposta diverge dos campos canônicos")]
+    ProposalIdMismatch,
+    #[error("A proposta não contém um envelope de evidências RSI assinado")]
+    MissingRsiEvidence,
+    #[error("Envelope de evidências RSI rejeitado: {0}")]
+    InvalidRsiEvidence(#[from] RsiEvidenceError),
+    #[error("A proposta {0} não foi admitida com envelope RSI verificado antes da votação BFT")]
+    ProposalNotAdmitted(Digest32),
+    #[error("A proposta {proposal_id} não atingiu quórum BFT de aprovação na rodada {round}")]
+    ProposalNotCommitted { proposal_id: Digest32, round: u64 },
 }
 
 #[derive(Serialize)]
@@ -108,6 +125,63 @@ pub enum BftRoundState {
     Timeout,
 }
 
+#[derive(Serialize)]
+struct ApprovalReceiptPayload<'a> {
+    proposal_id: &'a Digest32,
+    round: u64,
+    envelope_digest: &'a Digest32,
+    final_accumulator_hash: &'a Digest32,
+}
+
+/// Post-quantum + Ed25519 hybrid approval receipt emitted upon BFT supermajority commit
+/// of a verified RSI self-improvement proposal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BftApprovalReceipt {
+    pub proposal_id: Digest32,
+    pub round: u64,
+    pub envelope_digest: Digest32,
+    pub final_accumulator_hash: Digest32,
+    pub hybrid_signature: DistributedHybridSignature,
+}
+
+impl BftApprovalReceipt {
+    pub fn signing_digest(&self) -> Result<Digest32, BftError> {
+        let payload = ApprovalReceiptPayload {
+            proposal_id: &self.proposal_id,
+            round: self.round,
+            envelope_digest: &self.envelope_digest,
+            final_accumulator_hash: &self.final_accumulator_hash,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| BftError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(
+            BFT_APPROVAL_RECEIPT_DOMAIN,
+            &encoded,
+        ))
+    }
+
+    pub fn verify_against(
+        &self,
+        trusted_pqc_keys: &[MlDsa65PublicKey],
+        trusted_ed25519_keys: &[[u8; 32]],
+    ) -> Result<(), CryptoError> {
+        let Ok(digest) = self.signing_digest() else {
+            return Err(CryptoError::InvalidPqcSignature);
+        };
+        self.hybrid_signature.verify_against(
+            digest.as_bytes(),
+            trusted_pqc_keys,
+            trusted_ed25519_keys,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AdmittedProposalRecord {
+    envelope_digest: Digest32,
+    final_accumulator_hash: Digest32,
+}
+
 type VoteKey = (Digest32, u64, String);
 type RoundKey = (Digest32, u64);
 
@@ -122,6 +196,10 @@ pub struct BftConsensusSimulator {
     slashed_validators: HashSet<String>,
     latched_states: HashMap<RoundKey, BftRoundState>,
     reputation: AgentReputationTracker,
+    rsi_trust_roots: Option<RsiTrustRoots>,
+    convergence_bounds: ConvergenceBounds,
+    require_rsi_admission: bool,
+    admitted_proposals: HashMap<Digest32, AdmittedProposalRecord>,
 }
 
 impl BftConsensusSimulator {
@@ -195,7 +273,99 @@ impl BftConsensusSimulator {
             slashed_validators: HashSet::new(),
             latched_states: HashMap::new(),
             reputation: AgentReputationTracker::new(),
+            rsi_trust_roots: None,
+            convergence_bounds: ConvergenceBounds::default(),
+            require_rsi_admission: false,
+            admitted_proposals: HashMap::new(),
         })
+    }
+
+    /// Initializes a fail-closed BFT simulator that requires every proposal to pass
+    /// [`arkhe_ann_spec::verify_signed_rsi_evidence_envelope`] against pinned trust roots
+    /// and [`ConvergenceBounds`] before any BFT votes are admitted.
+    pub fn new_with_rsi_governance(
+        validators: HashMap<String, VerifyingKey>,
+        byzantine_nodes: usize,
+        trust_roots: RsiTrustRoots,
+        convergence_bounds: ConvergenceBounds,
+    ) -> Result<Self, BftError> {
+        if trust_roots.ed25519_keys.is_empty() {
+            return Err(BftError::EmptyTrustRoots);
+        }
+        let mut sim = Self::new(validators, byzantine_nodes)?;
+        sim.rsi_trust_roots = Some(trust_roots);
+        sim.convergence_bounds = convergence_bounds;
+        sim.require_rsi_admission = true;
+        Ok(sim)
+    }
+
+    /// Verifies and admits a [`SelfImprovementProposal`] backed by a signed RSI evidence
+    /// envelope, failing closed on missing envelopes, untrusted keys, tampered payloads,
+    /// or convergence bound violations.
+    pub fn admit_proposal(
+        &mut self,
+        proposal: &SelfImprovementProposal,
+    ) -> Result<WindingAccumulatorState, BftError> {
+        let trust_roots = self
+            .rsi_trust_roots
+            .as_ref()
+            .ok_or(BftError::GovernanceNotConfigured)?;
+        if trust_roots.ed25519_keys.is_empty() {
+            return Err(BftError::EmptyTrustRoots);
+        }
+        if proposal.proposal_id != proposal.expected_proposal_id() {
+            return Err(BftError::ProposalIdMismatch);
+        }
+        if proposal.rsi_evidence.is_none() {
+            return Err(BftError::MissingRsiEvidence);
+        }
+
+        let acc = proposal.verify_rsi_evidence(trust_roots, self.convergence_bounds)?;
+        self.admitted_proposals.insert(
+            proposal.proposal_id,
+            AdmittedProposalRecord {
+                envelope_digest: proposal.eval_verdict_hash,
+                final_accumulator_hash: acc.accumulator_hash,
+            },
+        );
+        Ok(acc)
+    }
+
+    pub fn is_proposal_admitted(&self, proposal_id: &Digest32) -> bool {
+        self.admitted_proposals.contains_key(proposal_id)
+    }
+
+    /// Emits a post-quantum ML-DSA-65 + Ed25519 [`BftApprovalReceipt`] for an admitted
+    /// proposal that has reached [`BftRoundState::FinalizedCommit`].
+    pub fn issue_approval_receipt(
+        &self,
+        proposal_id: &Digest32,
+        round: u64,
+        pqc_key: &MlDsa65KeyPair,
+        ed_key: &SigningKey,
+    ) -> Result<BftApprovalReceipt, BftError> {
+        let admitted = self
+            .admitted_proposals
+            .get(proposal_id)
+            .ok_or(BftError::ProposalNotAdmitted(*proposal_id))?;
+        if self.evaluate_proposal(proposal_id, round) != BftRoundState::FinalizedCommit {
+            return Err(BftError::ProposalNotCommitted {
+                proposal_id: *proposal_id,
+                round,
+            });
+        }
+
+        let mut receipt = BftApprovalReceipt {
+            proposal_id: *proposal_id,
+            round,
+            envelope_digest: admitted.envelope_digest,
+            final_accumulator_hash: admitted.final_accumulator_hash,
+            hybrid_signature: DistributedHybridSignature::sign(pqc_key, ed_key, &[]),
+        };
+        let digest = receipt.signing_digest()?;
+        receipt.hybrid_signature =
+            DistributedHybridSignature::sign(pqc_key, ed_key, digest.as_bytes());
+        Ok(receipt)
     }
 
     pub fn total_nodes(&self) -> usize {
@@ -231,10 +401,15 @@ impl BftConsensusSimulator {
         self.slashed_validators.contains(voter_id)
     }
 
-    /// Validates validator membership and Ed25519 signature, enforces persistent slashing,
-    /// deduplicates identical replays, detects/slashes equivocation for conflicting votes
-    /// in the same `(proposal_id, round)`, and latches terminal round states.
+    /// Validates validator membership, RSI proposal admission (when configured), and Ed25519
+    /// signature, enforces persistent slashing, deduplicates identical replays, detects/slashes
+    /// equivocation for conflicting votes in the same `(proposal_id, round)`, and latches
+    /// terminal round states.
     pub fn cast_vote(&mut self, vote: BftVote) -> Result<(), BftError> {
+        if self.require_rsi_admission && !self.admitted_proposals.contains_key(&vote.proposal_id) {
+            return Err(BftError::ProposalNotAdmitted(vote.proposal_id));
+        }
+
         let verifying_key = self
             .validators
             .get(&vote.voter_id)
@@ -821,5 +996,219 @@ mod tests {
         let (registry_4, _) = make_validator_swarm(4);
         let sim_4 = BftConsensusSimulator::new(registry_4, 1).unwrap();
         assert_eq!(sim_4.quorum(), 3);
+    }
+
+    fn make_test_rsi_bundle() -> arkhe_ann_spec::RsiEvidenceBundle {
+        use arkhe_ann_spec::{
+            compute_nostr_state_digest,
+            rsi_evidence::{
+                RsiNostrContent, RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord,
+            },
+            RsiEvidenceBundle, StepMetrics, RSI_STEP_DELTA_SCHEMA_VERSION,
+        };
+
+        let mut acc =
+            WindingAccumulatorState::try_new(1000, 4, ConvergenceBounds::default()).unwrap();
+        let mut payload = RsiStepDeltaPayload {
+            effective_rank_e6: 1_000_250,
+            entropy_e6: 4_000,
+            grad_norm_e6: 12_000,
+            loss_e6: 500_000,
+            metric_delta_hash: String::new(),
+            mode: "sharp".into(),
+            optimizer: "adam".into(),
+            param_delta_hash: arkhe_core::hash_blake3(b"delta-param-1").to_hex(),
+            purity_e6: 999_750,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            step_index: 1,
+            visibility_e6: 760_000,
+        };
+        payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
+        let delta = payload.to_canonical_json_bytes().unwrap();
+        let delta_digest = arkhe_core::hash_blake3(&delta);
+        let prev = acc.accumulator_hash;
+        let next = acc
+            .wind_step(&delta, &StepMetrics::new(1_000_250, 0, 4_000))
+            .unwrap();
+        let final_hash = next.to_hex();
+        let delta_bundle_digest = arkhe_core::hash_blake3(delta_digest.as_bytes()).to_hex();
+        let mut content = RsiNostrContent {
+            accumulator_hash: Some(final_hash.clone()),
+            delta_bundle_digest: Some(delta_bundle_digest),
+            dim: 16,
+            effective_rank: 1.00025,
+            lambda_ratio: Some(0.92),
+            mode: "sharp".into(),
+            purity: 0.99975,
+            s_measure: 0.004,
+            schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.into()),
+            state_digest: None,
+            timestamp: "2026-12-12T08:00:00Z".into(),
+            version: "RSI-v3.3".into(),
+            visibility: 0.76,
+        };
+        content.state_digest = Some(compute_nostr_state_digest(&content).unwrap().to_hex());
+
+        RsiEvidenceBundle {
+            dim: 16,
+            final_accumulator_hash: final_hash,
+            mode: "sharp".into(),
+            n_samples: 8,
+            nostr_event: RsiNostrEvent {
+                content,
+                kind: 39000,
+            },
+            optimizer: "adam".into(),
+            quasi_periodic_modulus: 1000,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            seed: 42,
+            steps: vec![RsiStepDeltaRecord {
+                accumulator_hash: next.to_hex(),
+                delta_digest: delta_digest.to_hex(),
+                payload,
+                previous_accumulator_hash: prev.to_hex(),
+                winding_index: 1,
+            }],
+        }
+    }
+
+    #[test]
+    fn test_rsi_admission_gate_and_hybrid_approval_receipt() {
+        use arkhe_ann_spec::SignedRsiEvidenceEnvelope;
+
+        let (registry, keys) = make_validator_swarm(4);
+        let producer_key = SigningKey::from_bytes(&[55u8; 32]);
+        let rogue_key = SigningKey::from_bytes(&[56u8; 32]);
+        let validator_pqc = MlDsa65KeyPair::generate();
+        let validator_ed = &keys[0].1;
+
+        // Fail closed on empty trust roots
+        assert_eq!(
+            BftConsensusSimulator::new_with_rsi_governance(
+                registry.clone(),
+                1,
+                RsiTrustRoots::default(),
+                ConvergenceBounds::default(),
+            )
+            .err(),
+            Some(BftError::EmptyTrustRoots)
+        );
+
+        let roots = RsiTrustRoots::ed25519_only(vec![producer_key.verifying_key().to_bytes()]);
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(
+            registry,
+            1,
+            roots,
+            ConvergenceBounds::default(),
+        )
+        .unwrap();
+
+        // 1. Unsigned proposal rejected
+        let unsigned = SelfImprovementProposal::new(
+            "proposer-1".into(),
+            "missing envelope".into(),
+            "cid-0".into(),
+            arkhe_core::hash_blake3(b"fake"),
+            1770000000,
+        );
+        assert_eq!(
+            sim.admit_proposal(&unsigned),
+            Err(BftError::MissingRsiEvidence)
+        );
+
+        // 2. Untrusted signer rejected
+        let rogue_env =
+            SignedRsiEvidenceEnvelope::sign_ed25519(make_test_rsi_bundle(), &rogue_key).unwrap();
+        let rogue_prop = SelfImprovementProposal::from_rsi_envelope(
+            "proposer-1".into(),
+            "rogue".into(),
+            "cid-1".into(),
+            1770000001,
+            rogue_env,
+        )
+        .unwrap();
+        assert_eq!(
+            sim.admit_proposal(&rogue_prop),
+            Err(BftError::InvalidRsiEvidence(RsiEvidenceError::UntrustedKey))
+        );
+
+        // 3. Altered envelope rejected
+        let mut tampered_env =
+            SignedRsiEvidenceEnvelope::sign_ed25519(make_test_rsi_bundle(), &producer_key).unwrap();
+        tampered_env.bundle.seed = 9999;
+        let tampered_prop = SelfImprovementProposal::from_rsi_envelope(
+            "proposer-1".into(),
+            "tampered".into(),
+            "cid-2".into(),
+            1770000002,
+            tampered_env,
+        )
+        .unwrap();
+        assert_eq!(
+            sim.admit_proposal(&tampered_prop),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::EnvelopeDigestMismatch
+            ))
+        );
+
+        // Votes for unadmitted proposal are blocked before BFT voting starts
+        let blocked_vote = BftVote::new_signed(
+            keys[0].0.clone(),
+            tampered_prop.proposal_id,
+            true,
+            1,
+            &keys[0].1,
+        )
+        .unwrap();
+        assert_eq!(
+            sim.cast_vote(blocked_vote),
+            Err(BftError::ProposalNotAdmitted(tampered_prop.proposal_id))
+        );
+
+        // 4. Valid signed envelope is admitted, reaches BFT commit, and emits hybrid receipt
+        let valid_env =
+            SignedRsiEvidenceEnvelope::sign_ed25519(make_test_rsi_bundle(), &producer_key).unwrap();
+        let valid_prop = SelfImprovementProposal::from_rsi_envelope(
+            "proposer-1".into(),
+            "verified rsi run".into(),
+            "cid-3".into(),
+            1770000003,
+            valid_env,
+        )
+        .unwrap();
+        let verified_acc = sim.admit_proposal(&valid_prop).unwrap();
+        assert!(sim.is_proposal_admitted(&valid_prop.proposal_id));
+
+        for (voter_id, signing_key) in &keys[0..3] {
+            let vote = BftVote::new_signed(
+                voter_id.clone(),
+                valid_prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        assert_eq!(
+            sim.evaluate_proposal(&valid_prop.proposal_id, 1),
+            BftRoundState::FinalizedCommit
+        );
+
+        let receipt = sim
+            .issue_approval_receipt(&valid_prop.proposal_id, 1, &validator_pqc, validator_ed)
+            .unwrap();
+        assert_eq!(
+            receipt.final_accumulator_hash,
+            verified_acc.accumulator_hash
+        );
+        assert!(receipt
+            .verify_against(
+                std::slice::from_ref(&validator_pqc.public),
+                &[validator_ed.verifying_key().to_bytes()],
+            )
+            .is_ok());
     }
 }
