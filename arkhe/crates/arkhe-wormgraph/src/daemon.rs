@@ -9,23 +9,28 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arkhe_mmr::{
+    verify_consistency_proof_checked, verify_inclusion_proof_checked, ConsistencyProof,
+    InclusionProof, Mmr, PROFILE_ID,
+};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
-
-use crate::mmr::{
-    record_leaf_digest, verify_consistency_proof_checked, Blake3Mmr, InclusionProof,
-    MmrConsistencyProof, BLAKE3_LEN, PROFILE_ID,
-};
 
 pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
 const RECORD_HASH_DOMAIN: &[u8] = b"arkhe-evidence/record-hash/v1";
 const CHECKPOINT_DOMAIN: &[u8] = b"arkhe-evidential/checkpoint/v2-pqc";
 const ML_DSA_65_CTX: &[u8] = b"arkhe-evidential-v2";
+
+/// Derives the canonical 32-byte leaf digest for an evidential record before
+/// committing it to `AKG-MMR-v2` (`LeafHash = BLAKE3(0x00 || digest)`).
+pub fn record_leaf_digest(leaf_bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(leaf_bytes).as_bytes()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EvidentialError {
@@ -150,7 +155,7 @@ pub struct SignedCheckpoint {
 impl SignedCheckpoint {
     pub fn signing_bytes(
         tree_size: u64,
-        mmr_root: &[u8; BLAKE3_LEN],
+        mmr_root: &[u8; 32],
         latest_record_hash: &[u8; 32],
         timestamp: u64,
     ) -> Vec<u8> {
@@ -201,6 +206,28 @@ pub struct EvidentialReceipt {
     pub leaf_digest_hex: String,
     pub inclusion_proof: InclusionProof,
     pub checkpoint: SignedCheckpoint,
+}
+
+impl EvidentialReceipt {
+    pub fn verify_inclusion(&self) -> Result<(), EvidentialError> {
+        if self.mmr_profile != PROFILE_ID {
+            return Err(EvidentialError::ChainIntegrity(format!(
+                "unexpected MMR profile: expected {PROFILE_ID}, got {}",
+                self.mmr_profile
+            )));
+        }
+        let expected_leaf = record_leaf_digest(&self.record.mmr_leaf_bytes());
+        let receipt_leaf = decode_32(&self.leaf_digest_hex)?;
+        if receipt_leaf != expected_leaf {
+            return Err(EvidentialError::ChainIntegrity(
+                "receipt leaf_digest_hex disagrees with record".to_string(),
+            ));
+        }
+        let root = decode_32(&self.mmr_root_hex)?;
+        verify_inclusion_proof_checked(&receipt_leaf, &self.inclusion_proof, &root).map_err(|e| {
+            EvidentialError::ChainIntegrity(format!("AKG-MMR-v2 inclusion proof failed: {e}"))
+        })
+    }
 }
 
 pub trait ExternalCheckpointAnchor: Send + Sync {
@@ -335,7 +362,7 @@ pub trait EvidentialLogClient: Send + Sync {
         &self,
         first_size: u64,
         second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError>;
+    ) -> Result<ConsistencyProof, EvidentialError>;
     fn public_key_hex(&self) -> Result<String, EvidentialError>;
 }
 
@@ -373,7 +400,7 @@ impl EvidentialLogClient for FailClosedErrorClient {
         &self,
         _first_size: u64,
         _second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError> {
+    ) -> Result<ConsistencyProof, EvidentialError> {
         Err(EvidentialError::Unavailable(self.reason.clone()))
     }
     fn public_key_hex(&self) -> Result<String, EvidentialError> {
@@ -384,7 +411,7 @@ impl EvidentialLogClient for FailClosedErrorClient {
 struct DaemonState {
     wal_path: PathBuf,
     records: Vec<EvidentialRecord>,
-    mmr: Blake3Mmr,
+    mmr: Mmr,
     public_key_hex: String,
     signing_key: ml_dsa_65::PrivateKey,
     latest_checkpoint: Option<SignedCheckpoint>,
@@ -404,7 +431,7 @@ impl IsolatedEvidentialDaemon {
     ) -> Result<Self, EvidentialError> {
         let wal_path = wal_path.into();
         let mut records = Vec::new();
-        let mut mmr = Blake3Mmr::new();
+        let mut mmr = Mmr::new();
 
         if wal_path.exists() {
             let file = File::open(&wal_path).map_err(|e| EvidentialError::Io(e.to_string()))?;
@@ -415,7 +442,7 @@ impl IsolatedEvidentialDaemon {
                 }
                 let rec: EvidentialRecord = serde_json::from_str(&line)
                     .map_err(|e| EvidentialError::Serialization(e.to_string()))?;
-                mmr.push(&rec.mmr_leaf_bytes());
+                mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
                 records.push(rec);
             }
             EvidentialRecord::verify_slice(&records)?;
@@ -455,12 +482,12 @@ impl IsolatedEvidentialDaemon {
                 }
 
                 let leaf_digest = record_leaf_digest(&record.mmr_leaf_bytes());
-                state.mmr.push_leaf(leaf_digest);
+                state.mmr.append(leaf_digest);
                 state.records.push(record.clone());
 
-                let tree_size = state.mmr.len();
+                let tree_size = state.mmr.leaf_count();
                 let mmr_root = state.mmr.root();
-                let inclusion_proof = match state.mmr.inclusion_proof(index) {
+                let inclusion_proof = match state.mmr.generate_proof(index as usize) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::Err(format!("inclusion proof error: {e}")),
                 };
@@ -513,7 +540,22 @@ impl IsolatedEvidentialDaemon {
                 second_size,
             } => {
                 let state = self.state.lock().unwrap();
-                match state.mmr.consistency_proof(first_size, second_size) {
+                let total = state.mmr.leaf_count();
+                if first_size > second_size || second_size > total {
+                    return RpcResponse::Err(format!(
+                        "cannot prove consistency {first_size} -> {second_size}"
+                    ));
+                }
+                let proof_res = if second_size == total {
+                    state.mmr.generate_consistency_proof(first_size as usize)
+                } else {
+                    let mut prefix_mmr = Mmr::new();
+                    for rec in &state.records[..second_size as usize] {
+                        prefix_mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
+                    }
+                    prefix_mmr.generate_consistency_proof(first_size as usize)
+                };
+                match proof_res {
                     Ok(p) => RpcResponse::ConsistencyProof(p),
                     Err(e) => RpcResponse::Err(format!(
                         "cannot prove consistency {first_size} -> {second_size}: {e}"
@@ -550,7 +592,7 @@ enum RpcResponse {
     Len(usize),
     Records(Vec<EvidentialRecord>),
     Checkpoint(Option<SignedCheckpoint>),
-    ConsistencyProof(MmrConsistencyProof),
+    ConsistencyProof(ConsistencyProof),
     PublicKeyHex(String),
     Err(String),
 }
@@ -639,7 +681,7 @@ impl EvidentialLogClient for UnixEvidentialClient {
         &self,
         first_size: u64,
         second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError> {
+    ) -> Result<ConsistencyProof, EvidentialError> {
         match self.rpc(RpcRequest::ConsistencyProof {
             first_size,
             second_size,
@@ -659,10 +701,40 @@ impl EvidentialLogClient for UnixEvidentialClient {
     }
 }
 
+static EPHEMERAL_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct EphemeralDir {
+    path: PathBuf,
+}
+
+impl EphemeralDir {
+    fn create() -> Result<Self, EvidentialError> {
+        let seq = EPHEMERAL_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("arkhe-evidential-{pid}-{nanos}-{seq}"));
+        std::fs::create_dir_all(&path).map_err(|e| EvidentialError::Io(e.to_string()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 pub struct IsolatedDaemonHandle {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
-    _temp_dir: Option<tempfile::TempDir>,
+    _temp_dir: Option<EphemeralDir>,
 }
 
 impl IsolatedDaemonHandle {
@@ -749,7 +821,7 @@ pub fn spawn_isolated_daemon(
 }
 
 pub fn spawn_ephemeral_isolated_client() -> Result<Arc<dyn EvidentialLogClient>, EvidentialError> {
-    let dir = tempfile::tempdir().map_err(|e| EvidentialError::Io(e.to_string()))?;
+    let dir = EphemeralDir::create()?;
     let wal_path = dir.path().join("evidential.wal.jsonl");
     let anchor_path = dir.path().join("anchor.jsonl");
     let socket_path = dir.path().join("evidential.sock");
@@ -790,7 +862,7 @@ impl EvidentialLogClient for ManagedUnixClient {
         &self,
         first_size: u64,
         second_size: u64,
-    ) -> Result<MmrConsistencyProof, EvidentialError> {
+    ) -> Result<ConsistencyProof, EvidentialError> {
         self.inner.consistency_proof(first_size, second_size)
     }
     fn public_key_hex(&self) -> Result<String, EvidentialError> {
@@ -808,7 +880,7 @@ pub fn current_unix_timestamp() -> u64 {
 pub fn verify_records_against_anchor(
     records: &[EvidentialRecord],
     anchored: &SignedCheckpoint,
-    consistency_proof: Option<&MmrConsistencyProof>,
+    consistency_proof: Option<&ConsistencyProof>,
 ) -> Result<(), EvidentialError> {
     anchored.verify_signature()?;
     EvidentialRecord::verify_slice(records)?;
@@ -821,13 +893,23 @@ pub fn verify_records_against_anchor(
         )));
     }
 
-    let mut mmr = Blake3Mmr::new();
-    for rec in records {
-        mmr.push(&rec.mmr_leaf_bytes());
+    let mut mmr = Mmr::new();
+    let mut prefix_root = if anchored.tree_size == 0 {
+        Some(mmr.root())
+    } else {
+        None
+    };
+    for (idx, rec) in records.iter().enumerate() {
+        mmr.append(record_leaf_digest(&rec.mmr_leaf_bytes()));
+        if (idx as u64) + 1 == anchored.tree_size {
+            prefix_root = Some(mmr.root());
+        }
     }
 
     let anchored_root = decode_32(&anchored.mmr_root_hex)?;
-    let prefix_root = mmr.root_at(anchored.tree_size);
+    let prefix_root = prefix_root.ok_or_else(|| {
+        EvidentialError::AnchorMismatch("anchored tree_size out of range".to_string())
+    })?;
     if prefix_root != anchored_root {
         return Err(EvidentialError::AnchorMismatch(
             "prefix MMR root disagrees with externally anchored checkpoint".to_string(),
@@ -866,4 +948,59 @@ fn decode_32(hex_str: &str) -> Result<[u8; 32], EvidentialError> {
     bytes
         .try_into()
         .map_err(|_| EvidentialError::Crypto("expected 32-byte digest".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_daemon_emits_verifiable_akg_mmr_v2_inclusion_and_consistency_proofs() {
+        let dir = EphemeralDir::create().expect("ephemeral dir");
+        let wal_path = dir.path().join("evidential.wal.jsonl");
+        let socket_path = dir.path().join("evidential.sock");
+        let anchor = Arc::new(MemoryCheckpointAnchor::new());
+
+        let handle = spawn_isolated_daemon(wal_path, socket_path, Arc::clone(&anchor) as _, 2)
+            .expect("spawn daemon");
+        let client = handle.client();
+
+        let r1 = client.append(b"event-1".to_vec(), 10).expect("append 1");
+        let r2 = client.append(b"event-2".to_vec(), 20).expect("append 2");
+        let r3 = client.append(b"event-3".to_vec(), 30).expect("append 3");
+        let r4 = client.append(b"event-4".to_vec(), 40).expect("append 4");
+
+        for receipt in [&r1, &r2, &r3, &r4] {
+            receipt
+                .checkpoint
+                .verify_signature()
+                .expect("valid ML-DSA-65 sig");
+            assert_eq!(receipt.mmr_profile, PROFILE_ID);
+            assert_eq!(receipt.inclusion_proof.profile, PROFILE_ID);
+            receipt
+                .verify_inclusion()
+                .expect("AKG-MMR-v2 inclusion proof must pass");
+        }
+
+        let records = client.all_records().expect("all_records");
+        assert_eq!(records.len(), 4);
+
+        let anchored_at_2 = r2.checkpoint.clone();
+        let cons_2_to_4 = client.consistency_proof(2, 4).expect("consistency 2->4");
+        assert_eq!(cons_2_to_4.profile, PROFILE_ID);
+        verify_records_against_anchor(&records, &anchored_at_2, Some(&cons_2_to_4))
+            .expect("2->4 consistency proof against anchor must pass");
+
+        let cons_1_to_3 = client.consistency_proof(1, 3).expect("consistency 1->3");
+        assert_eq!(cons_1_to_3.old_size, 1);
+        assert_eq!(cons_1_to_3.new_size, 3);
+        verify_records_against_anchor(&records[..3], &r1.checkpoint, Some(&cons_1_to_3))
+            .expect("1->3 prefix consistency proof must pass");
+
+        let mut tampered = records.clone();
+        tampered[0].payload.push(0xAA);
+        assert!(
+            verify_records_against_anchor(&tampered, &anchored_at_2, Some(&cons_2_to_4)).is_err()
+        );
+    }
 }
