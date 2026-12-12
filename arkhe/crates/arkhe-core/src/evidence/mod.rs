@@ -603,13 +603,13 @@ pub fn evaluate_rfc0002_conformance(
     case_input: &serde_json::Value,
     trusted_keys: &[Vec<u8>],
 ) -> Result<String, EvidenceError> {
-    let mut trust_store = TrustStore::new();
+    let mut store = TrustStore::new();
     for key in trusted_keys {
         if let Ok(arr) = <[u8; ED25519_PUBLIC_KEY_LEN]>::try_from(key.as_slice()) {
-            trust_store.add_ed25519_key(arr);
+            store.add_ed25519_key(arr);
         }
     }
-    EvidenceVerifier::new(trust_store).evaluate_rfc0002_conformance(case_input)
+    EvidenceVerifier::new(store).evaluate_rfc0002_conformance(case_input)
 }
 
 /// Armazenamento explícito de chaves confiáveis (Ed25519 e ML-DSA-65).
@@ -675,6 +675,10 @@ impl TrustStore {
 
     pub fn contains_mldsa65(&self, public_key: &[u8]) -> bool {
         self.mldsa65_keys.contains(public_key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ed25519_keys.is_empty() && self.mldsa65_keys.is_empty()
     }
 
     pub fn verify_ed25519(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {

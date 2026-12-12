@@ -102,6 +102,14 @@ impl<P: Policy> ArkheKernel<P> {
             Err(Verdict::Denied {
                 reason: "autonomy limit exceeded".into(),
             })
+        } else if let Some(ref cap) = required_capability {
+            if !self.capabilities.has(cap) {
+                Err(Verdict::Denied {
+                    reason: format!("missing required capability: {}", cap.0),
+                })
+            } else {
+                self.evaluate_and_mint(action, operation_digest, required_capability.clone())
+            }
         } else {
             self.evaluate_and_mint(action, operation_digest, required_capability.clone())
         };
@@ -375,6 +383,7 @@ mod tests {
 
     #[test]
     fn kernel_authorizes_consequential_when_explicitly_enabled_and_executes() {
+        let (write_action, trust_store) = make_signed_write_action(b"exec-1");
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("write".into()));
         let limits = AutonomyLimits {
@@ -382,11 +391,9 @@ mod tests {
             allow_consequential: true,
         };
 
-        let (action, trust_store) = make_signed_write_action(b"journal-write-1");
-
         // Gate parcial sem cobertura de WriteFile deve falhar em modo fail-closed.
         let partial_kernel = ArkheKernel::new(FailClosedGate::new(), limits, caps.clone());
-        assert!(partial_kernel.authorize(&action).is_err());
+        assert!(partial_kernel.authorize(&write_action).is_err());
 
         let kernel = ArkheKernel::new(
             standard_gate(trust_store),
@@ -397,10 +404,14 @@ mod tests {
             caps,
         );
 
-        let auth = kernel.authorize(&action).expect(
-            "explicitly enabled consequential operation with valid context should be authorized",
+        let auth = kernel
+            .authorize(&write_action)
+            .expect("explicitly enabled consequential operation should be authorized");
+        assert_eq!(
+            auth.operation_digest(),
+            write_action.canonical_digest().unwrap()
         );
-        for inv in applicable_invariants(&action.operation) {
+        for inv in applicable_invariants(&write_action.operation) {
             assert!(auth.verified_invariants().contains(inv));
         }
 
