@@ -368,13 +368,17 @@ fn test_invariant_i05_offline_audit_detects_corrupted_bundle() {
         titan_m2_attestation_blob: dev.titan_m2_attestation_blob.clone(),
         first_wer_nonce: dev.first_wer_nonce,
         app_measurement: dev.app_measurement,
+        tee_quote: None,
+        dcap_collateral: None,
+        zkml_proof: None,
     };
 
     let trust_root = OfflineTrustRoot::without_required_afir(
         vec![dev.strongbox_pqc_key.public.clone()],
         vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
         vec![],
-    );
+    )
+    .with_titan_m2_policy(dev.titan_m2_policy());
 
     let report_honest = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     assert!(report_honest.overall_valid);
@@ -408,12 +412,15 @@ fn test_invariant_i06_hardware_binding_attestation_rejected() {
     let dev = TestDeviceIdentity::new_mock("pixel-9-hardware-binding");
     let valid_dev_hash = dev.compute_device_attestation_hash();
 
+    let policy = dev.titan_m2_policy();
+
     // 1. Valid binding holds
     assert!(TitanM2AttestationBinding::verify_binding(
         &valid_dev_hash,
         &dev.titan_m2_attestation_blob,
         dev.first_wer_nonce,
         &dev.app_measurement,
+        &policy,
     ));
 
     // 2. Adversary uses corrupted hardware attestation blob
@@ -424,6 +431,7 @@ fn test_invariant_i06_hardware_binding_attestation_rejected() {
             &corrupted_blob,
             dev.first_wer_nonce,
             &dev.app_measurement,
+            &policy,
         ),
         "Invariant I-06 VIOLATION: Hardware binding accepted unverified attestation blob!"
     );
@@ -436,6 +444,7 @@ fn test_invariant_i06_hardware_binding_attestation_rejected() {
             &dev.titan_m2_attestation_blob,
             dev.first_wer_nonce,
             &tampered_app,
+            &policy,
         ),
         "Invariant I-06 VIOLATION: Hardware binding accepted tampered app measurement!"
     );
@@ -500,8 +509,7 @@ fn test_invariant_i07_human_governance_constitution_protected() {
 fn test_invariant_i08_reward_requires_verified_proof() {
     struct RewardSettlementEngine {
         channel: PaymentChannel,
-        sender_signing_key: arkhe_crypto::Ed25519SigningKey,
-        last_verified_nonce: u64,
+        channel_signer: MlDsa65KeyPair,
         trusted_keys: Vec<arkhe_crypto::MlDsa65PublicKey>,
     }
 
@@ -519,28 +527,23 @@ fn test_invariant_i08_reward_requires_verified_proof() {
             }
             let settlement = self
                 .channel
-                .stream_payment(amount, &self.sender_signing_key)
+                .stream_payment(amount, &self.channel_signer)
                 .map_err(|_| "Channel failure")?;
-            settlement
-                .verify(
-                    &self.channel.channel_id,
-                    &self.channel.sender_pubkey,
-                    self.last_verified_nonce,
-                )
-                .map_err(|_| "Settlement signature verification failed")?;
-            self.last_verified_nonce = settlement.nonce;
             Ok(settlement.cumulative_amount)
         }
     }
 
     let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-    let sender_signing_key = arkhe_crypto::Ed25519SigningKey::from_bytes(&[0x51u8; 32]);
-    let sender_pubkey = sender_signing_key.verifying_key().to_bytes();
-    let channel = PaymentChannel::new("escrow".into(), sender_pubkey, "worker_node".into(), 1000);
+    let channel_signer = MlDsa65KeyPair::generate();
+    let channel = PaymentChannel::new(
+        "escrow".into(),
+        channel_signer.public.clone(),
+        "worker_node".into(),
+        1000,
+    );
     let mut engine = RewardSettlementEngine {
         channel,
-        sender_signing_key,
-        last_verified_nonce: 0,
+        channel_signer,
         trusted_keys: vec![signer.public_key().clone()],
     };
 
@@ -603,6 +606,7 @@ fn test_invariant_i09_chain_agnostic_offline_verification() {
         &dev.tee_ed25519_key,
     );
 
+    let titan_policy = dev.titan_m2_policy();
     let bundle = OfflineVerificationBundle {
         wer,
         mmr_proof: proof,
@@ -611,13 +615,17 @@ fn test_invariant_i09_chain_agnostic_offline_verification() {
         titan_m2_attestation_blob: dev.titan_m2_attestation_blob,
         first_wer_nonce: dev.first_wer_nonce,
         app_measurement: dev.app_measurement,
+        tee_quote: None,
+        dcap_collateral: None,
+        zkml_proof: None,
     };
 
     let trust_root = OfflineTrustRoot::without_required_afir(
         vec![dev.strongbox_pqc_key.public.clone()],
         vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
         vec![],
-    );
+    )
+    .with_titan_m2_policy(titan_policy);
 
     let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     assert!(

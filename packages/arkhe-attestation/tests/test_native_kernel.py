@@ -150,6 +150,13 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
         signature=sig,
     )
     assert att.verify_mldsa65(pk, sig, trusted_keys=[pk]) is True
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    hybrid_att = att.sign_hybrid(ed_sk, ed_pk, sk, pk)
+    assert evaluate(
+        hybrid_att,
+        trusted_ed25519_keys=[ed_pk],
+        trusted_mldsa65_keys=[pk],
+    ).allowed is True
     assert evaluate(att).allowed is False
     signed_att = att.with_mldsa65_signature(pk, sk)
     assert evaluate(signed_att, trusted_keys=[pk]).allowed is True

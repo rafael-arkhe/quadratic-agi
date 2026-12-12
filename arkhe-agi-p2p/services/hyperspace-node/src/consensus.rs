@@ -1,120 +1,209 @@
+use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
-use arkhe_openclaw::{ProposalVerdict, SelfImprovementProposal};
-use governance_sidecar::{
-    current_unix_timestamp, GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier,
-};
-use std::collections::HashMap;
-use thiserror::Error;
+use std::collections::BTreeMap;
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
-pub enum ConsensusGovernanceError {
-    #[error("Verificador do sidecar de governança não configurado (fail-closed)")]
-    GovernanceVerifierNotConfigured,
-    #[error("Falha na verificação de governança do sidecar: {0}")]
-    Lease(#[from] LeaseError),
+/// Authenticated peer endpoint in the Mysticeti DAG cluster.
+#[derive(Clone, Debug)]
+pub struct PeerEndpoint {
+    pub node_id: String,
+    pub addr: SocketAddr,
+    pub pubkey: [u8; 32],
 }
 
+/// Real Mysticeti DAG consensus engine with authenticated P2P transport and
+/// cluster-synchronized AFiR replay protection.
+#[derive(Clone)]
 pub struct MysticetiConsensusEngine {
     pub node_id: String,
-    pub dag: MysticetiDagState,
-    governance_verifier: Option<SidecarVerifier>,
-    accepted_weight_cids: Vec<String>,
-    accepted_constitutional_updates: Vec<String>,
+    signing_key: Arc<SigningKey>,
+    peers: Arc<Mutex<Vec<PeerEndpoint>>>,
+    allowed_clients: Arc<Mutex<Vec<[u8; 32]>>>,
+    trusted_afir_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
+    pub dag: Arc<Mutex<MysticetiDagState>>,
+    replay_guard: Arc<Mutex<AfirReplayGuard>>,
+    anchored_afir_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
+    anchored_mmr_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
 }
 
 impl MysticetiConsensusEngine {
+    /// Initializes the consensus engine with an empty (fail-closed) gateway trust policy.
     pub fn new(node_id: String) -> Self {
+        let signing_key = SigningKey::generate(&mut OsRng);
+        Self::with_signing_key(node_id, signing_key, AfirReplayPolicy::default())
+    }
+
+    pub fn with_signing_key(
+        node_id: String,
+        signing_key: SigningKey,
+        replay_policy: AfirReplayPolicy,
+    ) -> Self {
         Self {
             node_id,
-            dag: MysticetiDagState::new(),
-            governance_verifier: None,
-            accepted_weight_cids: Vec::new(),
-            accepted_constitutional_updates: Vec::new(),
+            signing_key: Arc::new(signing_key),
+            peers: Arc::new(Mutex::new(Vec::new())),
+            allowed_clients: Arc::new(Mutex::new(Vec::new())),
+            trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
+            dag: Arc::new(Mutex::new(MysticetiDagState::new())),
+            replay_guard: Arc::new(Mutex::new(AfirReplayGuard::new(replay_policy))),
+            anchored_afir_roots: Arc::new(Mutex::new(HashMap::new())),
+            anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    pub fn add_peer(&self, peer: PeerEndpoint) {
+        let mut peers = self.peers.lock().unwrap();
+        if !peers.iter().any(|p| p.pubkey == peer.pubkey) {
+            peers.push(peer);
+        }
+    }
+
+    pub fn allow_client(&self, pubkey: [u8; 32]) {
+        let mut clients = self.allowed_clients.lock().unwrap();
+        if !clients.contains(&pubkey) {
+            clients.push(pubkey);
+        }
+    }
+
+    pub fn add_trusted_afir_key(&self, key: MlDsa65PublicKey) {
+        let mut keys = self.trusted_afir_keys.lock().unwrap();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    pub fn is_block_finalized(&self, block_hash: &Digest32) -> bool {
+        self.dag.lock().unwrap().is_finalized(block_hash)
+    }
+
+    pub fn is_afir_root_anchored(&self, inference_root: &Digest32) -> bool {
+        self.anchored_afir_roots
+            .lock()
+            .unwrap()
+            .contains_key(inference_root)
+    }
+
+    pub fn is_mmr_root_anchored(&self, bagged_peak_hash: &Digest32) -> bool {
+        self.anchored_mmr_roots
+            .lock()
+            .unwrap()
+            .contains_key(bagged_peak_hash)
+    }
+
+    pub fn current_round(&self) -> u64 {
+        self.dag.lock().unwrap().get_round()
+    }
+
+    pub fn replay_snapshot(&self) -> AfirReplaySnapshot {
+        self.replay_guard.lock().unwrap().snapshot()
+    }
+
+    fn now_unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    fn is_authorized_peer(&self, pubkey: &[u8; 32]) -> bool {
+        self.peers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| &p.pubkey == pubkey)
+    }
+
+    fn is_authorized_submitter(&self, pubkey: &[u8; 32]) -> bool {
+        let clients = self.allowed_clients.lock().unwrap();
+        let peers = self.peers.lock().unwrap();
+        if clients.is_empty() && peers.is_empty() {
+            // Standalone mode with no explicit ACL configured
+            return true;
+        }
+        clients.contains(pubkey) || peers.iter().any(|p| &p.pubkey == pubkey)
+    }
+
+    /// Binds a real TCP listener and spawns the authenticated P2P accept loop.
+    pub async fn bind_and_serve(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let engine = self.clone();
+
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _remote)) = listener.accept().await {
+                let conn_engine = engine.clone();
+                tokio::spawn(async move {
+                    let _ = conn_engine.handle_connection(stream).await;
+                });
+            }
+        });
+
+        Ok((local_addr, handle))
+    }
+
+    /// Initializes the consensus engine with pinned L1 validators and an empty (fail-closed)
+    /// L4 gateway trust policy.
     pub fn with_validators(
         node_id: String,
-        validators: HashMap<String, [u8; 32]>,
+        validators: BTreeMap<String, MlDsa65PublicKey>,
     ) -> Result<Self, ConsensusError> {
         Ok(Self {
             node_id,
-            dag: MysticetiDagState::with_validators(validators)?,
-            governance_verifier: None,
-            accepted_weight_cids: Vec::new(),
-            accepted_constitutional_updates: Vec::new(),
+            dag: MysticetiDagState::from_committee(validators)?,
         })
     }
 
-    pub fn with_governance_verifier(node_id: String, verifier: SidecarVerifier) -> Self {
-        Self {
-            node_id,
-            dag: MysticetiDagState::new(),
-            governance_verifier: Some(verifier),
-            accepted_weight_cids: Vec::new(),
-            accepted_constitutional_updates: Vec::new(),
+    /// Configures pinned L4 Governance Gateway trust roots and quorum threshold.
+    pub fn with_gateway_policy(mut self, gateway_policy: GatewayTrustPolicy) -> Self {
+        self.gateway_policy = gateway_policy;
+        self
+    }
+
+    /// Returns whether `proposal_id` has been admitted into consensus.
+    pub fn is_proposal_admitted(&self, proposal_id: &Digest32) -> bool {
+        self.admitted_proposals.contains_key(proposal_id)
+    }
+
+    /// Admits an RSI `SelfImprovementProposal` into Mysticeti consensus ONLY if accompanied
+    /// by valid hybrid-signed admission certificate(s) from pinned L4 Governance Gateway(s).
+    ///
+    /// Fails closed whenever the gateway trust policy is empty, certificates are missing,
+    /// signatures are invalid, or bindings (`proposal_id`, `final_accumulator_hash`,
+    /// `delta_bundle_digest`) do not match.
+    pub fn admit_rsi_proposal(
+        &mut self,
+        proposal: SelfImprovementProposal,
+        certificates: &[RsiAdmissionCertificate],
+        expected_delta_bundle_digest: &Digest32,
+    ) -> Result<Digest32, ConsensusAdmissionError> {
+        if self.gateway_policy.trusted_gateways.is_empty()
+            || self.gateway_policy.required_quorum == 0
+        {
+            return Err(ConsensusAdmissionError::GatewayTrustUnconfigured);
         }
-    }
+        if certificates.is_empty() {
+            return Err(ConsensusAdmissionError::MissingAdmissionCertificate);
+        }
+        if !proposal.verify_id() {
+            return Err(ConsensusAdmissionError::InvalidProposalId);
+        }
 
-    pub fn accepted_weight_cids(&self) -> &[String] {
-        &self.accepted_weight_cids
-    }
-
-    pub fn accepted_constitutional_updates(&self) -> &[String] {
-        &self.accepted_constitutional_updates
-    }
-
-    /// Verifies a signed sidecar lease and (when `RequiresHumanQuorum` or protected update applies)
-    /// a sidecar-verified `HumanQuorumCertificate` before accepting a weight CID update.
-    pub fn accept_weight_update(
-        &mut self,
-        proposal: &SelfImprovementProposal,
-        verdict: &ProposalVerdict,
-        is_protected_update: bool,
-        lease: &GateDecisionLease,
-        human_quorum_cert: Option<&HumanQuorumCertificate>,
-    ) -> Result<(), ConsensusGovernanceError> {
-        let verifier = self
-            .governance_verifier
-            .as_ref()
-            .ok_or(ConsensusGovernanceError::GovernanceVerifierNotConfigured)?;
-        verifier.verify_proposal_commit(
-            proposal,
-            verdict,
-            is_protected_update,
-            lease,
-            human_quorum_cert,
-            current_unix_timestamp(),
+        self.gateway_policy.verify_certificates(
+            certificates,
+            &proposal.proposal_id,
+            &proposal.eval_verdict_hash,
+            expected_delta_bundle_digest,
         )?;
-        self.accepted_weight_cids
-            .push(proposal.new_weights_cid.clone());
-        Ok(())
-    }
 
-    /// Constitutional updates are always protected under Invariant I-07 and MUST carry
-    /// both a valid sidecar lease and a verified `HumanQuorumCertificate`.
-    pub fn accept_constitutional_update(
-        &mut self,
-        proposal: &SelfImprovementProposal,
-        verdict: &ProposalVerdict,
-        lease: &GateDecisionLease,
-        human_quorum_cert: Option<&HumanQuorumCertificate>,
-    ) -> Result<(), ConsensusGovernanceError> {
-        let verifier = self
-            .governance_verifier
-            .as_ref()
-            .ok_or(ConsensusGovernanceError::GovernanceVerifierNotConfigured)?;
-        verifier.verify_proposal_commit(
-            proposal,
-            verdict,
-            true,
-            lease,
-            human_quorum_cert,
-            current_unix_timestamp(),
-        )?;
-        self.accepted_constitutional_updates
-            .push(proposal.proposal_id.to_hex());
-        Ok(())
+        let proposal_id = proposal.proposal_id;
+        self.admitted_proposals.insert(proposal_id, proposal);
+        Ok(proposal_id)
     }
 
     pub async fn start(&self) {
@@ -125,142 +214,91 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_core::hash_blake3;
-    use arkhe_openclaw::BftVote;
+    use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
     use ed25519_dalek::SigningKey;
-    use governance_sidecar::{GovernanceConfig, GovernanceEngine, HumanQuorumSignature};
+    use rand::rngs::OsRng;
 
-    fn key(seed: u64) -> SigningKey {
-        let mut b = [0u8; 32];
-        b[..8].copy_from_slice(&seed.to_le_bytes());
-        SigningKey::from_bytes(&b)
-    }
-
-    type KeyList = Vec<(String, SigningKey)>;
-
-    fn setup_governance() -> (GovernanceEngine, KeyList, KeyList) {
-        let mut validators = HashMap::new();
-        let mut val_keys = Vec::new();
-        for i in 0..4u64 {
-            let sk = key(10 + i);
-            let id = format!("v{i}");
-            validators.insert(id.clone(), sk.verifying_key());
-            val_keys.push((id, sk));
-        }
-        let mut human_ops = HashMap::new();
-        let mut op_keys = Vec::new();
-        for i in 0..2u64 {
-            let sk = key(100 + i);
-            let id = format!("op{i}");
-            human_ops.insert(id.clone(), sk.verifying_key());
-            op_keys.push((id, sk));
-        }
-        let engine = GovernanceEngine::new(GovernanceConfig {
-            sidecar_signing_key: key(999),
-            validators,
-            byzantine_nodes: 1,
-            human_operators: human_ops,
-            human_quorum_threshold: 2,
-            lease_ttl_secs: 120,
-            ledger_path: None,
-            trusted_telemetry_pubkeys: Vec::new(),
-        })
-        .unwrap();
-        (engine, val_keys, op_keys)
+    fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {
+        let pqc = MlDsa65KeyPair::generate();
+        let mut rng = OsRng;
+        let ed = SigningKey::generate(&mut rng);
+        let root = GatewayTrustRoot {
+            gateway_id: "gw-1".into(),
+            pqc_pubkey: pqc.public.clone(),
+            ed25519_pubkey: ed.verifying_key().to_bytes(),
+        };
+        (pqc, ed, root)
     }
 
     #[test]
-    fn test_hyperspace_rejects_without_human_quorum_and_accepts_with_certificate() {
-        let (mut gov, val_keys, op_keys) = setup_governance();
-        let mut consensus =
-            MysticetiConsensusEngine::with_governance_verifier("hs-1".into(), gov.verifier());
-
+    fn test_hyperspace_fails_closed_without_valid_gateway_certificate() {
+        let (pqc, ed, root) = make_gateway();
+        let acc_hash = arkhe_core::hash_blake3(b"acc-final");
+        let delta_digest = arkhe_core::hash_blake3(b"delta-bundle");
+        let event_id = arkhe_core::hash_blake3(b"nostr-event-id");
         let proposal = SelfImprovementProposal::new(
-            "quadratic-agi".into(),
-            "Upgrade weights".into(),
-            "bafk2-weights-v9".into(),
-            hash_blake3(b"eval-ok"),
-            current_unix_timestamp(),
+            "trainer-1".into(),
+            "RSI v3.3 update".into(),
+            "bafk2-blake3-weights".into(),
+            acc_hash,
+            1770000100,
         );
-        let votes: Vec<BftVote> = val_keys[0..3]
-            .iter()
-            .map(|(id, sk)| {
-                BftVote::new_signed(id.clone(), proposal.proposal_id, true, 1, sk).unwrap()
-            })
-            .collect();
+        let cert = RsiAdmissionCertificate::issue(
+            proposal.proposal_id,
+            acc_hash,
+            delta_digest,
+            event_id,
+            1770000105,
+            "gw-1".into(),
+            &pqc,
+            &ed,
+        )
+        .unwrap();
 
-        let sub = gov
-            .submit_proposal("hs-1", proposal.clone(), 1, true, None, votes, None)
-            .unwrap();
-        assert_eq!(sub.verdict, ProposalVerdict::RequiresHumanQuorum);
-
-        let sigs: Vec<HumanQuorumSignature> = op_keys
-            .iter()
-            .map(|(id, sk)| {
-                HumanQuorumSignature::new_signed(
-                    id.clone(),
-                    &proposal,
-                    &proposal.eval_verdict_hash.to_hex(),
-                    sk,
-                )
-                .unwrap()
-            })
-            .collect();
-        let certified = gov
-            .submit_human_quorum_signatures("hs-1", &sub.proposal_id, sigs)
-            .unwrap();
-        let cert = certified.human_quorum_certificate.unwrap();
-        let lease = certified.lease.unwrap();
-
-        // Missing human quorum certificate when RequiresHumanQuorum applies -> rejected
-        let err_missing = consensus.accept_weight_update(
-            &proposal,
-            &ProposalVerdict::RequiresHumanQuorum,
-            true,
-            &lease,
-            None,
-        );
+        // 1. Default engine (no pinned gateway) fails closed
+        let mut unconfigured = MysticetiConsensusEngine::new("node-1".into());
         assert_eq!(
-            err_missing,
-            Err(ConsensusGovernanceError::Lease(
-                LeaseError::MissingHumanQuorumCertificate
-            ))
+            unconfigured.admit_rsi_proposal(
+                proposal.clone(),
+                std::slice::from_ref(&cert),
+                &delta_digest
+            ),
+            Err(ConsensusAdmissionError::GatewayTrustUnconfigured)
         );
 
-        // Protected constitutional update with ApprovedByBft but no human quorum cert -> rejected
-        let err_const = consensus.accept_constitutional_update(
-            &proposal,
-            &ProposalVerdict::ApprovedByBft,
-            &lease,
-            None,
-        );
+        // 2. Configured engine rejects missing certificate
+        let mut engine = MysticetiConsensusEngine::new("node-1".into())
+            .with_gateway_policy(GatewayTrustPolicy::single(root));
         assert_eq!(
-            err_const,
-            Err(ConsensusGovernanceError::Lease(
-                LeaseError::ProtectedUpdateRequiresHumanQuorum
-            ))
+            engine.admit_rsi_proposal(proposal.clone(), &[], &delta_digest),
+            Err(ConsensusAdmissionError::MissingAdmissionCertificate)
         );
 
-        // Valid lease + verified human quorum certificate -> accepted
-        consensus
-            .accept_weight_update(
-                &proposal,
-                &ProposalVerdict::RequiresHumanQuorum,
-                true,
-                &lease,
-                Some(&cert),
-            )
-            .unwrap();
-        assert_eq!(consensus.accepted_weight_cids(), &["bafk2-weights-v9"]);
+        // 3. Configured engine rejects untrusted gateway certificate
+        let (rogue_pqc, rogue_ed, _) = make_gateway();
+        let rogue_cert = RsiAdmissionCertificate::issue(
+            proposal.proposal_id,
+            acc_hash,
+            delta_digest,
+            event_id,
+            1770000105,
+            "gw-1".into(),
+            &rogue_pqc,
+            &rogue_ed,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.admit_rsi_proposal(proposal.clone(), &[rogue_cert], &delta_digest),
+            Err(ConsensusAdmissionError::InvalidCertificate(
+                CryptoError::UntrustedKey
+            ))
+        ));
 
-        consensus
-            .accept_constitutional_update(
-                &proposal,
-                &ProposalVerdict::RequiresHumanQuorum,
-                &lease,
-                Some(&cert),
-            )
-            .unwrap();
-        assert_eq!(consensus.accepted_constitutional_updates().len(), 1);
+        // 4. Valid pinned gateway certificate is admitted
+        assert_eq!(
+            engine.admit_rsi_proposal(proposal.clone(), &[cert], &delta_digest),
+            Ok(proposal.proposal_id)
+        );
+        assert!(engine.is_proposal_admitted(&proposal.proposal_id));
     }
 }

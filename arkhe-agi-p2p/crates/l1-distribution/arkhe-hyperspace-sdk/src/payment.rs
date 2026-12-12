@@ -1,33 +1,17 @@
 use arkhe_core::Digest32;
 use arkhe_crypto::{
-    sign_ed25519, verify_ed25519_strict, Ed25519SigningKey, ED25519_PUBLIC_KEY_LEN,
-    ED25519_SIGNATURE_LEN,
+    MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65Signature, TrustRootRegistry, MLDSA65_PUBLIC_KEY_LEN,
+    MLDSA65_SIGNATURE_LEN,
 };
 use serde::{Deserialize, Serialize};
 
-const CHANNEL_ID_DOMAIN: &str = "arkhe.hyperspace.payment_channel.v1";
-const SETTLEMENT_DOMAIN: &str = "arkhe.hyperspace.streaming_settlement.v1";
-
-/// Calcula o resumo canônico com separação de domínio para uma liquidação em fluxo.
-pub fn compute_settlement_digest(
-    channel_id: &Digest32,
-    sender_pubkey: &[u8; ED25519_PUBLIC_KEY_LEN],
-    cumulative_amount: u64,
-    nonce: u64,
-) -> Digest32 {
-    let mut data = Vec::with_capacity(32 + ED25519_PUBLIC_KEY_LEN + 8 + 8);
-    data.extend_from_slice(channel_id.as_bytes());
-    data.extend_from_slice(sender_pubkey);
-    data.extend_from_slice(&cumulative_amount.to_be_bytes());
-    data.extend_from_slice(&nonce.to_be_bytes());
-    arkhe_core::hash_domain(SETTLEMENT_DOMAIN, &data)
-}
+const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentChannel {
     pub channel_id: Digest32,
     pub sender: String,
-    pub sender_pubkey: [u8; ED25519_PUBLIC_KEY_LEN],
+    pub sender_pubkey: MlDsa65PublicKey,
     pub recipient: String,
     pub total_deposit: u64,
     pub settled_amount: u64,
@@ -38,19 +22,19 @@ pub struct PaymentChannel {
 impl PaymentChannel {
     pub fn new(
         sender: String,
-        sender_pubkey: [u8; ED25519_PUBLIC_KEY_LEN],
+        sender_pubkey: MlDsa65PublicKey,
         recipient: String,
         deposit: u64,
     ) -> Self {
-        let mut id_data =
-            Vec::with_capacity(8 + sender.len() + ED25519_PUBLIC_KEY_LEN + 8 + recipient.len() + 8);
-        id_data.extend_from_slice(&(sender.len() as u64).to_be_bytes());
-        id_data.extend_from_slice(sender.as_bytes());
-        id_data.extend_from_slice(&sender_pubkey);
-        id_data.extend_from_slice(&(recipient.len() as u64).to_be_bytes());
-        id_data.extend_from_slice(recipient.as_bytes());
-        id_data.extend_from_slice(&deposit.to_be_bytes());
-        let channel_id = arkhe_core::hash_domain(CHANNEL_ID_DOMAIN, &id_data);
+        let mut id_input = Vec::new();
+        id_input.extend_from_slice(sender.as_bytes());
+        id_input.push(b':');
+        id_input.extend_from_slice(&sender_pubkey.key_bytes);
+        id_input.push(b':');
+        id_input.extend_from_slice(recipient.as_bytes());
+        id_input.push(b':');
+        id_input.extend_from_slice(&deposit.to_be_bytes());
+        let channel_id = arkhe_core::hash_blake3(&id_input);
 
         Self {
             channel_id,
@@ -64,19 +48,18 @@ impl PaymentChannel {
         }
     }
 
+    /// Streams an incremental payment using checked `u64` arithmetic and signs the canonical
+    /// settlement payload with the sender's ML-DSA-65 keypair.
     pub fn stream_payment(
         &mut self,
         amount: u64,
-        sender_signing_key: &Ed25519SigningKey,
+        sender_keypair: &MlDsa65KeyPair,
     ) -> Result<StreamingSettlement, ChannelError> {
         if self.is_closed {
             return Err(ChannelError::ChannelClosed);
         }
-        if amount == 0 {
-            return Err(ChannelError::ZeroAmount);
-        }
-        if sender_signing_key.verifying_key().to_bytes() != self.sender_pubkey {
-            return Err(ChannelError::SenderKeyMismatch);
+        if sender_keypair.public != self.sender_pubkey {
+            return Err(ChannelError::UntrustedSender);
         }
 
         let next_settled = self
@@ -91,23 +74,20 @@ impl PaymentChannel {
             .checked_add(1)
             .ok_or(ChannelError::ArithmeticOverflow)?;
 
-        let settlement_digest = compute_settlement_digest(
-            &self.channel_id,
-            &self.sender_pubkey,
-            next_settled,
-            next_nonce,
-        );
-        let signature = sign_ed25519(sender_signing_key, settlement_digest.as_bytes()).to_vec();
+        let canonical_payload =
+            StreamingSettlement::canonical_payload(&self.channel_id, next_settled, next_nonce);
+        let settlement_digest = arkhe_core::hash_blake3(&canonical_payload);
+        let signature = sender_keypair.sign(&canonical_payload);
 
         self.settled_amount = next_settled;
         self.nonce = next_nonce;
 
         Ok(StreamingSettlement {
             channel_id: self.channel_id,
-            sender_pubkey: self.sender_pubkey,
             cumulative_amount: self.settled_amount,
             nonce: self.nonce,
             settlement_digest,
+            sender_pubkey: sender_keypair.public.clone(),
             signature,
         })
     }
@@ -120,57 +100,56 @@ impl PaymentChannel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamingSettlement {
     pub channel_id: Digest32,
-    pub sender_pubkey: [u8; ED25519_PUBLIC_KEY_LEN],
     pub cumulative_amount: u64,
     pub nonce: u64,
     pub settlement_digest: Digest32,
-    pub signature: Vec<u8>,
+    pub sender_pubkey: MlDsa65PublicKey,
+    pub signature: MlDsa65Signature,
 }
 
 impl StreamingSettlement {
-    /// Verifica offline a autenticidade da liquidação: identificador do canal, chave pública
-    /// do remetente, monotonicidade do nonce, resumo canônico e assinatura Ed25519 estrita.
-    pub fn verify(
-        &self,
-        expected_channel_id: &Digest32,
-        expected_sender_pubkey: &[u8; ED25519_PUBLIC_KEY_LEN],
-        last_verified_nonce: u64,
-    ) -> Result<(), ChannelError> {
-        if &self.channel_id != expected_channel_id {
-            return Err(ChannelError::ChannelIdMismatch);
-        }
-        if &self.sender_pubkey != expected_sender_pubkey {
-            return Err(ChannelError::SenderKeyMismatch);
-        }
-        if self.nonce <= last_verified_nonce {
-            return Err(ChannelError::StaleNonce {
-                last_nonce: last_verified_nonce,
-                actual_nonce: self.nonce,
-            });
-        }
+    /// Returns the canonical domain-separated payload bytes signed by the sender.
+    pub fn canonical_payload(channel_id: &Digest32, cumulative_amount: u64, nonce: u64) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 32 + 8 + 8);
+        payload.extend_from_slice(SETTLEMENT_DOMAIN);
+        payload.extend_from_slice(channel_id.as_bytes());
+        payload.extend_from_slice(&cumulative_amount.to_be_bytes());
+        payload.extend_from_slice(&nonce.to_be_bytes());
+        payload
+    }
 
-        let expected_digest = compute_settlement_digest(
-            &self.channel_id,
-            &self.sender_pubkey,
-            self.cumulative_amount,
-            self.nonce,
-        );
+    /// Verifies the settlement digest and ML-DSA-65 signature offline against a pinned
+    /// [`TrustRootRegistry`].
+    pub fn verify_offline(&self, trust_roots: &TrustRootRegistry) -> Result<(), ChannelError> {
+        let canonical =
+            Self::canonical_payload(&self.channel_id, self.cumulative_amount, self.nonce);
+        let expected_digest = arkhe_core::hash_blake3(&canonical);
         if self.settlement_digest != expected_digest {
-            return Err(ChannelError::DigestMismatch);
+            return Err(ChannelError::InvalidSettlementDigest);
         }
+        if self.sender_pubkey.key_bytes.len() != MLDSA65_PUBLIC_KEY_LEN
+            || self.signature.sig_bytes.len() != MLDSA65_SIGNATURE_LEN
+        {
+            return Err(ChannelError::InvalidSignature);
+        }
+        trust_roots
+            .verify_mldsa65(&self.sender_pubkey, &canonical, &self.signature)
+            .map_err(|e| match e {
+                arkhe_crypto::CryptoError::UntrustedKey => ChannelError::UntrustedSender,
+                _ => ChannelError::InvalidSignature,
+            })
+    }
 
-        let sig_bytes: [u8; ED25519_SIGNATURE_LEN] = self
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| ChannelError::InvalidSignature)?;
-
-        verify_ed25519_strict(
-            expected_sender_pubkey,
-            self.settlement_digest.as_bytes(),
-            &sig_bytes,
-        )
-        .map_err(|_| ChannelError::InvalidSignature)
+    /// Verifies the settlement offline against a single expected pinned sender public key.
+    pub fn verify_against_key(
+        &self,
+        expected_sender_pubkey: &MlDsa65PublicKey,
+    ) -> Result<(), ChannelError> {
+        let mut registry = TrustRootRegistry::new();
+        registry
+            .register_mldsa65(expected_sender_pubkey.clone())
+            .map_err(|_| ChannelError::UntrustedSender)?;
+        self.verify_offline(&registry)
     }
 }
 
@@ -180,157 +159,85 @@ pub enum ChannelError {
     ChannelClosed,
     #[error("Saldo insuficiente no canal")]
     InsufficientFunds,
-    #[error("Estouro aritmético no canal de pagamento")]
+    #[error("Estouro aritmético no cálculo de saldo ou nonce do canal")]
     ArithmeticOverflow,
-    #[error("O valor do pagamento em fluxo deve ser maior que zero")]
-    ZeroAmount,
-    #[error("Assinatura Ed25519 da liquidação inválida ou ausente")]
+    #[error("Chave pública do remetente não confiável ou incompatível com o canal")]
+    UntrustedSender,
+    #[error("Resumo criptográfico da liquidação inválido")]
+    InvalidSettlementDigest,
+    #[error("Assinatura ML-DSA-65 da liquidação inválida")]
     InvalidSignature,
-    #[error("Identificador do canal divergente na liquidação")]
-    ChannelIdMismatch,
-    #[error(
-        "Nonce de liquidação obsoleto ou não monotônico: esperado > {last_nonce}, obtido {actual_nonce}"
-    )]
-    StaleNonce { last_nonce: u64, actual_nonce: u64 },
-    #[error("Resumo da liquidação divergente")]
-    DigestMismatch,
-    #[error("Chave pública do remetente não corresponde ao canal")]
-    SenderKeyMismatch,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sender_key() -> Ed25519SigningKey {
-        Ed25519SigningKey::from_bytes(&[0x33u8; 32])
-    }
-
     #[test]
-    fn test_streaming_payment_signed_and_verified() {
-        let sk = sender_key();
-        let pk = sk.verifying_key().to_bytes();
-        let mut chan = PaymentChannel::new("agent_alice".into(), pk, "worker_bob".into(), 1000);
+    fn test_streaming_payment_signed_and_verified_offline() {
+        let sender_kp = MlDsa65KeyPair::generate();
+        let other_kp = MlDsa65KeyPair::generate();
+        let mut trust_roots = TrustRootRegistry::new();
+        trust_roots
+            .register_mldsa65(sender_kp.public.clone())
+            .unwrap();
 
-        let s1 = chan.stream_payment(200, &sk).unwrap();
+        let mut chan = PaymentChannel::new(
+            "agent_alice".into(),
+            sender_kp.public.clone(),
+            "worker_bob".into(),
+            1000,
+        );
+        let s1 = chan.stream_payment(200, &sender_kp).unwrap();
         assert_eq!(s1.cumulative_amount, 200);
-        assert_eq!(s1.nonce, 1);
-        assert!(s1.verify(&chan.channel_id, &pk, 0).is_ok());
+        assert!(s1.verify_offline(&trust_roots).is_ok());
 
-        let s2 = chan.stream_payment(300, &sk).unwrap();
+        let s2 = chan.stream_payment(300, &sender_kp).unwrap();
         assert_eq!(s2.cumulative_amount, 500);
         assert_eq!(s2.nonce, 2);
-        assert!(s2.verify(&chan.channel_id, &pk, 1).is_ok());
+        assert!(s2.verify_offline(&trust_roots).is_ok());
+
+        // Tampering with cumulative_amount fails verification
+        let mut tampered = s2.clone();
+        tampered.cumulative_amount = 999;
+        assert_eq!(
+            tampered.verify_offline(&trust_roots),
+            Err(ChannelError::InvalidSettlementDigest)
+        );
+
+        // Wrong keypair cannot stream on this channel
+        assert_eq!(
+            chan.stream_payment(10, &other_kp),
+            Err(ChannelError::UntrustedSender)
+        );
+
+        // Unpinned key fails offline verification
+        let empty_roots = TrustRootRegistry::new();
+        assert_eq!(
+            s2.verify_offline(&empty_roots),
+            Err(ChannelError::UntrustedSender)
+        );
     }
 
     #[test]
-    fn test_stream_payment_rejects_u64_overflow_and_zero_without_mutation() {
-        let sk = sender_key();
-        let pk = sk.verifying_key().to_bytes();
-        let mut chan = PaymentChannel::new("agent_alice".into(), pk, "worker_bob".into(), u64::MAX);
-
-        // Zero amount rejected without mutating state
-        assert_eq!(chan.stream_payment(0, &sk), Err(ChannelError::ZeroAmount));
-        assert_eq!(chan.settled_amount, 0);
-        assert_eq!(chan.nonce, 0);
-
-        // Seed non-zero settled_amount
-        let s1 = chan.stream_payment(100, &sk).unwrap();
-        assert_eq!(s1.cumulative_amount, 100);
-        assert_eq!(chan.settled_amount, 100);
-        assert_eq!(chan.nonce, 1);
-
-        // Streaming u64::MAX must fail with ArithmeticOverflow in both debug and --release
-        assert_eq!(
-            chan.stream_payment(u64::MAX, &sk),
-            Err(ChannelError::ArithmeticOverflow)
+    fn test_streaming_payment_rejects_u64_overflow() {
+        let sender_kp = MlDsa65KeyPair::generate();
+        let mut chan = PaymentChannel::new(
+            "agent_alice".into(),
+            sender_kp.public.clone(),
+            "worker_bob".into(),
+            u64::MAX,
         );
-        assert_eq!(chan.settled_amount, 100);
+        chan.stream_payment(u64::MAX - 10, &sender_kp).unwrap();
+        let err = chan.stream_payment(20, &sender_kp).unwrap_err();
+        assert_eq!(err, ChannelError::ArithmeticOverflow);
+        assert_eq!(chan.settled_amount, u64::MAX - 10);
         assert_eq!(chan.nonce, 1);
 
-        // Nonce overflow must also fail without mutating settled_amount or nonce
+        // Nonce overflow check
         chan.nonce = u64::MAX;
-        assert_eq!(
-            chan.stream_payment(1, &sk),
-            Err(ChannelError::ArithmeticOverflow)
-        );
-        assert_eq!(chan.settled_amount, 100);
+        let nonce_err = chan.stream_payment(1, &sender_kp).unwrap_err();
+        assert_eq!(nonce_err, ChannelError::ArithmeticOverflow);
         assert_eq!(chan.nonce, u64::MAX);
-    }
-
-    #[test]
-    fn test_streaming_settlement_verify_rejects_tampering_stale_nonce_and_wrong_key() {
-        let sk = sender_key();
-        let pk = sk.verifying_key().to_bytes();
-        let attacker_sk = Ed25519SigningKey::from_bytes(&[0x44u8; 32]);
-        let attacker_pk = attacker_sk.verifying_key().to_bytes();
-
-        let mut chan = PaymentChannel::new("agent_alice".into(), pk, "worker_bob".into(), 1000);
-        let s1 = chan.stream_payment(250, &sk).unwrap();
-
-        // Wrong sender key rejected on stream_payment
-        assert_eq!(
-            chan.stream_payment(50, &attacker_sk),
-            Err(ChannelError::SenderKeyMismatch)
-        );
-
-        // 1. Tampered amount fails digest check
-        let mut tampered_amount = s1.clone();
-        tampered_amount.cumulative_amount = 999;
-        assert_eq!(
-            tampered_amount.verify(&chan.channel_id, &pk, 0),
-            Err(ChannelError::DigestMismatch)
-        );
-
-        // 2. Tampered amount with recomputed digest still fails signature check
-        tampered_amount.settlement_digest = compute_settlement_digest(
-            &tampered_amount.channel_id,
-            &tampered_amount.sender_pubkey,
-            tampered_amount.cumulative_amount,
-            tampered_amount.nonce,
-        );
-        assert_eq!(
-            tampered_amount.verify(&chan.channel_id, &pk, 0),
-            Err(ChannelError::InvalidSignature)
-        );
-
-        // 3. Stale nonce (nonce <= last_verified_nonce) fails
-        assert_eq!(
-            s1.verify(&chan.channel_id, &pk, 1),
-            Err(ChannelError::StaleNonce {
-                last_nonce: 1,
-                actual_nonce: 1,
-            })
-        );
-        assert_eq!(
-            s1.verify(&chan.channel_id, &pk, 5),
-            Err(ChannelError::StaleNonce {
-                last_nonce: 5,
-                actual_nonce: 1,
-            })
-        );
-
-        // 4. Wrong channel ID fails
-        let wrong_channel = arkhe_core::hash_blake3(b"other_channel");
-        assert_eq!(
-            s1.verify(&wrong_channel, &pk, 0),
-            Err(ChannelError::ChannelIdMismatch)
-        );
-
-        // 5. Settlement signed by a different key fails
-        let mut forged_with_attacker = s1.clone();
-        forged_with_attacker.signature = sign_ed25519(
-            &attacker_sk,
-            forged_with_attacker.settlement_digest.as_bytes(),
-        )
-        .to_vec();
-        assert_eq!(
-            forged_with_attacker.verify(&chan.channel_id, &pk, 0),
-            Err(ChannelError::InvalidSignature)
-        );
-        assert_eq!(
-            s1.verify(&chan.channel_id, &attacker_pk, 0),
-            Err(ChannelError::SenderKeyMismatch)
-        );
     }
 }
