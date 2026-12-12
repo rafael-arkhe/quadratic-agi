@@ -432,7 +432,7 @@ fn agents_composite_and_budget_are_fail_closed() {
 fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
     use arkhe_core::autonomy::AutonomyLimits;
     use arkhe_core::enforcement::Verifier;
-    use arkhe_core::ArkheKernel;
+    use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::FailClosedErrorClient;
     use std::sync::Arc;
 
@@ -441,8 +441,15 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
         fn name(&self) -> &str {
             "allow-all"
         }
-        fn verify(&self, _action: &Action) -> Verdict {
-            Verdict::Allowed
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
+        }
+        fn verify(&self, _action: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
         }
     }
 
@@ -472,9 +479,29 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
 
 #[test]
 fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fails() {
+    use arkhe_core::autonomy::{AutonomyLimits, DefaultPolicy};
+    use arkhe_core::enforcement::Verifier;
+    use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::FailClosedErrorClient;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    struct AllowAll;
+    impl Verifier for AllowAll {
+        fn name(&self) -> &str {
+            "allow-all"
+        }
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
+        }
+        fn verify(&self, _action: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
+        }
+    }
 
     struct CountingEffect(Arc<AtomicUsize>);
     impl Effect for CountingEffect {
@@ -490,12 +517,18 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
         Arc::new(FailClosedErrorClient::new("evidential daemon offline")),
     );
 
+    let mut gate = FailClosedGate::new();
+    gate.register(Box::new(AllowAll));
     let mut caps = CapabilityNamespace::new();
     caps.grant(Capability("write".into()));
-    let auth = AuthorizedAction {
-        action: Action::new(Operation::WriteFile),
-        capabilities: caps,
+    let limits = AutonomyLimits {
+        policy: DefaultPolicy,
+        allow_consequential: true,
     };
+    let kernel = ArkheKernel::new(gate, limits, caps);
+    let auth = kernel
+        .authorize(&Action::new(Operation::WriteFile))
+        .expect("kernel should authorize WriteFile");
 
     let err = executor
         .run(auth, &Capability("write".into()))
@@ -514,7 +547,7 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
 #[test]
 fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
     use arkhe_agents::agent::{
-        AgentContext, AgentVerdict, Family, FalsifierPair, InvariantAgent, InvariantId, Poc,
+        AgentContext, AgentVerdict, FalsifierPair, Family, InvariantAgent, InvariantId, Poc,
         Severity, Tool,
     };
     use arkhe_agents::orchestrator::{AgentOrchestrator, Budget};
@@ -589,11 +622,13 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::new(),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(5))]),
         },
         Arc::clone(&client),
     );
-    let report = orch_ok.run(&ctx, 100).expect("orchestrator run should succeed");
+    let report = orch_ok
+        .run(&ctx, 100)
+        .expect("orchestrator run should succeed");
     assert_eq!(report.verdicts.len(), 1);
     assert_eq!(client.len().expect("len"), 1);
 
@@ -602,7 +637,7 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
         vec![],
         Budget {
             max_wall_time: Duration::from_secs(5),
-            per_archetype: HashMap::new(),
+            per_archetype: HashMap::from([(Tool::Foundry, Duration::from_secs(5))]),
         },
         Arc::new(FailClosedErrorClient::new("daemon down")),
     );
@@ -615,9 +650,9 @@ fn orchestrator_run_logs_verdicts_and_fails_closed_on_evidential_error() {
 
 #[test]
 fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
-    use arkhe_core::autonomy::AutonomyLimits;
+    use arkhe_core::autonomy::{AutonomyLimits, DefaultPolicy};
     use arkhe_core::enforcement::Verifier;
-    use arkhe_core::ArkheKernel;
+    use arkhe_core::{ArkheInvariant, ArkheKernel, VerificationOutcome};
     use arkhe_wormgraph::{
         spawn_isolated_daemon, verify_records_against_anchor, EvidentialLogClient,
         EvidentialRecord, ExternalCheckpointAnchor, FileCheckpointAnchor, GENESIS_HASH,
@@ -630,8 +665,15 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
         fn name(&self) -> &str {
             "allow-all"
         }
-        fn verify(&self, _action: &Action) -> Verdict {
-            Verdict::Allowed
+        fn covered_invariants(&self) -> &[ArkheInvariant] {
+            &[
+                ArkheInvariant::InvArkhe01,
+                ArkheInvariant::InvArkhe02,
+                ArkheInvariant::InvArkhe03,
+            ]
+        }
+        fn verify(&self, _action: &Action) -> VerificationOutcome {
+            VerificationOutcome::Pass
         }
     }
 
@@ -665,7 +707,10 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
 
     let kernel = ArkheKernel::with_evidential_client(
         gate,
-        AutonomyLimits::default(),
+        AutonomyLimits {
+            policy: DefaultPolicy,
+            allow_consequential: true,
+        },
         caps,
         Arc::clone(&client),
     );
@@ -716,7 +761,8 @@ fn isolated_daemon_detects_tampered_dropped_and_genesis_rewritten_records() {
     let mut forged = Vec::new();
     let mut prev = GENESIS_HASH;
     for i in 0..3u64 {
-        let rec = EvidentialRecord::build(i, format!("forged-event-{i}").into_bytes(), 999 + i, prev);
+        let rec =
+            EvidentialRecord::build(i, format!("forged-event-{i}").into_bytes(), 999 + i, prev);
         prev = rec.hash;
         forged.push(rec);
     }

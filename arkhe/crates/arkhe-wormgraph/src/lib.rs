@@ -7,10 +7,24 @@
 //! pode reescrever a cadeia inteira. Deteção de reescrita requer
 //! âncora externa (log de transparência).
 
+pub mod daemon;
+pub mod mmr;
+
 pub use arkhe_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
     verify_inclusion_proof_checked, ConsistencyProof, InclusionProof, Mmr, MmrError,
     PROFILE_DIGEST_HEX, PROFILE_ID,
+};
+pub use daemon::{
+    current_unix_timestamp, spawn_ephemeral_isolated_client, spawn_isolated_daemon,
+    verify_records_against_anchor, EvidentialError, EvidentialLogClient, EvidentialReceipt,
+    EvidentialRecord, ExternalCheckpointAnchor, FailClosedErrorClient, FileCheckpointAnchor,
+    IsolatedDaemonHandle, IsolatedEvidentialDaemon, MemoryCheckpointAnchor, SignedCheckpoint,
+    UnixEvidentialClient, GENESIS_HASH,
+};
+pub use mmr::{
+    bag_mmr_peaks, mmr_leaf_hash, mmr_node_hash, mountain_ranges, verify_mmr_consistency,
+    Blake3Mmr, MmrConsistencyProof, BLAKE3_LEN,
 };
 
 #[derive(Debug, Clone)]
@@ -225,17 +239,25 @@ mod tests {
         let final_root = g.root();
         for &(old_size, old_root) in &snapshots {
             let proof = g.generate_consistency_proof(old_size).unwrap();
-            assert!(WormGraph::verify_consistency_proof(
+            assert!(WormGraph::verify_consistency(
                 &old_root,
                 &final_root,
                 &proof
             ));
 
-            let mut bad_root = final_root;
-            bad_root[0] ^= 0xFF;
-            assert!(!WormGraph::verify_consistency_proof(
-                &old_root, &bad_root, &proof
-            ));
+            if old_size > 0 {
+                let mut bad_root = final_root;
+                bad_root[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency(&old_root, &bad_root, &proof));
+            } else {
+                let mut bad_old = old_root;
+                bad_old[0] ^= 0xFF;
+                assert!(!WormGraph::verify_consistency(
+                    &bad_old,
+                    &final_root,
+                    &proof
+                ));
+            }
         }
     }
 }
