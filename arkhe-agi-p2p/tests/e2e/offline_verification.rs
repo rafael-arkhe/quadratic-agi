@@ -1,4 +1,4 @@
-use arkhe_afir::{AfirSigner, ReplayPolicy};
+use arkhe_afir::{AfirReplayPolicy, AfirSigner};
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_inference_router::{
@@ -197,10 +197,17 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     let dev_hash = dev.compute_device_attestation_hash();
     let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
 
-    // 1. Start real OmniNodeServer over TCP backed by SemanticInferenceRouter + ReplayPolicy
+    // 1. Start real OmniNodeServer over TCP backed by SemanticInferenceRouter + AfirReplayPolicy
     let router = SemanticInferenceRouter::new()
         .with_trusted_afir_keys(vec![afir_signer.public_key().clone()])
-        .with_replay_policy_and_clock(ReplayPolicy::new(32, 32, 60, 10), || E2E_NOW);
+        .with_replay_policy_and_clock(
+            AfirReplayPolicy {
+                max_receipt_age_secs: 60,
+                max_clock_skew_secs: 10,
+                max_tracked_nonces: 32,
+            },
+            || E2E_NOW,
+        );
     let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
     let listener = server.bind_loopback().await.expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");

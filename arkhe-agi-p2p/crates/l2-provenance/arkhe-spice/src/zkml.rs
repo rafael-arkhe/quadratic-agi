@@ -353,6 +353,7 @@ pub struct ZkmlVerifier {
 impl ZkmlVerifier {
     /// Creates a verifier using the active compile-time ZKML backend feature,
     /// or [`FailClosedZkmlBackend`] when no ZKML backend feature is enabled.
+    #[allow(clippy::needless_return)]
     pub fn new() -> Self {
         #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
         {

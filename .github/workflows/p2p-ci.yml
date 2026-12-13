@@ -46,6 +46,35 @@ jobs:
         with:
           workspaces: arkhe-agi-p2p
 
+      - name: Verify Non-Empty Workspace Members
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          members = metadata.get("workspace_members", [])
+          packages = {pkg["name"] for pkg in metadata.get("packages", [])}
+          required_services = {
+              "hyperspace-node-service",
+              "omninode-service",
+              "governance-sidecar",
+              "l4-governance-gateway",
+          }
+          if not members:
+              sys.exit("ERRO: cargo metadata --no-deps retornou zero workspace_members.")
+          missing = sorted(required_services - packages)
+          if missing:
+              sys.exit(f"ERRO: servicos P2P ausentes no workspace: {missing}")
+          print(f"Workspace valido com {len(members)} membros.")
+          PY
+
       - name: Cargo Format Check
         run: cargo fmt --all -- --check
 

@@ -58,6 +58,20 @@ impl SelfImprovementProposal {
             submitted_at,
         }
     }
+
+    pub fn verify_id(&self) -> bool {
+        let payload = ProposalHashPayload {
+            proposer_id: &self.proposer_id,
+            description: &self.description,
+            new_weights_cid: &self.new_weights_cid,
+            eval_verdict_hash: &self.eval_verdict_hash,
+            submitted_at: self.submitted_at,
+        };
+        let Ok(encoded) = arkhe_core::to_canonical_cbor(&payload) else {
+            return false;
+        };
+        arkhe_core::hash_domain(PROPOSAL_HASH_DOMAIN, &encoded) == self.proposal_id
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
-use arkhe_afir::verifier::{AfirVerifier, VerificationError as AfirVerificationError};
+use arkhe_afir::verifier::{
+    AfirReplayGuard, AfirReplayPolicy, AfirVerifier, VerificationError as AfirVerificationError,
+};
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65PublicKey;
@@ -82,6 +84,15 @@ pub struct SemanticInferenceRouter {
     tee_verifier: Box<dyn TeeVerifierBackend>,
     zkml_verifier: Arc<ZkmlVerifier>,
     trusted_afir_keys: Vec<MlDsa65PublicKey>,
+    replay_guard: Option<AfirReplayGuard>,
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+fn system_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl SemanticInferenceRouter {
@@ -91,6 +102,8 @@ impl SemanticInferenceRouter {
             tee_verifier: Box::new(TeeQuoteVerifier::strict_default()),
             zkml_verifier: Arc::new(ZkmlVerifier::new()),
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Box::new(system_unix_secs),
         }
     }
 
@@ -101,6 +114,8 @@ impl SemanticInferenceRouter {
             tee_verifier: Box::new(tee_verifier),
             zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg()),
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Box::new(system_unix_secs),
         }
     }
 
@@ -110,6 +125,8 @@ impl SemanticInferenceRouter {
             tee_verifier: Box::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Box::new(system_unix_secs),
         }
     }
 
@@ -122,11 +139,25 @@ impl SemanticInferenceRouter {
             tee_verifier: Box::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Box::new(system_unix_secs),
         }
     }
 
     pub fn with_trusted_afir_keys(mut self, trusted_afir_keys: Vec<MlDsa65PublicKey>) -> Self {
         self.trusted_afir_keys = trusted_afir_keys;
+        self
+    }
+
+    /// Enables stateful AFiR replay protection (timestamp window, nonce uniqueness,
+    /// and monotonic sequence numbers) using the provided policy and clock source.
+    pub fn with_replay_policy_and_clock(
+        mut self,
+        policy: AfirReplayPolicy,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.replay_guard = Some(AfirReplayGuard::new(policy));
+        self.clock = Box::new(clock);
         self
     }
 
@@ -137,7 +168,7 @@ impl SemanticInferenceRouter {
     }
 
     fn verify_afir_bindings(
-        &self,
+        &mut self,
         receipt: &AfirReceipt,
         session_id: &str,
         input_digest: &Digest32,
@@ -173,6 +204,11 @@ impl SemanticInferenceRouter {
                 expected: format!("{candidate_root:?}"),
                 actual: format!("{:?}", receipt.inference_root),
             });
+        }
+        if let Some(ref mut guard) = self.replay_guard {
+            let now = (self.clock)();
+            guard.check_receipt(receipt, now)?;
+            guard.record_accepted(receipt);
         }
         Ok(())
     }
@@ -410,8 +446,8 @@ mod tests {
     #[test]
     fn routes_verified_afir_receipt_and_attaches_artifact() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router =
-            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
+        let mut router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
         let receipt = make_valid_afir_receipt(&router, &signer, "sess-afir", in_d, out_d);
@@ -458,8 +494,8 @@ mod tests {
     #[test]
     fn rejects_tampered_afir_receipt_without_mutating_chain() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router =
-            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
+        let mut router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
         let mut tampered = make_valid_afir_receipt(&router, &signer, "sess-1", in_d, out_d);
@@ -477,8 +513,8 @@ mod tests {
     #[test]
     fn rejects_afir_binding_mismatches_without_mutating_chain() {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
-        let mut router =
-            SemanticInferenceRouter::new().with_trusted_afir_keys(vec![signer.public_key().clone()]);
+        let mut router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()]);
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
 
@@ -564,7 +600,10 @@ mod tests {
 
     #[test]
     fn rejects_unimplemented_zkml_proofs_without_mutating_chain() {
-        let mut router = SemanticInferenceRouter::new();
+        let mut router = SemanticInferenceRouter::with_verifiers(
+            TeeQuoteVerifier::strict_default(),
+            ZkmlVerifier::fail_closed(),
+        );
         let in_d = arkhe_core::hash_blake3(b"in");
         let out_d = arkhe_core::hash_blake3(b"out");
         let model_commit = arkhe_core::hash_blake3(b"model");
@@ -692,8 +731,13 @@ mod tests {
             report_data: candidate_root,
             raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
         };
-        let valid_zkml = arkhe_spice::Halo2KzgZkmlProver::prove(&model_commit, &in_d, &out_d)
-            .expect("Halo2-KZG proof must generate");
+        let valid_zkml = arkhe_spice::Halo2ZkmlBackend::generate_proof(
+            arkhe_core::hash_blake3(b"halo2-test-vk"),
+            model_commit,
+            in_d,
+            out_d,
+            b"halo2-kzg-test-commitment-32byte",
+        );
 
         // Single-layer TEE-only or ZKML-only MUST be rejected by critical route
         assert!(matches!(
@@ -774,7 +818,10 @@ mod tests {
 
         assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
         assert_eq!(env.inference_root, candidate_root);
-        assert!(matches!(env.proof, VerifiedProofArtifact::DualTeeZkml { .. }));
+        assert!(matches!(
+            env.proof,
+            VerifiedProofArtifact::DualTeeZkml { .. }
+        ));
         assert_eq!(router.chain_len(), 1);
     }
 }

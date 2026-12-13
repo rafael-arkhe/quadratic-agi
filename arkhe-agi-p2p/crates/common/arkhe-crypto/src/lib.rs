@@ -362,7 +362,7 @@ impl TrustRootRegistry {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
     #[error("Assinatura PQC ML-DSA-65 inválida")]
     InvalidPqcSignature,

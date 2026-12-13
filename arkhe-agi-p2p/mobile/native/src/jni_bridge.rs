@@ -24,14 +24,11 @@ pub trait KeyMintAdapter: Send + Sync {
     ) -> Result<(Vec<u8>, [u8; 32]), KeyStoreError>;
 
     /// Signs `payload` inside StrongBox using the non-exportable ML-DSA-65 key.
-    fn sign_strongbox_pqc(&self, key_alias: &str, payload: &[u8]) -> Result<Vec<u8>, KeyStoreError>;
+    fn sign_strongbox_pqc(&self, key_alias: &str, payload: &[u8])
+        -> Result<Vec<u8>, KeyStoreError>;
 
     /// Signs `payload` inside TEE using the non-exportable Ed25519 key.
-    fn sign_tee_ed25519(
-        &self,
-        key_alias: &str,
-        payload: &[u8],
-    ) -> Result<[u8; 64], KeyStoreError>;
+    fn sign_tee_ed25519(&self, key_alias: &str, payload: &[u8]) -> Result<[u8; 64], KeyStoreError>;
 
     /// Collects the X.509 DER attestation certificate chain `[leaf, ..., root]` from Android KeyMint.
     fn get_attestation_certificate_chain(
@@ -232,16 +229,17 @@ mod tests {
     use arkhe_crypto::MlDsa65KeyPair;
     use arkhe_mobile_mmr::{CheckpointTrustRoot, MmrProof, PROFILE_ID};
     use arkhe_mobile_wer::{
-        build_signed_attestation_chain, AndroidKeyDescription, GoogleAttestationPolicy,
-        SecurityLevel, TitanM2AttestationBinding, VerifiedBootState,
+        build_keymint_attestation_chain, TitanM2AttestationBinding, TitanM2Policy,
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    type SimulatedKeyEntry = (MlDsa65KeyPair, SigningKey, Vec<Vec<u8>>);
+
     struct SimulatedTitanM2Adapter {
         available: bool,
-        keys: Mutex<HashMap<String, (MlDsa65KeyPair, SigningKey, Vec<Vec<u8>>)>>,
+        keys: Mutex<HashMap<String, SimulatedKeyEntry>>,
         root_cert_der: Mutex<Option<Vec<u8>>>,
         verified_boot_key: Digest32,
     }
@@ -281,23 +279,18 @@ mod tests {
             let pqc_pub = pqc.public.key_bytes.clone();
             let ed_pub = ed.verifying_key().to_bytes();
 
-            let desc = AndroidKeyDescription {
-                attestation_version: 300,
-                attestation_security_level: SecurityLevel::StrongBox,
-                keymint_version: 300,
-                keymint_security_level: SecurityLevel::StrongBox,
-                attestation_challenge: attestation_challenge.to_vec(),
-                verified_boot_state: VerifiedBootState::Verified,
-                verified_boot_key: self.verified_boot_key,
-                device_locked: true,
-                os_patch_level: 202612,
-            };
-            let (chain, root_der) = build_signed_attestation_chain(&desc, &[0x42, 0x01]);
+            let (chain_der, root_der) = build_keymint_attestation_chain(
+                &[0x42, 0x01],
+                attestation_challenge,
+                self.verified_boot_key.as_bytes(),
+                true,
+                0,
+            );
             *self.root_cert_der.lock().unwrap() = Some(root_der);
             self.keys
                 .lock()
                 .unwrap()
-                .insert(key_alias.to_string(), (pqc, ed, chain));
+                .insert(key_alias.to_string(), (pqc, ed, vec![chain_der]));
             Ok((pqc_pub, ed_pub))
         }
 
@@ -389,17 +382,29 @@ mod tests {
         assert!(sealed.sealed_checkpoint.verify(&trust_root).is_ok());
 
         // Verify X.509 attestation certificate chain via TitanM2AttestationBinding
-        let mut policy = GoogleAttestationPolicy::strict(vec![adapter.root_cert_der()], 202601);
-        policy.expected_verified_boot_key = Some(vbk);
-        let verified = TitanM2AttestationBinding::verify_x509_chain(
-            &sealed.x509_attestation_chain_der,
+        let attestation_blob: Vec<u8> = sealed
+            .x509_attestation_chain_der
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        let app_meas = arkhe_core::hash_blake3(b"arkhe-mobile-app-v1");
+        let expected_hash = TitanM2AttestationBinding::compute_device_attestation_hash(
+            &attestation_blob,
+            1,
+            &app_meas,
+        );
+        let mut policy = TitanM2Policy::strict(vec![adapter.root_cert_der()]);
+        policy.expected_challenge = Some(b"challenge-nonce-99".to_vec());
+        let verified = TitanM2AttestationBinding::verify_binding_detailed(
+            &expected_hash,
+            &attestation_blob,
+            1,
+            &app_meas,
             &policy,
         )
         .expect("X.509 attestation chain from KeyMint must verify");
-        assert_eq!(
-            verified.key_description.attestation_challenge,
-            b"challenge-nonce-99"
-        );
+        assert_eq!(verified.attestation_challenge, b"challenge-nonce-99");
+        assert_eq!(verified.verified_boot_key, vbk.as_bytes());
     }
 
     #[test]
@@ -417,6 +422,8 @@ mod tests {
         // Software keystore must be rejected by production hardware-only sealing API
         let sw_keystore = StrongBoxKeyStore::init_keystore();
         let leaves = vec![arkhe_core::hash_blake3(b"wer-1").to_hex()];
-        assert!(mobile_seal_checkpoint_with_keymint(&leaves, 1, 1_770_000_000, &sw_keystore).is_err());
+        assert!(
+            mobile_seal_checkpoint_with_keymint(&leaves, 1, 1_770_000_000, &sw_keystore).is_err()
+        );
     }
 }

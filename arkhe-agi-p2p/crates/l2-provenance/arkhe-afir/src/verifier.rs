@@ -516,7 +516,16 @@ mod tests {
 
         // 3. Different session with reused nonce blocked by ReplayedNonce
         let r_reused_nonce = signer
-            .issue_receipt("sess-other", 1, TEST_TIMESTAMP, [0x01; 16], "cid", d1, d2, d3)
+            .issue_receipt(
+                "sess-other",
+                1,
+                TEST_TIMESTAMP,
+                [0x01; 16],
+                "cid",
+                d1,
+                d2,
+                d3,
+            )
             .unwrap();
         assert!(matches!(
             AfirVerifier::verify_with_replay_protection(
@@ -530,7 +539,16 @@ mod tests {
 
         // 4. Sequence regression (seq=1 again or seq=0) with fresh nonce blocked
         let r_reg = signer
-            .issue_receipt("sess-rp", 1, TEST_TIMESTAMP + 1, [0x02; 16], "cid", d1, d2, d3)
+            .issue_receipt(
+                "sess-rp",
+                1,
+                TEST_TIMESTAMP + 1,
+                [0x02; 16],
+                "cid",
+                d1,
+                d2,
+                d3,
+            )
             .unwrap();
         assert!(matches!(
             AfirVerifier::verify_with_replay_protection(
@@ -594,7 +612,16 @@ mod tests {
 
         // 7. Monotonic seq=2 with fresh nonce inside window accepted and synced via snapshot
         let r2 = signer
-            .issue_receipt("sess-rp", 2, TEST_TIMESTAMP + 2, [0x05; 16], "cid", d1, d2, d3)
+            .issue_receipt(
+                "sess-rp",
+                2,
+                TEST_TIMESTAMP + 2,
+                [0x05; 16],
+                "cid",
+                d1,
+                d2,
+                d3,
+            )
             .unwrap();
         assert!(AfirVerifier::verify_with_replay_protection(
             &r2,
