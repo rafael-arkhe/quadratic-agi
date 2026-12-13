@@ -173,7 +173,10 @@ fn make_valid_vector(
     seed: [u8; 32],
     message_utf8: &'static str,
 ) -> MlDsa65Vector {
-    assert!(!ctx.is_empty(), "contexto FIPS 204 não pode ser vazio em {id}");
+    assert!(
+        !ctx.is_empty(),
+        "contexto FIPS 204 não pode ser vazio em {id}"
+    );
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
     let msg = message_utf8.as_bytes();
     let sig = sk
@@ -361,7 +364,8 @@ fn generate_rfc0002() -> Rfc0002Manifest {
     assert!(!pk4.verify(msg4.as_bytes(), &sig4, CTX_HYBRID_PQC_V1));
     let v4 = MlDsa65Vector {
         id: "RFC0002-MLDSA65-004",
-        description: "Envelope RFC-0002 assinado com arkhe-wormgraph-v1 rejeitado sob arkhe-hybrid-pqc-v1",
+        description:
+            "Envelope RFC-0002 assinado com arkhe-wormgraph-v1 rejeitado sob arkhe-hybrid-pqc-v1",
         algorithm: "ML-DSA-65",
         context_id: "hybrid-pqc-v1",
         fips204_context_hex: hex::encode(CTX_HYBRID_PQC_V1),
@@ -387,7 +391,8 @@ fn generate_rfc0002() -> Rfc0002Manifest {
     assert!(!pk5.verify(msg5.as_bytes(), &sig5, CTX_EVIDENTIAL_V3));
     let v5 = MlDsa65Vector {
         id: "RFC0002-MLDSA65-005",
-        description: "Recibo RFC-0002 evidencial rejeitado quando a assinatura ML-DSA-65 é adulterada",
+        description:
+            "Recibo RFC-0002 evidencial rejeitado quando a assinatura ML-DSA-65 é adulterada",
         algorithm: "ML-DSA-65",
         context_id: "evidential-v3",
         fips204_context_hex: hex::encode(CTX_EVIDENTIAL_V3),
