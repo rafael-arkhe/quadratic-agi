@@ -6,36 +6,13 @@ from .attestation import (
     verify_checkpoint_attestation,
 )
 from .dataset import load_traces, save_traces
-from .policy import (
-    HAS_TORCH,
-    NeuralPolicy,
-    Policy,
-    RandomPolicy,
-    encode_observation,
+from .evidence import (
+    RSI_STEP_DELTA_SCHEMA_VERSION,
+    build_rsi_evidence_bundle,
+    compute_eval_verdict_digest,
 )
-from .rlvr import (
-    GRPOConfig,
-    GRPOTrainer,
-    compute_group_advantages,
-    rollout_episode,
-    train_rlvr,
-)
-from .self_play import AdversarialProposer, EloTracker, run_self_play
 
 __all__ = [
-    "HAS_TORCH",
-    "Policy",
-    "RandomPolicy",
-    "NeuralPolicy",
-    "encode_observation",
-    "GRPOConfig",
-    "GRPOTrainer",
-    "compute_group_advantages",
-    "rollout_episode",
-    "train_rlvr",
-    "AdversarialProposer",
-    "EloTracker",
-    "run_self_play",
     "VerifierAttestation",
     "sign_verifier_attestation",
     "evaluate_verifier",
@@ -43,4 +20,7 @@ __all__ = [
     "verify_checkpoint_attestation",
     "save_traces",
     "load_traces",
+    "RSI_STEP_DELTA_SCHEMA_VERSION",
+    "build_rsi_evidence_bundle",
+    "compute_eval_verdict_digest",
 ]
