@@ -1,6 +1,7 @@
 from .attestation import (
     VerifierAttestation,
     attest_checkpoint_evaluation,
+    attest_evaluation_summary,
     evaluate_verifier,
     sign_verifier_attestation,
     verify_checkpoint_attestation,
@@ -17,6 +18,7 @@ __all__ = [
     "sign_verifier_attestation",
     "evaluate_verifier",
     "attest_checkpoint_evaluation",
+    "attest_evaluation_summary",
     "verify_checkpoint_attestation",
     "RSI_STEP_DELTA_SCHEMA_VERSION",
     "build_rsi_evidence_bundle",
