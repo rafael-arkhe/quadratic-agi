@@ -5,14 +5,15 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    run_unix_server_with_shutdown, write_frame, DaemonInitError, DaemonJournal, DaemonService,
-    ExecutedSession, JournalBackend, PeerAuthPolicy, SessionExecutionError, SessionExecutor,
-    SocketCleanupGuard, CRASH_RECOVERY_QUARANTINE_REASON,
+    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, DaemonInitError,
+    DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
+    SafetyPlaneResponse, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
+    UnixSocketSafetyPlane, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, verify_worker_record_offline, DispatchPermit, SignerRole,
-    TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, verify_worker_record_offline, DispatchPermit, IndependentSafetyPlane,
+    SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
 };
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_worker::{
@@ -23,7 +24,7 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::{oneshot, Notify};
@@ -153,7 +154,7 @@ impl SessionExecutor for MockSessionExecutor {
     async fn create_session(
         &self,
         _permit: &DispatchPermit,
-        _prompt: &str,
+        prompt: &str,
         _repo: &str,
         _branch: &str,
     ) -> Result<CreatedSession, SessionExecutionError> {
@@ -201,6 +202,37 @@ impl SessionExecutor for MockSessionExecutor {
     }
 }
 
+fn spawn_mock_safety_plane_server(
+    socket_path: PathBuf,
+    allow: bool,
+    delay: Duration,
+) -> std::thread::JoinHandle<()> {
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = StdUnixListener::bind(&socket_path).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let _ = serve_safety_plane_connection(stream, |_req| {
+                if allow {
+                    SafetyPlaneResponse {
+                        allowed: true,
+                        rejection_code: None,
+                        reason: None,
+                    }
+                } else {
+                    SafetyPlaneResponse {
+                        allowed: false,
+                        rejection_code: Some("REJECTED_AUTHORITY_VIOLATION".into()),
+                        reason: Some("vetoed by independent safety plane".into()),
+                    }
+                }
+            });
+        }
+    })
+}
+
 struct TestEnv {
     root_signing_key: SigningKey,
     approver_key: SigningKey,
@@ -211,6 +243,7 @@ struct TestEnv {
     policy_digest: ContentHash,
     journal_path: PathBuf,
     socket_path: PathBuf,
+    safety_plane_socket_path: PathBuf,
 }
 
 impl TestEnv {
@@ -254,6 +287,11 @@ impl TestEnv {
         )
         .unwrap();
 
+        let safety_plane_socket_path =
+            std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
+        let _ =
+            spawn_mock_safety_plane_server(safety_plane_socket_path.clone(), true, Duration::ZERO);
+
         Self {
             root_signing_key,
             approver_key,
@@ -264,6 +302,7 @@ impl TestEnv {
             policy_digest: ContentHash::hash(b"v1"),
             journal_path: std::env::temp_dir().join(format!("{unique}-journal.db")),
             socket_path: std::env::temp_dir().join(format!("{unique}.sock")),
+            safety_plane_socket_path,
         }
     }
 
@@ -307,27 +346,29 @@ impl TestEnv {
         }
     }
 
-    async fn build_service(&self) -> Result<Arc<DaemonService>, DaemonInitError> {
-        self.build_service_with_executor(self.executor.clone())
-            .await
-    }
-
-    async fn build_service_with_executor(
+    async fn build_service_with_options(
         &self,
         executor: Arc<dyn SessionExecutor>,
-    ) -> Result<Arc<DaemonService>, DaemonInitError> {
+        safety_plane: Option<Arc<dyn IndependentSafetyPlane>>,
+    ) -> Result<DaemonService, DaemonInitError> {
         let journal = Arc::new(DaemonJournal::open_sqlite(&self.journal_path).unwrap());
-        let service = DaemonService::try_new(
+        DaemonService::try_new(
             &self.manifest,
             &self.root_signing_key.verifying_key(),
             self.policy_digest,
             journal,
             self.worker_kms.clone(),
             executor,
+            safety_plane,
         )
         .await?
         .with_review_policy(review_policy);
         Ok(Arc::new(service))
+    }
+
+    async fn build_service(&self) -> Result<Arc<DaemonService>, DaemonInitError> {
+        self.build_service_with_executor(self.executor.clone())
+            .await
     }
 }
 
@@ -337,6 +378,7 @@ impl Drop for TestEnv {
         let _ = std::fs::remove_file(format!("{}-wal", self.journal_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", self.journal_path.display()));
         let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_file(&self.safety_plane_socket_path);
     }
 }
 
@@ -652,7 +694,7 @@ impl SessionExecutor for BlockingSessionExecutor {
                 stderr: String::new(),
                 exit_code: 0,
             }],
-            vm_attestation: "mock-attestation".into(),
+            vm_attestation: Some("mock-attestation".into()),
             completed_at: Timestamp::from_secs(1_700_000_050),
         })
     }

@@ -2,13 +2,15 @@ use crate::journal::DaemonJournal;
 use crate::policy::{approval_evidence_hash, JulesPolicy};
 use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
-    ContentHash, DaemonResponse, Did, HealthStatus, RequestIdentity, RunSessionRequest,
-    RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
+    canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
+    HealthStatus, RequestIdentity, RunSessionRequest, RunSessionResult, Timestamp, WorkIntent,
+    WorkIntentType,
 };
 use arkhe_jules_journal::{AdmissionResult, JournalError, Status};
 use arkhe_jules_kernel::{
     ContainmentGate, DispatchPermit, Evidence, GateDecision, InMemoryEvidenceStore,
-    SignerAttestation, SignerRole, TrustRootError, TrustRootManifest, TrustedKeyRegistry,
+    IndependentSafetyPlane, SignerAttestation, SignerRole, TrustRootError, TrustRootManifest,
+    TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_worker::{
@@ -52,7 +54,7 @@ pub struct ExecutedSession {
     pub diff: String,
     pub diff_source: String,
     pub tests: Vec<JulesTestResult>,
-    pub vm_attestation: String,
+    pub vm_attestation: Option<String>,
     pub completed_at: Timestamp,
 }
 
@@ -128,13 +130,21 @@ impl JulesSessionExecutor {
             .map(|dt: chrono::DateTime<chrono::FixedOffset>| Timestamp::from_secs(dt.timestamp()))
             .unwrap_or_else(Timestamp::now);
 
+        let plan = JulesClient::extract_plan(&activities).unwrap_or_else(|| {
+            serde_json::json!({
+                "status": "unavailable",
+                "source": "activities",
+            })
+        });
+        let vm_attestation = JulesClient::extract_vm_attestation(&completed);
+
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "from-activity"}),
             diff,
             diff_source: diff_source.to_string(),
             tests,
-            vm_attestation: "google-cloud-soc2-iso27001".to_string(),
+            vm_attestation,
             completed_at,
         })
     }
@@ -283,6 +293,8 @@ pub enum DaemonInitError {
         expected: String,
         actual: String,
     },
+    #[error("independent safety plane is required for fail-closed daemon startup")]
+    MissingSafetyPlane,
 }
 
 struct ActiveRequestGuard<'a> {
@@ -304,7 +316,7 @@ impl Drop for ActiveRequestGuard<'_> {
 
 /// Privileged containment daemon service owning the verified trust root,
 /// `DaemonJournal` (`SqliteJournal` or legacy `FileJournal`), external KMS `WorkerSigner`,
-/// and `SessionExecutor`.
+/// out-of-process `IndependentSafetyPlane`, and `SessionExecutor`.
 pub struct DaemonService {
     policy_digest: ContentHash,
     journal: Arc<DaemonJournal>,
@@ -316,6 +328,7 @@ pub struct DaemonService {
     trust_root_digest: ContentHash,
     worker_signer: Arc<dyn WorkerSigner>,
     executor: Arc<dyn SessionExecutor>,
+    safety_plane: Arc<dyn IndependentSafetyPlane>,
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     active_operations: Arc<Mutex<HashSet<ContentHash>>>,
@@ -323,12 +336,13 @@ pub struct DaemonService {
 }
 
 impl DaemonService {
-    /// Initializes `DaemonService` with fail-closed trust-root, KMS key, and journal startup quarantine checks:
-    /// 1. Verifies `manifest` against `pinned_root_key`.
-    /// 2. Queries `worker_signer.verifying_key()`.
-    /// 3. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
+    /// Initializes `DaemonService` with fail-closed safety-plane, trust-root, KMS key, and journal startup quarantine checks:
+    /// 1. Requires a configured `IndependentSafetyPlane` (failing closed if absent).
+    /// 2. Verifies `manifest` against `pinned_root_key`.
+    /// 3. Queries `worker_signer.verifying_key()`.
+    /// 4. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
     ///    the KMS-published public key (and `kms_key_version`, if pinned in the manifest).
-    /// 4. Queries journal mode and quarantines any stranded `InFlight` journal entries into
+    /// 5. Queries journal mode and quarantines any stranded `InFlight` journal entries into
     ///    `ManualReconciliationRequired` with a crash-recovery reason (without contacting remote APIs).
     pub async fn try_new(
         manifest: &TrustRootManifest,
@@ -337,7 +351,9 @@ impl DaemonService {
         journal: Arc<DaemonJournal>,
         worker_signer: Arc<dyn WorkerSigner>,
         executor: Arc<dyn SessionExecutor>,
+        safety_plane: Option<Arc<dyn IndependentSafetyPlane>>,
     ) -> Result<Self, DaemonInitError> {
+        let safety_plane = safety_plane.ok_or(DaemonInitError::MissingSafetyPlane)?;
         let (keys, trust_root_digest) = manifest.verify_and_build_registry(pinned_root_key)?;
         let kms_vk = worker_signer.verifying_key().await?;
 
@@ -418,6 +434,7 @@ impl DaemonService {
             trust_root_digest,
             worker_signer,
             executor,
+            safety_plane,
             review_policy: ReviewPolicy::default(),
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             active_operations: Arc::new(Mutex::new(HashSet::new())),
@@ -527,19 +544,13 @@ impl DaemonService {
             };
         }
 
-        let parameters_bytes = match serde_json::to_vec(&serde_json::json!({
-            "repo": req.repo,
-            "branch": req.branch,
-            "prompt": req.prompt,
-        })) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return DaemonResponse::Error {
-                    code: "serialization_error".into(),
-                    message: e.to_string(),
-                };
-            }
-        };
+        let envelope = wrap_untrusted_prompt(&req.prompt);
+        let parameters_bytes = canonical_framed_session_parameters(
+            &req.repo,
+            &req.branch,
+            &envelope.framed_prompt,
+            &envelope.envelope_hash,
+        );
 
         let created_at = Timestamp::now();
         let request_identity = ContentHash::hash(format!("{}:{}", req.repo, req.branch).as_bytes());
@@ -686,24 +697,26 @@ impl DaemonService {
             keys: self.keys.clone(),
         };
 
-        // Phase 1: Pre-dispatch authorization MUST succeed before any remote API call.
-        let permit = match gate.authorize_dispatch(&intent) {
-            GateDecision::Permit(permit) => permit,
-            GateDecision::Reject(rejection) => {
-                let _ = self.journal.mark_failed(op_id);
-                return DaemonResponse::Error {
-                    code: "pre_dispatch_rejected".into(),
-                    message: format!("pre-dispatch gate rejected: {rejection}"),
-                };
-            }
-            GateDecision::Allow { .. } => {
-                let _ = self.journal.mark_failed(op_id);
-                return DaemonResponse::Error {
-                    code: "pre_dispatch_rejected".into(),
-                    message: "unexpected Allow decision during pre-dispatch phase".into(),
-                };
-            }
-        };
+        // Phase 1: Pre-dispatch authorization MUST pass both the out-of-process
+        // IndependentSafetyPlane and ContainmentGate before any remote API call.
+        let permit =
+            match gate.authorize_dispatch_with_safety_plane(&intent, self.safety_plane.as_ref()) {
+                GateDecision::Permit(permit) => permit,
+                GateDecision::Reject(rejection) => {
+                    let _ = self.journal.mark_failed(op_id);
+                    return DaemonResponse::Error {
+                        code: "pre_dispatch_rejected".into(),
+                        message: format!("pre-dispatch gate rejected: {rejection}"),
+                    };
+                }
+                GateDecision::Allow { .. } => {
+                    let _ = self.journal.mark_failed(op_id);
+                    return DaemonResponse::Error {
+                        code: "pre_dispatch_rejected".into(),
+                        message: "unexpected Allow decision during pre-dispatch phase".into(),
+                    };
+                }
+            };
 
         // Dispatch permitted session and immediately checkpoint session_name before waiting.
         let created = match self
@@ -784,12 +797,19 @@ impl DaemonService {
 
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
 
+        let verified_attestation = executed
+            .vm_attestation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
+
         let record = match JulesWorkerRecord::from_session(
             executed.session_name,
             &executed.plan,
             &executed.diff,
             &executed.tests,
-            &executed.vm_attestation,
+            recorded_attestation,
             executed.completed_at,
             op_id,
         ) {
@@ -845,7 +865,14 @@ impl DaemonService {
         }
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let review_decision = router.decide(&record, &executed.tests);
+        let mut review_decision = router.decide(&record, &executed.tests, &executed.diff);
+        if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
+            tracing::warn!(
+                operation_id = %op_id,
+                "remote VM attestation absent; downgrading AutoAccept to ReviewRequired"
+            );
+            review_decision = ReviewDecision::ReviewRequired;
+        }
         tracing::info!(?review_decision, "review decision");
 
         if review_decision == ReviewDecision::AutoReject {

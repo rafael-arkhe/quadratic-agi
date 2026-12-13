@@ -15,6 +15,9 @@ pub use ipc::{
 pub use types::{Did, RequestIdentity, Timestamp};
 pub use wer::{CognitiveOperation, SelfCheckResult, WorkerExecutionRecord};
 pub use work_intent::{
-    canonical_session_parameters, canonical_session_parameters_digest, ContextEntry, ContextKind,
-    WorkIntent, WorkIntentType,
+    canonical_framed_session_parameters, canonical_framed_session_parameters_digest,
+    canonical_session_parameters, canonical_session_parameters_digest, is_framed_prompt,
+    prompt_envelope_hash, wrap_untrusted_prompt, ContextEntry, ContextKind, FramedPromptEnvelope,
+    WorkIntent, WorkIntentType, PROMPT_ENVELOPE_FOOTER, PROMPT_ENVELOPE_HEADER,
+    PROMPT_ENVELOPE_VERSION,
 };
