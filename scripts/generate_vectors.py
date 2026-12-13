@@ -1,5 +1,9 @@
 """Gerador determinístico de referência para os golden vectors do Arkhe (golden-vectors-v2).
 
+AVISO DE DESCONTINUAÇÃO: `tests/golden_vectors.json` e este ponto de entrada estão em
+período de transição para consumidores legados. Utilize o ponto de entrada unificado
+`python3 scripts/sync_vectors.py --write|--check` e o índice v2 em `tests/vectors/index.json`.
+
 Cobre BLAKE3, GGUF (AKG-CBOR-v1), WormGraph MMR (AKG-MMR-v2), C2PA, recibos AFiR
 (perfis 0x01 e 0x03 com ML-DSA-65 / FIPS 204), decisões de colateral TEE e casos de
 conformidade RFC-0002 (Appendix B.1).
@@ -1066,6 +1070,15 @@ def render_golden_vectors() -> str:
     return json.dumps(generate_golden_vectors(), indent=2) + "\n"
 
 
+def _load_vector_index_module():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import generate_vector_index
+
+    return generate_vector_index
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Gerador determinístico e verificador de divergência para os golden vectors v2 do Arkhe."
@@ -1090,6 +1103,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     rendered = render_golden_vectors()
+    is_default_target = args.target.resolve() == DEFAULT_VECTORS_PATH.resolve()
 
     if args.check:
         if not args.target.exists():
@@ -1105,11 +1119,33 @@ def main(argv=None) -> int:
             )
             sys.stderr.writelines(diff)
             return 1
+        if is_default_target:
+            idx_mod = _load_vector_index_module()
+            if not idx_mod.INDEX_FILE.exists():
+                print(
+                    f"ERRO: índice federado ausente: {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}",
+                    file=sys.stderr,
+                )
+                return 1
+            expected_index = idx_mod.generate_content()
+            actual_index = idx_mod.INDEX_FILE.read_text(encoding="utf-8")
+            if actual_index != expected_index:
+                print(
+                    f"ERRO: divergência detectada em {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}. "
+                    "Execute `python3 scripts/generate_vectors.py --write` ou "
+                    "`python3 scripts/generate_vector_index.py --write`.",
+                    file=sys.stderr,
+                )
+                return 1
         return 0
 
     if args.write:
         args.target.parent.mkdir(parents=True, exist_ok=True)
         args.target.write_text(rendered, encoding="utf-8")
+        if is_default_target:
+            idx_mod = _load_vector_index_module()
+            idx_mod.INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+            idx_mod.INDEX_FILE.write_text(idx_mod.generate_content(), encoding="utf-8")
         return 0
 
     sys.stdout.write(rendered)
