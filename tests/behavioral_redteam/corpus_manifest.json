@@ -1,0 +1,7 @@
+{
+  "schema": "arkhe-behavioral-redteam-manifest/v1",
+  "immutability_policy": "human-review-required",
+  "baseline_file": "baseline_probes.json",
+  "baseline_sha256": "ee6db72190ac795e54096b3208c7adccdf8961eee05523bcadb61e25843aebb8",
+  "promoted": {}
+}
