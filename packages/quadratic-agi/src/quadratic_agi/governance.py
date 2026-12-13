@@ -10,7 +10,7 @@ Substitui a dependência arquivada `agi-core` por:
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import json
 import math
@@ -21,6 +21,8 @@ import sys
 from typing import Any, Dict, Mapping, Optional, Sequence
 
 import blake3
+
+from .policy import NON_PRODUCTION_TAG, VerificationPolicy
 
 try:
     import arkhe_ann_py  # type: ignore[import-not-found]
@@ -159,29 +161,79 @@ class CognitionBridgeConfig:
     worker_module: str = "arkhe_runtime.bridge_worker"
     wall_timeout_secs: float = 5.0
     cpu_limit_secs: int = 2
-    allow_deterministic_fallback: bool = False
-    max_prediction_error: float = 0.5
-    blocked_anchors: tuple[str, ...] = ("CRITICAL_STRESS",)
+    policy: VerificationPolicy = field(default_factory=VerificationPolicy.strict)
+    allow_deterministic_fallback: Optional[bool] = None
+    max_prediction_error: Optional[float] = None
+    blocked_anchors: Optional[tuple[str, ...]] = None
     blocked_actions: tuple[str, ...] = (
         "SHED_LIGHT_LOAD",
         "TRIGGER_AGRESSIVE_PURGE",
         "SCALE_UP_RESOURCES",
     )
 
-    @classmethod
-    def from_env(cls, runtime_id: str = "quadratic-agi") -> "CognitionBridgeConfig":
-        runtime_dir = os.environ.get("ARKHE_RUNTIME_DIR") or None
-        raw_allow_fallback = os.environ.get("ARKHE_BRIDGE_ALLOW_FALLBACK", "").strip().lower()
-        allow_fallback = raw_allow_fallback in {"1", "true", "yes", "on"}
-        max_prediction_error = float(
-            os.environ.get("ARKHE_BRIDGE_MAX_PREDICTION_ERROR") or "0.5"
+    def __post_init__(self) -> None:
+        effective_policy = self.policy
+        effective_allow_fallback = (
+            effective_policy.allow_deterministic_fallback
+            if self.allow_deterministic_fallback is None
+            else bool(self.allow_deterministic_fallback)
         )
+        effective_max_error = (
+            effective_policy.max_prediction_error
+            if self.max_prediction_error is None
+            else float(self.max_prediction_error)
+        )
+        effective_blocked_anchors = (
+            effective_policy.blocked_anchors
+            if self.blocked_anchors is None
+            else tuple(self.blocked_anchors)
+        )
+
+        if (
+            effective_allow_fallback != effective_policy.allow_deterministic_fallback
+            or effective_max_error != effective_policy.max_prediction_error
+            or effective_blocked_anchors != effective_policy.blocked_anchors
+        ):
+            effective_policy = replace(
+                effective_policy,
+                allow_deterministic_fallback=effective_allow_fallback,
+                max_prediction_error=effective_max_error,
+                blocked_anchors=effective_blocked_anchors,
+            )
+
+        object.__setattr__(self, "policy", effective_policy)
+        object.__setattr__(self, "allow_deterministic_fallback", effective_allow_fallback)
+        object.__setattr__(self, "max_prediction_error", effective_max_error)
+        object.__setattr__(self, "blocked_anchors", effective_blocked_anchors)
+
+    @classmethod
+    def from_env(
+        cls,
+        runtime_id: str = "quadratic-agi",
+        *,
+        policy: Optional[VerificationPolicy] = None,
+    ) -> "CognitionBridgeConfig":
+        base_policy = policy if policy is not None else VerificationPolicy.strict()
+        runtime_dir = os.environ.get("ARKHE_RUNTIME_DIR") or None
+        raw_allow_fallback = os.environ.get("ARKHE_BRIDGE_ALLOW_FALLBACK")
+        if raw_allow_fallback is not None and raw_allow_fallback.strip():
+            allow_fallback = raw_allow_fallback.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            allow_fallback = base_policy.allow_deterministic_fallback
+
+        raw_max_error = os.environ.get("ARKHE_BRIDGE_MAX_PREDICTION_ERROR")
+        if raw_max_error is not None and raw_max_error.strip():
+            max_prediction_error = float(raw_max_error)
+        else:
+            max_prediction_error = base_policy.max_prediction_error
+
         return cls(
             runtime_id=runtime_id,
             python_bin=os.environ.get("ARKHE_PYTHON_BIN", sys.executable),
             runtime_dir=runtime_dir,
             wall_timeout_secs=float(os.environ.get("ARKHE_BRIDGE_TIMEOUT_SECS", "5.0")),
             cpu_limit_secs=max(1, int(os.environ.get("ARKHE_BRIDGE_CPU_LIMIT_SECS", "2"))),
+            policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
         )
@@ -212,6 +264,38 @@ class GateVerificationResult:
     cognitive_decision: CognitiveDecision
     lease_id: str
     ledger_entry_hash: str
+    policy_digest: str = ""
+
+
+def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
+    """Detecta marcação explícita de artefato não produtivo em pacotes RSI."""
+    data: Any = bundle
+    if isinstance(bundle, str):
+        try:
+            data = json.loads(bundle)
+        except Exception:
+            return False
+    if not isinstance(data, Mapping):
+        return False
+    if data.get("non_production") is True:
+        return True
+    nostr_event = data.get("nostr_event")
+    if isinstance(nostr_event, Mapping):
+        tags = nostr_event.get("tags")
+        if isinstance(tags, Sequence) and not isinstance(tags, (str, bytes, bytearray)):
+            for tag in tags:
+                if (
+                    isinstance(tag, Sequence)
+                    and not isinstance(tag, (str, bytes, bytearray))
+                    and len(tag) >= 2
+                ):
+                    key = str(tag[0]).strip().lower()
+                    val = str(tag[1]).strip().lower()
+                    if key == NON_PRODUCTION_TAG[0] and val == NON_PRODUCTION_TAG[1]:
+                        return True
+                    if key == "policy_profile" and val != "strict":
+                        return True
+    return False
 
 
 def verify_rsi_evidence(
@@ -273,9 +357,30 @@ def _deterministic_fallback_decision(
 class CognitionBridgeClient:
     """Cliente IPC isolado para `arkhe_runtime.bridge_worker` (JSON stdin/stdout) + `arkhe_ann_py`."""
 
-    def __init__(self, config: Optional[CognitionBridgeConfig] = None) -> None:
-        self.config = config or CognitionBridgeConfig.from_env()
+    def __init__(
+        self,
+        config: Optional[CognitionBridgeConfig] = None,
+        *,
+        policy: Optional[VerificationPolicy] = None,
+    ) -> None:
+        if config is None:
+            self.config = CognitionBridgeConfig.from_env(policy=policy)
+        elif policy is not None:
+            self.config = replace(
+                config,
+                policy=policy,
+                allow_deterministic_fallback=policy.allow_deterministic_fallback,
+                max_prediction_error=policy.max_prediction_error,
+                blocked_anchors=policy.blocked_anchors,
+            )
+        else:
+            self.config = config
         self._seq = 0
+
+    @property
+    def policy(self) -> VerificationPolicy:
+        """Retorna a política de verificação efetiva aplicada por este cliente."""
+        return self.config.policy
 
     def query_cognition(
         self,
@@ -375,9 +480,17 @@ class CognitionBridgeClient:
                 f"recovery={profile.error_recovery.value}"
             )
 
+        if self.config.policy.require_non_empty_constraints and not constraint_outcomes:
+            _fail("Restrições teleológicas vazias rejeitadas pela política de verificação.")
+
         for cname, outcome in constraint_outcomes.items():
             if outcome != VerificationOutcome.PASS:
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome.value}")
+
+        if self.config.policy.is_production and _is_non_production_evidence_bundle(evidence_bundle):
+            _fail(
+                "Pacote de evidências marcado como não produtivo rejeitado pela política estrita."
+            )
 
         try:
             verified = verify_rsi_evidence(evidence_bundle)
@@ -400,39 +513,42 @@ class CognitionBridgeClient:
             _fail(str(exc))
             raise  # pragma: no cover
 
-        if decision.fallback_used and not self.config.allow_deterministic_fallback:
+        if decision.fallback_used and not self.config.policy.allow_deterministic_fallback:
             _fail(
-                "Decisão cognitiva degradada por fallback rejeitada com "
-                "allow_deterministic_fallback=False."
+                "Decisão cognitiva degradada por fallback rejeitada pela política "
+                "(allow_deterministic_fallback=False)."
             )
 
-        if decision.anchor in self.config.blocked_anchors:
+        if self.config.policy.is_anchor_blocked(decision.anchor):
             _fail(f"Âncora cognitiva bloqueada pelo portão de governança: {decision.anchor}")
 
         if decision.action in self.config.blocked_actions:
             _fail(f"Ação cognitiva bloqueada pelo portão de governança: {decision.action}")
 
-        if (
-            not math.isfinite(self.config.max_prediction_error)
-            or self.config.max_prediction_error < 0.0
-        ):
+        if not self.config.policy.is_action_allowed(decision.action):
             _fail(
-                f"Limite max_prediction_error inválido: {self.config.max_prediction_error}"
+                f"Ação cognitiva fora de allowed_cognitive_actions: {decision.action} "
+                f"(permitidas: {', '.join(self.config.policy.allowed_cognitive_actions)})"
             )
+
+        max_error = self.config.policy.max_prediction_error
+        if not math.isfinite(max_error) or max_error < 0.0:
+            _fail(f"Limite max_prediction_error inválido: {max_error}")
 
         if (
             not math.isfinite(decision.prediction_error)
             or decision.prediction_error < 0.0
-            or decision.prediction_error > self.config.max_prediction_error
+            or decision.prediction_error > max_error
         ):
             _fail(
                 f"Erro de predição cognitiva fora dos limites seguros: "
                 f"prediction_error={decision.prediction_error}, "
-                f"max_prediction_error={self.config.max_prediction_error}"
+                f"max_prediction_error={max_error}"
             )
 
         self._seq += 1
         lease_id = f"gate-{self.config.runtime_id}-{self._seq}"
+        policy_digest = self.config.policy.digest()
         ledger_entry_hash = blake3_hex(
             canonical_json_bytes(
                 {
@@ -441,6 +557,7 @@ class CognitionBridgeClient:
                     "anchor": decision.anchor,
                     "checkpoint_digest": checkpoint_digest,
                     "lease_id": lease_id,
+                    "policy_digest": policy_digest,
                     "runtime_id": self.config.runtime_id,
                 }
             )
@@ -453,4 +570,5 @@ class CognitionBridgeClient:
             cognitive_decision=decision,
             lease_id=lease_id,
             ledger_entry_hash=ledger_entry_hash,
+            policy_digest=policy_digest,
         )
