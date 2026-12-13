@@ -10,5 +10,8 @@ pub mod service;
 pub mod witness;
 
 pub use enclave::{EnclaveSigner, MonotonicEnclaveClock, SealedEnclaveSigner};
-pub use service::{spawn_mtls_service, MtlsServerConfig, MtlsServerHandle, TeeEvidentialService};
+pub use service::{
+    spawn_mtls_service, spawn_mtls_service_with_metrics, MtlsServerConfig, MtlsServerHandle,
+    TeeEvidentialService,
+};
 pub use witness::{InMemoryWitness, RemoteWitness, WitnessQuorumAnchor};
