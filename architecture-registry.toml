@@ -151,3 +151,10 @@ canonical_path = "crates/arkhe-os-governance"
 min_rev = "484a096409bc3b242061fd405c623249b563f61a"
 license = "AGPL-3.0-only"
 description = "Quórum local de governança do arkhe-os desambiguado de arkhe-governance"
+
+[domain_crates.arkhe-rfc0002-attestation]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe/crates/arkhe-rfc0002-attestation"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+license = "MIT"
+description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"

@@ -3,10 +3,12 @@ on:
   push:
     paths:
       - "packages/arkhe-attestation/**"
+      - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
   pull_request:
     paths:
       - "packages/arkhe-attestation/**"
+      - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "arkhe-git/rfcs/0002-verification-records-and-integration-protocol/**"
 
 permissions:

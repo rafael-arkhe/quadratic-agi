@@ -176,6 +176,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-rfc0002-attestation"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "fips204",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "arkhe-sql"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=df9ca646c9c6cdf0c76fc503962cade19ad17711#df9ca646c9c6cdf0c76fc503962cade19ad17711"
