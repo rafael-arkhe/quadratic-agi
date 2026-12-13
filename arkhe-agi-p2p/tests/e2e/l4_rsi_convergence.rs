@@ -56,7 +56,8 @@ mod tests {
         let bundle: RsiEvidenceBundle =
             serde_json::from_str(RSI_STEP_DELTA_FIXTURE).expect("parse RSI fixture");
 
-        let verified = verify_rsi_evidence_bundle(&bundle)
+        let trusted_pubkeys = vec![bundle.nostr_event.pubkey.clone()];
+        let verified = verify_rsi_evidence_bundle(&bundle, &trusted_pubkeys)
             .expect("canonical RSI step-delta fixture must verify cleanly");
 
         let policy = RsiConvergencePolicy::default();
@@ -97,7 +98,7 @@ mod tests {
         let mut tampered = bundle.clone();
         tampered.nostr_event.sig = "00".repeat(64);
         assert!(matches!(
-            verify_rsi_evidence_bundle(&tampered),
+            verify_rsi_evidence_bundle(&tampered, &trusted_pubkeys),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
 
@@ -106,7 +107,7 @@ mod tests {
             ConvergenceBounds::try_new(10 * FIXED_POINT_SCALE, 100_000, 0, 100 * FIXED_POINT_SCALE)
                 .unwrap();
         assert!(matches!(
-            verify_rsi_evidence_bundle_with_bounds(&bundle, &stricter_policy),
+            verify_rsi_evidence_bundle_with_bounds(&bundle, &stricter_policy, &trusted_pubkeys),
             Err(RsiEvidenceError::PolicyCeilingExceeded { .. })
         ));
     }

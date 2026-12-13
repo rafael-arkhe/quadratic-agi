@@ -3,7 +3,11 @@ resolver = "2"
 # Serviços P2P quebrados e a cópia divergente local `crates/common/arkhe-core`
 # foram arquivados conforme `architecture-registry.toml`. Os contratos centrais
 # da AGI agora são consumidos exclusivamente de `rafael-arkhe/arkhe-chain`.
-members = []
+members = [
+    "crates/l4-governance/arkhe-ann-spec",
+    "crates/l4-governance/arkhe-openclaw",
+    "crates/l4-governance/arkhe-ann-py",
+]
 exclude = [
     "crates/common/arkhe-crypto",
     "crates/common/arkhe-test-utils",
@@ -16,9 +20,6 @@ exclude = [
     "crates/l3-evidence/arkhe-mobile-wer",
     "crates/l3-evidence/arkhe-mobile-mmr",
     "crates/l3-evidence/arkhe-mobile-verify",
-    "crates/l4-governance/arkhe-openclaw",
-    "crates/l4-governance/arkhe-ann-py",
-    "crates/l4-governance/arkhe-ann-spec",
     "mobile/native",
     "tests",
     "arkhe-test",

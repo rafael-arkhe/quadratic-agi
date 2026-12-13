@@ -1,4 +1,5 @@
 use crate::reputation::AgentReputationTracker;
+use arkhe_ann_spec::canonical_codec::{hash_domain, to_canonical_cbor};
 use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,9 @@ pub enum BftError {
     },
     #[error("Chave pública Ed25519 inválida para o validador: {voter_id}")]
     InvalidVerifyingKey { voter_id: String },
-    #[error("Resumo do conjunto de validadores divergente: esperado {expected}, obtido {actual}")]
+    #[error(
+        "Resumo do conjunto de validadores divergente: esperado {expected:?}, obtido {actual:?}"
+    )]
     ValidatorSetHashMismatch {
         expected: Digest32,
         actual: Digest32,
@@ -38,7 +41,7 @@ pub enum BftError {
     ChainIdMismatch { expected: String, actual: String },
     #[error("Época divergente: esperado {expected}, obtido {actual}")]
     EpochMismatch { expected: u64, actual: u64 },
-    #[error("Conjunto de validadores divergente: esperado {expected}, obtido {actual}")]
+    #[error("Conjunto de validadores divergente: esperado {expected:?}, obtido {actual:?}")]
     ValidatorSetMismatch {
         expected: Digest32,
         actual: Digest32,
@@ -53,7 +56,7 @@ pub enum BftError {
     MalformedSignature { expected: usize, actual: usize },
     #[error("Assinatura Ed25519 inválida para o validador: {voter_id}")]
     InvalidSignature { voter_id: String },
-    #[error("Equivocação detectada para o validador '{voter_id}' na proposta {proposal_id} na rodada {round}")]
+    #[error("Equivocação detectada para o validador '{voter_id}' na proposta {proposal_id:?} na rodada {round}")]
     EquivocationDetected {
         voter_id: String,
         proposal_id: Digest32,
@@ -67,14 +70,16 @@ pub enum BftError {
     InvalidCertificateVote { voter_id: String },
     #[error("Veredito conflitante no certificado de quórum para o validador: {voter_id}")]
     ConflictingVerdictInCertificate { voter_id: String },
-    #[error("Resumo do certificado de quórum divergente: esperado {expected}, obtido {actual}")]
+    #[error(
+        "Resumo do certificado de quórum divergente: esperado {expected:?}, obtido {actual:?}"
+    )]
     CertificateHashMismatch {
         expected: Digest32,
         actual: Digest32,
     },
     #[error("Prova de equivocação inválida: {0}")]
     InvalidEquivocationProof(String),
-    #[error("Resumo da prova de equivocação divergente: esperado {expected}, obtido {actual}")]
+    #[error("Resumo da prova de equivocação divergente: esperado {expected:?}, obtido {actual:?}")]
     EquivocationProofHashMismatch {
         expected: Digest32,
         actual: Digest32,
@@ -174,9 +179,8 @@ impl ValidatorSet {
             byzantine_nodes,
             validators,
         };
-        let encoded = arkhe_core::to_canonical_cbor(&payload)
-            .map_err(|e| BftError::SerializationError(e.to_string()))?;
-        Ok(arkhe_core::hash_domain(VALIDATOR_SET_DOMAIN, &encoded))
+        let encoded = to_canonical_cbor(&payload).map_err(BftError::SerializationError)?;
+        Ok(hash_domain(VALIDATOR_SET_DOMAIN, &encoded))
     }
 
     /// Re-validates all invariants and canonical hash (protects deserialized `ValidatorSet`s).
@@ -336,9 +340,8 @@ impl BftVote {
             approve: self.approve,
             round: self.round,
         };
-        let encoded = arkhe_core::to_canonical_cbor(&payload)
-            .map_err(|e| BftError::SerializationError(e.to_string()))?;
-        Ok(arkhe_core::hash_domain(BFT_VOTE_DOMAIN, &encoded))
+        let encoded = to_canonical_cbor(&payload).map_err(BftError::SerializationError)?;
+        Ok(hash_domain(BFT_VOTE_DOMAIN, &encoded))
     }
 
     /// Creates a new Ed25519-signed `BftVote` bound to `validator_set`.
@@ -361,7 +364,7 @@ impl BftVote {
             signature: Vec::new(),
         };
         let digest = vote.signing_digest()?;
-        let sig = signing_key.sign(digest.as_bytes());
+        let sig = signing_key.sign(&digest.0);
         vote.signature = sig.to_bytes().to_vec();
         Ok(vote)
     }
@@ -405,7 +408,7 @@ impl BftVote {
 
         let digest = self.signing_digest()?;
         verifying_key
-            .verify_strict(digest.as_bytes(), &signature)
+            .verify_strict(&digest.0, &signature)
             .map_err(|_| BftError::InvalidSignature {
                 voter_id: self.voter_id.clone(),
             })
@@ -454,9 +457,8 @@ impl QuorumCertificate {
             approve,
             votes,
         };
-        let encoded = arkhe_core::to_canonical_cbor(&payload)
-            .map_err(|e| BftError::SerializationError(e.to_string()))?;
-        Ok(arkhe_core::hash_domain(QUORUM_CERTIFICATE_DOMAIN, &encoded))
+        let encoded = to_canonical_cbor(&payload).map_err(BftError::SerializationError)?;
+        Ok(hash_domain(QUORUM_CERTIFICATE_DOMAIN, &encoded))
     }
 
     fn seal(
@@ -601,9 +603,8 @@ impl EquivocationProof {
     fn compute_hash_from_payload(
         payload: &EquivocationProofHashPayload<'_>,
     ) -> Result<Digest32, BftError> {
-        let encoded = arkhe_core::to_canonical_cbor(payload)
-            .map_err(|e| BftError::SerializationError(e.to_string()))?;
-        Ok(arkhe_core::hash_domain(EQUIVOCATION_PROOF_DOMAIN, &encoded))
+        let encoded = to_canonical_cbor(payload).map_err(BftError::SerializationError)?;
+        Ok(hash_domain(EQUIVOCATION_PROOF_DOMAIN, &encoded))
     }
 
     /// Constructs and verifies a canonical `EquivocationProof` from two conflicting signed votes.
@@ -746,16 +747,27 @@ pub struct BftConsensusSimulator {
 }
 
 impl BftConsensusSimulator {
-    /// Initializes a fail-closed BFT consensus simulator with a validated `ValidatorSet`.
+    /// Initializes a fail-closed BFT consensus simulator with a validated `ValidatorSet`,
+    /// binding `AgentReputationTracker` to the set's authenticated Ed25519 keys.
     pub fn new(validator_set: ValidatorSet) -> Result<Self, BftError> {
         validator_set.validate()?;
+        let mut reputation = AgentReputationTracker::new();
+        for (voter_id, key_bytes) in &validator_set.validators {
+            let vk =
+                VerifyingKey::from_bytes(key_bytes).map_err(|_| BftError::InvalidVerifyingKey {
+                    voter_id: voter_id.clone(),
+                })?;
+            reputation
+                .register_agent(voter_id.clone(), vk)
+                .map_err(|e| BftError::SerializationError(e.to_string()))?;
+        }
         Ok(Self {
             validator_set,
             votes: HashMap::new(),
             certificates: HashMap::new(),
             jailed_validators: HashSet::new(),
             equivocation_proofs: HashMap::new(),
-            reputation: AgentReputationTracker::new(),
+            reputation,
         })
     }
 
@@ -826,7 +838,9 @@ impl BftConsensusSimulator {
         let voter_id = proof.voter_id.clone();
         if self.jailed_validators.insert(voter_id.clone()) {
             self.votes.retain(|(_, _, vid), _| vid != &voter_id);
-            self.reputation.get_or_register(&voter_id).record_dispute();
+            if let Ok(rep) = self.reputation.get_mut(&voter_id) {
+                rep.record_dispute();
+            }
             self.equivocation_proofs.insert(voter_id, proof);
         }
     }
@@ -944,7 +958,8 @@ impl BftConsensusSimulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reputation::MAX_REPUTATION_BPS;
+    use crate::reputation::{ReputationError, INITIAL_REPUTATION_BPS, MAX_REPUTATION_BPS};
+    use arkhe_ann_spec::canonical_codec::{from_canonical_cbor, hash_blake3, to_canonical_cbor};
 
     fn make_validator_swarm(
         chain_id: &str,
@@ -970,7 +985,7 @@ mod tests {
     fn test_bft_20_nodes_20_percent_byzantine() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_weights_update");
+        let prop = hash_blake3(b"proposal_weights_update");
 
         assert_eq!(sim.quorum(), 14);
 
@@ -1003,7 +1018,7 @@ mod tests {
     fn test_ballot_stuffing_deduplicated() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_ballot_stuffing");
+        let prop = hash_blake3(b"proposal_ballot_stuffing");
 
         let (voter_id, signing_key) = &keys[0];
         let vote =
@@ -1022,7 +1037,7 @@ mod tests {
     fn test_rejects_unsigned_malformed_corrupted_and_unregistered_votes() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_forgery");
+        let prop = hash_blake3(b"proposal_forgery");
 
         let (voter_id, signing_key) = &keys[0];
 
@@ -1095,7 +1110,7 @@ mod tests {
     fn test_cross_round_isolation() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_rounds");
+        let prop = hash_blake3(b"proposal_rounds");
 
         for (voter_id, signing_key) in &keys[0..14] {
             let vote =
@@ -1114,7 +1129,7 @@ mod tests {
     fn test_quorum_certificate_immutable_after_late_equivocation() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 20, 4);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_immutable_qc");
+        let prop = hash_blake3(b"proposal_immutable_qc");
 
         // 14 validators approve -> seals QuorumCertificate
         for (voter_id, signing_key) in &keys[0..14] {
@@ -1206,8 +1221,8 @@ mod tests {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 7, 2);
         let mut node_a = BftConsensusSimulator::new(vset.clone()).unwrap();
         let mut node_b = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop_1 = arkhe_core::hash_blake3(b"proposal_1");
-        let prop_2 = arkhe_core::hash_blake3(b"proposal_2");
+        let prop_1 = hash_blake3(b"proposal_1");
+        let prop_2 = hash_blake3(b"proposal_2");
 
         let (bad_id, bad_key) = &keys[0];
         let v_yes = BftVote::new_signed(&vset, bad_id.clone(), prop_1, true, 1, bad_key).unwrap();
@@ -1225,9 +1240,8 @@ mod tests {
 
         let proof = node_a.equivocation_proof(bad_id).unwrap().clone();
         // Gossip proof via canonical CBOR to Node B
-        let proof_bytes = arkhe_core::to_canonical_cbor(&proof).unwrap();
-        let received_proof: EquivocationProof =
-            arkhe_core::from_canonical_cbor(&proof_bytes).unwrap();
+        let proof_bytes = to_canonical_cbor(&proof).unwrap();
+        let received_proof: EquivocationProof = from_canonical_cbor(&proof_bytes).unwrap();
 
         node_b.apply_equivocation_proof(received_proof).unwrap();
         assert!(node_b.is_jailed(bad_id));
@@ -1271,7 +1285,7 @@ mod tests {
 
         let mut sim_chain_b = BftConsensusSimulator::new(vset_chain_b_e1.clone()).unwrap();
         let mut sim_epoch_2 = BftConsensusSimulator::new(vset_chain_a_e2.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_replay");
+        let prop = hash_blake3(b"proposal_replay");
 
         let vote_a_e1 = BftVote::new_signed(
             &vset_chain_a_e1,
@@ -1315,7 +1329,7 @@ mod tests {
         // n = 4, f = 1, quorum = 3
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_timeout");
+        let prop = hash_blake3(b"proposal_timeout");
 
         // 1 approve, 1 reject -> remaining = 2 -> still reachable (1+2=3)
         sim.cast_vote(
@@ -1402,7 +1416,7 @@ mod tests {
     fn test_quorum_certificate_verify_rejects_tampering() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_qc_tamper");
+        let prop = hash_blake3(b"proposal_qc_tamper");
 
         for (voter_id, signing_key) in &keys[0..3] {
             let vote =
@@ -1458,19 +1472,19 @@ mod tests {
     fn test_canonical_cbor_roundtrip_all_bft_artifacts() {
         let (vset, keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
         let mut sim = BftConsensusSimulator::new(vset.clone()).unwrap();
-        let prop = arkhe_core::hash_blake3(b"proposal_cbor");
+        let prop = hash_blake3(b"proposal_cbor");
 
         // ValidatorSet round-trip
-        let vset_bytes = arkhe_core::to_canonical_cbor(&vset).unwrap();
-        let vset_back: ValidatorSet = arkhe_core::from_canonical_cbor(&vset_bytes).unwrap();
+        let vset_bytes = to_canonical_cbor(&vset).unwrap();
+        let vset_back: ValidatorSet = from_canonical_cbor(&vset_bytes).unwrap();
         assert_eq!(vset, vset_back);
         vset_back.validate().unwrap();
 
         // BftVote round-trip
         let vote0 =
             BftVote::new_signed(&vset, keys[0].0.clone(), prop, true, 1, &keys[0].1).unwrap();
-        let vote_bytes = arkhe_core::to_canonical_cbor(&vote0).unwrap();
-        let vote_back: BftVote = arkhe_core::from_canonical_cbor(&vote_bytes).unwrap();
+        let vote_bytes = to_canonical_cbor(&vote0).unwrap();
+        let vote_back: BftVote = from_canonical_cbor(&vote_bytes).unwrap();
         assert_eq!(vote0, vote_back);
         vote_back.verify(&vset).unwrap();
 
@@ -1482,8 +1496,8 @@ mod tests {
             sim.cast_vote(vote).unwrap();
         }
         let cert = sim.quorum_certificate(&prop, 1).unwrap().clone();
-        let cert_bytes = arkhe_core::to_canonical_cbor(&cert).unwrap();
-        let cert_back: QuorumCertificate = arkhe_core::from_canonical_cbor(&cert_bytes).unwrap();
+        let cert_bytes = to_canonical_cbor(&cert).unwrap();
+        let cert_back: QuorumCertificate = from_canonical_cbor(&cert_bytes).unwrap();
         assert_eq!(cert, cert_back);
         cert_back.verify(&vset).unwrap();
 
@@ -1492,9 +1506,36 @@ mod tests {
             BftVote::new_signed(&vset, keys[0].0.clone(), prop, false, 1, &keys[0].1).unwrap();
         let _ = sim.cast_vote(conflict);
         let proof = sim.equivocation_proof(&keys[0].0).unwrap().clone();
-        let proof_bytes = arkhe_core::to_canonical_cbor(&proof).unwrap();
-        let proof_back: EquivocationProof = arkhe_core::from_canonical_cbor(&proof_bytes).unwrap();
+        let proof_bytes = to_canonical_cbor(&proof).unwrap();
+        let proof_back: EquivocationProof = from_canonical_cbor(&proof_bytes).unwrap();
         assert_eq!(proof, proof_back);
         proof_back.verify(&vset).unwrap();
+    }
+
+    #[test]
+    fn test_bft_simulator_binds_reputation_tracker_to_validator_set_keys() {
+        let (vset, keys) = make_validator_swarm("arkhe-rep-bind", 1, 4, 1);
+        let mut sim = BftConsensusSimulator::new(vset).unwrap();
+
+        for (voter_id, signing_key) in &keys {
+            assert!(sim.reputation_tracker().is_registered(voter_id));
+            assert_eq!(
+                sim.reputation_tracker().verifying_key(voter_id),
+                Some(&signing_key.verifying_key())
+            );
+            assert_eq!(
+                sim.reputation_tracker()
+                    .get(voter_id)
+                    .unwrap()
+                    .reputation_bps(),
+                INITIAL_REPUTATION_BPS
+            );
+        }
+
+        // Unregistered agents are rejected by the bound reputation tracker
+        assert_eq!(
+            sim.reputation_tracker_mut().record_success("rogue-sybil"),
+            Err(ReputationError::UnregisteredAgent("rogue-sybil".into()))
+        );
     }
 }

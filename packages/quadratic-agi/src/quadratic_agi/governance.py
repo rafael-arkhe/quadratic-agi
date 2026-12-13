@@ -202,22 +202,33 @@ class GateVerificationResult:
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Optional[Sequence[str]] = None,
     bounds: Any = None,
 ) -> Dict[str, Any]:
     """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
 
-    Falha de forma fechada caso `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
+    Falha de forma fechada caso `trusted_pubkeys` seja omitido ou vazio, ou caso
+    `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
     """
     if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
         raise GovernanceError(
             "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
         )
+    if trusted_pubkeys is None or len(trusted_pubkeys) == 0:
+        raise GovernanceLeaseError(
+            "Lista `trusted_pubkeys` obrigatória e não vazia para verificação RSI fail-closed."
+        )
+    keys = [str(pk) for pk in trusted_pubkeys]
     bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
     try:
         if bounds is not None:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(
+                bundle_json, bounds, trusted_pubkeys=keys
+            )
         else:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle(
+                bundle_json, trusted_pubkeys=keys
+            )
     except Exception as exc:
         raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
 
@@ -340,6 +351,7 @@ class CognitionBridgeClient:
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
         evidence_bundle: Mapping[str, Any],
+        trusted_pubkeys: Optional[Sequence[str]] = None,
         rollback_manager: Optional[RollbackManager] = None,
         checkpoint_id: Optional[str] = None,
         telemetry: Optional[Mapping[str, float]] = None,
@@ -365,7 +377,7 @@ class CognitionBridgeClient:
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome.value}")
 
         try:
-            verified = verify_rsi_evidence(evidence_bundle)
+            verified = verify_rsi_evidence(evidence_bundle, trusted_pubkeys=trusted_pubkeys)
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover

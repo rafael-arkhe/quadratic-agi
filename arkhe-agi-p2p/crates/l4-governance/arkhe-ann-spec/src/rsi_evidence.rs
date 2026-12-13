@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
+use crate::canonical_codec::{digest_from_hex, hash_blake3};
 use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE};
-use arkhe_core::{hash_blake3, Digest32};
+use arkhe_core::Digest32;
 use k256::schnorr::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -166,11 +167,12 @@ impl RsiStepDeltaPayload {
 
     /// Convert this v2 payload's exact fixed-point fields directly into [`StepMetrics`].
     pub fn to_step_metrics(&self, step: u64) -> Result<StepMetrics, RsiEvidenceError> {
-        let weight_norm_fp =
-            u64::try_from(self.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+        let weight_norm_fp = u64::try_from(self.weight_norm_e6).map_err(|_| {
+            RsiEvidenceError::ConvergenceViolation {
                 step,
                 reason: "weight_norm_e6_negative".to_string(),
-            })?;
+            }
+        })?;
         let entropy_fp =
             u64::try_from(self.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
                 step,
@@ -191,11 +193,12 @@ pub fn extract_step_metrics(
     previous_loss_e6: Option<i64>,
 ) -> Result<StepMetrics, RsiEvidenceError> {
     let step = payload.step_index;
-    let weight_norm_fp =
-        u64::try_from(payload.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+    let weight_norm_fp = u64::try_from(payload.weight_norm_e6).map_err(|_| {
+        RsiEvidenceError::ConvergenceViolation {
             step,
             reason: "weight_norm_e6_negative".to_string(),
-        })?;
+        }
+    })?;
     let entropy_fp =
         u64::try_from(payload.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
             step,
@@ -289,10 +292,7 @@ fn parse_digest(field: &'static str, hex_str: &str) -> Result<Digest32, RsiEvide
             reason: "must be 64-char lowercase hex".to_string(),
         });
     }
-    Digest32::from_hex(hex_str).map_err(|e| RsiEvidenceError::InvalidDigest {
-        field,
-        reason: e.to_string(),
-    })
+    digest_from_hex(hex_str).map_err(|reason| RsiEvidenceError::InvalidDigest { field, reason })
 }
 
 fn scale_metric(value: f64) -> Result<i64, RsiEvidenceError> {
@@ -536,57 +536,61 @@ fn validate_step_physical_bounds(
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using the default policy ceiling and default `max_grad_norm_fp`.
+/// using the default policy ceiling, default `max_grad_norm_fp`, and a mandatory non-empty
+/// `trusted_pubkeys` allowlist.
 pub fn verify_rsi_evidence_bundle(
     bundle: &RsiEvidenceBundle,
+    trusted_pubkeys: &[String],
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
     verify_rsi_evidence_bundle_with_policy(
         bundle,
         ConvergenceBounds::default(),
         DEFAULT_MAX_GRAD_NORM_FP,
-        None,
+        trusted_pubkeys,
     )
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using an explicit [`ConvergenceBounds`] policy ceiling and default `max_grad_norm_fp`.
+/// using an explicit [`ConvergenceBounds`] policy ceiling, default `max_grad_norm_fp`, and a
+/// mandatory non-empty `trusted_pubkeys` allowlist.
 pub fn verify_rsi_evidence_bundle_with_bounds(
     bundle: &RsiEvidenceBundle,
     bounds: &ConvergenceBounds,
+    trusted_pubkeys: &[String],
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    verify_rsi_evidence_bundle_with_policy(bundle, *bounds, DEFAULT_MAX_GRAD_NORM_FP, None)
+    verify_rsi_evidence_bundle_with_policy(
+        bundle,
+        *bounds,
+        DEFAULT_MAX_GRAD_NORM_FP,
+        trusted_pubkeys,
+    )
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
 /// enforcing committed convergence bounds against `policy_ceiling`, physical & gradient bounds,
-/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding.
+/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding
+/// signed by a pubkey in the mandatory non-empty `trusted_pubkeys` allowlist.
 pub fn verify_rsi_evidence_bundle_with_policy(
     bundle: &RsiEvidenceBundle,
     policy_ceiling: ConvergenceBounds,
     max_grad_norm_fp: u64,
-    trusted_pubkeys: Option<&[String]>,
+    trusted_pubkeys: &[String],
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    let trusted_set: Option<HashSet<&str>> = match trusted_pubkeys {
-        None => None,
-        Some(keys) => {
-            if keys.is_empty() {
-                return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                    "empty_trusted_pubkeys".to_string(),
-                ));
-            }
-            let mut set = HashSet::with_capacity(keys.len());
-            for pk in keys {
-                if !is_lowercase_hex(pk, 64) {
-                    return Err(RsiEvidenceError::InvalidDigest {
-                        field: "trusted_pubkeys",
-                        reason: "must be 64-char lowercase hex".to_string(),
-                    });
-                }
-                set.insert(pk.as_str());
-            }
-            Some(set)
+    if trusted_pubkeys.is_empty() {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "empty_trusted_pubkeys".to_string(),
+        ));
+    }
+    let mut trusted_set: HashSet<&str> = HashSet::with_capacity(trusted_pubkeys.len());
+    for pk in trusted_pubkeys {
+        if !is_lowercase_hex(pk, 64) {
+            return Err(RsiEvidenceError::InvalidDigest {
+                field: "trusted_pubkeys",
+                reason: "must be 64-char lowercase hex".to_string(),
+            });
         }
-    };
+        trusted_set.insert(pk.as_str());
+    }
 
     if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
         return Err(RsiEvidenceError::UnsupportedSchemaVersion {
@@ -686,7 +690,7 @@ pub fn verify_rsi_evidence_bundle_with_policy(
                 step: expected_step,
             });
         }
-        concatenated_delta_digests.extend_from_slice(computed_delta_digest.as_bytes());
+        concatenated_delta_digests.extend_from_slice(&computed_delta_digest.0);
 
         // Verify previous accumulator hash matches current state
         let declared_prev_hash = parse_digest(
@@ -754,12 +758,10 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     if nostr.kind != NOSTR_KIND_RSI_EVIDENCE {
         return Err(RsiEvidenceError::InvalidNostrKind(nostr.kind));
     }
-    if let Some(allowed) = &trusted_set {
-        if !allowed.contains(nostr.pubkey.as_str()) {
-            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "untrusted_nostr_pubkey".to_string(),
-            ));
-        }
+    if !trusted_set.contains(nostr.pubkey.as_str()) {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "untrusted_nostr_pubkey".to_string(),
+        ));
     }
     let expected_event_id = compute_nip01_event_id(nostr)?;
     if nostr.id != expected_event_id {
@@ -1041,5 +1043,79 @@ mod tests {
             "unknown_bundle_field": "reject"
         });
         assert!(serde_json::from_value::<RsiEvidenceBundle>(bundle_json).is_err());
+    }
+
+    #[test]
+    fn test_rsi_verifier_requires_non_empty_trusted_pubkeys_and_rejects_self_signed() {
+        use k256::schnorr::{signature::hazmat::PrehashSigner, SigningKey};
+
+        const FIXTURE: &str =
+            include_str!("../../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+        let bundle: RsiEvidenceBundle =
+            serde_json::from_str(FIXTURE).expect("valid v2 RSI fixture JSON");
+        let fixture_pk = vec![bundle.nostr_event.pubkey.clone()];
+
+        // 1. Valid fixture verifies when its pubkey is explicitly allowlisted.
+        let acc = verify_rsi_evidence_bundle(&bundle, &fixture_pk)
+            .expect("fixture must verify with explicit trusted_pubkeys");
+        assert_eq!(
+            acc.accumulator_hash().to_hex(),
+            bundle.final_accumulator_hash
+        );
+
+        let acc_bounds = verify_rsi_evidence_bundle_with_bounds(
+            &bundle,
+            &ConvergenceBounds::default(),
+            &fixture_pk,
+        )
+        .expect("fixture must verify with explicit bounds and trusted_pubkeys");
+        assert_eq!(acc_bounds, acc);
+
+        // 2. Empty trusted_pubkeys fails closed on all entrypoints.
+        assert_eq!(
+            verify_rsi_evidence_bundle(&bundle, &[]),
+            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "empty_trusted_pubkeys".to_string()
+            ))
+        );
+        assert_eq!(
+            verify_rsi_evidence_bundle_with_bounds(&bundle, &ConvergenceBounds::default(), &[]),
+            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "empty_trusted_pubkeys".to_string()
+            ))
+        );
+        assert_eq!(
+            verify_rsi_evidence_bundle_with_policy(
+                &bundle,
+                ConvergenceBounds::default(),
+                DEFAULT_MAX_GRAD_NORM_FP,
+                &[],
+            ),
+            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "empty_trusted_pubkeys".to_string()
+            ))
+        );
+
+        // 3. Self-signed kind:39000 bundle from an attacker keypair is rejected when not in allowlist.
+        let attacker_sk = SigningKey::from_bytes(&[0x7au8; 32]).expect("valid BIP-340 key");
+        let attacker_pk_hex = hex::encode(attacker_sk.verifying_key().to_bytes());
+        assert_ne!(attacker_pk_hex, bundle.nostr_event.pubkey);
+
+        let mut self_signed = bundle.clone();
+        self_signed.nostr_event.pubkey = attacker_pk_hex;
+        let event_id = compute_nip01_event_id(&self_signed.nostr_event).expect("event id");
+        let event_id_bytes = hex::decode(&event_id).expect("event id hex");
+        let sig = attacker_sk
+            .sign_prehash(&event_id_bytes)
+            .expect("BIP-340 sign");
+        self_signed.nostr_event.id = event_id;
+        self_signed.nostr_event.sig = hex::encode(sig.to_bytes());
+
+        assert_eq!(
+            verify_rsi_evidence_bundle(&self_signed, &fixture_pk),
+            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "untrusted_nostr_pubkey".to_string()
+            ))
+        );
     }
 }

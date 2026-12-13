@@ -4,7 +4,7 @@ use arkhe_mobile_wer::{MobileAction, MobileWER, MOBILE_WER_VERSION};
 use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher};
 use arkhe_openclaw::{
     BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof, QuorumCertificate,
-    SelfImprovementProposal, ValidatorSet, MAX_REPUTATION_BPS,
+    ProposalScope, SelfImprovementProposal, ValidatorSet, MAX_REPUTATION_BPS,
 };
 use arkhe_test_utils::TestDeviceIdentity;
 use ed25519_dalek::SigningKey;
@@ -491,6 +491,7 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         "bafk2-weights".into(),
         verdict_hash,
         1770000000,
+        ProposalScope::Standard,
     );
     let p2 = SelfImprovementProposal::new(
         "agent-ab".into(),
@@ -498,6 +499,7 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         "bafk2-weights".into(),
         verdict_hash,
         1770000000,
+        ProposalScope::Standard,
     );
     assert_ne!(p1.proposal_id, p2.proposal_id);
 }

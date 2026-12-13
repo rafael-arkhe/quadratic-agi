@@ -8,7 +8,7 @@ use arkhe_mobile_wer::{MobileAction, MobileWER, TitanM2AttestationBinding, MOBIL
 use arkhe_omninode_client::{
     CidV1, ContentAddressedFetcher, MockLibp2pFetcher, ModelWeightChunk, TransformerBlockChunker,
 };
-use arkhe_openclaw::{proposal::ProposalVerdict, SelfImprovementProposal};
+use arkhe_openclaw::{proposal::ProposalVerdict, ProposalScope, SelfImprovementProposal};
 use arkhe_test::chaos::AdversarialMutator;
 use arkhe_test::{
     FeatureFlagPolicyChecker, ReleasePolicyChecker, RollbackPolicyChecker, RollbackSimulator,
@@ -489,6 +489,7 @@ fn test_invariant_i07_human_governance_constitution_protected() {
         "bafk2-illegal-weights".into(),
         arkhe_core::hash_blake3(b"fake_eval"),
         1770000000,
+        ProposalScope::ConstitutionalAmendment,
     );
 
     let res = manager.apply_proposal(&autonomous_proposal, ProposalVerdict::ApprovedByBft);
@@ -756,6 +757,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         "bafk2-protected-weights-v2".into(),
         arkhe_core::hash_blake3(b"canonical_python_rlvr_evidence"),
         1770000000,
+        ProposalScope::ConstitutionalAmendment,
     );
 
     // 3 of 4 validators commit in BFT
@@ -774,13 +776,8 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // Explicitly passing ApprovedByBft for a protected proposal must be rejected
     assert_eq!(
-        gate.authorize_with_verdict(
-            &proposal,
-            ProposalVerdict::ApprovedByBft,
-            ProposalScope::ConstitutionalAmendment,
-            &[],
-        )
-        .unwrap_err(),
+        gate.authorize_with_verdict(&proposal, ProposalVerdict::ApprovedByBft, &[])
+            .unwrap_err(),
         GovernanceGateError::BftApprovalInsufficientForProtectedScope {
             scope: ProposalScope::ConstitutionalAmendment,
             verdict: ProposalVerdict::RequiresHumanQuorum,
@@ -789,13 +786,8 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // Without human quorum signatures -> blocked
     assert_eq!(
-        gate.authorize_execution(
-            &proposal,
-            &round_state,
-            ProposalScope::ConstitutionalAmendment,
-            &[],
-        )
-        .unwrap_err(),
+        gate.authorize_execution(&proposal, &round_state, &[])
+            .unwrap_err(),
         GovernanceGateError::HumanQuorumRequired {
             verdict: ProposalVerdict::RequiresHumanQuorum,
             verified: 0,
@@ -822,12 +814,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     .unwrap();
 
     let permit = gate
-        .authorize_execution(
-            &proposal,
-            &round_state,
-            ProposalScope::ConstitutionalAmendment,
-            &[att0, att1],
-        )
+        .authorize_execution(&proposal, &round_state, &[att0, att1])
         .expect("2-of-3 valid Ed25519 human attestations must authorize execution");
     assert_eq!(permit.proposal_id, proposal.proposal_id);
     assert_eq!(permit.eval_verdict_hash, proposal.eval_verdict_hash);
@@ -852,7 +839,7 @@ fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
 
     // Unsigned telemetry must fail closed on the legacy entrypoint.
     assert!(matches!(
-        verify_rsi_evidence_bundle(&bundle),
+        verify_rsi_evidence_bundle(&bundle, &[]),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
             | Err(RsiEvidenceError::StateTransitionVerificationFailed { .. })
     ));
@@ -884,6 +871,7 @@ fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
         "bafk2-python-rlvr-weights".into(),
         acc.accumulator_hash,
         1770000100,
+        ProposalScope::ProtectedWeights,
     );
     assert_eq!(proposal.eval_verdict_hash, expected_digest);
 }

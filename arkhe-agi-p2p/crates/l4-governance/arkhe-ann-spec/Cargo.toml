@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 arkhe-core.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
 hex.workspace = true
 k256.workspace = true
 serde.workspace = true

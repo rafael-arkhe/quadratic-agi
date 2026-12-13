@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use arkhe_core::Digest32;
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub mod canonical_codec;
 pub mod rsi_evidence;
 pub use rsi_evidence::{
     compute_bundle_header_digest, compute_nostr_state_digest, compute_policy_digest,
@@ -490,17 +491,17 @@ impl WindingAccumulatorState {
 
     fn compute_transition_hash(previous_hash: &Digest32, step: u64, delta: &[u8]) -> Digest32 {
         let mut data = Vec::with_capacity(32 + 8 + delta.len());
-        data.extend_from_slice(previous_hash.as_bytes());
+        data.extend_from_slice(&previous_hash.0);
         data.extend_from_slice(&step.to_be_bytes());
         data.extend_from_slice(delta);
-        arkhe_core::hash_blake3(&data)
+        crate::canonical_codec::hash_blake3(&data)
     }
 
     fn fold_checkpoint(checkpoint_root: &Digest32, evicted: &Digest32) -> Digest32 {
         let mut data = [0u8; 64];
-        data[..32].copy_from_slice(checkpoint_root.as_bytes());
-        data[32..].copy_from_slice(evicted.as_bytes());
-        arkhe_core::hash_domain(CHECKPOINT_DOMAIN, &data)
+        data[..32].copy_from_slice(&checkpoint_root.0);
+        data[32..].copy_from_slice(&evicted.0);
+        crate::canonical_codec::hash_domain(CHECKPOINT_DOMAIN, &data)
     }
 }
 
@@ -566,7 +567,7 @@ mod tests {
         // Highest valid winding_index (< u64::MAX) wraps cleanly to 0 without overflowing u64
         let mut state =
             WindingAccumulatorState::try_new(u64::MAX, 8, ConvergenceBounds::default()).unwrap();
-        let seed_hash = arkhe_core::hash_blake3(b"pre-wrap-head");
+        let seed_hash = crate::canonical_codec::hash_blake3(b"pre-wrap-head");
         state.winding_index = u64::MAX - 1;
         state.accumulator_hash = seed_hash;
         state.invariant_roots.push_back(seed_hash);
@@ -670,7 +671,7 @@ mod tests {
         let h2 = state.wind_step(b"d2", &m).unwrap();
 
         // Forged previous_hash with matching BLAKE3 digest must be rejected.
-        let forged_prev = arkhe_core::hash_blake3(b"attacker-root");
+        let forged_prev = crate::canonical_codec::hash_blake3(b"attacker-root");
         let forged_next = WindingAccumulatorState::compute_transition_hash(&forged_prev, 3, b"d3");
         assert_eq!(
             state.verify_state_transition(&forged_prev, b"d3", &forged_next, 3, &m),
@@ -692,7 +693,7 @@ mod tests {
         );
 
         // Tampered expected_hash for a valid next step must be rejected.
-        let tampered_hash = arkhe_core::hash_blake3(b"wrong-digest");
+        let tampered_hash = crate::canonical_codec::hash_blake3(b"wrong-digest");
         assert_eq!(
             state.verify_state_transition(&h2, b"d3", &tampered_hash, 3, &m),
             Err(AnnSpecError::InvalidStep)
@@ -832,8 +833,10 @@ mod tests {
             overfull_state.validate(),
             Err(AnnSpecError::InvalidHistoryLimit)
         );
-        let cbor = arkhe_core::to_canonical_cbor(&overfull_state).unwrap();
-        assert!(arkhe_core::from_canonical_cbor::<WindingAccumulatorState>(&cbor).is_err());
+        let cbor = crate::canonical_codec::to_canonical_cbor(&overfull_state).unwrap();
+        assert!(
+            crate::canonical_codec::from_canonical_cbor::<WindingAccumulatorState>(&cbor).is_err()
+        );
 
         // 3. Out-of-range winding_index (>= quasi_periodic_modulus) rejected on deserialize.
         let mut oob_index_state = state.clone();
@@ -847,7 +850,7 @@ mod tests {
 
         // 4. Mismatched head hash (invariant_roots.back() != Some(&accumulator_hash)) rejected.
         let mut head_mismatch = state.clone();
-        head_mismatch.accumulator_hash = arkhe_core::hash_blake3(b"forged-head");
+        head_mismatch.accumulator_hash = crate::canonical_codec::hash_blake3(b"forged-head");
         assert_eq!(head_mismatch.validate(), Err(AnnSpecError::InvalidStep));
         let head_json = serde_json::to_string(&head_mismatch).unwrap();
         let head_err = serde_json::from_str::<WindingAccumulatorState>(&head_json).unwrap_err();
@@ -858,7 +861,7 @@ mod tests {
         // 5. Non-zero genesis hash, index, or checkpoint_root with empty invariant_roots rejected.
         let mut bad_genesis =
             WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
-        bad_genesis.accumulator_hash = arkhe_core::hash_blake3(b"non-zero-genesis");
+        bad_genesis.accumulator_hash = crate::canonical_codec::hash_blake3(b"non-zero-genesis");
         assert_eq!(bad_genesis.validate(), Err(AnnSpecError::InvalidStep));
         let genesis_json = serde_json::to_string(&bad_genesis).unwrap();
         assert!(serde_json::from_str::<WindingAccumulatorState>(&genesis_json).is_err());
@@ -872,7 +875,7 @@ mod tests {
 
         let mut bad_genesis_ckpt =
             WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
-        bad_genesis_ckpt.checkpoint_root = arkhe_core::hash_blake3(b"non-zero-ckpt");
+        bad_genesis_ckpt.checkpoint_root = crate::canonical_codec::hash_blake3(b"non-zero-ckpt");
         assert_eq!(bad_genesis_ckpt.validate(), Err(AnnSpecError::InvalidStep));
         let genesis_ckpt_json = serde_json::to_string(&bad_genesis_ckpt).unwrap();
         assert!(serde_json::from_str::<WindingAccumulatorState>(&genesis_ckpt_json).is_err());
@@ -972,8 +975,9 @@ mod tests {
         assert_eq!(state, from_json);
         assert_eq!(from_json.validate(), Ok(()));
 
-        let cbor = arkhe_core::to_canonical_cbor(&state).unwrap();
-        let from_cbor: WindingAccumulatorState = arkhe_core::from_canonical_cbor(&cbor).unwrap();
+        let cbor = crate::canonical_codec::to_canonical_cbor(&state).unwrap();
+        let from_cbor: WindingAccumulatorState =
+            crate::canonical_codec::from_canonical_cbor(&cbor).unwrap();
         assert_eq!(state, from_cbor);
         assert_eq!(from_cbor.validate(), Ok(()));
     }

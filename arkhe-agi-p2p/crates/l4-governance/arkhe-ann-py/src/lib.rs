@@ -1,3 +1,4 @@
+use arkhe_ann_spec::canonical_codec::digest_from_hex;
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_bounds as rust_verify_rsi_evidence_bundle_with_bounds,
     verify_rsi_evidence_bundle_with_policy as rust_verify_rsi_evidence_bundle_with_policy,
@@ -102,7 +103,7 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
 }
 
 fn parse_digest_hex(field: &str, hex_str: &str) -> PyResult<Digest32> {
-    Digest32::from_hex(hex_str).map_err(|_| {
+    digest_from_hex(hex_str).map_err(|_| {
         AnnVerificationError::new_err(format!("[InvalidDigest] invalid_digest:{field}"))
     })
 }
@@ -280,7 +281,7 @@ impl PyWindingAccumulatorState {
 
     #[getter]
     fn accumulator_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.accumulator_hash().as_bytes())
+        PyBytes::new(py, &self.inner.accumulator_hash().0)
     }
 
     #[getter]
@@ -303,7 +304,7 @@ impl PyWindingAccumulatorState {
         self.inner
             .invariant_roots()
             .iter()
-            .map(Digest32::to_hex)
+            .map(|d| d.to_hex())
             .collect()
     }
 
@@ -384,6 +385,7 @@ impl PyWindingAccumulatorState {
 
 /// Verify a canonical `arkhe.rsi.step_delta.v2` JSON bundle using Rust `arkhe-ann-spec`.
 ///
+/// Requires a non-empty `trusted_pubkeys` allowlist of 64-char lowercase hex BIP-340 pubkeys.
 /// Returns the verified `final_accumulator_hash` hex string on success, or raises
 /// `AnnVerificationError` / `ConvergenceViolationError` with structured `[Variant] step=N: reason`
 /// formatting on failure.
@@ -391,15 +393,15 @@ impl PyWindingAccumulatorState {
 #[pyo3(signature = (
     bundle_json,
     *,
+    trusted_pubkeys,
     policy_ceiling = None,
     max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
-    trusted_pubkeys = None,
 ))]
 fn verify_rsi_evidence_bundle_json(
     bundle_json: &str,
+    trusted_pubkeys: Vec<String>,
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
-    trusted_pubkeys: Option<Vec<String>>,
 ) -> PyResult<String> {
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
@@ -408,29 +410,35 @@ fn verify_rsi_evidence_bundle_json(
         &bundle,
         ceiling,
         max_grad_norm_fp,
-        trusted_pubkeys.as_deref(),
+        &trusted_pubkeys,
     )
     .map_err(rsi_evidence_error_to_py)?;
     Ok(acc.accumulator_hash().to_hex())
 }
 
 #[pyfunction]
-#[pyo3(signature = (bundle_json, bounds = None))]
+#[pyo3(signature = (bundle_json, bounds = None, *, trusted_pubkeys))]
 fn verify_rsi_evidence_bundle_with_bounds(
     bundle_json: &str,
     bounds: Option<&PyConvergenceBounds>,
+    trusted_pubkeys: Vec<String>,
 ) -> PyResult<PyWindingAccumulatorState> {
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let rust_bounds = bounds.map(|b| b.inner).unwrap_or_default();
-    let state = rust_verify_rsi_evidence_bundle_with_bounds(&bundle, &rust_bounds)
-        .map_err(rsi_evidence_error_to_py)?;
+    let state =
+        rust_verify_rsi_evidence_bundle_with_bounds(&bundle, &rust_bounds, &trusted_pubkeys)
+            .map_err(rsi_evidence_error_to_py)?;
     Ok(PyWindingAccumulatorState { inner: state })
 }
 
 #[pyfunction]
-fn verify_rsi_evidence_bundle(bundle_json: &str) -> PyResult<PyWindingAccumulatorState> {
-    verify_rsi_evidence_bundle_with_bounds(bundle_json, None)
+#[pyo3(signature = (bundle_json, *, trusted_pubkeys))]
+fn verify_rsi_evidence_bundle(
+    bundle_json: &str,
+    trusted_pubkeys: Vec<String>,
+) -> PyResult<PyWindingAccumulatorState> {
+    verify_rsi_evidence_bundle_with_bounds(bundle_json, None, trusted_pubkeys)
 }
 
 #[pymodule]
