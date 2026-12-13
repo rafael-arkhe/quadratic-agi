@@ -1,0 +1,18 @@
+[package]
+name = "arkhe-observability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Prometheus metrics exposition and internal metrics listeners (canonical mirror of arkhe-chain/probes/arkhe-observability)."
+
+[features]
+default = []
+axum = ["dep:axum"]
+tokio-server = ["dep:tokio"]
+
+[dependencies]
+axum = { version = "0.8", optional = true }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+subtle = "2"
+tokio = { version = "1", features = ["io-util", "net", "rt"], optional = true }

@@ -166,11 +166,12 @@ impl RsiStepDeltaPayload {
 
     /// Convert this v2 payload's exact fixed-point fields directly into [`StepMetrics`].
     pub fn to_step_metrics(&self, step: u64) -> Result<StepMetrics, RsiEvidenceError> {
-        let weight_norm_fp =
-            u64::try_from(self.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+        let weight_norm_fp = u64::try_from(self.weight_norm_e6).map_err(|_| {
+            RsiEvidenceError::ConvergenceViolation {
                 step,
                 reason: "weight_norm_e6_negative".to_string(),
-            })?;
+            }
+        })?;
         let entropy_fp =
             u64::try_from(self.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
                 step,
@@ -191,11 +192,12 @@ pub fn extract_step_metrics(
     previous_loss_e6: Option<i64>,
 ) -> Result<StepMetrics, RsiEvidenceError> {
     let step = payload.step_index;
-    let weight_norm_fp =
-        u64::try_from(payload.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+    let weight_norm_fp = u64::try_from(payload.weight_norm_e6).map_err(|_| {
+        RsiEvidenceError::ConvergenceViolation {
             step,
             reason: "weight_norm_e6_negative".to_string(),
-        })?;
+        }
+    })?;
     let entropy_fp =
         u64::try_from(payload.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
             step,

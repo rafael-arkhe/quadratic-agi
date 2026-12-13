@@ -5,8 +5,8 @@ use arkhe_consensus_core::{
 use arkhe_crypto::{MlDsa65KeyPair, MlDsa65PublicKey};
 use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_openclaw::{
-    AgentReputationTracker, BftRoundState, GovernanceExecutionGate, GovernanceGateError,
-    HumanQuorumAttestation, ProposalScope, ProposalVerdict, SelfImprovementProposal,
+    AgentReputationTracker, GovernanceExecutionGate, GovernanceGateError, HumanQuorumAttestation,
+    ProposalScope, ProposalVerdict, SelfImprovementProposal, ValidatorSet as BftValidatorSet,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +25,13 @@ fn make_validators(count: usize) -> (ValidatorSet, Vec<(String, SigningKey)>) {
 }
 
 fn make_human_gate() -> (GovernanceExecutionGate, Vec<(String, SigningKey)>) {
+    let mut bft_validators = Vec::new();
+    for i in 0..4u8 {
+        let sk = SigningKey::from_bytes(&[0xA0 + i; 32]);
+        bft_validators.push((format!("val{}", i + 1), sk.verifying_key()));
+    }
+    let bft_vs = BftValidatorSet::new("arkhe-l4", 1, bft_validators, 1).unwrap();
+
     let mut registry: HashMap<String, VerifyingKey> = HashMap::new();
     let mut keys = Vec::new();
     for i in 0..3u8 {
@@ -33,7 +40,7 @@ fn make_human_gate() -> (GovernanceExecutionGate, Vec<(String, SigningKey)>) {
         registry.insert(id.clone(), sk.verifying_key());
         keys.push((id, sk));
     }
-    let gate = GovernanceExecutionGate::new(registry, 2).unwrap();
+    let gate = GovernanceExecutionGate::new(bft_vs, registry, 2).unwrap();
     (gate, keys)
 }
 
@@ -76,16 +83,18 @@ fn cross_crate_quorum_certificate_authorizes_gate_and_rejects_uncertified_verdic
         QuorumCertificate::seal(&vs, 1, driver.current_round(), block_id, true, votes).unwrap();
     driver.on_height_committed(1);
 
-    // 1. Uncertified raw verdict MUST be rejected even for Standard scope.
+    // 1. Mismatched QuorumCertificate bound to another proposal MUST be rejected fail-closed.
+    let other_proposal = SelfImprovementProposal::new(
+        "val1".into(),
+        "Other proposal".into(),
+        "bafk2-other".into(),
+        arkhe_core::hash_blake3(b"other-eval-verdict"),
+        1_770_000_201,
+    );
     assert_eq!(
-        gate.authorize_execution(
-            &proposal,
-            &BftRoundState::FinalizedCommit,
-            ProposalScope::Standard,
-            &[],
-        )
-        .unwrap_err(),
-        GovernanceGateError::MissingQuorumCertificate
+        gate.authorize_with_certificate(&other_proposal, &cert, &vs, ProposalScope::Standard, &[])
+            .unwrap_err(),
+        GovernanceGateError::CertificateProposalMismatch
     );
 
     // 2. Certified Standard scope succeeds without human signatures.
@@ -147,7 +156,7 @@ fn cross_crate_quorum_certificate_authorizes_gate_and_rejects_uncertified_verdic
     tampered.round = 99;
     assert!(matches!(
         gate.authorize_with_certificate(&proposal, &tampered, &vs, ProposalScope::Standard, &[]),
-        Err(GovernanceGateError::InvalidQuorumCertificate(_))
+        Err(GovernanceGateError::InvalidCanonicalQuorumCertificate(_))
     ));
 }
 
@@ -196,7 +205,7 @@ fn end_to_end_byzantine_equivocation_jails_slashes_and_rotates_epoch() {
     let b3 = DagBlock::new_signed(2, byz_id.clone(), vec![b1.block_hash], b"post-jail", byz_kp);
     assert_eq!(
         dag.insert_block(b3),
-        Err(ConsensusError::ValidatorJailed("val1".into()))
+        Err(ConsensusError::JailedValidator("val1".into()))
     );
 
     // 4. Forward canonical EquivocationEvidence into AgentReputationTracker -> slashed from 2_000 to 0 bps.

@@ -65,8 +65,11 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "chrono",
+ "hex",
+ "k256",
  "serde",
  "serde_json",
+ "sha3",
  "thiserror 1.0.69",
 ]
 

@@ -13,8 +13,7 @@ fn decode_hex_32(hex_str: &str) -> [u8; 32] {
 fn is_registered_fips204_context(ctx: &[u8]) -> bool {
     matches!(
         ctx,
-        b""
-            | b"arkhe-wormgraph-v1"
+        b"" | b"arkhe-wormgraph-v1"
             | b"arkhe-evidential-v2"
             | b"arkhe-afir-v2"
             | b"arkhe-rfc0002-v1"
@@ -24,7 +23,12 @@ fn is_registered_fips204_context(ctx: &[u8]) -> bool {
     )
 }
 
-fn verify_mldsa65_strict(pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> Result<(), &'static str> {
+fn verify_mldsa65_strict(
+    pk: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    ctx: &[u8],
+) -> Result<(), &'static str> {
     if ctx.len() > 255 || !is_registered_fips204_context(ctx) {
         return Err("unregistered_context");
     }
