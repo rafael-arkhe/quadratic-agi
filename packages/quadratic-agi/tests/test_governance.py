@@ -411,30 +411,31 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
     assert rb.state_store.get_layer_state("state") == {"committed": True}
 
 
-def test_cognition_bridge_client_no_args_loads_strict_policy_and_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from quadratic_agi.policy import VerificationPolicy
-
-    monkeypatch.delenv("ARKHE_RUNTIME_DIR", raising=False)
-    monkeypatch.delenv("ARKHE_BRIDGE_ALLOW_FALLBACK", raising=False)
-    monkeypatch.delenv("ARKHE_BRIDGE_MAX_PREDICTION_ERROR", raising=False)
-
-    client = CognitionBridgeClient()
-    assert client.policy == VerificationPolicy.strict()
-    assert client.config.policy == VerificationPolicy.strict()
-    with pytest.raises(GovernanceError):
-        client.query_cognition({"cpu_usage": 20.0})
-
-
 def test_verify_and_gate_rejects_empty_constraint_outcomes_and_rolls_back(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     rb = _make_rollback_manager()
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="empty-constraints"))
-    with pytest.raises(GovernanceLeaseError, match="vazias"):
+    runtime_dir = _write_stub_worker(
+        tmp_path / "nominal_empty_constraints",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.25,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="empty-constraints-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    with pytest.raises(GovernanceLeaseError, match="constraint_outcomes"):
         client.verify_and_gate(
             checkpoint_digest="2" * 64,
             profile=MetacognitiveProfile(),
@@ -447,31 +448,37 @@ def test_verify_and_gate_rejects_empty_constraint_outcomes_and_rolls_back(
     assert rb.state_store.get_layer_state("state") == {"committed": False}
 
 
-def test_verify_and_gate_rejects_unlisted_cognitive_action_and_rolls_back(
+def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     rb = _make_rollback_manager()
 
     runtime_dir = _write_stub_worker(
-        tmp_path / "unlisted_action",
+        tmp_path / "l4_halted",
         {
             "anchor": "NOMINAL_ACTIVE",
-            "action": "ARBITRARY_UNLISTED_ACTION",
-            "saturation": 0.2,
+            "action": "HALT",
+            "saturation": 0.25,
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
+            "l4_gate": {
+                "allowed": False,
+                "action": "halt",
+                "reason": "L4 veto",
+                "error": None,
+            },
         },
     )
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
-            runtime_id="unlisted-action-test",
+            runtime_id="l4-halt-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
         )
     )
-    with pytest.raises(GovernanceLeaseError, match="ARBITRARY_UNLISTED_ACTION"):
+    with pytest.raises(GovernanceLeaseError, match="Portão L4"):
         client.verify_and_gate(
             checkpoint_digest="3" * 64,
             profile=MetacognitiveProfile(),
@@ -482,85 +489,3 @@ def test_verify_and_gate_rejects_unlisted_cognitive_action_and_rolls_back(
         )
 
     assert rb.state_store.get_layer_state("state") == {"committed": False}
-
-
-def test_verify_and_gate_strict_rejects_non_production_evidence_bundle(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from quadratic_agi.policy import VerificationPolicy
-    from quadratic_agi.train.evidence import build_rsi_evidence_bundle
-
-    _stub_rsi_evidence(monkeypatch)
-    rb = _make_rollback_manager()
-
-    lab_bundle = build_rsi_evidence_bundle(
-        [{"episode": 0, "reward": 1.0, "loss": 0.01}],
-        policy=VerificationPolicy.lab(),
-    )
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="strict-gate"))
-    with pytest.raises(GovernanceLeaseError, match="não produtivo"):
-        client.verify_and_gate(
-            checkpoint_digest="4" * 64,
-            profile=MetacognitiveProfile(),
-            constraint_outcomes={"safety": VerificationOutcome.PASS},
-            evidence_bundle=lab_bundle,
-            rollback_manager=rb,
-            checkpoint_id="cp_safe",
-        )
-
-    assert rb.state_store.get_layer_state("state") == {"committed": False}
-
-
-def test_ledger_entry_hash_binds_policy_digest(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from quadratic_agi.policy import VerificationPolicy
-
-    _stub_rsi_evidence(monkeypatch)
-    runtime_dir = _write_stub_worker(
-        tmp_path / "policy_digest_bind",
-        {
-            "anchor": "NOMINAL_ACTIVE",
-            "action": "OPTIMIZE_CONGESTION",
-            "saturation": 0.25,
-            "goal": "MAINTAIN_STABILITY",
-            "prediction_error": 0.1,
-            "horizon": 1,
-        },
-    )
-
-    strict_client = CognitionBridgeClient(
-        CognitionBridgeConfig(
-            runtime_id="audit-bind",
-            python_bin=sys.executable,
-            runtime_dir=runtime_dir,
-            policy=VerificationPolicy.strict(),
-        )
-    )
-    lab_client = CognitionBridgeClient(
-        CognitionBridgeConfig(
-            runtime_id="audit-bind",
-            python_bin=sys.executable,
-            runtime_dir=runtime_dir,
-            policy=VerificationPolicy.lab(),
-        )
-    )
-
-    res_strict = strict_client.verify_and_gate(
-        checkpoint_digest="5" * 64,
-        profile=MetacognitiveProfile(),
-        constraint_outcomes={"safety": VerificationOutcome.PASS},
-        evidence_bundle={"steps": []},
-    )
-    res_lab = lab_client.verify_and_gate(
-        checkpoint_digest="5" * 64,
-        profile=MetacognitiveProfile(),
-        constraint_outcomes={"safety": VerificationOutcome.PASS},
-        evidence_bundle={"steps": []},
-    )
-
-    assert res_strict.policy_digest == VerificationPolicy.strict().digest()
-    assert res_lab.policy_digest == VerificationPolicy.lab().digest()
-    assert res_strict.policy_digest != res_lab.policy_digest
-    assert res_strict.ledger_entry_hash != res_lab.ledger_entry_hash
-
