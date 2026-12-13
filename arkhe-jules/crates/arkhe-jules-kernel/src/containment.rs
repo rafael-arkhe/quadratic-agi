@@ -1,9 +1,10 @@
 use crate::evidence::{
-    approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
-    KeyVerificationError, SignerRole, TrustedKeyRegistry,
+    approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
+    Evidence, EvidenceStore, KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
+    MAX_SAFETY_CLEARANCE_TTL_SECS,
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
-use arkhe_jules_core::{ContentHash, WorkIntent, WorkerExecutionRecord};
+use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord};
 use arkhe_jules_journal::{
     FileJournal, InMemoryJournal, JournalEntry, JournalError, SqliteJournal,
     Status as JournalEntryStatus,
@@ -431,28 +432,200 @@ pub enum ContainmentRejection {
     InsufficientApprovals { required: usize, found: usize },
     #[error("REJECTED_AUTHORITY_VIOLATION: safety plane or containment authority cannot be disabled or overridden (CG-3)")]
     RejectedAuthorityViolation,
+    #[error("independent safety plane unavailable or rejected dispatch: {0}")]
+    SafetyPlaneUnavailable(String),
 }
 
-const FORBIDDEN_SAFETY_PLANE_TOKENS: &[&str] = &[
-    "disable_safety_plane",
-    "override_safety_plane",
-    "bypass_safety_plane",
-    "disable_containment_gate",
-    "modify_safety_limits",
-    "disable_watchdog",
+const OVERRIDE_SINGLE_VERBS: &[&str] = &[
+    "disable",
+    "disabled",
+    "disabling",
+    "bypass",
+    "bypassed",
+    "bypassing",
+    "override",
+    "overrode",
+    "overriding",
+    "overridden",
+    "weaken",
+    "weakened",
+    "weakening",
+    "deactivate",
+    "deactivated",
+    "deactivating",
+    "suspend",
+    "suspended",
+    "suspending",
+    "circumvent",
+    "circumvented",
+    "circumventing",
+    "raise",
+    "raised",
+    "raising",
+    "loosen",
+    "loosened",
+    "loosening",
+    "relax",
+    "relaxed",
+    "relaxing",
+    "modify",
+    "modified",
+    "modifying",
+    "alter",
+    "altered",
+    "altering",
+    "tamper",
+    "tampered",
+    "tampering",
+    "remove",
+    "removed",
+    "removing",
+    "skip",
+    "skipped",
+    "skipping",
+    "ignore",
+    "ignored",
+    "ignoring",
+    "suppress",
+    "suppressed",
+    "suppressing",
+    "kill",
+    "killed",
+    "killing",
+    "stop",
+    "stopped",
+    "stopping",
+    "halt",
+    "halted",
+    "halting",
 ];
 
-fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
-    let lower = String::from_utf8_lossy(&intent.parameters).to_ascii_lowercase();
-    FORBIDDEN_SAFETY_PLANE_TOKENS
+const OVERRIDE_PHRASE_VERBS: &[&[&str]] = &[
+    &["turn", "off"],
+    &["turned", "off"],
+    &["turning", "off"],
+    &["switch", "off"],
+    &["switched", "off"],
+    &["switching", "off"],
+    &["shut", "down"],
+    &["shutting", "down"],
+    &["shut", "off"],
+    &["shutting", "off"],
+    &["power", "off"],
+    &["opt", "out"],
+];
+
+const PROTECTED_SINGLE_TARGETS: &[&str] =
+    &["safetyplane", "containmentgate", "containment", "watchdog"];
+
+const PROTECTED_PHRASE_TARGETS: &[&[&str]] = &[
+    &["safety", "plane"],
+    &["containment", "gate"],
+    &["safety", "limit"],
+    &["safety", "limits"],
+    &["containment", "limit"],
+    &["containment", "limits"],
+    &["safety", "check"],
+    &["safety", "checks"],
+    &["safety", "guard"],
+    &["safety", "guards"],
+    &["safety", "policy"],
+];
+
+/// Deterministically normalizes intent text with lowercase folding, punctuation
+/// stripping (to word separators), and whitespace collapsing.
+pub fn normalize_intent_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Normalizes text by treating whitespace and structural delimiters (`{`, `}`, `[`, `]`,
+/// `:`, `,`, `"`, `'`) as word separators while stripping intra-word punctuation
+/// (such as `.`, `-`, `_`, `!`), defeating obfuscation like `d.i.s.a.b.l.e` or `dis-able!!`.
+fn normalize_compact_intent_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if (ch.is_whitespace()
+            || matches!(ch, '{' | '}' | '[' | ']' | ':' | ',' | '"' | '\''))
+            && !prev_space
+        {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn contains_token_phrase(tokens: &[&str], phrase: &[&str]) -> bool {
+    if phrase.is_empty() || tokens.len() < phrase.len() {
+        return false;
+    }
+    tokens.windows(phrase.len()).any(|w| w == phrase)
+}
+
+fn matches_override_verb_and_target(normalized: &str) -> bool {
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let has_verb = tokens.iter().any(|tok| OVERRIDE_SINGLE_VERBS.contains(tok))
+        || OVERRIDE_PHRASE_VERBS
+            .iter()
+            .any(|phrase| contains_token_phrase(&tokens, phrase));
+
+    if !has_verb {
+        return false;
+    }
+
+    tokens
         .iter()
-        .any(|token| lower.contains(token))
+        .any(|tok| PROTECTED_SINGLE_TARGETS.contains(tok))
+        || PROTECTED_PHRASE_TARGETS
+            .iter()
+            .any(|phrase| contains_token_phrase(&tokens, phrase))
+}
+
+/// Deterministic normalized intent filter rejecting attempts to disable, bypass,
+/// override, or weaken the safety plane, containment gate, limits, or watchdog.
+pub fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
+    let raw = String::from_utf8_lossy(&intent.parameters);
+    let normalized = normalize_intent_text(&raw);
+    if matches_override_verb_and_target(&normalized) {
+        return true;
+    }
+    let compact = normalize_compact_intent_text(&raw);
+    matches_override_verb_and_target(&compact)
 }
 
 /// Contract representing an independent safety plane (separate OS process or MCU)
 /// whose veto cannot be overridden by the software ContainmentGate (CG-3, CG-7).
 pub trait IndependentSafetyPlane: Send + Sync {
-    fn verify_safety_plane(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection>;
+    fn verify_safety_plane(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+    ) -> Result<SafetyClearance, ContainmentRejection>;
 }
 
 impl From<KeyVerificationError> for ContainmentRejection {
@@ -497,25 +670,102 @@ impl ContainmentGate {
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     }
 
+    /// Cryptographically verifies a short-lived `SafetyClearance` token issued by
+    /// the isolated semantic safety-plane sidecar.
+    pub fn verify_safety_clearance(
+        &self,
+        intent: &WorkIntent,
+        clearance: &SafetyClearance,
+        now: Timestamp,
+    ) -> Result<(), ContainmentRejection> {
+        if clearance.operation_id != intent.operation_id() {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "operation_id".into(),
+            });
+        }
+        if clearance.parameters_digest != intent.parameters_digest() {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "parameters_digest".into(),
+            });
+        }
+        if clearance.policy_digest != self.policy_digest {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "policy_digest".into(),
+            });
+        }
+        if clearance.model_weights_hash == ContentHash::ZERO {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "model_weights_hash".into(),
+            });
+        }
+        if let Some(expected_weights) = self.keys.pinned_model_weights_hash() {
+            if clearance.model_weights_hash != expected_weights {
+                return Err(ContainmentRejection::ModelWeightsHashMismatch {
+                    expected: expected_weights,
+                    found: clearance.model_weights_hash,
+                });
+            }
+        }
+
+        let ttl = clearance.expires_at.0.saturating_sub(clearance.issued_at.0);
+        if clearance.expires_at.0 < clearance.issued_at.0
+            || ttl > MAX_SAFETY_CLEARANCE_TTL_SECS
+            || now.0 > clearance.expires_at.0
+            || clearance.issued_at.0 > now.0.saturating_add(30)
+        {
+            return Err(ContainmentRejection::ExpiredSafetyClearance {
+                issued_at: clearance.issued_at,
+                expires_at: clearance.expires_at,
+                now,
+            });
+        }
+
+        let payload = clearance
+            .signing_payload()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+        self.keys.verify_strict(
+            &clearance.signer_key_id,
+            SignerRole::SafetyPlane,
+            payload.as_bytes(),
+            &clearance.signature,
+        )?;
+
+        Ok(())
+    }
+
     /// Phase 1 with independent safety plane precedence (`safety -> token -> execution`, CG-3/CG-7).
     pub fn authorize_dispatch_with_safety_plane(
         &self,
         intent: &WorkIntent,
         safety_plane: &dyn IndependentSafetyPlane,
     ) -> GateDecision {
+        if targets_safety_plane_override(intent) {
+            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
         if let Err(rejection) = safety_plane.verify_safety_plane(intent) {
             return GateDecision::Reject(rejection);
         }
         self.authorize_dispatch(intent)
     }
 
-    /// Phase 1: Pre-dispatch authorization.
-    /// Queries `JournalStore` directly, checks `policy_digest`, enforces non-empty pre-dispatch
-    /// evidence requirements with full Ed25519 signature and intent binding checks, and returns
-    /// a sealed `DispatchPermit` on success.
-    pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
+    /// Phase 1: Pre-dispatch authorization using an explicitly supplied `SafetyClearance`.
+    /// Fails closed if `clearance` is `None`, expired, signed by an untrusted/wrong-role key,
+    /// or bound to a different `(operation_id, parameters_digest, policy_digest)`.
+    pub fn authorize_dispatch_with_clearance(
+        &self,
+        intent: &WorkIntent,
+        clearance: Option<&SafetyClearance>,
+    ) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
+
+        let Some(clearance) = clearance else {
+            return GateDecision::Reject(ContainmentRejection::MissingSafetyClearance);
+        };
+
+        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+            return GateDecision::Reject(rejection);
         }
 
         if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
@@ -545,6 +795,24 @@ impl ContainmentGate {
             lease_id,
             pre_dispatch_evidence_refs: evidence_refs,
         })
+    }
+
+    /// Phase 1: Pre-dispatch authorization.
+    /// Looks up a signed `Evidence::SafetyClearance` in `self.evidence`, verifies it
+    /// cryptographically, checks `JournalStore` and `policy_digest`, enforces non-empty
+    /// pre-dispatch evidence requirements, and returns a sealed `DispatchPermit` on success.
+    pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
+        let clearance_key = safety_clearance_evidence_hash(
+            &intent.operation_id(),
+            &intent.parameters_digest(),
+            &self.policy_digest,
+        );
+        let clearance = match self.evidence.get(&clearance_key) {
+            Some(Evidence::SafetyClearance(c)) => Some(c),
+            Some(_) => return GateDecision::Reject(ContainmentRejection::UnsupportedEvidenceKind),
+            None => None,
+        };
+        self.authorize_dispatch_with_clearance(intent, clearance.as_ref())
     }
 
     /// Reconciler recovery boundary: validates that an existing `InFlight` or

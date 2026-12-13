@@ -11,6 +11,8 @@ members = [
     "crates/arkhe-jules-wormgraph",
     "crates/arkhe-jules-daemon",
     "crates/arkhe-jules-cli",
+    "crates/arkhe-jules-safety-sidecar",
+    "crates/arkhe-jules-verifier",
 ]
 
 [workspace.dependencies]
@@ -23,6 +25,8 @@ arkhe-jules-journal = { path = "crates/arkhe-jules-journal" }
 arkhe-jules-router = { path = "crates/arkhe-jules-router" }
 arkhe-jules-cost = { path = "crates/arkhe-jules-cost" }
 arkhe-jules-wormgraph = { path = "crates/arkhe-jules-wormgraph" }
+arkhe-jules-safety-sidecar = { path = "crates/arkhe-jules-safety-sidecar" }
+arkhe-jules-verifier = { path = "crates/arkhe-jules-verifier" }
 
 blake3 = "1"
 sha2 = "0.10"
@@ -39,6 +43,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-opentelemetry = "0.34"
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }

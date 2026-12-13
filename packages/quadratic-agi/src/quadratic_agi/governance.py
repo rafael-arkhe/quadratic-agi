@@ -226,7 +226,7 @@ def verify_governance_registry(
     """
     if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
         raise GovernanceError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
+            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py`."
         )
     if isinstance(snapshot, arkhe_ann_py.GovernanceRegistry):
         if previous_registry is None:
@@ -262,7 +262,7 @@ def verify_rsi_evidence(
     """
     if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
         raise GovernanceError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
+            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py`."
         )
     if registry is None:
         raise GovernanceLeaseError(

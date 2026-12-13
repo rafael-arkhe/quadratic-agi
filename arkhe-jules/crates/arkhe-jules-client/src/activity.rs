@@ -21,6 +21,9 @@ pub enum Artifact {
         #[serde(rename = "planGenerated")]
         plan_generated: serde_json::Value,
     },
+    Attestation {
+        attestation: serde_json::Value,
+    },
     Unknown(serde_json::Value),
 }
 

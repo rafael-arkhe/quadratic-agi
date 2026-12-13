@@ -18,6 +18,12 @@ pub enum JulesError {
     SessionFailed(String),
     #[error("no diff produced")]
     NoDiff,
+    #[error("no plan artifact produced by session")]
+    MissingPlan,
+    #[error("no verifiable session attestation quote produced by session")]
+    MissingAttestation,
+    #[error("invalid session attestation quote: {0}")]
+    InvalidAttestation(String),
     #[error("timeout after {0} polls")]
     Timeout(u32),
 }
@@ -41,7 +47,10 @@ impl JulesError {
             | Self::Decode(_)
             | Self::PermitParametersMismatch { .. }
             | Self::SessionFailed(_)
-            | Self::NoDiff => false,
+            | Self::NoDiff
+            | Self::MissingPlan
+            | Self::MissingAttestation
+            | Self::InvalidAttestation(_) => false,
         }
     }
 
@@ -57,7 +66,13 @@ impl JulesError {
                 None => true,
             },
             Self::ClientBuild(_) | Self::PermitParametersMismatch { .. } => false,
-            Self::Decode(_) | Self::Timeout(_) | Self::SessionFailed(_) | Self::NoDiff => true,
+            Self::Decode(_)
+            | Self::Timeout(_)
+            | Self::SessionFailed(_)
+            | Self::NoDiff
+            | Self::MissingPlan
+            | Self::MissingAttestation
+            | Self::InvalidAttestation(_) => true,
         }
     }
 }

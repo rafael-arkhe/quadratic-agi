@@ -1,3 +1,4 @@
+pub mod attestation;
 pub mod cbor;
 pub mod error;
 pub mod hash;
@@ -6,6 +7,10 @@ pub mod types;
 pub mod wer;
 pub mod work_intent;
 
+pub use attestation::{
+    ExecutedTestSummary, SessionAttestationQuote, VerificationBundle, SESSION_ATTESTATION_DOMAIN,
+    VERIFICATION_BUNDLE_DOMAIN,
+};
 pub use error::ArkheError;
 pub use hash::ContentHash;
 pub use ipc::{
@@ -15,6 +20,9 @@ pub use ipc::{
 pub use types::{Did, RequestIdentity, Timestamp};
 pub use wer::{CognitiveOperation, SelfCheckResult, WorkerExecutionRecord};
 pub use work_intent::{
-    canonical_session_parameters, canonical_session_parameters_digest, ContextEntry, ContextKind,
-    WorkIntent, WorkIntentType,
+    canonical_framed_session_parameters, canonical_framed_session_parameters_digest,
+    canonical_session_parameters, canonical_session_parameters_digest, is_framed_prompt,
+    prompt_envelope_hash, wrap_untrusted_prompt, ContextEntry, ContextKind, FramedPromptEnvelope,
+    WorkIntent, WorkIntentType, PROMPT_ENVELOPE_FOOTER, PROMPT_ENVELOPE_HEADER,
+    PROMPT_ENVELOPE_VERSION,
 };

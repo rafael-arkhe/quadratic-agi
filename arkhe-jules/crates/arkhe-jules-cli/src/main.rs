@@ -582,7 +582,7 @@ where
 
     // Route review decision before transitioning journal state.
     let router = ReviewRouter::new(review_policy(auto_accept));
-    let review_decision = router.decide(&record, &tests);
+    let review_decision = router.decide(&record, &tests, &diff);
     tracing::info!(?review_decision, "review decision");
 
     if review_decision == ReviewDecision::AutoReject {
@@ -744,7 +744,7 @@ async fn execute_reconcile(
                 }
 
                 let router = ReviewRouter::new(review_policy(auto_accept));
-                let review_decision = router.decide(&record, &tests);
+                let review_decision = router.decide(&record, &tests, &diff);
                 if review_decision == ReviewDecision::AutoReject {
                     let reason = "review router rejected reconciled execution result".to_string();
                     journal.reconcile_to_failed(op_id, &reason)?;
