@@ -58,7 +58,7 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         gov_mod,
         "verify_rsi_evidence",
-        lambda bundle, bounds=None: {
+        lambda bundle, *, trusted_pubkeys=None, bounds=None: {
             "accumulator_hash": "a" * 64,
             "winding_index": 1,
             "invariant_roots_count": 1,
@@ -503,3 +503,115 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
         )
 
     assert live_state == {"committed": False}
+
+
+def test_verify_rsi_evidence_fails_closed_without_trusted_pubkeys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", raising=False)
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []})
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[])
+
+    with pytest.raises(GovernanceLeaseError, match="Chave pública Nostr inválida"):
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=["not-valid-hex"])
+
+    with pytest.raises(GovernanceLeaseError, match="string única"):
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys="a" * 64)  # type: ignore[arg-type]
+
+
+def test_verify_rsi_evidence_delegates_with_mandatory_policy_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid_pk = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+    captured: list[tuple[str, list[str], Any]] = []
+
+    class _FakeState:
+        accumulator_hash_hex = "b" * 64
+        winding_index = 3
+        invariant_roots = ["r1", "r2"]
+
+    class _FakeArkheAnnPy:
+        @staticmethod
+        def verify_rsi_evidence_bundle_with_policy(
+            bundle_json: str,
+            trusted_pubkeys: list[str],
+            *,
+            policy_ceiling: Any = None,
+        ) -> _FakeState:
+            captured.append((bundle_json, list(trusted_pubkeys), policy_ceiling))
+            return _FakeState()
+
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", True)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", _FakeArkheAnnPy())
+
+    # 1. Explicit parameter
+    result = gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[valid_pk])
+    assert result == {
+        "accumulator_hash": "b" * 64,
+        "winding_index": 3,
+        "invariant_roots_count": 2,
+    }
+    assert captured[-1] == ('{"steps":[]}', [valid_pk], None)
+
+    # 2. Environment fallback + policy_ceiling bounds
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", f" {valid_pk} , ")
+    sentinel_bounds = object()
+    gov_mod.verify_rsi_evidence({"steps": [1]}, bounds=sentinel_bounds)
+    assert captured[-1] == ('{"steps":[1]}', [valid_pk], sentinel_bounds)
+
+
+def test_cognition_bridge_config_from_env_and_gate_propagate_trusted_pubkeys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    valid_pk = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", valid_pk)
+
+    env_cfg = CognitionBridgeConfig.from_env(runtime_id="allowlist-env")
+    assert env_cfg.trusted_nostr_pubkeys == (valid_pk,)
+
+    seen_pubkeys: list[Any] = []
+
+    def _capture_verify(
+        bundle: Any, *, trusted_pubkeys: Any = None, bounds: Any = None
+    ) -> dict[str, Any]:
+        seen_pubkeys.append(trusted_pubkeys)
+        return {
+            "accumulator_hash": "a" * 64,
+            "winding_index": 1,
+            "invariant_roots_count": 1,
+        }
+
+    monkeypatch.setattr(gov_mod, "verify_rsi_evidence", _capture_verify)
+
+    runtime_dir = _write_stub_worker(
+        tmp_path / "allowlist_nominal",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="allowlist-gate",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+            trusted_nostr_pubkeys=(valid_pk,),
+        )
+    )
+    res = client.verify_and_gate(
+        checkpoint_digest="4" * 64,
+        profile=MetacognitiveProfile(),
+        constraint_outcomes={"safety": VerificationOutcome.PASS},
+        evidence_bundle={"steps": []},
+    )
+    assert res.allowed is True
+    assert seen_pubkeys == [(valid_pk,)]
+

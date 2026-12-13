@@ -1,7 +1,8 @@
 """Governança RSI local via `arkhe_ann_py` e ponte IPC cognitiva do `arkhe-chain`.
 
 Substitui a dependência arquivada `agi-core` por:
-- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy`
+  com lista de permissão obrigatória (`trusted_pubkeys`).
 - Consulta read-only isolada ao contrato IPC JSON stdin/stdout de
   `arkhe_runtime.bridge_worker` (sem sockets de rede nem credenciais de host).
 - Delegação de checkpoints e rollback ao coordenador Rust/SQLite WAL via tokens
@@ -358,6 +359,7 @@ class CognitionBridgeConfig:
     allow_deterministic_fallback: Optional[bool] = None
     max_prediction_error: Optional[float] = None
     blocked_anchors: Optional[tuple[str, ...]] = None
+    trusted_nostr_pubkeys: tuple[str, ...] = ()
     blocked_actions: tuple[str, ...] = (
         "SHED_LIGHT_LOAD",
         "TRIGGER_AGRESSIVE_PURGE",
@@ -425,6 +427,11 @@ class CognitionBridgeConfig:
         else:
             max_prediction_error = base_policy.max_prediction_error
 
+        raw_trusted_pubkeys = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "")
+        trusted_nostr_pubkeys = tuple(
+            entry.strip() for entry in raw_trusted_pubkeys.split(",") if entry.strip()
+        )
+
         return cls(
             runtime_id=runtime_id,
             python_bin=os.environ.get("ARKHE_PYTHON_BIN", sys.executable),
@@ -434,6 +441,7 @@ class CognitionBridgeConfig:
             policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
+            trusted_nostr_pubkeys=trusted_nostr_pubkeys,
         )
 
 
@@ -497,25 +505,73 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
+_HEX_LOWER_CHARS = frozenset("0123456789abcdef")
+
+
+def _resolve_trusted_pubkeys(
+    trusted_pubkeys: Optional[Sequence[str]] = None,
+) -> tuple[str, ...]:
+    """Resolve e valida a lista obrigatória de chaves públicas Nostr BIP-340 (hex 64 chars)."""
+    if trusted_pubkeys is None:
+        raw = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "")
+        candidates = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    else:
+        if isinstance(trusted_pubkeys, (str, bytes, bytearray)):
+            raise GovernanceLeaseError(
+                "trusted_pubkeys deve ser uma sequência de chaves hexadecimais, não uma string única."
+            )
+        candidates = [str(entry).strip() for entry in trusted_pubkeys if str(entry).strip()]
+
+    if not candidates:
+        raise GovernanceLeaseError(
+            "Lista de permissão `trusted_pubkeys` obrigatória ausente ou vazia; "
+            "informe `trusted_pubkeys` explicitamente ou configure `ARKHE_TRUSTED_NOSTR_PUBKEYS`."
+        )
+
+    validated: list[str] = []
+    for pubkey in candidates:
+        if len(pubkey) != 64 or not all(ch in _HEX_LOWER_CHARS for ch in pubkey):
+            raise GovernanceLeaseError(
+                f"Chave pública Nostr inválida em trusted_pubkeys (esperado hex minúsculo de 64 caracteres): {pubkey!r}"
+            )
+        validated.append(pubkey)
+    return tuple(validated)
+
+
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Optional[Sequence[str]] = None,
     bounds: Any = None,
 ) -> Dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy`.
 
-    Falha de forma fechada caso `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
+    Exige uma lista de permissão `trusted_pubkeys` não vazia (por parâmetro ou via
+    `ARKHE_TRUSTED_NOSTR_PUBKEYS`) e falha de forma fechada caso `arkhe_ann_py` não
+    esteja disponível ou rejeite o pacote.
     """
+    allowlist = list(_resolve_trusted_pubkeys(trusted_pubkeys))
     if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
         raise GovernanceError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
+            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `p2p/crates/l4-governance/arkhe-ann-py`."
         )
-    bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+    bundle_json = (
+        bundle
+        if isinstance(bundle, str)
+        else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+    )
     try:
         if bounds is not None:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                bundle_json,
+                allowlist,
+                policy_ceiling=bounds,
+            )
         else:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                bundle_json,
+                allowlist,
+            )
     except Exception as exc:
         raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
 
@@ -670,6 +726,7 @@ class CognitionBridgeClient:
         checkpoint_id: Optional[str] = None,
         telemetry: Optional[Mapping[str, float]] = None,
         external_goal: Optional[str] = None,
+        trusted_pubkeys: Optional[Sequence[str]] = None,
     ) -> GateVerificationResult:
         """Executa o portão fail-closed: perfil + restrições + `arkhe_ann_py` + `bridge_worker`."""
         def _fail(reason: str) -> None:
@@ -710,8 +767,16 @@ class CognitionBridgeClient:
                 "Pacote de evidências marcado como não produtivo rejeitado pela política estrita."
             )
 
+        effective_trusted_pubkeys = (
+            trusted_pubkeys
+            if trusted_pubkeys is not None
+            else (self.config.trusted_nostr_pubkeys or None)
+        )
         try:
-            verified = verify_rsi_evidence(evidence_bundle)
+            verified = verify_rsi_evidence(
+                evidence_bundle,
+                trusted_pubkeys=effective_trusted_pubkeys,
+            )
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover
