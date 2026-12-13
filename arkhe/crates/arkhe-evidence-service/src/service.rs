@@ -148,6 +148,20 @@ impl TeeEvidentialService {
                 if self.fail_next_wal_write.swap(false, Ordering::SeqCst) {
                     return RpcResponse::Err("wal write failed: injected fault".to_string());
                 }
+                let pre_wal_len = match append_wal_line(&state.wal_path, &line) {
+                    Ok(prev_len) => prev_len,
+                    Err(e) => return RpcResponse::Err(format!("wal write failed: {e}")),
+                };
+
+                // Obtain remote witness quorum co-signatures; on quorum failure, roll back
+                // the WAL via truncation so disk and in-memory state stay fail-closed.
+                let cosigned_checkpoint = match self.quorum.anchor_and_cosign(unsigned_witness_cp) {
+                    Ok(cp) => cp,
+                    Err(e) => {
+                        let _ = rollback_wal(&state.wal_path, pre_wal_len);
+                        return RpcResponse::Err(format!("witness quorum failed: {e}"));
+                    }
+                };
 
                 // Persiste e sincroniza o WAL ANTES de contatar o quórum de testemunhas,
                 // guardando o tamanho anterior para rollback atômico se o quórum falhar.
