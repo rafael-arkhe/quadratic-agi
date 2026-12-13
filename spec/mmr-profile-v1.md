@@ -1,17 +1,24 @@
-# Arkhe MMR Profile v1 (AKG-MMR-v1)
+# Perfil MMR Arkhe v1 (`AKG-MMR-v1`) — SUBSTITUÍDO
 
-This document defines the normative parameters for the Arkhe Merkle Mountain Range (MMR) implementation, specifically designed to eliminate ambiguity in trees that are not powers of two.
+Idioma: Português (canônico) | [English](../docs/en/spec/mmr-profile-v1.md)
 
-## Profile Parameters
+> **Status: SUBSTITUÍDO.** Este documento foi substituído por [`spec/mmr-profile-v2.md`](mmr-profile-v2.md) (**`AKG-MMR-v2`**), que congela a especificação canônica única para folhas, nós internos, empacotamento (bagging) de picos da direita para a esquerda, provas de inclusão O(log N), provas de consistência M-para-N O(log N) e validação estrita sem pânico em todas as pilhas nativa, móvel e WASM.
+>
+> Todos os verificadores DEVEM exigir `profile == "AKG-MMR-v2"` e rejeitar provas legadas `AKG-MMR-v1` ou sem versão.
 
-| Parameter | Value | Justification |
+Este documento define os parâmetros normativos históricos para a implementação v1 de Merkle Mountain Range (MMR) da Arkhe, projetada especificamente para eliminar ambiguidades em árvores cujo tamanho não é uma potência de dois.
+
+## Parâmetros do Perfil
+
+| Parâmetro | Valor | Justificativa |
 | :--- | :--- | :--- |
-| **Domain Separation** | `LeafHash = BLAKE3(0x00 || leaf)`<br>`NodeHash = BLAKE3(0x01 || left || right)`<br>`BagHash = BLAKE3(0x02 || size_prefix || right_peak || acc_left_peaks)` | Strict domain separation between leaves, internal nodes, and bagging hashes. |
-| **Bagging Order** | **Right to left** | Peaks are combined iteratively starting from the rightmost peak. |
-| **Single Peak** | **Returned directly** | When the tree contains a single peak (power-of-two leaf count), the root hash is that peak directly without applying `BagHash`. |
-| **Empty Tree** | `BLAKE3("")` = `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262` | When `total_leaves == 0`, the deterministic root hash is the 32-byte `BLAKE3` digest of the empty byte slice. |
-| **Size Prefix** | **Included** | The total leaf count (as an 8-byte little-endian `u64`) is included in the bagging hash to prevent cross-size confusion. |
-| **Index Convention** | **Leftmost leaf is 0** | Append-only convention, adding to the right. |
+| **Separação de Domínio** | `LeafHash = BLAKE3(0x00 \|\| leaf)`<br>`NodeHash = BLAKE3(0x01 \|\| left \|\| right)`<br>`BagHash = BLAKE3(0x02 \|\| size_prefix \|\| right_peak \|\| acc_left_peaks)` | Separação estrita de domínio entre folhas, nós internos e hashes de empacotamento (bagging). |
+| **Ordem de Bagging** | **Direita para a esquerda** | Os picos são combinados iterativamente começando pelo pico mais à direita. |
+| **Pico Único** | **Retornado diretamente** | Quando a árvore contém um único pico (contagem de folhas potência de dois), o hash raiz é esse pico diretamente, sem aplicar `BagHash`. |
+| **Árvore Vazia** | `BLAKE3("")` = `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262` | Quando `total_leaves == 0`, o hash raiz determinístico é o digest `BLAKE3` de 32 bytes da fatia vazia de bytes. |
+| **Prefixo de Tamanho** | **Incluído** | A contagem total de folhas (como `u64` little-endian de 8 bytes) é incluída no hash de bagging para evitar confusão entre tamanhos distintos. |
+| **Convenção de Índice** | **A folha mais à esquerda é 0** | Convenção append-only, adicionando folhas à direita. |
 
-## ProfileRef Digest
-3b40ead9d6cc0d6bee7aa16bd690e504b0b468672c2e8f388238a40de6a79223
+## Digest `ProfileRef`
+
+`3b40ead9d6cc0d6bee7aa16bd690e504b0b468672c2e8f388238a40de6a79223`

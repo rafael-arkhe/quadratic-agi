@@ -48,6 +48,7 @@ EXCLUDED_DIR_PARTS = {
 SELF_EXEMPT_SUFFIXES = (
     "docs/GLOSSARIO-PT-BR.md",
     "docs/i18n/ptbr-glossary.json",
+    "i18n/glossary/ptbr-glossary.json",
     "tools/scripts/check_ptbr_hygiene.py",
     "scripts/check_i18n_catalogs.mjs",
     "scripts/check_ptbr_localization.mjs",
@@ -529,7 +530,8 @@ def check_html_lang(rel: str, text: str) -> list[Violation]:
         ]
 
     lang_val = next((g for g in lang_match.groups() if g is not None), "")
-    if lang_val != "pt-BR":
+    is_template_placeholder = lang_val.startswith("{{") and lang_val.endswith("}}")
+    if lang_val != "pt-BR" and not is_template_placeholder:
         return [
             Violation(
                 rule="html-lang",
@@ -603,8 +605,55 @@ def check_pt_pt_terms(rel: str, suffix: str, text: str) -> list[Violation]:
     return violations
 
 
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    cleaned = pattern.strip().replace("\\", "/").lstrip("./").rstrip("/")
+    i = 0
+    n = len(cleaned)
+    out: list[str] = ["^"]
+    while i < n:
+        if cleaned[i : i + 4] == "/**/":
+            out.append("(?:/|/.+/)")
+            i += 4
+        elif cleaned[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif cleaned[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif cleaned[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(cleaned[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _load_docs_ignore_globs(root: Path) -> tuple[re.Pattern[str], ...]:
+    cfg_path = root / ".github" / "ptbr-guard.json"
+    if not cfg_path.is_file():
+        return ()
+    try:
+        import json
+
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        globs = data.get("docsLanguageIgnoreGlobs") or []
+        return tuple(_glob_to_regex(g) for g in globs if isinstance(g, str) and g.strip())
+    except (OSError, ValueError):
+        return ()
+
+
+DEFAULT_EXCLUDED_DOC_NAMES = {
+    "CHANGELOG.md",
+    "CODE_OF_CONDUCT.md",
+    "LICENSE.md",
+    "SECURITY.md",
+}
+
+
 def check_doc_lang(rel: str, text: str) -> list[Violation]:
-    """Detect README.md or docs/**/*.md files written predominantly in English instead of pt-BR."""
+    """Detect root *.md, **/README.md, docs/**/*.md or spec/**/*.md written predominantly in English."""
     words: list[str] = []
     pt_hits = 0
     en_hits = 0
@@ -647,6 +696,7 @@ def check_doc_lang(rel: str, text: str) -> list[Violation]:
 
 def collect_violations(root: Path, files: list[str]) -> list[Violation]:
     violations: list[Violation] = []
+    docs_ignore_globs = _load_docs_ignore_globs(root)
 
     for rel in files:
         if is_self_exempt(rel):
@@ -666,10 +716,21 @@ def collect_violations(root: Path, files: list[str]) -> list[Violation]:
             )
 
         suffix = Path(rel).suffix.lower()
+        name = Path(rel).name
         is_html = suffix in HTML_EXTENSIONS
         is_term_target = suffix in TEXT_TERM_EXTENSIONS
-        is_doc_target = rel == "README.md" or (
-            rel.startswith("docs/") and not rel.startswith("docs/en/") and suffix == ".md"
+        is_doc_target = (
+            suffix == ".md"
+            and name not in DEFAULT_EXCLUDED_DOC_NAMES
+            and not rel.startswith("docs/en/")
+            and not (rel.startswith("docs/ebook/") and rel.endswith(".en.md"))
+            and not any(rx.match(rel) is not None for rx in docs_ignore_globs)
+            and (
+                rel.count("/") == 0
+                or rel.startswith("docs/")
+                or rel.startswith("spec/")
+                or name == "README.md"
+            )
         )
 
         if not (is_html or is_term_target or is_doc_target):
