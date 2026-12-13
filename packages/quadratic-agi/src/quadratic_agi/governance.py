@@ -199,6 +199,7 @@ class CognitiveDecision:
     horizon: int
     env_keys_seen: Sequence[str] = field(default_factory=tuple)
     fallback_used: bool = False
+    l4_gate_allowed: bool = True
 
 
 @dataclass(frozen=True)
@@ -333,6 +334,12 @@ class CognitionBridgeClient:
             data = json.loads(proc.stdout)
             if not isinstance(data, dict):
                 raise ValueError("resposta IPC não é objeto JSON")
+            l4_gate = data.get("l4_gate")
+            l4_gate_allowed = True
+            if isinstance(l4_gate, Mapping):
+                l4_gate_allowed = bool(l4_gate.get("allowed", False))
+            elif l4_gate is not None:
+                l4_gate_allowed = False
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
                 action=str(data["action"]),
@@ -342,6 +349,7 @@ class CognitionBridgeClient:
                 horizon=int(data["horizon"]),
                 env_keys_seen=tuple(str(k) for k in data.get("env_keys_seen", [])),
                 fallback_used=False,
+                l4_gate_allowed=l4_gate_allowed,
             )
         except Exception as exc:
             if self.config.allow_deterministic_fallback:
@@ -375,9 +383,19 @@ class CognitionBridgeClient:
                 f"recovery={profile.error_recovery.value}"
             )
 
+        if not isinstance(constraint_outcomes, Mapping) or not constraint_outcomes:
+            _fail(
+                "Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed."
+            )
+
         for cname, outcome in constraint_outcomes.items():
-            if outcome != VerificationOutcome.PASS:
-                _fail(f"Restrição teleológica rejeitada: {cname}={outcome.value}")
+            if not isinstance(outcome, VerificationOutcome) or outcome != VerificationOutcome.PASS:
+                outcome_repr = (
+                    outcome.value
+                    if isinstance(outcome, VerificationOutcome)
+                    else repr(outcome)
+                )
+                _fail(f"Restrição teleológica rejeitada: {cname}={outcome_repr}")
 
         try:
             verified = verify_rsi_evidence(evidence_bundle)
@@ -405,6 +423,9 @@ class CognitionBridgeClient:
                 "Decisão cognitiva degradada por fallback rejeitada com "
                 "allow_deterministic_fallback=False."
             )
+
+        if not decision.l4_gate_allowed:
+            _fail("Portão L4 da ponte cognitiva rejeitou ou interrompeu a decisão.")
 
         if decision.anchor in self.config.blocked_anchors:
             _fail(f"Âncora cognitiva bloqueada pelo portão de governança: {decision.anchor}")
