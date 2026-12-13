@@ -95,8 +95,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-jules-core",
+ "arkhe-jules-kernel",
+ "arkhe-jules-router",
  "arkhe-jules-wormgraph",
  "clap",
+ "ed25519-dalek",
  "hex",
  "serde_json",
  "sha2",
@@ -147,6 +150,8 @@ dependencies = [
  "arkhe-jules-journal",
  "arkhe-jules-kernel",
  "arkhe-jules-router",
+ "arkhe-jules-safety-sidecar",
+ "arkhe-jules-verifier",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
  "async-trait",
@@ -195,9 +200,43 @@ name = "arkhe-jules-router"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
+ "arkhe-jules-kernel",
  "arkhe-jules-worker",
+ "ed25519-dalek",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-jules-safety-sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-jules-core",
+ "arkhe-jules-kernel",
+ "async-trait",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "arkhe-jules-verifier"
+version = "0.1.0"
+dependencies = [
+ "arkhe-jules-core",
+ "async-trait",
+ "ed25519-dalek",
+ "serde",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

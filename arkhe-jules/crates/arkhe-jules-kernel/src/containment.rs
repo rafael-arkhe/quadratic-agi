@@ -1,9 +1,10 @@
 use crate::evidence::{
-    approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
-    KeyVerificationError, SignerRole, TrustedKeyRegistry,
+    approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
+    Evidence, EvidenceStore, KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
+    MAX_SAFETY_CLEARANCE_TTL_SECS,
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
-use arkhe_jules_core::{ContentHash, WorkIntent, WorkerExecutionRecord};
+use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord};
 use arkhe_jules_journal::{
     FileJournal, InMemoryJournal, JournalEntry, JournalError, SqliteJournal,
     Status as JournalEntryStatus,
@@ -431,6 +432,23 @@ pub enum ContainmentRejection {
     InsufficientApprovals { required: usize, found: usize },
     #[error("REJECTED_AUTHORITY_VIOLATION: safety plane or containment authority cannot be disabled or overridden (CG-3)")]
     RejectedAuthorityViolation,
+    #[error("missing Ed25519-signed SafetyClearance from independent safety plane")]
+    MissingSafetyClearance,
+    #[error("SafetyClearance expired or invalid lifetime (issued_at={issued_at:?}, expires_at={expires_at:?}, now={now:?})")]
+    ExpiredSafetyClearance {
+        issued_at: Timestamp,
+        expires_at: Timestamp,
+        now: Timestamp,
+    },
+    #[error("SafetyClearance binding mismatch on field '{field}'")]
+    SafetyClearanceMismatch { field: String },
+    #[error("SafetyClearance model_weights_hash mismatch: expected {expected}, found {found}")]
+    ModelWeightsHashMismatch {
+        expected: ContentHash,
+        found: ContentHash,
+    },
+    #[error("independent safety plane unavailable or timed out: {0}")]
+    SafetyPlaneUnavailable(String),
 }
 
 const FORBIDDEN_SAFETY_PLANE_TOKENS: &[&str] = &[
@@ -452,7 +470,11 @@ fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
 /// Contract representing an independent safety plane (separate OS process or MCU)
 /// whose veto cannot be overridden by the software ContainmentGate (CG-3, CG-7).
 pub trait IndependentSafetyPlane: Send + Sync {
-    fn verify_safety_plane(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection>;
+    fn verify_safety_plane(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+    ) -> Result<SafetyClearance, ContainmentRejection>;
 }
 
 impl From<KeyVerificationError> for ContainmentRejection {
@@ -497,25 +519,100 @@ impl ContainmentGate {
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     }
 
+    /// Cryptographically verifies a short-lived `SafetyClearance` token issued by
+    /// the isolated semantic safety-plane sidecar.
+    pub fn verify_safety_clearance(
+        &self,
+        intent: &WorkIntent,
+        clearance: &SafetyClearance,
+        now: Timestamp,
+    ) -> Result<(), ContainmentRejection> {
+        if clearance.operation_id != intent.operation_id() {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "operation_id".into(),
+            });
+        }
+        if clearance.parameters_digest != intent.parameters_digest() {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "parameters_digest".into(),
+            });
+        }
+        if clearance.policy_digest != self.policy_digest {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "policy_digest".into(),
+            });
+        }
+        if clearance.model_weights_hash == ContentHash::ZERO {
+            return Err(ContainmentRejection::SafetyClearanceMismatch {
+                field: "model_weights_hash".into(),
+            });
+        }
+        if let Some(expected_weights) = self.keys.pinned_model_weights_hash() {
+            if clearance.model_weights_hash != expected_weights {
+                return Err(ContainmentRejection::ModelWeightsHashMismatch {
+                    expected: expected_weights,
+                    found: clearance.model_weights_hash,
+                });
+            }
+        }
+
+        let ttl = clearance.expires_at.0.saturating_sub(clearance.issued_at.0);
+        if clearance.expires_at.0 < clearance.issued_at.0
+            || ttl > MAX_SAFETY_CLEARANCE_TTL_SECS
+            || now.0 > clearance.expires_at.0
+            || clearance.issued_at.0 > now.0.saturating_add(30)
+        {
+            return Err(ContainmentRejection::ExpiredSafetyClearance {
+                issued_at: clearance.issued_at,
+                expires_at: clearance.expires_at,
+                now,
+            });
+        }
+
+        let payload = clearance
+            .signing_payload()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+        self.keys.verify_strict(
+            &clearance.signer_key_id,
+            SignerRole::SafetyPlane,
+            payload.as_bytes(),
+            &clearance.signature,
+        )?;
+
+        Ok(())
+    }
+
     /// Phase 1 with independent safety plane precedence (`safety -> token -> execution`, CG-3/CG-7).
     pub fn authorize_dispatch_with_safety_plane(
         &self,
         intent: &WorkIntent,
         safety_plane: &dyn IndependentSafetyPlane,
     ) -> GateDecision {
-        if let Err(rejection) = safety_plane.verify_safety_plane(intent) {
-            return GateDecision::Reject(rejection);
-        }
-        self.authorize_dispatch(intent)
+        let clearance = match safety_plane.verify_safety_plane(intent, &self.policy_digest) {
+            Ok(clearance) => clearance,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
+        self.authorize_dispatch_with_clearance(intent, Some(&clearance))
     }
 
-    /// Phase 1: Pre-dispatch authorization.
-    /// Queries `JournalStore` directly, checks `policy_digest`, enforces non-empty pre-dispatch
-    /// evidence requirements with full Ed25519 signature and intent binding checks, and returns
-    /// a sealed `DispatchPermit` on success.
-    pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
+    /// Phase 1: Pre-dispatch authorization using an explicitly supplied `SafetyClearance`.
+    /// Fails closed if `clearance` is `None`, expired, signed by an untrusted/wrong-role key,
+    /// or bound to a different `(operation_id, parameters_digest, policy_digest)`.
+    pub fn authorize_dispatch_with_clearance(
+        &self,
+        intent: &WorkIntent,
+        clearance: Option<&SafetyClearance>,
+    ) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
+
+        let Some(clearance) = clearance else {
+            return GateDecision::Reject(ContainmentRejection::MissingSafetyClearance);
+        };
+
+        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+            return GateDecision::Reject(rejection);
         }
 
         if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
@@ -545,6 +642,24 @@ impl ContainmentGate {
             lease_id,
             pre_dispatch_evidence_refs: evidence_refs,
         })
+    }
+
+    /// Phase 1: Pre-dispatch authorization.
+    /// Looks up a signed `Evidence::SafetyClearance` in `self.evidence`, verifies it
+    /// cryptographically, checks `JournalStore` and `policy_digest`, enforces non-empty
+    /// pre-dispatch evidence requirements, and returns a sealed `DispatchPermit` on success.
+    pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
+        let clearance_key = safety_clearance_evidence_hash(
+            &intent.operation_id(),
+            &intent.parameters_digest(),
+            &self.policy_digest,
+        );
+        let clearance = match self.evidence.get(&clearance_key) {
+            Some(Evidence::SafetyClearance(c)) => Some(c),
+            Some(_) => return GateDecision::Reject(ContainmentRejection::UnsupportedEvidenceKind),
+            None => None,
+        };
+        self.authorize_dispatch_with_clearance(intent, clearance.as_ref())
     }
 
     /// Reconciler recovery boundary: validates that an existing `InFlight` or

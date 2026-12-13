@@ -3,7 +3,7 @@ pub mod error;
 pub mod session;
 
 use activity::{Activity, Artifact, TestResult};
-use arkhe_jules_core::canonical_session_parameters_digest;
+use arkhe_jules_core::{canonical_session_parameters_digest, SessionAttestationQuote};
 use arkhe_jules_kernel::DispatchPermit;
 use error::JulesError;
 use reqwest::Client;
@@ -205,6 +205,65 @@ impl JulesClient {
         }
         out
     }
+
+    /// Extracts plan artifacts emitted by the remote session. Fails closed with
+    /// `JulesError::MissingPlan` if no `planGenerated` artifact is present.
+    pub fn extract_plan(activities: &[Activity]) -> Result<serde_json::Value, JulesError> {
+        let mut plans = Vec::new();
+        for a in activities {
+            if let Some(arts) = &a.artifacts {
+                for art in arts {
+                    if let Artifact::PlanGenerated { plan_generated } = art {
+                        if !plan_generated.is_null() {
+                            plans.push(plan_generated.clone());
+                        }
+                    }
+                }
+            }
+        }
+        match plans.len() {
+            0 => Err(JulesError::MissingPlan),
+            1 => Ok(plans.into_iter().next().unwrap()),
+            _ => Ok(serde_json::Value::Array(plans)),
+        }
+    }
+
+    /// Extracts a verifiable `SessionAttestationQuote` from the completed session or
+    /// its activity artifacts. Fails closed if missing or malformed.
+    pub fn extract_session_attestation(
+        session: &Session,
+        activities: &[Activity],
+    ) -> Result<SessionAttestationQuote, JulesError> {
+        let raw = if let Some(att) = &session.attestation {
+            att.clone()
+        } else {
+            let mut found = None;
+            for a in activities {
+                if let Some(arts) = &a.artifacts {
+                    for art in arts {
+                        if let Artifact::Attestation { attestation } = art {
+                            found = Some(attestation.clone());
+                            break;
+                        }
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found.ok_or(JulesError::MissingAttestation)?
+        };
+
+        let quote: SessionAttestationQuote = serde_json::from_value(raw)
+            .map_err(|e| JulesError::InvalidAttestation(e.to_string()))?;
+        if quote.session_name != session.name {
+            return Err(JulesError::InvalidAttestation(format!(
+                "attestation session_name '{}' does not match session '{}'",
+                quote.session_name, session.name
+            )));
+        }
+        Ok(quote)
+    }
 }
 
 #[cfg(test)]
@@ -216,9 +275,10 @@ mod tests {
     };
     use arkhe_jules_journal::InMemoryJournal;
     use arkhe_jules_kernel::{
-        approval_signing_payload, ContainmentGate, Evidence, EvidenceKindRequirement, GateDecision,
-        GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
-        SignerAttestation, SignerRole, TrustedKeyRegistry,
+        approval_signing_payload, safety_clearance_evidence_hash, ContainmentGate, Evidence,
+        EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore, PolicyError,
+        PolicyEvaluator, RequiredEvidence, SafetyClearance, SignerAttestation, SignerRole,
+        TrustedKeyRegistry,
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::sync::Arc;
@@ -298,8 +358,14 @@ mod tests {
             .unwrap();
 
         let approver = SigningKey::from_bytes(&[11u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[12u8; 32]);
         let mut keys = TrustedKeyRegistry::new();
         keys.register("op", SignerRole::Approver, approver.verifying_key());
+        keys.register(
+            "safety-plane-1",
+            SignerRole::SafetyPlane,
+            safety_key.verifying_key(),
+        );
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -313,6 +379,27 @@ mod tests {
                     signature: sig.to_bytes().to_vec(),
                 }],
             },
+        );
+
+        let now = Timestamp::now();
+        let mut clearance = SafetyClearance {
+            operation_id: op_id,
+            parameters_digest: intent.parameters_digest(),
+            policy_digest,
+            model_weights_hash: ContentHash::hash(b"client-test-weights"),
+            issued_at: now,
+            expires_at: Timestamp::from_secs(now.0 + 60),
+            signer_key_id: "safety-plane-1".into(),
+            signature: vec![],
+        };
+        let clearance_payload = clearance.signing_payload().unwrap();
+        clearance.signature = safety_key
+            .sign(clearance_payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        store.insert(
+            safety_clearance_evidence_hash(&op_id, &intent.parameters_digest(), &policy_digest),
+            Evidence::SafetyClearance(clearance),
         );
 
         let gate = ContainmentGate {

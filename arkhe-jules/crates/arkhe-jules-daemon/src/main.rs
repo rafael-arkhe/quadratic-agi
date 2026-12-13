@@ -6,10 +6,13 @@ use arkhe_jules_daemon::{
 };
 use arkhe_jules_journal::FileJournal;
 use arkhe_jules_kernel::TrustRootManifest;
+use arkhe_jules_safety_sidecar::{UnixSafetyPlaneClient, DEFAULT_SIDECAR_TIMEOUT};
+use arkhe_jules_verifier::{SandboxVerificationRunner, SandboxVerifierConfig};
 use clap::Parser;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +45,18 @@ struct DaemonCli {
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
+    /// Caminho do socket Unix do sidecar isolado de plano de segurança semântico.
+    #[arg(long)]
+    safety_sidecar_socket: Option<PathBuf>,
+    /// Tempo limite em milissegundos para chamadas ao sidecar de segurança.
+    #[arg(long)]
+    safety_sidecar_timeout_ms: Option<u64>,
+    /// Chave privada Ed25519 (32 bytes em hex) do verificador independente de sandbox (ou ARKHE_VERIFIER_SIGNING_KEY_HEX).
+    #[arg(long)]
+    verifier_signing_key_hex: Option<String>,
+    /// Identificador da chave do verificador no TrustRootManifest.
+    #[arg(long, default_value = "verifier-sandbox-v1")]
+    verifier_key_id: String,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -108,6 +123,39 @@ async fn main() -> Result<()> {
     let manifest = TrustRootManifest::from_json_str(&manifest_json)
         .context("falha ao interpretar manifesto de trust root")?;
 
+    let safety_sidecar_socket =
+        require_path_or_env(cli.safety_sidecar_socket, "ARKHE_SAFETY_SIDECAR_SOCKET")?;
+    let safety_sidecar_timeout = cli
+        .safety_sidecar_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_SIDECAR_TIMEOUT);
+    let safety_plane = Arc::new(UnixSafetyPlaneClient::new(
+        safety_sidecar_socket,
+        safety_sidecar_timeout,
+    ));
+
+    let verifier_key_hex = require_arg_or_env(
+        cli.verifier_signing_key_hex,
+        "ARKHE_VERIFIER_SIGNING_KEY_HEX",
+    )?;
+    let verifier_key_bytes: [u8; 32] = hex::decode(verifier_key_hex.trim())
+        .context("verifier_signing_key_hex inválido")?
+        .try_into()
+        .map_err(|v: Vec<u8>| {
+            anyhow::anyhow!(
+                "verifier_signing_key_hex deve ter 32 bytes (recebido {})",
+                v.len()
+            )
+        })?;
+    let verifier_config = SandboxVerifierConfig {
+        signer_key_id: cli.verifier_key_id,
+        ..SandboxVerifierConfig::default()
+    };
+    let diff_verifier = Arc::new(SandboxVerificationRunner::new(
+        verifier_config,
+        SigningKey::from_bytes(&verifier_key_bytes),
+    ));
+
     let api_key = std::env::var("JULES_API_KEY")
         .context("variável de ambiente JULES_API_KEY obrigatória no daemon")?;
     let journal = Arc::new(FileJournal::open(&journal_path)?);
@@ -126,6 +174,8 @@ async fn main() -> Result<()> {
             policy_digest,
             journal,
             kms_signer,
+            safety_plane,
+            diff_verifier,
             executor,
         )
         .await

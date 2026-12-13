@@ -11,6 +11,8 @@ members = [
     "crates/arkhe-jules-wormgraph",
     "crates/arkhe-jules-daemon",
     "crates/arkhe-jules-cli",
+    "crates/arkhe-jules-safety-sidecar",
+    "crates/arkhe-jules-verifier",
 ]
 
 [workspace.dependencies]
@@ -23,6 +25,8 @@ arkhe-jules-journal = { path = "crates/arkhe-jules-journal" }
 arkhe-jules-router = { path = "crates/arkhe-jules-router" }
 arkhe-jules-cost = { path = "crates/arkhe-jules-cost" }
 arkhe-jules-wormgraph = { path = "crates/arkhe-jules-wormgraph" }
+arkhe-jules-safety-sidecar = { path = "crates/arkhe-jules-safety-sidecar" }
+arkhe-jules-verifier = { path = "crates/arkhe-jules-verifier" }
 
 blake3 = "1"
 sha2 = "0.10"

@@ -8,9 +8,10 @@ pub use containment::{
     JournalLookup, JournalStatus, JournalStore,
 };
 pub use evidence::{
-    approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
-    InMemoryEvidenceStore, KeyVerificationError, SignerAttestation, SignerRole, TrustedKey,
-    TrustedKeyRegistry,
+    approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
+    Evidence, EvidenceStore, InMemoryEvidenceStore, KeyVerificationError, SafetyClearance,
+    SafetyRejectionReceipt, SignerAttestation, SignerRole, TrustedKey, TrustedKeyRegistry,
+    MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN, SAFETY_REJECTION_DOMAIN,
 };
 pub use policy::{
     Binding, EvidenceKindRequirement, GatePhase, PolicyError, PolicyEvaluator, RequiredEvidence,

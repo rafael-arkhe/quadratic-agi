@@ -54,6 +54,8 @@ pub struct Session {
     #[serde(rename = "updateTime")]
     pub update_time: Option<String>,
     pub url: Option<String>,
+    #[serde(default)]
+    pub attestation: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

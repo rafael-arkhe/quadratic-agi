@@ -1,8 +1,9 @@
 use crate::policy::{approval_evidence_hash, JulesPolicy};
 use arkhe_jules_client::JulesClient;
 use arkhe_jules_core::{
-    ContentHash, DaemonResponse, Did, RequestIdentity, RunSessionRequest, RunSessionResult,
-    Timestamp, WorkIntent, WorkIntentType,
+    canonical_session_parameters, frame_user_prompt, ContentHash, DaemonResponse, Did,
+    RequestIdentity, RunSessionRequest, RunSessionResult, SessionAttestationQuote, Timestamp,
+    WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{AdmissionResult, FileJournal, JournalError};
 use arkhe_jules_kernel::{
@@ -10,6 +11,8 @@ use arkhe_jules_kernel::{
     SignerAttestation, SignerRole, TrustRootError, TrustRootManifest, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
+use arkhe_jules_safety_sidecar::AsyncSafetyPlane;
+use arkhe_jules_verifier::{DiffVerifier, VerificationRequest};
 use arkhe_jules_worker::{
     JulesTestResult, JulesWorkerRecord, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
@@ -99,6 +102,14 @@ impl SessionExecutor for JulesSessionExecutor {
             .await
             .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
 
+        let plan = JulesClient::extract_plan(&activities)
+            .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
+        let attestation = JulesClient::extract_session_attestation(&completed, &activities)
+            .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
+        let vm_attestation = attestation
+            .canonical_json()
+            .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
+
         let tests: Vec<JulesTestResult> = JulesClient::extract_test_results(&activities)
             .into_iter()
             .map(Into::into)
@@ -113,11 +124,11 @@ impl SessionExecutor for JulesSessionExecutor {
 
         Ok(ExecutedSession {
             session_name: session.name,
-            plan: serde_json::json!({"plan": "from-activity"}),
+            plan,
             diff,
             diff_source: diff_source.to_string(),
             tests,
-            vm_attestation: "google-cloud-soc2-iso27001".to_string(),
+            vm_attestation,
             completed_at,
         })
     }
@@ -141,14 +152,75 @@ pub enum DaemonInitError {
     },
 }
 
+/// Verifies extracted plan artifacts and the cryptographic `SessionAttestationQuote`
+/// during Phase 2 post-execution verification (rejecting hardcoded placeholder strings).
+fn verify_plan_and_session_attestation(
+    executed: &ExecutedSession,
+    keys: &TrustedKeyRegistry,
+) -> Result<(), String> {
+    if executed.plan.is_null() {
+        return Err("extracted plan artifact is null".into());
+    }
+    if let Some(obj) = executed.plan.as_object() {
+        if obj.is_empty() {
+            return Err("extracted plan artifact is empty".into());
+        }
+        if obj.get("plan").and_then(|v| v.as_str()) == Some("from-activity") {
+            return Err("hardcoded placeholder plan artifact rejected".into());
+        }
+    }
+
+    if executed.vm_attestation.trim().is_empty()
+        || executed.vm_attestation == "google-cloud-soc2-iso27001"
+    {
+        return Err("hardcoded or empty vm_attestation rejected".into());
+    }
+
+    let quote: SessionAttestationQuote = serde_json::from_str(&executed.vm_attestation)
+        .map_err(|e| format!("invalid SessionAttestationQuote JSON: {e}"))?;
+
+    if quote.session_name != executed.session_name {
+        return Err(format!(
+            "attestation session_name '{}' does not match executed session '{}'",
+            quote.session_name, executed.session_name
+        ));
+    }
+    if quote.quote_digest == ContentHash::ZERO {
+        return Err("attestation quote_digest must be non-zero".into());
+    }
+    let expected_diff_digest = ContentHash::hash(executed.diff.as_bytes());
+    if quote.diff_digest != expected_diff_digest {
+        return Err("attestation diff_digest does not match extracted diff".into());
+    }
+
+    let sig_bytes = hex::decode(&quote.signature_hex)
+        .map_err(|e| format!("invalid attestation signature_hex: {e}"))?;
+    let payload = quote
+        .signing_payload()
+        .map_err(|e| format!("failed to compute attestation signing payload: {e}"))?;
+
+    keys.verify_strict(
+        &quote.signer_key_id,
+        SignerRole::Verifier,
+        payload.as_bytes(),
+        &sig_bytes,
+    )
+    .map_err(|e| format!("attestation signature verification failed: {e:?}"))?;
+
+    Ok(())
+}
+
 /// Privileged containment daemon service owning the verified trust root,
-/// `FileJournal`, external KMS `WorkerSigner`, and `SessionExecutor`.
+/// `FileJournal`, external KMS `WorkerSigner`, isolated `AsyncSafetyPlane`,
+/// independent `DiffVerifier`, and `SessionExecutor`.
 pub struct DaemonService {
     policy_digest: ContentHash,
     journal: Arc<FileJournal>,
     keys: TrustedKeyRegistry,
     trust_root_digest: ContentHash,
     worker_signer: Arc<dyn WorkerSigner>,
+    safety_plane: Arc<dyn AsyncSafetyPlane>,
+    diff_verifier: Arc<dyn DiffVerifier>,
     executor: Arc<dyn SessionExecutor>,
     review_policy: ReviewPolicy,
 }
@@ -159,12 +231,15 @@ impl DaemonService {
     /// 2. Queries `worker_signer.verifying_key()`.
     /// 3. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
     ///    the KMS-published public key (and `kms_key_version`, if pinned in the manifest).
+    #[allow(clippy::too_many_arguments)]
     pub async fn try_new(
         manifest: &TrustRootManifest,
         pinned_root_key: &VerifyingKey,
         policy_digest: ContentHash,
         journal: Arc<FileJournal>,
         worker_signer: Arc<dyn WorkerSigner>,
+        safety_plane: Arc<dyn AsyncSafetyPlane>,
+        diff_verifier: Arc<dyn DiffVerifier>,
         executor: Arc<dyn SessionExecutor>,
     ) -> Result<Self, DaemonInitError> {
         let (keys, trust_root_digest) = manifest.verify_and_build_registry(pinned_root_key)?;
@@ -205,9 +280,16 @@ impl DaemonService {
             keys,
             trust_root_digest,
             worker_signer,
+            safety_plane,
+            diff_verifier,
             executor,
             review_policy: ReviewPolicy::default(),
         })
+    }
+
+    pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
+        self.review_policy = review_policy;
+        self
     }
 
     pub fn trust_root_digest(&self) -> ContentHash {
@@ -232,19 +314,9 @@ impl DaemonService {
             };
         }
 
-        let parameters_bytes = match serde_json::to_vec(&serde_json::json!({
-            "repo": req.repo,
-            "branch": req.branch,
-            "prompt": req.prompt,
-        })) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return DaemonResponse::Error {
-                    code: "serialization_error".into(),
-                    message: e.to_string(),
-                };
-            }
-        };
+        // Wrap untrusted user prompt in a structured envelope before hashing and dispatching.
+        let framed_prompt = frame_user_prompt(&req.repo, &req.branch, &req.prompt);
+        let parameters_bytes = canonical_session_parameters(&req.repo, &req.branch, &framed_prompt);
 
         let intent = WorkIntent {
             requested_by: Did("did:arkhe:user".into()),
@@ -355,6 +427,22 @@ impl DaemonService {
             );
         }
 
+        // Phase 0: Query isolated out-of-process semantic safety-plane sidecar (fail closed).
+        let clearance = match self
+            .safety_plane
+            .evaluate_intent(&intent, &self.policy_digest)
+            .await
+        {
+            Ok(clearance) => clearance,
+            Err(rejection) => {
+                let _ = self.journal.mark_failed(op_id);
+                return DaemonResponse::Error {
+                    code: "pre_dispatch_rejected".into(),
+                    message: format!("safety plane rejected intent: {rejection}"),
+                };
+            }
+        };
+
         let gate = ContainmentGate {
             policy_digest: self.policy_digest,
             policy: Box::new(JulesPolicy::new(self.policy_digest)),
@@ -363,8 +451,9 @@ impl DaemonService {
             keys: self.keys.clone(),
         };
 
-        // Phase 1: Pre-dispatch authorization MUST succeed before any remote API call.
-        let permit = match gate.authorize_dispatch(&intent) {
+        // Phase 1: Pre-dispatch authorization MUST cryptographically verify SafetyClearance
+        // and approvals before issuing a sealed DispatchPermit.
+        let permit = match gate.authorize_dispatch_with_clearance(&intent, Some(&clearance)) {
             GateDecision::Permit(permit) => permit,
             GateDecision::Reject(rejection) => {
                 let _ = self.journal.mark_failed(op_id);
@@ -382,10 +471,10 @@ impl DaemonService {
             }
         };
 
-        // Dispatch permitted session through privileged executor.
+        // Dispatch permitted session with the framed prompt envelope.
         let executed = match self
             .executor
-            .execute_permitted_session(&permit, &req.prompt, &req.repo, &req.branch)
+            .execute_permitted_session(&permit, &framed_prompt, &req.repo, &req.branch)
             .await
         {
             Ok(executed) => executed,
@@ -407,8 +496,17 @@ impl DaemonService {
 
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
 
+        // Phase 2a: Verify extracted plan artifact and cryptographic session attestation quote.
+        if let Err(reason) = verify_plan_and_session_attestation(&executed, &self.keys) {
+            let _ = self.journal.mark_failed(op_id);
+            return DaemonResponse::Error {
+                code: "post_execution_rejected".into(),
+                message: format!("session plan/attestation verification failed: {reason}"),
+            };
+        }
+
         let record = match JulesWorkerRecord::from_session(
-            executed.session_name,
+            executed.session_name.clone(),
             &executed.plan,
             &executed.diff,
             &executed.tests,
@@ -446,7 +544,7 @@ impl DaemonService {
             Evidence::WorkerExecution(signed_wer.record.clone()),
         );
 
-        // Phase 2: Post-execution verification against the sealed DispatchPermit.
+        // Phase 2b: Post-execution verification against the sealed DispatchPermit.
         match gate.verify_execution(&intent, &permit, Some(&signed_wer.record)) {
             GateDecision::Allow { .. } => {}
             GateDecision::Reject(rejection) => {
@@ -465,8 +563,31 @@ impl DaemonService {
             }
         }
 
+        // Phase 2c: Independently re-execute allowlisted tests in an isolated sandbox and obtain
+        // a signed VerificationBundle (fail closed if verifier is unavailable or times out).
+        let verification_bundle = match self
+            .diff_verifier
+            .verify_diff(&VerificationRequest {
+                operation_id: op_id,
+                session_id: executed.session_name.clone(),
+                repo: req.repo.clone(),
+                branch: req.branch.clone(),
+                diff: executed.diff.clone(),
+            })
+            .await
+        {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                let _ = self.journal.mark_failed(op_id);
+                return DaemonResponse::Error {
+                    code: "verification_failed".into(),
+                    message: format!("independent sandbox verifier failed: {err}"),
+                };
+            }
+        };
+
         let router = ReviewRouter::new(self.review_policy.clone());
-        let review_decision = router.decide(&record, &executed.tests);
+        let review_decision = router.decide(&record, Some(&verification_bundle), &self.keys);
         tracing::info!(?review_decision, "review decision");
 
         if review_decision == ReviewDecision::AutoReject {
