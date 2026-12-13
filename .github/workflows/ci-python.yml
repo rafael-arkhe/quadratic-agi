@@ -6,11 +6,13 @@ on:
       - main
     paths:
       - "causal-topological-blockchain/**"
+      - "packages/agievm-client/**"
       - "pyproject.toml"
       - ".github/workflows/ci-python.yml"
   pull_request:
     paths:
       - "causal-topological-blockchain/**"
+      - "packages/agievm-client/**"
       - "pyproject.toml"
       - ".github/workflows/ci-python.yml"
 
@@ -28,8 +30,13 @@ jobs:
           - name: causal-topological-blockchain
             package: causal-topological-blockchain
             tests: causal-topological-blockchain/tests/
+          - name: agievm-client
+            package: packages/agievm-client
+            tests: packages/agievm-client/tests/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Python CI (with pip cache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:

@@ -1,0 +1,43 @@
+{
+  "contracts": {
+    "ActionGate": {
+      "file": "ActionGate.json",
+      "keccak256": "0xa55eb475f010d51ea19107f10282464c236a60d6e5c61b18081e2486457b99a7",
+      "sha256": "de0c338a93109390b29455687ea90c33c373878ed56fcc48fb93e47f5f171ccf"
+    },
+    "ECDSAVerifier": {
+      "file": "ECDSAVerifier.json",
+      "keccak256": "0x4c6fc11d9e0148736ef3a1a0b7ab5f90a5000166cc57464c5701192e3848a9b8",
+      "sha256": "36b190d2b7aaf7f2f68d54488f0bc9d24dd3afd00ed924f858a322dd29793174"
+    },
+    "IChatModel": {
+      "file": "IChatModel.json",
+      "keccak256": "0xd74ac2b444044f882e7ab7fa45377d3f886cad0979f7ccef78c3bb8d881b0cce",
+      "sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b"
+    },
+    "ISignatureVerifier": {
+      "file": "ISignatureVerifier.json",
+      "keccak256": "0x5b4417736d075fd56bc364fb8dc894b7182d41f1ff97a1bce1b6826559acdfef",
+      "sha256": "dd29ee0a42bab4a7c7b658f3858561be49a55dec92a4cdf90f69fa29c7275701"
+    },
+    "MockChatModel": {
+      "file": "MockChatModel.json",
+      "keccak256": "0x8b6734917d45a371cfacdc005f7bc32edad58987c39340b261857674f0e4558a",
+      "sha256": "aff0a6d1a7dccde398a8031d1b9d2230224622d83030359d5655814d6486a570"
+    },
+    "ModelRegistry": {
+      "file": "ModelRegistry.json",
+      "keccak256": "0x4b7dedf1fea69575f6acca003d3f67beb9b95dabcabd592e74ce97e283cdf8f4",
+      "sha256": "9c7c72b5bbe24c1a962d408305bf683a878b634d4c8f1111e3f34abf59f373a0"
+    },
+    "SafetyPlaneStub": {
+      "file": "SafetyPlaneStub.json",
+      "keccak256": "0x653ba5ab8c0b0e746b48c600eb7d8a879bfb947e8390c5e83af403eda0234a9f",
+      "sha256": "3993dd25d974dab1d7773e791900074a4f7f1e7522b997969a6192022b2e512b"
+    }
+  },
+  "solc_version": "0.8.28",
+  "source_commit": "a8eb9a9f0f0c06f83d20de662db067bfe8c55d05",
+  "source_path": "contracts/agievm",
+  "source_repo": "rafael-arkhe/arkhe-chain"
+}
