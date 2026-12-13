@@ -833,8 +833,8 @@ fn execute_promote(
     let response: DaemonResponse = serde_json::from_slice(&resp_buf)?;
     match response {
         DaemonResponse::Ok(result) => Ok(*result),
-        DaemonResponse::Health { .. } => {
-            anyhow::bail!("resposta inesperada de saúde do arkhe-jules-daemon para RunSession")
+        DaemonResponse::Health(_) => {
+            anyhow::bail!("resposta Health inesperada do arkhe-jules-daemon");
         }
         DaemonResponse::Error { code, message } => {
             anyhow::bail!("arkhe-jules-daemon rejeitou a solicitação [{code}]: {message}");

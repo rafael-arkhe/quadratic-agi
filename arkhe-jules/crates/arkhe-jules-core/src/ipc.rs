@@ -36,6 +36,18 @@ pub enum DaemonRequest {
     Health,
 }
 
+/// Structured daemon readiness and journal status returned for `DaemonRequest::Health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthStatus {
+    pub ready: bool,
+    pub shutting_down: bool,
+    pub journal_mode: String,
+    pub trust_root_digest: ContentHash,
+    pub active_requests: usize,
+    pub pending_reconciliation_count: usize,
+    pub health: arkhe_health::ipc::HealthIpcResponse,
+}
+
 /// Verified execution result returned by `arkhe-jules-daemon`, including
 /// KMS key version and trust root digest for independent offline auditing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,11 +65,6 @@ pub struct RunSessionResult {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok(Box<RunSessionResult>),
-    Health {
-        health: arkhe_health::ipc::HealthIpcResponse,
-    },
-    Error {
-        code: String,
-        message: String,
-    },
+    Health(HealthStatus),
+    Error { code: String, message: String },
 }
