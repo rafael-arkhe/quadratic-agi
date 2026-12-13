@@ -81,7 +81,8 @@ fi
 echo "Validating $MANIFEST_FILE manifest schema..."
 
 # Fail closed on invalid JSON, empty artifacts, invalid artifact entries,
-# zero normative: true entries, or missing signatures metadata.
+# zero normative: true entries, uncovered scope.normative entries, or missing
+# signatures metadata.
 if ! jq -e '
     type == "object" and
     (.artifacts | type == "array" and length > 0) and
@@ -92,11 +93,33 @@ if ! jq -e '
         (.normative | type == "boolean")
     )] | all) and
     ([.artifacts[] | select(.normative == true)] | length > 0) and
+    (
+        ((.scope? | type) != "object") or
+        ((.scope | has("normative")) | not) or
+        (
+            (.scope.normative | type == "array" and length > 0) and
+            (
+                . as $root |
+                [
+                    .scope.normative[] |
+                    (type == "string" and length > 0) and
+                    . as $norm_path |
+                    (
+                        if ($norm_path | endswith("/")) then
+                            any($root.artifacts[]; .normative == true and (.path | startswith($norm_path)))
+                        else
+                            any($root.artifacts[]; .normative == true and .path == $norm_path)
+                        end
+                    )
+                ] | all
+            )
+        )
+    ) and
     (.signatures | type == "object") and
     (.signatures.git_commit | type == "string" and length > 0) and
     (.signatures.sigstore_bundle | type == "string" and length > 0)
 ' "$MANIFEST_FILE" >/dev/null 2>&1; then
-    echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, and signatures metadata." >&2
+    echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, complete scope.normative coverage in artifacts, and signatures metadata." >&2
     exit 1
 fi
 
