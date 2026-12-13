@@ -454,8 +454,52 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
     assert res.allowed is True
     assert res.lease_id == "gate-nominal-gate-test-1"
     assert len(res.ledger_entry_hash) == 64
+    assert res.policy_digest == client.config.policy.digest()
     assert res.cognitive_decision.anchor == "NOMINAL_ACTIVE"
     assert res.cognitive_decision.action == "MAINTAIN_STEADY_STATE"
     assert res.cognitive_decision.fallback_used is False
     # Estado pendente preservado (sem rollback)
     assert live_state == {"committed": True}
+
+
+def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    coord, live_state = _make_coordinator()
+
+    runtime_dir = _write_stub_worker(
+        tmp_path / "l4_halted",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "HALT",
+            "saturation": 0.25,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+            "l4_gate": {
+                "allowed": False,
+                "action": "halt",
+                "reason": "L4 veto",
+                "error": None,
+            },
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="l4-halt-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    with pytest.raises(GovernanceLeaseError, match="Portão L4"):
+        client.verify_and_gate(
+            checkpoint_digest="3" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+
+    assert live_state == {"committed": False}
