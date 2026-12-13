@@ -405,7 +405,7 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ = spawn_safety_plane_server(
+        let _ = spawn_mock_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
             false,
@@ -1066,7 +1066,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("veto-{}.sock", std::process::id()));
-    let _ = spawn_safety_plane_server(
+    let _ = spawn_mock_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -1340,43 +1340,7 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
-        Ok(CreatedSession {
-            session_name: "sessions/mock-blocking-1".into(),
-            session_url: Some("https://jules.example/sessions/mock-blocking-1".into()),
-        })
-    }
-
-    async fn wait_for_completion(
-        &self,
-        session_name: &str,
-    ) -> Result<ExecutedSession, SessionExecutionError> {
-        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
-        let mut quote = SessionAttestationQuote {
-            session_name: session_name.into(),
-            provider: "tee-confidential-vm".into(),
-            quote_digest: ContentHash::hash(b"tee-quote-blocking"),
-            diff_digest: ContentHash::hash(diff.as_bytes()),
-            issued_at: Timestamp::from_secs(1_700_000_050),
-            signer_key_id: VERIFIER_ID.into(),
-            signature_hex: String::new(),
-        };
-        let payload = quote.signing_payload().unwrap();
-        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
-        let vm_attestation = quote.canonical_json().unwrap();
-        Ok(ExecutedSession {
-            session_name: session_name.into(),
-            plan: serde_json::json!({"plan": "apply fix"}),
-            diff,
-            diff_source: "mock".into(),
-            tests: vec![JulesTestResult {
-                command: "cargo test".into(),
-                stdout: "test result: ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
-            vm_attestation: Some(vm_attestation),
-            completed_at: Timestamp::from_secs(1_700_000_050),
-        })
+        Ok(mock_executed_session(session_name))
     }
 
     async fn poll_session(
@@ -1805,4 +1769,780 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
     let _ = std::fs::remove_file(&path);
+}
+
+struct DelayedPollExecutor {
+    delays: Mutex<HashMap<String, Duration>>,
+    poll_counts: Mutex<HashMap<String, usize>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    started_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
+    next_session_id: AtomicUsize,
+}
+
+impl DelayedPollExecutor {
+    fn new() -> Self {
+        Self {
+            delays: Mutex::new(HashMap::new()),
+            poll_counts: Mutex::new(HashMap::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            started_notifiers: Mutex::new(HashMap::new()),
+            next_session_id: AtomicUsize::new(1),
+        }
+    }
+
+    fn set_delay(&self, session_name: &str, delay: Duration) {
+        self.delays
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), delay);
+    }
+
+    fn set_started_notifier(&self, session_name: &str, notify: Arc<Notify>) {
+        self.started_notifiers
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), notify);
+    }
+
+    fn poll_count(&self, session_name: &str) -> usize {
+        self.poll_counts
+            .lock()
+            .unwrap()
+            .get(session_name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn max_concurrent(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl SessionExecutor for DelayedPollExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
+        let name = format!("sessions/delayed-{id}");
+        Ok(CreatedSession {
+            session_url: Some(format!("https://jules.example/{name}")),
+            session_name: name,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        _session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        Err(SessionExecutionError::PostDispatchFailed(
+            "simulated crash after dispatch".into(),
+        ))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+        {
+            let mut counts = self.poll_counts.lock().unwrap();
+            *counts.entry(session_name.to_string()).or_insert(0) += 1;
+        }
+        if let Some(notify) = self
+            .started_notifiers
+            .lock()
+            .unwrap()
+            .get(session_name)
+            .cloned()
+        {
+            notify.notify_waiters();
+        }
+        let delay = self
+            .delays
+            .lock()
+            .unwrap()
+            .get(session_name)
+            .copied()
+            .unwrap_or(Duration::from_millis(50));
+        tokio::time::sleep(delay).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(RemoteSessionStatus::Completed(mock_executed_session(
+            session_name,
+        )))
+    }
+}
+
+async fn quarantine_operation(
+    env: &TestEnv,
+    service: &DaemonService,
+    prompt: &str,
+) -> (ContentHash, String) {
+    let intent = TestEnv::build_intent("owner/repo", "main", prompt, None);
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    assert!(matches!(
+        resp,
+        DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+    ));
+    let op_id = intent.operation_id();
+    let entry = service.journal().get_entry(&op_id).unwrap().unwrap();
+    assert_eq!(entry.status, Status::ManualReconciliationRequired);
+    (op_id, entry.session_name.unwrap())
+}
+
+#[tokio::test]
+async fn reconcile_timed_benchmark_single_and_overlapping_passes() {
+    // Part A: Single-pass latency for N=8 sessions with 100ms poll latency each.
+    let env_a = TestEnv::new("bench-single-pass");
+    let exec_a = Arc::new(DelayedPollExecutor::new());
+    let service_a = env_a
+        .build_service_with_executor(exec_a.clone())
+        .await
+        .unwrap();
+
+    for i in 0..8 {
+        let (_op, session) =
+            quarantine_operation(&env_a, &service_a, &format!("bench single op {i}")).await;
+        exec_a.set_delay(&session, Duration::from_millis(100));
+    }
+
+    let start_a = std::time::Instant::now();
+    let resp_a = service_a.handle_reconcile().await;
+    let elapsed_a = start_a.elapsed();
+    let outcomes_a = match resp_a {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+    assert_eq!(outcomes_a.len(), 8);
+    assert!(outcomes_a
+        .iter()
+        .all(|o| matches!(o, ReconcileOutcome::Completed { .. })));
+    assert!(
+        exec_a.max_concurrent() >= 2,
+        "expected parallel execution across sessions, got max_concurrent={}",
+        exec_a.max_concurrent()
+    );
+    assert!(
+        elapsed_a < Duration::from_millis(750),
+        "parallel 8x100ms pass should be significantly faster than 800ms+ serial baseline, got {elapsed_a:?}"
+    );
+
+    // Part B: Overlapping-pass latency: Pass 1 holds a 500ms stalled session while Pass 2
+    // reconciles 4 newly quarantined healthy sessions (50ms each).
+    let env_b = TestEnv::new("bench-overlapping-pass");
+    let exec_b = Arc::new(DelayedPollExecutor::new());
+    let service_b = env_b
+        .build_service_with_executor(exec_b.clone())
+        .await
+        .unwrap();
+
+    let (_slow_op, slow_session) = quarantine_operation(&env_b, &service_b, "bench slow op").await;
+    exec_b.set_delay(&slow_session, Duration::from_millis(500));
+    let slow_started = Arc::new(Notify::new());
+    exec_b.set_started_notifier(&slow_session, slow_started.clone());
+
+    let svc_pass1 = service_b.clone();
+    let pass1_handle = tokio::spawn(async move { svc_pass1.handle_reconcile().await });
+
+    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+        .await
+        .expect("Pass 1 should start polling slow session");
+
+    let mut healthy_sessions = Vec::new();
+    for i in 0..4 {
+        let (_op, session) =
+            quarantine_operation(&env_b, &service_b, &format!("bench healthy op {i}")).await;
+        exec_b.set_delay(&session, Duration::from_millis(50));
+        healthy_sessions.push(session);
+    }
+
+    let start_b = std::time::Instant::now();
+    let resp_b = service_b.handle_reconcile().await;
+    let elapsed_b = start_b.elapsed();
+    assert!(matches!(resp_b, DaemonResponse::Reconciled { .. }));
+    assert!(
+        elapsed_b < Duration::from_millis(450),
+        "Pass 2 should finish healthy rows without waiting for 500ms Pass 1, got {elapsed_b:?}"
+    );
+    let _ = pass1_handle.await.unwrap();
+
+    assert_eq!(exec_b.poll_count(&slow_session), 1);
+    for session in &healthy_sessions {
+        assert_eq!(exec_b.poll_count(session), 1);
+    }
+
+    eprintln!(
+        "[BENCH] single_pass_8x100ms={:?} (max_concurrent={}), overlapping_pass2_4x50ms_behind_500ms={:?}",
+        elapsed_a,
+        exec_a.max_concurrent(),
+        elapsed_b
+    );
+}
+
+struct GatedPollExecutor {
+    poll_counts: Mutex<HashMap<String, usize>>,
+    gate_started: Mutex<HashMap<String, Arc<Notify>>>,
+    gate_release: Mutex<HashMap<String, Arc<Notify>>>,
+    delays: Mutex<HashMap<String, Duration>>,
+    next_session_id: AtomicUsize,
+}
+
+impl GatedPollExecutor {
+    fn new() -> Self {
+        Self {
+            poll_counts: Mutex::new(HashMap::new()),
+            gate_started: Mutex::new(HashMap::new()),
+            gate_release: Mutex::new(HashMap::new()),
+            delays: Mutex::new(HashMap::new()),
+            next_session_id: AtomicUsize::new(1),
+        }
+    }
+
+    fn set_gate(&self, session_name: &str, started: Arc<Notify>, release: Arc<Notify>) {
+        self.gate_started
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), started);
+        self.gate_release
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), release);
+    }
+
+    fn set_delay(&self, session_name: &str, delay: Duration) {
+        self.delays
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), delay);
+    }
+
+    fn poll_count(&self, session_name: &str) -> usize {
+        self.poll_counts
+            .lock()
+            .unwrap()
+            .get(session_name)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[async_trait]
+impl SessionExecutor for GatedPollExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
+        let name = format!("sessions/gated-{id}");
+        Ok(CreatedSession {
+            session_url: Some(format!("https://jules.example/{name}")),
+            session_name: name,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        _session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        Err(SessionExecutionError::PostDispatchFailed(
+            "simulated post-dispatch crash".into(),
+        ))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        {
+            let mut counts = self.poll_counts.lock().unwrap();
+            *counts.entry(session_name.to_string()).or_insert(0) += 1;
+        }
+        let started = self.gate_started.lock().unwrap().get(session_name).cloned();
+        let release = self.gate_release.lock().unwrap().get(session_name).cloned();
+        if let Some(s) = started {
+            s.notify_waiters();
+        }
+        if let Some(r) = release {
+            r.notified().await;
+        }
+        let delay = self.delays.lock().unwrap().get(session_name).copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(RemoteSessionStatus::Completed(mock_executed_session(
+            session_name,
+        )))
+    }
+}
+
+#[tokio::test]
+async fn overlapping_reconcile_ipc_passes_do_not_block_healthy_rows_and_preserve_order() {
+    let env = TestEnv::new("reconcile-overlapping-ipc");
+    let exec = Arc::new(GatedPollExecutor::new());
+    let service = env.build_service_with_executor(exec.clone()).await.unwrap();
+
+    // Seed slow session + two healthy sessions with reverse delays to verify created_at ASC sorting.
+    let (slow_op, slow_session) = quarantine_operation(&env, &service, "slow op 0").await;
+    let (h1_op, h1_session) = quarantine_operation(&env, &service, "healthy op 1").await;
+    let (h2_op, h2_session) = quarantine_operation(&env, &service, "healthy op 2").await;
+
+    let slow_started = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    exec.set_gate(&slow_session, slow_started.clone(), slow_release.clone());
+    exec.set_delay(&h1_session, Duration::from_millis(80));
+    exec.set_delay(&h2_session, Duration::from_millis(10));
+
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let server_handle = tokio::spawn(run_unix_server(listener, service.clone(), auth));
+
+    // Start Pass 1 over IPC; it will block on `slow_session` while completing h1 & h2.
+    let sock1 = env.socket_path.clone();
+    let pass1 = tokio::spawn(async move { send_ipc(&sock1, &DaemonRequest::Reconcile).await });
+
+    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+        .await
+        .expect("Pass 1 must start polling slow session");
+
+    // While Pass 1 is still stuck on `slow_session`, quarantine two new healthy sessions.
+    let (h3_op, h3_session) = quarantine_operation(&env, &service, "healthy op 3").await;
+    let (h4_op, h4_session) = quarantine_operation(&env, &service, "healthy op 4").await;
+    exec.set_delay(&h3_session, Duration::from_millis(60));
+    exec.set_delay(&h4_session, Duration::from_millis(10));
+
+    // Pass 2 over IPC MUST finish immediately without waiting for `slow_release`.
+    let pass2_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_ipc(&env.socket_path, &DaemonRequest::Reconcile),
+    )
+    .await
+    .expect("Pass 2 must not block behind Pass 1's stalled session");
+
+    let pass2_outcomes = match pass2_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled from Pass 2, got {other:?}"),
+    };
+
+    // Pass 2 must skip slow_op as RECONCILING_IN_DAEMON and complete h3 & h4 in created_at ASC order.
+    let slow_hex = slow_op.to_hex();
+    let h3_hex = h3_op.to_hex();
+    let h4_hex = h4_op.to_hex();
+    assert!(
+        pass2_outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::StillRunning { operation_id, state, .. }
+                if *operation_id == slow_hex && state == "RECONCILING_IN_DAEMON"
+        )),
+        "expected slow_op to be reported as RECONCILING_IN_DAEMON, got {pass2_outcomes:?}"
+    );
+    let h3_pos = pass2_outcomes
+        .iter()
+        .position(|o| matches!(o, ReconcileOutcome::Completed { operation_id, .. } if *operation_id == h3_hex))
+        .expect("h3_op should be Completed by Pass 2");
+    let h4_pos = pass2_outcomes
+        .iter()
+        .position(|o| matches!(o, ReconcileOutcome::Completed { operation_id, .. } if *operation_id == h4_hex))
+        .expect("h4_op should be Completed by Pass 2");
+    assert!(
+        h3_pos < h4_pos,
+        "Pass 2 outcomes must preserve created_at ASC ordering even when h4 finishes before h3"
+    );
+
+    // Release slow_session and verify Pass 1 completes with deterministic created_at ASC order.
+    slow_release.notify_waiters();
+    let pass1_outcomes = match pass1.await.unwrap() {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled from Pass 1, got {other:?}"),
+    };
+    let pass1_ids: Vec<&str> = pass1_outcomes
+        .iter()
+        .map(|o| match o {
+            ReconcileOutcome::Completed { operation_id, .. } => operation_id.as_str(),
+            other => panic!("expected Completed in Pass 1, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        pass1_ids,
+        vec![
+            slow_hex.as_str(),
+            h1_op.to_hex().as_str(),
+            h2_op.to_hex().as_str()
+        ],
+        "Pass 1 outcomes must preserve created_at ASC ordering"
+    );
+
+    // Every operation must have been polled exactly once across both overlapping passes.
+    for session in [
+        &slow_session,
+        &h1_session,
+        &h2_session,
+        &h3_session,
+        &h4_session,
+    ] {
+        assert_eq!(
+            exec.poll_count(session),
+            1,
+            "session {session} must be polled at most once"
+        );
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn reconcile_concurrency_semaphore_bounds_parallel_io_across_passes() {
+    let env = TestEnv::new("reconcile-semaphore-bound");
+    let exec = Arc::new(DelayedPollExecutor::new());
+    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let service = Arc::new(
+        DaemonService::try_new(
+            &env.manifest,
+            &env.root_signing_key.verifying_key(),
+            env.policy_digest,
+            journal,
+            env.worker_kms.clone(),
+            exec.clone(),
+            Some(env.default_safety_plane()),
+        )
+        .await
+        .unwrap()
+        .with_diff_verifier(env.diff_verifier.clone())
+        .with_review_policy(policy)
+        .with_reconcile_concurrency(2),
+    );
+
+    for i in 0..6 {
+        let (_op, session) = quarantine_operation(&env, &service, &format!("bounded op {i}")).await;
+        exec.set_delay(&session, Duration::from_millis(60));
+    }
+
+    let resp = service.handle_reconcile().await;
+    match resp {
+        DaemonResponse::Reconciled { outcomes } => assert_eq!(outcomes.len(), 6),
+        other => panic!("expected Reconciled, got {other:?}"),
+    }
+    assert_eq!(
+        exec.max_concurrent(),
+        2,
+        "semaphore must cap concurrent polls at configured limit of 2"
+    );
+}
+
+#[derive(Clone)]
+enum FaultyPollBehavior {
+    Error(String),
+    Panic(String),
+    HangUntilDropped(Arc<Notify>),
+    Complete,
+}
+
+struct FaultyPollExecutor {
+    behavior: Mutex<FaultyPollBehavior>,
+    next_session_id: AtomicUsize,
+}
+
+impl FaultyPollExecutor {
+    fn new(behavior: FaultyPollBehavior) -> Self {
+        Self {
+            behavior: Mutex::new(behavior),
+            next_session_id: AtomicUsize::new(1),
+        }
+    }
+
+    fn set_behavior(&self, behavior: FaultyPollBehavior) {
+        *self.behavior.lock().unwrap() = behavior;
+    }
+}
+
+#[async_trait]
+impl SessionExecutor for FaultyPollExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
+        let name = format!("sessions/faulty-{id}");
+        Ok(CreatedSession {
+            session_url: Some(format!("https://jules.example/{name}")),
+            session_name: name,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        _session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        Err(SessionExecutionError::PostDispatchFailed(
+            "simulated crash".into(),
+        ))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        let mode = self.behavior.lock().unwrap().clone();
+        match mode {
+            FaultyPollBehavior::Error(msg) => Err(SessionExecutionError::PostDispatchFailed(msg)),
+            FaultyPollBehavior::Panic(msg) => panic!("{msg}"),
+            FaultyPollBehavior::HangUntilDropped(started) => {
+                started.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            FaultyPollBehavior::Complete => Ok(RemoteSessionStatus::Completed(
+                mock_executed_session(session_name),
+            )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconcile_claim_is_always_released_on_error_panic_and_task_drop() {
+    // 1. Executor error releases claim so subsequent pass succeeds.
+    {
+        let env = TestEnv::new("reconcile-claim-error");
+        let exec = Arc::new(FaultyPollExecutor::new(FaultyPollBehavior::Error(
+            "transient 503".into(),
+        )));
+        let service = env.build_service_with_executor(exec.clone()).await.unwrap();
+        let (op_id, _) = quarantine_operation(&env, &service, "claim error op").await;
+
+        let resp1 = service.handle_reconcile().await;
+        assert!(matches!(
+            resp1,
+            DaemonResponse::Reconciled { ref outcomes }
+                if matches!(outcomes.as_slice(), [ReconcileOutcome::RequiresOperatorResolution { .. }])
+        ));
+
+        exec.set_behavior(FaultyPollBehavior::Complete);
+        let resp2 = service.handle_reconcile().await;
+        assert!(matches!(
+            resp2,
+            DaemonResponse::Reconciled { ref outcomes }
+                if matches!(outcomes.as_slice(), [ReconcileOutcome::Completed { .. }])
+        ));
+        assert_eq!(
+            service.journal().get_status(&op_id).unwrap(),
+            Some(Status::Completed)
+        );
+    }
+
+    // 2. Task panic releases claim via RAII Drop unwind so subsequent pass succeeds.
+    {
+        let env = TestEnv::new("reconcile-claim-panic");
+        let exec = Arc::new(FaultyPollExecutor::new(FaultyPollBehavior::Panic(
+            "simulated executor panic".into(),
+        )));
+        let service = env.build_service_with_executor(exec.clone()).await.unwrap();
+        let (op_id, _) = quarantine_operation(&env, &service, "claim panic op").await;
+
+        let resp1 = service.handle_reconcile().await;
+        assert!(matches!(
+            resp1,
+            DaemonResponse::Reconciled { ref outcomes }
+                if matches!(outcomes.as_slice(), [ReconcileOutcome::RequiresOperatorResolution { .. }])
+        ));
+
+        exec.set_behavior(FaultyPollBehavior::Complete);
+        let resp2 = service.handle_reconcile().await;
+        assert!(matches!(
+            resp2,
+            DaemonResponse::Reconciled { ref outcomes }
+                if matches!(outcomes.as_slice(), [ReconcileOutcome::Completed { .. }])
+        ));
+        assert_eq!(
+            service.journal().get_status(&op_id).unwrap(),
+            Some(Status::Completed)
+        );
+    }
+
+    // 3. Dropping/aborting an in-flight reconcile future releases claim via JoinSet abort + RAII Drop.
+    {
+        let env = TestEnv::new("reconcile-claim-drop");
+        let started = Arc::new(Notify::new());
+        let exec = Arc::new(FaultyPollExecutor::new(
+            FaultyPollBehavior::HangUntilDropped(started.clone()),
+        ));
+        let service = env.build_service_with_executor(exec.clone()).await.unwrap();
+        let (op_id, _) = quarantine_operation(&env, &service, "claim drop op").await;
+
+        let svc_clone = service.clone();
+        let hanging_pass = tokio::spawn(async move { svc_clone.handle_reconcile().await });
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("hanging pass should enter poll_session");
+
+        hanging_pass.abort();
+        let _ = hanging_pass.await;
+        // Yield briefly so the aborted child task inside JoinSet completes its Drop.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        exec.set_behavior(FaultyPollBehavior::Complete);
+        let resp2 = service.handle_reconcile().await;
+        assert!(matches!(
+            resp2,
+            DaemonResponse::Reconciled { ref outcomes }
+                if matches!(outcomes.as_slice(), [ReconcileOutcome::Completed { .. }])
+        ));
+        assert_eq!(
+            service.journal().get_status(&op_id).unwrap(),
+            Some(Status::Completed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn fetch_completed_artifacts_issues_at_most_one_activities_http_request() {
+    use arkhe_jules_client::JulesClient;
+    use arkhe_jules_daemon::JulesSessionExecutor;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let session_get_count = Arc::new(AtomicUsize::new(0));
+    let activities_get_count = Arc::new(AtomicUsize::new(0));
+    let s_count = session_get_count.clone();
+    let a_count = activities_get_count.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let s_count = s_count.clone();
+            let a_count = a_count.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET /sessions/single-fetch-1/activities ") {
+                    a_count.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({
+                        "activities": [
+                            {
+                                "name": "sessions/single-fetch-1/activities/1",
+                                "artifacts": [
+                                    {
+                                        "planGenerated": {
+                                            "steps": ["patch", "test"]
+                                        }
+                                    },
+                                    {
+                                        "changeSet": {
+                                            "gitPatch": {
+                                                "unidiffPatch": "diff --git a/src/lib.rs b/src/lib.rs\n+fn single_fetch() {}\n"
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "bashOutput": {
+                                            "command": "cargo test",
+                                            "stdout": "test result: ok",
+                                            "stderr": "",
+                                            "exitCode": 0
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    })
+                    .to_string()
+                } else if first_line.starts_with("GET /sessions/single-fetch-1 ") {
+                    s_count.fetch_add(1, Ordering::SeqCst);
+                    // Intentionally omit `outputs` so diff MUST come from activities.
+                    serde_json::json!({
+                        "name": "sessions/single-fetch-1",
+                        "state": "COMPLETED",
+                        "updateTime": "2026-12-13T12:00:00Z",
+                        "vmAttestation": "tee-quote-single-fetch"
+                    })
+                    .to_string()
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = JulesClient::with_base_url("test-key".into(), format!("http://{addr}"));
+    let executor = JulesSessionExecutor::with_client(client);
+
+    let status = executor
+        .poll_session("sessions/single-fetch-1")
+        .await
+        .expect("poll_session should succeed");
+
+    match status {
+        RemoteSessionStatus::Completed(executed) => {
+            assert_eq!(executed.session_name, "sessions/single-fetch-1");
+            assert_eq!(executed.diff_source, "activities.artifacts");
+            assert!(executed.diff.contains("fn single_fetch()"));
+            assert_eq!(
+                executed.plan,
+                serde_json::json!({"steps": ["patch", "test"]})
+            );
+            assert_eq!(executed.tests.len(), 1);
+            assert_eq!(executed.tests[0].command, "cargo test");
+            assert_eq!(
+                executed.vm_attestation.as_deref(),
+                Some("tee-quote-single-fetch")
+            );
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    assert_eq!(
+        session_get_count.load(Ordering::SeqCst),
+        1,
+        "expected exactly one GET /sessions/single-fetch-1 request"
+    );
+    assert_eq!(
+        activities_get_count.load(Ordering::SeqCst),
+        1,
+        "fetch_completed_artifacts must send at most one GET /activities request"
+    );
+
+    server.abort();
 }

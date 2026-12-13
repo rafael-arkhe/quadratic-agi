@@ -19,15 +19,19 @@ use arkhe_jules_worker::{
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// Default per-session timeout used when polling remote sessions during reconciliation.
 pub const DEFAULT_RECONCILE_POLL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Limite padrão de concorrência para chamadas remotas durante passes de reconciliação.
+pub const DEFAULT_RECONCILE_CONCURRENCY: usize = 8;
 
 pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
     "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
@@ -100,9 +104,12 @@ pub struct JulesSessionExecutor {
 
 impl JulesSessionExecutor {
     pub fn new(api_key: String) -> Self {
-        Self {
-            client: JulesClient::new(api_key),
-        }
+        Self::with_client(JulesClient::new(api_key))
+    }
+
+    /// Cria um executor respaldado por um `JulesClient` já configurado (útil para testes ou URL base customizada).
+    pub fn with_client(client: JulesClient) -> Self {
+        Self { client }
     }
 
     async fn fetch_completed_artifacts(
@@ -110,16 +117,14 @@ impl JulesSessionExecutor {
         completed: Session,
         session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
-        let (diff, diff_source) = self
-            .client
-            .extract_diff(&completed, session_name)
-            .await
-            .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
         let activities = self
             .client
             .get_activities(session_name)
             .await
             .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
+        let (diff, diff_source) =
+            JulesClient::extract_diff_from_session_and_activities(&completed, &activities)
+                .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
 
         let plan = JulesClient::extract_plan(&activities).unwrap_or_else(|| {
             serde_json::json!({
@@ -140,14 +145,6 @@ impl JulesSessionExecutor {
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt: chrono::DateTime<chrono::FixedOffset>| Timestamp::from_secs(dt.timestamp()))
             .unwrap_or_else(Timestamp::now);
-
-        let _plan = JulesClient::extract_plan(&activities).unwrap_or_else(|| {
-            serde_json::json!({
-                "status": "unavailable",
-                "source": "activities",
-            })
-        });
-        let vm_attestation = JulesClient::extract_vm_attestation(&completed);
 
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
@@ -282,6 +279,40 @@ impl Drop for ActiveOperationGuard {
     }
 }
 
+struct ReconcileOperationGuard {
+    reconciling: Arc<Mutex<HashSet<ContentHash>>>,
+    op_id: ContentHash,
+}
+
+impl Drop for ReconcileOperationGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .reconciling
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.op_id);
+    }
+}
+
+enum ReconcileClaim {
+    ActiveInDaemon,
+    AlreadyReconciling,
+    Claimed(ReconcileOperationGuard),
+}
+
+#[derive(Clone)]
+struct ReconcileTaskContext {
+    journal: Arc<SqliteJournal>,
+    keys: TrustedKeyRegistry,
+    trust_root_digest: ContentHash,
+    worker_signer: Arc<dyn WorkerSigner>,
+    diff_verifier: Option<Arc<dyn DiffVerifier>>,
+    executor: Arc<dyn SessionExecutor>,
+    review_policy: ReviewPolicy,
+    reconcile_poll_timeout: Duration,
+    reconcile_semaphore: Arc<Semaphore>,
+}
+
 #[derive(Debug, Error)]
 pub enum DaemonInitError {
     #[error("trust root verification failed: {0}")]
@@ -365,7 +396,8 @@ pub struct DaemonService {
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     active_operations: Arc<Mutex<HashSet<ContentHash>>>,
-    reconcile_lock: AsyncMutex<()>,
+    reconciling_operations: Arc<Mutex<HashSet<ContentHash>>>,
+    reconcile_semaphore: Arc<Semaphore>,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
 
@@ -475,7 +507,8 @@ impl DaemonService {
             review_policy: ReviewPolicy::default(),
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             active_operations: Arc::new(Mutex::new(HashSet::new())),
-            reconcile_lock: AsyncMutex::new(()),
+            reconciling_operations: Arc::new(Mutex::new(HashSet::new())),
+            reconcile_semaphore: Arc::new(Semaphore::new(DEFAULT_RECONCILE_CONCURRENCY)),
             heartbeat,
         })
     }
@@ -492,6 +525,12 @@ impl DaemonService {
 
     pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
         self.reconcile_poll_timeout = timeout;
+        self
+    }
+
+    /// Configura o limite máximo de operações de reconciliação concorrentes entre passes simultâneos.
+    pub fn with_reconcile_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.reconcile_semaphore = Arc::new(Semaphore::new(max_concurrency.max(1)));
         self
     }
 
@@ -1010,24 +1049,26 @@ impl DaemonService {
 
         // Phase 2c: Independently re-execute allowlisted tests in an isolated sandbox and obtain
         // a signed VerificationBundle (fail closed if verifier is unavailable or times out).
-        let _verification_bundle = match self
-            .diff_verifier
-            .verify_diff(&VerificationRequest {
-                operation_id: op_id,
-                session_id: executed.session_name.clone(),
-                repo: req.repo.clone(),
-                branch: req.branch.clone(),
-                diff: executed.diff.clone(),
-            })
-            .await
-        {
-            Ok(bundle) => bundle,
-            Err(err) => {
-                let _ = self.journal.mark_failed(op_id);
-                return DaemonResponse::Error {
-                    code: "verification_failed".into(),
-                    message: format!("independent sandbox verifier failed: {err}"),
-                };
+        let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
+            match verifier
+                .verify_diff(&VerificationRequest {
+                    operation_id: op_id,
+                    session_id: executed.session_name.clone(),
+                    repo: repo.to_string(),
+                    branch: branch.to_string(),
+                    diff: executed.diff.clone(),
+                })
+                .await
+            {
+                Ok(bundle) => Some(bundle),
+                Err(err) => {
+                    let msg = format!("independent sandbox verifier failed: {err}");
+                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                    return DaemonResponse::Error {
+                        code: "verification_failed".into(),
+                        message: msg,
+                    };
+                }
             }
         } else {
             None
@@ -1124,6 +1165,310 @@ impl DaemonService {
         DaemonResponse::Ok(Box::new(result))
     }
 
+    fn try_claim_reconciliation(&self, op_id: ContentHash) -> ReconcileClaim {
+        let active_guard = self
+            .active_operations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active_guard.contains(&op_id) {
+            return ReconcileClaim::ActiveInDaemon;
+        }
+
+        let mut reconciling_guard = self
+            .reconciling_operations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !reconciling_guard.insert(op_id) {
+            return ReconcileClaim::AlreadyReconciling;
+        }
+
+        ReconcileClaim::Claimed(ReconcileOperationGuard {
+            reconciling: Arc::clone(&self.reconciling_operations),
+            op_id,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_claimed_row(
+        ctx: ReconcileTaskContext,
+        op_id: ContentHash,
+        op_hex: String,
+        session_name: String,
+        lease_id: String,
+        stored_req: StoredDaemonRequest,
+        intent: WorkIntent,
+        _claim_guard: ReconcileOperationGuard,
+    ) -> ReconcileOutcome {
+        let _permit = match ctx.reconcile_semaphore.acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: "reconciliation concurrency semaphore closed".into(),
+                };
+            }
+        };
+
+        let poll_res = match tokio::time::timeout(
+            ctx.reconcile_poll_timeout,
+            ctx.executor.poll_session(&session_name),
+        )
+        .await
+        {
+            Ok(Ok(status)) => status,
+            Ok(Err(err)) => {
+                return ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: format!("failed to poll remote session '{session_name}': {err}"),
+                };
+            }
+            Err(_) => {
+                return ReconcileOutcome::StillRunning {
+                    operation_id: op_hex,
+                    session_name,
+                    state: "POLL_TIMEOUT".into(),
+                };
+            }
+        };
+
+        match poll_res {
+            RemoteSessionStatus::Running { state } => ReconcileOutcome::StillRunning {
+                operation_id: op_hex,
+                session_name,
+                state,
+            },
+            RemoteSessionStatus::Failed { reason } => {
+                if let Err(err) = ctx.journal.reconcile_to_failed(op_id, &reason) {
+                    ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: format!("journal reconcile_to_failed error: {err}"),
+                    }
+                } else {
+                    ReconcileOutcome::Failed {
+                        operation_id: op_hex,
+                        session_name,
+                        reason,
+                    }
+                }
+            }
+            RemoteSessionStatus::Completed(executed) => {
+                let verified_attestation = executed
+                    .vm_attestation
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
+
+                let record = match JulesWorkerRecord::from_session(
+                    executed.session_name.clone(),
+                    &executed.plan,
+                    &executed.diff,
+                    &executed.tests,
+                    recorded_attestation,
+                    executed.completed_at,
+                    op_id,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("failed to build worker record: {err}"),
+                        };
+                    }
+                };
+
+                let signed_wer = match record
+                    .as_worker_execution_record(op_id, &executed.tests, ctx.worker_signer.as_ref())
+                    .await
+                {
+                    Ok(signed) => signed,
+                    Err(err) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("KMS signing failed during reconcile: {err}"),
+                        };
+                    }
+                };
+
+                let store = Arc::new(InMemoryEvidenceStore::new());
+                store.insert(
+                    signed_wer.record.record_hash,
+                    Evidence::WorkerExecution(signed_wer.record.clone()),
+                );
+
+                let gate = ContainmentGate {
+                    policy_digest: stored_req.policy_digest,
+                    policy: Box::new(JulesPolicy::new(stored_req.policy_digest)),
+                    evidence: store,
+                    journal: ctx.journal.clone(),
+                    keys: ctx.keys.clone(),
+                };
+
+                let permit = match gate.authorize_reconciliation(&intent, &lease_id) {
+                    GateDecision::Permit(p) => p,
+                    GateDecision::Reject(r) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("reconciliation lease authorization rejected: {r}"),
+                        };
+                    }
+                    GateDecision::Allow { .. } => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: "unexpected Allow during reconciliation lease recovery".into(),
+                        };
+                    }
+                };
+
+                match gate.verify_execution(&intent, &permit, Some(&signed_wer.record)) {
+                    GateDecision::Allow { .. } => {}
+                    GateDecision::Reject(r) => {
+                        let reason = format!("post-execution gate rejected: {r}");
+                        let _ = ctx.journal.reconcile_to_failed(op_id, &reason);
+                        return ReconcileOutcome::Failed {
+                            operation_id: op_hex,
+                            session_name,
+                            reason,
+                        };
+                    }
+                    GateDecision::Permit(_) => {
+                        let reason = "unexpected Permit during verify_execution".to_string();
+                        let _ = ctx.journal.reconcile_to_failed(op_id, &reason);
+                        return ReconcileOutcome::Failed {
+                            operation_id: op_hex,
+                            session_name,
+                            reason,
+                        };
+                    }
+                }
+
+                let verification_bundle = if let Some(ref verifier) = ctx.diff_verifier {
+                    match verifier
+                        .verify_diff(&VerificationRequest {
+                            operation_id: op_id,
+                            session_id: executed.session_name.clone(),
+                            repo: stored_req.repo.clone(),
+                            branch: stored_req.branch.clone(),
+                            diff: executed.diff.clone(),
+                        })
+                        .await
+                    {
+                        Ok(bundle) => Some(bundle),
+                        Err(err) => {
+                            let reason = format!("independent sandbox verifier failed: {err}");
+                            let _ = ctx.journal.reconcile_to_failed(op_id, &reason);
+                            return ReconcileOutcome::Failed {
+                                operation_id: op_hex,
+                                session_name,
+                                reason,
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let router = ReviewRouter::new(ctx.review_policy.clone());
+                let mut review_decision = router.decide(
+                    &record,
+                    verification_bundle.as_ref(),
+                    &ctx.keys,
+                    &executed.diff,
+                );
+                if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
+                    review_decision = ReviewDecision::ReviewRequired;
+                }
+
+                if review_decision == ReviewDecision::AutoReject {
+                    let reason = "review router rejected reconciled execution result".to_string();
+                    let _ = ctx.journal.reconcile_to_failed(op_id, &reason);
+                    return ReconcileOutcome::Failed {
+                        operation_id: op_hex,
+                        session_name,
+                        reason,
+                    };
+                }
+
+                let mut mmr = arkhe_jules_wormgraph::Mmr::new();
+                mmr.append(signed_wer.record.record_hash);
+
+                let record_value = match serde_json::to_value(&record) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("serialization error: {err}"),
+                        };
+                    }
+                };
+
+                let is_auto_accept = review_decision == ReviewDecision::AutoAccept;
+                let result = RunSessionResult {
+                    operation_id: Some(op_id),
+                    policy_digest: Some(stored_req.policy_digest),
+                    lifecycle_status: Some(if is_auto_accept {
+                        "completed".into()
+                    } else {
+                        "awaiting_review".into()
+                    }),
+                    review_decision: format!("{review_decision:?}"),
+                    record: record_value,
+                    wer: signed_wer.record,
+                    mmr_root: mmr.root(),
+                    kms_key_version: signed_wer.kms_key_version,
+                    trust_root_digest: ctx.trust_root_digest,
+                    promoted: is_auto_accept,
+                    approved_by: None,
+                    promotion_approval_hash: None,
+                };
+
+                let serialized = match serde_json::to_vec(&result) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("serialization error: {err}"),
+                        };
+                    }
+                };
+
+                match review_decision {
+                    ReviewDecision::ReviewRequired => {
+                        if let Err(err) =
+                            ctx.journal.reconcile_to_awaiting_review(op_id, serialized)
+                        {
+                            ReconcileOutcome::RequiresOperatorResolution {
+                                operation_id: op_hex,
+                                reason: format!(
+                                    "journal reconcile_to_awaiting_review error: {err}"
+                                ),
+                            }
+                        } else {
+                            ReconcileOutcome::AwaitingReview {
+                                operation_id: op_hex,
+                                session_name,
+                            }
+                        }
+                    }
+                    ReviewDecision::AutoAccept => {
+                        if let Err(err) = ctx.journal.reconcile_to_completed(op_id, serialized) {
+                            ReconcileOutcome::RequiresOperatorResolution {
+                                operation_id: op_hex,
+                                reason: format!("journal reconcile_to_completed error: {err}"),
+                            }
+                        } else {
+                            ReconcileOutcome::Completed {
+                                operation_id: op_hex,
+                                session_name,
+                            }
+                        }
+                    }
+                    ReviewDecision::AutoReject => unreachable!("handled above"),
+                }
+            }
+        }
+    }
+
     /// Reconciles `InFlight` and `ManualReconciliationRequired` entries in `SqliteJournal`.
     /// Fails closed when `session_name`, `lease_id`, or `request_payload` is missing, authorizes
     /// lease recovery via `ContainmentGate::authorize_reconciliation`, re-verifies execution,
@@ -1136,7 +1481,6 @@ impl DaemonService {
             };
         }
         let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
-        let _reconcile_guard = self.reconcile_lock.lock().await;
 
         let rows = match self.journal.list_reconcilable() {
             Ok(rows) => rows,
@@ -1148,57 +1492,99 @@ impl DaemonService {
             }
         };
 
-        let mut outcomes = Vec::with_capacity(rows.len());
+        let ctx = ReconcileTaskContext {
+            journal: Arc::clone(&self.journal),
+            keys: self.keys.clone(),
+            trust_root_digest: self.trust_root_digest,
+            worker_signer: Arc::clone(&self.worker_signer),
+            diff_verifier: self.diff_verifier.clone(),
+            executor: Arc::clone(&self.executor),
+            review_policy: self.review_policy.clone(),
+            reconcile_poll_timeout: self.reconcile_poll_timeout,
+            reconcile_semaphore: Arc::clone(&self.reconcile_semaphore),
+        };
 
-        for row in rows {
+        let mut indexed_outcomes: Vec<(usize, ReconcileOutcome)> = Vec::with_capacity(rows.len());
+        let mut join_set: JoinSet<(usize, ReconcileOutcome)> = JoinSet::new();
+        let mut spawned_meta: HashMap<tokio::task::Id, (usize, String)> = HashMap::new();
+
+        for (idx, row) in rows.into_iter().enumerate() {
             let op_id = row.operation_id;
             let op_hex = op_id.to_hex();
 
-            let is_active = self
-                .active_operations
-                .lock()
-                .map(|g| g.contains(&op_id))
-                .unwrap_or(false);
-            if is_active {
-                outcomes.push(ReconcileOutcome::StillRunning {
-                    operation_id: op_hex,
-                    session_name: row.session_name.unwrap_or_default(),
-                    state: "ACTIVE_IN_DAEMON".into(),
-                });
-                continue;
-            }
+            let claim_guard = match self.try_claim_reconciliation(op_id) {
+                ReconcileClaim::ActiveInDaemon => {
+                    indexed_outcomes.push((
+                        idx,
+                        ReconcileOutcome::StillRunning {
+                            operation_id: op_hex,
+                            session_name: row.session_name.unwrap_or_default(),
+                            state: "ACTIVE_IN_DAEMON".into(),
+                        },
+                    ));
+                    continue;
+                }
+                ReconcileClaim::AlreadyReconciling => {
+                    indexed_outcomes.push((
+                        idx,
+                        ReconcileOutcome::StillRunning {
+                            operation_id: op_hex,
+                            session_name: row.session_name.unwrap_or_default(),
+                            state: "RECONCILING_IN_DAEMON".into(),
+                        },
+                    ));
+                    continue;
+                }
+                ReconcileClaim::Claimed(guard) => guard,
+            };
 
             let Some(session_name) = row.session_name.clone() else {
-                outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                    operation_id: op_hex,
-                    reason: "no persisted session_name; operator resolution required".into(),
-                });
+                drop(claim_guard);
+                indexed_outcomes.push((
+                    idx,
+                    ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: "no persisted session_name; operator resolution required".into(),
+                    },
+                ));
                 continue;
             };
 
             let Some(lease_id) = row.lease_id.clone() else {
-                outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                    operation_id: op_hex,
-                    reason: "no persisted lease_id; operator resolution required".into(),
-                });
+                drop(claim_guard);
+                indexed_outcomes.push((
+                    idx,
+                    ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: "no persisted lease_id; operator resolution required".into(),
+                    },
+                ));
                 continue;
             };
 
             let Some(req_bytes) = row.request_payload.as_deref() else {
-                outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                    operation_id: op_hex,
-                    reason: "no persisted request_payload; operator resolution required".into(),
-                });
+                drop(claim_guard);
+                indexed_outcomes.push((
+                    idx,
+                    ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: "no persisted request_payload; operator resolution required".into(),
+                    },
+                ));
                 continue;
             };
 
             let stored_req: StoredDaemonRequest = match serde_json::from_slice(req_bytes) {
                 Ok(r) => r,
                 Err(err) => {
-                    outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                        operation_id: op_hex,
-                        reason: format!("corrupt persisted request_payload: {err}"),
-                    });
+                    drop(claim_guard);
+                    indexed_outcomes.push((
+                        idx,
+                        ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("corrupt persisted request_payload: {err}"),
+                        },
+                    ));
                     continue;
                 }
             };
@@ -1206,295 +1592,58 @@ impl DaemonService {
             let intent = stored_req.to_intent();
             if intent.operation_id() != op_id || intent.parameters_digest() != row.parameters_digest
             {
-                outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                    operation_id: op_hex,
-                    reason: "persisted request_payload digest mismatch".into(),
-                });
+                drop(claim_guard);
+                indexed_outcomes.push((
+                    idx,
+                    ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: "persisted request_payload digest mismatch".into(),
+                    },
+                ));
                 continue;
             }
 
-            let poll_res = match tokio::time::timeout(
-                self.reconcile_poll_timeout,
-                self.executor.poll_session(&session_name),
-            )
-            .await
-            {
-                Ok(Ok(status)) => status,
-                Ok(Err(err)) => {
-                    outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                        operation_id: op_hex,
-                        reason: format!("failed to poll remote session '{session_name}': {err}"),
-                    });
-                    continue;
-                }
-                Err(_) => {
-                    outcomes.push(ReconcileOutcome::StillRunning {
-                        operation_id: op_hex,
-                        session_name,
-                        state: "POLL_TIMEOUT".into(),
-                    });
-                    continue;
-                }
-            };
+            let task_ctx = ctx.clone();
+            let op_hex_for_meta = op_hex.clone();
+            let handle = join_set.spawn(async move {
+                let outcome = Self::reconcile_claimed_row(
+                    task_ctx,
+                    op_id,
+                    op_hex,
+                    session_name,
+                    lease_id,
+                    stored_req,
+                    intent,
+                    claim_guard,
+                )
+                .await;
+                (idx, outcome)
+            });
+            spawned_meta.insert(handle.id(), (idx, op_hex_for_meta));
+        }
 
-            match poll_res {
-                RemoteSessionStatus::Running { state } => {
-                    outcomes.push(ReconcileOutcome::StillRunning {
-                        operation_id: op_hex,
-                        session_name,
-                        state,
-                    });
-                }
-                RemoteSessionStatus::Failed { reason } => {
-                    if let Err(err) = self.journal.reconcile_to_failed(op_id, &reason) {
-                        outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                            operation_id: op_hex,
-                            reason: format!("journal reconcile_to_failed error: {err}"),
-                        });
-                    } else {
-                        outcomes.push(ReconcileOutcome::Failed {
-                            operation_id: op_hex,
-                            session_name,
-                            reason,
-                        });
-                    }
-                }
-                RemoteSessionStatus::Completed(executed) => {
-                    let verified_attestation = executed
-                        .vm_attestation
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
-
-                    let record = match JulesWorkerRecord::from_session(
-                        executed.session_name.clone(),
-                        &executed.plan,
-                        &executed.diff,
-                        &executed.tests,
-                        recorded_attestation,
-                        executed.completed_at,
-                        op_id,
-                    ) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok((idx, outcome)) => indexed_outcomes.push((idx, outcome)),
+                Err(join_err) => {
+                    if let Some((idx, op_hex)) = spawned_meta.remove(&join_err.id()) {
+                        indexed_outcomes.push((
+                            idx,
+                            ReconcileOutcome::RequiresOperatorResolution {
                                 operation_id: op_hex,
-                                reason: format!("failed to build worker record: {err}"),
-                            });
-                            continue;
-                        }
-                    };
-
-                    let signed_wer = match record
-                        .as_worker_execution_record(
-                            op_id,
-                            &executed.tests,
-                            self.worker_signer.as_ref(),
-                        )
-                        .await
-                    {
-                        Ok(signed) => signed,
-                        Err(err) => {
-                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                operation_id: op_hex,
-                                reason: format!("KMS signing failed during reconcile: {err}"),
-                            });
-                            continue;
-                        }
-                    };
-
-                    let store = Arc::new(InMemoryEvidenceStore::new());
-                    store.insert(
-                        signed_wer.record.record_hash,
-                        Evidence::WorkerExecution(signed_wer.record.clone()),
-                    );
-
-                    let gate = ContainmentGate {
-                        policy_digest: stored_req.policy_digest,
-                        policy: Box::new(JulesPolicy::new(stored_req.policy_digest)),
-                        evidence: store,
-                        journal: self.journal.clone(),
-                        keys: self.keys.clone(),
-                    };
-
-                    let permit = match gate.authorize_reconciliation(&intent, &lease_id) {
-                        GateDecision::Permit(p) => p,
-                        GateDecision::Reject(r) => {
-                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                operation_id: op_hex,
-                                reason: format!("reconciliation lease authorization rejected: {r}"),
-                            });
-                            continue;
-                        }
-                        GateDecision::Allow { .. } => {
-                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                operation_id: op_hex,
-                                reason: "unexpected Allow during reconciliation lease recovery"
-                                    .into(),
-                            });
-                            continue;
-                        }
-                    };
-
-                    match gate.verify_execution(&intent, &permit, Some(&signed_wer.record)) {
-                        GateDecision::Allow { .. } => {}
-                        GateDecision::Reject(r) => {
-                            let reason = format!("post-execution gate rejected: {r}");
-                            let _ = self.journal.reconcile_to_failed(op_id, &reason);
-                            outcomes.push(ReconcileOutcome::Failed {
-                                operation_id: op_hex,
-                                session_name,
-                                reason,
-                            });
-                            continue;
-                        }
-                        GateDecision::Permit(_) => {
-                            let reason = "unexpected Permit during verify_execution".to_string();
-                            let _ = self.journal.reconcile_to_failed(op_id, &reason);
-                            outcomes.push(ReconcileOutcome::Failed {
-                                operation_id: op_hex,
-                                session_name,
-                                reason,
-                            });
-                            continue;
-                        }
-                    }
-
-                    let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
-                        match verifier
-                            .verify_diff(&VerificationRequest {
-                                operation_id: op_id,
-                                session_id: executed.session_name.clone(),
-                                repo: stored_req.repo.clone(),
-                                branch: stored_req.branch.clone(),
-                                diff: executed.diff.clone(),
-                            })
-                            .await
-                        {
-                            Ok(bundle) => Some(bundle),
-                            Err(err) => {
-                                let reason = format!("independent sandbox verifier failed: {err}");
-                                let _ = self.journal.reconcile_to_failed(op_id, &reason);
-                                outcomes.push(ReconcileOutcome::Failed {
-                                    operation_id: op_hex,
-                                    session_name,
-                                    reason,
-                                });
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                    let router = ReviewRouter::new(self.review_policy.clone());
-                    let mut review_decision = router.decide(
-                        &record,
-                        verification_bundle.as_ref(),
-                        &self.keys,
-                        &executed.diff,
-                    );
-                    if verified_attestation.is_none()
-                        && review_decision == ReviewDecision::AutoAccept
-                    {
-                        review_decision = ReviewDecision::ReviewRequired;
-                    }
-
-                    if review_decision == ReviewDecision::AutoReject {
-                        let reason =
-                            "review router rejected reconciled execution result".to_string();
-                        let _ = self.journal.reconcile_to_failed(op_id, &reason);
-                        outcomes.push(ReconcileOutcome::Failed {
-                            operation_id: op_hex,
-                            session_name,
-                            reason,
-                        });
-                        continue;
-                    }
-
-                    let mut mmr = arkhe_jules_wormgraph::Mmr::new();
-                    mmr.append(signed_wer.record.record_hash);
-
-                    let record_value = match serde_json::to_value(&record) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                operation_id: op_hex,
-                                reason: format!("serialization error: {err}"),
-                            });
-                            continue;
-                        }
-                    };
-
-                    let is_auto_accept = review_decision == ReviewDecision::AutoAccept;
-                    let result = RunSessionResult {
-                        operation_id: Some(op_id),
-                        policy_digest: Some(stored_req.policy_digest),
-                        lifecycle_status: Some(if is_auto_accept {
-                            "completed".into()
-                        } else {
-                            "awaiting_review".into()
-                        }),
-                        review_decision: format!("{review_decision:?}"),
-                        record: record_value,
-                        wer: signed_wer.record,
-                        mmr_root: mmr.root(),
-                        kms_key_version: signed_wer.kms_key_version,
-                        trust_root_digest: self.trust_root_digest,
-                        promoted: is_auto_accept,
-                        approved_by: None,
-                        promotion_approval_hash: None,
-                    };
-
-                    let serialized = match serde_json::to_vec(&result) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                operation_id: op_hex,
-                                reason: format!("serialization error: {err}"),
-                            });
-                            continue;
-                        }
-                    };
-
-                    match review_decision {
-                        ReviewDecision::ReviewRequired => {
-                            if let Err(err) =
-                                self.journal.reconcile_to_awaiting_review(op_id, serialized)
-                            {
-                                outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                    operation_id: op_hex,
-                                    reason: format!(
-                                        "journal reconcile_to_awaiting_review error: {err}"
-                                    ),
-                                });
-                            } else {
-                                outcomes.push(ReconcileOutcome::AwaitingReview {
-                                    operation_id: op_hex,
-                                    session_name,
-                                });
-                            }
-                        }
-                        ReviewDecision::AutoAccept => {
-                            if let Err(err) = self.journal.reconcile_to_completed(op_id, serialized)
-                            {
-                                outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
-                                    operation_id: op_hex,
-                                    reason: format!("journal reconcile_to_completed error: {err}"),
-                                });
-                            } else {
-                                outcomes.push(ReconcileOutcome::Completed {
-                                    operation_id: op_hex,
-                                    session_name,
-                                });
-                            }
-                        }
-                        ReviewDecision::AutoReject => unreachable!("handled above"),
+                                reason: format!("reconciliation task failed: {join_err}"),
+                            },
+                        ));
                     }
                 }
             }
         }
+
+        indexed_outcomes.sort_by_key(|(idx, _)| *idx);
+        let outcomes = indexed_outcomes
+            .into_iter()
+            .map(|(_, outcome)| outcome)
+            .collect();
 
         DaemonResponse::Reconciled { outcomes }
     }

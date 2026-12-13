@@ -148,10 +148,11 @@ impl JulesClient {
         Err(JulesError::Timeout(max_polls))
     }
 
-    pub async fn extract_diff(
-        &self,
+    /// Extrai o diff unificado a partir de `session.outputs` ou de uma lista de atividades já obtida,
+    /// sem realizar novas requisições HTTP.
+    pub fn extract_diff_from_session_and_activities(
         session: &Session,
-        session_name: &str,
+        activities: &[Activity],
     ) -> Result<(String, &'static str), JulesError> {
         if let Some(outs) = &session.outputs {
             for o in outs {
@@ -164,8 +165,7 @@ impl JulesClient {
             }
         }
 
-        let activities = self.get_activities(session_name).await?;
-        for act in &activities {
+        for act in activities {
             if let Some(arts) = &act.artifacts {
                 for art in arts {
                     if let Artifact::ChangeSet { change_set } = art {
@@ -178,6 +178,19 @@ impl JulesClient {
             }
         }
         Err(JulesError::NoDiff)
+    }
+
+    pub async fn extract_diff(
+        &self,
+        session: &Session,
+        session_name: &str,
+    ) -> Result<(String, &'static str), JulesError> {
+        if let Ok(found) = Self::extract_diff_from_session_and_activities(session, &[]) {
+            return Ok(found);
+        }
+
+        let activities = self.get_activities(session_name).await?;
+        Self::extract_diff_from_session_and_activities(session, &activities)
     }
 
     pub async fn get_activities(&self, session_name: &str) -> Result<Vec<Activity>, JulesError> {
@@ -699,5 +712,66 @@ mod tests {
             JulesClient::extract_vm_attestation(&unattested_session),
             None
         );
+    }
+
+    #[test]
+    fn extract_diff_from_session_and_activities_prefers_outputs_and_falls_back_to_activities() {
+        let session_with_output: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/1",
+            "state": "COMPLETED",
+            "outputs": [
+                {
+                    "changeSet": {
+                        "gitPatch": {
+                            "unidiffPatch": "diff --git a/out.rs b/out.rs\n+fn out() {}\n"
+                        }
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let activities_with_patch: Vec<Activity> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "sessions/1/activities/1",
+                "artifacts": [
+                    {
+                        "changeSet": {
+                            "gitPatch": {
+                                "unidiffPatch": "diff --git a/act.rs b/act.rs\n+fn act() {}\n"
+                            }
+                        }
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+
+        let (diff, source) = JulesClient::extract_diff_from_session_and_activities(
+            &session_with_output,
+            &activities_with_patch,
+        )
+        .unwrap();
+        assert_eq!(source, "session.outputs");
+        assert!(diff.contains("fn out()"));
+
+        let session_without_output: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/2",
+            "state": "COMPLETED"
+        }))
+        .unwrap();
+        let (fallback_diff, fallback_source) =
+            JulesClient::extract_diff_from_session_and_activities(
+                &session_without_output,
+                &activities_with_patch,
+            )
+            .unwrap();
+        assert_eq!(fallback_source, "activities.artifacts");
+        assert!(fallback_diff.contains("fn act()"));
+
+        assert!(matches!(
+            JulesClient::extract_diff_from_session_and_activities(&session_without_output, &[]),
+            Err(JulesError::NoDiff)
+        ));
     }
 }
