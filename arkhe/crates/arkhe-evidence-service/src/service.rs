@@ -13,8 +13,9 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 use arkhe_evidence_client::{
-    extract_spiffe_ids_from_cert_der, Blake3Mmr, EvidentialError, EvidentialReceipt,
-    EvidentialRecord, RpcRequest, RpcResponse, SignedCheckpoint, SpiffeIdentity, GENESIS_HASH,
+    extract_spiffe_id_from_cert_der, record_leaf_digest, Blake3Mmr, EvidentialError,
+    EvidentialReceipt, EvidentialRecord, RpcRequest, RpcResponse, SignedCheckpoint,
+    SpiffeClientCertVerifier, SpiffeIdentity, GENESIS_HASH, PROFILE_ID,
 };
 
 use crate::enclave::{EnclaveSigner, MonotonicEnclaveClock};
@@ -148,7 +149,10 @@ impl TeeEvidentialService {
                 state.records.push(record.clone());
                 state.latest_checkpoint = Some(cosigned_checkpoint.clone());
 
+                let leaf_digest_hex = hex::encode(record_leaf_digest(&record.mmr_leaf_bytes()));
                 RpcResponse::Receipt(EvidentialReceipt {
+                    mmr_profile: PROFILE_ID.to_string(),
+                    leaf_digest_hex,
                     record,
                     tree_size,
                     mmr_root_hex: hex::encode(mmr_root),
@@ -296,10 +300,14 @@ pub fn spawn_mtls_service_with_metrics(
 
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let client_verifier =
+    let base_client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
             .build()
             .map_err(|e| EvidentialError::Crypto(format!("client verifier error: {e}")))?;
+    let client_verifier = Arc::new(SpiffeClientCertVerifier::new(
+        base_client_verifier,
+        mtls.allowed_client_spiffe_ids.clone(),
+    ));
 
     let server_cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -369,10 +377,8 @@ pub fn spawn_mtls_service_with_metrics(
                         let peer_authorized = conn
                             .peer_certificates()
                             .and_then(|certs| certs.first())
-                            .map(|leaf| {
-                                let ids = extract_spiffe_ids_from_cert_der(leaf.as_ref());
-                                ids.iter().any(|id| allowed_ids.iter().any(|a| a == id))
-                            })
+                            .and_then(|leaf| extract_spiffe_id_from_cert_der(leaf.as_ref()).ok())
+                            .map(|id| allowed_ids.iter().any(|a| a == id.as_str()))
                             .unwrap_or(false);
                         if !peer_authorized {
                             metrics::counter!(
@@ -441,7 +447,7 @@ pub fn spawn_mtls_service_with_metrics(
 mod tests {
     use super::*;
     use crate::enclave::SealedEnclaveSigner;
-    use crate::witness::{InMemoryWitness, WitnessQuorumAnchor};
+    use crate::witness::{InMemoryWitness, RemoteWitness, WitnessQuorumAnchor};
     use arkhe_evidence_client::{PinnedEnclaveTrust, SpiffeIdentity, TeePlatform};
     use ed25519_dalek::SigningKey as Ed25519SigningKey;
     use std::io::Read;
@@ -519,5 +525,153 @@ mod tests {
         assert!(body.contains("arkhe_evidence_request_duration_seconds_bucket"));
         assert!(body.contains("http_requests_total"));
         assert!(body.contains("http_request_duration_seconds_bucket"));
+    }
+
+    fn issue_spiffe_cert(
+        ca_cert: &rcgen::Certificate,
+        ca_key: &rcgen::KeyPair,
+        dns: &str,
+        spiffe_uri: &str,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut params = rcgen::CertificateParams::new(vec![dns.to_string()]).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::URI(spiffe_uri.try_into().unwrap()));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, ca_cert, ca_key).unwrap();
+        (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+    }
+
+    #[test]
+    fn mtls_spiffe_verified_receipt_concurrency_and_rogue_rejection() {
+        use arkhe_evidence_client::{
+            EvidentialLogClient, MtlsClientConfig, MtlsEvidentialLogClient, TrustedWitness,
+        };
+
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem().into_bytes();
+
+        let server_id = "spiffe://arkhe.test/ns/tee/sa/evidence";
+        let client_id = "spiffe://arkhe.test/ns/runtime/sa/client";
+        let rogue_id = "spiffe://arkhe.test/ns/untrusted/sa/rogue";
+
+        let (server_cert_pem, server_key_pem) =
+            issue_spiffe_cert(&ca_cert, &ca_key, "localhost", server_id);
+        let (client_cert_pem, client_key_pem) =
+            issue_spiffe_cert(&ca_cert, &ca_key, "localhost", client_id);
+        let (rogue_cert_pem, rogue_key_pem) =
+            issue_spiffe_cert(&ca_cert, &ca_key, "localhost", rogue_id);
+
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("evidence_e2e.wal");
+        let root_sk = Ed25519SigningKey::from_bytes(&[9u8; 32]);
+        let measurement = "bb".repeat(32);
+        let signer = Arc::new(
+            SealedEnclaveSigner::provision(
+                TeePlatform::AwsNitroEnclave,
+                measurement.clone(),
+                &root_sk,
+            )
+            .unwrap(),
+        );
+        let w1 = Arc::new(InMemoryWitness::new("w1", [0x11u8; 32]));
+        let w2 = Arc::new(InMemoryWitness::new("w2", [0x22u8; 32]));
+        let trust = PinnedEnclaveTrust {
+            expected_platform: TeePlatform::AwsNitroEnclave,
+            expected_measurement_hex: measurement,
+            attestation_root_public_key_hex: hex::encode(root_sk.verifying_key().to_bytes()),
+            pinned_public_key_hex: signer.public_key_hex(),
+            trusted_witnesses: vec![
+                TrustedWitness {
+                    witness_id: "w1".to_string(),
+                    public_key_hex: w1.public_key_hex(),
+                },
+                TrustedWitness {
+                    witness_id: "w2".to_string(),
+                    public_key_hex: w2.public_key_hex(),
+                },
+            ],
+            witness_quorum_threshold: 2,
+        };
+        let quorum = Arc::new(WitnessQuorumAnchor::new(vec![w1, w2], 2, trust.clone()).unwrap());
+        let svc = Arc::new(TeeEvidentialService::open(wal_path, signer, quorum).unwrap());
+
+        let mtls = MtlsServerConfig {
+            server_cert_pem,
+            server_key_pem,
+            client_ca_bundle_pem: ca_pem.clone(),
+            allowed_client_spiffe_ids: vec![SpiffeIdentity::parse(client_id).unwrap()],
+            io_timeout: Duration::from_secs(5),
+        };
+        let handle =
+            spawn_mtls_service_with_metrics(svc, "127.0.0.1:0", "127.0.0.1:0", mtls).unwrap();
+
+        let client = Arc::new(
+            MtlsEvidentialLogClient::new(MtlsClientConfig {
+                endpoint: handle.endpoint(),
+                server_name: "localhost".to_string(),
+                workload_spiffe_id: SpiffeIdentity::parse(client_id).unwrap(),
+                expected_server_spiffe_id: SpiffeIdentity::parse(server_id).unwrap(),
+                client_cert_pem,
+                client_key_pem,
+                ca_bundle_pem: ca_pem.clone(),
+                pinned_trust: trust.clone(),
+                connect_timeout: Duration::from_secs(5),
+                rpc_timeout: Duration::from_secs(5),
+            })
+            .unwrap()
+            .with_consistency_proof_verification(true),
+        );
+
+        let r1 = client.append(b"payload-1".to_vec()).unwrap();
+        assert_eq!(r1.mmr_profile, PROFILE_ID);
+        assert_eq!(r1.leaf_digest_hex.len(), 64);
+        assert_eq!(r1.tree_size, 1);
+
+        let r2 = client.append(b"payload-2".to_vec()).unwrap();
+        assert_eq!(r2.tree_size, 2);
+        assert_eq!(client.anchor_snapshot().tree_size, 2);
+
+        // Anexações concorrentes devem suceder sem falsos rollbacks.
+        let mut threads = Vec::new();
+        for i in 0..8usize {
+            let c = Arc::clone(&client);
+            threads.push(std::thread::spawn(move || {
+                c.append(format!("concurrent-{i}").into_bytes()).unwrap()
+            }));
+        }
+        for t in threads {
+            let rec = t.join().unwrap();
+            assert_eq!(rec.mmr_profile, PROFILE_ID);
+        }
+        assert_eq!(client.anchor_snapshot().tree_size, 10);
+
+        // Cliente com SPIFFE ID não autorizado deve falhar no handshake TLS antes de RPC.
+        let rogue_client = MtlsEvidentialLogClient::new(MtlsClientConfig {
+            endpoint: handle.endpoint(),
+            server_name: "localhost".to_string(),
+            workload_spiffe_id: SpiffeIdentity::parse(rogue_id).unwrap(),
+            expected_server_spiffe_id: SpiffeIdentity::parse(server_id).unwrap(),
+            client_cert_pem: rogue_cert_pem,
+            client_key_pem: rogue_key_pem,
+            ca_bundle_pem: ca_pem,
+            pinned_trust: trust,
+            connect_timeout: Duration::from_secs(5),
+            rpc_timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let err = rogue_client
+            .append(b"rogue-write".to_vec())
+            .expect_err("rogue SPIFFE client must be rejected during TLS handshake");
+        assert!(
+            matches!(
+                err,
+                EvidentialError::Unavailable(_) | EvidentialError::SpiffeIdentityMismatch(_)
+            ),
+            "expected TLS handshake rejection, got: {err:?}"
+        );
     }
 }
