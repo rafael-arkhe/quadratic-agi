@@ -64,13 +64,17 @@ pub enum ReconcileOutcome {
     },
 }
 
-/// Health status reported by `arkhe-jules-daemon` over IPC.
+/// Structured daemon readiness and journal status returned for `DaemonRequest::Health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
+    pub ready: bool,
+    pub shutting_down: bool,
     pub state: String,
-    pub trust_root_digest: ContentHash,
     pub journal_mode: String,
+    pub trust_root_digest: ContentHash,
+    pub active_requests: usize,
     pub in_flight_count: usize,
+    pub pending_reconciliation_count: usize,
     pub manual_reconciliation_required_count: usize,
     pub manual_reconciliation_operations: Vec<String>,
 }

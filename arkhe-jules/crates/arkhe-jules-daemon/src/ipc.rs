@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 
 /// Default graceful shutdown drain timeout for active IPC tasks and background reconciliation.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,35 +57,6 @@ impl Default for ServerConfig {
             max_frame_bytes: MAX_IPC_FRAME_BYTES,
             run_startup_reconciliation: true,
             reconciliation_interval: None,
-        }
-    }
-}
-
-/// RAII guard that removes the bound Unix domain socket file when the server exits.
-struct SocketCleanupGuard {
-    path: Option<PathBuf>,
-}
-
-impl SocketCleanupGuard {
-    fn new(path: Option<PathBuf>) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for SocketCleanupGuard {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.path {
-            if path.exists() {
-                if let Err(err) = std::fs::remove_file(path) {
-                    tracing::warn!(
-                        socket = %path.display(),
-                        error = %err,
-                        "failed to unlink Unix socket on shutdown"
-                    );
-                } else {
-                    tracing::info!(socket = %path.display(), "unlinked Unix socket");
-                }
-            }
         }
     }
 }
@@ -183,6 +155,45 @@ pub fn bind_restricted_unix_listener(socket_path: &Path) -> Result<UnixListener,
     Ok(listener)
 }
 
+/// RAII cleanup guard that removes the daemon's Unix domain socket on drop
+/// only when the path still points to the same inode bound by this daemon.
+pub struct SocketCleanupGuard {
+    path: PathBuf,
+    owned_inode: Option<(u64, u64)>,
+}
+
+impl SocketCleanupGuard {
+    pub fn capture(path: PathBuf) -> Self {
+        let owned_inode = std::fs::metadata(&path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        Self { path, owned_inode }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        let Some((dev, ino)) = self.owned_inode else {
+            return;
+        };
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            if meta.dev() == dev && meta.ino() == ino {
+                if let Err(err) = std::fs::remove_file(&self.path) {
+                    tracing::warn!(
+                        socket = %self.path.display(),
+                        error = %err,
+                        "failed to remove Unix socket during shutdown cleanup"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Handles a single Unix socket client connection with `SO_PEERCRED` peer authentication
 /// and strict request/response size limits.
 pub async fn serve_connection(
@@ -239,32 +250,47 @@ pub async fn serve_connection(
     Ok(())
 }
 
-/// Waits for either `SIGINT` (Ctrl-C) or `SIGTERM`.
+/// Resolves when the process receives `SIGTERM` or `SIGINT`.
 pub async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    use tokio::signal::unix::{signal, SignalKind};
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sigterm) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sigterm.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to install SIGTERM handler");
+            None
+        }
+    };
+    let mut sigint = match signal(SignalKind::interrupt()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to install SIGINT handler");
+            None
         }
     };
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {
+    match (sigterm.as_mut(), sigint.as_mut()) {
+        (Some(term), Some(int)) => {
+            tokio::select! {
+                _ = term.recv() => {
+                    tracing::info!("received SIGTERM, initiating graceful shutdown");
+                }
+                _ = int.recv() => {
+                    tracing::info!("received SIGINT, initiating graceful shutdown");
+                }
+            }
+        }
+        (Some(term), None) => {
+            term.recv().await;
+            tracing::info!("received SIGTERM, initiating graceful shutdown");
+        }
+        (None, Some(int)) => {
+            int.recv().await;
             tracing::info!("received SIGINT, initiating graceful shutdown");
         }
-        _ = terminate => {
-            tracing::info!("received SIGTERM, initiating graceful shutdown");
+        (None, None) => {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("received Ctrl-C, initiating graceful shutdown");
         }
     }
 }
@@ -374,7 +400,7 @@ async fn drain_server_tasks(
 
 /// Runs the Unix socket server until `shutdown` resolves, then stops accepting new connections,
 /// cancels any background reconciliation loop, drains active IPC tasks within `config.shutdown_timeout`,
-/// and removes the Unix socket file.
+/// and removes the owned Unix socket file on exit.
 pub async fn run_unix_server_with_shutdown<F>(
     listener: UnixListener,
     service: Arc<DaemonService>,
@@ -391,7 +417,7 @@ where
             .ok()
             .and_then(|addr| addr.as_pathname().map(Path::to_path_buf))
     });
-    let _socket_guard = SocketCleanupGuard::new(socket_path);
+    let _socket_guard = socket_path.map(SocketCleanupGuard::capture);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let reconcile_handle = if config.run_startup_reconciliation {
@@ -412,6 +438,7 @@ where
             biased;
             _ = &mut shutdown => {
                 tracing::info!("shutdown signal received; stopping new IPC accepts");
+                service.begin_shutdown();
                 break None;
             }
             Some(res) = active_tasks.join_next(), if !active_tasks.is_empty() => {
@@ -433,6 +460,7 @@ where
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "IPC accept error");
+                        service.begin_shutdown();
                         break Some(err);
                     }
                 }

@@ -1,19 +1,17 @@
 use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
-    bind_restricted_unix_listener, run_unix_server_with_shutdown, shutdown_signal, DaemonService,
-    HttpKmsSigner, JulesSessionExecutor, PeerAuthPolicy, ServerConfig, DEFAULT_SHUTDOWN_TIMEOUT,
+    bind_restricted_unix_listener, run_unix_server_with_shutdown, shutdown_signal, DaemonJournal,
+    DaemonService, HttpKmsSigner, JournalBackend, JulesSessionExecutor, PeerAuthPolicy,
+    ServerConfig, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
-use arkhe_jules_journal::SqliteJournal;
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use ed25519_dalek::VerifyingKey;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
-const DEFAULT_SQLITE_JOURNAL_PATH: &str = "/var/lib/arkhe-jules/journal.db";
 
 #[derive(Parser)]
 #[command(
@@ -25,7 +23,10 @@ struct DaemonCli {
     /// Caminho do socket Unix restrito para comunicação com o CLI.
     #[arg(long)]
     socket: Option<PathBuf>,
-    /// Caminho do banco SQLite durável de journal de operações.
+    /// Backend de persistência do journal durável (`sqlite` padrão, `file` para compatibilidade legada).
+    #[arg(long, value_enum)]
+    journal_backend: Option<JournalBackend>,
+    /// Caminho do arquivo de journal durável de operações.
     #[arg(long)]
     journal_path: Option<PathBuf>,
     /// Caminho para o manifesto de trust root assinado e versionado.
@@ -71,6 +72,33 @@ fn require_path_or_env(arg: Option<PathBuf>, env_var: &str) -> Result<PathBuf> {
         .with_context(|| format!("caminho obrigatório ausente (defina via flag ou {env_var})"))
 }
 
+fn resolve_journal_backend(cli_backend: Option<JournalBackend>) -> Result<JournalBackend> {
+    if let Some(backend) = cli_backend {
+        return Ok(backend);
+    }
+    match std::env::var("ARKHE_JULES_JOURNAL_BACKEND") {
+        Ok(raw) => JournalBackend::from_str(&raw, true).map_err(|_| {
+            anyhow::anyhow!(
+                "valor inválido para ARKHE_JULES_JOURNAL_BACKEND: '{raw}' (use 'sqlite' ou 'file')"
+            )
+        }),
+        Err(_) => Ok(JournalBackend::Sqlite),
+    }
+}
+
+fn resolve_shutdown_timeout(cli_secs: Option<u64>) -> Result<Duration> {
+    let secs = match cli_secs {
+        Some(v) => v,
+        None => match std::env::var("ARKHE_JULES_SHUTDOWN_TIMEOUT_SECS") {
+            Ok(raw) => raw.parse::<u64>().with_context(|| {
+                format!("valor inválido para ARKHE_JULES_SHUTDOWN_TIMEOUT_SECS: '{raw}'")
+            })?,
+            Err(_) => DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        },
+    };
+    Ok(Duration::from_secs(secs))
+}
+
 fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
     let bytes = hex::decode(hex_str).context("root_pubkey_hex inválido")?;
     let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
@@ -90,6 +118,7 @@ async fn main() -> Result<()> {
         .socket
         .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
+    let journal_backend = resolve_journal_backend(cli.journal_backend)?;
     let journal_path = cli
         .journal_path
         .or_else(|| {
@@ -97,17 +126,8 @@ async fn main() -> Result<()> {
                 .ok()
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SQLITE_JOURNAL_PATH));
-    let shutdown_timeout = cli
-        .shutdown_timeout_secs
-        .or_else(|| {
-            std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT);
-
+        .unwrap_or_else(|| journal_backend.default_journal_path());
+    let shutdown_timeout = resolve_shutdown_timeout(cli.shutdown_timeout_secs)?;
     let trust_root_manifest_path =
         require_path_or_env(cli.trust_root_manifest, "ARKHE_TRUST_ROOT_MANIFEST")?;
     let root_pubkey_hex = require_arg_or_env(cli.root_pubkey_hex, "ARKHE_TRUST_ROOT_PUBKEY")?;
@@ -130,7 +150,14 @@ async fn main() -> Result<()> {
 
     let api_key = std::env::var("JULES_API_KEY")
         .context("variável de ambiente JULES_API_KEY obrigatória no daemon")?;
-    let journal = Arc::new(SqliteJournal::open(&journal_path)?);
+    let journal = Arc::new(
+        DaemonJournal::open_with_backend(&journal_path, journal_backend).with_context(|| {
+            format!(
+                "falha ao abrir journal ({journal_backend:?}) em {}",
+                journal_path.display()
+            )
+        })?,
+    );
     let kms_signer = Arc::new(HttpKmsSigner::new(
         kms_endpoint,
         kms_key_version,
@@ -167,7 +194,8 @@ async fn main() -> Result<()> {
     let listener = bind_restricted_unix_listener(&socket)?;
     tracing::info!(
         socket = %socket.display(),
-        journal = %journal_path.display(),
+        journal_path = %journal_path.display(),
+        journal_mode = %service.journal_mode(),
         trust_root_digest = %service.trust_root_digest(),
         shutdown_timeout_secs = shutdown_timeout.as_secs(),
         "arkhe-jules-daemon pronto para receber conexões IPC autenticadas"
@@ -180,4 +208,42 @@ async fn main() -> Result<()> {
     };
     run_unix_server_with_shutdown(listener, service, auth, config, shutdown_signal()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_defaults_to_sqlite_journal_db_and_30s_shutdown_timeout() {
+        let cli = DaemonCli::try_parse_from(["arkhe-jules-daemon"]).unwrap();
+        assert_eq!(cli.journal_backend, None);
+        assert_eq!(cli.journal_path, None);
+        assert_eq!(cli.shutdown_timeout_secs, None);
+        assert_eq!(
+            JournalBackend::Sqlite.default_journal_path(),
+            PathBuf::from("/var/lib/arkhe-jules/journal.db")
+        );
+        assert_eq!(
+            JournalBackend::File.default_journal_path(),
+            PathBuf::from("/var/lib/arkhe-jules/journal.json")
+        );
+    }
+
+    #[test]
+    fn cli_accepts_explicit_journal_backend_and_shutdown_timeout() {
+        let cli = DaemonCli::try_parse_from([
+            "arkhe-jules-daemon",
+            "--journal-backend",
+            "file",
+            "--journal-path",
+            "/tmp/custom.json",
+            "--shutdown-timeout-secs",
+            "15",
+        ])
+        .unwrap();
+        assert_eq!(cli.journal_backend, Some(JournalBackend::File));
+        assert_eq!(cli.journal_path, Some(PathBuf::from("/tmp/custom.json")));
+        assert_eq!(cli.shutdown_timeout_secs, Some(15));
+    }
 }
