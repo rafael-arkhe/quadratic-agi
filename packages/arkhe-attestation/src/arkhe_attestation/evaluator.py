@@ -226,10 +226,12 @@ def evaluate(
     )
 
     if hybrid_mode:
-        if not trusted_ed25519_keys:
-            return GateDecision(False, "chaves confiáveis Ed25519 ausentes")
-        if not trusted_mldsa65_keys:
-            return GateDecision(False, "chaves confiáveis ML-DSA-65 ausentes")
+        ed_keys_bytes, ed_err = _validate_trusted_keys(trusted_ed25519_keys)
+        if ed_keys_bytes is None:
+            return GateDecision(False, f"chaves confiáveis Ed25519: {ed_err}")
+        pq_keys_bytes, pq_err = _validate_trusted_keys(trusted_mldsa65_keys)
+        if pq_keys_bytes is None:
+            return GateDecision(False, f"chaves confiáveis ML-DSA-65: {pq_err}")
 
         ed_pk = (
             ed25519_public_key
@@ -252,20 +254,33 @@ def evaluate(
             else att.mldsa65_signature
         )
 
-        if not isinstance(ed_pk, bytes) or not ed_pk:
+        if not isinstance(ed_pk, (bytes, bytearray)) or not ed_pk:
             return GateDecision(False, "chave pública Ed25519 ausente")
-        if not isinstance(ed_sig, bytes) or not ed_sig:
+        if not isinstance(ed_sig, (bytes, bytearray)) or not ed_sig:
             return GateDecision(False, "assinatura Ed25519 ausente")
-        if not isinstance(pq_pk, bytes) or not pq_pk:
+        if not isinstance(pq_pk, (bytes, bytearray)) or not pq_pk:
             return GateDecision(False, "chave pública ML-DSA-65 ausente")
-        if not isinstance(pq_sig, bytes) or not pq_sig:
+        if not isinstance(pq_sig, (bytes, bytearray)) or not pq_sig:
             return GateDecision(False, "assinatura ML-DSA-65 ausente")
 
-        if not att.verify_ed25519(ed_pk, ed_sig, trusted_ed25519_keys):
+        try:
+            ed_ok = att.verify_ed25519(bytes(ed_pk), bytes(ed_sig), ed_keys_bytes)
+        except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            return GateDecision(
+                False, f"erro na verificação de assinatura Ed25519: {exc}"
+            )
+        if not ed_ok:
             return GateDecision(
                 False, "assinatura Ed25519 inválida ou chave não confiável"
             )
-        if not att.verify_mldsa65(pq_pk, pq_sig, trusted_mldsa65_keys):
+
+        try:
+            pq_ok = att.verify_mldsa65(bytes(pq_pk), bytes(pq_sig), pq_keys_bytes)
+        except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            return GateDecision(
+                False, f"erro na verificação de assinatura ML-DSA-65: {exc}"
+            )
+        if not pq_ok:
             return GateDecision(
                 False, "assinatura ML-DSA-65 inválida ou chave não confiável"
             )

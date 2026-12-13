@@ -1077,7 +1077,7 @@ def _sync_or_check_vector_index(*, check_only: bool) -> int:
     if check_only:
         if not index_path.exists():
             print(
-                f"ERRO: índice de vetores ausente: {index_path.relative_to(REPO_ROOT)}",
+                f"ERRO: índice federado ausente: {index_path.relative_to(REPO_ROOT)}",
                 file=sys.stderr,
             )
             return 1
@@ -1085,7 +1085,8 @@ def _sync_or_check_vector_index(*, check_only: bool) -> int:
         if actual_index != expected_index:
             print(
                 f"ERRO: divergência detectada em {index_path.relative_to(REPO_ROOT)}. "
-                "Execute `python3 scripts/generate_vector_index.py --write`.",
+                "Execute `python3 scripts/generate_vectors.py --write` ou "
+                "`python3 scripts/generate_vector_index.py --write`.",
                 file=sys.stderr,
             )
             return 1

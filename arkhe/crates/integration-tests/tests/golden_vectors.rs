@@ -1,3 +1,19 @@
+//! Golden vector conformance harness (`golden-vectors-v2`) backed by canonical
+//! `arkhe-core`, `arkhe-wormgraph`, `arkhe-mmr` (Native + WASM boundary), and `fips204`.
+//!
+//! Verifies all 39 normative vectors across all 10 categories in
+//! `tests/golden_vectors.json`:
+//! 1. BLAKE3
+//! 2. GGUF Canonicalization (AKG-CBOR-v1)
+//! 3. WormGraph MMR Empty (AKG-MMR-v2)
+//! 4. WormGraph MMR Inclusion (AKG-MMR-v2)
+//! 5. WormGraph MMR Consistency (AKG-MMR-v2)
+//! 6. WormGraph MMR Negative (fail-closed)
+//! 7. C2PA Manifest Parsing
+//! 8. AFiR Receipt ML-DSA-65 (FIPS 204)
+//! 9. TEE Collateral Decision (TEE-03 / FailClosedOnStale)
+//! 10. RFC-0002 Conformance (Appendix B.1)
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -70,12 +86,7 @@ pub trait ArkheVerifier {
 
 fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
     let bytes = hex::decode(hex_str).ok()?;
-    if bytes.len() != 32 {
-        return None;
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Some(arr)
+    bytes.try_into().ok()
 }
 
 fn verify_ml_dsa_65_hex(payload_hex: &str, sig_hex: &str, pk_hex: &str, ctx_hex: &str) -> bool {
@@ -404,7 +415,6 @@ impl ArkheVerifier for WasmVerifier {
         NativeVerifier::new().canonicalize_c2pa(claim)
     }
 }
-
 fn load_golden_vectors() -> GoldenVectorSet {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = manifest_dir.join("../../../tests/golden_vectors.json");
@@ -790,19 +800,32 @@ fn run_golden_vectors_native_and_wasm() {
                     "DOM-001" => {
                         let sample_body =
                             hex::decode(v.input["sample_body_cbor_hex"].as_str().unwrap()).unwrap();
-                        let separators = v.expected_output["separators"].as_object().unwrap();
-                        assert_eq!(separators.len(), 8);
-                        for (name, spec) in separators {
-                            let raw = hex::decode(spec["hex"].as_str().unwrap()).unwrap();
+                        let expected_seps = v.expected_output["separators"].as_object().unwrap();
+                        let normative: [(&str, &[u8]); 8] = [
+                            ("DomainIntent", b"AKG:INTENT:v1\0"),
+                            ("DomainIntentSig", b"AKG:INTENT-SIG:v1\0"),
+                            ("DomainVerify", b"AKG:VERIFY:v1\0"),
+                            ("DomainVerifySig", b"AKG:VERIFY-SIG:v1\0"),
+                            ("DomainAssess", b"AKG:ASSESS:v1\0"),
+                            ("DomainAssessSig", b"AKG:ASSESS-SIG:v1\0"),
+                            ("DomainBranch", b"AKG:BRANCH:v1\0"),
+                            ("DomainBranchSig", b"AKG:BRANCH-SIG:v1\0"),
+                        ];
+                        assert_eq!(expected_seps.len(), normative.len());
+                        for (name, domain_bytes) in normative {
+                            let spec = &expected_seps[name];
                             assert_eq!(
-                                raw.len() as u64,
+                                hex::encode(domain_bytes),
+                                spec["hex"].as_str().unwrap(),
+                                "domain {name} hex"
+                            );
+                            assert_eq!(
+                                domain_bytes.len() as u64,
                                 spec["byte_len"].as_u64().unwrap(),
                                 "domain {name} len"
                             );
-                            let mut combined = raw;
-                            combined.extend_from_slice(&sample_body);
                             assert_eq!(
-                                native.blake3_hash(&combined),
+                                Digest32::blake3(domain_bytes, &sample_body).to_hex(),
                                 spec["sample_blake3_hex"].as_str().unwrap(),
                                 "domain {name} blake3"
                             );
@@ -900,7 +923,7 @@ fn run_golden_vectors_native_and_wasm() {
                 }
                 rfc0002_checked += 1;
             }
-            _ => panic!("Unknown component: {}", v.component),
+            other => panic!("Unknown golden vector component: {other}"),
         }
     }
 
@@ -975,9 +998,9 @@ async fn wormgraph_consistency_proofs_across_golden_vector_prefixes() {
             let root = decode_hex_32(v.expected_output["root_hash_hex"].as_str().unwrap())
                 .expect("valid 32-byte root hex");
             if leaves.len() > full_leaves.len() {
-                full_leaves = leaves.clone();
+                full_leaves = leaves;
             }
-            snapshots.push((leaves.len(), root));
+            snapshots.push((v.input["leaves"].as_array().unwrap().len(), root));
         }
     }
 
