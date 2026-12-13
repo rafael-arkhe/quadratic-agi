@@ -1,5 +1,4 @@
-use arkhe_core::canonical::{decode_canonical, Cbor};
-use arkhe_core::rfc0002::{self, AttestationRecord};
+use arkhe_verify_core::attestation::{self, AttestationRecord};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -53,7 +52,25 @@ fn build_record(
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
+#[pyo3(signature = (
+    name,
+    item_count,
+    falsifier_count,
+    status,
+    artifact_hash,
+    tree_commit,
+    counterexamples_executed=0,
+    counterexamples_survived=0,
+    counterexamples_equivalent=0,
+    record_hash=None,
+    signature_algorithm=None,
+    signer_public_key=None,
+    signature=None,
+    ed25519_public_key=None,
+    ed25519_signature=None,
+    mldsa65_public_key=None,
+    mldsa65_signature=None
+))]
 #[allow(clippy::too_many_arguments)]
 fn encode_attestation_cbor<'py>(
     py: Python<'py>,
@@ -205,7 +222,25 @@ fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
+#[pyo3(signature = (
+    name,
+    item_count,
+    falsifier_count,
+    status,
+    artifact_hash,
+    tree_commit,
+    counterexamples_executed=0,
+    counterexamples_survived=0,
+    counterexamples_equivalent=0,
+    record_hash=None,
+    signature_algorithm=None,
+    signer_public_key=None,
+    signature=None,
+    ed25519_public_key=None,
+    ed25519_signature=None,
+    mldsa65_public_key=None,
+    mldsa65_signature=None
+))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_digest(
     name: String,
@@ -247,11 +282,29 @@ fn attestation_digest(
         signer_public_key,
         signature,
     );
-    hex::encode(rec.compute_digest())
+    hex::encode(rec.compute_digest().0)
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
+#[pyo3(signature = (
+    name,
+    item_count,
+    falsifier_count,
+    status,
+    artifact_hash,
+    tree_commit,
+    counterexamples_executed=0,
+    counterexamples_survived=0,
+    counterexamples_equivalent=0,
+    record_hash=None,
+    signature_algorithm=None,
+    signer_public_key=None,
+    signature=None,
+    ed25519_public_key=None,
+    ed25519_signature=None,
+    mldsa65_public_key=None,
+    mldsa65_signature=None
+))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_signing_message<'py>(
     py: Python<'py>,
@@ -298,9 +351,12 @@ fn attestation_signing_message<'py>(
 }
 
 #[pyfunction]
-fn generate_ed25519_keypair<'py>(py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
-    let (pk, sk) = rfc0002::generate_ed25519_keypair();
-    (PyBytes::new(py, &pk), PyBytes::new(py, &sk))
+fn generate_ed25519_keypair<'py>(
+    py: Python<'py>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    let (pk, sk) = attestation::generate_ed25519_keypair()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
 }
 
 #[pyfunction]
@@ -308,7 +364,7 @@ fn derive_ed25519_public_key<'py>(
     py: Python<'py>,
     secret_key: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let pk = rfc0002::derive_ed25519_public_key(secret_key)
+    let pk = attestation::derive_ed25519_public_key(secret_key)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new(py, &pk))
 }
@@ -319,7 +375,7 @@ fn sign_ed25519<'py>(
     secret_key: &[u8],
     message: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let sig = rfc0002::sign_ed25519(secret_key, message)
+    let sig = attestation::sign_ed25519(secret_key, message)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new(py, &sig))
 }
@@ -332,15 +388,15 @@ fn verify_ed25519(
     signature: &[u8],
     trusted_keys: Vec<Vec<u8>>,
 ) -> bool {
-    rfc0002::verify_ed25519(public_key, message, signature, &trusted_keys)
+    attestation::verify_ed25519(public_key, message, signature, &trusted_keys)
 }
 
 #[pyfunction]
 fn generate_mldsa65_keypair<'py>(
     py: Python<'py>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let (pk, sk) =
-        rfc0002::generate_mldsa65_keypair().map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (pk, sk) = attestation::generate_mldsa65_keypair()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
 }
 
@@ -350,7 +406,7 @@ fn sign_mldsa65<'py>(
     secret_key: &[u8],
     message: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let sig = rfc0002::sign_mldsa65(secret_key, message)
+    let sig = attestation::sign_mldsa65(secret_key, message)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new(py, &sig))
 }
@@ -363,7 +419,7 @@ fn verify_mldsa65(
     signature: &[u8],
     trusted_keys: Vec<Vec<u8>>,
 ) -> bool {
-    rfc0002::verify_mldsa65(public_key, message, signature, &trusted_keys)
+    attestation::verify_mldsa65(public_key, message, signature, &trusted_keys)
 }
 
 #[pyfunction]
@@ -374,11 +430,11 @@ fn canonicalize_rfc0002_object<'py>(
 ) -> PyResult<(Bound<'py, PyBytes>, String, Bound<'py, PyBytes>)> {
     let parsed: serde_json::Value =
         serde_json::from_str(json_str).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let (cbor, digest, sig_msg) = rfc0002::canonicalize_rfc0002_object(object_type, &parsed)
+    let (cbor, digest, sig_msg) = attestation::canonicalize_rfc0002_object(object_type, &parsed)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((
         PyBytes::new(py, &cbor),
-        hex::encode(digest),
+        hex::encode(digest.0),
         PyBytes::new(py, &sig_msg),
     ))
 }
@@ -392,7 +448,7 @@ fn evaluate_rfc0002_conformance(
     let parsed: serde_json::Value =
         serde_json::from_str(case_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let keys = trusted_keys.unwrap_or_default();
-    rfc0002::evaluate_rfc0002_conformance(&parsed, &keys)
+    attestation::evaluate_rfc0002_conformance(&parsed, &keys)
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
