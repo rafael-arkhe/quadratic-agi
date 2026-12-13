@@ -212,6 +212,12 @@ impl SqliteJournal {
         Ok(mode)
     }
 
+    pub fn synchronous_mode(&self) -> Result<i64, JournalError> {
+        let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let mode: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        Ok(mode)
+    }
+
     pub fn schema_version(&self) -> Result<u32, JournalError> {
         let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let ver: Option<u32> = conn
