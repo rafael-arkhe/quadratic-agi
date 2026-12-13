@@ -3,8 +3,8 @@ use crate::policy::{approval_evidence_hash, JulesPolicy};
 use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
-    HealthStatus, RequestIdentity, RunSessionRequest, RunSessionResult, Timestamp, WorkIntent,
-    WorkIntentType,
+    HealthStatus, RequestIdentity, RunSessionRequest, RunSessionResult, SessionAttestationQuote,
+    Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{AdmissionResult, JournalError, Status};
 use arkhe_jules_kernel::{
@@ -144,7 +144,7 @@ impl JulesSessionExecutor {
 
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
-            plan: serde_json::json!({"plan": "from-activity"}),
+            plan,
             diff,
             diff_source: diff_source.to_string(),
             tests,
@@ -300,6 +300,66 @@ pub enum DaemonInitError {
     },
     #[error("independent safety plane is required for fail-closed daemon startup")]
     MissingSafetyPlane,
+}
+
+/// Verifies extracted plan artifacts and the cryptographic `SessionAttestationQuote`
+/// during Phase 2 post-execution verification (rejecting hardcoded placeholder strings).
+#[allow(dead_code)]
+fn verify_plan_and_session_attestation(
+    executed: &ExecutedSession,
+    keys: &TrustedKeyRegistry,
+) -> Result<(), String> {
+    if executed.plan.is_null() {
+        return Err("extracted plan artifact is null".into());
+    }
+    if let Some(obj) = executed.plan.as_object() {
+        if obj.is_empty() {
+            return Err("extracted plan artifact is empty".into());
+        }
+        if obj.get("plan").and_then(|v| v.as_str()) == Some("from-activity") {
+            return Err("hardcoded placeholder plan artifact rejected".into());
+        }
+    }
+
+    let Some(vm_attestation) = executed.vm_attestation.as_deref() else {
+        return Err("hardcoded or empty vm_attestation rejected".into());
+    };
+    if vm_attestation.trim().is_empty() || vm_attestation == "google-cloud-soc2-iso27001" {
+        return Err("hardcoded or empty vm_attestation rejected".into());
+    }
+
+    let quote: SessionAttestationQuote = serde_json::from_str(vm_attestation)
+        .map_err(|e| format!("invalid SessionAttestationQuote JSON: {e}"))?;
+
+    if quote.session_name != executed.session_name {
+        return Err(format!(
+            "attestation session_name '{}' does not match executed session '{}'",
+            quote.session_name, executed.session_name
+        ));
+    }
+    if quote.quote_digest == ContentHash::ZERO {
+        return Err("attestation quote_digest must be non-zero".into());
+    }
+    let expected_diff_digest = ContentHash::hash(executed.diff.as_bytes());
+    if quote.diff_digest != expected_diff_digest {
+        return Err("attestation diff_digest does not match extracted diff".into());
+    }
+
+    let sig_bytes = hex::decode(&quote.signature_hex)
+        .map_err(|e| format!("invalid attestation signature_hex: {e}"))?;
+    let payload = quote
+        .signing_payload()
+        .map_err(|e| format!("failed to compute attestation signing payload: {e}"))?;
+
+    keys.verify_strict(
+        &quote.signer_key_id,
+        SignerRole::Verifier,
+        payload.as_bytes(),
+        &sig_bytes,
+    )
+    .map_err(|e| format!("attestation signature verification failed: {e:?}"))?;
+
+    Ok(())
 }
 
 struct ActiveRequestGuard<'a> {
@@ -771,7 +831,7 @@ impl DaemonService {
         };
 
         // Phase 1: Pre-dispatch authorization MUST pass both the out-of-process
-        // semantic safety plane clearance and ContainmentGate before any remote API call.
+        // safety plane clearance and ContainmentGate before any remote API call.
         let permit = match gate.authorize_dispatch_with_clearance(&intent, Some(&clearance)) {
             GateDecision::Permit(permit) => permit,
             GateDecision::Reject(rejection) => {
@@ -960,7 +1020,12 @@ impl DaemonService {
         };
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let mut review_decision = router.decide(&record, &executed.tests, &executed.diff);
+        let mut review_decision = router.decide(
+            &record,
+            Some(&verification_bundle),
+            &self.keys,
+            &executed.diff,
+        );
         if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
             tracing::warn!(
                 operation_id = %op_id,

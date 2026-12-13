@@ -1328,10 +1328,8 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
         &self,
         _intent: &WorkIntent,
         _policy_digest: &ContentHash,
-    ) -> Result<SafetyClearance, ContainmentRejection> {
-        Err(ContainmentRejection::SafetyPlaneUnavailable(
-            "should not be reached for override payloads".into(),
-        ))
+    ) -> Result<arkhe_jules_kernel::SafetyClearance, ContainmentRejection> {
+        Err(ContainmentRejection::MissingSafetyClearance)
     }
 }
 

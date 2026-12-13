@@ -321,6 +321,167 @@ TAMPER_MANIFEST_SHA="$(git -C "$FIX11" rev-parse HEAD)"
 assert_fail "sealed-diff blocks editing frozen manifest (arkhe-t0/T0.json)" \
     "$DIFF_SCRIPT" --repo-root "$FIX11" --base-ref "$BASE_SHA" --head-ref "$TAMPER_MANIFEST_SHA"
 
+# 12. scope.normative completeness regression tests
+FIX12="$TMP_ROOT/scope_normative_coverage"
+make_base_fixture "$FIX12"
+mkdir -p "$FIX12/artifacts"
+printf 'wasm bytes\n' > "$FIX12/artifacts/mod.wasm"
+printf '{"sha256":"abc"}\n' > "$FIX12/artifacts/mod.sha256.json"
+WASM_SHA="$(sha256_of "$FIX12/artifacts/mod.wasm")"
+WASM_META_SHA="$(sha256_of "$FIX12/artifacts/mod.sha256.json")"
+
+# 12a. Missing scope.normative entry in artifacts fails closed
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "artifacts/mod.wasm",
+      "artifacts/mod.sha256.json"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_fail "scope.normative path missing from artifacts fails closed" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 12b. scope.normative entry marked normative: false in artifacts fails closed
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "artifacts/mod.wasm",
+      "artifacts/mod.sha256.json"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true },
+    { "path": "artifacts/mod.sha256.json", "sha256": "${WASM_META_SHA}", "normative": false }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_fail "scope.normative path with normative: false in artifacts fails closed" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 12c. Directory prefix in scope.normative with no matching normative artifact fails closed
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "missing_dir/"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_fail "scope.normative directory prefix with no matching artifact fails closed" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 12d. Complete scope.normative coverage (exact paths and directory prefix) passes
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "artifacts/",
+      "artifacts/mod.wasm",
+      "artifacts/mod.sha256.json"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true },
+    { "path": "artifacts/mod.sha256.json", "sha256": "${WASM_META_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_pass "complete scope.normative coverage in artifacts with normative: true passes" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 13. Sealed-diff protection for arkhe-t2 vendored artifacts and unsealed draft handling
+FIX13="$TMP_ROOT/sealed_diff_t2"
+mkdir -p "$FIX13/arkhe-t2/artifacts"
+git -C "$FIX13" init -q
+git -C "$FIX13" config user.name "T2 Diff Test"
+git -C "$FIX13" config user.email "t2-diff@example.com"
+
+printf 'wasm v1\n' > "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.wasm"
+printf '{"v":1}\n' > "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.sha256.json"
+T2_WASM_SHA="$(sha256_of "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.wasm")"
+T2_META_SHA="$(sha256_of "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.sha256.json")"
+
+# 13a. Unsealed manifest in base (missing signatures) can be sealed
+cat > "$FIX13/arkhe-t2/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "artifacts": [
+    { "path": "artifacts/arkhe_verify_invariants.wasm", "sha256": "${T2_WASM_SHA}", "normative": true }
+  ]
+}
+EOF
+git -C "$FIX13" add .
+git -C "$FIX13" commit -q --no-gpg-sign -m "unsealed T2 draft"
+UNSEALED_T2_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+
+printf '{}' > "$FIX13/arkhe-t2/T2.json.bundle"
+cat > "$FIX13/arkhe-t2/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "artifacts": [
+    { "path": "artifacts/arkhe_verify_invariants.wasm", "sha256": "${T2_WASM_SHA}", "normative": true },
+    { "path": "artifacts/arkhe_verify_invariants.sha256.json", "sha256": "${T2_META_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+git -C "$FIX13" add .
+git -C "$FIX13" commit -q --no-gpg-sign -m "seal T2"
+SEALED_T2_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+assert_pass "sealed-diff allows sealing an unsealed draft manifest" \
+    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$UNSEALED_T2_SHA" --head-ref "$SEALED_T2_SHA"
+
+# 13b. Once sealed, modifying vendored WASM artifact fails closed
+printf 'tampered wasm\n' > "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.wasm"
+git -C "$FIX13" add arkhe-t2/artifacts/arkhe_verify_invariants.wasm
+git -C "$FIX13" commit -q --no-gpg-sign -m "tamper vendored wasm"
+TAMPER_WASM_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+assert_fail "sealed-diff blocks modifying vendored WASM artifact in arkhe-t2/artifacts/" \
+    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$SEALED_T2_SHA" --head-ref "$TAMPER_WASM_SHA"
+
+# 13c. Once sealed, modifying T2.json.bundle fails closed
+git -C "$FIX13" checkout -q "$SEALED_T2_SHA"
+printf '{"tampered":true}\n' > "$FIX13/arkhe-t2/T2.json.bundle"
+git -C "$FIX13" add arkhe-t2/T2.json.bundle
+git -C "$FIX13" commit -q --no-gpg-sign -m "tamper T2 bundle"
+TAMPER_BUNDLE_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+assert_fail "sealed-diff blocks modifying sealed T2.json.bundle" \
+    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$SEALED_T2_SHA" --head-ref "$TAMPER_BUNDLE_SHA"
+
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."
 if [ "$FAIL_COUNT" -ne 0 ]; then

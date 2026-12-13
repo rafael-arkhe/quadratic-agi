@@ -1,12 +1,14 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
     DaemonRequest, DaemonResponse, Did, ExecutedTestSummary, RequestIdentity, RunSessionRequest,
-    Timestamp, VerificationBundle, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
+    SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
+    MAX_IPC_FRAME_BYTES,
 };
+use arkhe_jules_daemon::service::{CreatedSession, RemoteSessionStatus};
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    write_frame, CreatedSession, DaemonJournal, DaemonService, ExecutedSession, PeerAuthPolicy,
-    RemoteSessionStatus, SessionExecutionError, SessionExecutor,
+    write_frame, DaemonJournal, DaemonService, ExecutedSession, PeerAuthPolicy,
+    SessionExecutionError, SessionExecutor,
 };
 use arkhe_jules_kernel::{
     approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
@@ -105,11 +107,9 @@ impl SessionExecutor for DelayedExecutor {
         _repo: &str,
         _branch: &str,
     ) -> Result<CreatedSession, SessionExecutionError> {
-        self.entered.notify_waiters();
-        self.release.notified().await;
         Ok(CreatedSession {
             session_name: "sessions/sigterm-1".into(),
-            session_url: Some("https://jules.example/sessions/sigterm-1".into()),
+            session_url: None,
         })
     }
 
@@ -117,8 +117,23 @@ impl SessionExecutor for DelayedExecutor {
         &self,
         session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        let diff = "diff --git a/a b/a\n+ok\n".to_string();
+        let mut quote = SessionAttestationQuote {
+            session_name: session_name.into(),
+            provider: "tee-confidential-vm".into(),
+            quote_digest: ContentHash::hash(b"tee-quote-sigterm"),
+            diff_digest: ContentHash::hash(diff.as_bytes()),
+            issued_at: Timestamp::from_secs(1_700_000_050),
+            signer_key_id: VERIFIER_ID.into(),
+            signature_hex: String::new(),
+        };
+        let payload = quote.signing_payload().unwrap();
+        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
+        let vm_attestation = quote.canonical_json().unwrap();
         Ok(ExecutedSession {
-            session_name: session_name.to_string(),
+            session_name: session_name.into(),
             plan: serde_json::json!({"plan": "ok"}),
             diff: "diff --git a/a b/a\n+ok\n".into(),
             diff_source: "mock".into(),
@@ -128,7 +143,7 @@ impl SessionExecutor for DelayedExecutor {
                 stderr: String::new(),
                 exit_code: 0,
             }],
-            vm_attestation: Some("mock".into()),
+            vm_attestation: Some(vm_attestation),
             completed_at: Timestamp::from_secs(1_700_000_050),
         })
     }
@@ -152,6 +167,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     );
     let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
     let socket_path = std::env::temp_dir().join(format!("{unique}.sock"));
+    let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
 
     let root_key = SigningKey::from_bytes(&[11u8; 32]);
     let approver_key = SigningKey::from_bytes(&[22u8; 32]);

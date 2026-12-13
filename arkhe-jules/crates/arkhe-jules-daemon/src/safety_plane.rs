@@ -24,7 +24,7 @@ pub struct SafetyPlaneResponse {
     pub allowed: bool,
     pub rejection_code: Option<String>,
     pub reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearance: Option<SafetyClearance>,
 }
 
