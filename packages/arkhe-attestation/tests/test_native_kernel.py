@@ -190,3 +190,55 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
     dec = evaluate_signed(divergent_env, trusted_keys=[pk])
     assert dec.allowed is False
     assert "record_hash" in dec.reason
+
+
+def test_attestation_hybrid_cbor_roundtrip_and_digest_invariance():
+    att = _sample_attestation()
+    digest_before = att.compute_digest()
+    sig_msg_before = att.signing_message()
+
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    hybrid = att.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+
+    assert hybrid.compute_digest() == digest_before
+    assert hybrid.signing_message() == sig_msg_before
+
+    cbor = hybrid.to_canonical_cbor()
+    decoded = Attestation.from_canonical_cbor(cbor)
+    assert decoded == hybrid
+    assert decoded.ed25519_public_key == ed_pk
+    assert decoded.ed25519_signature == hybrid.ed25519_signature
+    assert decoded.mldsa65_public_key == pq_pk
+    assert decoded.mldsa65_signature == hybrid.mldsa65_signature
+    assert decoded.compute_digest() == digest_before
+    assert evaluate(
+        decoded,
+        trusted_ed25519_keys=[ed_pk],
+        trusted_mldsa65_keys=[pq_pk],
+    ).allowed is True
+
+
+def test_attestation_legacy_cbor_without_hybrid_fields_defaults_to_none():
+    att = _sample_attestation()
+    legacy_cbor = _native.encode_attestation_cbor(
+        att.name,
+        att.item_count,
+        att.falsifier_count,
+        att.status,
+        att.artifact_hash,
+        att.tree_commit,
+        att.counterexamples_executed,
+        att.counterexamples_survived,
+        att.counterexamples_equivalent,
+        att.record_hash,
+        None,
+        None,
+        None,
+    )
+    decoded = Attestation.from_canonical_cbor(legacy_cbor)
+    assert decoded == att
+    assert decoded.ed25519_public_key is None
+    assert decoded.ed25519_signature is None
+    assert decoded.mldsa65_public_key is None
+    assert decoded.mldsa65_signature is None

@@ -226,10 +226,12 @@ def evaluate(
     )
 
     if hybrid_mode:
-        if not trusted_ed25519_keys:
-            return GateDecision(False, "chaves confiáveis Ed25519 ausentes")
-        if not trusted_mldsa65_keys:
-            return GateDecision(False, "chaves confiáveis ML-DSA-65 ausentes")
+        ed_keys, ed_err = _validate_trusted_keys(trusted_ed25519_keys)
+        if ed_keys is None:
+            return GateDecision(False, f"chaves confiáveis Ed25519 inválidas: {ed_err}")
+        pq_keys, pq_err = _validate_trusted_keys(trusted_mldsa65_keys)
+        if pq_keys is None:
+            return GateDecision(False, f"chaves confiáveis ML-DSA-65 inválidas: {pq_err}")
 
         ed_pk = (
             ed25519_public_key
@@ -261,11 +263,19 @@ def evaluate(
         if not isinstance(pq_sig, bytes) or not pq_sig:
             return GateDecision(False, "assinatura ML-DSA-65 ausente")
 
-        if not att.verify_ed25519(ed_pk, ed_sig, trusted_ed25519_keys):
+        try:
+            ed_verified = att.verify_ed25519(ed_pk, ed_sig, ed_keys)
+            pq_verified = (
+                att.verify_mldsa65(pq_pk, pq_sig, pq_keys) if ed_verified else False
+            )
+        except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            return GateDecision(False, f"erro na verificação de assinatura híbrida: {exc}")
+
+        if not ed_verified:
             return GateDecision(
                 False, "assinatura Ed25519 inválida ou chave não confiável"
             )
-        if not att.verify_mldsa65(pq_pk, pq_sig, trusted_mldsa65_keys):
+        if not pq_verified:
             return GateDecision(
                 False, "assinatura ML-DSA-65 inválida ou chave não confiável"
             )

@@ -126,16 +126,26 @@ class Attestation:
             self.signature_algorithm,
             self.signer_public_key,
             self.signature,
+            self.ed25519_public_key,
+            self.ed25519_signature,
+            self.mldsa65_public_key,
+            self.mldsa65_signature,
         )
 
     @classmethod
     def from_canonical_cbor(cls, data: bytes) -> "Attestation":
         native = _require_native()
         decoded = json.loads(native.decode_attestation_cbor(data))
-        if decoded.get("signer_public_key") is not None:
-            decoded["signer_public_key"] = bytes(decoded["signer_public_key"])
-        if decoded.get("signature") is not None:
-            decoded["signature"] = bytes(decoded["signature"])
+        for field_name in (
+            "signer_public_key",
+            "signature",
+            "ed25519_public_key",
+            "ed25519_signature",
+            "mldsa65_public_key",
+            "mldsa65_signature",
+        ):
+            if decoded.get(field_name) is not None:
+                decoded[field_name] = bytes(decoded[field_name])
         att = cls(**decoded)
         if att.record_hash is not None:
             expected = att.compute_digest()
@@ -285,6 +295,26 @@ class Attestation:
             ),
             "signature": (
                 self.signature.hex() if self.signature is not None else None
+            ),
+            "ed25519_public_key": (
+                self.ed25519_public_key.hex()
+                if self.ed25519_public_key is not None
+                else None
+            ),
+            "ed25519_signature": (
+                self.ed25519_signature.hex()
+                if self.ed25519_signature is not None
+                else None
+            ),
+            "mldsa65_public_key": (
+                self.mldsa65_public_key.hex()
+                if self.mldsa65_public_key is not None
+                else None
+            ),
+            "mldsa65_signature": (
+                self.mldsa65_signature.hex()
+                if self.mldsa65_signature is not None
+                else None
             ),
         }
 
