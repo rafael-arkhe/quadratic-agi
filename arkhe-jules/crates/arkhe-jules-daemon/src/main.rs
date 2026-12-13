@@ -49,6 +49,12 @@ struct DaemonCli {
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
+    /// Tempo limite (em segundos) para drenar tarefas ativas ao receber SIGTERM/SIGINT.
+    #[arg(long)]
+    shutdown_timeout_secs: Option<u64>,
+    /// Permite autoaceitação quando a política e todos os testes aprovarem.
+    #[arg(long, default_value_t = false)]
+    auto_accept: bool,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -162,18 +168,24 @@ async fn main() -> Result<()> {
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
 
     let policy_digest = ContentHash::hash(b"v1");
-    let service = Arc::new(
-        DaemonService::try_new(
-            &manifest,
-            &pinned_root_key,
-            policy_digest,
-            journal,
-            kms_signer,
-            executor,
-        )
-        .await
-        .context("inicialização fail-closed do arkhe-jules-daemon falhou")?,
-    );
+    let mut service = DaemonService::try_new(
+        &manifest,
+        &pinned_root_key,
+        policy_digest,
+        journal,
+        kms_signer,
+        executor,
+    )
+    .await
+    .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
+
+    if cli.auto_accept {
+        service = service.with_review_policy(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+    }
+    let service = Arc::new(service);
 
     let auth = if cli.allowed_peer_uids.is_empty() {
         Arc::new(PeerAuthPolicy::current_process_uid()?)

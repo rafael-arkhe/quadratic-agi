@@ -14,6 +14,9 @@ use tokio::task::JoinSet;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 
+/// Default graceful shutdown drain timeout for active IPC tasks and background reconciliation.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Error)]
 pub enum IpcError {
     #[error("I/O error: {0}")]
@@ -28,6 +31,62 @@ pub enum IpcError {
     Timeout,
     #[error("IPC JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Configuration for the daemon's Unix socket server lifecycle.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Explicit socket path to unlink on shutdown. When `None`, derived from `listener.local_addr()`.
+    pub socket_path: Option<PathBuf>,
+    /// Maximum duration to wait for active IPC tasks and background reconciliation to drain.
+    pub shutdown_timeout: Duration,
+    /// Maximum allowed IPC frame payload size in bytes.
+    pub max_frame_bytes: usize,
+    /// Whether to run an asynchronous startup reconciliation pass after the server begins listening.
+    pub run_startup_reconciliation: bool,
+    /// Optional interval for periodic background reconciliation passes.
+    pub reconciliation_interval: Option<Duration>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: None,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            max_frame_bytes: MAX_IPC_FRAME_BYTES,
+            run_startup_reconciliation: true,
+            reconciliation_interval: None,
+        }
+    }
+}
+
+/// RAII guard that removes the bound Unix domain socket file when the server exits.
+struct SocketCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl SocketCleanupGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            if path.exists() {
+                if let Err(err) = std::fs::remove_file(path) {
+                    tracing::warn!(
+                        socket = %path.display(),
+                        error = %err,
+                        "failed to unlink Unix socket on shutdown"
+                    );
+                } else {
+                    tracing::info!(socket = %path.display(), "unlinked Unix socket");
+                }
+            }
+        }
+    }
 }
 
 /// Peer authentication policy enforced on Unix domain socket connections via `SO_PEERCRED`.
