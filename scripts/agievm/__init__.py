@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from .anchor_relayer import (
+    FAIL_CLOSED_REJECTION_CODES,
     FEEPAY_ZERO_FEE,
-    INVALID_ISSUER_SIGNATURE_MARKERS,
-    REJECTED_INVALID_ISSUER_SIGNATURE,
+    REJECTED_INVALID_SIGNATURE,
     REJECTED_SPONSOR_EXHAUSTED,
+    REJECTED_UNAUTHORIZED_RELAYER,
+    REJECTED_UNKNOWN_EMITTER,
     SPONSOR_EXHAUSTED_MARKERS,
     AnchorReceiptPayload,
     JunoAnchorRelayer,
@@ -14,15 +16,18 @@ from .anchor_relayer import (
     anchor_receipt,
     build_anchor_receipt_msg,
     build_junod_execute_cmd,
-    is_invalid_issuer_signature,
+    classify_fail_closed_rejection,
+    compute_anchor_receipt_digest,
     is_sponsor_exhausted,
 )
 
 __all__ = [
+    "FAIL_CLOSED_REJECTION_CODES",
     "FEEPAY_ZERO_FEE",
-    "INVALID_ISSUER_SIGNATURE_MARKERS",
-    "REJECTED_INVALID_ISSUER_SIGNATURE",
+    "REJECTED_INVALID_SIGNATURE",
     "REJECTED_SPONSOR_EXHAUSTED",
+    "REJECTED_UNAUTHORIZED_RELAYER",
+    "REJECTED_UNKNOWN_EMITTER",
     "SPONSOR_EXHAUSTED_MARKERS",
     "AnchorReceiptPayload",
     "JunoAnchorRelayer",
@@ -30,6 +35,7 @@ __all__ = [
     "anchor_receipt",
     "build_anchor_receipt_msg",
     "build_junod_execute_cmd",
-    "is_invalid_issuer_signature",
+    "classify_fail_closed_rejection",
+    "compute_anchor_receipt_digest",
     "is_sponsor_exhausted",
 ]
