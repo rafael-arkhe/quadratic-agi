@@ -29,8 +29,11 @@ rusqlite = "0.32"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI e da pilha de cognição"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (p2p/)"
 min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+p2p_workspace = "p2p"
+p2p_crates_path = "p2p/crates"
+p2p_services_path = "p2p/services"
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -64,7 +67,7 @@ min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
 [reserved_crates.arkhe-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "kernel/arkhe-core"
-min_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
+min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 license = "Apache-2.0 OR MIT"
 layer = "kernel"
 description = "Contratos canônicos de WorkIntent, codificação AKG-CBOR-v1 e FormalPredicate"
@@ -88,7 +91,7 @@ description = "Motor de governança e políticas canônico da AGI"
 [reserved_crates.arkhe-verify-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "verification/crates/arkhe-verify-core"
-min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 license = "Apache-2.0 OR MIT"
 layer = "verification"
 description = "Núcleo de verificação criptográfica e políticas canônico"
@@ -108,6 +111,14 @@ min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
 license = "Apache-2.0 OR MIT"
 layer = "orchestration"
 description = "Runtime unificado de orquestração das camadas da AGI"
+
+[reserved_crates.arkhe-openclaw]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
+min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+license = "Apache-2.0 OR MIT"
+layer = "l4-governance"
+description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
 
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
