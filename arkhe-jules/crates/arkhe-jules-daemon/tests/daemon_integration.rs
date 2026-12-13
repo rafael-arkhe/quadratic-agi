@@ -405,7 +405,7 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ = spawn_safety_plane_server(
+        let _ = spawn_mock_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
             false,
@@ -1066,7 +1066,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("veto-{}.sock", std::process::id()));
-    let _ = spawn_safety_plane_server(
+    let _ = spawn_mock_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -1340,43 +1340,7 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
-        Ok(CreatedSession {
-            session_name: "sessions/mock-blocking-1".into(),
-            session_url: Some("https://jules.example/sessions/mock-blocking-1".into()),
-        })
-    }
-
-    async fn wait_for_completion(
-        &self,
-        session_name: &str,
-    ) -> Result<ExecutedSession, SessionExecutionError> {
-        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
-        let mut quote = SessionAttestationQuote {
-            session_name: session_name.into(),
-            provider: "tee-confidential-vm".into(),
-            quote_digest: ContentHash::hash(b"tee-quote-blocking"),
-            diff_digest: ContentHash::hash(diff.as_bytes()),
-            issued_at: Timestamp::from_secs(1_700_000_050),
-            signer_key_id: VERIFIER_ID.into(),
-            signature_hex: String::new(),
-        };
-        let payload = quote.signing_payload().unwrap();
-        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
-        let vm_attestation = quote.canonical_json().unwrap();
-        Ok(ExecutedSession {
-            session_name: session_name.into(),
-            plan: serde_json::json!({"plan": "apply fix"}),
-            diff,
-            diff_source: "mock".into(),
-            tests: vec![JulesTestResult {
-                command: "cargo test".into(),
-                stdout: "test result: ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
-            vm_attestation: Some(vm_attestation),
-            completed_at: Timestamp::from_secs(1_700_000_050),
-        })
+        Ok(mock_executed_session(session_name))
     }
 
     async fn poll_session(
@@ -1444,12 +1408,22 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
         sqlite
-            .mark_manual_reconciliation_with_reason(op_existing_manual, "prior operator hold")
+            .acquire_lease(op_existing_manual, params, "lease-manual-1")
+            .unwrap();
+        sqlite
+            .mark_manual_reconciliation_with_reason(
+                op_existing_manual,
+                "lease-manual-1",
+                "prior operator hold",
+            )
             .unwrap();
 
         sqlite.admit_operation(op_completed, params).unwrap();
         sqlite
-            .mark_completed(op_completed, b"{\"ok\":true}".to_vec())
+            .acquire_lease(op_completed, params, "lease-completed-1")
+            .unwrap();
+        sqlite
+            .mark_completed(op_completed, "lease-completed-1", b"{\"ok\":true}".to_vec())
             .unwrap();
     }
 

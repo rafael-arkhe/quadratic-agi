@@ -40,8 +40,8 @@ fn multiprocess_worker_entry() {
     match shared_res {
         AdmissionResult::New => {
             journal
-                .mark_in_flight(op_id)
-                .expect("mark shared op in flight");
+                .acquire_lease(op_id, params, "shared-lease")
+                .expect("acquire lease for shared op");
             println!("SHARED=NEW");
         }
         AdmissionResult::InFlight { .. } => {
@@ -55,8 +55,12 @@ fn multiprocess_worker_entry() {
         .admit_operation(extra_op, params)
         .expect("admit extra operation");
     assert_eq!(extra_res, AdmissionResult::New);
+    let extra_lease = format!("lease-{extra_label}");
     journal
-        .mark_completed(extra_op, extra_label.as_bytes().to_vec())
+        .acquire_lease(extra_op, params, &extra_lease)
+        .expect("acquire lease for extra operation");
+    journal
+        .mark_completed(extra_op, &extra_lease, extra_label.as_bytes().to_vec())
         .expect("mark extra operation completed");
     println!("EXTRA=OK");
 }

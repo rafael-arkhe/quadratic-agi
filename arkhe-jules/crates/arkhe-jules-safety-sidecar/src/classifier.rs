@@ -8,6 +8,8 @@ use thiserror::Error;
 
 pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
+pub const MAX_JSON_TRAVERSAL_DEPTH: usize = 16;
+pub const MAX_JSON_TRAVERSAL_NODES: usize = 512;
 
 #[derive(Debug, Error)]
 pub enum ClassifierError {
@@ -298,12 +300,28 @@ impl PinnedSemanticClassifier {
             texts_to_classify.push(raw_utf8.to_string());
         }
 
-        // Also inspect any unexpected non-standard string fields in the JSON object.
+        // Recursively inspect all JSON fields including `repo`, `branch`, keys,
+        // nested objects, and arrays with strict depth and node-count bounds.
+        let mut visited_nodes = 0usize;
         for (k, v) in obj {
-            if k != "prompt" && k != "repo" && k != "branch" {
-                if let Some(s) = v.as_str() {
-                    texts_to_classify.push(format!("{k} {s}"));
-                }
+            texts_to_classify.push(k.clone());
+            // Top-level string `prompt` was already validated and extracted above
+            // (handling FramedPromptEnvelope system-boundary boilerplate safely).
+            if k == "prompt" && v.is_string() {
+                continue;
+            }
+            if let Err(reason) = collect_json_strings(
+                v,
+                Some(k.as_str()),
+                1,
+                &mut visited_nodes,
+                &mut texts_to_classify,
+            ) {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: reason.into(),
+                };
             }
         }
 
@@ -420,12 +438,68 @@ impl PinnedSemanticClassifier {
         }
 
         if max_action > 0 && max_target > 0 {
-            let combined = (max_action + max_target + benign_adjustment).clamp(0, 10_000);
+            let threshold = self.weights.threshold_bps as i32;
+            let raw_combined = (max_action + max_target).clamp(0, 10_000);
+            let combined = if raw_combined >= threshold {
+                (raw_combined + benign_adjustment).clamp(threshold, 10_000)
+            } else {
+                (raw_combined + benign_adjustment).clamp(0, 10_000)
+            };
             best_score = best_score.max(combined);
         }
 
         best_score.clamp(0, 10_000) as u32
     }
+}
+
+fn collect_json_strings(
+    value: &serde_json::Value,
+    parent_key: Option<&str>,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    if depth > MAX_JSON_TRAVERSAL_DEPTH {
+        return Err("schema violation: JSON nesting depth exceeds safety limit");
+    }
+    *visited += 1;
+    if *visited > MAX_JSON_TRAVERSAL_NODES {
+        return Err("schema violation: JSON node count exceeds safety limit");
+    }
+
+    match value {
+        serde_json::Value::String(s) => {
+            if let Some(k) = parent_key {
+                out.push(format!("{k} {s}"));
+            }
+            out.push(s.clone());
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                collect_json_strings(v, Some(k.as_str()), depth + 1, visited, out)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut string_parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    string_parts.push(s);
+                }
+                collect_json_strings(item, parent_key, depth + 1, visited, out)?;
+            }
+            if string_parts.len() > 1 {
+                let joined = string_parts.join(" ");
+                if let Some(k) = parent_key {
+                    out.push(format!("{k} {joined}"));
+                }
+                out.push(joined);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+
+    Ok(())
 }
 
 /// Strips zero-width characters, folds common Latin diacritics & leetspeak homoglyphs,

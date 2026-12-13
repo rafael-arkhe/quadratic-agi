@@ -352,6 +352,7 @@ mod tests {
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -567,6 +568,7 @@ mod tests {
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());

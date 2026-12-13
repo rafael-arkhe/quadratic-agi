@@ -1,5 +1,6 @@
-use arkhe_jules_core::ContentHash;
-use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord};
+use arkhe_jules_core::{ContentHash, VerificationBundle};
+use arkhe_jules_kernel::{SignerRole, TrustedKeyRegistry};
+use arkhe_jules_worker::JulesWorkerRecord;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,11 +189,15 @@ impl ReviewRouter {
             return ReviewDecision::AutoReject;
         }
 
-        if tests.is_empty() {
+        if bundle.executed_tests.is_empty() {
             return ReviewDecision::ReviewRequired;
         }
 
-        let failed_tests = tests.iter().filter(|t| t.exit_code != 0).count() as u32;
+        let failed_tests = bundle
+            .executed_tests
+            .iter()
+            .filter(|t| t.exit_code != 0)
+            .count() as u32;
         if failed_tests > 0 {
             if self.policy.reject_on_any_failure
                 && failed_tests > self.policy.max_failed_tests_for_review
@@ -347,7 +352,6 @@ mod tests {
             router.decide(&record, None, &keys, SAMPLE_DIFF),
             ReviewDecision::AutoReject
         );
-    }
 
         // 2. Tampered bundle (mutated passed/tests after signing) -> AutoReject
         let mut tampered =
