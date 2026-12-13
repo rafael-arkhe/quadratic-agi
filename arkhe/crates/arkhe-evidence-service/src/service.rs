@@ -95,6 +95,11 @@ impl TeeEvidentialService {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_next_wal_write_failure(&self) {
+        self.fail_next_wal_write.store(true, Ordering::SeqCst);
+    }
+
     pub fn handle_request(&self, req: RpcRequest) -> RpcResponse {
         match req {
             RpcRequest::Append { payload } => {
