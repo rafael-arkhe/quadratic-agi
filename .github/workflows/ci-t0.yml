@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   verify_t0:
-    name: Verify Arkhe T0/T1/T2 Manifests and Signatures
+    name: Verify Arkhe T0 Manifest and Signatures
     runs-on: ubuntu-latest
 
     steps:
@@ -56,18 +56,10 @@ jobs:
           cd arkhe-t1
           ./verify_t0.sh
 
-      - name: Checkout arkhe-chain at pinned T2 commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: rafael-arkhe/arkhe-chain
-          ref: a3d57168db37dbebf71be626d3673fa85282acc4
-          path: external/arkhe-chain
-          fetch-depth: 1
-
       - name: Run T2 amendment verification
         run: |
           cd arkhe-t2
-          ./verify_t0.sh --repo-map "arkhe-chain=${GITHUB_WORKSPACE}/external/arkhe-chain"
+          ./verify_t0.sh
 
       - name: Run T0/T1/T2 verification regression tests
         run: ./arkhe-t0/test_verify_t0.sh

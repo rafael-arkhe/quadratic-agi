@@ -185,12 +185,13 @@ for manifest_path in manifests:
     if not is_manifest_sealed(data):
         unsealed_base_manifests.add(manifest_path)
 
-    sigs = data.get("signatures") or {}
-    for key in ("sigstore_bundle", "cosign_public_key", "git_allowed_signers"):
-        val = sigs.get(key)
-        if isinstance(val, str) and val.strip():
-            norm = normalize_rel(manifest_path, val.strip())
-            immutable_meta_paths.setdefault(norm, []).append(manifest_path)
+    sigs = data.get("signatures")
+    if isinstance(sigs, dict):
+        for key in ("sigstore_bundle", "cosign_public_key", "git_allowed_signers"):
+            val = sigs.get(key)
+            if isinstance(val, str) and val.strip():
+                norm = normalize_rel(manifest_path, val.strip())
+                immutable_meta_paths.setdefault(norm, []).append(manifest_path)
 
     for artifact in data.get("artifacts") or []:
         art_path = artifact.get("path")

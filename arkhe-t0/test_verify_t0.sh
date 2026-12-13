@@ -321,21 +321,182 @@ TAMPER_MANIFEST_SHA="$(git -C "$FIX11" rev-parse HEAD)"
 assert_fail "sealed-diff blocks editing frozen manifest (arkhe-t0/T0.json)" \
     "$DIFF_SCRIPT" --repo-root "$FIX11" --base-ref "$BASE_SHA" --head-ref "$TAMPER_MANIFEST_SHA"
 
-# 12. Cross-repo resolution (--repo-map, ARKHE_REPO_MAP, traversal, and scope.normative)
-FIX12="$TMP_ROOT/cross_repo_manifest"
+# 12. scope.normative completeness regression tests
+FIX12="$TMP_ROOT/scope_normative_coverage"
+make_base_fixture "$FIX12"
+mkdir -p "$FIX12/artifacts"
+printf 'wasm bytes\n' > "$FIX12/artifacts/mod.wasm"
+printf '{"sha256":"abc"}\n' > "$FIX12/artifacts/mod.sha256.json"
+WASM_SHA="$(sha256_of "$FIX12/artifacts/mod.wasm")"
+WASM_META_SHA="$(sha256_of "$FIX12/artifacts/mod.sha256.json")"
+
+# 12a. Missing scope.normative entry in artifacts fails closed
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "artifacts/mod.wasm",
+      "artifacts/mod.sha256.json"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_fail "scope.normative path missing from artifacts fails closed" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 12b. scope.normative entry marked normative: false in artifacts fails closed
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "artifacts/mod.wasm",
+      "artifacts/mod.sha256.json"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true },
+    { "path": "artifacts/mod.sha256.json", "sha256": "${WASM_META_SHA}", "normative": false }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_fail "scope.normative path with normative: false in artifacts fails closed" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 12c. Directory prefix in scope.normative with no matching normative artifact fails closed
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "missing_dir/"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_fail "scope.normative directory prefix with no matching artifact fails closed" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 12d. Complete scope.normative coverage (exact paths and directory prefix) passes
+cat > "$FIX12/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "scope": {
+    "normative": [
+      "artifacts/",
+      "artifacts/mod.wasm",
+      "artifacts/mod.sha256.json"
+    ]
+  },
+  "artifacts": [
+    { "path": "artifacts/mod.wasm", "sha256": "${WASM_SHA}", "normative": true },
+    { "path": "artifacts/mod.sha256.json", "sha256": "${WASM_META_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+assert_pass "complete scope.normative coverage in artifacts with normative: true passes" \
+    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+
+# 13. Sealed-diff protection for arkhe-t2 vendored artifacts and unsealed draft handling
+FIX13="$TMP_ROOT/sealed_diff_t2"
+mkdir -p "$FIX13/arkhe-t2/artifacts"
+git -C "$FIX13" init -q
+git -C "$FIX13" config user.name "T2 Diff Test"
+git -C "$FIX13" config user.email "t2-diff@example.com"
+
+printf 'wasm v1\n' > "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.wasm"
+printf '{"v":1}\n' > "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.sha256.json"
+T2_WASM_SHA="$(sha256_of "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.wasm")"
+T2_META_SHA="$(sha256_of "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.sha256.json")"
+
+# 13a. Unsealed manifest in base (missing signatures) can be sealed
+cat > "$FIX13/arkhe-t2/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "artifacts": [
+    { "path": "artifacts/arkhe_verify_invariants.wasm", "sha256": "${T2_WASM_SHA}", "normative": true }
+  ]
+}
+EOF
+git -C "$FIX13" add .
+git -C "$FIX13" commit -q --no-gpg-sign -m "unsealed T2 draft"
+UNSEALED_T2_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+
+printf '{}' > "$FIX13/arkhe-t2/T2.json.bundle"
+cat > "$FIX13/arkhe-t2/T2.json" <<EOF
+{
+  "schema_version": "arkhe-t2-v1",
+  "artifacts": [
+    { "path": "artifacts/arkhe_verify_invariants.wasm", "sha256": "${T2_WASM_SHA}", "normative": true },
+    { "path": "artifacts/arkhe_verify_invariants.sha256.json", "sha256": "${T2_META_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "sigstore_bundle": "T2.json.bundle"
+  }
+}
+EOF
+git -C "$FIX13" add .
+git -C "$FIX13" commit -q --no-gpg-sign -m "seal T2"
+SEALED_T2_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+assert_pass "sealed-diff allows sealing an unsealed draft manifest" \
+    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$UNSEALED_T2_SHA" --head-ref "$SEALED_T2_SHA"
+
+# 13b. Once sealed, modifying vendored WASM artifact fails closed
+printf 'tampered wasm\n' > "$FIX13/arkhe-t2/artifacts/arkhe_verify_invariants.wasm"
+git -C "$FIX13" add arkhe-t2/artifacts/arkhe_verify_invariants.wasm
+git -C "$FIX13" commit -q --no-gpg-sign -m "tamper vendored wasm"
+TAMPER_WASM_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+assert_fail "sealed-diff blocks modifying vendored WASM artifact in arkhe-t2/artifacts/" \
+    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$SEALED_T2_SHA" --head-ref "$TAMPER_WASM_SHA"
+
+# 13c. Once sealed, modifying T2.json.bundle fails closed
+git -C "$FIX13" checkout -q "$SEALED_T2_SHA"
+printf '{"tampered":true}\n' > "$FIX13/arkhe-t2/T2.json.bundle"
+git -C "$FIX13" add arkhe-t2/T2.json.bundle
+git -C "$FIX13" commit -q --no-gpg-sign -m "tamper T2 bundle"
+TAMPER_BUNDLE_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+assert_fail "sealed-diff blocks modifying sealed T2.json.bundle" \
+    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$SEALED_T2_SHA" --head-ref "$TAMPER_BUNDLE_SHA"
+
+# 14. Cross-repo resolution (--repo-map, ARKHE_REPO_MAP, traversal, and scope.normative)
+FIX14="$TMP_ROOT/cross_repo_manifest"
 EXT_REPO="$TMP_ROOT/ext_arkhe_chain"
-mkdir -p "$FIX12" "$EXT_REPO/verification/artifacts"
-printf 'local readme\n' > "$FIX12/README.md"
+mkdir -p "$FIX14" "$EXT_REPO/verification/artifacts"
+printf 'local readme\n' > "$FIX14/README.md"
 printf 'wasm bytes v1\n' > "$EXT_REPO/verification/artifacts/arkhe_verify_invariants.wasm"
 printf '{"sha256":"demo"}\n' > "$EXT_REPO/verification/artifacts/arkhe_verify_invariants.sha256.json"
 printf 'outside secret\n' > "$TMP_ROOT/secret.txt"
 
-LOCAL_README_SHA="$(sha256_of "$FIX12/README.md")"
+LOCAL_README_SHA="$(sha256_of "$FIX14/README.md")"
 EXT_WASM_SHA="$(sha256_of "$EXT_REPO/verification/artifacts/arkhe_verify_invariants.wasm")"
 EXT_META_SHA="$(sha256_of "$EXT_REPO/verification/artifacts/arkhe_verify_invariants.sha256.json")"
 SECRET_SHA="$(sha256_of "$TMP_ROOT/secret.txt")"
 
-cat > "$FIX12/T2.json" <<EOF
+cat > "$FIX14/T2.json" <<EOF
 {
   "schema_version": "arkhe-t2-v1",
   "scope": {
@@ -368,30 +529,30 @@ cat > "$FIX12/T2.json" <<EOF
 }
 EOF
 
-# 12a. Positive: --repo-map <name>=<dir> and --repo-map=<name>=<dir>
+# 14a. Positive: --repo-map <name>=<dir> and --repo-map=<name>=<dir>
 assert_pass "--repo-map <name>=<dir> resolves cross-repo artifacts" \
-    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
+    env T0_DIR="$FIX14" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
 assert_pass "--repo-map=<name>=<dir> resolves cross-repo artifacts" \
-    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json "--repo-map=arkhe-chain=$EXT_REPO" --hashes-only
+    env T0_DIR="$FIX14" "$VERIFY_SCRIPT" --manifest T2.json "--repo-map=arkhe-chain=$EXT_REPO" --hashes-only
 
-# 12b. Positive: ARKHE_REPO_MAP environment variable
+# 14b. Positive: ARKHE_REPO_MAP environment variable
 assert_pass "ARKHE_REPO_MAP resolves cross-repo artifacts" \
-    env T0_DIR="$FIX12" ARKHE_REPO_MAP="arkhe-chain=$EXT_REPO" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+    env T0_DIR="$FIX14" ARKHE_REPO_MAP="arkhe-chain=$EXT_REPO" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
 
-# 12c. Negative: missing repo mapping fails closed
+# 14c. Negative: missing repo mapping fails closed
 assert_fail "cross-repo manifest without --repo-map or ARKHE_REPO_MAP fails closed" \
-    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
+    env T0_DIR="$FIX14" "$VERIFY_SCRIPT" --manifest T2.json --hashes-only
 
-# 12d. Negative: tampered external artifact hash fails closed
+# 14d. Negative: tampered external artifact hash fails closed
 printf 'tampered wasm\n' >> "$EXT_REPO/verification/artifacts/arkhe_verify_invariants.wasm"
 assert_fail "cross-repo artifact hash mismatch fails closed" \
-    env T0_DIR="$FIX12" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
+    env T0_DIR="$FIX14" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
 printf 'wasm bytes v1\n' > "$EXT_REPO/verification/artifacts/arkhe_verify_invariants.wasm"
 
-# 12e. Negative: cross-repo path traversal with .. fails closed
-FIX12_TRAV="$TMP_ROOT/cross_repo_traversal"
-mkdir -p "$FIX12_TRAV"
-cat > "$FIX12_TRAV/T2.json" <<EOF
+# 14e. Negative: cross-repo path traversal with .. fails closed
+FIX14_TRAV="$TMP_ROOT/cross_repo_traversal"
+mkdir -p "$FIX14_TRAV"
+cat > "$FIX14_TRAV/T2.json" <<EOF
 {
   "schema_version": "arkhe-t2-v1",
   "artifacts": [
@@ -408,47 +569,47 @@ cat > "$FIX12_TRAV/T2.json" <<EOF
 }
 EOF
 assert_fail "cross-repo path traversal (../secret.txt) fails closed" \
-    env T0_DIR="$FIX12_TRAV" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
+    env T0_DIR="$FIX14_TRAV" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
 
-jq '.artifacts[0].path = "arkhe-chain:verification/../../secret.txt"' "$FIX12_TRAV/T2.json" > "$FIX12_TRAV/T2.json.tmp"
-mv "$FIX12_TRAV/T2.json.tmp" "$FIX12_TRAV/T2.json"
+jq '.artifacts[0].path = "arkhe-chain:verification/../../secret.txt"' "$FIX14_TRAV/T2.json" > "$FIX14_TRAV/T2.json.tmp"
+mv "$FIX14_TRAV/T2.json.tmp" "$FIX14_TRAV/T2.json"
 assert_fail "cross-repo nested path traversal (verification/../../secret.txt) fails closed" \
-    env T0_DIR="$FIX12_TRAV" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
+    env T0_DIR="$FIX14_TRAV" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
 
-# 12f. Negative: symlink escape outside mapped repo root fails closed
+# 14f. Negative: symlink escape outside mapped repo root fails closed
 ln -s "$TMP_ROOT/secret.txt" "$EXT_REPO/verification/artifacts/escape_link.txt"
-jq '.artifacts[0].path = "arkhe-chain:verification/artifacts/escape_link.txt"' "$FIX12_TRAV/T2.json" > "$FIX12_TRAV/T2.json.tmp"
-mv "$FIX12_TRAV/T2.json.tmp" "$FIX12_TRAV/T2.json"
+jq '.artifacts[0].path = "arkhe-chain:verification/artifacts/escape_link.txt"' "$FIX14_TRAV/T2.json" > "$FIX14_TRAV/T2.json.tmp"
+mv "$FIX14_TRAV/T2.json.tmp" "$FIX14_TRAV/T2.json"
 assert_fail "cross-repo symlink escape fails closed" \
-    env T0_DIR="$FIX12_TRAV" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
+    env T0_DIR="$FIX14_TRAV" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
 rm -f "$EXT_REPO/verification/artifacts/escape_link.txt"
 
-# 12g. Negative: scope.normative entry omitted from artifacts or marked normative: false fails closed
-FIX12_SCOPE="$TMP_ROOT/cross_repo_scope_mismatch"
-mkdir -p "$FIX12_SCOPE"
-cp "$FIX12/README.md" "$FIX12_SCOPE/README.md"
-jq 'del(.artifacts[2])' "$FIX12/T2.json" > "$FIX12_SCOPE/T2.json"
-assert_fail "scope.normative entry missing from artifacts fails closed" \
-    env T0_DIR="$FIX12_SCOPE" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
+# 14g. Negative: cross-repo scope.normative entry omitted or normative: false fails closed
+FIX14_SCOPE="$TMP_ROOT/cross_repo_scope_mismatch"
+mkdir -p "$FIX14_SCOPE"
+cp "$FIX14/README.md" "$FIX14_SCOPE/README.md"
+jq 'del(.artifacts[2])' "$FIX14/T2.json" > "$FIX14_SCOPE/T2.json"
+assert_fail "cross-repo scope.normative entry missing from artifacts fails closed" \
+    env T0_DIR="$FIX14_SCOPE" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
 
-jq '.artifacts[2].normative = false' "$FIX12/T2.json" > "$FIX12_SCOPE/T2.json"
-assert_fail "scope.normative entry with normative: false fails closed" \
-    env T0_DIR="$FIX12_SCOPE" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
+jq '.artifacts[2].normative = false' "$FIX14/T2.json" > "$FIX14_SCOPE/T2.json"
+assert_fail "cross-repo scope.normative entry with normative: false fails closed" \
+    env T0_DIR="$FIX14_SCOPE" "$VERIFY_SCRIPT" --manifest T2.json --repo-map "arkhe-chain=$EXT_REPO" --hashes-only
 
-# 13. Sealed-path diff guard with cross-repo prefixes (check_sealed_diff.sh)
-FIX13="$TMP_ROOT/sealed_diff_cross_repo"
-mkdir -p "$FIX13/arkhe-t2"
-git -C "$FIX13" init -q
-git -C "$FIX13" config user.name "T2 Diff Test"
-git -C "$FIX13" config user.email "t2-diff@example.com"
+# 15. Sealed-path diff guard with cross-repo prefixes (check_sealed_diff.sh)
+FIX15="$TMP_ROOT/sealed_diff_cross_repo"
+mkdir -p "$FIX15/arkhe-t2"
+git -C "$FIX15" init -q
+git -C "$FIX15" config user.name "T2 Cross-Repo Diff Test"
+git -C "$FIX15" config user.email "t2-cross-diff@example.com"
 
-printf 't2 readme\n' > "$FIX13/arkhe-t2/README.md"
-printf 'unsealed note\n' > "$FIX13/NOTES.md"
-printf '{}' > "$FIX13/arkhe-t2/T2.json.bundle"
-printf 'pub\n' > "$FIX13/arkhe-t2/cosign.pub"
-T2_README_SHA="$(sha256_of "$FIX13/arkhe-t2/README.md")"
+printf 't2 readme\n' > "$FIX15/arkhe-t2/README.md"
+printf 'unsealed note\n' > "$FIX15/NOTES.md"
+printf '{}' > "$FIX15/arkhe-t2/T2.json.bundle"
+printf 'pub\n' > "$FIX15/arkhe-t2/cosign.pub"
+T2_README_SHA="$(sha256_of "$FIX15/arkhe-t2/README.md")"
 
-cat > "$FIX13/arkhe-t2/T2.json" <<EOF
+cat > "$FIX15/arkhe-t2/T2.json" <<EOF
 {
   "schema_version": "arkhe-t2-v1",
   "artifacts": [
@@ -463,53 +624,53 @@ cat > "$FIX13/arkhe-t2/T2.json" <<EOF
 }
 EOF
 
-git -C "$FIX13" add .
-git -C "$FIX13" commit -q --no-gpg-sign -m "base sealed T2 cross-repo state"
-T2_BASE_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+git -C "$FIX15" add .
+git -C "$FIX15" commit -q --no-gpg-sign -m "base sealed T2 cross-repo state"
+T2_BASE_SHA="$(git -C "$FIX15" rev-parse HEAD)"
 
-# 13a. Editing unsealed file passes without cross-repo normalization error
-printf 'updated note\n' > "$FIX13/NOTES.md"
-git -C "$FIX13" add NOTES.md
-git -C "$FIX13" commit -q --no-gpg-sign -m "edit unsealed note"
-T2_UNSEALED_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+# 15a. Editing unsealed file passes without cross-repo normalization error
+printf 'updated note\n' > "$FIX15/NOTES.md"
+git -C "$FIX15" add NOTES.md
+git -C "$FIX15" commit -q --no-gpg-sign -m "edit unsealed note"
+T2_UNSEALED_SHA="$(git -C "$FIX15" rev-parse HEAD)"
 assert_pass "sealed-diff ignores cross-repo prefixes and allows unsealed edits" \
-    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$T2_BASE_SHA" --head-ref "$T2_UNSEALED_SHA"
+    "$DIFF_SCRIPT" --repo-root "$FIX15" --base-ref "$T2_BASE_SHA" --head-ref "$T2_UNSEALED_SHA"
 
-# 13b. Editing local frozen artifact in arkhe-t2/ fails closed
-git -C "$FIX13" checkout -q "$T2_BASE_SHA"
-printf 'tampered t2 readme\n' >> "$FIX13/arkhe-t2/README.md"
-git -C "$FIX13" add arkhe-t2/README.md
-git -C "$FIX13" commit -q --no-gpg-sign -m "tamper t2 readme"
-T2_TAMPER_README_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+# 15b. Editing local frozen artifact in arkhe-t2/ fails closed
+git -C "$FIX15" checkout -q "$T2_BASE_SHA"
+printf 'tampered t2 readme\n' >> "$FIX15/arkhe-t2/README.md"
+git -C "$FIX15" add arkhe-t2/README.md
+git -C "$FIX15" commit -q --no-gpg-sign -m "tamper t2 readme"
+T2_TAMPER_README_SHA="$(git -C "$FIX15" rev-parse HEAD)"
 assert_fail "sealed-diff blocks editing local frozen artifact (arkhe-t2/README.md)" \
-    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$T2_BASE_SHA" --head-ref "$T2_TAMPER_README_SHA"
+    "$DIFF_SCRIPT" --repo-root "$FIX15" --base-ref "$T2_BASE_SHA" --head-ref "$T2_TAMPER_README_SHA"
 
-# 13c. Editing sealed T2.json or signature bundle fails closed
-git -C "$FIX13" checkout -q "$T2_BASE_SHA"
-printf '{"tampered":true}\n' > "$FIX13/arkhe-t2/T2.json.bundle"
-git -C "$FIX13" add arkhe-t2/T2.json.bundle
-git -C "$FIX13" commit -q --no-gpg-sign -m "tamper t2 bundle"
-T2_TAMPER_BUNDLE_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+# 15c. Editing sealed T2.json or signature bundle fails closed
+git -C "$FIX15" checkout -q "$T2_BASE_SHA"
+printf '{"tampered":true}\n' > "$FIX15/arkhe-t2/T2.json.bundle"
+git -C "$FIX15" add arkhe-t2/T2.json.bundle
+git -C "$FIX15" commit -q --no-gpg-sign -m "tamper t2 bundle"
+T2_TAMPER_BUNDLE_SHA="$(git -C "$FIX15" rev-parse HEAD)"
 assert_fail "sealed-diff blocks editing T2 signature bundle (arkhe-t2/T2.json.bundle)" \
-    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$T2_BASE_SHA" --head-ref "$T2_TAMPER_BUNDLE_SHA"
+    "$DIFF_SCRIPT" --repo-root "$FIX15" --base-ref "$T2_BASE_SHA" --head-ref "$T2_TAMPER_BUNDLE_SHA"
 
-git -C "$FIX13" checkout -q "$T2_BASE_SHA"
-jq '.schema_version = "tampered"' "$FIX13/arkhe-t2/T2.json" > "$FIX13/arkhe-t2/T2.json.tmp"
-mv "$FIX13/arkhe-t2/T2.json.tmp" "$FIX13/arkhe-t2/T2.json"
-git -C "$FIX13" add arkhe-t2/T2.json
-git -C "$FIX13" commit -q --no-gpg-sign -m "tamper t2 manifest"
-T2_TAMPER_MANIFEST_SHA="$(git -C "$FIX13" rev-parse HEAD)"
+git -C "$FIX15" checkout -q "$T2_BASE_SHA"
+jq '.schema_version = "tampered"' "$FIX15/arkhe-t2/T2.json" > "$FIX15/arkhe-t2/T2.json.tmp"
+mv "$FIX15/arkhe-t2/T2.json.tmp" "$FIX15/arkhe-t2/T2.json"
+git -C "$FIX15" add arkhe-t2/T2.json
+git -C "$FIX15" commit -q --no-gpg-sign -m "tamper t2 manifest"
+T2_TAMPER_MANIFEST_SHA="$(git -C "$FIX15" rev-parse HEAD)"
 assert_fail "sealed-diff blocks editing sealed T2.json" \
-    "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$T2_BASE_SHA" --head-ref "$T2_TAMPER_MANIFEST_SHA"
+    "$DIFF_SCRIPT" --repo-root "$FIX15" --base-ref "$T2_BASE_SHA" --head-ref "$T2_TAMPER_MANIFEST_SHA"
 
-# 13d. Initial sealing transition of an unsigned base manifest is allowed, while unsealed edits fail closed
-FIX13_INIT="$TMP_ROOT/sealed_diff_initial_seal"
-mkdir -p "$FIX13_INIT/arkhe-t2"
-git -C "$FIX13_INIT" init -q
-git -C "$FIX13_INIT" config user.name "T2 Init Test"
-git -C "$FIX13_INIT" config user.email "t2-init@example.com"
-printf 't2 readme\n' > "$FIX13_INIT/arkhe-t2/README.md"
-cat > "$FIX13_INIT/arkhe-t2/T2.json" <<EOF
+# 15d. Initial sealing transition of an unsigned base manifest is allowed, while unsealed edits fail closed
+FIX15_INIT="$TMP_ROOT/sealed_diff_initial_seal"
+mkdir -p "$FIX15_INIT/arkhe-t2"
+git -C "$FIX15_INIT" init -q
+git -C "$FIX15_INIT" config user.name "T2 Init Test"
+git -C "$FIX15_INIT" config user.email "t2-init@example.com"
+printf 't2 readme\n' > "$FIX15_INIT/arkhe-t2/README.md"
+cat > "$FIX15_INIT/arkhe-t2/T2.json" <<EOF
 {
   "schema_version": "arkhe-t2-v1",
   "artifacts": [
@@ -518,27 +679,27 @@ cat > "$FIX13_INIT/arkhe-t2/T2.json" <<EOF
   ]
 }
 EOF
-git -C "$FIX13_INIT" add .
-git -C "$FIX13_INIT" commit -q --no-gpg-sign -m "unsealed T2 base"
-INIT_BASE_SHA="$(git -C "$FIX13_INIT" rev-parse HEAD)"
+git -C "$FIX15_INIT" add .
+git -C "$FIX15_INIT" commit -q --no-gpg-sign -m "unsealed T2 base"
+INIT_BASE_SHA="$(git -C "$FIX15_INIT" rev-parse HEAD)"
 
-jq '.schema_version = "still-unsealed"' "$FIX13_INIT/arkhe-t2/T2.json" > "$FIX13_INIT/arkhe-t2/T2.json.tmp"
-mv "$FIX13_INIT/arkhe-t2/T2.json.tmp" "$FIX13_INIT/arkhe-t2/T2.json"
-git -C "$FIX13_INIT" add arkhe-t2/T2.json
-git -C "$FIX13_INIT" commit -q --no-gpg-sign -m "edit without sealing"
-INIT_UNSEALED_EDIT_SHA="$(git -C "$FIX13_INIT" rev-parse HEAD)"
+jq '.schema_version = "still-unsealed"' "$FIX15_INIT/arkhe-t2/T2.json" > "$FIX15_INIT/arkhe-t2/T2.json.tmp"
+mv "$FIX15_INIT/arkhe-t2/T2.json.tmp" "$FIX15_INIT/arkhe-t2/T2.json"
+git -C "$FIX15_INIT" add arkhe-t2/T2.json
+git -C "$FIX15_INIT" commit -q --no-gpg-sign -m "edit without sealing"
+INIT_UNSEALED_EDIT_SHA="$(git -C "$FIX15_INIT" rev-parse HEAD)"
 assert_fail "sealed-diff blocks editing unsigned base manifest without adding signatures" \
-    "$DIFF_SCRIPT" --repo-root "$FIX13_INIT" --base-ref "$INIT_BASE_SHA" --head-ref "$INIT_UNSEALED_EDIT_SHA"
+    "$DIFF_SCRIPT" --repo-root "$FIX15_INIT" --base-ref "$INIT_BASE_SHA" --head-ref "$INIT_UNSEALED_EDIT_SHA"
 
-git -C "$FIX13_INIT" checkout -q "$INIT_BASE_SHA"
+git -C "$FIX15_INIT" checkout -q "$INIT_BASE_SHA"
 jq '.signatures = {"git_commit": "0123456789abcdef0123456789abcdef01234567", "sigstore_bundle": "T2.json.bundle"}' \
-    "$FIX13_INIT/arkhe-t2/T2.json" > "$FIX13_INIT/arkhe-t2/T2.json.tmp"
-mv "$FIX13_INIT/arkhe-t2/T2.json.tmp" "$FIX13_INIT/arkhe-t2/T2.json"
-git -C "$FIX13_INIT" add arkhe-t2/T2.json
-git -C "$FIX13_INIT" commit -q --no-gpg-sign -m "initial seal of T2"
-INIT_SEALED_SHA="$(git -C "$FIX13_INIT" rev-parse HEAD)"
+    "$FIX15_INIT/arkhe-t2/T2.json" > "$FIX15_INIT/arkhe-t2/T2.json.tmp"
+mv "$FIX15_INIT/arkhe-t2/T2.json.tmp" "$FIX15_INIT/arkhe-t2/T2.json"
+git -C "$FIX15_INIT" add arkhe-t2/T2.json
+git -C "$FIX15_INIT" commit -q --no-gpg-sign -m "initial seal of T2"
+INIT_SEALED_SHA="$(git -C "$FIX15_INIT" rev-parse HEAD)"
 assert_pass "sealed-diff allows one-time initial sealing of unsigned base manifest" \
-    "$DIFF_SCRIPT" --repo-root "$FIX13_INIT" --base-ref "$INIT_BASE_SHA" --head-ref "$INIT_SEALED_SHA"
+    "$DIFF_SCRIPT" --repo-root "$FIX15_INIT" --base-ref "$INIT_BASE_SHA" --head-ref "$INIT_SEALED_SHA"
 
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."
