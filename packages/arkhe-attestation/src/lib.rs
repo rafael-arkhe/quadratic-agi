@@ -1,7 +1,11 @@
-use std::collections::BTreeMap;
+#[allow(dead_code, unused_imports)]
+mod canonical;
+#[allow(dead_code)]
+mod digest;
+#[allow(dead_code)]
+mod evidence;
 
-use arkhe_core::canonical::{self, CborValue};
-use arkhe_core::evidence::{self, AttestationRecord};
+use crate::evidence::AttestationRecord;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
