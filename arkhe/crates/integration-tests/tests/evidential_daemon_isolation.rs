@@ -1,14 +1,10 @@
-//! Integration tests for out-of-process `arkhe-evidential-daemon`, `SO_PEERCRED`
-//! enforcement, pinned `ML-DSA-65` keys, anchor-before-WAL rollback, and shared
+//! Integration tests for remote TEE `TeeEvidentialService` isolation, mTLS + SPIFFE
+//! enforcement, pinned `ML-DSA-65` keys, witness-quorum-before-WAL rollback, and shared
 //! operational chain across `ArkheKernel`, `Executor`, and `AgentOrchestrator`.
 
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
 use arkhe_agents::agent::{
     AgentContext, AgentVerdict, FalsifierPair, Family, InvariantAgent, InvariantId, Poc, Severity,
@@ -21,57 +17,16 @@ use arkhe_core::enforcement::{FailClosedGate, Verifier};
 use arkhe_core::executor::{Effect, Executor};
 use arkhe_core::registry::{ArkheInvariant, VerificationOutcome};
 use arkhe_core::ArkheKernel;
-use arkhe_wormgraph::{
-    generate_and_save_keypair, spawn_isolated_daemon, verify_records_against_anchor,
-    EvidentialError, EvidentialLogClient, ExternalCheckpointAnchor, FileCheckpointAnchor,
-    MemoryCheckpointAnchor, PeerCredPolicy, SignedCheckpoint, UnixEvidentialClient,
+use arkhe_evidence_client::{
+    verify_records_against_anchor, EvidentialError, EvidentialLogClient, MtlsClientConfig,
+    MtlsEvidentialLogClient, PinnedEnclaveTrust, SpiffeIdentity, TeePlatform,
 };
-
-fn unique_test_dir(tag: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("arkhe-qagi-{tag}-{nonce}"));
-    std::fs::create_dir_all(&dir).expect("create test dir");
-    dir
-}
-
-fn daemon_binary_path() -> PathBuf {
-    let current_exe = std::env::current_exe().expect("current_exe");
-    for ancestor in current_exe.ancestors().skip(1) {
-        let candidate = ancestor.join("arkhe-evidential-daemon");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!(
-        "arkhe-evidential-daemon binary must be built (cargo build -p arkhe-wormgraph --bin arkhe-evidential-daemon) before running integration tests; searched ancestors of {}",
-        current_exe.display()
-    );
-}
-
-fn wait_for_socket(socket_path: &Path, timeout: Duration) {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if socket_path.exists() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    panic!(
-        "timed out waiting for daemon socket at {}",
-        socket_path.display()
-    );
-}
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use arkhe_evidence_service::{
+    spawn_mtls_service, EnclaveSigner, InMemoryWitness, MtlsServerConfig, RemoteWitness,
+    SealedEnclaveSigner, TeeEvidentialService, WitnessQuorumAnchor,
+};
+use ed25519_dalek::SigningKey;
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
 
 struct AllowAllVerifier;
 impl Verifier for AllowAllVerifier {
@@ -142,54 +97,176 @@ impl InvariantAgent for DummyAgent {
     }
 }
 
-#[test]
-fn out_of_process_daemon_shares_continuous_chain_and_survives_restart() {
-    let dir = unique_test_dir("oop-daemon");
-    let sock_dir = dir.join("run");
-    let socket_path = sock_dir.join("evidential.sock");
-    let wal_path = dir.join("evidential.wal.jsonl");
-    let anchor_path = dir.join("anchor.jsonl");
-    let key_path = dir.join("ml-dsa-65.key.json");
+struct TestPki {
+    ca_pem: Vec<u8>,
+    server_spiffe: SpiffeIdentity,
+    server_cert_pem: Vec<u8>,
+    server_key_pem: Vec<u8>,
+    client_spiffe: SpiffeIdentity,
+    client_cert_pem: Vec<u8>,
+    client_key_pem: Vec<u8>,
+    rogue_spiffe: SpiffeIdentity,
+    rogue_cert_pem: Vec<u8>,
+    rogue_key_pem: Vec<u8>,
+}
 
-    let current_uid = std::os::unix::fs::MetadataExt::uid(
-        &std::fs::metadata("/proc/self").expect("stat /proc/self"),
+fn generate_test_pki() -> TestPki {
+    let mut ca_params = CertificateParams::new(vec![]).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem().into_bytes();
+
+    let server_spiffe =
+        SpiffeIdentity::parse("spiffe://arkhe.internal/ns/tee/sa/evidence-log").unwrap();
+    let client_spiffe =
+        SpiffeIdentity::parse("spiffe://arkhe.internal/ns/ops/sa/executor").unwrap();
+    let rogue_spiffe =
+        SpiffeIdentity::parse("spiffe://arkhe.internal/ns/untrusted/sa/rogue").unwrap();
+
+    let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    server_params
+        .subject_alt_names
+        .push(SanType::URI(server_spiffe.as_str().try_into().unwrap()));
+    let server_key = KeyPair::generate().unwrap();
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_cert, &ca_key)
+        .unwrap();
+
+    let mut client_params = CertificateParams::new(vec![]).unwrap();
+    client_params
+        .subject_alt_names
+        .push(SanType::URI(client_spiffe.as_str().try_into().unwrap()));
+    let client_key = KeyPair::generate().unwrap();
+    let client_cert = client_params
+        .signed_by(&client_key, &ca_cert, &ca_key)
+        .unwrap();
+
+    let mut rogue_params = CertificateParams::new(vec![]).unwrap();
+    rogue_params
+        .subject_alt_names
+        .push(SanType::URI(rogue_spiffe.as_str().try_into().unwrap()));
+    let rogue_key = KeyPair::generate().unwrap();
+    let rogue_cert = rogue_params
+        .signed_by(&rogue_key, &ca_cert, &ca_key)
+        .unwrap();
+
+    TestPki {
+        ca_pem,
+        server_spiffe,
+        server_cert_pem: server_cert.pem().into_bytes(),
+        server_key_pem: server_key.serialize_pem().into_bytes(),
+        client_spiffe,
+        client_cert_pem: client_cert.pem().into_bytes(),
+        client_key_pem: client_key.serialize_pem().into_bytes(),
+        rogue_spiffe,
+        rogue_cert_pem: rogue_cert.pem().into_bytes(),
+        rogue_key_pem: rogue_key.serialize_pem().into_bytes(),
+    }
+}
+
+struct TestEnclave {
+    signer: Arc<dyn EnclaveSigner>,
+    w1: Arc<InMemoryWitness>,
+    w2: Arc<InMemoryWitness>,
+    w3: Arc<InMemoryWitness>,
+    quorum: Arc<WitnessQuorumAnchor>,
+    pinned_trust: PinnedEnclaveTrust,
+}
+
+fn provision_test_enclave(seed: u8) -> TestEnclave {
+    let att_root_sk = SigningKey::from_bytes(&[seed; 32]);
+    let measurement_hex = hex::encode([seed.wrapping_add(1); 48]);
+    let signer: Arc<dyn EnclaveSigner> = Arc::new(
+        SealedEnclaveSigner::provision(TeePlatform::IntelTdx, &measurement_hex, &att_root_sk)
+            .expect("provision enclave signer"),
     );
 
-    let bin = daemon_binary_path();
-    let child = Command::new(&bin)
-        .args([
-            "--socket",
-            socket_path.to_str().unwrap(),
-            "--wal",
-            wal_path.to_str().unwrap(),
-            "--anchor",
-            anchor_path.to_str().unwrap(),
-            "--key",
-            key_path.to_str().unwrap(),
-            "--anchor-every",
-            "1",
-            "--allowed-uid",
-            &current_uid.to_string(),
-            "--init-key",
-        ])
-        .spawn()
-        .expect("spawn arkhe-evidential-daemon");
-    let guard = ChildGuard(child);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
+    let w1 = Arc::new(InMemoryWitness::new("witness-eu-1", [0x11; 32]));
+    let w2 = Arc::new(InMemoryWitness::new("witness-us-2", [0x22; 32]));
+    let w3 = Arc::new(InMemoryWitness::new("witness-ap-3", [0x33; 32]));
 
-    // Verify POSIX permissions on socket dir (0750), socket (0660), and key (0600).
-    let dir_mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
-    let sock_mode = std::fs::metadata(&socket_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o750, "socket directory must be 0750");
-    assert_eq!(sock_mode, 0o660, "socket must be 0660");
-    assert_eq!(key_mode, 0o600, "signing key file must be 0600");
+    let pinned_trust = PinnedEnclaveTrust {
+        expected_platform: TeePlatform::IntelTdx,
+        expected_measurement_hex: measurement_hex,
+        attestation_root_public_key_hex: hex::encode(att_root_sk.verifying_key().to_bytes()),
+        pinned_public_key_hex: signer.public_key_hex(),
+        trusted_witnesses: vec![
+            w1.trusted_descriptor(),
+            w2.trusted_descriptor(),
+            w3.trusted_descriptor(),
+        ],
+        witness_quorum_threshold: 2,
+    };
 
-    let client: Arc<dyn EvidentialLogClient> = Arc::new(UnixEvidentialClient::new(&socket_path));
+    let quorum = Arc::new(
+        WitnessQuorumAnchor::new(
+            vec![
+                Arc::clone(&w1) as Arc<dyn RemoteWitness>,
+                Arc::clone(&w2) as Arc<dyn RemoteWitness>,
+                Arc::clone(&w3) as Arc<dyn RemoteWitness>,
+            ],
+            2,
+            pinned_trust.clone(),
+        )
+        .expect("witness quorum"),
+    );
+
+    TestEnclave {
+        signer,
+        w1,
+        w2,
+        w3,
+        quorum,
+        pinned_trust,
+    }
+}
+
+#[test]
+fn tee_service_shares_continuous_chain_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("evidential.wal.jsonl");
+    let pki = generate_test_pki();
+    let enclave = provision_test_enclave(0x55);
+    let _keep_w3 = Arc::clone(&enclave.w3);
+
+    let service = Arc::new(
+        TeeEvidentialService::open(
+            wal_path.clone(),
+            Arc::clone(&enclave.signer),
+            Arc::clone(&enclave.quorum),
+        )
+        .expect("open service"),
+    );
+    let handle = spawn_mtls_service(
+        service,
+        "127.0.0.1:0",
+        MtlsServerConfig {
+            server_cert_pem: pki.server_cert_pem.clone(),
+            server_key_pem: pki.server_key_pem.clone(),
+            client_ca_bundle_pem: pki.ca_pem.clone(),
+            allowed_client_spiffe_ids: vec![pki.client_spiffe.clone()],
+            io_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("spawn mTLS service");
+
+    let client: Arc<dyn EvidentialLogClient> = Arc::new(
+        MtlsEvidentialLogClient::new(MtlsClientConfig {
+            endpoint: handle.endpoint(),
+            server_name: "localhost".to_string(),
+            workload_spiffe_id: pki.client_spiffe.clone(),
+            expected_server_spiffe_id: pki.server_spiffe.clone(),
+            client_cert_pem: pki.client_cert_pem.clone(),
+            client_key_pem: pki.client_key_pem.clone(),
+            ca_bundle_pem: pki.ca_pem.clone(),
+            pinned_trust: enclave.pinned_trust.clone(),
+            connect_timeout: Duration::from_secs(5),
+            rpc_timeout: Duration::from_secs(5),
+        })
+        .expect("create mTLS client"),
+    );
+
     let pinned_pk = client.public_key_hex().expect("public_key_hex");
 
     let mut gate = FailClosedGate::new();
@@ -201,9 +278,9 @@ fn out_of_process_daemon_shares_continuous_chain_and_survives_restart() {
         allow_consequential: true,
     };
 
-    let kernel = ArkheKernel::with_evidential_client(gate, limits, caps, Arc::clone(&client));
-    let executor = Executor::with_evidential_client(NoopEffect, Arc::clone(&client));
-    let orchestrator = AgentOrchestrator::with_evidential_client(
+    let kernel = ArkheKernel::new(gate, limits, caps, Arc::clone(&client));
+    let executor = Executor::new(NoopEffect, Arc::clone(&client));
+    let orchestrator = AgentOrchestrator::new(
         vec![Box::new(DummyAgent::new())],
         vec![],
         Budget {
@@ -262,188 +339,232 @@ fn out_of_process_daemon_shares_continuous_chain_and_survives_restart() {
         ]
     );
 
-    // Restart daemon and confirm WAL + pinned cryptographic identity are preserved.
-    drop(guard);
-    let _ = std::fs::remove_file(&socket_path);
-    let child2 = Command::new(&bin)
-        .args([
-            "--socket",
-            socket_path.to_str().unwrap(),
-            "--wal",
-            wal_path.to_str().unwrap(),
-            "--anchor",
-            anchor_path.to_str().unwrap(),
-            "--key",
-            key_path.to_str().unwrap(),
-            "--anchor-every",
-            "1",
-            "--allowed-uid",
-            &current_uid.to_string(),
-        ])
-        .spawn()
-        .expect("restart arkhe-evidential-daemon");
-    let _guard2 = ChildGuard(child2);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
+    // Restart service and confirm WAL + pinned cryptographic identity are preserved.
+    handle.shutdown();
+    let restarted = Arc::new(
+        TeeEvidentialService::open(
+            wal_path,
+            Arc::clone(&enclave.signer),
+            Arc::clone(&enclave.quorum),
+        )
+        .expect("reopen service"),
+    );
+    let handle2 = spawn_mtls_service(
+        restarted,
+        "127.0.0.1:0",
+        MtlsServerConfig {
+            server_cert_pem: pki.server_cert_pem,
+            server_key_pem: pki.server_key_pem,
+            client_ca_bundle_pem: pki.ca_pem.clone(),
+            allowed_client_spiffe_ids: vec![pki.client_spiffe.clone()],
+            io_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("respawn mTLS service");
+
+    let client2: Arc<dyn EvidentialLogClient> = Arc::new(
+        MtlsEvidentialLogClient::new(MtlsClientConfig {
+            endpoint: handle2.endpoint(),
+            server_name: "localhost".to_string(),
+            workload_spiffe_id: pki.client_spiffe,
+            expected_server_spiffe_id: pki.server_spiffe,
+            client_cert_pem: pki.client_cert_pem,
+            client_key_pem: pki.client_key_pem,
+            ca_bundle_pem: pki.ca_pem,
+            pinned_trust: enclave.pinned_trust.clone(),
+            connect_timeout: Duration::from_secs(5),
+            rpc_timeout: Duration::from_secs(5),
+        })
+        .expect("recreate mTLS client"),
+    );
 
     assert_eq!(
-        client.public_key_hex().expect("pk after restart"),
+        client2.public_key_hex().expect("pk after restart"),
         pinned_pk,
         "pinned ML-DSA-65 public key must remain identical across restarts"
     );
-    assert_eq!(client.len().expect("len after restart"), 6);
+    assert_eq!(client2.len().expect("len after restart"), 6);
 
-    let cp = client
+    let cp = client2
         .latest_checkpoint()
         .expect("latest_checkpoint")
         .expect("checkpoint restored");
-    let after_restart = client.all_records().expect("records after restart");
-    verify_records_against_anchor(&after_restart, &cp, None, &pinned_pk)
-        .expect("restarted daemon chain verifies against pinned key");
+    let after_restart = client2.all_records().expect("records after restart");
+    verify_records_against_anchor(&after_restart, &cp, &enclave.pinned_trust, None)
+        .expect("restarted service chain verifies against pinned enclave trust");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    handle2.shutdown();
 }
 
 #[test]
-fn daemon_rejects_unauthorized_uid_via_so_peercred() {
-    let dir = unique_test_dir("peercred-reject");
-    let wal_path = dir.join("evidential.wal.jsonl");
-    let key_path = dir.join("ml-dsa-65.key.json");
-    let anchor_path = dir.join("anchor.jsonl");
-    let socket_path = dir.join("run").join("evidential.sock");
+fn tee_service_rejects_unauthorized_spiffe_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("evidential.wal.jsonl");
+    let pki = generate_test_pki();
+    let enclave = provision_test_enclave(0x66);
+    let _keep_w3 = Arc::clone(&enclave.w3);
 
-    let pinned_pk = generate_and_save_keypair(&key_path).expect("generate key");
-    let anchor: Arc<dyn ExternalCheckpointAnchor> =
-        Arc::new(FileCheckpointAnchor::new(&anchor_path, pinned_pk));
-
-    let current_uid = std::os::unix::fs::MetadataExt::uid(
-        &std::fs::metadata("/proc/self").expect("stat /proc/self"),
+    let service = Arc::new(
+        TeeEvidentialService::open(wal_path, enclave.signer, enclave.quorum).expect("open service"),
     );
-    let other_uid = current_uid.wrapping_add(1);
-
-    let handle = spawn_isolated_daemon(
-        wal_path,
-        key_path,
-        socket_path.clone(),
-        anchor,
-        1,
-        PeerCredPolicy::allow_uids([other_uid]),
+    let handle = spawn_mtls_service(
+        service,
+        "127.0.0.1:0",
+        MtlsServerConfig {
+            server_cert_pem: pki.server_cert_pem,
+            server_key_pem: pki.server_key_pem,
+            client_ca_bundle_pem: pki.ca_pem.clone(),
+            allowed_client_spiffe_ids: vec![pki.client_spiffe],
+            io_timeout: Duration::from_secs(5),
+        },
     )
-    .expect("spawn daemon");
+    .expect("spawn mTLS service");
 
-    let client = handle.client();
-    let res = client.append(b"unauthorized".to_vec(), 1_700_000_000);
+    let rogue_client = MtlsEvidentialLogClient::new(MtlsClientConfig {
+        endpoint: handle.endpoint(),
+        server_name: "localhost".to_string(),
+        workload_spiffe_id: pki.rogue_spiffe,
+        expected_server_spiffe_id: pki.server_spiffe,
+        client_cert_pem: pki.rogue_cert_pem,
+        client_key_pem: pki.rogue_key_pem,
+        ca_bundle_pem: pki.ca_pem,
+        pinned_trust: enclave.pinned_trust,
+        connect_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(5),
+    })
+    .expect("create rogue mTLS client");
+
+    let res = rogue_client.append(b"unauthorized".to_vec());
     assert!(
-        matches!(res, Err(EvidentialError::Unavailable(_))),
-        "daemon must reject connection from unauthorized UID via SO_PEERCRED, got {res:?}"
+        res.is_err(),
+        "TEE service must reject connection from unauthorized SPIFFE identity, got {res:?}"
     );
 
-    drop(handle);
-    let _ = std::fs::remove_dir_all(&dir);
+    handle.shutdown();
 }
 
 #[test]
 fn signed_checkpoint_rejects_valid_signature_from_unpinned_key() {
-    let dir = unique_test_dir("pinned-key");
-    let key_a = dir.join("key-a.json");
-    let key_b = dir.join("key-b.json");
-    let wal_path = dir.join("wal.jsonl");
-    let socket_path = dir.join("run").join("evidential.sock");
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("wal.jsonl");
+    let pki = generate_test_pki();
+    let enclave_a = provision_test_enclave(0x77);
+    let enclave_b = provision_test_enclave(0x88);
+    assert_ne!(
+        enclave_a.pinned_trust.pinned_public_key_hex,
+        enclave_b.pinned_trust.pinned_public_key_hex
+    );
 
-    let pk_a = generate_and_save_keypair(&key_a).expect("key a");
-    let pk_b = generate_and_save_keypair(&key_b).expect("key b");
-    assert_ne!(pk_a, pk_b);
-
-    let anchor: Arc<dyn ExternalCheckpointAnchor> = Arc::new(MemoryCheckpointAnchor::new(&pk_a));
-    let handle = spawn_isolated_daemon(
-        wal_path,
-        key_a,
-        socket_path,
-        anchor,
-        1,
-        PeerCredPolicy::current_uid(),
+    let service = Arc::new(
+        TeeEvidentialService::open(wal_path, enclave_a.signer, enclave_a.quorum)
+            .expect("open service"),
+    );
+    let handle = spawn_mtls_service(
+        service,
+        "127.0.0.1:0",
+        MtlsServerConfig {
+            server_cert_pem: pki.server_cert_pem,
+            server_key_pem: pki.server_key_pem,
+            client_ca_bundle_pem: pki.ca_pem.clone(),
+            allowed_client_spiffe_ids: vec![pki.client_spiffe.clone()],
+            io_timeout: Duration::from_secs(5),
+        },
     )
-    .expect("spawn daemon");
+    .expect("spawn mTLS service");
 
-    let client = handle.client();
-    let receipt = client
-        .append(b"event-0".to_vec(), 1_700_000_001)
-        .expect("append");
+    let client = MtlsEvidentialLogClient::new(MtlsClientConfig {
+        endpoint: handle.endpoint(),
+        server_name: "localhost".to_string(),
+        workload_spiffe_id: pki.client_spiffe,
+        expected_server_spiffe_id: pki.server_spiffe,
+        client_cert_pem: pki.client_cert_pem,
+        client_key_pem: pki.client_key_pem,
+        ca_bundle_pem: pki.ca_pem,
+        pinned_trust: enclave_a.pinned_trust.clone(),
+        connect_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(5),
+    })
+    .expect("create mTLS client");
 
-    // Valid under pinned key A...
+    let receipt = client.append(b"event-0".to_vec()).expect("append");
+
+    // Valid under pinned enclave A...
     receipt
         .checkpoint
-        .verify_signature(&pk_a)
-        .expect("signature must verify under pinned key A");
+        .verify_pinned(&enclave_a.pinned_trust)
+        .expect("checkpoint must verify under pinned enclave A");
 
-    // ...but rejected when verifier pins key B!
+    // ...but rejected when verifier pins enclave B!
     let err = receipt
         .checkpoint
-        .verify_signature(&pk_b)
-        .expect_err("checkpoint signed by key A must fail when verifier pins key B");
-    assert!(matches!(err, EvidentialError::Crypto(_)));
+        .verify_pinned(&enclave_b.pinned_trust)
+        .expect_err("checkpoint signed by enclave A must fail when verifier pins enclave B");
+    assert!(matches!(
+        err,
+        EvidentialError::Crypto(_) | EvidentialError::AttestationFailed(_)
+    ));
 
     let records = client.all_records().expect("all_records");
-    assert!(verify_records_against_anchor(&records, &receipt.checkpoint, None, &pk_b).is_err());
+    assert!(verify_records_against_anchor(
+        &records,
+        &receipt.checkpoint,
+        &enclave_b.pinned_trust,
+        None
+    )
+    .is_err());
 
-    drop(handle);
-    let _ = std::fs::remove_dir_all(&dir);
+    handle.shutdown();
 }
 
 #[test]
-fn anchor_failure_leaves_no_orphan_wal_record_and_does_not_advance_mmr() {
-    struct FaultyAnchor {
-        fail: AtomicBool,
-        checkpoints: Mutex<Vec<SignedCheckpoint>>,
-        pinned_pk: String,
-    }
-    impl ExternalCheckpointAnchor for FaultyAnchor {
-        fn anchor_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<(), EvidentialError> {
-            checkpoint.verify_signature(&self.pinned_pk)?;
-            if self.fail.load(Ordering::SeqCst) {
-                return Err(EvidentialError::AnchorMismatch(
-                    "injected external anchor outage".to_string(),
-                ));
-            }
-            self.checkpoints.lock().unwrap().push(checkpoint.clone());
-            Ok(())
-        }
-        fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError> {
-            Ok(self.checkpoints.lock().unwrap().last().cloned())
-        }
-    }
+fn witness_quorum_failure_leaves_no_orphan_wal_record_and_does_not_advance_mmr() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("evidential.wal.jsonl");
+    let pki = generate_test_pki();
+    let enclave = provision_test_enclave(0x99);
 
-    let dir = unique_test_dir("anchor-rollback");
-    let wal_path = dir.join("evidential.wal.jsonl");
-    let key_path = dir.join("ml-dsa-65.key.json");
-    let socket_path = dir.join("run").join("evidential.sock");
-    let pinned_pk = generate_and_save_keypair(&key_path).expect("key");
-
-    let faulty_anchor = Arc::new(FaultyAnchor {
-        fail: AtomicBool::new(false),
-        checkpoints: Mutex::new(Vec::new()),
-        pinned_pk: pinned_pk.clone(),
-    });
-
-    let handle = spawn_isolated_daemon(
-        wal_path.clone(),
-        key_path,
-        socket_path,
-        faulty_anchor.clone(),
-        1,
-        PeerCredPolicy::current_uid(),
+    let service = Arc::new(
+        TeeEvidentialService::open(wal_path.clone(), enclave.signer, enclave.quorum)
+            .expect("open service"),
+    );
+    let handle = spawn_mtls_service(
+        service,
+        "127.0.0.1:0",
+        MtlsServerConfig {
+            server_cert_pem: pki.server_cert_pem,
+            server_key_pem: pki.server_key_pem,
+            client_ca_bundle_pem: pki.ca_pem.clone(),
+            allowed_client_spiffe_ids: vec![pki.client_spiffe.clone()],
+            io_timeout: Duration::from_secs(5),
+        },
     )
-    .expect("spawn daemon");
-    let client = handle.client();
+    .expect("spawn mTLS service");
+
+    let client = MtlsEvidentialLogClient::new(MtlsClientConfig {
+        endpoint: handle.endpoint(),
+        server_name: "localhost".to_string(),
+        workload_spiffe_id: pki.client_spiffe,
+        expected_server_spiffe_id: pki.server_spiffe,
+        client_cert_pem: pki.client_cert_pem,
+        client_key_pem: pki.client_key_pem,
+        ca_bundle_pem: pki.ca_pem,
+        pinned_trust: enclave.pinned_trust.clone(),
+        connect_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(5),
+    })
+    .expect("create mTLS client");
 
     // First append succeeds (tree_size = 1).
-    let r0 = client.append(b"ok-0".to_vec(), 100).expect("append 0");
+    let r0 = client.append(b"ok-0".to_vec()).expect("append 0");
     assert_eq!(r0.tree_size, 1);
 
-    // Inject anchor failure: second append MUST fail without touching WAL or MMR.
-    faulty_anchor.fail.store(true, Ordering::SeqCst);
+    // Inject witness quorum outage (2 of 3 offline -> below threshold 2):
+    // second append MUST fail without touching WAL or advancing MMR.
+    enclave.w1.set_online(false);
+    enclave.w2.set_online(false);
     let err = client
-        .append(b"should-rollback".to_vec(), 101)
-        .expect_err("append must fail when anchor fails");
+        .append(b"should-rollback".to_vec())
+        .expect_err("append must fail when witness quorum is lost");
     assert!(matches!(err, EvidentialError::Rejected(_)));
 
     // Confirm WAL still has only 1 line and in-memory len/MMR stayed at 1.
@@ -454,10 +575,11 @@ fn anchor_failure_leaves_no_orphan_wal_record_and_does_not_advance_mmr() {
     assert_eq!(wal_lines, 1, "WAL must not contain orphan record");
     assert_eq!(client.len().expect("len"), 1);
 
-    // Recover anchor: next append succeeds at index 1 / tree_size 2 and verifies cleanly!
-    faulty_anchor.fail.store(false, Ordering::SeqCst);
+    // Recover witnesses: next append succeeds at index 1 / tree_size 2 and verifies cleanly!
+    enclave.w1.set_online(true);
+    enclave.w2.set_online(true);
     let r1 = client
-        .append(b"ok-1-after-recovery".to_vec(), 102)
+        .append(b"ok-1-after-recovery".to_vec())
         .expect("append 1 after recovery");
     assert_eq!(r1.record.index, 1);
     assert_eq!(r1.tree_size, 2);
@@ -465,9 +587,13 @@ fn anchor_failure_leaves_no_orphan_wal_record_and_does_not_advance_mmr() {
     let records = client.all_records().expect("all_records");
     assert_eq!(records.len(), 2);
     let proof = client.consistency_proof(1, 2).expect("consistency proof");
-    verify_records_against_anchor(&records, &r0.checkpoint, Some(&proof), &pinned_pk)
-        .expect("recovered MMR must remain strictly consistent with prior checkpoint");
+    verify_records_against_anchor(
+        &records,
+        &r0.checkpoint,
+        &enclave.pinned_trust,
+        Some(&proof),
+    )
+    .expect("recovered MMR must remain strictly consistent with prior checkpoint");
 
-    drop(handle);
-    let _ = std::fs::remove_dir_all(&dir);
+    handle.shutdown();
 }
