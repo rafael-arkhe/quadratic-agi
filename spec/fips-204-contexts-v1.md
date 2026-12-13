@@ -8,9 +8,9 @@ Todo vetor de teste ML-DSA-65 nos manifestos federados em `tests/vectors/` **DEV
 
 Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os bytes decodificados de `fips204_context_hex` como o parâmetro `ctx` na primitiva `ML-DSA.Verify(pk, M, σ, ctx)` da FIPS 204. Um vetor válido sob um contexto **DEVE** ser rejeitado quando verificado sob qualquer outro contexto.
 
-## Contextos Ativos
+## Contextos Ativos (`Fips204Context::ALL`)
 
-| Identificador | Origem na Pilha `arkhe` | Representação ASCII | `fips204_context_hex` | Comprimento (bytes) |
+| Identificador | Constante Canônica (`arkhe-verify-primitives`) | Representação ASCII | `fips204_context_hex` | Comprimento (bytes) |
 | :--- | :--- | :--- | :--- | ---: |
 | `wormgraph-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-wormgraph-v1"`) | `"arkhe-wormgraph-v1"` | `"61726b68652d776f726d67726170682d7631"` | `18` |
 | `evidential-v2` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-evidential-v2"`) | `"arkhe-evidential-v2"` | `"61726b68652d65766964656e7469616c2d7632"` | `19` |

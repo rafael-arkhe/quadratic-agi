@@ -83,6 +83,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-verify-primitives",
  "blake3",
  "ed25519-dalek",
  "fips204",
