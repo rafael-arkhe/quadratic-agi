@@ -1,7 +1,23 @@
+use arkhe_core::canonical::{decode_canonical, Cbor};
 use arkhe_core::rfc0002::{self, AttestationRecord};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct HybridAttestationRecord {
+    #[serde(flatten)]
+    base: AttestationRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa65_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa65_signature: Option<Vec<u8>>,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn build_record(
@@ -37,7 +53,7 @@ fn build_record(
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode_attestation_cbor<'py>(
     py: Python<'py>,
@@ -54,6 +70,10 @@ fn encode_attestation_cbor<'py>(
     signature_algorithm: Option<String>,
     signer_public_key: Option<Vec<u8>>,
     signature: Option<Vec<u8>>,
+    ed25519_public_key: Option<Vec<u8>>,
+    ed25519_signature: Option<Vec<u8>>,
+    mldsa65_public_key: Option<Vec<u8>>,
+    mldsa65_signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -70,18 +90,122 @@ fn encode_attestation_cbor<'py>(
         signer_public_key,
         signature,
     );
-    PyBytes::new(py, &rec.to_canonical_cbor())
+    let base_cbor = rec.to_canonical_cbor();
+    if ed25519_public_key.is_none()
+        && ed25519_signature.is_none()
+        && mldsa65_public_key.is_none()
+        && mldsa65_signature.is_none()
+    {
+        return PyBytes::new(py, &base_cbor);
+    }
+
+    let Cbor::Map(mut pairs) = decode_canonical(&base_cbor)
+        .expect("canonical CBOR produzido por AttestationRecord deve decodificar")
+    else {
+        unreachable!("AttestationRecord sempre codifica como Cbor::Map");
+    };
+    if let Some(pk) = ed25519_public_key {
+        pairs.push(("ed25519_public_key".into(), Cbor::Bytes(pk)));
+    }
+    if let Some(sig) = ed25519_signature {
+        pairs.push(("ed25519_signature".into(), Cbor::Bytes(sig)));
+    }
+    if let Some(pk) = mldsa65_public_key {
+        pairs.push(("mldsa65_public_key".into(), Cbor::Bytes(pk)));
+    }
+    if let Some(sig) = mldsa65_signature {
+        pairs.push(("mldsa65_signature".into(), Cbor::Bytes(sig)));
+    }
+    PyBytes::new(py, &Cbor::Map(pairs).encode())
 }
 
 #[pyfunction]
 fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
-    let rec = AttestationRecord::from_canonical_cbor(data)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    serde_json::to_string(&rec).map_err(|e| PyValueError::new_err(e.to_string()))
+    let decoded = decode_canonical(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let Cbor::Map(pairs) = decoded else {
+        return Err(PyValueError::new_err(
+            "expected CBOR map for AttestationRecord",
+        ));
+    };
+
+    let mut base_pairs = Vec::with_capacity(pairs.len());
+    let mut ed25519_public_key: Option<Vec<u8>> = None;
+    let mut ed25519_signature: Option<Vec<u8>> = None;
+    let mut mldsa65_public_key: Option<Vec<u8>> = None;
+    let mut mldsa65_signature: Option<Vec<u8>> = None;
+    let mut has_hybrid_fields = false;
+
+    for (k, v) in pairs {
+        match k.as_str() {
+            "ed25519_public_key" => match v {
+                Cbor::Bytes(b) => {
+                    ed25519_public_key = Some(b);
+                    has_hybrid_fields = true;
+                }
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "invalid type for field: ed25519_public_key",
+                    ))
+                }
+            },
+            "ed25519_signature" => match v {
+                Cbor::Bytes(b) => {
+                    ed25519_signature = Some(b);
+                    has_hybrid_fields = true;
+                }
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "invalid type for field: ed25519_signature",
+                    ))
+                }
+            },
+            "mldsa65_public_key" => match v {
+                Cbor::Bytes(b) => {
+                    mldsa65_public_key = Some(b);
+                    has_hybrid_fields = true;
+                }
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "invalid type for field: mldsa65_public_key",
+                    ))
+                }
+            },
+            "mldsa65_signature" => match v {
+                Cbor::Bytes(b) => {
+                    mldsa65_signature = Some(b);
+                    has_hybrid_fields = true;
+                }
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "invalid type for field: mldsa65_signature",
+                    ))
+                }
+            },
+            _ => base_pairs.push((k, v)),
+        }
+    }
+
+    let base = if has_hybrid_fields {
+        let base_cbor = Cbor::Map(base_pairs).encode();
+        AttestationRecord::from_canonical_cbor(&base_cbor)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+    } else {
+        AttestationRecord::from_canonical_cbor(data)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+    };
+
+    let full = HybridAttestationRecord {
+        base,
+        ed25519_public_key,
+        ed25519_signature,
+        mldsa65_public_key,
+        mldsa65_signature,
+    };
+    serde_json::to_string(&full).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_digest(
     name: String,
@@ -97,7 +221,17 @@ fn attestation_digest(
     signature_algorithm: Option<String>,
     signer_public_key: Option<Vec<u8>>,
     signature: Option<Vec<u8>>,
+    ed25519_public_key: Option<Vec<u8>>,
+    ed25519_signature: Option<Vec<u8>>,
+    mldsa65_public_key: Option<Vec<u8>>,
+    mldsa65_signature: Option<Vec<u8>>,
 ) -> String {
+    let _ = (
+        ed25519_public_key,
+        ed25519_signature,
+        mldsa65_public_key,
+        mldsa65_signature,
+    );
     let rec = build_record(
         name,
         item_count,
@@ -117,7 +251,7 @@ fn attestation_digest(
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_signing_message<'py>(
     py: Python<'py>,
@@ -134,7 +268,17 @@ fn attestation_signing_message<'py>(
     signature_algorithm: Option<String>,
     signer_public_key: Option<Vec<u8>>,
     signature: Option<Vec<u8>>,
+    ed25519_public_key: Option<Vec<u8>>,
+    ed25519_signature: Option<Vec<u8>>,
+    mldsa65_public_key: Option<Vec<u8>>,
+    mldsa65_signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
+    let _ = (
+        ed25519_public_key,
+        ed25519_signature,
+        mldsa65_public_key,
+        mldsa65_signature,
+    );
     let rec = build_record(
         name,
         item_count,

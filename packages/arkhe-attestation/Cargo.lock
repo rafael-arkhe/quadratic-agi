@@ -9,6 +9,7 @@ dependencies = [
  "arkhe-core",
  "hex",
  "pyo3",
+ "serde",
  "serde_json",
 ]
 

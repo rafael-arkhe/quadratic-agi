@@ -1110,6 +1110,21 @@ def main(argv=None) -> int:
     if args.write:
         args.target.parent.mkdir(parents=True, exist_ok=True)
         args.target.write_text(rendered, encoding="utf-8")
+        if args.target.resolve() == DEFAULT_VECTORS_PATH.resolve():
+            index_script = REPO_ROOT / "scripts" / "generate_vector_index.py"
+            if index_script.exists():
+                check = subprocess.run(
+                    [sys.executable, str(index_script), "--check"],
+                    capture_output=True,
+                    text=True,
+                )
+                if check.returncode != 0:
+                    print(
+                        "AVISO: tests/golden_vectors.json foi atualizado e tests/vectors/index.json "
+                        "ficou dessincronizado. Execute `python3 scripts/generate_vector_index.py --write` "
+                        "para atualizar o índice federado.",
+                        file=sys.stderr,
+                    )
         return 0
 
     sys.stdout.write(rendered)
