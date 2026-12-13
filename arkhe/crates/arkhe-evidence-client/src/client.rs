@@ -453,8 +453,9 @@ mod tests {
 
         let sim = LocalDevSimulatorClient::new();
         let trust = sim.pinned_trust().clone();
+        let _ = sim.append(b"first-entry".to_vec()).expect("sim append 1");
         let payload = b"quadratic-agi-intent-payload".to_vec();
-        let valid_receipt = sim.append(payload.clone()).expect("sim append");
+        let valid_receipt = sim.append(payload.clone()).expect("sim append 2");
 
         let mut mutated_payload = valid_receipt.clone();
         mutated_payload.record.payload = b"forged-by-mock".to_vec();
@@ -471,8 +472,12 @@ mod tests {
         let mut mutated_root = valid_receipt.clone();
         mutated_root.mmr_root_hex = hex::encode([0x77u8; 32]);
 
-        let mut mutated_proof = valid_receipt.clone();
-        mutated_proof.inclusion_proof.leaf_index = 42;
+        let mut mutated_proof_index = valid_receipt.clone();
+        mutated_proof_index.inclusion_proof.leaf_index = 42;
+
+        let mut mutated_proof_hash = valid_receipt.clone();
+        assert!(!mutated_proof_hash.inclusion_proof.hashes.is_empty());
+        mutated_proof_hash.inclusion_proof.hashes[0][0] ^= 0x01;
 
         let cases: Vec<(&str, EvidentialReceipt, bool)> = vec![
             ("valid", valid_receipt, true),
@@ -481,7 +486,8 @@ mod tests {
             ("record.record_hash", mutated_record_hash, false),
             ("tree_size", mutated_tree_size, false),
             ("mmr_root_hex", mutated_root, false),
-            ("inclusion_proof", mutated_proof, false),
+            ("inclusion_proof.leaf_index", mutated_proof_index, false),
+            ("inclusion_proof.hashes", mutated_proof_hash, false),
         ];
 
         for (label, receipt, expect_ok) in cases {

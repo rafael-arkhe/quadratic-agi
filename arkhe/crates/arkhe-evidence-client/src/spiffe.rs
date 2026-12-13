@@ -211,10 +211,16 @@ mod tests {
         assert!(extract_spiffe_ids_from_cert_der(&[0x30, 0x03, 0x01, 0x02]).is_empty());
 
         let spiffe = "spiffe://arkhe.local/ns/ops/sa/arkhe-agi";
-        let mut der = build_cert_der(vec![SanType::URI(spiffe.try_into().unwrap())], vec![]);
-        der.push(0x00);
-        assert!(extract_spiffe_id_from_cert_der(&der).is_err());
-        assert!(extract_spiffe_ids_from_cert_der(&der).is_empty());
+        let valid_der = build_cert_der(vec![SanType::URI(spiffe.try_into().unwrap())], vec![]);
+
+        let mut trailing = valid_der.clone();
+        trailing.push(0x00);
+        assert!(extract_spiffe_id_from_cert_der(&trailing).is_err());
+        assert!(extract_spiffe_ids_from_cert_der(&trailing).is_empty());
+
+        for cut in 0..valid_der.len() {
+            assert!(extract_spiffe_ids_from_cert_der(&valid_der[..cut]).is_empty());
+        }
     }
 
     #[test]
