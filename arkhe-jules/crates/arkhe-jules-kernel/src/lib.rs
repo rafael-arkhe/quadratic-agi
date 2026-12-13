@@ -4,8 +4,9 @@ pub mod policy;
 pub mod trust_root;
 
 pub use containment::{
-    ContainmentGate, ContainmentRejection, DispatchPermit, GateDecision, IndependentSafetyPlane,
-    JournalLookup, JournalStatus, JournalStore,
+    normalize_intent_text, targets_safety_plane_override, ContainmentGate, ContainmentRejection,
+    DispatchPermit, GateDecision, IndependentSafetyPlane, JournalLookup, JournalStatus,
+    JournalStore,
 };
 pub use evidence::{
     approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
