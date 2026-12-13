@@ -23,6 +23,7 @@ arkhe-jules-journal = { path = "crates/arkhe-jules-journal" }
 arkhe-jules-router = { path = "crates/arkhe-jules-router" }
 arkhe-jules-cost = { path = "crates/arkhe-jules-cost" }
 arkhe-jules-wormgraph = { path = "crates/arkhe-jules-wormgraph" }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
 
 blake3 = "1"
 sha2 = "0.10"

@@ -164,6 +164,9 @@ pub async fn serve_connection(
 
     let response = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
         Ok(DaemonRequest::RunSession(req)) => service.handle_run_session(req).await,
+        Ok(DaemonRequest::Health) => DaemonResponse::Health {
+            health: service.health_response().await,
+        },
         Err(err) => DaemonResponse::Error {
             code: "invalid_request".into(),
             message: format!("malformed IPC request JSON: {err}"),
@@ -181,14 +184,23 @@ pub async fn run_unix_server(
     service: Arc<DaemonService>,
     auth: Arc<PeerAuthPolicy>,
 ) -> Result<(), IpcError> {
+    let mut ticker = tokio::time::interval(Duration::from_secs(5));
     loop {
-        let (stream, _) = listener.accept().await?;
-        let service = service.clone();
-        let auth = auth.clone();
-        tokio::spawn(async move {
-            if let Err(err) = serve_connection(stream, service, auth, MAX_IPC_FRAME_BYTES).await {
-                tracing::warn!(error = %err, "IPC connection failed");
+        tokio::select! {
+            _ = ticker.tick() => {
+                service.heartbeat_lease().beat();
             }
-        });
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                service.heartbeat_lease().beat();
+                let service = service.clone();
+                let auth = auth.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = serve_connection(stream, service, auth, MAX_IPC_FRAME_BYTES).await {
+                        tracing::warn!(error = %err, "IPC connection failed");
+                    }
+                });
+            }
+        }
     }
 }

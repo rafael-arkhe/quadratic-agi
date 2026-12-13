@@ -11,6 +11,7 @@ name = "arkhe-jules-daemon"
 path = "src/main.rs"
 
 [dependencies]
+arkhe-health = { workspace = true }
 arkhe-jules-core = { workspace = true }
 arkhe-jules-client = { workspace = true }
 arkhe-jules-worker = { workspace = true }

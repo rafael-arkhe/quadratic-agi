@@ -32,6 +32,8 @@ pub struct RunSessionRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
     RunSession(RunSessionRequest),
+    /// Consulta estruturada de prontidão e liveness do daemon.
+    Health,
 }
 
 /// Verified execution result returned by `arkhe-jules-daemon`, including
@@ -51,5 +53,11 @@ pub struct RunSessionResult {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok(Box<RunSessionResult>),
-    Error { code: String, message: String },
+    Health {
+        health: arkhe_health::ipc::HealthIpcResponse,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }

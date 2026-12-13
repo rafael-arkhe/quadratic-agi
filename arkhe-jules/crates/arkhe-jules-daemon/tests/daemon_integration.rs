@@ -282,6 +282,7 @@ async fn end_to_end_daemon_ipc_kms_signing_and_offline_audit_verification() {
 
     let result = match resp {
         DaemonResponse::Ok(r) => r,
+        DaemonResponse::Health { .. } => panic!("expected Ok, got Health"),
         DaemonResponse::Error { code, message } => panic!("expected Ok, got [{code}] {message}"),
     };
 
@@ -466,5 +467,52 @@ async fn ipc_enforces_peer_uid_authentication_and_frame_size_limits() {
         resp,
         DaemonResponse::Error { ref code, .. } if code == "ipc_frame_rejected"
     ));
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn ipc_health_probe_reports_ready_and_degraded_on_kms_outage() {
+    let env = TestEnv::new("health-probe");
+    let service = env.build_service().await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let allow_auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let server_handle = tokio::spawn(run_unix_server(listener, service, allow_auth));
+
+    let healthy = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    match healthy {
+        DaemonResponse::Health { health: report } => {
+            assert!(report.alive);
+            assert!(report.ready);
+            assert_eq!(report.service, "arkhe-jules-daemon");
+            assert_eq!(
+                report.components.get("trust_root"),
+                Some(&arkhe_health::ComponentStatus::Ready)
+            );
+            assert_eq!(
+                report.components.get("kms_signer"),
+                Some(&arkhe_health::ComponentStatus::Ready)
+            );
+            assert_eq!(
+                report.components.get("daemon_loop"),
+                Some(&arkhe_health::ComponentStatus::Ready)
+            );
+        }
+        other => panic!("esperava DaemonResponse::Health, recebeu {other:?}"),
+    }
+
+    env.worker_kms.set_unreachable(true);
+    let degraded = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    match degraded {
+        DaemonResponse::Health { health: report } => {
+            assert!(report.alive);
+            assert!(!report.ready);
+            assert_eq!(
+                report.components.get("kms_signer"),
+                Some(&arkhe_health::ComponentStatus::Unavailable)
+            );
+        }
+        other => panic!("esperava DaemonResponse::Health degradado, recebeu {other:?}"),
+    }
+
     server_handle.abort();
 }

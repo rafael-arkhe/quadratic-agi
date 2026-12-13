@@ -151,6 +151,7 @@ pub struct DaemonService {
     worker_signer: Arc<dyn WorkerSigner>,
     executor: Arc<dyn SessionExecutor>,
     review_policy: ReviewPolicy,
+    heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
 
 impl DaemonService {
@@ -207,11 +208,57 @@ impl DaemonService {
             worker_signer,
             executor,
             review_policy: ReviewPolicy::default(),
+            heartbeat: arkhe_health::heartbeat::HeartbeatLease::new(
+                std::time::Duration::from_secs(30),
+            ),
         })
     }
 
     pub fn trust_root_digest(&self) -> ContentHash {
         self.trust_root_digest
+    }
+
+    /// Retorna o lease de heartbeat do laço principal do daemon.
+    pub fn heartbeat_lease(&self) -> Arc<arkhe_health::heartbeat::HeartbeatLease> {
+        Arc::clone(&self.heartbeat)
+    }
+
+    /// Substitui o lease de heartbeat (útil em testes ou configuração de limite customizado).
+    pub fn with_heartbeat_lease(
+        mut self,
+        heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
+    ) -> Self {
+        self.heartbeat = heartbeat;
+        self
+    }
+
+    /// Avalia a prontidão das dependências críticas do daemon (`trust_root`, `kms_signer`, `daemon_loop`).
+    pub async fn health_response(&self) -> arkhe_health::ipc::HealthIpcResponse {
+        struct KmsHealthCheck(Arc<dyn WorkerSigner>);
+
+        #[async_trait]
+        impl arkhe_health::HealthCheck for KmsHealthCheck {
+            fn name(&self) -> &str {
+                "kms_signer"
+            }
+
+            async fn check(&self) -> arkhe_health::ComponentStatus {
+                arkhe_health::ComponentStatus::from_ready(self.0.verifying_key().await.is_ok())
+            }
+        }
+
+        let trust_root_ok = self.keys.get(JULES_MODULE_ID).is_some();
+        let registry = arkhe_health::HealthRegistry::new("arkhe-jules-daemon")
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "trust_root",
+                move || trust_root_ok,
+            ))
+            .with_check(KmsHealthCheck(Arc::clone(&self.worker_signer)))
+            .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
+                "daemon_loop",
+                Arc::clone(&self.heartbeat),
+            ));
+        arkhe_health::ipc::HealthIpcResponse::from_report(registry.readiness().await)
     }
 
     pub fn policy_digest(&self) -> ContentHash {
