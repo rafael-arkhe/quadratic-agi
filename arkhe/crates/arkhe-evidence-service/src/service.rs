@@ -47,7 +47,7 @@ pub struct TeeEvidentialService {
     signer: Arc<dyn EnclaveSigner>,
     quorum: Arc<WitnessQuorumAnchor>,
     #[cfg(test)]
-    fail_next_wal_write: AtomicBool,
+    fail_next_wal_write: Arc<AtomicBool>,
 }
 
 impl TeeEvidentialService {
@@ -91,7 +91,7 @@ impl TeeEvidentialService {
             signer,
             quorum,
             #[cfg(test)]
-            fail_next_wal_write: AtomicBool::new(false),
+            fail_next_wal_write: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -144,26 +144,24 @@ impl TeeEvidentialService {
                     Err(e) => return RpcResponse::Err(format!("serialize error: {e}")),
                 };
 
-                // Persist and sync WAL BEFORE contacting remote witnesses so a WAL write
-                // failure never advances witness state ahead of durable storage.
                 #[cfg(test)]
                 if self.fail_next_wal_write.swap(false, Ordering::SeqCst) {
-                    return RpcResponse::Err(
-                        "wal write failed: injected WAL write error".to_string(),
-                    );
+                    return RpcResponse::Err("wal write failed: injected fault".to_string());
                 }
 
-                let pre_write_len = match append_wal_line(&state.wal_path, &line) {
+                // Persiste e sincroniza o WAL ANTES de contatar o quórum de testemunhas,
+                // guardando o tamanho anterior para rollback atômico se o quórum falhar.
+                let pre_wal_len = match append_wal_line(&state.wal_path, &line) {
                     Ok(len) => len,
                     Err(e) => return RpcResponse::Err(format!("wal write failed: {e}")),
                 };
 
-                // Obtain remote witness quorum co-signatures; on quorum failure, truncate
-                // the WAL back to `pre_write_len` and fail closed without mutating memory.
+                // Obtém coassinaturas do quórum remoto antes de confirmar em memória ou emitir recibo.
+                // Em caso de falha no quórum, trunca o WAL de volta ao tamanho anterior (fail-closed).
                 let cosigned_checkpoint = match self.quorum.anchor_and_cosign(unsigned_witness_cp) {
                     Ok(cp) => cp,
                     Err(e) => {
-                        let _ = rollback_wal(&state.wal_path, pre_write_len);
+                        let _ = rollback_wal(&state.wal_path, pre_wal_len);
                         return RpcResponse::Err(format!("witness quorum failed: {e}"));
                     }
                 };
@@ -204,23 +202,39 @@ impl TeeEvidentialService {
     }
 }
 
+fn open_wal_append_file(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn append_wal_line(path: &Path, line: &str) -> Result<u64, std::io::Error> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let pre_write_len = file.metadata()?.len();
+    let mut file = open_wal_append_file(path)?;
+    let pre_len = file.metadata()?.len();
     let write_res = writeln!(file, "{line}")
         .and_then(|()| file.flush())
         .and_then(|()| file.sync_all());
     if let Err(e) = write_res {
-        let _ = file.set_len(pre_write_len);
+        let _ = file.set_len(pre_len);
         let _ = file.sync_all();
         return Err(e);
     }
-    Ok(pre_write_len)
+    Ok(pre_len)
 }
 
-fn rollback_wal(path: &Path, pre_write_len: u64) -> Result<(), std::io::Error> {
+fn rollback_wal(path: &Path, pre_len: u64) -> Result<(), std::io::Error> {
     let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(pre_write_len)?;
+    file.set_len(pre_len)?;
     file.sync_all()?;
     Ok(())
 }
@@ -559,239 +573,193 @@ mod tests {
         assert!(body.contains("http_request_duration_seconds_bucket"));
     }
 
-    struct CountingWitness {
-        inner: InMemoryWitness,
-        cosign_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl CountingWitness {
-        fn new(id: &str, seed: [u8; 32]) -> Self {
-            Self {
-                inner: InMemoryWitness::new(id, seed),
-                cosign_calls: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-
-        fn calls(&self) -> usize {
-            self.cosign_calls.load(Ordering::SeqCst)
-        }
-    }
-
-    impl crate::witness::RemoteWitness for CountingWitness {
-        fn witness_id(&self) -> &str {
-            self.inner.witness_id()
-        }
-
-        fn public_key_hex(&self) -> String {
-            self.inner.public_key_hex()
-        }
-
-        fn cosign(
-            &self,
-            checkpoint: &SignedCheckpoint,
-            trust: &PinnedEnclaveTrust,
-        ) -> Result<arkhe_evidence_client::WitnessCosignature, EvidentialError> {
-            self.cosign_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.cosign(checkpoint, trust)
-        }
-    }
-
-    fn build_test_quorum_service(
-        wal_path: &Path,
-        quorum_threshold: usize,
+    fn build_quorum_test_service(
+        wal_path: PathBuf,
     ) -> (
-        TeeEvidentialService,
+        Arc<TeeEvidentialService>,
         Arc<SealedEnclaveSigner>,
-        Arc<WitnessQuorumAnchor>,
         Vec<Arc<InMemoryWitness>>,
         PinnedEnclaveTrust,
     ) {
         let root_sk = Ed25519SigningKey::from_bytes(&[9u8; 32]);
         let measurement = "bb".repeat(32);
         let signer = Arc::new(
-            SealedEnclaveSigner::provision(
-                TeePlatform::AwsNitroEnclave,
-                measurement.clone(),
-                &root_sk,
-            )
-            .unwrap(),
+            SealedEnclaveSigner::provision(TeePlatform::HsmKms, measurement.clone(), &root_sk)
+                .expect("provision signer"),
         );
-        let w1 = Arc::new(InMemoryWitness::new("w1", [11u8; 32]));
-        let w2 = Arc::new(InMemoryWitness::new("w2", [12u8; 32]));
-        let w3 = Arc::new(InMemoryWitness::new("w3", [13u8; 32]));
-        let trusted_witnesses = vec![
-            w1.trusted_descriptor(),
-            w2.trusted_descriptor(),
-            w3.trusted_descriptor(),
-        ];
+        let w1 = Arc::new(InMemoryWitness::new("witness-alpha", [11u8; 32]));
+        let w2 = Arc::new(InMemoryWitness::new("witness-beta", [12u8; 32]));
+        let w3 = Arc::new(InMemoryWitness::new("witness-gamma", [13u8; 32]));
         let trust = PinnedEnclaveTrust {
-            expected_platform: TeePlatform::AwsNitroEnclave,
+            expected_platform: TeePlatform::HsmKms,
             expected_measurement_hex: measurement,
             attestation_root_public_key_hex: hex::encode(root_sk.verifying_key().to_bytes()),
             pinned_public_key_hex: signer.public_key_hex(),
-            trusted_witnesses,
-            witness_quorum_threshold: quorum_threshold,
+            trusted_witnesses: vec![
+                w1.trusted_descriptor(),
+                w2.trusted_descriptor(),
+                w3.trusted_descriptor(),
+            ],
+            witness_quorum_threshold: 2,
         };
-        let witnesses: Vec<Arc<dyn crate::witness::RemoteWitness>> =
-            vec![w1.clone(), w2.clone(), w3.clone()];
+        let witnesses_dyn: Vec<Arc<dyn crate::witness::RemoteWitness>> = vec![
+            Arc::clone(&w1) as _,
+            Arc::clone(&w2) as _,
+            Arc::clone(&w3) as _,
+        ];
         let quorum =
-            Arc::new(WitnessQuorumAnchor::new(witnesses, quorum_threshold, trust.clone()).unwrap());
-        let svc = TeeEvidentialService::open(wal_path, signer.clone(), quorum.clone()).unwrap();
-        (svc, signer, quorum, vec![w1, w2, w3], trust)
+            Arc::new(WitnessQuorumAnchor::new(witnesses_dyn, 2, trust.clone()).expect("quorum"));
+        let svc = Arc::new(
+            TeeEvidentialService::open(wal_path, Arc::clone(&signer) as _, quorum)
+                .expect("open service"),
+        );
+        (svc, signer, vec![w1, w2, w3], trust)
     }
 
     #[test]
-    fn wal_write_failure_leaves_witness_quorum_state_untouched() {
-        let dir = tempdir().unwrap();
+    fn wal_write_failure_does_not_advance_witness_state_and_next_append_succeeds() {
+        let dir = tempdir().expect("tempdir");
         let wal_path = dir.path().join("evidence.wal");
+        let (svc, _signer, witnesses, trust) = build_quorum_test_service(wal_path.clone());
 
-        let root_sk = Ed25519SigningKey::from_bytes(&[17u8; 32]);
-        let measurement = "cc".repeat(32);
-        let signer = Arc::new(
-            SealedEnclaveSigner::provision(
-                TeePlatform::AwsNitroEnclave,
-                measurement.clone(),
-                &root_sk,
-            )
-            .unwrap(),
-        );
-        let w1 = Arc::new(CountingWitness::new("w1", [21u8; 32]));
-        let w2 = Arc::new(CountingWitness::new("w2", [22u8; 32]));
-        let trust = PinnedEnclaveTrust {
-            expected_platform: TeePlatform::AwsNitroEnclave,
-            expected_measurement_hex: measurement,
-            attestation_root_public_key_hex: hex::encode(root_sk.verifying_key().to_bytes()),
-            pinned_public_key_hex: signer.public_key_hex(),
-            trusted_witnesses: vec![w1.inner.trusted_descriptor(), w2.inner.trusted_descriptor()],
-            witness_quorum_threshold: 2,
+        // Primeiro append válido para estabelecer estado inicial.
+        let first = svc.handle_request(RpcRequest::Append {
+            payload: b"evento-1".to_vec(),
+        });
+        let first_receipt = match first {
+            RpcResponse::Receipt(r) => r,
+            other => panic!("esperado Receipt no primeiro append, obtido {other:?}"),
         };
-        let quorum = Arc::new(
-            WitnessQuorumAnchor::new(vec![w1.clone(), w2.clone()], 2, trust.clone()).unwrap(),
-        );
-        let svc = TeeEvidentialService::open(&wal_path, signer, quorum.clone()).unwrap();
-
-        // First append succeeds normally.
-        let r0 = svc.handle_request(RpcRequest::Append {
-            payload: b"record-0".to_vec(),
-        });
-        assert!(matches!(r0, RpcResponse::Receipt(_)));
-        assert_eq!(w1.calls(), 1);
-        assert_eq!(w2.calls(), 1);
-        assert_eq!(quorum.latest_checkpoint().unwrap().tree_size, 1);
-        let wal_len_after_r0 = std::fs::metadata(&wal_path).unwrap().len();
-
-        // Inject WAL write failure: witness quorum MUST NOT be invoked or mutated.
-        svc.inject_next_wal_write_failure();
-        let failed = svc.handle_request(RpcRequest::Append {
-            payload: b"record-fail".to_vec(),
-        });
-        match failed {
-            RpcResponse::Err(msg) => assert!(msg.contains("wal write failed"), "msg={msg}"),
-            other => panic!("expected WAL write error, got {other:?}"),
+        assert_eq!(first_receipt.tree_size, 1);
+        first_receipt
+            .checkpoint
+            .verify_pinned(&trust)
+            .expect("checkpoint 1 válido");
+        for w in &witnesses {
+            assert_eq!(
+                w.last_seen(),
+                Some((1, first_receipt.mmr_root_hex.clone())),
+                "testemunha deve registrar tree_size=1"
+            );
         }
-        assert_eq!(w1.calls(), 1, "witness 1 must not be called on WAL failure");
-        assert_eq!(w2.calls(), 1, "witness 2 must not be called on WAL failure");
-        assert_eq!(quorum.latest_checkpoint().unwrap().tree_size, 1);
-        assert_eq!(
-            std::fs::metadata(&wal_path).unwrap().len(),
-            wal_len_after_r0
+
+        // Injeta falha de escrita no WAL no próximo append.
+        svc.fail_next_wal_write.store(true, Ordering::SeqCst);
+        let failed = svc.handle_request(RpcRequest::Append {
+            payload: b"evento-falha-wal".to_vec(),
+        });
+        assert!(
+            matches!(failed, RpcResponse::Err(ref msg) if msg.contains("wal write failed")),
+            "falha injetada de WAL deve retornar erro: {failed:?}"
         );
+
+        // Nenhuma testemunha pode ter avançado além de tree_size=1.
+        for w in &witnesses {
+            assert_eq!(
+                w.last_seen(),
+                Some((1, first_receipt.mmr_root_hex.clone())),
+                "estado last_seen da testemunha não pode avançar após falha de WAL"
+            );
+        }
         assert!(matches!(
             svc.handle_request(RpcRequest::Len),
             RpcResponse::Len(1)
         ));
 
-        // Subsequent append succeeds cleanly with index 1 and tree_size 2.
-        let r1 = svc.handle_request(RpcRequest::Append {
-            payload: b"record-1".to_vec(),
+        // O append seguinte deve ter sucesso sem falsos positivos de equivocação.
+        let second = svc.handle_request(RpcRequest::Append {
+            payload: b"evento-2-recuperado".to_vec(),
         });
-        match r1 {
-            RpcResponse::Receipt(receipt) => {
-                assert_eq!(receipt.record.index, 1);
-                assert_eq!(receipt.tree_size, 2);
-                receipt.checkpoint.verify_pinned(&trust).unwrap();
-            }
-            other => panic!("expected Receipt after recovery, got {other:?}"),
+        let second_receipt = match second {
+            RpcResponse::Receipt(r) => r,
+            other => panic!("esperado Receipt após recuperação de WAL, obtido {other:?}"),
+        };
+        assert_eq!(second_receipt.tree_size, 2);
+        second_receipt
+            .checkpoint
+            .verify_pinned(&trust)
+            .expect("checkpoint 2 válido");
+        for w in &witnesses {
+            assert_eq!(
+                w.last_seen(),
+                Some((2, second_receipt.mmr_root_hex.clone()))
+            );
         }
-        assert_eq!(w1.calls(), 2);
-        assert_eq!(w2.calls(), 2);
-        assert_eq!(quorum.latest_checkpoint().unwrap().tree_size, 2);
     }
 
     #[test]
-    fn quorum_failure_rolls_back_wal_via_truncation() {
-        let dir = tempdir().unwrap();
-        let wal_path = dir.path().join("evidence.wal");
-        let (svc, signer, quorum, witnesses, _trust) = build_test_quorum_service(&wal_path, 2);
+    fn quorum_unavailability_rolls_back_wal_and_fails_closed() {
+        let dir = tempdir().expect("tempdir");
+        let wal_path = dir.path().join("rollback.wal");
+        let (svc, _signer, witnesses, trust) = build_quorum_test_service(wal_path.clone());
 
-        let r0 = svc.handle_request(RpcRequest::Append {
-            payload: b"committed-0".to_vec(),
+        // Primeiro append bem-sucedido.
+        let r1 = svc.handle_request(RpcRequest::Append {
+            payload: b"ok-1".to_vec(),
         });
-        assert!(matches!(r0, RpcResponse::Receipt(_)));
-        let wal_len_before = std::fs::metadata(&wal_path).unwrap().len();
-        assert!(wal_len_before > 0);
+        assert!(matches!(r1, RpcResponse::Receipt(_)));
+        let wal_len_after_first = std::fs::metadata(&wal_path).expect("wal metadata").len();
+        assert!(wal_len_after_first > 0);
 
-        // Take 2 of 3 witnesses offline so quorum (2) cannot be reached.
+        // Derruba 2 de 3 testemunhas (quórum 2-de-3 fica indisponível).
         witnesses[0].set_online(false);
         witnesses[1].set_online(false);
 
-        let resp = svc.handle_request(RpcRequest::Append {
-            payload: b"uncommitted-1".to_vec(),
+        let failed = svc.handle_request(RpcRequest::Append {
+            payload: b"sem-quorum".to_vec(),
         });
-        match resp {
-            RpcResponse::Err(msg) => assert!(msg.contains("witness quorum failed"), "msg={msg}"),
-            other => panic!("expected quorum failure, got {other:?}"),
-        }
+        assert!(
+            matches!(failed, RpcResponse::Err(ref msg) if msg.contains("witness quorum failed")),
+            "append sem quórum deve falhar fechado: {failed:?}"
+        );
 
-        // WAL must be truncated back to its exact pre-append length and memory untouched.
+        // WAL deve ter sido truncado de volta ao tamanho exato após o primeiro registro.
+        let wal_len_after_rollback = std::fs::metadata(&wal_path).expect("wal metadata").len();
         assert_eq!(
-            std::fs::metadata(&wal_path).unwrap().len(),
-            wal_len_before,
-            "WAL must be rolled back on quorum failure"
+            wal_len_after_rollback, wal_len_after_first,
+            "WAL deve sofrer rollback exato quando o quórum falha"
         );
         assert!(matches!(
             svc.handle_request(RpcRequest::Len),
             RpcResponse::Len(1)
         ));
-        assert_eq!(quorum.latest_checkpoint().unwrap().tree_size, 1);
 
-        // Reopening from WAL recovers only the single committed record.
-        let reopened = TeeEvidentialService::open(&wal_path, signer, quorum).unwrap();
-        assert!(matches!(
-            reopened.handle_request(RpcRequest::Len),
-            RpcResponse::Len(1)
-        ));
+        // Restaura testemunhas e confirma que o próximo append funciona normalmente.
+        witnesses[0].set_online(true);
+        witnesses[1].set_online(true);
+        let r2 = svc.handle_request(RpcRequest::Append {
+            payload: b"ok-2".to_vec(),
+        });
+        let receipt2 = match r2 {
+            RpcResponse::Receipt(r) => r,
+            other => panic!("esperado Receipt após restauração do quórum, obtido {other:?}"),
+        };
+        assert_eq!(receipt2.tree_size, 2);
+        receipt2
+            .checkpoint
+            .verify_pinned(&trust)
+            .expect("checkpoint 2 válido");
     }
 
     #[test]
-    fn witness_detects_equivocation_and_tree_size_regression() {
+    fn witness_rejects_equivocation_and_tree_size_regression() {
         use crate::witness::RemoteWitness;
 
-        let root_sk = Ed25519SigningKey::from_bytes(&[31u8; 32]);
-        let measurement = "dd".repeat(32);
-        let signer = SealedEnclaveSigner::provision(
-            TeePlatform::AwsNitroEnclave,
-            measurement.clone(),
-            &root_sk,
-        )
-        .unwrap();
-        let witness = InMemoryWitness::new("w-eq", [32u8; 32]);
-        let trust = PinnedEnclaveTrust {
-            expected_platform: TeePlatform::AwsNitroEnclave,
-            expected_measurement_hex: measurement,
-            attestation_root_public_key_hex: hex::encode(root_sk.verifying_key().to_bytes()),
-            pinned_public_key_hex: signer.public_key_hex(),
-            trusted_witnesses: vec![witness.trusted_descriptor()],
-            witness_quorum_threshold: 1,
-        };
+        let dir = tempdir().expect("tempdir");
+        let wal_path = dir.path().join("equivocation.wal");
+        let (_svc, signer, witnesses, trust) = build_quorum_test_service(wal_path);
 
-        let make_cp = |tree_size: u64, root: [u8; 32], record_hash: [u8; 32], ts: u64| {
-            let msg = SignedCheckpoint::signing_bytes(tree_size, &root, &record_hash, ts);
-            let sig = signer.sign_checkpoint(&msg).unwrap();
+        let root_a = [0x11u8; 32];
+        let root_b = [0x22u8; 32];
+        let rec_hash = [0x33u8; 32];
+
+        let make_cp = |tree_size: u64, root: [u8; 32], ts: u64| -> SignedCheckpoint {
+            let msg = SignedCheckpoint::signing_bytes(tree_size, &root, &rec_hash, ts);
+            let sig = signer.sign_checkpoint(&msg).expect("sign cp");
             SignedCheckpoint {
                 tree_size,
                 mmr_root_hex: hex::encode(root),
-                latest_record_hash_hex: hex::encode(record_hash),
+                latest_record_hash_hex: hex::encode(rec_hash),
                 timestamp: ts,
                 public_key_hex: signer.public_key_hex(),
                 signature_hex: hex::encode(sig),
@@ -800,22 +768,30 @@ mod tests {
             }
         };
 
-        // Valid checkpoint at tree_size = 2.
-        let cp_valid = make_cp(2, [0xaa; 32], [0x10; 32], 100);
-        assert!(witness.cosign(&cp_valid, &trust).is_ok());
+        // Checkpoint legítimo em tree_size = 2.
+        let cp2_a = make_cp(2, root_a, 1_700_000_002);
+        witnesses[0]
+            .cosign(&cp2_a, &trust)
+            .expect("primeira coassinatura em tree_size=2 deve passar");
 
-        // Equivocation: same tree_size = 2 with a different MMR root must be rejected.
-        let cp_equivocation = make_cp(2, [0xbb; 32], [0x11; 32], 101);
-        let eq_err = witness
-            .cosign(&cp_equivocation, &trust)
-            .expect_err("equivocation must be rejected");
-        assert!(matches!(eq_err, EvidentialError::AnchorMismatch(_)));
+        // Equivocação: mesmo tree_size = 2 com raiz MMR diferente.
+        let cp2_b = make_cp(2, root_b, 1_700_000_003);
+        let err_eq = witnesses[0]
+            .cosign(&cp2_b, &trust)
+            .expect_err("equivocação no mesmo tree_size deve ser rejeitada");
+        assert!(
+            err_eq.to_string().contains("equivocation"),
+            "erro inesperado para equivocação: {err_eq}"
+        );
 
-        // Regression: smaller tree_size = 1 must be rejected.
-        let cp_regression = make_cp(1, [0xcc; 32], [0x12; 32], 102);
-        let reg_err = witness
-            .cosign(&cp_regression, &trust)
-            .expect_err("tree_size regression must be rejected");
-        assert!(matches!(reg_err, EvidentialError::AnchorMismatch(_)));
+        // Regressão: tree_size = 1 < 2.
+        let cp1 = make_cp(1, root_a, 1_700_000_004);
+        let err_reg = witnesses[0]
+            .cosign(&cp1, &trust)
+            .expect_err("regressão de tree_size deve ser rejeitada");
+        assert!(
+            err_reg.to_string().contains("regression"),
+            "erro inesperado para regressão: {err_reg}"
+        );
     }
 }

@@ -21,28 +21,84 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGET_FILE = REPO_ROOT / "tests" / "vectors" / "afir_mldsa65_v1.json"
 MANIFEST_PATH = REPO_ROOT / "arkhe" / "Cargo.toml"
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import generate_vectors  # noqa: E402
+
+
+def _resolve_fips204_helper() -> list[str]:
+    debug_bin = REPO_ROOT / "arkhe" / "target" / "debug" / "generate_fips204_vectors"
+    if debug_bin.is_file():
+        return [str(debug_bin)]
+    release_bin = REPO_ROOT / "arkhe" / "target" / "release" / "generate_fips204_vectors"
+    if release_bin.is_file():
+        return [str(release_bin)]
+    return [
+        "cargo",
+        "run",
+        "--quiet",
+        "--manifest-path",
+        str(MANIFEST_PATH),
+        "-p",
+        "arkhe-crypto",
+        "--bin",
+        "generate_fips204_vectors",
+        "--",
+    ]
+
+
+def _migrated_afir_receipt_vectors() -> list[dict]:
+    """Migra os recibos AFiR (perfis 0x01 e 0x03) de golden_vectors.json,
+    deduplicando os casos negativos já cobertos por AFIR-MLDSA65-004..006."""
+    migrated = []
+    for vec in generate_vectors._build_afir_vectors():
+        if vec["id"] not in {"AFIR-001", "AFIR-003"}:
+            continue
+        inp = vec["input"]
+        migrated.append(
+            {
+                "id": vec["id"],
+                "description": vec["description"],
+                "algorithm": inp["algorithm"],
+                "context_id": "afir-v2",
+                "fips204_context_hex": inp["fips204_context_hex"],
+                "fips204_context_ascii": inp["fips204_context"],
+                "profile_byte": inp["profile_byte"],
+                "receipt": inp["receipt"],
+                "seed_hex": inp["keygen_seed_hex"],
+                "sign_seed_hex": inp["sign_seed_hex"],
+                "message_hex": inp["payload_hex"],
+                "payload_blake3_hex": inp["payload_blake3_hex"],
+                "public_key_hex": inp["public_key_hex"],
+                "signature_hex": inp["signature_hex"],
+                "expected_valid": vec["expected_output"]["valid"],
+            }
+        )
+    return migrated
+
 
 def generate_content() -> str:
     result = subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--quiet",
-            "--manifest-path",
-            str(MANIFEST_PATH),
-            "-p",
-            "arkhe-crypto",
-            "--bin",
-            "generate_fips204_vectors",
-            "--",
-            "afir",
-        ],
+        _resolve_fips204_helper() + ["afir"],
         cwd=REPO_ROOT,
         check=True,
         capture_output=True,
         text=True,
     )
     parsed = json.loads(result.stdout)
+    active_contexts = parsed.setdefault("active_contexts", [])
+    if not any(ctx.get("id") == "afir-v2" for ctx in active_contexts):
+        active_contexts.append(
+            {
+                "id": "afir-v2",
+                "source": "scripts/generate_vectors.py:L386",
+                "ascii": "arkhe-afir-v2",
+                "fips204_context_hex": b"arkhe-afir-v2".hex(),
+                "length_bytes": len(b"arkhe-afir-v2"),
+            }
+        )
+    parsed["vectors"].extend(_migrated_afir_receipt_vectors())
     # Garante invariante normativa: todo vetor ML-DSA-65 possui fips204_context_hex.
     for vec in parsed.get("vectors", []):
         if "fips204_context_hex" not in vec:
