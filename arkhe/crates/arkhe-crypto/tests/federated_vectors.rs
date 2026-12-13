@@ -92,7 +92,11 @@ fn verify_mldsa65_manifest(path: &Path) {
     );
 
     for vec in &manifest.vectors {
-        assert_eq!(vec.algorithm, "ML-DSA-65", "algoritmo inesperado em {}", vec.id);
+        assert_eq!(
+            vec.algorithm, "ML-DSA-65",
+            "algoritmo inesperado em {}",
+            vec.id
+        );
 
         let ctx = hex::decode(&vec.fips204_context_hex)
             .unwrap_or_else(|e| panic!("fips204_context_hex inválido em {}: {e}", vec.id));
@@ -114,8 +118,8 @@ fn verify_mldsa65_manifest(path: &Path) {
             .try_into()
             .expect("tamanho de assinatura ML-DSA-65");
 
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
-            .expect("chave pública ML-DSA-65 válida");
+        let pk =
+            ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).expect("chave pública ML-DSA-65 válida");
         let verified = pk.verify(&msg, &sig_bytes, &ctx);
         assert_eq!(
             verified, vec.expected_valid,
@@ -156,10 +160,7 @@ fn federated_index_and_manifests_are_consistent_and_valid() {
         let raw_val: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&full_path).expect("read manifest"))
                 .expect("json");
-        let count = raw_val["vectors"]
-            .as_array()
-            .expect("array vectors")
-            .len();
+        let count = raw_val["vectors"].as_array().expect("array vectors").len();
         assert_eq!(count, entry.vector_count);
     }
 
@@ -186,7 +187,11 @@ fn federated_index_and_manifests_are_consistent_and_valid() {
             vec.id
         );
         if vec.collateral_validity.is_none() {
-            assert_eq!(vec.expected_verify_async, "reject", "sem colateral deve falhar em {}", vec.id);
+            assert_eq!(
+                vec.expected_verify_async, "reject",
+                "sem colateral deve falhar em {}",
+                vec.id
+            );
         }
     }
 }
