@@ -5,11 +5,13 @@ use arkhe_crypto::{
 };
 use serde::{Deserialize, Serialize};
 
-const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v1";
+pub const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentChannel {
     pub channel_id: Digest32,
+    pub chain_id: u64,
+    pub verifying_contract: [u8; 20],
     pub sender: String,
     pub sender_pubkey: MlDsa65PublicKey,
     pub recipient: String,
@@ -26,7 +28,22 @@ impl PaymentChannel {
         recipient: String,
         deposit: u64,
     ) -> Self {
+        Self::new_with_domain(sender, sender_pubkey, recipient, deposit, 0, [0u8; 20])
+    }
+
+    pub fn new_with_domain(
+        sender: String,
+        sender_pubkey: MlDsa65PublicKey,
+        recipient: String,
+        deposit: u64,
+        chain_id: u64,
+        verifying_contract: [u8; 20],
+    ) -> Self {
         let mut id_input = Vec::new();
+        id_input.extend_from_slice(&chain_id.to_be_bytes());
+        id_input.push(b':');
+        id_input.extend_from_slice(&verifying_contract);
+        id_input.push(b':');
         id_input.extend_from_slice(sender.as_bytes());
         id_input.push(b':');
         id_input.extend_from_slice(&sender_pubkey.key_bytes);
@@ -38,6 +55,8 @@ impl PaymentChannel {
 
         Self {
             channel_id,
+            chain_id,
+            verifying_contract,
             sender,
             sender_pubkey,
             recipient,
@@ -48,8 +67,14 @@ impl PaymentChannel {
         }
     }
 
+    /// Returns the BLAKE3 hash of the sender's pinned ML-DSA-65 public key, matching
+    /// `senderPubkeyHash` committed on `PaymentChannel.sol`.
+    pub fn sender_pubkey_hash(&self) -> Digest32 {
+        arkhe_core::hash_blake3(&self.sender_pubkey.key_bytes)
+    }
+
     /// Streams an incremental payment using checked `u64` arithmetic and signs the canonical
-    /// settlement payload with the sender's ML-DSA-65 keypair.
+    /// domain-bound settlement payload with the sender's ML-DSA-65 keypair.
     pub fn stream_payment(
         &mut self,
         amount: u64,
@@ -74,8 +99,13 @@ impl PaymentChannel {
             .checked_add(1)
             .ok_or(ChannelError::ArithmeticOverflow)?;
 
-        let canonical_payload =
-            StreamingSettlement::canonical_payload(&self.channel_id, next_settled, next_nonce);
+        let canonical_payload = StreamingSettlement::canonical_payload(
+            self.chain_id,
+            &self.verifying_contract,
+            &self.channel_id,
+            next_settled,
+            next_nonce,
+        );
         let settlement_digest = arkhe_core::hash_blake3(&canonical_payload);
         let signature = sender_keypair.sign(&canonical_payload);
 
@@ -83,6 +113,8 @@ impl PaymentChannel {
         self.nonce = next_nonce;
 
         Ok(StreamingSettlement {
+            chain_id: self.chain_id,
+            verifying_contract: self.verifying_contract,
             channel_id: self.channel_id,
             cumulative_amount: self.settled_amount,
             nonce: self.nonce,
@@ -99,6 +131,8 @@ impl PaymentChannel {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamingSettlement {
+    pub chain_id: u64,
+    pub verifying_contract: [u8; 20],
     pub channel_id: Digest32,
     pub cumulative_amount: u64,
     pub nonce: u64,
@@ -108,10 +142,20 @@ pub struct StreamingSettlement {
 }
 
 impl StreamingSettlement {
-    /// Returns the canonical domain-separated payload bytes signed by the sender.
-    pub fn canonical_payload(channel_id: &Digest32, cumulative_amount: u64, nonce: u64) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 32 + 8 + 8);
+    /// Returns the canonical domain-separated payload bytes signed by the sender using ML-DSA-65
+    /// and hashed with BLAKE3, bound to `chain_id` and `verifying_contract` to prevent
+    /// cross-chain and cross-contract voucher replay.
+    pub fn canonical_payload(
+        chain_id: u64,
+        verifying_contract: &[u8; 20],
+        channel_id: &Digest32,
+        cumulative_amount: u64,
+        nonce: u64,
+    ) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(SETTLEMENT_DOMAIN.len() + 8 + 20 + 32 + 8 + 8);
         payload.extend_from_slice(SETTLEMENT_DOMAIN);
+        payload.extend_from_slice(&chain_id.to_be_bytes());
+        payload.extend_from_slice(verifying_contract);
         payload.extend_from_slice(channel_id.as_bytes());
         payload.extend_from_slice(&cumulative_amount.to_be_bytes());
         payload.extend_from_slice(&nonce.to_be_bytes());
@@ -121,8 +165,13 @@ impl StreamingSettlement {
     /// Verifies the settlement digest and ML-DSA-65 signature offline against a pinned
     /// [`TrustRootRegistry`].
     pub fn verify_offline(&self, trust_roots: &TrustRootRegistry) -> Result<(), ChannelError> {
-        let canonical =
-            Self::canonical_payload(&self.channel_id, self.cumulative_amount, self.nonce);
+        let canonical = Self::canonical_payload(
+            self.chain_id,
+            &self.verifying_contract,
+            &self.channel_id,
+            self.cumulative_amount,
+            self.nonce,
+        );
         let expected_digest = arkhe_core::hash_blake3(&canonical);
         if self.settlement_digest != expected_digest {
             return Err(ChannelError::InvalidSettlementDigest);
@@ -182,14 +231,19 @@ mod tests {
             .register_mldsa65(sender_kp.public.clone())
             .unwrap();
 
-        let mut chan = PaymentChannel::new(
+        let verifying_contract = [0x42u8; 20];
+        let mut chan = PaymentChannel::new_with_domain(
             "agent_alice".into(),
             sender_kp.public.clone(),
             "worker_bob".into(),
             1000,
+            31337,
+            verifying_contract,
         );
         let s1 = chan.stream_payment(200, &sender_kp).unwrap();
         assert_eq!(s1.cumulative_amount, 200);
+        assert_eq!(s1.chain_id, 31337);
+        assert_eq!(s1.verifying_contract, verifying_contract);
         assert!(s1.verify_offline(&trust_roots).is_ok());
 
         let s2 = chan.stream_payment(300, &sender_kp).unwrap();
@@ -202,6 +256,22 @@ mod tests {
         tampered.cumulative_amount = 999;
         assert_eq!(
             tampered.verify_offline(&trust_roots),
+            Err(ChannelError::InvalidSettlementDigest)
+        );
+
+        // Tampering with chain_id fails verification
+        let mut wrong_chain = s2.clone();
+        wrong_chain.chain_id = 1;
+        assert_eq!(
+            wrong_chain.verify_offline(&trust_roots),
+            Err(ChannelError::InvalidSettlementDigest)
+        );
+
+        // Tampering with verifying_contract fails verification
+        let mut wrong_contract = s2.clone();
+        wrong_contract.verifying_contract = [0x99u8; 20];
+        assert_eq!(
+            wrong_contract.verify_offline(&trust_roots),
             Err(ChannelError::InvalidSettlementDigest)
         );
 

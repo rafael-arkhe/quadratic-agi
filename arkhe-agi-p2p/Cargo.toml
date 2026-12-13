@@ -7,6 +7,7 @@ members = []
 exclude = [
     "crates/common/arkhe-crypto",
     "crates/common/arkhe-test-utils",
+    "crates/common/arkhe-zkvm-guest",
     "crates/l1-distribution/arkhe-omninode-client",
     "crates/l1-distribution/arkhe-hyperspace-sdk",
     "crates/l1-distribution/arkhe-petals-adapter",

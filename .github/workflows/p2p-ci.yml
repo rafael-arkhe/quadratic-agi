@@ -57,3 +57,16 @@ jobs:
 
       - name: Cargo Test
         run: cargo test --workspace
+
+      - name: zkVM Guest Format, Clippy, and Integration Tests
+        working-directory: arkhe-agi-p2p/crates/common/arkhe-zkvm-guest
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Verify Deterministic Guest ELF Hash
+        run: bash scripts/verify_zkvm_guest_elf.sh
+
+      - name: Verify No Divergent Duplicate Contracts
+        run: python3 scripts/check_p2p_parity.py --quadratic-agi-p2p .
