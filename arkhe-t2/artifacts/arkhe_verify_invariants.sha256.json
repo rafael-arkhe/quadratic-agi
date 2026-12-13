@@ -1,0 +1,22 @@
+{
+  "schema_version": "arkhe-verify-wasm-manifest-v1",
+  "artifact": "verification/artifacts/arkhe_verify_invariants.wasm",
+  "crate": "arkhe-verify-wasm",
+  "target": "wasm32-unknown-unknown",
+  "profile": "release",
+  "features": [],
+  "sha256": "8c90430458a3837583fdcd2029aa6d05e7da11df45a139a7b5d55f32e8f4da90",
+  "exports": [
+    "arkhe_agi_fixed_point_scale",
+    "arkhe_agi_validate_state",
+    "arkhe_agi_validate_transition",
+    "arkhe_agi_validate_perturbed_state",
+    "arkhe_agi_validate_contracting_step",
+    "arkhe_agi_validate_rsi_step_delta",
+    "arkhe_kill_switch_decide_reserve",
+    "arkhe_kill_switch_allows_actuation"
+  ],
+  "imports_allowed": [],
+  "params_source": "formal/agi_params.json",
+  "lean_oracle": "lean-llm-agi/AGIKernel.lean"
+}

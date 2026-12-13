@@ -5,12 +5,21 @@
   "predecessor": {
     "manifest": "../arkhe-t1/T1.json",
     "sha256": "90a2aa94d7a32f3e70aac89b145156e9c9771d4fd678fabe39b93b7be0c7dd71",
+    "git_commit": "92f8134149e875e2187fef6ed9cfbfd65ac3b796",
     "immutable": true
+  },
+  "provenance": {
+    "source_repository": "rafael-arkhe/arkhe-chain",
+    "source_commit": "a3d57168db37dbebf71be626d3673fa85282acc4",
+    "source_paths": [
+      "verification/artifacts/arkhe_verify_invariants.wasm",
+      "verification/artifacts/arkhe_verify_invariants.sha256.json"
+    ]
   },
   "scope": {
     "normative": [
-      "arkhe-chain:verification/artifacts/arkhe_verify_invariants.wasm",
-      "arkhe-chain:verification/artifacts/arkhe_verify_invariants.sha256.json"
+      "artifacts/arkhe_verify_invariants.wasm",
+      "artifacts/arkhe_verify_invariants.sha256.json"
     ],
     "predecessor": [
       "../arkhe-t1/T1.json"
@@ -36,11 +45,18 @@
       "note": "manifesto predecessor imutável T1 (encadeamento criptográfico)"
     },
     {
-      "path": "arkhe-chain:verification/artifacts/arkhe_verify_invariants.wasm",
+      "path": "artifacts/arkhe_verify_invariants.wasm",
       "sha256": "8c90430458a3837583fdcd2029aa6d05e7da11df45a139a7b5d55f32e8f4da90",
       "tau": "THEOREM",
       "normative": true,
       "note": "módulo WASM puro sem imports (wasm32-unknown-unknown) de invariantes AGI e kill-switch validado por Lean 4, Z3 e Kani"
+    },
+    {
+      "path": "artifacts/arkhe_verify_invariants.sha256.json",
+      "sha256": "d68cefc2ea03a3ca18ed79f3634a6ccb05835b22bfe9c58a4935e1ecf14532f1",
+      "tau": "THEOREM",
+      "normative": true,
+      "note": "manifesto SHA-256 canônico e metadados de exports/imports do módulo WASM de invariantes formais"
     }
   ],
   "claims": [
@@ -52,6 +68,12 @@
       "falsifier": "qualquer divergência de veredito entre Lean 4, Rust e WASM ou alteração de hash SHA-256 deve falhar em modo fail-closed"
     }
   ],
+  "signatures": {
+    "git_commit": "993e82590d888fa184c12e5365f0297b7967f295",
+    "git_allowed_signers": "allowed_signers",
+    "sigstore_bundle": "T2.json.bundle",
+    "cosign_public_key": "cosign.pub"
+  },
   "amendment_policy": {
     "t0_immutable": true,
     "t1_immutable": true,

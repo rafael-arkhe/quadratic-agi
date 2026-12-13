@@ -354,3 +354,64 @@ def test_evaluate_rejects_unsigned_empty_trusted_keys_and_untrusted_key():
         signature=bytes([signed.signature[0] ^ 0xFF]) + signed.signature[1:],
     )
     assert evaluate(tampered_sig, trusted_keys=[ed_pk]).allowed is False
+
+
+@pytest.mark.parametrize(
+    "bad_keys",
+    [
+        None,
+        [],
+        b"raw-bytes-not-sequence",
+        "not-a-key-list",
+        [b""],
+        ["hex-string-instead-of-bytes"],
+        [123],
+        42,
+    ],
+)
+def test_evaluate_hybrid_rejects_malformed_trusted_keys(bad_keys):
+    att, trusted_ed, trusted_pq = _valid_attestation()
+
+    dec_ed = evaluate(
+        att,
+        trusted_ed25519_keys=bad_keys,  # type: ignore[arg-type]
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_ed.allowed is False
+    assert "Ed25519" in dec_ed.reason
+
+    dec_pq = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=bad_keys,  # type: ignore[arg-type]
+    )
+    assert dec_pq.allowed is False
+    assert "ML-DSA-65" in dec_pq.reason
+
+
+@pytest.mark.parametrize("exc_cls", [RuntimeError, ValueError, TypeError, OverflowError])
+def test_evaluate_hybrid_catches_native_exceptions(monkeypatch, exc_cls):
+    att, trusted_ed, trusted_pq = _valid_attestation()
+
+    def _boom(*_args, **_kwargs):
+        raise exc_cls("falha nativa simulada")
+
+    monkeypatch.setattr(Attestation, "verify_ed25519", _boom)
+    dec_ed = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_ed.allowed is False
+    assert "Ed25519" in dec_ed.reason
+
+    monkeypatch.undo()
+    monkeypatch.setattr(Attestation, "verify_mldsa65", _boom)
+    dec_pq = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_pq.allowed is False
+    assert "ML-DSA-65" in dec_pq.reason
+

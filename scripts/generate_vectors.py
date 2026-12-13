@@ -1066,34 +1066,13 @@ def render_golden_vectors() -> str:
     return json.dumps(generate_golden_vectors(), indent=2) + "\n"
 
 
-def _sync_or_check_vector_index(*, check_only: bool) -> int:
+def _load_vector_index_module():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    import generate_vector_index  # noqa: PLC0415
+    import generate_vector_index
 
-    expected_index = generate_vector_index.generate_content()
-    index_path = generate_vector_index.INDEX_FILE
-    if check_only:
-        if not index_path.exists():
-            print(
-                f"ERRO: índice de vetores ausente: {index_path.relative_to(REPO_ROOT)}",
-                file=sys.stderr,
-            )
-            return 1
-        actual_index = index_path.read_text(encoding="utf-8")
-        if actual_index != expected_index:
-            print(
-                f"ERRO: divergência detectada em {index_path.relative_to(REPO_ROOT)}. "
-                "Execute `python3 scripts/generate_vector_index.py --write`.",
-                file=sys.stderr,
-            )
-            return 1
-        return 0
-
-    index_path.parent.mkdir(parents=True, exist_ok=True)
-    index_path.write_text(expected_index, encoding="utf-8")
-    return 0
+    return generate_vector_index
 
 
 def main(argv=None) -> int:
@@ -1137,14 +1116,32 @@ def main(argv=None) -> int:
             sys.stderr.writelines(diff)
             return 1
         if is_default_target:
-            return _sync_or_check_vector_index(check_only=True)
+            idx_mod = _load_vector_index_module()
+            if not idx_mod.INDEX_FILE.exists():
+                print(
+                    f"ERRO: índice federado ausente: {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}",
+                    file=sys.stderr,
+                )
+                return 1
+            expected_index = idx_mod.generate_content()
+            actual_index = idx_mod.INDEX_FILE.read_text(encoding="utf-8")
+            if actual_index != expected_index:
+                print(
+                    f"ERRO: divergência detectada em {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}. "
+                    "Execute `python3 scripts/generate_vectors.py --write` ou "
+                    "`python3 scripts/generate_vector_index.py --write`.",
+                    file=sys.stderr,
+                )
+                return 1
         return 0
 
     if args.write:
         args.target.parent.mkdir(parents=True, exist_ok=True)
         args.target.write_text(rendered, encoding="utf-8")
         if is_default_target:
-            return _sync_or_check_vector_index(check_only=False)
+            idx_mod = _load_vector_index_module()
+            idx_mod.INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+            idx_mod.INDEX_FILE.write_text(idx_mod.generate_content(), encoding="utf-8")
         return 0
 
     sys.stdout.write(rendered)
