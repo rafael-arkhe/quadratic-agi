@@ -19,6 +19,6 @@ pub use safety_plane::{
     DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 pub use service::{
-    CreatedSession, DaemonInitError, DaemonService, ExecutedSession, JulesSessionExecutor,
-    RemoteSessionStatus, SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON,
+    DaemonInitError, DaemonService, ExecutedSession, JulesSessionExecutor, SessionExecutionError,
+    SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON,
 };

@@ -757,10 +757,11 @@ impl ContainmentGate {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
-        if let Err(rejection) = safety_plane.verify_safety_plane(intent, &self.policy_digest) {
-            return GateDecision::Reject(rejection);
-        }
-        self.authorize_dispatch(intent)
+        let clearance = match safety_plane.verify_safety_plane(intent, &self.policy_digest) {
+            Ok(clearance) => clearance,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
+        self.authorize_dispatch_with_clearance(intent, Some(&clearance))
     }
 
     /// Phase 1: Pre-dispatch authorization using an explicitly supplied `SafetyClearance`.

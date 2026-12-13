@@ -587,7 +587,7 @@ mod tests {
             operation_id: op_id,
             parameters_digest: intent.parameters_digest(),
             policy_digest,
-            model_weights_hash: ContentHash::hash(b"client-framed-test-weights"),
+            model_weights_hash: ContentHash::hash(b"client-test-weights"),
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: "safety-plane-1".into(),

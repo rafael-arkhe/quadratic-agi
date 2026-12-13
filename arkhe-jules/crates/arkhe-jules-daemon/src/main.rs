@@ -49,21 +49,21 @@ struct DaemonCli {
     /// Token bearer opcional para autenticação junto ao KMS/HSM.
     #[arg(long)]
     kms_bearer_token: Option<String>,
-    /// Caminho do socket Unix do plano de segurança independente fora de processo.
-    #[arg(long)]
-    safety_sidecar_socket: Option<PathBuf>,
-    /// Timeout em milissegundos para chamadas ao sidecar de segurança.
-    #[arg(long)]
-    safety_sidecar_timeout_ms: Option<u64>,
-    /// Chave privada Ed25519 (32 bytes em hex) usada pelo verificador independente de diffs.
-    #[arg(long)]
-    verifier_signing_key_hex: Option<String>,
-    /// Identificador da chave do verificador independente de diffs.
-    #[arg(long, default_value = "arkhe-verifier-v1")]
-    verifier_key_id: String,
-    /// Consulta a prontidão do daemon via IPC e encerra com código 0 (pronto) ou 1 (não pronto).
+    /// Consulta a saúde do daemon via socket Unix e encerra com código 0 se pronto.
     #[arg(long, default_value_t = false)]
     check_health: bool,
+    /// Caminho do socket Unix do sidecar isolado de plano de segurança semântico.
+    #[arg(long)]
+    safety_sidecar_socket: Option<PathBuf>,
+    /// Tempo limite em milissegundos para chamadas ao sidecar de segurança.
+    #[arg(long)]
+    safety_sidecar_timeout_ms: Option<u64>,
+    /// Chave privada Ed25519 (32 bytes em hex) do verificador independente de sandbox (ou ARKHE_VERIFIER_SIGNING_KEY_HEX).
+    #[arg(long)]
+    verifier_signing_key_hex: Option<String>,
+    /// Identificador da chave do verificador no TrustRootManifest.
+    #[arg(long, default_value = "verifier-sandbox-v1")]
+    verifier_key_id: String,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,

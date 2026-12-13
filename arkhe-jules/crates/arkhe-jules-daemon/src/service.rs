@@ -321,13 +321,10 @@ fn verify_plan_and_session_attestation(
         }
     }
 
-    let vm_attestation = executed
-        .vm_attestation
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "hardcoded or empty vm_attestation rejected".to_string())?;
-    if vm_attestation == "google-cloud-soc2-iso27001" {
+    let Some(vm_attestation) = executed.vm_attestation.as_deref() else {
+        return Err("hardcoded or empty vm_attestation rejected".into());
+    };
+    if vm_attestation.trim().is_empty() || vm_attestation == "google-cloud-soc2-iso27001" {
         return Err("hardcoded or empty vm_attestation rejected".into());
     }
 
@@ -408,11 +405,12 @@ pub struct DaemonService {
 
 impl DaemonService {
     /// Initializes `DaemonService` with fail-closed safety-plane, trust-root, KMS key, and journal startup quarantine checks:
-    /// 1. Verifies `manifest` against `pinned_root_key`.
-    /// 2. Queries `worker_signer.verifying_key()`.
-    /// 3. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
+    /// 1. Requires a configured `IndependentSafetyPlane` (failing closed if absent).
+    /// 2. Verifies `manifest` against `pinned_root_key`.
+    /// 3. Queries `worker_signer.verifying_key()`.
+    /// 4. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
     ///    the KMS-published public key (and `kms_key_version`, if pinned in the manifest).
-    /// 4. Queries journal mode and quarantines any stranded `InFlight` journal entries into
+    /// 5. Queries journal mode and quarantines any stranded `InFlight` journal entries into
     ///    `ManualReconciliationRequired` with a crash-recovery reason (without contacting remote APIs).
     #[allow(clippy::too_many_arguments)]
     pub async fn try_new(
@@ -834,7 +832,7 @@ impl DaemonService {
         };
 
         // Phase 1: Pre-dispatch authorization MUST pass both the out-of-process
-        // SafetyPlane clearance and ContainmentGate before any remote API call.
+        // safety plane clearance and ContainmentGate before any remote API call.
         let permit = match gate.authorize_dispatch_with_clearance(&intent, Some(&clearance)) {
             GateDecision::Permit(permit) => permit,
             GateDecision::Reject(rejection) => {
@@ -1023,10 +1021,13 @@ impl DaemonService {
         };
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let mut review_decision = router.decide(&record, &executed.tests, &executed.diff);
-        if (!verification_bundle.passed || verified_attestation.is_none())
-            && review_decision == ReviewDecision::AutoAccept
-        {
+        let mut review_decision = router.decide(
+            &record,
+            Some(&verification_bundle),
+            &self.keys,
+            &executed.diff,
+        );
+        if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
             tracing::warn!(
                 operation_id = %op_id,
                 "remote VM attestation absent; downgrading AutoAccept to ReviewRequired"

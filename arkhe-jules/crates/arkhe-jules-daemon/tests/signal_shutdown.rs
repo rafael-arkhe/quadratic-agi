@@ -4,10 +4,11 @@ use arkhe_jules_core::{
     SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
     MAX_IPC_FRAME_BYTES,
 };
+use arkhe_jules_daemon::service::{CreatedSession, RemoteSessionStatus};
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    write_frame, CreatedSession, DaemonJournal, DaemonService, ExecutedSession, PeerAuthPolicy,
-    RemoteSessionStatus, SessionExecutionError, SessionExecutor,
+    write_frame, DaemonJournal, DaemonService, ExecutedSession, PeerAuthPolicy,
+    SessionExecutionError, SessionExecutor,
 };
 use arkhe_jules_kernel::{
     approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
@@ -167,6 +168,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     );
     let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
     let socket_path = std::env::temp_dir().join(format!("{unique}.sock"));
+    let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
 
     let root_key = SigningKey::from_bytes(&[11u8; 32]);
     let approver_key = SigningKey::from_bytes(&[22u8; 32]);
@@ -329,4 +331,5 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let _ = std::fs::remove_file(&journal_path);
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
+    let _ = std::fs::remove_file(&safety_plane_socket_path);
 }

@@ -1326,20 +1326,10 @@ struct AllowingSafetyPlane;
 impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
     fn verify_safety_plane(
         &self,
-        intent: &WorkIntent,
-        policy_digest: &ContentHash,
-    ) -> Result<SafetyClearance, ContainmentRejection> {
-        let now = Timestamp::now();
-        Ok(SafetyClearance {
-            operation_id: intent.operation_id(),
-            parameters_digest: intent.parameters_digest(),
-            policy_digest: *policy_digest,
-            model_weights_hash: ContentHash::hash(b"test-allowing-plane"),
-            issued_at: now,
-            expires_at: Timestamp::from_secs(now.0 + 60),
-            signer_key_id: SAFETY_PLANE_1.into(),
-            signature: vec![0u8; 64],
-        })
+        _intent: &WorkIntent,
+        _policy_digest: &ContentHash,
+    ) -> Result<arkhe_jules_kernel::SafetyClearance, ContainmentRejection> {
+        Err(ContainmentRejection::MissingSafetyClearance)
     }
 }
 

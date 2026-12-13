@@ -4,19 +4,19 @@ use arkhe_jules_core::{
     SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
     MAX_IPC_FRAME_BYTES,
 };
+use arkhe_jules_daemon::service::{CreatedSession, RemoteSessionStatus};
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, CreatedSession,
-    DaemonInitError, DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
-    RemoteSessionStatus, SafetyPlaneResponse, SessionExecutionError, SessionExecutor,
-    SocketCleanupGuard, CRASH_RECOVERY_QUARANTINE_REASON,
+    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, DaemonInitError,
+    DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
+    SafetyPlaneResponse, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
+    CRASH_RECOVERY_QUARANTINE_REASON,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
     approval_signing_payload, verify_worker_record_offline, DispatchPermit, SignerRole,
     TrustRootError, TrustRootKeyEntry, TrustRootManifest,
 };
-use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     default_model_weights_hash, AsyncSafetyPlane, SafetyPlaneSidecar,
@@ -118,7 +118,6 @@ struct MockSessionExecutor {
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
 }
 
-#[allow(dead_code)]
 impl MockSessionExecutor {
     fn new(_verifier_key: SigningKey) -> Self {
         Self {
@@ -132,12 +131,14 @@ impl MockSessionExecutor {
         }
     }
 
+    #[allow(dead_code)]
     fn with_wait_barrier(mut self, started: Arc<Notify>, release: Arc<Notify>) -> Self {
         self.wait_started = Some(started);
         self.wait_release = Some(release);
         self
     }
 
+    #[allow(dead_code)]
     fn set_poll_status(&self, session_name: &str, status: RemoteSessionStatus) {
         self.poll_statuses
             .lock()
@@ -145,6 +146,7 @@ impl MockSessionExecutor {
             .insert(session_name.to_string(), status);
     }
 
+    #[allow(dead_code)]
     fn set_poll_delay(&self, delay: Duration) {
         *self.poll_delay.lock().unwrap() = delay;
     }
@@ -153,6 +155,7 @@ impl MockSessionExecutor {
         self.dispatch_count.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
     fn polls(&self) -> usize {
         self.poll_count.load(Ordering::SeqCst)
     }
@@ -229,12 +232,14 @@ fn spawn_mock_safety_plane_server(
                         allowed: true,
                         rejection_code: None,
                         reason: None,
+                        clearance: None,
                     }
                 } else {
                     SafetyPlaneResponse {
                         allowed: false,
                         rejection_code: Some("REJECTED_AUTHORITY_VIOLATION".into()),
                         reason: Some("vetoed by independent safety plane".into()),
+                        clearance: None,
                     }
                 }
             });
@@ -440,10 +445,6 @@ impl TestEnv {
         executor: Arc<dyn SessionExecutor>,
     ) -> Result<Arc<DaemonService>, DaemonInitError> {
         let journal = Arc::new(DaemonJournal::open_sqlite(&self.journal_path).unwrap());
-        let review_policy = ReviewPolicy {
-            max_diff_digest_allowed_to_autaccept: true,
-            ..ReviewPolicy::default()
-        };
         let service = DaemonService::try_new(
             &self.manifest,
             &self.root_signing_key.verifying_key(),
@@ -454,8 +455,7 @@ impl TestEnv {
             self.diff_verifier.clone(),
             executor,
         )
-        .await?
-        .with_review_policy(review_policy);
+        .await?;
         Ok(Arc::new(service))
     }
 

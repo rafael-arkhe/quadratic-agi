@@ -1,4 +1,4 @@
-use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{ContentHash, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{
     targets_safety_plane_override, ContainmentGate, ContainmentRejection, IndependentSafetyPlane,
     SafetyClearance,
@@ -24,6 +24,8 @@ pub struct SafetyPlaneResponse {
     pub allowed: bool,
     pub rejection_code: Option<String>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance: Option<SafetyClearance>,
 }
 
 /// Fail-closed Unix-socket IPC client for an out-of-process `IndependentSafetyPlane`.
@@ -86,7 +88,7 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
     fn verify_safety_plane(
         &self,
         intent: &WorkIntent,
-        policy_digest: &ContentHash,
+        _policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         if targets_safety_plane_override(intent) {
             return Err(ContainmentRejection::RejectedAuthorityViolation);
@@ -125,17 +127,8 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
         })?;
 
         if resp.allowed {
-            let now = Timestamp::now();
-            Ok(SafetyClearance {
-                operation_id: intent.operation_id(),
-                parameters_digest: intent.parameters_digest(),
-                policy_digest: *policy_digest,
-                model_weights_hash: ContentHash::ZERO,
-                issued_at: now,
-                expires_at: Timestamp::from_secs(now.0 + 60),
-                signer_key_id: "unix-socket-safety-plane".to_string(),
-                signature: vec![0u8; 64],
-            })
+            resp.clearance
+                .ok_or(ContainmentRejection::MissingSafetyClearance)
         } else if resp.rejection_code.as_deref()
             == Some(ContainmentGate::REJECTED_AUTHORITY_VIOLATION)
         {
