@@ -199,3 +199,11 @@ jobs:
               sys.exit(1)
           print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs.")
           PY
+
+  adversarial-harness:
+    name: Behavioral Adversarial Red-Teaming
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@59b605e2facd42cb8734771ab5a55bd38b0d46a9 # adversarial-harness-v1.0.0
+    with:
+      target_repo: quadratic-agi
+      artifact_name: adversarial-verdict-quadratic-agi-${{ github.run_attempt }}
+      enable_attestation: false
