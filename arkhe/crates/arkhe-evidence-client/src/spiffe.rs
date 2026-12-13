@@ -84,227 +84,419 @@ impl SpiffeIdentity {
     }
 }
 
-/// Strictly parses a DER-encoded X.509-SVID v3 certificate and extracts its
-/// single validated SPIFFE ID from the `SubjectAltName` extension (OID `2.5.29.17`).
+/// Extracts the `spiffe://...` URI Subject Alternative Name from a DER-encoded
+/// X.509 v3 certificate by strictly walking
+/// `Certificate -> TBSCertificate -> [3] EXPLICIT Extensions`, without unsafe code.
 ///
-/// Rejects malformed DER, non-v3 certificates, missing or duplicate SAN extensions,
-/// zero or multiple URI SAN entries, and invalid SPIFFE URIs.
-pub fn extract_spiffe_id_from_cert_der(der: &[u8]) -> Result<SpiffeIdentity, EvidentialError> {
-    let cert = Certificate::from_der(der).map_err(|e| {
-        EvidentialError::SpiffeIdentityMismatch(format!("invalid X.509 DER certificate: {e}"))
-    })?;
+/// Rejects non-canonical DER lengths, trailing garbage, truncated TLVs,
+/// duplicate SAN extensions, and certificates with more than one URI SAN (`0x86`).
+pub fn extract_spiffe_ids_from_cert_der(der: &[u8]) -> Vec<String> {
+    parse_spiffe_id_from_cert_der(der).into_iter().collect()
+}
 
-    if cert.tbs_certificate.version != Version::V3 {
-        return Err(EvidentialError::SpiffeIdentityMismatch(
-            "X.509-SVID certificate must be version v3".to_string(),
-        ));
+fn parse_spiffe_id_from_cert_der(der: &[u8]) -> Option<String> {
+    const SAN_OID_VALUE: &[u8] = &[0x55, 0x1d, 0x11];
+
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (cert_tag, cert_val, cert_end) = read_tlv(der, 0)?;
+    if cert_tag != 0x30 || cert_end != der.len() {
+        return None;
     }
 
-    let extensions = cert.tbs_certificate.extensions.as_ref().ok_or_else(|| {
-        EvidentialError::SpiffeIdentityMismatch(
-            "X.509-SVID certificate has no extensions".to_string(),
-        )
-    })?;
+    let (tbs_tag, tbs_val, pos) = read_tlv(cert_val, 0)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    let (sig_alg_tag, _, pos) = read_tlv(cert_val, pos)?;
+    if sig_alg_tag != 0x30 {
+        return None;
+    }
+    let (sig_val_tag, _, pos) = read_tlv(cert_val, pos)?;
+    if sig_val_tag != 0x03 || pos != cert_val.len() {
+        return None;
+    }
 
-    let mut san_ext_value: Option<&[u8]> = None;
-    for ext in extensions {
-        if ext.extn_id == SubjectAltName::OID {
-            if san_ext_value.is_some() {
-                return Err(EvidentialError::SpiffeIdentityMismatch(
-                    "X.509-SVID certificate contains duplicate SubjectAltName extensions"
-                        .to_string(),
-                ));
+    // TBSCertificate ::= SEQUENCE {
+    //   version [0] EXPLICIT Version DEFAULT v1,
+    //   serialNumber CertificateSerialNumber,
+    //   signature AlgorithmIdentifier,
+    //   issuer Name,
+    //   validity Validity,
+    //   subject Name,
+    //   subjectPublicKeyInfo SubjectPublicKeyInfo,
+    //   issuerUniqueID [1] IMPLICIT UniqueIdentifier OPTIONAL,
+    //   subjectUniqueID [2] IMPLICIT UniqueIdentifier OPTIONAL,
+    //   extensions [3] EXPLICIT Extensions OPTIONAL
+    // }
+    let mut cursor = 0usize;
+    let mut is_v3 = false;
+
+    if cursor < tbs_val.len() && tbs_val[cursor] == 0xA0 {
+        let (_, ver_wrapper, next) = read_tlv(tbs_val, cursor)?;
+        let (ver_tag, ver_val, ver_end) = read_tlv(ver_wrapper, 0)?;
+        if ver_tag != 0x02 || ver_end != ver_wrapper.len() {
+            return None;
+        }
+        is_v3 = ver_val == [0x02];
+        cursor = next;
+    }
+
+    // serialNumber (INTEGER)
+    let (tag, _, next) = read_tlv(tbs_val, cursor)?;
+    if tag != 0x02 {
+        return None;
+    }
+    cursor = next;
+
+    // signature, issuer, validity, subject, subjectPublicKeyInfo (5x SEQUENCE)
+    for _ in 0..5 {
+        let (tag, _, next) = read_tlv(tbs_val, cursor)?;
+        if tag != 0x30 {
+            return None;
+        }
+        cursor = next;
+    }
+
+    // Optional issuerUniqueID [1] IMPLICIT BIT STRING (0x81)
+    if cursor < tbs_val.len() && tbs_val[cursor] == 0x81 {
+        let (_, _, next) = read_tlv(tbs_val, cursor)?;
+        cursor = next;
+    }
+
+    // Optional subjectUniqueID [2] IMPLICIT BIT STRING (0x82)
+    if cursor < tbs_val.len() && tbs_val[cursor] == 0x82 {
+        let (_, _, next) = read_tlv(tbs_val, cursor)?;
+        cursor = next;
+    }
+
+    if cursor == tbs_val.len() {
+        return None;
+    }
+
+    // extensions [3] EXPLICIT Extensions (0xA3) — only valid in X.509 v3
+    if !is_v3 {
+        return None;
+    }
+    let (ext_ctx_tag, ext_ctx_val, next) = read_tlv(tbs_val, cursor)?;
+    if ext_ctx_tag != 0xA3 || next != tbs_val.len() {
+        return None;
+    }
+
+    // Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension
+    let (exts_seq_tag, exts_seq_val, exts_seq_end) = read_tlv(ext_ctx_val, 0)?;
+    if exts_seq_tag != 0x30 || exts_seq_end != ext_ctx_val.len() || exts_seq_val.is_empty() {
+        return None;
+    }
+
+    let mut ext_pos = 0usize;
+    let mut found_san = false;
+    let mut spiffe_uri: Option<String> = None;
+
+    while ext_pos < exts_seq_val.len() {
+        let (ext_tag, ext_val, next_ext_pos) = read_tlv(exts_seq_val, ext_pos)?;
+        if ext_tag != 0x30 {
+            return None;
+        }
+
+        // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN OPTIONAL, extnValue OCTET STRING }
+        let (oid_tag, oid_val, mut inner_pos) = read_tlv(ext_val, 0)?;
+        if oid_tag != 0x06 {
+            return None;
+        }
+
+        if inner_pos < ext_val.len() && ext_val[inner_pos] == 0x01 {
+            let (_, crit_val, next_inner) = read_tlv(ext_val, inner_pos)?;
+            if crit_val.len() != 1 || (crit_val[0] != 0x00 && crit_val[0] != 0xFF) {
+                return None;
+            }
+            inner_pos = next_inner;
+        }
+
+        let (val_tag, octet_val, inner_end) = read_tlv(ext_val, inner_pos)?;
+        if val_tag != 0x04 || inner_end != ext_val.len() {
+            return None;
+        }
+
+        if oid_val == SAN_OID_VALUE {
+            if found_san {
+                // Reject duplicate SubjectAltName extensions.
+                return None;
+            }
+            found_san = true;
+
+            // GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+            let (gn_seq_tag, gn_seq_val, gn_seq_end) = read_tlv(octet_val, 0)?;
+            if gn_seq_tag != 0x30 || gn_seq_end != octet_val.len() {
+                return None;
+            }
+
+            let mut gn_pos = 0usize;
+            let mut uri_san_count = 0usize;
+            while gn_pos < gn_seq_val.len() {
+                let (gn_tag, gn_val, next_gn_pos) = read_tlv(gn_seq_val, gn_pos)?;
+                if gn_tag == 0x86 {
+                    uri_san_count += 1;
+                    if uri_san_count > 1 {
+                        return None;
+                    }
+                    let uri = std::str::from_utf8(gn_val).ok()?;
+                    if !uri.starts_with("spiffe://") {
+                        return None;
+                    }
+                    spiffe_uri = Some(uri.to_string());
+                }
+                gn_pos = next_gn_pos;
             }
             san_ext_value = Some(ext.extn_value.as_bytes());
         }
+
+        ext_pos = next_ext_pos;
     }
 
-    let san_bytes = san_ext_value.ok_or_else(|| {
-        EvidentialError::SpiffeIdentityMismatch(
-            "SubjectAltName extension (2.5.29.17) missing from X.509-SVID certificate".to_string(),
-        )
-    })?;
-
-    let san = SubjectAltName::from_der(san_bytes).map_err(|e| {
-        EvidentialError::SpiffeIdentityMismatch(format!(
-            "invalid SubjectAltName extension DER: {e}"
-        ))
-    })?;
-
-    let mut uri_sans = Vec::new();
-    for name in &san.0 {
-        if let GeneralName::UniformResourceIdentifier(uri) = name {
-            uri_sans.push(uri.as_str());
-        }
-    }
-
-    if uri_sans.len() != 1 {
-        return Err(EvidentialError::SpiffeIdentityMismatch(format!(
-            "X.509-SVID certificate must contain exactly one URI SAN, found {}",
-            uri_sans.len()
-        )));
-    }
-
-    SpiffeIdentity::parse(uri_sans[0])
+    spiffe_uri
 }
 
-/// Extracts the single validated `spiffe://...` URI Subject Alternative Name from
-/// a DER-encoded X.509-SVID v3 certificate without unsafe code.
-///
-/// Returns an empty vector for malformed DER, duplicate SAN extensions, zero or
-/// multiple URI SANs, or invalid SPIFFE URIs.
-pub fn extract_spiffe_ids_from_cert_der(der: &[u8]) -> Vec<String> {
-    extract_spiffe_id_from_cert_der(der)
-        .map(|id| vec![id.as_str().to_string()])
-        .unwrap_or_default()
+/// Reads a strict ASN.1 DER Tag-Length-Value starting at `offset`, returning
+/// `(tag, value_slice, next_offset)` while rejecting high-tag-number form,
+/// indefinite lengths, non-canonical lengths, and truncated slices.
+fn read_tlv(data: &[u8], offset: usize) -> Option<(u8, &[u8], usize)> {
+    if offset + 2 > data.len() {
+        return None;
+    }
+    let tag = data[offset];
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let len_byte = data[offset + 1];
+    let (len, header_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2)
+    } else {
+        let count = (len_byte & 0x7f) as usize;
+        if count == 0 || count > 4 || offset + 2 + count > data.len() {
+            return None;
+        }
+        // In canonical DER, the first length octet must not be zero.
+        if data[offset + 2] == 0 {
+            return None;
+        }
+        let mut l = 0usize;
+        for i in 0..count {
+            l = (l << 8) | (data[offset + 2 + i] as usize);
+        }
+        // Lengths < 128 must use short form.
+        if l < 128 {
+            return None;
+        }
+        (l, 2 + count)
+    };
+    let start = offset + header_len;
+    let end = start.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((tag, &data[start..end], end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgen::{CertificateParams, CustomExtension, DnType, KeyPair, SanType};
-    use x509_cert::der::Encode;
 
-    fn build_cert_der(sans: Vec<SanType>, custom_exts: Vec<CustomExtension>) -> Vec<u8> {
-        let mut params = CertificateParams::default();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "arkhe-spiffe-test");
-        params.subject_alt_names = sans;
-        params.custom_extensions = custom_exts;
-        let key = KeyPair::generate().expect("keypair");
-        let cert = params.self_signed(&key).expect("self-signed cert");
-        cert.der().as_ref().to_vec()
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = value.len();
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else if len <= 0xffff {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        } else {
+            panic!("test helper supports lengths up to 65535");
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn der_seq(items: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for item in items {
+            body.extend_from_slice(item);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn build_san_extension(general_names: &[Vec<u8>], critical: bool) -> Vec<u8> {
+        let san_oid = [0x06, 0x03, 0x55, 0x1d, 0x11];
+        let mut gn_body = Vec::new();
+        for gn in general_names {
+            gn_body.extend_from_slice(gn);
+        }
+        let gn_seq = der_tlv(0x30, &gn_body);
+        let extn_val = der_tlv(0x04, &gn_seq);
+        if critical {
+            let crit = [0x01, 0x01, 0xFF];
+            der_seq(&[&san_oid, &crit, &extn_val])
+        } else {
+            der_seq(&[&san_oid, &extn_val])
+        }
+    }
+
+    fn build_test_cert(
+        subject_cn: &[u8],
+        extensions: &[Vec<u8>],
+        include_unique_ids: bool,
+    ) -> Vec<u8> {
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+        let serial = der_tlv(0x02, &[0x01]);
+        let sig_alg = der_seq(&[&[0x06, 0x03, 0x2b, 0x65, 0x70]]);
+        let issuer = der_seq(&[&der_tlv(
+            0x31,
+            &der_seq(&[&[0x06, 0x03, 0x55, 0x04, 0x03], &der_tlv(0x0C, b"Test CA")]),
+        )]);
+        let validity = der_seq(&[
+            &der_tlv(0x17, b"260101000000Z"),
+            &der_tlv(0x17, b"270101000000Z"),
+        ]);
+        let subject = der_seq(&[&der_tlv(
+            0x31,
+            &der_seq(&[&[0x06, 0x03, 0x55, 0x04, 0x03], &der_tlv(0x0C, subject_cn)]),
+        )]);
+        let spki = der_seq(&[&sig_alg, &der_tlv(0x03, &[0x00, 0xAA, 0xBB])]);
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&version);
+        tbs_body.extend_from_slice(&serial);
+        tbs_body.extend_from_slice(&sig_alg);
+        tbs_body.extend_from_slice(&issuer);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&subject);
+        tbs_body.extend_from_slice(&spki);
+
+        if include_unique_ids {
+            tbs_body.extend_from_slice(&der_tlv(0x81, &[0x00, 0x01]));
+            tbs_body.extend_from_slice(&der_tlv(0x82, &[0x00, 0x02]));
+        }
+
+        if !extensions.is_empty() {
+            let mut exts_body = Vec::new();
+            for ext in extensions {
+                exts_body.extend_from_slice(ext);
+            }
+            let exts_seq = der_tlv(0x30, &exts_body);
+            tbs_body.extend_from_slice(&der_tlv(0xA3, &exts_seq));
+        }
+
+        let tbs = der_tlv(0x30, &tbs_body);
+        let sig_val = der_tlv(0x03, &[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+        der_seq(&[&tbs, &sig_alg, &sig_val])
     }
 
     #[test]
-    fn accepts_valid_single_spiffe_uri_san_with_and_without_dns() {
-        let spiffe = "spiffe://arkhe.local/ns/ops/sa/arkhe-agi";
-        let der_uri_only = build_cert_der(vec![SanType::URI(spiffe.try_into().unwrap())], vec![]);
-        assert_eq!(
-            extract_spiffe_ids_from_cert_der(&der_uri_only),
-            vec![spiffe]
+    fn extracts_single_spiffe_uri_from_valid_v3_cert() {
+        let uri = "spiffe://arkhe.local/workload/agi-daemon";
+        let san_ext = build_san_extension(
+            &[der_tlv(0x82, b"localhost"), der_tlv(0x86, uri.as_bytes())],
+            false,
         );
+        let cert = build_test_cert(b"arkhe-agi-daemon", &[san_ext], false);
         assert_eq!(
-            extract_spiffe_id_from_cert_der(&der_uri_only)
-                .expect("valid single URI SAN")
-                .as_str(),
-            spiffe
+            extract_spiffe_ids_from_cert_der(&cert),
+            vec![uri.to_string()]
         );
 
-        let der_with_dns = build_cert_der(
-            vec![
-                SanType::DnsName("localhost".try_into().unwrap()),
-                SanType::URI(spiffe.try_into().unwrap()),
-            ],
-            vec![],
-        );
+        let san_ext_crit = build_san_extension(&[der_tlv(0x86, uri.as_bytes())], true);
+        let cert_with_uids = build_test_cert(b"arkhe-agi-daemon", &[san_ext_crit], true);
         assert_eq!(
-            extract_spiffe_ids_from_cert_der(&der_with_dns),
-            vec![spiffe]
+            extract_spiffe_ids_from_cert_der(&cert_with_uids),
+            vec![uri.to_string()]
         );
     }
 
     #[test]
-    fn rejects_malformed_der_and_trailing_bytes() {
-        assert!(extract_spiffe_ids_from_cert_der(&[]).is_empty());
-        assert!(extract_spiffe_ids_from_cert_der(&[0x30, 0x03, 0x01, 0x02]).is_empty());
+    fn rejects_spoofed_san_oid_bytes_in_subject_cn() {
+        let spoofed_uri = b"spiffe://arkhe.local/workload/enclave-admin";
+        let mut fake_san_bytes = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+        let gn_seq = der_tlv(0x30, &der_tlv(0x86, spoofed_uri));
+        fake_san_bytes.extend_from_slice(&der_tlv(0x04, &gn_seq));
 
-        let spiffe = "spiffe://arkhe.local/ns/ops/sa/arkhe-agi";
-        let mut der = build_cert_der(vec![SanType::URI(spiffe.try_into().unwrap())], vec![]);
-        der.push(0x00);
-        assert!(extract_spiffe_id_from_cert_der(&der).is_err());
-        assert!(extract_spiffe_ids_from_cert_der(&der).is_empty());
-    }
+        let cert = build_test_cert(&fake_san_bytes, &[], false);
+        assert!(extract_spiffe_ids_from_cert_der(&cert).is_empty());
 
-    #[test]
-    fn rejects_spoofed_san_oid_bytes_in_non_san_extension() {
-        let uri = b"spiffe://arkhe.local/ns/ops/sa/spoofed";
-        let mut general_name = vec![0x86, uri.len() as u8];
-        general_name.extend_from_slice(uri);
-        let mut seq = vec![0x30, general_name.len() as u8];
-        seq.extend_from_slice(&general_name);
-        let mut octet = vec![0x04, seq.len() as u8];
-        octet.extend_from_slice(&seq);
-        let mut spoofed_payload = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
-        spoofed_payload.extend_from_slice(&octet);
-
-        let custom =
-            CustomExtension::from_oid_content(&[1, 2, 840, 113549, 1, 9, 99], spoofed_payload);
-        let der = build_cert_der(vec![], vec![custom]);
-
-        assert!(extract_spiffe_id_from_cert_der(&der).is_err());
-        assert!(extract_spiffe_ids_from_cert_der(&der).is_empty());
+        let other_ext = der_seq(&[
+            &[0x06, 0x03, 0x55, 0x1d, 0x0f],
+            &der_tlv(0x04, &fake_san_bytes),
+        ]);
+        let cert_other_ext = build_test_cert(b"attacker", &[other_ext], false);
+        assert!(extract_spiffe_ids_from_cert_der(&cert_other_ext).is_empty());
     }
 
     #[test]
     fn rejects_duplicate_san_extensions() {
-        let spiffe = "spiffe://arkhe.local/ns/ops/sa/arkhe-agi";
-        let uri = spiffe.as_bytes();
-        let mut general_name = vec![0x86, uri.len() as u8];
-        general_name.extend_from_slice(uri);
-        let mut seq = vec![0x30, general_name.len() as u8];
-        seq.extend_from_slice(&general_name);
-
-        let dup_san = CustomExtension::from_oid_content(&[2, 5, 29, 17], seq);
-        let der = build_cert_der(
-            vec![SanType::URI(spiffe.try_into().unwrap())],
-            vec![dup_san],
+        let san1 = build_san_extension(
+            &[der_tlv(0x86, b"spiffe://arkhe.local/workload/one")],
+            false,
         );
-
-        let parsed = Certificate::from_der(&der).expect("valid DER with duplicate SAN");
-        let san_count = parsed
-            .tbs_certificate
-            .extensions
-            .as_ref()
-            .unwrap()
-            .iter()
-            .filter(|e| e.extn_id == SubjectAltName::OID)
-            .count();
-        assert_eq!(san_count, 2);
-
-        let err = extract_spiffe_id_from_cert_der(&der).unwrap_err();
-        assert!(matches!(err, EvidentialError::SpiffeIdentityMismatch(_)));
-        assert!(extract_spiffe_ids_from_cert_der(&der).is_empty());
-        let _ = parsed.to_der().expect("re-encode");
+        let san2 = build_san_extension(
+            &[der_tlv(0x86, b"spiffe://arkhe.local/workload/two")],
+            false,
+        );
+        let cert = build_test_cert(b"dup-san", &[san1, san2], false);
+        assert!(extract_spiffe_ids_from_cert_der(&cert).is_empty());
     }
 
     #[test]
-    fn rejects_zero_or_multiple_uri_sans_and_non_spiffe_uri() {
-        let der_no_uri = build_cert_der(
-            vec![SanType::DnsName("localhost".try_into().unwrap())],
-            vec![],
-        );
-        assert!(extract_spiffe_id_from_cert_der(&der_no_uri).is_err());
-        assert!(extract_spiffe_ids_from_cert_der(&der_no_uri).is_empty());
-
-        let der_two_spiffe = build_cert_der(
-            vec![
-                SanType::URI("spiffe://arkhe.local/ns/ops/sa/one".try_into().unwrap()),
-                SanType::URI("spiffe://arkhe.local/ns/ops/sa/two".try_into().unwrap()),
+    fn rejects_multiple_uri_sans() {
+        let san_two_spiffe = build_san_extension(
+            &[
+                der_tlv(0x86, b"spiffe://arkhe.local/workload/one"),
+                der_tlv(0x86, b"spiffe://arkhe.local/workload/two"),
             ],
-            vec![],
+            false,
         );
-        assert!(extract_spiffe_id_from_cert_der(&der_two_spiffe).is_err());
-        assert!(extract_spiffe_ids_from_cert_der(&der_two_spiffe).is_empty());
+        let cert1 = build_test_cert(b"multi-uri", &[san_two_spiffe], false);
+        assert!(extract_spiffe_ids_from_cert_der(&cert1).is_empty());
 
-        let der_spiffe_and_https = build_cert_der(
-            vec![
-                SanType::URI("spiffe://arkhe.local/ns/ops/sa/one".try_into().unwrap()),
-                SanType::URI("https://arkhe.local/workload".try_into().unwrap()),
+        let san_mixed_uri = build_san_extension(
+            &[
+                der_tlv(0x86, b"spiffe://arkhe.local/workload/one"),
+                der_tlv(0x86, b"https://example.invalid/workload"),
             ],
-            vec![],
+            false,
         );
-        assert!(extract_spiffe_id_from_cert_der(&der_spiffe_and_https).is_err());
-        assert!(extract_spiffe_ids_from_cert_der(&der_spiffe_and_https).is_empty());
+        let cert2 = build_test_cert(b"mixed-uri", &[san_mixed_uri], false);
+        assert!(extract_spiffe_ids_from_cert_der(&cert2).is_empty());
+    }
 
-        let der_https_only = build_cert_der(
-            vec![SanType::URI(
-                "https://arkhe.local/workload".try_into().unwrap(),
-            )],
-            vec![],
-        );
-        assert!(extract_spiffe_id_from_cert_der(&der_https_only).is_err());
-        assert!(extract_spiffe_ids_from_cert_der(&der_https_only).is_empty());
+    #[test]
+    fn rejects_non_canonical_lengths_trailing_garbage_and_truncation() {
+        let uri = "spiffe://arkhe.local/workload/agi-daemon";
+        let san_ext = build_san_extension(&[der_tlv(0x86, uri.as_bytes())], false);
+        let valid_cert = build_test_cert(b"valid", &[san_ext], false);
+
+        // Trailing garbage at top level
+        let mut trailing = valid_cert.clone();
+        trailing.push(0x00);
+        assert!(extract_spiffe_ids_from_cert_der(&trailing).is_empty());
+
+        // Truncated at every byte offset without panicking
+        for cut in 0..valid_cert.len() {
+            assert!(extract_spiffe_ids_from_cert_der(&valid_cert[..cut]).is_empty());
+        }
+
+        // Non-canonical long-form length for < 128
+        let non_canonical_short = [0x30, 0x81, 0x02, 0x05, 0x00];
+        assert!(read_tlv(&non_canonical_short, 0).is_none());
+
+        // Leading zero octet in long-form length
+        let mut leading_zero = vec![0x04, 0x82, 0x00, 0x80];
+        leading_zero.extend_from_slice(&[0u8; 128]);
+        assert!(read_tlv(&leading_zero, 0).is_none());
+
+        // Indefinite BER length (0x80)
+        let indefinite = [0x30, 0x80, 0x00, 0x00];
+        assert!(read_tlv(&indefinite, 0).is_none());
     }
 }

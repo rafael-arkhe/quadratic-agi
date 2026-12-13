@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   canonical-registry-guard:
-    name: Validar crates reservados no registro canônico
+    name: Validar crates reservados, manifesto constitucional e pinos Cargo
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -23,5 +23,5 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verificar registro arquitetural canônico
+      - name: Verificar registro arquitetural canônico e manifesto constitucional
         run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
