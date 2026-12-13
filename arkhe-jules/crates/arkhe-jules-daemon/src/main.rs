@@ -6,6 +6,7 @@ use arkhe_jules_daemon::{
     JulesSessionExecutor, PeerAuthPolicy, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
+use arkhe_jules_router::ReviewPolicy;
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::VerifyingKey;
 use std::path::PathBuf;
@@ -52,9 +53,6 @@ struct DaemonCli {
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
-    /// Tempo limite (em segundos) para drenar tarefas ativas ao receber SIGTERM/SIGINT.
-    #[arg(long)]
-    shutdown_timeout_secs: Option<u64>,
     /// Permite autoaceitação quando a política e todos os testes aprovarem.
     #[arg(long, default_value_t = false)]
     auto_accept: bool,
@@ -114,16 +112,10 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,arkhe_jules_daemon=info".into()),
-        )
-        .init();
+    let telemetry =
+        arkhe_jules_daemon::telemetry::init("arkhe-jules-daemon", "info,arkhe_jules_daemon=info")
+            .await
+            .map_err(anyhow::Error::msg)?;
 
     let cli = DaemonCli::parse();
     let socket = cli
@@ -275,8 +267,11 @@ async fn main() -> Result<()> {
         "arkhe-jules-daemon pronto para receber conexões IPC autenticadas"
     );
 
-    run_unix_server_with_shutdown(listener, service, auth, shutdown_signal(), shutdown_timeout)
-        .await?;
+    let result =
+        run_unix_server_with_shutdown(listener, service, auth, shutdown_signal(), shutdown_timeout)
+            .await;
+    arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
+    result?;
     Ok(())
 }
 

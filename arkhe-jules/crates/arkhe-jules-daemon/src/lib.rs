@@ -4,6 +4,7 @@ pub mod kms;
 pub mod policy;
 pub mod safety_plane;
 pub mod service;
+pub mod telemetry;
 
 pub use ipc::{
     bind_restricted_unix_listener, check_daemon_health, read_frame, run_unix_server,

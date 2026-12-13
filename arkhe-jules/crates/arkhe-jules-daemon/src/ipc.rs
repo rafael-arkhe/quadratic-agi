@@ -60,35 +60,6 @@ impl Default for ServerConfig {
     }
 }
 
-/// RAII guard that removes the bound Unix domain socket file when the server exits.
-struct SocketCleanupGuard {
-    path: Option<PathBuf>,
-}
-
-impl SocketCleanupGuard {
-    fn new(path: Option<PathBuf>) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for SocketCleanupGuard {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.path {
-            if path.exists() {
-                if let Err(err) = std::fs::remove_file(path) {
-                    tracing::warn!(
-                        socket = %path.display(),
-                        error = %err,
-                        "failed to unlink Unix socket on shutdown"
-                    );
-                } else {
-                    tracing::info!(socket = %path.display(), "unlinked Unix socket");
-                }
-            }
-        }
-    }
-}
-
 /// Peer authentication policy enforced on Unix domain socket connections via `SO_PEERCRED`.
 #[derive(Debug, Clone)]
 pub struct PeerAuthPolicy {
