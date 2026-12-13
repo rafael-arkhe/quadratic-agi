@@ -16,7 +16,7 @@ arkhe-wormgraph.workspace = true
 arkhe-verify-core.workspace = true
 arkhe-verify = { path = "../arkhe-verify" }
 arkhe-crypto = { path = "../arkhe-crypto" }
-arkhe-mmr.workspace = true
+arkhe-mmr = { workspace = true, features = ["wasm"] }
 rand.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
