@@ -33,52 +33,17 @@ pub struct RunSessionRequest {
 pub enum DaemonRequest {
     RunSession(RunSessionRequest),
     Health,
-    Reconcile,
 }
 
-/// Structured outcome for a single operation evaluated during reconciliation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum ReconcileOutcome {
-    Completed {
-        operation_id: String,
-        session_name: String,
-    },
-    AwaitingReview {
-        operation_id: String,
-        session_name: String,
-    },
-    Failed {
-        operation_id: String,
-        session_name: String,
-        reason: String,
-    },
-    StillRunning {
-        operation_id: String,
-        session_name: String,
-        state: String,
-    },
-    RequiresOperatorResolution {
-        operation_id: String,
-        reason: String,
-    },
-}
-
-/// Health status reported by `arkhe-jules-daemon` over IPC.
+/// Structured daemon readiness and journal status returned for `DaemonRequest::Health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
-    pub state: String,
-    pub trust_root_digest: ContentHash,
+    pub ready: bool,
+    pub shutting_down: bool,
     pub journal_mode: String,
-    pub in_flight_count: usize,
-    pub manual_reconciliation_required_count: usize,
-    pub manual_reconciliation_operations: Vec<String>,
-}
-
-/// Summary returned by an on-demand `Reconcile` IPC command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReconcileResult {
-    pub outcomes: Vec<ReconcileOutcome>,
+    pub trust_root_digest: ContentHash,
+    pub active_requests: usize,
+    pub pending_reconciliation_count: usize,
 }
 
 /// Verified execution result returned by `arkhe-jules-daemon`, including
@@ -99,6 +64,5 @@ pub struct RunSessionResult {
 pub enum DaemonResponse {
     Ok(Box<RunSessionResult>),
     Health(HealthStatus),
-    Reconcile(ReconcileResult),
     Error { code: String, message: String },
 }

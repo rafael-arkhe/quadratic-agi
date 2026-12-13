@@ -9,10 +9,10 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 
 /// Default graceful shutdown drain timeout for active IPC tasks and background reconciliation.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -183,6 +183,45 @@ pub fn bind_restricted_unix_listener(socket_path: &Path) -> Result<UnixListener,
     Ok(listener)
 }
 
+/// RAII cleanup guard that removes the daemon's Unix domain socket on drop
+/// only when the path still points to the same inode bound by this daemon.
+pub struct SocketCleanupGuard {
+    path: PathBuf,
+    owned_inode: Option<(u64, u64)>,
+}
+
+impl SocketCleanupGuard {
+    pub fn capture(path: PathBuf) -> Self {
+        let owned_inode = std::fs::metadata(&path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        Self { path, owned_inode }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        let Some((dev, ino)) = self.owned_inode else {
+            return;
+        };
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            if meta.dev() == dev && meta.ino() == ino {
+                if let Err(err) = std::fs::remove_file(&self.path) {
+                    tracing::warn!(
+                        socket = %self.path.display(),
+                        error = %err,
+                        "failed to remove Unix socket during shutdown cleanup"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Handles a single Unix socket client connection with `SO_PEERCRED` peer authentication
 /// and strict request/response size limits.
 pub async fn serve_connection(
@@ -227,7 +266,6 @@ pub async fn serve_connection(
     let response = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
         Ok(DaemonRequest::RunSession(req)) => service.handle_run_session(req).await,
         Ok(DaemonRequest::Health) => service.handle_health(),
-        Ok(DaemonRequest::Reconcile) => service.handle_reconcile().await,
         Err(err) => DaemonResponse::Error {
             code: "invalid_request".into(),
             message: format!("malformed IPC request JSON: {err}"),
@@ -239,218 +277,138 @@ pub async fn serve_connection(
     Ok(())
 }
 
-/// Waits for either `SIGINT` (Ctrl-C) or `SIGTERM`.
+/// Resolves when the process receives `SIGTERM` or `SIGINT`.
 pub async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    use tokio::signal::unix::{signal, SignalKind};
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sigterm) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sigterm.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to install SIGTERM handler");
+            None
         }
     };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {
-            tracing::info!("received SIGINT, initiating graceful shutdown");
+    let mut sigint = match signal(SignalKind::interrupt()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to install SIGINT handler");
+            None
         }
-        _ = terminate => {
-            tracing::info!("received SIGTERM, initiating graceful shutdown");
-        }
-    }
-}
+    };
 
-fn spawn_background_reconciliation(
-    service: Arc<DaemonService>,
-    interval: Option<Duration>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                tracing::info!("cancelled startup reconciliation due to shutdown");
-                return;
-            }
-            res = service.reconcile_all() => {
-                match res {
-                    Ok(report) => {
-                        tracing::info!(
-                            outcomes = report.outcomes.len(),
-                            "startup reconciliation pass finished"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "startup reconciliation pass failed");
-                    }
-                }
-            }
-        }
-
-        let Some(interval) = interval else {
-            return;
-        };
-
-        loop {
+    match (sigterm.as_mut(), sigint.as_mut()) {
+        (Some(term), Some(int)) => {
             tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => {
-                    tracing::info!("stopped background reconciliation loop due to shutdown");
-                    break;
+                _ = term.recv() => {
+                    tracing::info!("received SIGTERM");
                 }
-                _ = tokio::time::sleep(interval) => {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => {
-                            tracing::info!("cancelled periodic reconciliation pass due to shutdown");
-                            break;
-                        }
-                        res = service.reconcile_all() => {
-                            match res {
-                                Ok(report) => {
-                                    tracing::debug!(
-                                        outcomes = report.outcomes.len(),
-                                        "periodic reconciliation pass finished"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "periodic reconciliation pass failed");
-                                }
-                            }
-                        }
-                    }
+                _ = int.recv() => {
+                    tracing::info!("received SIGINT");
                 }
             }
         }
-    })
-}
-
-async fn drain_server_tasks(
-    active_tasks: &mut JoinSet<()>,
-    mut reconcile_handle: Option<tokio::task::JoinHandle<()>>,
-    shutdown_timeout: Duration,
-) {
-    let drain_result = tokio::time::timeout(shutdown_timeout, async {
-        while let Some(res) = active_tasks.join_next().await {
-            if let Err(err) = res {
-                tracing::warn!(error = %err, "IPC connection task failed during drain");
-            }
+        (Some(term), None) => {
+            term.recv().await;
+            tracing::info!("received SIGTERM");
         }
-        if let Some(handle) = reconcile_handle.take() {
-            if let Err(err) = handle.await {
-                tracing::warn!(error = %err, "background reconciliation task failed during drain");
-            }
+        (None, Some(int)) => {
+            int.recv().await;
+            tracing::info!("received SIGINT");
         }
-    })
-    .await;
-
-    if drain_result.is_err() {
-        tracing::warn!(
-            timeout_ms = shutdown_timeout.as_millis(),
-            remaining_ipc_tasks = active_tasks.len(),
-            "shutdown drain timed out; aborting remaining tasks"
-        );
-        active_tasks.abort_all();
-        while active_tasks.join_next().await.is_some() {}
-        if let Some(handle) = reconcile_handle {
-            handle.abort();
-            let _ = handle.await;
+        (None, None) => {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("received Ctrl-C");
         }
     }
 }
 
-/// Runs the Unix socket server until `shutdown` resolves, then stops accepting new connections,
-/// cancels any background reconciliation loop, drains active IPC tasks within `config.shutdown_timeout`,
-/// and removes the Unix socket file.
+/// Runs the Unix socket accept loop until `shutdown` resolves, then stops accepting new
+/// connections, drains active connection tasks up to `shutdown_timeout` (aborting any
+/// remaining tasks afterward), and removes the owned Unix socket file on exit.
 pub async fn run_unix_server_with_shutdown<F>(
     listener: UnixListener,
     service: Arc<DaemonService>,
     auth: Arc<PeerAuthPolicy>,
-    config: ServerConfig,
     shutdown: F,
+    shutdown_timeout: Duration,
 ) -> Result<(), IpcError>
 where
-    F: Future<Output = ()> + Send,
+    F: Future<Output = ()>,
 {
-    let socket_path = config.socket_path.clone().or_else(|| {
-        listener
-            .local_addr()
-            .ok()
-            .and_then(|addr| addr.as_pathname().map(Path::to_path_buf))
-    });
-    let _socket_guard = SocketCleanupGuard::new(socket_path);
+    let _socket_guard = listener
+        .local_addr()
+        .ok()
+        .and_then(|addr| addr.as_pathname().map(Path::to_path_buf))
+        .map(SocketCleanupGuard::capture);
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let reconcile_handle = if config.run_startup_reconciliation {
-        Some(spawn_background_reconciliation(
-            service.clone(),
-            config.reconciliation_interval,
-            shutdown_rx,
-        ))
-    } else {
-        None
-    };
-
-    let mut active_tasks: JoinSet<()> = JoinSet::new();
+    let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
 
-    let accept_error = loop {
+    let mut accept_err: Option<std::io::Error> = None;
+
+    loop {
         tokio::select! {
-            biased;
             _ = &mut shutdown => {
                 tracing::info!("shutdown signal received; stopping new IPC accepts");
-                break None;
-            }
-            Some(res) = active_tasks.join_next(), if !active_tasks.is_empty() => {
-                if let Err(err) = res {
-                    tracing::warn!(error = %err, "IPC connection task panicked");
-                }
+                service.begin_shutdown();
+                break;
             }
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
                         let service = service.clone();
                         let auth = auth.clone();
-                        let max_frame_bytes = config.max_frame_bytes;
-                        active_tasks.spawn(async move {
-                            if let Err(err) = serve_connection(stream, service, auth, max_frame_bytes).await {
+                        tasks.spawn(async move {
+                            if let Err(err) =
+                                serve_connection(stream, service, auth, MAX_IPC_FRAME_BYTES).await
+                            {
                                 tracing::warn!(error = %err, "IPC connection failed");
                             }
                         });
                     }
                     Err(err) => {
-                        tracing::error!(error = %err, "IPC accept error");
-                        break Some(err);
+                        service.begin_shutdown();
+                        accept_err = Some(err);
+                        break;
                     }
                 }
             }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
-    };
+    }
 
     drop(listener);
-    let _ = shutdown_tx.send(true);
-    drain_server_tasks(&mut active_tasks, reconcile_handle, config.shutdown_timeout).await;
 
-    if let Some(err) = accept_error {
+    if !tasks.is_empty() {
+        tracing::info!(
+            active_tasks = tasks.len(),
+            timeout_secs = shutdown_timeout.as_secs(),
+            "draining active IPC connections"
+        );
+        let drained = tokio::time::timeout(shutdown_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+
+        if drained.is_err() {
+            tracing::warn!(
+                remaining_tasks = tasks.len(),
+                timeout_secs = shutdown_timeout.as_secs(),
+                "shutdown drain timeout expired; aborting remaining IPC tasks"
+            );
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    if let Some(err) = accept_err {
         return Err(IpcError::Io(err));
     }
+
     Ok(())
 }
 
-/// Runs the Unix socket server with default lifecycle settings and OS `SIGTERM`/`SIGINT` handling.
+/// Runs the Unix socket accept loop using OS `SIGTERM`/`SIGINT` handling and the default drain timeout.
 pub async fn run_unix_server(
     listener: UnixListener,
     service: Arc<DaemonService>,
@@ -460,8 +418,8 @@ pub async fn run_unix_server(
         listener,
         service,
         auth,
-        ServerConfig::default(),
         shutdown_signal(),
+        Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECS),
     )
     .await
 }

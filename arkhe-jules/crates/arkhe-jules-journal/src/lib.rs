@@ -861,6 +861,49 @@ impl FileJournal {
         )
     }
 
+    pub fn mark_manual_reconciliation_with_reason(
+        &self,
+        operation_id: ContentHash,
+        reason: impl Into<String>,
+    ) -> Result<(), JournalError> {
+        self.mark_manual_reconciliation_with_metadata(
+            operation_id,
+            ReconciliationMetadata {
+                session_name: None,
+                session_url: None,
+                failure_reason: Some(reason.into()),
+            },
+        )
+    }
+
+    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
+        self.with_locked_read(|map| {
+            let mut entries: Vec<JournalEntry> = map
+                .iter()
+                .filter(|(_, e)| {
+                    !e.conflicted
+                        && matches!(
+                            e.status,
+                            Status::InFlight | Status::ManualReconciliationRequired
+                        )
+                })
+                .map(|(op_id, e)| JournalEntry {
+                    operation_id: *op_id,
+                    parameters_digest: e.parameters_digest,
+                    status: e.status,
+                    conflicted: e.conflicted,
+                    lease_id: e.lease_id.clone(),
+                    session_name: e.session_name.clone(),
+                    session_url: e.session_url.clone(),
+                    failure_reason: e.failure_reason.clone(),
+                    request_payload: e.request_payload.clone(),
+                })
+                .collect();
+            entries.sort_by_key(|e| e.operation_id.to_hex());
+            entries
+        })
+    }
+
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
