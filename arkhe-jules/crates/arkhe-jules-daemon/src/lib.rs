@@ -2,6 +2,7 @@ pub mod ipc;
 pub mod kms;
 pub mod policy;
 pub mod service;
+pub mod telemetry;
 
 pub use ipc::{
     bind_restricted_unix_listener, read_frame, run_unix_server, serve_connection, write_frame,

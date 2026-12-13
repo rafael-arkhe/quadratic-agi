@@ -71,9 +71,10 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let telemetry =
+        arkhe_jules_daemon::telemetry::init("arkhe-jules-daemon", "info,arkhe_jules_daemon=info")
+            .await
+            .map_err(anyhow::Error::msg)?;
 
     let cli = DaemonCli::parse();
     let socket = cli
@@ -145,6 +146,8 @@ async fn main() -> Result<()> {
         "arkhe-jules-daemon pronto para receber conexões IPC autenticadas"
     );
 
-    run_unix_server(listener, service, auth).await?;
+    let result = run_unix_server(listener, service, auth).await;
+    arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
+    result?;
     Ok(())
 }
