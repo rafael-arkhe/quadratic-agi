@@ -1,11 +1,12 @@
+use crate::journal::DaemonJournal;
 use crate::policy::{approval_evidence_hash, JulesPolicy};
 use arkhe_jules_client::JulesClient;
 use arkhe_jules_core::{
     canonical_session_parameters, frame_user_prompt, ContentHash, DaemonResponse, Did,
-    RequestIdentity, RunSessionRequest, RunSessionResult, SessionAttestationQuote, Timestamp,
-    WorkIntent, WorkIntentType,
+    HealthStatus, RequestIdentity, RunSessionRequest, RunSessionResult, SessionAttestationQuote,
+    Timestamp, WorkIntent, WorkIntentType,
 };
-use arkhe_jules_journal::{AdmissionResult, FileJournal, JournalError};
+use arkhe_jules_journal::{AdmissionResult, JournalError, Status};
 use arkhe_jules_kernel::{
     ContainmentGate, DispatchPermit, Evidence, GateDecision, InMemoryEvidenceStore,
     SignerAttestation, SignerRole, TrustRootError, TrustRootManifest, TrustedKeyRegistry,
@@ -18,8 +19,12 @@ use arkhe_jules_worker::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
+
+pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
+    "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
 
 #[derive(Debug, Error)]
 pub enum SessionExecutionError {
@@ -140,6 +145,8 @@ pub enum DaemonInitError {
     TrustRoot(#[from] TrustRootError),
     #[error("KMS backend verification failed: {0}")]
     Kms(#[from] WorkerSignerError),
+    #[error("journal initialization or startup quarantine failed: {0}")]
+    Journal(#[from] JournalError),
     #[error("trust root manifest does not register a Worker key for '{module_id}'")]
     MissingWorkerKey { module_id: String },
     #[error("KMS verifying key does not match the Worker key registered for '{module_id}'")]
@@ -210,12 +217,33 @@ fn verify_plan_and_session_attestation(
     Ok(())
 }
 
+struct ActiveRequestGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ActiveRequestGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Privileged containment daemon service owning the verified trust root,
-/// `FileJournal`, external KMS `WorkerSigner`, isolated `AsyncSafetyPlane`,
-/// independent `DiffVerifier`, and `SessionExecutor`.
+/// `DaemonJournal` (`SqliteJournal` or legacy `FileJournal`), external KMS `WorkerSigner`,
+/// isolated `AsyncSafetyPlane`, independent `DiffVerifier`, and `SessionExecutor`.
 pub struct DaemonService {
     policy_digest: ContentHash,
-    journal: Arc<FileJournal>,
+    journal: Arc<DaemonJournal>,
+    journal_mode: String,
+    startup_quarantined_count: usize,
+    shutting_down: AtomicBool,
+    active_requests: AtomicUsize,
     keys: TrustedKeyRegistry,
     trust_root_digest: ContentHash,
     worker_signer: Arc<dyn WorkerSigner>,
@@ -226,17 +254,19 @@ pub struct DaemonService {
 }
 
 impl DaemonService {
-    /// Initializes `DaemonService` with fail-closed trust-root and KMS key checks:
+    /// Initializes `DaemonService` with fail-closed trust-root, KMS key, and journal startup quarantine checks:
     /// 1. Verifies `manifest` against `pinned_root_key`.
     /// 2. Queries `worker_signer.verifying_key()`.
     /// 3. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
     ///    the KMS-published public key (and `kms_key_version`, if pinned in the manifest).
+    /// 4. Queries journal mode and quarantines any stranded `InFlight` journal entries into
+    ///    `ManualReconciliationRequired` with a crash-recovery reason (without contacting remote APIs).
     #[allow(clippy::too_many_arguments)]
     pub async fn try_new(
         manifest: &TrustRootManifest,
         pinned_root_key: &VerifyingKey,
         policy_digest: ContentHash,
-        journal: Arc<FileJournal>,
+        journal: Arc<DaemonJournal>,
         worker_signer: Arc<dyn WorkerSigner>,
         safety_plane: Arc<dyn AsyncSafetyPlane>,
         diff_verifier: Arc<dyn DiffVerifier>,
@@ -274,9 +304,50 @@ impl DaemonService {
             }
         }
 
+        let journal_mode = journal.journal_mode()?;
+        let reconcilable = journal.list_reconcilable()?;
+        let mut startup_quarantined_count = 0usize;
+        let mut pending_reconciliation_count = 0usize;
+
+        for entry in reconcilable {
+            match entry.status {
+                Status::InFlight => {
+                    journal.mark_manual_reconciliation_with_reason(
+                        entry.operation_id,
+                        CRASH_RECOVERY_QUARANTINE_REASON,
+                    )?;
+                    startup_quarantined_count += 1;
+                    pending_reconciliation_count += 1;
+                }
+                Status::ManualReconciliationRequired => {
+                    pending_reconciliation_count += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if startup_quarantined_count > 0 {
+            tracing::warn!(
+                journal_mode = %journal_mode,
+                startup_quarantined_count,
+                pending_reconciliation_count,
+                "quarantined stranded InFlight journal entries during daemon startup"
+            );
+        } else {
+            tracing::info!(
+                journal_mode = %journal_mode,
+                pending_reconciliation_count,
+                "daemon startup journal reconciliation scan complete"
+            );
+        }
+
         Ok(Self {
             policy_digest,
             journal,
+            journal_mode,
+            startup_quarantined_count,
+            shutting_down: AtomicBool::new(false),
+            active_requests: AtomicUsize::new(0),
             keys,
             trust_root_digest,
             worker_signer,
@@ -300,10 +371,76 @@ impl DaemonService {
         self.policy_digest
     }
 
+    pub fn journal_mode(&self) -> &str {
+        &self.journal_mode
+    }
+
+    pub fn startup_quarantined_count(&self) -> usize {
+        self.startup_quarantined_count
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::SeqCst)
+    }
+
+    pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
+        let reconcilable = self.journal.list_reconcilable()?;
+        Ok(reconcilable
+            .into_iter()
+            .filter(|entry| entry.status == Status::ManualReconciliationRequired)
+            .count())
+    }
+
+    /// Returns daemon readiness, journal mode, verified trust root digest, active request count,
+    /// and pending manual reconciliation count.
+    pub fn handle_health(&self) -> DaemonResponse {
+        match self.pending_reconciliation_count() {
+            Ok(pending_reconciliation_count) => {
+                let shutting_down = self.is_shutting_down();
+                DaemonResponse::Health(HealthStatus {
+                    ready: !shutting_down,
+                    shutting_down,
+                    journal_mode: self.journal_mode.clone(),
+                    trust_root_digest: self.trust_root_digest,
+                    active_requests: self.active_requests(),
+                    pending_reconciliation_count,
+                })
+            }
+            Err(err) => DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: err.to_string(),
+            },
+        }
+    }
+
     /// Processes a session execution request from the thin CLI.
     /// Caller-supplied public keys are never accepted; only `key_id` + signature pairs
     /// verified against the daemon's signed trust root and `SignerRole::Approver` are honored.
     pub async fn handle_run_session(&self, req: RunSessionRequest) -> DaemonResponse {
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down and not accepting new sessions"
+                    .into(),
+            };
+        }
+        let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down and not accepting new sessions"
+                    .into(),
+            };
+        }
+
         if req.repo.trim().is_empty()
             || req.branch.trim().is_empty()
             || req.prompt.trim().is_empty()
