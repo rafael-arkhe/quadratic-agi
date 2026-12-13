@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, run_unix_server, DaemonService, HttpKmsSigner,
-    JulesSessionExecutor, PeerAuthPolicy,
+    JulesSessionExecutor, PeerAuthPolicy, UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::FileJournal;
 use arkhe_jules_kernel::TrustRootManifest;
@@ -39,6 +39,9 @@ struct DaemonCli {
     /// Token bearer opcional para autenticação junto ao KMS/HSM.
     #[arg(long)]
     kms_bearer_token: Option<String>,
+    /// Caminho do socket Unix do plano de segurança independente fora de processo.
+    #[arg(long)]
+    safety_plane_socket: Option<PathBuf>,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
@@ -96,6 +99,8 @@ async fn main() -> Result<()> {
     let kms_bearer_token = cli
         .kms_bearer_token
         .or_else(|| std::env::var("ARKHE_KMS_BEARER_TOKEN").ok());
+    let safety_plane_socket =
+        require_path_or_env(cli.safety_plane_socket, "ARKHE_SAFETY_PLANE_SOCKET")?;
 
     let pinned_root_key = parse_pinned_root_key(&root_pubkey_hex)?;
 
@@ -117,6 +122,10 @@ async fn main() -> Result<()> {
         kms_bearer_token,
     )?);
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
+    let safety_plane = Arc::new(UnixSocketSafetyPlane::new(
+        safety_plane_socket,
+        DEFAULT_SAFETY_PLANE_TIMEOUT,
+    ));
 
     let policy_digest = ContentHash::hash(b"v1");
     let service = Arc::new(
@@ -127,6 +136,7 @@ async fn main() -> Result<()> {
             journal,
             kms_signer,
             executor,
+            Some(safety_plane),
         )
         .await
         .context("inicialização fail-closed do arkhe-jules-daemon falhou")?,
