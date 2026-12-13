@@ -135,6 +135,8 @@ dependencies = [
  "blake3",
  "hex",
  "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
