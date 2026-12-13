@@ -88,7 +88,8 @@ def test_shor_assumption_status():
     assert r["assumptions"]["logical_qubits"]["status"] == "partial"
     assert r["assumptions"]["physical_per_logical"]["status"] == "conjecture"
     assert r["assumptions"]["gate_time_ns"]["status"] == "conjecture"
-    assert r["assumptions"]["depth"]["status"] == "verified"
+    assert r["assumptions"]["depth"]["status"] == "partial"
+    assert "ecdsa_fail_circuit_benchmark" in r["assumptions"]["depth"]["falsifiers"]
 
 
 def test_shor_model_falsifies_when_threshold_exceeded():
@@ -96,6 +97,11 @@ def test_shor_model_falsifies_when_threshold_exceeded():
     m.logical_qubits.value = 5000.0  # viola Google Quantum AI (2026): <= 1200
     r = m.report()
     assert r["assumptions"]["logical_qubits"]["status"] == "falsified"
+
+    m2 = ShorResourceModel()
+    m2.depth.value = 5.0e9  # fora do intervalo ECDSA.Fail [1.15e9, 2.0e9]
+    r2 = m2.report()
+    assert r2["assumptions"]["depth"]["status"] == "falsified"
 
 
 def test_exposure_disagreement():
@@ -116,12 +122,26 @@ def test_exposure_derives_status_from_verifier():
     m = ExposureModel()
     r = m.report()
     assert r["estimates"]["glassnode"]["status"] == "partial"
+    assert r["estimates"]["chaincode"]["status"] == "partial"
     assert r["satoshi_cluster"]["genesis"]["status"] == "conjecture"
 
     # Quebrar consistência interna falsifica glassnode
     m.glassnode.btc = 9_999_999.0
     r2 = m.report()
     assert r2["estimates"]["glassnode"]["status"] == "falsified"
+
+
+def test_exposure_chaincode_midpoint_35_percent():
+    m = ExposureModel()
+    r = m.report()
+    chaincode = r["estimates"]["chaincode"]
+    assert chaincode["fraction"] == pytest.approx(0.35)
+    assert chaincode["btc"] == pytest.approx(6_965_000.0)
+    assert chaincode["status"] == "partial"
+
+    m.chaincode.btc = 4_000_000.0  # incoerente com fraction=0.35
+    r2 = m.report()
+    assert r2["estimates"]["chaincode"]["status"] == "falsified"
 
 
 def test_verifier_status_conjecture():
@@ -256,7 +276,7 @@ def test_cli_verify_honors_model_and_emits_hybrid_rfc0002_attestation(tmp_path, 
     assert verify_out["logical_qubits"]["status"] == "partial"
     assert verify_out["physical_per_logical"]["status"] == "conjecture"
     assert verify_out["gate_time_ns"]["status"] == "conjecture"
-    assert verify_out["depth"]["status"] == "verified"
+    assert verify_out["depth"]["status"] == "partial"
 
     payload = json.loads(att_file.read_text(encoding="utf-8"))
     assert payload["name"] == "q_agi:threat"

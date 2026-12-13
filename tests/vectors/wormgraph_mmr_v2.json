@@ -1,0 +1,518 @@
+{
+  "schema_version": 1,
+  "domain": "wormgraph_mmr",
+  "manifest_id": "wormgraph_mmr_v2",
+  "version": "2.0.0",
+  "profile": "AKG-MMR-v2",
+  "generator": "scripts/sync_vectors.py",
+  "vectors": [
+    {
+      "id": "MMR-000",
+      "component": "WormGraph MMR Empty",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Empty Merkle Mountain Range (0 leaves) deterministic root BLAKE3('')",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [],
+        "hash_function": "BLAKE3"
+      },
+      "expected_output": {
+        "root_hash_hex": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+      }
+    },
+    {
+      "id": "MMR-001",
+      "component": "WormGraph MMR",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Merkle Mountain Range of 1 leaves, inclusion proof for leaf index 0",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001"
+        ],
+        "target_index": 0,
+        "hash_function": "BLAKE3",
+        "leaf_prefix": "00",
+        "node_prefix": "01",
+        "bag_prefix": "02"
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "root_hash_hex": "60499eb380feaca0c5b5385982e20abe3b4b3ef7ff5037dfad344b5f8a802c7b",
+        "inclusion_proof_hashes": [],
+        "inclusion_proof_directions": []
+      }
+    },
+    {
+      "id": "MMR-002",
+      "component": "WormGraph MMR",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Merkle Mountain Range of 2 leaves, inclusion proof for leaf index 1",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002"
+        ],
+        "target_index": 1,
+        "hash_function": "BLAKE3",
+        "leaf_prefix": "00",
+        "node_prefix": "01",
+        "bag_prefix": "02"
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "root_hash_hex": "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+        "inclusion_proof_hashes": [
+          "60499eb380feaca0c5b5385982e20abe3b4b3ef7ff5037dfad344b5f8a802c7b"
+        ],
+        "inclusion_proof_directions": [
+          "left"
+        ]
+      }
+    },
+    {
+      "id": "MMR-003",
+      "component": "WormGraph MMR",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Merkle Mountain Range of 3 leaves, inclusion proof for leaf index 2",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003"
+        ],
+        "target_index": 2,
+        "hash_function": "BLAKE3",
+        "leaf_prefix": "00",
+        "node_prefix": "01",
+        "bag_prefix": "02"
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "root_hash_hex": "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
+        "inclusion_proof_hashes": [
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c"
+        ],
+        "inclusion_proof_directions": [
+          "bag_peak_0"
+        ]
+      }
+    },
+    {
+      "id": "MMR-004",
+      "component": "WormGraph MMR",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Merkle Mountain Range of 4 leaves, inclusion proof for leaf index 2",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004"
+        ],
+        "target_index": 2,
+        "hash_function": "BLAKE3",
+        "leaf_prefix": "00",
+        "node_prefix": "01",
+        "bag_prefix": "02"
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "root_hash_hex": "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+        "inclusion_proof_hashes": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c"
+        ],
+        "inclusion_proof_directions": [
+          "right",
+          "left"
+        ]
+      }
+    },
+    {
+      "id": "MMR-005",
+      "component": "WormGraph MMR",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Merkle Mountain Range of 5 leaves, inclusion proof for leaf index 2",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004",
+          "0000000000000000000000000000000000000000000000000000000000000005"
+        ],
+        "target_index": 2,
+        "hash_function": "BLAKE3",
+        "leaf_prefix": "00",
+        "node_prefix": "01",
+        "bag_prefix": "02"
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "root_hash_hex": "0fe4f06ecbc8bde7d1b8ce50c19575f050d1d69110f1112a3109e7fccc86582f",
+        "inclusion_proof_hashes": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "014486f26ca863608c1ffb242275bbcbcf1479a662124e631d1719a0b795f71a"
+        ],
+        "inclusion_proof_directions": [
+          "right",
+          "left",
+          "bag_peak_1"
+        ]
+      }
+    },
+    {
+      "id": "MMR-007",
+      "component": "WormGraph MMR",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Merkle Mountain Range of 7 leaves, inclusion proof for leaf index 2",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004",
+          "0000000000000000000000000000000000000000000000000000000000000005",
+          "0000000000000000000000000000000000000000000000000000000000000006",
+          "0000000000000000000000000000000000000000000000000000000000000007"
+        ],
+        "target_index": 2,
+        "hash_function": "BLAKE3",
+        "leaf_prefix": "00",
+        "node_prefix": "01",
+        "bag_prefix": "02"
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "root_hash_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+        "inclusion_proof_hashes": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ],
+        "inclusion_proof_directions": [
+          "right",
+          "left",
+          "bag_peak_1",
+          "bag_peak_2"
+        ]
+      }
+    },
+    {
+      "id": "MMR-008",
+      "component": "WormGraph MMR",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Merkle Mountain Range of 8 leaves, inclusion proof for leaf index 2",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004",
+          "0000000000000000000000000000000000000000000000000000000000000005",
+          "0000000000000000000000000000000000000000000000000000000000000006",
+          "0000000000000000000000000000000000000000000000000000000000000007",
+          "0000000000000000000000000000000000000000000000000000000000000008"
+        ],
+        "target_index": 2,
+        "hash_function": "BLAKE3",
+        "leaf_prefix": "00",
+        "node_prefix": "01",
+        "bag_prefix": "02"
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "root_hash_hex": "177b723faa4ada5fe8f561049665c4cc748bf26287b080e16b053d4b84d435f6",
+        "inclusion_proof_hashes": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "79f4980977b35c6366c1ed10b0d37961c8d888f4818e41194c5d2f432edb9b99"
+        ],
+        "inclusion_proof_directions": [
+          "right",
+          "left",
+          "right"
+        ]
+      }
+    },
+    {
+      "id": "MMR-CONS-000-005",
+      "component": "WormGraph MMR Consistency",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Append-only consistency proof from M=0 to N=5",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004",
+          "0000000000000000000000000000000000000000000000000000000000000005"
+        ],
+        "old_size": 0,
+        "new_size": 5
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "old_root_hex": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "new_root_hex": "0fe4f06ecbc8bde7d1b8ce50c19575f050d1d69110f1112a3109e7fccc86582f",
+        "old_peaks": [],
+        "right_siblings": [],
+        "new_peaks": []
+      }
+    },
+    {
+      "id": "MMR-CONS-003-007",
+      "component": "WormGraph MMR Consistency",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Append-only consistency proof from M=3 to N=7",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004",
+          "0000000000000000000000000000000000000000000000000000000000000005",
+          "0000000000000000000000000000000000000000000000000000000000000006",
+          "0000000000000000000000000000000000000000000000000000000000000007"
+        ],
+        "old_size": 3,
+        "new_size": 7
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "old_root_hex": "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
+        "new_root_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+        "old_peaks": [
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "00f32b9b5d0c34bf15d666e0f470631491902efe447db7c262a1d54d3ff591c5"
+        ],
+        "right_siblings": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637"
+        ],
+        "new_peaks": [
+          "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ]
+      }
+    },
+    {
+      "id": "MMR-CONS-004-007",
+      "component": "WormGraph MMR Consistency",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Append-only consistency proof from M=4 to N=7",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004",
+          "0000000000000000000000000000000000000000000000000000000000000005",
+          "0000000000000000000000000000000000000000000000000000000000000006",
+          "0000000000000000000000000000000000000000000000000000000000000007"
+        ],
+        "old_size": 4,
+        "new_size": 7
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "old_root_hex": "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+        "new_root_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+        "old_peaks": [
+          "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94"
+        ],
+        "right_siblings": [],
+        "new_peaks": [
+          "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ]
+      }
+    },
+    {
+      "id": "MMR-CONS-005-007",
+      "component": "WormGraph MMR Consistency",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Append-only consistency proof from M=5 to N=7",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004",
+          "0000000000000000000000000000000000000000000000000000000000000005",
+          "0000000000000000000000000000000000000000000000000000000000000006",
+          "0000000000000000000000000000000000000000000000000000000000000007"
+        ],
+        "old_size": 5,
+        "new_size": 7
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "old_root_hex": "0fe4f06ecbc8bde7d1b8ce50c19575f050d1d69110f1112a3109e7fccc86582f",
+        "new_root_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+        "old_peaks": [
+          "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+          "014486f26ca863608c1ffb242275bbcbcf1479a662124e631d1719a0b795f71a"
+        ],
+        "right_siblings": [
+          "e88886ac2cabaacbc23f315a0fd46f93fc3525d0436fe39ea701d5676b789ba6"
+        ],
+        "new_peaks": [
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ]
+      }
+    },
+    {
+      "id": "MMR-CONS-004-004",
+      "component": "WormGraph MMR Consistency",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Append-only consistency proof from M=4 to N=4",
+      "input": {
+        "profile": "AKG-MMR-v2",
+        "leaves": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003",
+          "0000000000000000000000000000000000000000000000000000000000000004"
+        ],
+        "old_size": 4,
+        "new_size": 4
+      },
+      "expected_output": {
+        "profile": "AKG-MMR-v2",
+        "old_root_hex": "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+        "new_root_hex": "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
+        "old_peaks": [],
+        "right_siblings": [],
+        "new_peaks": []
+      }
+    },
+    {
+      "id": "MMR-NEG-001",
+      "component": "WormGraph MMR Negative",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Tampered leaf hash must be rejected by inclusion verifier",
+      "input": {
+        "kind": "inclusion",
+        "profile": "AKG-MMR-v2",
+        "leaf_hex": "ff00000000000000000000000000000000000000000000000000000000000003",
+        "leaf_index": 2,
+        "total_leaves": 7,
+        "hashes": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ],
+        "directions": [
+          "right",
+          "left",
+          "bag_peak_1",
+          "bag_peak_2"
+        ],
+        "expected_root_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe"
+      },
+      "expected_output": {
+        "valid": false
+      }
+    },
+    {
+      "id": "MMR-NEG-002",
+      "component": "WormGraph MMR Negative",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Out-of-bounds leaf index must be rejected without panicking",
+      "input": {
+        "kind": "inclusion",
+        "profile": "AKG-MMR-v2",
+        "leaf_hex": "0000000000000000000000000000000000000000000000000000000000000003",
+        "leaf_index": 99,
+        "total_leaves": 7,
+        "hashes": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ],
+        "directions": [
+          "right",
+          "left",
+          "bag_peak_1",
+          "bag_peak_2"
+        ],
+        "expected_root_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe"
+      },
+      "expected_output": {
+        "valid": false
+      }
+    },
+    {
+      "id": "MMR-NEG-003",
+      "component": "WormGraph MMR Negative",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Tampered consistency right_siblings must be rejected",
+      "input": {
+        "kind": "consistency",
+        "profile": "AKG-MMR-v2",
+        "old_size": 3,
+        "new_size": 7,
+        "old_root_hex": "ec10fcf94642ccc8a34d4cf20238df552f645513a0d0edeb9b5c224dbb9c0fa6",
+        "new_root_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe",
+        "old_peaks": [
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "00f32b9b5d0c34bf15d666e0f470631491902efe447db7c262a1d54d3ff591c5"
+        ],
+        "right_siblings": [
+          "0000000000000000000000000000000000000000000000000000000000000000"
+        ],
+        "new_peaks": [
+          "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ]
+      },
+      "expected_output": {
+        "valid": false
+      }
+    },
+    {
+      "id": "MMR-NEG-004",
+      "component": "WormGraph MMR Negative",
+      "normative_source": "spec/mmr-profile-v2.md (AKG-MMR-v2)",
+      "description": "Legacy AKG-MMR-v1 profile must be rejected by AKG-MMR-v2 verifiers",
+      "input": {
+        "kind": "inclusion",
+        "profile": "AKG-MMR-v1",
+        "leaf_hex": "0000000000000000000000000000000000000000000000000000000000000003",
+        "leaf_index": 2,
+        "total_leaves": 7,
+        "hashes": [
+          "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
+          "f372742b780b1e913a79685dfa797b92716f38576d35b08840a369eafb26360c",
+          "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
+          "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"
+        ],
+        "directions": [
+          "right",
+          "left",
+          "bag_peak_1",
+          "bag_peak_2"
+        ],
+        "expected_root_hex": "4a31cdeab4b3724e5b70bf417f6c790d0493daa0ccacaa04fc7e74d5e2db0cfe"
+      },
+      "expected_output": {
+        "valid": false
+      }
+    }
+  ]
+}
