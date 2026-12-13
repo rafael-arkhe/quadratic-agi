@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Relayer fail-closed de ancoragem de recibos Arkhe–Juno via x/feepay.
 
-Submete mensagens `anchor_receipt` ao contrato CosmWasm `ReceiptAnchor` na rede
-Juno utilizando `--fees 0ujuno` (`x/feepay`). Quando o patrocinador (`sponsor`)
-se esgota (`sponsor exhausted` ou `out of gas`), o relayer falha de forma
-fechada (fail-closed), registra erro contendo `REJECTED_SPONSOR_EXHAUSTED` e
-retorna `False` imediatamente sem novas tentativas.
+Submete mensagens `anchor_receipt` (incluindo os campos de assinatura do emissor
+`ActionGate`: `issuer_address`, `issuer_pubkey` e `issuer_signature`) ao contrato
+CosmWasm `ReceiptAnchor` na rede Juno utilizando `--fees 0ujuno` (`x/feepay`).
+Falha de forma fechada (fail-closed) e retorna `False` imediatamente sem retry
+quando:
+- `issuer_address`, `issuer_pubkey` ou `issuer_signature` estiver ausente/vazio
+  antes do broadcast, ou a Juno retornar `REJECTED_INVALID_ISSUER_SIGNATURE`;
+- o patrocinador (`sponsor`) se esgotar (`sponsor exhausted` ou `out of gas`),
+  registrando `REJECTED_SPONSOR_EXHAUSTED`.
 """
 
 from __future__ import annotations
@@ -27,6 +31,10 @@ REJECTED_SPONSOR_EXHAUSTED = "REJECTED_SPONSOR_EXHAUSTED"
 SPONSOR_EXHAUSTED_MARKERS: tuple[str, ...] = (
     "sponsor exhausted",
     "out of gas",
+)
+REJECTED_INVALID_ISSUER_SIGNATURE = "REJECTED_INVALID_ISSUER_SIGNATURE"
+INVALID_ISSUER_SIGNATURE_MARKERS: tuple[str, ...] = (
+    "rejected_invalid_issuer_signature",
 )
 
 DEFAULT_JUNOD_BIN = "junod"
@@ -57,6 +65,9 @@ class AnchorReceiptPayload:
     source_chain: str
     receipt_hash: str
     timestamp: int
+    issuer_address: str
+    issuer_pubkey: str
+    issuer_signature: str
 
     def __post_init__(self) -> None:
         if not isinstance(self.source_chain, str) or not self.source_chain.strip():
@@ -69,6 +80,15 @@ class AnchorReceiptPayload:
             or self.timestamp < 0
         ):
             raise ValueError("timestamp deve ser um inteiro não negativo.")
+        if not isinstance(self.issuer_address, str) or not self.issuer_address.strip():
+            raise ValueError("issuer_address deve ser uma string não vazia.")
+        if not isinstance(self.issuer_pubkey, str) or not self.issuer_pubkey.strip():
+            raise ValueError("issuer_pubkey deve ser uma string não vazia.")
+        if (
+            not isinstance(self.issuer_signature, str)
+            or not self.issuer_signature.strip()
+        ):
+            raise ValueError("issuer_signature deve ser uma string não vazia.")
 
     def to_execute_msg(self) -> dict[str, dict[str, Any]]:
         """Serializa o payload no formato esperado pelo contrato CosmWasm `ReceiptAnchor`."""
@@ -77,6 +97,9 @@ class AnchorReceiptPayload:
                 "source_chain": self.source_chain,
                 "receipt_hash": self.receipt_hash,
                 "timestamp": self.timestamp,
+                "issuer_address": self.issuer_address,
+                "issuer_pubkey": self.issuer_pubkey,
+                "issuer_signature": self.issuer_signature,
             }
         }
 
@@ -122,12 +145,18 @@ def build_anchor_receipt_msg(
     source_chain: str,
     receipt_hash: str,
     timestamp: int,
+    issuer_address: str,
+    issuer_pubkey: str,
+    issuer_signature: str,
 ) -> dict[str, dict[str, Any]]:
     """Constrói e valida a mensagem JSON `anchor_receipt` para o contrato `ReceiptAnchor`."""
     return AnchorReceiptPayload(
         source_chain=source_chain,
         receipt_hash=receipt_hash,
         timestamp=timestamp,
+        issuer_address=issuer_address,
+        issuer_pubkey=issuer_pubkey,
+        issuer_signature=issuer_signature,
     ).to_execute_msg()
 
 
@@ -177,6 +206,28 @@ def is_sponsor_exhausted(text: str) -> bool:
     """Retorna `True` se o texto indicar esgotamento do patrocinador `x/feepay`."""
     normalized = text.lower()
     return any(marker in normalized for marker in SPONSOR_EXHAUSTED_MARKERS)
+
+
+def is_invalid_issuer_signature(text: str) -> bool:
+    """Retorna `True` se o texto indicar rejeição por assinatura inválida do emissor."""
+    normalized = text.lower()
+    return any(marker in normalized for marker in INVALID_ISSUER_SIGNATURE_MARKERS)
+
+
+def _missing_issuer_fields(
+    *,
+    issuer_address: str | None,
+    issuer_pubkey: str | None,
+    issuer_signature: str | None,
+) -> list[str]:
+    missing: list[str] = []
+    if not isinstance(issuer_address, str) or not issuer_address.strip():
+        missing.append("issuer_address")
+    if not isinstance(issuer_pubkey, str) or not issuer_pubkey.strip():
+        missing.append("issuer_pubkey")
+    if not isinstance(issuer_signature, str) or not issuer_signature.strip():
+        missing.append("issuer_signature")
+    return missing
 
 
 def _extract_exception_text(exc: BaseException) -> str:
@@ -232,10 +283,29 @@ class JunoAnchorRelayer:
     def submit_receipt(self, payload: AnchorReceiptPayload) -> bool:
         """Submete `AnchorReceiptPayload` ao contrato `ReceiptAnchor` na Juno.
 
-        Retorna `True` em caso de sucesso, ou `False` em falha fechada por
-        esgotamento de patrocinador (`REJECTED_SPONSOR_EXHAUSTED`, sem retry) ou
-        quando todas as tentativas para erros transitórios se esgotam.
+        Retorna `True` em caso de sucesso, ou `False` em falha fechada quando
+        os campos de assinatura do emissor estão ausentes/vazios, quando a Juno
+        rejeita a assinatura (`REJECTED_INVALID_ISSUER_SIGNATURE`, sem retry),
+        quando há esgotamento de patrocinador (`REJECTED_SPONSOR_EXHAUSTED`,
+        sem retry) ou quando todas as tentativas para erros transitórios se
+        esgotam.
         """
+        missing = _missing_issuer_fields(
+            issuer_address=getattr(payload, "issuer_address", None),
+            issuer_pubkey=getattr(payload, "issuer_pubkey", None),
+            issuer_signature=getattr(payload, "issuer_signature", None),
+        )
+        if missing:
+            self._logger.error(
+                "%s: falha fechada antes do broadcast ao ancorar recibo %s "
+                "(source_chain=%s): campos de assinatura do emissor ausentes ou vazios: %s",
+                REJECTED_INVALID_ISSUER_SIGNATURE,
+                getattr(payload, "receipt_hash", ""),
+                getattr(payload, "source_chain", ""),
+                ", ".join(missing),
+            )
+            return False
+
         msg = payload.to_execute_msg()
         cmd = build_junod_execute_cmd(self.config, msg)
         total_attempts = 1 + self.config.max_retries
@@ -245,6 +315,16 @@ class JunoAnchorRelayer:
                 result = self._runner(cmd, self.config.timeout_seconds)
             except Exception as exc:  # noqa: BLE001 — fronteira do relayer classifica qualquer erro RPC/CLI como fail-closed ou transitório
                 detail = _extract_exception_text(exc)
+                if is_invalid_issuer_signature(detail):
+                    self._logger.error(
+                        "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
+                        REJECTED_INVALID_ISSUER_SIGNATURE,
+                        payload.receipt_hash,
+                        payload.source_chain,
+                        detail,
+                    )
+                    return False
+
                 if is_sponsor_exhausted(detail):
                     self._logger.error(
                         "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
@@ -273,6 +353,16 @@ class JunoAnchorRelayer:
                         total_attempts,
                     )
                     return True
+
+                if outcome == "invalid_issuer_signature":
+                    self._logger.error(
+                        "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
+                        REJECTED_INVALID_ISSUER_SIGNATURE,
+                        payload.receipt_hash,
+                        payload.source_chain,
+                        detail,
+                    )
+                    return False
 
                 if outcome == "sponsor_exhausted":
                     self._logger.error(
@@ -311,12 +401,37 @@ class JunoAnchorRelayer:
         source_chain: str,
         receipt_hash: str,
         timestamp: int,
+        issuer_address: str | None = None,
+        issuer_pubkey: str | None = None,
+        issuer_signature: str | None = None,
     ) -> bool:
         """Valida os campos e submete `anchor_receipt` ao contrato `ReceiptAnchor`."""
+        missing = _missing_issuer_fields(
+            issuer_address=issuer_address,
+            issuer_pubkey=issuer_pubkey,
+            issuer_signature=issuer_signature,
+        )
+        if missing:
+            self._logger.error(
+                "%s: falha fechada antes do broadcast ao ancorar recibo %s "
+                "(source_chain=%s): campos de assinatura do emissor ausentes ou vazios: %s",
+                REJECTED_INVALID_ISSUER_SIGNATURE,
+                receipt_hash,
+                source_chain,
+                ", ".join(missing),
+            )
+            return False
+
+        assert issuer_address is not None
+        assert issuer_pubkey is not None
+        assert issuer_signature is not None
         payload = AnchorReceiptPayload(
             source_chain=source_chain,
             receipt_hash=receipt_hash,
             timestamp=timestamp,
+            issuer_address=issuer_address,
+            issuer_pubkey=issuer_pubkey,
+            issuer_signature=issuer_signature,
         )
         return self.submit_receipt(payload)
 
@@ -336,6 +451,8 @@ class JunoAnchorRelayer:
                 part for part in (raw_log, error_msg, combined) if part
             ).strip()
 
+            if is_invalid_issuer_signature(diagnostic):
+                return "invalid_issuer_signature", diagnostic
             if is_sponsor_exhausted(diagnostic):
                 return "sponsor_exhausted", diagnostic
             if result.returncode != 0 or tx_failed:
@@ -345,6 +462,8 @@ class JunoAnchorRelayer:
                 )
             return "ok", stdout
 
+        if is_invalid_issuer_signature(combined):
+            return "invalid_issuer_signature", combined
         if is_sponsor_exhausted(combined):
             return "sponsor_exhausted", combined
         if result.returncode != 0:
@@ -359,6 +478,9 @@ def anchor_receipt(
     source_chain: str,
     receipt_hash: str,
     timestamp: int,
+    issuer_address: str | None = None,
+    issuer_pubkey: str | None = None,
+    issuer_signature: str | None = None,
     chain_id: str = DEFAULT_CHAIN_ID,
     node: str = DEFAULT_NODE,
     junod_bin: str = DEFAULT_JUNOD_BIN,
@@ -390,6 +512,9 @@ def anchor_receipt(
         source_chain=source_chain,
         receipt_hash=receipt_hash,
         timestamp=timestamp,
+        issuer_address=issuer_address,
+        issuer_pubkey=issuer_pubkey,
+        issuer_signature=issuer_signature,
     )
 
 
@@ -421,6 +546,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         required=True,
         type=int,
         help="Timestamp Unix (inteiro) do recibo.",
+    )
+    parser.add_argument(
+        "--issuer-address",
+        required=True,
+        help="Endereço identificador do emissor ActionGate.",
+    )
+    parser.add_argument(
+        "--issuer-pubkey",
+        required=True,
+        help="Chave pública secp256k1 do emissor codificada em base64.",
+    )
+    parser.add_argument(
+        "--issuer-signature",
+        required=True,
+        help="Assinatura secp256k1 de 64 bytes em base64 sobre o SHA-256 canônico de receipt_hash.",
     )
     parser.add_argument(
         "--chain-id",
@@ -483,6 +623,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         source_chain=args.source_chain,
         receipt_hash=args.receipt_hash,
         timestamp=args.timestamp,
+        issuer_address=args.issuer_address,
+        issuer_pubkey=args.issuer_pubkey,
+        issuer_signature=args.issuer_signature,
         chain_id=args.chain_id,
         node=args.node,
         junod_bin=args.junod_bin,
