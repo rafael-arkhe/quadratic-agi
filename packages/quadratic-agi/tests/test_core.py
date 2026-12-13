@@ -107,6 +107,7 @@ def test_audit_k5_fail_closed_without_boolcrypt(capsys):
     assert r5["agl_certified"] is False
     assert r5["indeterminados"] > 0
     assert r5["agl_status"] == "indeterminate"
+    assert "quadratic-agi[boolcrypt]" in out
 
 
 def test_audit_certified_and_incomplete_semantics(capsys):

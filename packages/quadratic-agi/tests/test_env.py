@@ -47,6 +47,42 @@ def test_task_generator_agl_equiv_rejects_none_and_k5(monkeypatch):
         gen.generate("agl_equiv", k=4)
 
 
+def test_task_generator_k5_non_agl_without_boolcrypt_and_forwards_bounds(monkeypatch):
+    from quadratic_agi.env import tasks as tasks_mod
+
+    monkeypatch.setattr(tasks_mod, "HAS_BOOLCRYPT", False)
+
+    calls = []
+    orig_enum = tasks_mod.enumerate_quadratic_h
+
+    def recording_enum(k, timeout=3600, max_solutions=1_000_000, verbose=True):
+        calls.append((k, timeout, max_solutions))
+        return orig_enum(
+            k, timeout=timeout, max_solutions=max_solutions, verbose=verbose
+        )
+
+    monkeypatch.setattr(tasks_mod, "enumerate_quadratic_h", recording_enum)
+
+    gen = TaskGenerator(seed=0)
+    t_classify = gen.generate("classify_graph", k=5, timeout=2, max_solutions=4)
+    t_arf = gen.generate("compute_arf", k=5, timeout=2, max_solutions=4)
+
+    assert t_classify.kind == "classify_graph"
+    assert t_classify.metadata["k"] == 5
+    assert t_classify.metadata["bounded_search"] is True
+    assert t_arf.kind == "compute_arf"
+    assert t_arf.metadata["k"] == 5
+    assert calls == [(5, 2, 4)]
+
+    # Novos limites por chamada devem ser respeitados em vez de ignorados
+    gen.generate("classify_graph", k=5, timeout=3, max_solutions=2)
+    assert calls == [(5, 2, 4), (5, 3, 2)]
+
+    # agl_equiv para k=5 continua exigindo boolcrypt
+    with pytest.raises(ValueError):
+        gen.generate("agl_equiv", k=5, timeout=2, max_solutions=4)
+
+
 def test_verify_strict_boolean_parsing():
     task_true = Task(
         id="agl_true", kind="agl_equiv", prompt="", payload={}, solution=True

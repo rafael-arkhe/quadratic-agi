@@ -10,8 +10,10 @@ from typing import Any
 
 import pytest
 
+from quadratic_agi import cli as cli_mod
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
+    ArkheAnnPyVerifier,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
@@ -19,10 +21,15 @@ from quadratic_agi.governance import (
     GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
+    PurePythonRsiVerifier,
+    RsiEvidenceVerifier,
     RustCheckpointCoordinatorClient,
     VerificationOutcome,
     _deterministic_fallback_decision,
+    verify_rsi_evidence,
 )
+from quadratic_agi.policy import VerificationPolicy
+from quadratic_agi.train.evidence import build_rsi_evidence_bundle
 
 
 def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code: int = 0) -> str:
@@ -241,6 +248,7 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
+            "l4_gate": {"allowed": True},
         },
     )
     client = CognitionBridgeClient(
@@ -282,6 +290,7 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
+            "l4_gate": {"allowed": True},
         },
     )
     client = CognitionBridgeClient(
@@ -433,6 +442,7 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.5,
             "horizon": 2,
+            "l4_gate": {"allowed": True},
         },
     )
     client = CognitionBridgeClient(
@@ -503,3 +513,231 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
         )
 
     assert live_state == {"committed": False}
+
+
+@pytest.mark.parametrize(
+    "l4_gate_extra",
+    [
+        {},
+        {"l4_gate": None},
+        {"l4_gate": True},
+        {"l4_gate": {"allowed": 1}},
+        {"l4_gate": {"allowed": "true"}},
+    ],
+)
+def test_verify_and_gate_rejects_missing_or_invalid_l4_gate_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    l4_gate_extra: dict[str, Any],
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    coord, live_state = _make_coordinator()
+
+    payload: dict[str, Any] = {
+        "anchor": "NOMINAL_ACTIVE",
+        "action": "MAINTAIN_STEADY_STATE",
+        "saturation": 0.25,
+        "goal": "MAINTAIN_STABILITY",
+        "prediction_error": 0.05,
+        "horizon": 1,
+    }
+    payload.update(l4_gate_extra)
+    runtime_dir = _write_stub_worker(tmp_path / "missing_l4", payload)
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="missing-l4-gate-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    with pytest.raises(GovernanceLeaseError, match="Portão L4"):
+        client.verify_and_gate(
+            checkpoint_digest="4" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+
+    assert live_state == {"committed": False}
+
+
+def test_pure_python_rsi_verifier_validates_and_rejects_tampered_bundles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+
+    assert isinstance(PurePythonRsiVerifier(), RsiEvidenceVerifier)
+    assert isinstance(ArkheAnnPyVerifier(), RsiEvidenceVerifier)
+
+    trajectories = [
+        {"episode": 0, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.05},
+        {"episode": 1, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.02},
+    ]
+    bundle = build_rsi_evidence_bundle(
+        trajectories,
+        seed=7,
+        mode="rlvr",
+        signing_key_hex="42" * 32,
+    )
+
+    verified = verify_rsi_evidence(bundle)
+    assert verified["accumulator_hash"] == bundle["final_accumulator_hash"]
+    assert verified["winding_index"] == 2
+    assert verified["invariant_roots_count"] == 2
+
+    # Aceita também JSON serializado em string
+    verified_str = verify_rsi_evidence(json.dumps(bundle))
+    assert verified_str == verified
+
+    # Assinatura adulterada
+    bad_sig = json.loads(json.dumps(bundle))
+    orig_sig = bad_sig["nostr_event"]["sig"]
+    bad_sig["nostr_event"]["sig"] = ("0" if orig_sig[0] != "0" else "1") + orig_sig[1:]
+    with pytest.raises(GovernanceLeaseError, match="invalid_nostr_signature"):
+        verify_rsi_evidence(bad_sig)
+
+    # Hash final adulterado
+    bad_hash = json.loads(json.dumps(bundle))
+    orig_hash = bad_hash["final_accumulator_hash"]
+    bad_hash["final_accumulator_hash"] = (
+        "0" if orig_hash[0] != "0" else "1"
+    ) + orig_hash[1:]
+    with pytest.raises(GovernanceLeaseError, match="FinalAccumulatorHashMismatch"):
+        verify_rsi_evidence(bad_hash)
+
+    # Limite de métrica / teto de política violado
+    tight_bounds = {
+        "max_entropy_fp": 100_000_000,
+        "max_loss_delta_fp": 10_000,
+        "max_weight_norm_fp": 100_000_000,
+        "min_entropy_fp": 0,
+    }
+    with pytest.raises(GovernanceLeaseError, match="PolicyCeilingExceeded"):
+        verify_rsi_evidence(bundle, bounds=tight_bounds)
+
+    # Passo violando limite de convergência (weight_norm > max_weight_norm_fp)
+    bad_metric_bundle = build_rsi_evidence_bundle(
+        [{"episode": 0, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.05, "weight_norm": 200.0}],
+        signing_key_hex="42" * 32,
+    )
+    with pytest.raises(GovernanceLeaseError, match="ConvergenceViolation"):
+        verify_rsi_evidence(bad_metric_bundle)
+
+    # Campo desconhecido deve ser rejeitado (deny_unknown_fields)
+    unknown_field = json.loads(json.dumps(bundle))
+    unknown_field["unexpected"] = True
+    with pytest.raises(GovernanceLeaseError, match="Serialization"):
+        verify_rsi_evidence(unknown_field)
+
+
+def test_cli_gate_subcommand_approve_and_reject(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+
+    trajectories = [
+        {"episode": 0, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.05},
+        {"episode": 1, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.02},
+    ]
+    strict_bundle = build_rsi_evidence_bundle(
+        trajectories,
+        signing_key_hex="42" * 32,
+    )
+    strict_path = tmp_path / "strict_bundle.json"
+    strict_path.write_text(json.dumps(strict_bundle), encoding="utf-8")
+
+    lab_bundle = build_rsi_evidence_bundle(
+        trajectories,
+        policy=VerificationPolicy.lab(),
+    )
+    lab_path = tmp_path / "lab_bundle.json"
+    lab_path.write_text(json.dumps(lab_bundle), encoding="utf-8")
+
+    ok_runtime_dir = _write_stub_worker(
+        tmp_path / "cli_ok_worker",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+            "l4_gate": {"allowed": True},
+        },
+    )
+    monkeypatch.setenv("ARKHE_RUNTIME_DIR", ok_runtime_dir)
+    monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+
+    # (1) Aprovação em modo strict retorna código 0 e imprime JSON estruturado
+    capsys.readouterr()
+    code_ok = cli_mod.main(
+        [
+            "gate",
+            "--bundle",
+            str(strict_path),
+            "--checkpoint-digest",
+            "a" * 64,
+        ]
+    )
+    out_ok = capsys.readouterr()
+    assert code_ok == 0
+    parsed = json.loads(out_ok.out)
+    assert parsed["allowed"] is True
+    assert parsed["checkpoint_digest"] == "a" * 64
+    assert parsed["accumulator_hash"] == strict_bundle["final_accumulator_hash"]
+    assert parsed["policy_profile"] == "strict"
+
+    # (2) Pacote de laboratório sob política strict retorna código 1
+    code_lab_rejected = cli_mod.main(
+        [
+            "gate",
+            "--bundle",
+            str(lab_path),
+            "--checkpoint-digest",
+            "a" * 64,
+            "--policy",
+            "strict",
+        ]
+    )
+    err_lab = capsys.readouterr()
+    assert code_lab_rejected == 1
+    assert "Portão de governança rejeitado" in err_lab.err
+
+    # (3) Pacote de laboratório sob política lab retorna código 0
+    code_lab_ok = cli_mod.main(
+        [
+            "gate",
+            "--bundle",
+            str(lab_path),
+            "--checkpoint-digest",
+            "b" * 64,
+            "--policy",
+            "lab",
+        ]
+    )
+    out_lab = capsys.readouterr()
+    assert code_lab_ok == 0
+    assert json.loads(out_lab.out)["policy_profile"] == "lab"
+
+    # (4) Pacote adulterado retorna código 1
+    tampered = json.loads(json.dumps(strict_bundle))
+    tampered["final_accumulator_hash"] = "0" * 64
+    tampered_path = tmp_path / "tampered.json"
+    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+    code_bad = cli_mod.main(
+        [
+            "gate",
+            "--bundle",
+            str(tampered_path),
+            "--checkpoint-digest",
+            "c" * 64,
+        ]
+    )
+    capsys.readouterr()
+    assert code_bad == 1
