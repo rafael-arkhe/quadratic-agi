@@ -559,7 +559,7 @@ mod tests {
             .unwrap();
 
         let approver = SigningKey::from_bytes(&[12u8; 32]);
-        let safety_key = SigningKey::from_bytes(&[13u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[23u8; 32]);
         let mut keys = TrustedKeyRegistry::new();
         keys.register("op", SignerRole::Approver, approver.verifying_key());
         keys.register(
@@ -581,7 +581,6 @@ mod tests {
                 }],
             },
         );
-
         let now = Timestamp::now();
         let mut clearance = SafetyClearance {
             operation_id: op_id,

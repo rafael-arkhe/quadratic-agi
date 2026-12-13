@@ -18,8 +18,9 @@ pub const HTTP_SPAN_ATTRIBUTES: &[&str] = &[
     "otel.status_code",
 ];
 
-/// Inicializa o subscriber de logs JSON e o exportador OTLP HTTP/protobuf
-/// compartilhados via `arkhe-telemetry` com propagação W3C `traceparent`.
+/// Inicializa o subscriber compartilhado (`arkhe_telemetry`) de logs JSON e, quando
+/// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` estiver configurado e não vazio,
+/// inicializa também o exportador OTLP HTTP/protobuf com propagação W3C `traceparent`.
 pub async fn init(
     default_service: &str,
     default_filter: &str,
@@ -29,7 +30,7 @@ pub async fn init(
         .map_err(|e| e.to_string())
 }
 
-/// Encerra o provedor OTLP compartilhado para drenar spans pendentes.
+/// Encerra o provedor OTLP compartilhado drenando spans pendentes.
 pub async fn shutdown(guard: arkhe_telemetry::TelemetryGuard) {
     guard.shutdown().await;
 }
