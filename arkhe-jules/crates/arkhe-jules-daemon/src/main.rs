@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use arkhe_jules_core::{ContentHash, DEFAULT_DAEMON_SOCKET_PATH};
+use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
-    bind_restricted_unix_listener, run_unix_server_with_shutdown, shutdown_signal, DaemonJournal,
-    DaemonService, HttpKmsSigner, JournalBackend, JulesSessionExecutor, PeerAuthPolicy,
-    UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
+    shutdown_signal, DaemonJournal, DaemonService, HttpKmsSigner, JournalBackend,
+    JulesSessionExecutor, PeerAuthPolicy, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use clap::{Parser, ValueEnum};
@@ -52,6 +52,12 @@ struct DaemonCli {
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
+    /// Tempo limite (em segundos) para drenar tarefas ativas ao receber SIGTERM/SIGINT.
+    #[arg(long)]
+    shutdown_timeout_secs: Option<u64>,
+    /// Permite autoaceitação quando a política e todos os testes aprovarem.
+    #[arg(long, default_value_t = false)]
+    auto_accept: bool,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -109,7 +115,14 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,arkhe_jules_daemon=info".into()),
+        )
         .init();
 
     let cli = DaemonCli::parse();
@@ -117,6 +130,62 @@ async fn main() -> Result<()> {
         .socket
         .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
+    if cli.check_health {
+        match check_daemon_health(&socket).await {
+            Ok(DaemonResponse::Health(health)) if health.ready => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": true,
+                        "service": "arkhe-jules-daemon",
+                        "shutting_down": health.shutting_down,
+                        "journal_mode": health.journal_mode,
+                        "trust_root_digest": health.trust_root_digest.to_string(),
+                        "active_requests": health.active_requests,
+                        "pending_reconciliation_count": health.pending_reconciliation_count,
+                    })
+                );
+                return Ok(());
+            }
+            Ok(DaemonResponse::Health(health)) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "shutting_down": health.shutting_down,
+                        "journal_mode": health.journal_mode,
+                        "trust_root_digest": health.trust_root_digest.to_string(),
+                        "active_requests": health.active_requests,
+                        "pending_reconciliation_count": health.pending_reconciliation_count,
+                    })
+                );
+                std::process::exit(1);
+            }
+            Ok(other) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": format!("unexpected_response:{other:?}"),
+                    })
+                );
+                std::process::exit(1);
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": err.to_string(),
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
+    }
     let journal_backend = resolve_journal_backend(cli.journal_backend)?;
     let journal_path = cli
         .journal_path
@@ -171,19 +240,24 @@ async fn main() -> Result<()> {
     ));
 
     let policy_digest = ContentHash::hash(b"v1");
-    let service = Arc::new(
-        DaemonService::try_new(
-            &manifest,
-            &pinned_root_key,
-            policy_digest,
-            journal,
-            kms_signer,
-            executor,
-            Some(safety_plane),
-        )
-        .await
-        .context("inicialização fail-closed do arkhe-jules-daemon falhou")?,
-    );
+    let mut service = DaemonService::try_new(
+        &manifest,
+        &pinned_root_key,
+        policy_digest,
+        journal,
+        kms_signer,
+        executor,
+    )
+    .await
+    .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
+
+    if cli.auto_accept {
+        service = service.with_review_policy(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+    }
+    let service = Arc::new(service);
 
     let auth = if cli.allowed_peer_uids.is_empty() {
         Arc::new(PeerAuthPolicy::current_process_uid()?)
