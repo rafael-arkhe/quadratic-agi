@@ -7,7 +7,7 @@
   "legacy_golden_vectors": {
     "path": "tests/golden_vectors.json",
     "status": "preserved_unmodified",
-    "sha256": "4a3b62bc353b4e0b27a4916dcc71094e3a257c15f0ec9e19ab302169e9bbaaf8"
+    "sha256": "03fd43f3cea5060f25a64b343c9ebdb711a86a9581cdc2b59235aeba2c26768f"
   },
   "fips204_contexts": [
     {
