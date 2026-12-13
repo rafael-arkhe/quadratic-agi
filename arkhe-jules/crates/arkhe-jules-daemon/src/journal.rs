@@ -161,6 +161,45 @@ impl DaemonJournal {
         }
     }
 
+    pub fn mark_failed_with_reason(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.mark_failed_with_reason(operation_id, reason),
+            Self::File(j) => j.mark_failed_with_reason(operation_id, reason),
+        }
+    }
+
+    pub fn set_request_payload(
+        &self,
+        operation_id: ContentHash,
+        payload: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.set_request_payload(operation_id, payload),
+            Self::File(_) => Ok(()),
+        }
+    }
+
+    pub fn record_session(
+        &self,
+        operation_id: ContentHash,
+        lease_id: &str,
+        session_name: &str,
+        session_url: Option<&str>,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.record_session(operation_id, lease_id, session_name, session_url),
+            Self::File(j) => j.record_session_metadata(
+                operation_id,
+                session_name.to_string(),
+                session_url.map(str::to_string),
+            ),
+        }
+    }
+
     pub fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
