@@ -444,6 +444,22 @@ class SignedAttestation:
                 f"campos desconhecidos na atestação: {', '.join(att_extra)}"
             )
 
+        hybrid_kwargs: dict[str, bytes] = {}
+        for field_name in _HYBRID_BYTES_FIELDS:
+            raw_val = att_data.get(field_name)
+            if raw_val is None:
+                continue
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(
+                    f"campo '{field_name}' da atestação deve ser hex não vazio"
+                )
+            try:
+                hybrid_kwargs[field_name] = bytes.fromhex(raw_val)
+            except ValueError as exc:
+                raise ValueError(
+                    f"campo '{field_name}' inválido (hex): {exc}"
+                ) from exc
+
         algorithm = data["algorithm"]
         if not isinstance(algorithm, str) or not algorithm.strip():
             raise ValueError("campo 'algorithm' do envelope deve ser string não vazia")
@@ -469,22 +485,10 @@ class SignedAttestation:
         except ValueError as exc:
             raise ValueError(f"campo 'signature' inválido (hex): {exc}") from exc
 
-        att_kwargs: dict[str, Any] = {f: att_data[f] for f in _ATTESTATION_FIELDS}
-        for field_name in _HYBRID_BYTES_FIELDS:
-            if field_name in att_data and att_data[field_name] is not None:
-                raw_hex = att_data[field_name]
-                if not isinstance(raw_hex, str) or not raw_hex.strip():
-                    raise ValueError(
-                        f"campo '{field_name}' da atestação deve ser hex não vazio"
-                    )
-                try:
-                    att_kwargs[field_name] = bytes.fromhex(raw_hex)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"campo '{field_name}' inválido (hex): {exc}"
-                    ) from exc
-
-        attestation = attestation_cls(**att_kwargs)
+        attestation = attestation_cls(
+            **{f: att_data[f] for f in _ATTESTATION_FIELDS},
+            **hybrid_kwargs,
+        )
         return cls(
             attestation=attestation,
             algorithm=algorithm,
