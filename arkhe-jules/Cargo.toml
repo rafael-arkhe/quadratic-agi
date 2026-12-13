@@ -23,13 +23,13 @@ arkhe-jules-worker = { path = "crates/arkhe-jules-worker" }
 arkhe-jules-kernel = { path = "crates/arkhe-jules-kernel" }
 arkhe-jules-journal = { path = "crates/arkhe-jules-journal" }
 arkhe-jules-router = { path = "crates/arkhe-jules-router" }
-arkhe-jules-cost = { path = "crates/arkhe-jules-cost" }
 arkhe-jules-wormgraph = { path = "crates/arkhe-jules-wormgraph" }
 arkhe-jules-safety-sidecar = { path = "crates/arkhe-jules-safety-sidecar" }
 arkhe-jules-verifier = { path = "crates/arkhe-jules-verifier" }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
+arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 
 blake3 = "1"
-sha2 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

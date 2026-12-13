@@ -190,3 +190,68 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
     dec = evaluate_signed(divergent_env, trusted_keys=[pk])
     assert dec.allowed is False
     assert "record_hash" in dec.reason
+
+
+def test_hybrid_cbor_and_dict_roundtrip_preserves_fields_and_digest():
+    base = _sample_attestation()
+    base_digest = base.compute_digest()
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+
+    hybrid = base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+    assert hybrid.record_hash == base_digest
+    assert hybrid.compute_digest() == base_digest
+
+    # Canonical CBOR roundtrip preserves all 4 hybrid fields and digest
+    cbor = hybrid.to_canonical_cbor()
+    decoded_cbor = Attestation.from_canonical_cbor(cbor)
+    assert decoded_cbor == hybrid
+    assert decoded_cbor.ed25519_public_key == ed_pk
+    assert decoded_cbor.ed25519_signature == hybrid.ed25519_signature
+    assert decoded_cbor.mldsa65_public_key == pq_pk
+    assert decoded_cbor.mldsa65_signature == hybrid.mldsa65_signature
+    assert decoded_cbor.record_hash == base_digest
+    assert decoded_cbor.compute_digest() == base_digest
+    assert evaluate(
+        decoded_cbor,
+        trusted_ed25519_keys=[ed_pk],
+        trusted_mldsa65_keys=[pq_pk],
+    ).allowed is True
+
+    # Attestation.to_dict() preserves all 4 hybrid fields as hex
+    att_dict = hybrid.to_dict()
+    assert att_dict["ed25519_public_key"] == ed_pk.hex()
+    assert att_dict["ed25519_signature"] == hybrid.ed25519_signature.hex()
+    assert att_dict["mldsa65_public_key"] == pq_pk.hex()
+    assert att_dict["mldsa65_signature"] == hybrid.mldsa65_signature.hex()
+    assert att_dict["record_hash"] == base_digest
+
+    # SignedAttestation.to_dict() / from_dict() roundtrip preserves hybrid fields
+    envelope = SignedAttestation.sign_mldsa65(hybrid, pq_sk, pq_pk)
+    env_dict = envelope.to_dict()
+    assert env_dict["attestation"]["ed25519_public_key"] == ed_pk.hex()
+    assert env_dict["attestation"]["ed25519_signature"] == hybrid.ed25519_signature.hex()
+    assert env_dict["attestation"]["mldsa65_public_key"] == pq_pk.hex()
+    assert env_dict["attestation"]["mldsa65_signature"] == hybrid.mldsa65_signature.hex()
+    restored_env = SignedAttestation.from_dict(env_dict)
+    assert restored_env == envelope
+    assert restored_env.attestation.compute_digest() == base_digest
+    assert evaluate_signed(restored_env, trusted_keys=[pq_pk]).allowed is True
+    assert evaluate(
+        restored_env.attestation,
+        trusted_ed25519_keys=[ed_pk],
+        trusted_mldsa65_keys=[pq_pk],
+    ).allowed is True
+
+    # Non-hybrid SignedAttestation remains backwards-compatible (omits hybrid keys)
+    plain_env = SignedAttestation.sign_ed25519(base, ed_sk, ed_pk)
+    plain_dict = plain_env.to_dict()
+    for field_name in (
+        "ed25519_public_key",
+        "ed25519_signature",
+        "mldsa65_public_key",
+        "mldsa65_signature",
+    ):
+        assert field_name not in plain_dict["attestation"]
+    assert SignedAttestation.from_dict(plain_dict) == plain_env
+

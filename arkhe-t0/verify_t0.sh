@@ -3,24 +3,67 @@ set -euo pipefail
 
 HASHES_ONLY=0
 MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
+declare -A REPO_MAP=()
 
 usage() {
     cat <<'EOF'
-Usage: verify_t0.sh [--manifest <file>] [--hashes-only] [-h|--help]
+Usage: verify_t0.sh [--manifest <file>] [--repo-map <name>=<dir>]... [--hashes-only] [-h|--help]
 
 Verifies an Arkhe sealed manifest (default: T0.json; override via --manifest or MANIFEST_FILE):
-  1. Validates manifest JSON schema, non-empty artifacts, and >= 1 normative: true entry.
-  2. Verifies SHA-256 digests of all listed artifacts (safe for paths with spaces).
+  1. Validates manifest JSON schema, non-empty artifacts, >= 1 normative: true entry,
+     and that every scope.normative entry is backed by normative: true artifact(s).
+  2. Verifies SHA-256 digests of all listed artifacts (including cross-repo <repo>:<path>
+     references resolved via --repo-map or ARKHE_REPO_MAP, safe for paths with spaces).
   3. Unless --hashes-only is passed, verifies signatures.sigstore_bundle with
      cosign verify-blob and signatures.git_commit with git verify-commit.
 
 Options:
-  --manifest <file>  Manifest filename inside T0_DIR (default: T0.json).
-  --hashes-only      Verify manifest schema and file SHA-256 hashes only (skips
-                     cosign and git commit signature verification with a warning).
-  -h, --help         Show this help message and exit.
+  --manifest <file>       Manifest filename inside T0_DIR (default: T0.json).
+  --repo-map <name>=<dir> Map an external repository prefix (<name>:<relpath>) to a local
+                          directory. Can be repeated; overrides ARKHE_REPO_MAP entries.
+  --hashes-only           Verify manifest schema and file SHA-256 hashes only (skips
+                          cosign and git commit signature verification with a warning).
+  -h, --help              Show this help message and exit.
+
+Environment:
+  ARKHE_REPO_MAP          Comma-separated external repository mappings (<name>=<dir>,...).
 EOF
 }
+
+register_repo_map() {
+    local spec="$1"
+    if [[ "$spec" != *=* ]]; then
+        echo "❌ Invalid repo mapping '$spec': expected <name>=<dir>." >&2
+        exit 1
+    fi
+    local repo_name="${spec%%=*}"
+    local repo_dir="${spec#*=}"
+    if [[ ! "$repo_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "❌ Invalid repo name '$repo_name' in mapping '$spec'." >&2
+        exit 1
+    fi
+    if [ -z "$repo_dir" ]; then
+        echo "❌ Empty directory path for repo '$repo_name' in mapping '$spec'." >&2
+        exit 1
+    fi
+    if [ ! -d "$repo_dir" ]; then
+        echo "❌ Mapped directory for repo '$repo_name' does not exist: $repo_dir" >&2
+        exit 1
+    fi
+    local abs_dir
+    abs_dir="$(cd "$repo_dir" && pwd -P)"
+    REPO_MAP["$repo_name"]="$abs_dir"
+}
+
+if [ -n "${ARKHE_REPO_MAP:-}" ]; then
+    IFS=',' read -r -a _env_repo_maps <<< "$ARKHE_REPO_MAP"
+    for _entry in "${_env_repo_maps[@]}"; do
+        if [ -n "$_entry" ]; then
+            register_repo_map "$_entry"
+        fi
+    done
+    unset _env_repo_maps _entry
+fi
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -40,6 +83,26 @@ while [ "$#" -gt 0 ]; do
                 usage >&2
                 exit 1
             fi
+            shift
+            ;;
+        --repo-map)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ --repo-map requires a <name>=<dir> argument." >&2
+                usage >&2
+                exit 1
+            fi
+            register_repo_map "$2"
+            shift 2
+            ;;
+        --repo-map=*)
+            _repo_map_arg="${1#*=}"
+            if [ -z "$_repo_map_arg" ]; then
+                echo "❌ --repo-map requires a <name>=<dir> argument." >&2
+                usage >&2
+                exit 1
+            fi
+            register_repo_map "$_repo_map_arg"
+            unset _repo_map_arg
             shift
             ;;
         --hashes-only)
@@ -81,7 +144,8 @@ fi
 echo "Validating $MANIFEST_FILE manifest schema..."
 
 # Fail closed on invalid JSON, empty artifacts, invalid artifact entries,
-# zero normative: true entries, or missing signatures metadata.
+# zero normative: true entries, uncovered scope.normative entries, or missing
+# signatures metadata.
 if ! jq -e '
     type == "object" and
     (.artifacts | type == "array" and length > 0) and
@@ -92,11 +156,33 @@ if ! jq -e '
         (.normative | type == "boolean")
     )] | all) and
     ([.artifacts[] | select(.normative == true)] | length > 0) and
+    (
+        ((.scope? | type) != "object") or
+        ((.scope | has("normative")) | not) or
+        (
+            (.scope.normative | type == "array" and length > 0) and
+            (
+                . as $root |
+                [
+                    .scope.normative[] |
+                    (type == "string" and length > 0) and
+                    . as $norm_path |
+                    (
+                        if ($norm_path | endswith("/")) then
+                            any($root.artifacts[]; .normative == true and (.path | startswith($norm_path)))
+                        else
+                            any($root.artifacts[]; .normative == true and .path == $norm_path)
+                        end
+                    )
+                ] | all
+            )
+        )
+    ) and
     (.signatures | type == "object") and
     (.signatures.git_commit | type == "string" and length > 0) and
     (.signatures.sigstore_bundle | type == "string" and length > 0)
 ' "$MANIFEST_FILE" >/dev/null 2>&1; then
-    echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, and signatures metadata." >&2
+    echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, complete scope.normative coverage in artifacts, and signatures metadata." >&2
     exit 1
 fi
 
@@ -107,13 +193,49 @@ CHECKED=0
 while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
     CHECKED=$((CHECKED + 1))
 
-    if [ ! -f "$path" ]; then
-        echo "❌ File missing: $path" >&2
-        FAILED=1
-        continue
+    TARGET_PATH="$path"
+    if [[ "$path" =~ ^([A-Za-z0-9._-]+):(.*)$ ]]; then
+        REPO_NAME="${BASH_REMATCH[1]}"
+        REL_PATH="${BASH_REMATCH[2]}"
+
+        if [ -z "$REL_PATH" ] || [[ "$REL_PATH" == /* ]] || [[ "$REL_PATH" == ".." ]] || [[ "$REL_PATH" == ../* ]] || [[ "$REL_PATH" == */.. ]] || [[ "$REL_PATH" == */../* ]]; then
+            echo "❌ Invalid cross-repo path (absolute or path traversal rejected): $path" >&2
+            FAILED=1
+            continue
+        fi
+
+        if [[ -z "${REPO_MAP[$REPO_NAME]+x}" ]]; then
+            echo "❌ Missing --repo-map or ARKHE_REPO_MAP mapping for external repo '$REPO_NAME' (referenced by '$path')." >&2
+            FAILED=1
+            continue
+        fi
+
+        MAPPED_ROOT="${REPO_MAP[$REPO_NAME]}"
+        TARGET_PATH="${MAPPED_ROOT}/${REL_PATH}"
+
+        if [ ! -f "$TARGET_PATH" ]; then
+            echo "❌ File missing in mapped repo '$REPO_NAME': $path (resolved: $TARGET_PATH)" >&2
+            FAILED=1
+            continue
+        fi
+
+        if command -v realpath >/dev/null 2>&1; then
+            REAL_TARGET="$(realpath -e -- "$TARGET_PATH" 2>/dev/null || true)"
+            if [ -z "$REAL_TARGET" ] || [[ "$REAL_TARGET" != "${MAPPED_ROOT}/"* ]]; then
+                echo "❌ Cross-repo path escapes mapped repository root '$MAPPED_ROOT': $path" >&2
+                FAILED=1
+                continue
+            fi
+        fi
+    else
+        if [ ! -f "$TARGET_PATH" ]; then
+            echo "❌ File missing: $path" >&2
+            FAILED=1
+            continue
+        fi
     fi
 
-    ACTUAL_HASH="$(sha256sum -- "$path" | awk '{print $1}')"
+    ACTUAL_HASH="$(sha256sum -- "$TARGET_PATH" | awk '{print $1}')"
 
     if [ "$ACTUAL_HASH" = "$expected_sha256" ]; then
         echo "✅ OK: $path"
