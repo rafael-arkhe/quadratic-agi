@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 arkhe-evidence-client = { path = "../arkhe-evidence-client" }
+arkhe-observability = { path = "../arkhe-observability" }
 blake3.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
 hex.workspace = true
+metrics = "0.24"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
