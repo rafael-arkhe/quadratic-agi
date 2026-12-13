@@ -13,6 +13,7 @@ import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -158,17 +159,31 @@ class CognitionBridgeConfig:
     worker_module: str = "arkhe_runtime.bridge_worker"
     wall_timeout_secs: float = 5.0
     cpu_limit_secs: int = 2
-    allow_deterministic_fallback: bool = True
+    allow_deterministic_fallback: bool = False
+    max_prediction_error: float = 0.5
+    blocked_anchors: tuple[str, ...] = ("CRITICAL_STRESS",)
+    blocked_actions: tuple[str, ...] = (
+        "SHED_LIGHT_LOAD",
+        "TRIGGER_AGRESSIVE_PURGE",
+        "SCALE_UP_RESOURCES",
+    )
 
     @classmethod
     def from_env(cls, runtime_id: str = "quadratic-agi") -> "CognitionBridgeConfig":
         runtime_dir = os.environ.get("ARKHE_RUNTIME_DIR") or None
+        raw_allow_fallback = os.environ.get("ARKHE_BRIDGE_ALLOW_FALLBACK", "").strip().lower()
+        allow_fallback = raw_allow_fallback in {"1", "true", "yes", "on"}
+        max_prediction_error = float(
+            os.environ.get("ARKHE_BRIDGE_MAX_PREDICTION_ERROR") or "0.5"
+        )
         return cls(
             runtime_id=runtime_id,
             python_bin=os.environ.get("ARKHE_PYTHON_BIN", sys.executable),
             runtime_dir=runtime_dir,
             wall_timeout_secs=float(os.environ.get("ARKHE_BRIDGE_TIMEOUT_SECS", "5.0")),
             cpu_limit_secs=max(1, int(os.environ.get("ARKHE_BRIDGE_CPU_LIMIT_SECS", "2"))),
+            allow_deterministic_fallback=allow_fallback,
+            max_prediction_error=max_prediction_error,
         )
 
 
@@ -298,7 +313,7 @@ def _deterministic_fallback_decision(
         action=action,
         saturation=min(1.0, max(0.0, cpu / 100.0)),
         goal=external_goal or "MAINTAIN_STABILITY",
-        prediction_error=0.0,
+        prediction_error=float("nan"),
         horizon=1,
         env_keys_seen=(),
         fallback_used=True,
@@ -440,16 +455,51 @@ class CognitionBridgeClient:
             _fail(str(exc))
             raise  # pragma: no cover
 
-        decision = self.query_cognition(
-            telemetry
-            or {
-                "cpu_usage": 20.0,
-                "network_latency": 10.0,
-                "active_connections": 1.0,
-                "memory_usage": 25.0,
-            },
-            external_goal=external_goal or f"verify:{self.config.runtime_id}",
-        )
+        try:
+            decision = self.query_cognition(
+                telemetry
+                or {
+                    "cpu_usage": 20.0,
+                    "network_latency": 10.0,
+                    "active_connections": 1.0,
+                    "memory_usage": 25.0,
+                },
+                external_goal=external_goal or f"verify:{self.config.runtime_id}",
+            )
+        except GovernanceError as exc:
+            _fail(str(exc))
+            raise  # pragma: no cover
+
+        if decision.fallback_used and not self.config.allow_deterministic_fallback:
+            _fail(
+                "Decisão cognitiva degradada por fallback rejeitada com "
+                "allow_deterministic_fallback=False."
+            )
+
+        if decision.anchor in self.config.blocked_anchors:
+            _fail(f"Âncora cognitiva bloqueada pelo portão de governança: {decision.anchor}")
+
+        if decision.action in self.config.blocked_actions:
+            _fail(f"Ação cognitiva bloqueada pelo portão de governança: {decision.action}")
+
+        if (
+            not math.isfinite(self.config.max_prediction_error)
+            or self.config.max_prediction_error < 0.0
+        ):
+            _fail(
+                f"Limite max_prediction_error inválido: {self.config.max_prediction_error}"
+            )
+
+        if (
+            not math.isfinite(decision.prediction_error)
+            or decision.prediction_error < 0.0
+            or decision.prediction_error > self.config.max_prediction_error
+        ):
+            _fail(
+                f"Erro de predição cognitiva fora dos limites seguros: "
+                f"prediction_error={decision.prediction_error}, "
+                f"max_prediction_error={self.config.max_prediction_error}"
+            )
 
         self._seq += 1
         lease_id = f"gate-{self.config.runtime_id}-{self._seq}"

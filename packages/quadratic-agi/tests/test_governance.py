@@ -1,18 +1,26 @@
-"""Testes de integração de governança RSI com `GovernanceRegistry` assinado."""
+"""Testes unitários e de integração do portão fail-closed de governança e `GovernanceRegistry` assinado."""
 
 from __future__ import annotations
 
 import json
+import math
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
+from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
     HAS_ARKHE_ANN_PY,
     CognitionBridgeClient,
     CognitionBridgeConfig,
+    CognitiveDecision,
+    GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
+    RollbackManager,
     VerificationOutcome,
+    _deterministic_fallback_decision,
     verify_governance_registry,
     verify_rsi_evidence,
 )
@@ -22,13 +30,64 @@ RSI_FIXTURE_PATH = FIXTURES_DIR / "rsi_step_delta_v3_3_sharp.json"
 GENESIS_REGISTRY_PATH = FIXTURES_DIR / "test_genesis_governance_registry.json"
 EPOCH2_REGISTRY_PATH = FIXTURES_DIR / "test_epoch2_governance_registry.json"
 
-pytestmark = pytest.mark.skipif(
+REQUIRES_ARKHE_ANN_PY = pytest.mark.skipif(
     not HAS_ARKHE_ANN_PY,
     reason="Extensão PyO3 arkhe_ann_py não instalada neste ambiente",
 )
 
 
-def test_verify_rsi_evidence_requires_active_signed_registry():
+def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code: int = 0) -> str:
+    """Cria um worker stub `arkhe_runtime.bridge_worker` em diretório temporário."""
+    pkg_dir = base_dir / "arkhe_runtime"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    if isinstance(payload, str):
+        body = "\n".join(
+            [
+                "import sys",
+                "sys.stdin.read()",
+                f"sys.stdout.write({payload!r})",
+                f"sys.exit({exit_code})",
+            ]
+        )
+    else:
+        body = "\n".join(
+            [
+                "import json, sys",
+                "sys.stdin.read()",
+                f"sys.stdout.write(json.dumps({payload!r}))",
+                f"sys.exit({exit_code})",
+            ]
+        )
+    (pkg_dir / "bridge_worker.py").write_text(body, encoding="utf-8")
+    return str(base_dir)
+
+
+def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Substitui `verify_rsi_evidence` para isolar a lógica da ponte cognitiva."""
+    monkeypatch.setattr(
+        gov_mod,
+        "verify_rsi_evidence",
+        lambda bundle, *, registry=None, bounds=None: {
+            "accumulator_hash": "a" * 64,
+            "winding_index": 1,
+            "invariant_roots_count": 1,
+        },
+    )
+
+
+def _make_rollback_manager() -> RollbackManager:
+    rb = RollbackManager()
+    rb.state_store.bind_layer("state", {"committed": True})
+    rb.save_checkpoint("cp_safe", {"state": {"committed": False}})
+    # Simula mutação pendente que deve ser revertida em caso de rejeição
+    rb.state_store.set_layer_state("state", {"committed": True})
+    return rb
+
+
+@REQUIRES_ARKHE_ANN_PY
+def test_verify_rsi_evidence_requires_active_signed_registry() -> None:
     bundle = json.loads(RSI_FIXTURE_PATH.read_text(encoding="utf-8"))
     genesis_raw = GENESIS_REGISTRY_PATH.read_text(encoding="utf-8")
 
@@ -43,13 +102,31 @@ def test_verify_rsi_evidence_requires_active_signed_registry():
     assert result["registry_epoch"] == 1
 
 
-def test_cognition_bridge_client_rotates_registry_and_rejects_revoked_pubkey():
+@REQUIRES_ARKHE_ANN_PY
+def test_cognition_bridge_client_rotates_registry_and_rejects_revoked_pubkey(
+    tmp_path: Path,
+) -> None:
     bundle = json.loads(RSI_FIXTURE_PATH.read_text(encoding="utf-8"))
     genesis_raw = GENESIS_REGISTRY_PATH.read_text(encoding="utf-8")
     epoch2_raw = EPOCH2_REGISTRY_PATH.read_text(encoding="utf-8")
 
+    runtime_dir = _write_stub_worker(
+        tmp_path / "l4_nominal",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.25,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.1,
+            "horizon": 2,
+        },
+    )
     client = CognitionBridgeClient(
-        CognitionBridgeConfig(runtime_id="test-l4", allow_deterministic_fallback=True),
+        CognitionBridgeConfig(
+            runtime_id="test-l4",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        ),
         registry=genesis_raw,
     )
     assert client.active_registry.epoch == 1
@@ -84,3 +161,339 @@ def test_cognition_bridge_client_rotates_registry_and_rejects_revoked_pubkey():
     tampered["human_signatures"] = []
     with pytest.raises(GovernanceLeaseError):
         verify_governance_registry(tampered)
+
+
+def test_cognition_bridge_config_fail_closed_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ARKHE_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("ARKHE_BRIDGE_ALLOW_FALLBACK", raising=False)
+    monkeypatch.delenv("ARKHE_BRIDGE_MAX_PREDICTION_ERROR", raising=False)
+
+    cfg = CognitionBridgeConfig()
+    assert cfg.allow_deterministic_fallback is False
+    assert cfg.max_prediction_error == 0.5
+    assert cfg.blocked_anchors == ("CRITICAL_STRESS",)
+    assert cfg.blocked_actions == (
+        "SHED_LIGHT_LOAD",
+        "TRIGGER_AGRESSIVE_PURGE",
+        "SCALE_UP_RESOURCES",
+    )
+
+    env_cfg = CognitionBridgeConfig.from_env(runtime_id="default-env")
+    assert env_cfg.allow_deterministic_fallback is False
+    assert env_cfg.max_prediction_error == 0.5
+    assert env_cfg.blocked_anchors == ("CRITICAL_STRESS",)
+    assert env_cfg.blocked_actions == (
+        "SHED_LIGHT_LOAD",
+        "TRIGGER_AGRESSIVE_PURGE",
+        "SCALE_UP_RESOURCES",
+    )
+
+
+def test_cognition_bridge_config_from_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ARKHE_BRIDGE_ALLOW_FALLBACK", "1")
+    monkeypatch.setenv("ARKHE_BRIDGE_MAX_PREDICTION_ERROR", "0.25")
+
+    cfg = CognitionBridgeConfig.from_env(runtime_id="override-env")
+    assert cfg.allow_deterministic_fallback is True
+    assert cfg.max_prediction_error == 0.25
+
+    monkeypatch.setenv("ARKHE_BRIDGE_ALLOW_FALLBACK", "false")
+    cfg_false = CognitionBridgeConfig.from_env(runtime_id="override-false")
+    assert cfg_false.allow_deterministic_fallback is False
+
+
+def test_deterministic_fallback_emits_nan_prediction_error() -> None:
+    decision = _deterministic_fallback_decision(
+        {"cpu_usage": 95.0, "network_latency": 500.0},
+        external_goal="probe",
+    )
+    assert decision.anchor == "CRITICAL_STRESS"
+    assert decision.action == "SHED_LIGHT_LOAD"
+    assert math.isnan(decision.prediction_error)
+    assert decision.fallback_used is True
+
+
+def test_query_cognition_fails_closed_on_worker_outages(tmp_path: Path) -> None:
+    # Diretório ausente
+    missing_client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="missing-dir",
+            runtime_dir=str(tmp_path / "inexistente"),
+        )
+    )
+    with pytest.raises(GovernanceError):
+        missing_client.query_cognition({"cpu_usage": 20.0})
+
+    # Código de saída diferente de zero
+    err_dir = _write_stub_worker(tmp_path / "nonzero", {"anchor": "NOMINAL_ACTIVE"}, exit_code=2)
+    nonzero_client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="nonzero-exit",
+            python_bin=sys.executable,
+            runtime_dir=err_dir,
+        )
+    )
+    with pytest.raises(GovernanceError):
+        nonzero_client.query_cognition({"cpu_usage": 20.0})
+
+    # JSON inválido
+    bad_json_dir = _write_stub_worker(tmp_path / "badjson", "{invalido")
+    bad_json_client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="bad-json",
+            python_bin=sys.executable,
+            runtime_dir=bad_json_dir,
+        )
+    )
+    with pytest.raises(GovernanceError):
+        bad_json_client.query_cognition({"cpu_usage": 20.0})
+
+
+def test_verify_and_gate_fails_closed_and_rolls_back_on_outage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="outage-gate",
+            runtime_dir=str(tmp_path / "nao-existe"),
+        )
+    )
+    with pytest.raises(GovernanceLeaseError):
+        client.verify_and_gate(
+            checkpoint_digest="b" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+def test_verify_and_gate_blocks_fallback_outage_even_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mesmo com fallback habilitado, prediction_error=NaN continua bloqueado no portão."""
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="optin-fallback-gate",
+            runtime_dir=str(tmp_path / "nao-existe"),
+            allow_deterministic_fallback=True,
+        )
+    )
+    with pytest.raises(GovernanceLeaseError):
+        client.verify_and_gate(
+            checkpoint_digest="b" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    runtime_dir = _write_stub_worker(
+        tmp_path / "critical_stress",
+        {
+            "anchor": "CRITICAL_STRESS",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.92,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="critical-stress-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    with pytest.raises(GovernanceLeaseError, match="CRITICAL_STRESS"):
+        client.verify_and_gate(
+            checkpoint_digest="c" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+@pytest.mark.parametrize(
+    "blocked_action",
+    ["SHED_LIGHT_LOAD", "TRIGGER_AGRESSIVE_PURGE", "SCALE_UP_RESOURCES"],
+)
+def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, blocked_action: str
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    runtime_dir = _write_stub_worker(
+        tmp_path / blocked_action,
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": blocked_action,
+            "saturation": 0.4,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="blocked-action-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    with pytest.raises(GovernanceLeaseError, match=blocked_action):
+        client.verify_and_gate(
+            checkpoint_digest="d" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+@pytest.mark.parametrize(
+    "bad_error",
+    [float("nan"), float("inf"), float("-inf"), -0.01, 0.51],
+)
+def test_verify_and_gate_enforces_prediction_error_bounds(
+    monkeypatch: pytest.MonkeyPatch, bad_error: float
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="error-bounds-test"))
+    monkeypatch.setattr(
+        client,
+        "query_cognition",
+        lambda telemetry, external_goal=None: CognitiveDecision(
+            anchor="NOMINAL_ACTIVE",
+            action="MAINTAIN_STEADY_STATE",
+            saturation=0.2,
+            goal=external_goal or "MAINTAIN_STABILITY",
+            prediction_error=bad_error,
+            horizon=1,
+            fallback_used=False,
+        ),
+    )
+
+    with pytest.raises(GovernanceLeaseError, match="prediction_error"):
+        client.verify_and_gate(
+            checkpoint_digest="e" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="fallback-flag-test",
+            allow_deterministic_fallback=False,
+        )
+    )
+    monkeypatch.setattr(
+        client,
+        "query_cognition",
+        lambda telemetry, external_goal=None: CognitiveDecision(
+            anchor="NOMINAL_ACTIVE",
+            action="MAINTAIN_STEADY_STATE",
+            saturation=0.2,
+            goal=external_goal or "MAINTAIN_STABILITY",
+            prediction_error=0.05,
+            horizon=1,
+            fallback_used=True,
+        ),
+    )
+
+    with pytest.raises(GovernanceLeaseError, match="fallback"):
+        client.verify_and_gate(
+            checkpoint_digest="f" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+def test_verify_and_gate_allows_nominal_worker_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    runtime_dir = _write_stub_worker(
+        tmp_path / "nominal",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.25,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.5,
+            "horizon": 2,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="nominal-gate-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    res = client.verify_and_gate(
+        checkpoint_digest="1" * 64,
+        profile=MetacognitiveProfile(),
+        constraint_outcomes={"safety": VerificationOutcome.PASS},
+        evidence_bundle={"steps": []},
+        rollback_manager=rb,
+        checkpoint_id="cp_safe",
+    )
+
+    assert res.allowed is True
+    assert res.lease_id == "gate-nominal-gate-test-1"
+    assert len(res.ledger_entry_hash) == 64
+    assert res.cognitive_decision.anchor == "NOMINAL_ACTIVE"
+    assert res.cognitive_decision.action == "MAINTAIN_STEADY_STATE"
+    assert res.cognitive_decision.fallback_used is False
+    # Estado pendente preservado (sem rollback)
+    assert rb.state_store.get_layer_state("state") == {"committed": True}

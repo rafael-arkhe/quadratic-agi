@@ -1,4 +1,4 @@
-use crate::bft::{BftConsensusSimulator, BftRoundState};
+use crate::bft::{BftConsensusSimulator, BftError, BftRoundState, QuorumCertificate, ValidatorSet};
 use crate::canonical_hash_domain;
 pub use crate::proposal::{
     ProposalScope, ProposalTargetMetadata, ProposalVerdict, ScopeClassificationError,
@@ -6,7 +6,7 @@ pub use crate::proposal::{
 };
 use crate::registry::{GovernanceRegistry, GovernanceRegistryStore, RegistryError};
 use arkhe_core::Digest32;
-use ed25519_dalek::{Signature, Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -16,6 +16,15 @@ pub const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v
 pub enum GovernanceGateError {
     #[error("Erro no registro de governança: {0}")]
     Registry(#[from] RegistryError),
+    #[error("Conjunto de validadores BFT inválido: {0}")]
+    InvalidValidatorSet(BftError),
+    #[error("Certificado de quórum BFT inválido: {0}")]
+    InvalidQuorumCertificate(BftError),
+    #[error("Certificado de quórum referencia proposal_id divergente: esperado {expected:?}, obtido {actual:?}")]
+    CertificateProposalIdMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
     #[error(
         "A proposta apresenta proposal_id adulterado ou incompatível com os campos canônicos v2"
     )]
@@ -171,8 +180,9 @@ impl HumanQuorumAttestation {
     }
 }
 
-/// Verified authorization receipt emitted only when all BFT, policy-derived scope,
-/// active `GovernanceRegistry`, and human-quorum invariants pass.
+/// Verified authorization receipt emitted only when a valid BFT `QuorumCertificate`,
+/// policy-derived `ScopeClassifier`, active `GovernanceRegistry`, and (when required by scope)
+/// Ed25519 human-quorum invariants pass.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceExecutionPermit {
     pub proposal_id: Digest32,
@@ -181,37 +191,98 @@ pub struct GovernanceExecutionPermit {
     pub registry_hash: Digest32,
     pub verdict: ProposalVerdict,
     pub scope: ProposalScope,
+    pub bft_certificate_hash: Digest32,
+    pub bft_round: u64,
+    pub bft_epoch: u64,
     pub verified_human_signers: Vec<String>,
 }
 
 /// Fail-closed L4 governance execution gate enforcing signed `GovernanceRegistry` trust roots,
-/// policy-derived `ScopeClassifier` validation, BFT consensus, and Ed25519 human quorum
-/// canonification for protected proposals (Invariant I-07).
+/// verified BFT `QuorumCertificate`s bound to the active registry's validator set, policy-derived
+/// `ScopeClassifier` validation, and Ed25519 human quorum canonification for protected proposals
+/// (Invariant I-07).
 #[derive(Clone, Debug)]
 pub struct GovernanceExecutionGate {
     registry_store: GovernanceRegistryStore,
+    validator_set: ValidatorSet,
 }
 
 impl GovernanceExecutionGate {
-    /// Constructs a fail-closed `GovernanceExecutionGate` anchored to a verified genesis
-    /// `GovernanceRegistry` snapshot.
-    pub fn from_registry(registry: GovernanceRegistry) -> Result<Self, GovernanceGateError> {
-        let registry_store = GovernanceRegistryStore::from_genesis(registry)?;
-        Ok(Self { registry_store })
+    fn validator_set_from_registry(
+        registry: &GovernanceRegistry,
+        byzantine_nodes: usize,
+    ) -> Result<ValidatorSet, GovernanceGateError> {
+        let mut validators = Vec::with_capacity(registry.admitted_agents.len());
+        for (agent_id, key_bytes) in &registry.admitted_agents {
+            let vk = VerifyingKey::from_bytes(key_bytes).map_err(|_| {
+                GovernanceGateError::InvalidValidatorSet(BftError::InvalidVerifyingKey {
+                    voter_id: agent_id.clone(),
+                })
+            })?;
+            validators.push((agent_id.clone(), vk));
+        }
+        ValidatorSet::new(
+            registry.chain_id.clone(),
+            registry.epoch,
+            validators,
+            byzantine_nodes,
+        )
+        .map_err(GovernanceGateError::InvalidValidatorSet)
     }
 
-    /// Rotates the active `GovernanceRegistry` to a strictly monotonic successor epoch
-    /// co-signed by the currently active human committee.
+    /// Constructs a fail-closed `GovernanceExecutionGate` anchored to a verified genesis
+    /// `GovernanceRegistry` snapshot, deriving the BFT `ValidatorSet` with maximum safe
+    /// Byzantine tolerance `f = (n - 1) / 3`.
+    pub fn from_registry(registry: GovernanceRegistry) -> Result<Self, GovernanceGateError> {
+        let byzantine_nodes = registry.admitted_agents.len().saturating_sub(1) / 3;
+        Self::from_registry_with_byzantine_nodes(registry, byzantine_nodes)
+    }
+
+    /// Constructs a fail-closed `GovernanceExecutionGate` anchored to a verified genesis
+    /// `GovernanceRegistry` snapshot with an explicit BFT `byzantine_nodes` bound.
+    pub fn from_registry_with_byzantine_nodes(
+        registry: GovernanceRegistry,
+        byzantine_nodes: usize,
+    ) -> Result<Self, GovernanceGateError> {
+        let registry_store = GovernanceRegistryStore::from_genesis(registry)?;
+        let validator_set =
+            Self::validator_set_from_registry(registry_store.active(), byzantine_nodes)?;
+        Ok(Self {
+            registry_store,
+            validator_set,
+        })
+    }
+
+    /// Rotates the active `GovernanceRegistry` and BFT `ValidatorSet` to a strictly monotonic
+    /// successor epoch co-signed by the currently active human committee.
     pub fn rotate_registry(
         &mut self,
         next_registry: GovernanceRegistry,
     ) -> Result<(), GovernanceGateError> {
+        let byzantine_nodes = next_registry.admitted_agents.len().saturating_sub(1) / 3;
+        self.rotate_registry_with_byzantine_nodes(next_registry, byzantine_nodes)
+    }
+
+    /// Rotates the active `GovernanceRegistry` and BFT `ValidatorSet` with an explicit
+    /// `byzantine_nodes` bound.
+    pub fn rotate_registry_with_byzantine_nodes(
+        &mut self,
+        next_registry: GovernanceRegistry,
+        byzantine_nodes: usize,
+    ) -> Result<(), GovernanceGateError> {
+        let next_validator_set =
+            Self::validator_set_from_registry(&next_registry, byzantine_nodes)?;
         self.registry_store.activate(next_registry)?;
+        self.validator_set = next_validator_set;
         Ok(())
     }
 
     pub fn active_registry(&self) -> &GovernanceRegistry {
         self.registry_store.active()
+    }
+
+    pub fn validator_set(&self) -> &ValidatorSet {
+        &self.validator_set
     }
 
     pub fn human_quorum_threshold(&self) -> usize {
@@ -281,35 +352,45 @@ impl GovernanceExecutionGate {
         self.evaluate_verdict(proposal, &state)
     }
 
-    /// Authorizes execution directly from a `BftRoundState` and human attestations,
-    /// deriving the required scope deterministically via `ScopeClassifier`.
+    /// Authorizes execution ONLY with a cryptographically verified `QuorumCertificate`
+    /// bound to `self.validator_set` and `proposal.proposal_id`, deriving the required
+    /// scope deterministically via `ScopeClassifier`.
+    ///
+    /// - `ProposalScope::Standard` requires a verified approving `QuorumCertificate`.
+    /// - `ProposalScope::ProtectedWeights` and `ProposalScope::ConstitutionalAmendment`
+    ///   require BOTH a verified approving `QuorumCertificate` AND a verified Ed25519
+    ///   human quorum (`verify_human_quorum`) bound to the active `GovernanceRegistry`.
     pub fn authorize_execution(
         &self,
         proposal: &SelfImprovementProposal,
-        bft_state: &BftRoundState,
+        quorum_cert: &QuorumCertificate,
         attestations: &[HumanQuorumAttestation],
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
         let scope = self.validate_proposal(proposal)?;
-        let verdict = Self::verdict_for_scope(bft_state, scope);
-        self.authorize_with_validated_scope(proposal, verdict, scope, attestations)
+        let bft_state = quorum_cert.verdict();
+        let verdict = Self::verdict_for_scope(&bft_state, scope);
+        self.authorize_with_validated_scope(proposal, quorum_cert, verdict, scope, attestations)
     }
 
-    /// Authorizes execution given an explicit `ProposalVerdict`, deriving and validating
-    /// proposal scope via `ScopeClassifier`, rejecting `ApprovedByBft` for protected scopes,
-    /// and enforcing Ed25519 human quorum verification for `RequiresHumanQuorum`.
+    /// Authorizes execution given an explicit `ProposalVerdict` and `QuorumCertificate`,
+    /// always deriving and validating proposal scope via `ScopeClassifier`, verifying the
+    /// `QuorumCertificate` against `self.validator_set`, rejecting `ApprovedByBft` for
+    /// protected scopes, and enforcing Ed25519 human quorum verification for `RequiresHumanQuorum`.
     pub fn authorize_with_verdict(
         &self,
         proposal: &SelfImprovementProposal,
+        quorum_cert: &QuorumCertificate,
         verdict: ProposalVerdict,
         attestations: &[HumanQuorumAttestation],
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
         let scope = self.validate_proposal(proposal)?;
-        self.authorize_with_validated_scope(proposal, verdict, scope, attestations)
+        self.authorize_with_validated_scope(proposal, quorum_cert, verdict, scope, attestations)
     }
 
     fn authorize_with_validated_scope(
         &self,
         proposal: &SelfImprovementProposal,
+        quorum_cert: &QuorumCertificate,
         verdict: ProposalVerdict,
         scope: ProposalScope,
         attestations: &[HumanQuorumAttestation],
@@ -319,6 +400,22 @@ impl GovernanceExecutionGate {
         }
 
         let registry = self.active_registry();
+
+        // Always verify the BFT QuorumCertificate against the active registry's ValidatorSet.
+        quorum_cert
+            .verify(&self.validator_set)
+            .map_err(GovernanceGateError::InvalidQuorumCertificate)?;
+        if quorum_cert.proposal_id != proposal.proposal_id {
+            return Err(GovernanceGateError::CertificateProposalIdMismatch {
+                expected: proposal.proposal_id,
+                actual: quorum_cert.proposal_id,
+            });
+        }
+        if !quorum_cert.approve {
+            return Err(GovernanceGateError::ProposalNotApproved {
+                verdict: ProposalVerdict::Rejected,
+            });
+        }
         match verdict {
             ProposalVerdict::Pending | ProposalVerdict::Rejected => {
                 Err(GovernanceGateError::ProposalNotApproved { verdict })
@@ -339,6 +436,9 @@ impl GovernanceExecutionGate {
                     registry_hash: registry.registry_hash,
                     verdict,
                     scope,
+                    bft_certificate_hash: quorum_cert.certificate_hash,
+                    bft_round: quorum_cert.round,
+                    bft_epoch: quorum_cert.epoch,
                     verified_human_signers: Vec::new(),
                 })
             }
@@ -352,6 +452,9 @@ impl GovernanceExecutionGate {
                     registry_hash: registry.registry_hash,
                     verdict,
                     scope,
+                    bft_certificate_hash: quorum_cert.certificate_hash,
+                    bft_round: quorum_cert.round,
+                    bft_epoch: quorum_cert.epoch,
                     verified_human_signers,
                 })
             }
@@ -468,7 +571,24 @@ impl GovernanceExecutionGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bft::BftVote;
     use crate::registry::test_helpers::*;
+
+    fn make_quorum_cert(
+        vs: &ValidatorSet,
+        keys: &[(String, SigningKey)],
+        proposal_id: Digest32,
+        round: u64,
+        approve: bool,
+    ) -> QuorumCertificate {
+        let mut sim = BftConsensusSimulator::new(vs.clone()).unwrap();
+        for (voter_id, sk) in keys.iter().take(vs.quorum()) {
+            let vote =
+                BftVote::new_signed(vs, voter_id.clone(), proposal_id, approve, round, sk).unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        sim.quorum_certificate(&proposal_id, round).unwrap().clone()
+    }
 
     fn make_standard_proposal() -> SelfImprovementProposal {
         SelfImprovementProposal::new(
@@ -519,7 +639,7 @@ mod tests {
 
     #[test]
     fn test_rejects_mislabeled_protected_weights_proposal_as_standard() {
-        let (registry, _, _) = make_test_genesis_registry();
+        let (registry, _, agents) = make_test_genesis_registry();
         let gate = GovernanceExecutionGate::from_registry(registry).unwrap();
 
         let sneaky = SelfImprovementProposal::new(
@@ -531,9 +651,10 @@ mod tests {
             ProposalScope::Standard,
             ProposalTargetMetadata::default(),
         );
+        let valid_qc = make_quorum_cert(gate.validator_set(), &agents, sneaky.proposal_id, 1, true);
 
         let err = gate
-            .authorize_execution(&sneaky, &BftRoundState::FinalizedCommit, &[])
+            .authorize_execution(&sneaky, &valid_qc, &[])
             .unwrap_err();
         assert_eq!(
             err,
@@ -546,7 +667,7 @@ mod tests {
 
     #[test]
     fn test_rejects_unregistered_proposer_and_tampered_proposal_id() {
-        let (registry, _, _) = make_test_genesis_registry();
+        let (registry, _, agents) = make_test_genesis_registry();
         let gate = GovernanceExecutionGate::from_registry(registry).unwrap();
 
         let rogue = SelfImprovementProposal::new(
@@ -558,24 +679,120 @@ mod tests {
             ProposalScope::Standard,
             ProposalTargetMetadata::default(),
         );
+        let rogue_qc = make_quorum_cert(gate.validator_set(), &agents, rogue.proposal_id, 1, true);
         assert_eq!(
-            gate.authorize_execution(&rogue, &BftRoundState::FinalizedCommit, &[])
+            gate.authorize_execution(&rogue, &rogue_qc, &[])
                 .unwrap_err(),
             GovernanceGateError::UnregisteredProposer("rogue_agent".to_string())
         );
 
         let mut tampered = make_standard_proposal();
+        let tampered_qc =
+            make_quorum_cert(gate.validator_set(), &agents, tampered.proposal_id, 1, true);
         tampered.new_weights_cid = "bafk2-injected-after-hash".to_string();
         assert_eq!(
-            gate.authorize_execution(&tampered, &BftRoundState::FinalizedCommit, &[])
+            gate.authorize_execution(&tampered, &tampered_qc, &[])
                 .unwrap_err(),
             GovernanceGateError::ProposalIdTampered
         );
     }
 
     #[test]
+    fn test_standard_scope_requires_verified_quorum_certificate() {
+        let (registry, humans, agents) = make_test_genesis_registry();
+        let gate = GovernanceExecutionGate::from_registry(registry.clone()).unwrap();
+        let proposal = make_standard_proposal();
+
+        // 1. Valid approving QC authorizes Standard scope
+        let valid_qc =
+            make_quorum_cert(gate.validator_set(), &agents, proposal.proposal_id, 1, true);
+        let permit = gate.authorize_execution(&proposal, &valid_qc, &[]).unwrap();
+        assert_eq!(permit.proposal_id, proposal.proposal_id);
+        assert_eq!(permit.verdict, ProposalVerdict::ApprovedByBft);
+        assert_eq!(permit.scope, ProposalScope::Standard);
+        assert_eq!(permit.registry_epoch, 1);
+        assert_eq!(permit.bft_certificate_hash, valid_qc.certificate_hash);
+        assert_eq!(permit.bft_round, 1);
+        assert_eq!(permit.bft_epoch, 1);
+        assert!(permit.verified_human_signers.is_empty());
+
+        // 2. Tampered QC signature is rejected
+        let mut forged_qc = valid_qc.clone();
+        forged_qc.votes[0].signature[0] ^= 0xFF;
+        assert!(matches!(
+            gate.authorize_execution(&proposal, &forged_qc, &[]),
+            Err(GovernanceGateError::InvalidQuorumCertificate(_))
+        ));
+
+        // 3. QC signed for a different epoch is rejected
+        let co_signers: Vec<(&str, &SigningKey)> = humans[..2]
+            .iter()
+            .map(|(id, sk)| (id.as_str(), sk))
+            .collect();
+        let epoch2 = GovernanceRegistry::new_signed_successor(
+            &registry,
+            2,
+            2,
+            humans
+                .iter()
+                .map(|(id, sk)| (id.clone(), sk.verifying_key())),
+            agents
+                .iter()
+                .map(|(id, sk)| (id.clone(), sk.verifying_key())),
+            vec![TEST_RSI_PUBKEY_EPOCH_2.to_string()],
+            &co_signers,
+        )
+        .unwrap();
+        let other_gate = GovernanceExecutionGate::from_registry(registry).unwrap();
+        let mut rotated_gate = other_gate;
+        rotated_gate.rotate_registry(epoch2).unwrap();
+        let wrong_epoch_qc = make_quorum_cert(
+            rotated_gate.validator_set(),
+            &agents,
+            proposal.proposal_id,
+            1,
+            true,
+        );
+        assert!(matches!(
+            gate.authorize_execution(&proposal, &wrong_epoch_qc, &[]),
+            Err(GovernanceGateError::InvalidQuorumCertificate(
+                BftError::EpochMismatch { .. }
+            ))
+        ));
+
+        // 4. QC bound to a different proposal_id is rejected
+        let other_proposal_id = Digest32::blake3(b"", b"other-proposal");
+        let wrong_prop_qc =
+            make_quorum_cert(gate.validator_set(), &agents, other_proposal_id, 1, true);
+        assert_eq!(
+            gate.authorize_execution(&proposal, &wrong_prop_qc, &[])
+                .unwrap_err(),
+            GovernanceGateError::CertificateProposalIdMismatch {
+                expected: proposal.proposal_id,
+                actual: other_proposal_id,
+            }
+        );
+
+        // 5. Rejecting QC is blocked
+        let reject_qc = make_quorum_cert(
+            gate.validator_set(),
+            &agents,
+            proposal.proposal_id,
+            2,
+            false,
+        );
+        assert_eq!(
+            gate.authorize_execution(&proposal, &reject_qc, &[])
+                .unwrap_err(),
+            GovernanceGateError::ProposalNotApproved {
+                verdict: ProposalVerdict::Rejected,
+            }
+        );
+    }
+
+    #[test]
     fn test_evaluate_verdict_and_rejects_bft_only_for_protected_scopes() {
-        let (registry, _, _) = make_test_genesis_registry();
+        let (registry, _, agents) = make_test_genesis_registry();
         let gate = GovernanceExecutionGate::from_registry(registry).unwrap();
 
         let std_prop = make_standard_proposal();
@@ -598,20 +815,15 @@ mod tests {
             ProposalVerdict::RequiresHumanQuorum
         );
 
-        // Standard proposal succeeds on BFT commit without human signatures
-        let permit = gate
-            .authorize_execution(&std_prop, &BftRoundState::FinalizedCommit, &[])
-            .unwrap();
-        assert_eq!(permit.scope, ProposalScope::Standard);
-        assert_eq!(permit.registry_epoch, 1);
-
-        // Protected weights and constitutional proposals reject ApprovedByBft
+        // Protected weights and constitutional proposals reject ApprovedByBft even with valid QC
         for (prop, expected_scope) in [
             (&weights_prop, ProposalScope::ProtectedWeights),
             (&const_prop, ProposalScope::ConstitutionalAmendment),
         ] {
+            let valid_qc =
+                make_quorum_cert(gate.validator_set(), &agents, prop.proposal_id, 1, true);
             assert_eq!(
-                gate.authorize_with_verdict(prop, ProposalVerdict::ApprovedByBft, &[])
+                gate.authorize_with_verdict(prop, &valid_qc, ProposalVerdict::ApprovedByBft, &[])
                     .unwrap_err(),
                 GovernanceGateError::BftApprovalInsufficientForProtectedScope {
                     scope: expected_scope,
@@ -622,10 +834,23 @@ mod tests {
     }
 
     #[test]
-    fn test_requires_scope_and_epoch_bound_human_quorum_attestations() {
+    fn test_requires_scope_and_epoch_bound_human_quorum_attestations_and_qc() {
         let (registry, humans, agents) = make_test_genesis_registry();
         let mut gate = GovernanceExecutionGate::from_registry(registry.clone()).unwrap();
         let proposal = make_constitutional_proposal();
+        let valid_qc =
+            make_quorum_cert(gate.validator_set(), &agents, proposal.proposal_id, 1, true);
+
+        // 0 human signatures -> blocked
+        assert_eq!(
+            gate.authorize_execution(&proposal, &valid_qc, &[])
+                .unwrap_err(),
+            GovernanceGateError::HumanQuorumRequired {
+                verdict: ProposalVerdict::RequiresHumanQuorum,
+                verified: 0,
+                required: 2,
+            }
+        );
 
         // Attestation signed with wrong scope is rejected
         let wrong_scope_att0 = HumanQuorumAttestation::new_signed(
@@ -639,18 +864,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            gate.authorize_execution(
-                &proposal,
-                &BftRoundState::FinalizedCommit,
-                &[wrong_scope_att0],
-            )
-            .unwrap_err(),
+            gate.authorize_execution(&proposal, &valid_qc, &[wrong_scope_att0])
+                .unwrap_err(),
             GovernanceGateError::AttestationScopeMismatch {
                 signer_id: humans[0].0.clone(),
             }
         );
 
-        // Valid epoch-1 attestations succeed
+        // 1 valid human signature -> still blocked
         let att0 = HumanQuorumAttestation::new_signed(
             &registry,
             humans[0].0.clone(),
@@ -661,6 +882,24 @@ mod tests {
             &humans[0].1,
         )
         .unwrap();
+        assert_eq!(
+            gate.authorize_execution(&proposal, &valid_qc, std::slice::from_ref(&att0))
+                .unwrap_err(),
+            GovernanceGateError::HumanQuorumRequired {
+                verdict: ProposalVerdict::RequiresHumanQuorum,
+                verified: 1,
+                required: 2,
+            }
+        );
+
+        // Duplicate signer replay -> rejected
+        assert_eq!(
+            gate.authorize_execution(&proposal, &valid_qc, &[att0.clone(), att0.clone()])
+                .unwrap_err(),
+            GovernanceGateError::DuplicateHumanSigner(humans[0].0.clone())
+        );
+
+        // 2 distinct valid epoch-1 human signatures + valid QC -> authorized!
         let att1 = HumanQuorumAttestation::new_signed(
             &registry,
             humans[1].0.clone(),
@@ -672,20 +911,19 @@ mod tests {
         )
         .unwrap();
         let permit = gate
-            .authorize_execution(
-                &proposal,
-                &BftRoundState::FinalizedCommit,
-                &[att0.clone(), att1.clone()],
-            )
+            .authorize_execution(&proposal, &valid_qc, &[att0.clone(), att1.clone()])
             .unwrap();
+        assert_eq!(permit.proposal_id, proposal.proposal_id);
+        assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
         assert_eq!(permit.registry_epoch, 1);
         assert_eq!(permit.scope, ProposalScope::ConstitutionalAmendment);
+        assert_eq!(permit.bft_certificate_hash, valid_qc.certificate_hash);
         assert_eq!(
             permit.verified_human_signers,
             vec!["human_0".to_string(), "human_1".to_string()]
         );
 
-        // Rotate to epoch 2: stale epoch-1 attestations are rejected!
+        // Rotate to epoch 2: stale epoch-1 attestations are rejected even with a fresh epoch-2 QC!
         let co_signers: Vec<(&str, &SigningKey)> = humans[..2]
             .iter()
             .map(|(id, sk)| (id.as_str(), sk))
@@ -705,13 +943,42 @@ mod tests {
         )
         .unwrap();
         gate.rotate_registry(epoch2).unwrap();
+        let epoch2_qc =
+            make_quorum_cert(gate.validator_set(), &agents, proposal.proposal_id, 1, true);
 
         assert_eq!(
-            gate.authorize_execution(&proposal, &BftRoundState::FinalizedCommit, &[att0, att1])
+            gate.authorize_execution(&proposal, &epoch2_qc, &[att0, att1])
                 .unwrap_err(),
             GovernanceGateError::AttestationEpochMismatch {
                 signer_id: humans[0].0.clone(),
             }
+        );
+    }
+
+    #[test]
+    fn test_rejects_zero_eval_verdict_hash() {
+        let (registry, _, agents) = make_test_genesis_registry();
+        let gate = GovernanceExecutionGate::from_registry(registry).unwrap();
+
+        let zero_prop = SelfImprovementProposal::new(
+            "agent_0".into(),
+            "Proposta sem resumo de evidência".into(),
+            "".into(),
+            Digest32::ZERO,
+            1770000000,
+            ProposalScope::Standard,
+            ProposalTargetMetadata::default(),
+        );
+        let qc = make_quorum_cert(
+            gate.validator_set(),
+            &agents,
+            zero_prop.proposal_id,
+            1,
+            true,
+        );
+        assert_eq!(
+            gate.authorize_execution(&zero_prop, &qc, &[]).unwrap_err(),
+            GovernanceGateError::ZeroEvalVerdictHash
         );
     }
 }

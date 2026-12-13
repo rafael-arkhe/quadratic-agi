@@ -372,8 +372,20 @@ impl AgentReputationTracker {
         self.reputations.get(agent_id)
     }
 
+    pub fn get_mut(&mut self, agent_id: &str) -> Option<&mut AgentReputation> {
+        self.reputations.get_mut(agent_id)
+    }
+
     pub fn is_admitted(&self, agent_id: &str) -> bool {
         self.admitted_agents.contains_key(agent_id)
+    }
+
+    /// Internal helper used by BFT consensus slashing to record a dispute for a
+    /// known validator in the active `ValidatorSet`.
+    pub(crate) fn record_validator_dispute(&mut self, validator_id: &str) {
+        if let Ok(rep) = self.get_or_register(validator_id) {
+            rep.record_dispute();
+        }
     }
 
     /// Returns a mutable handle to an admitted agent's reputation, initializing it at
@@ -432,6 +444,7 @@ mod tests {
         assert!(after_10_successes > COLD_START_REPUTATION_BPS);
         assert!(after_10_successes < MAX_REPUTATION_BPS);
 
+        // A dispute immediately drops score
         rep.record_dispute();
         let after_1_dispute = rep.reputation_bps();
         assert!(after_1_dispute < after_10_successes);
