@@ -32,6 +32,7 @@ pub struct RunSessionRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
     RunSession(RunSessionRequest),
+    /// Consulta estruturada de prontidão e liveness do daemon.
     Health,
 }
 
@@ -44,6 +45,7 @@ pub struct HealthStatus {
     pub trust_root_digest: ContentHash,
     pub active_requests: usize,
     pub pending_reconciliation_count: usize,
+    pub health: arkhe_health::ipc::HealthIpcResponse,
 }
 
 /// Verified execution result returned by `arkhe-jules-daemon`, including

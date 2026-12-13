@@ -24,6 +24,9 @@ pub struct TrustRootManifest {
     pub version: u64,
     pub issued_at: Timestamp,
     pub keys: Vec<TrustRootKeyEntry>,
+    /// Optional content-hash pin for the semantic safety-plane classifier weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model_weights_hash: Option<ContentHash>,
     /// Hex-encoded 64-byte Ed25519 signature by the pinned root key over `self.digest()`.
     pub signature_hex: String,
 }
@@ -33,6 +36,8 @@ struct UnsignedTrustRootManifest<'a> {
     version: u64,
     issued_at: Timestamp,
     keys: &'a [TrustRootKeyEntry],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_model_weights_hash: Option<&'a ContentHash>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -111,6 +116,7 @@ impl TrustRootManifest {
             version: self.version,
             issued_at: self.issued_at,
             keys: &self.keys,
+            pinned_model_weights_hash: self.pinned_model_weights_hash.as_ref(),
         };
         let bytes = cbor::canonical(&unsigned)
             .map_err(|e| TrustRootError::CanonicalEncoding(e.to_string()))?;
@@ -124,10 +130,23 @@ impl TrustRootManifest {
         keys: Vec<TrustRootKeyEntry>,
         root_signing_key: &SigningKey,
     ) -> Result<Self, TrustRootError> {
+        Self::sign_with_model_weights_hash(version, issued_at, keys, None, root_signing_key)
+    }
+
+    /// Creates and signs a new `TrustRootManifest` with an optional pinned safety classifier
+    /// model weights content hash.
+    pub fn sign_with_model_weights_hash(
+        version: u64,
+        issued_at: Timestamp,
+        keys: Vec<TrustRootKeyEntry>,
+        pinned_model_weights_hash: Option<ContentHash>,
+        root_signing_key: &SigningKey,
+    ) -> Result<Self, TrustRootError> {
         let mut manifest = Self {
             version,
             issued_at,
             keys,
+            pinned_model_weights_hash,
             signature_hex: String::new(),
         };
         let digest = manifest.digest()?;
@@ -164,6 +183,7 @@ impl TrustRootManifest {
 
         let mut seen = HashSet::with_capacity(self.keys.len());
         let mut registry = TrustedKeyRegistry::new();
+        registry.set_pinned_model_weights_hash(self.pinned_model_weights_hash);
         for entry in &self.keys {
             if !seen.insert(entry.key_id.as_str()) {
                 return Err(TrustRootError::DuplicateKeyId {
