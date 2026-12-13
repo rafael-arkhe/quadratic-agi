@@ -343,5 +343,4 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let _ = std::fs::remove_file(&journal_path);
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
-    let _ = std::fs::remove_file(&safety_plane_socket_path);
 }

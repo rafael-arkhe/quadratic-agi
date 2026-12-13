@@ -141,6 +141,14 @@ impl JulesSessionExecutor {
             .map(|dt: chrono::DateTime<chrono::FixedOffset>| Timestamp::from_secs(dt.timestamp()))
             .unwrap_or_else(Timestamp::now);
 
+        let _plan = JulesClient::extract_plan(&activities).unwrap_or_else(|| {
+            serde_json::json!({
+                "status": "unavailable",
+                "source": "activities",
+            })
+        });
+        let vm_attestation = JulesClient::extract_vm_attestation(&completed);
+
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
             plan,
@@ -363,12 +371,11 @@ pub struct DaemonService {
 
 impl DaemonService {
     /// Initializes `DaemonService` with fail-closed safety-plane, trust-root, KMS key, and journal startup quarantine checks:
-    /// 1. Requires a configured `IndependentSafetyPlane` (failing closed if absent).
-    /// 2. Verifies `manifest` against `pinned_root_key`.
-    /// 3. Queries `worker_signer.verifying_key()`.
-    /// 4. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
+    /// 1. Verifies `manifest` against `pinned_root_key`.
+    /// 2. Queries `worker_signer.verifying_key()`.
+    /// 3. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
     ///    the KMS-published public key (and `kms_key_version`, if pinned in the manifest).
-    /// 5. Queries SQLite journal mode and quarantines any stranded `InFlight` journal entries into
+    /// 4. Queries journal mode and quarantines any stranded `InFlight` journal entries into
     ///    `ManualReconciliationRequired` with a crash-recovery reason (without contacting remote APIs).
     pub async fn try_new(
         manifest: &TrustRootManifest,
@@ -1001,27 +1008,26 @@ impl DaemonService {
             }
         }
 
-        // Phase 2b: Independent sandbox diff verification (fail closed when missing or invalid).
-        let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
-            match verifier
-                .verify_diff(&VerificationRequest {
-                    operation_id: op_id,
-                    session_id: executed.session_name.clone(),
-                    repo: repo.to_string(),
-                    branch: branch.to_string(),
-                    diff: executed.diff.clone(),
-                })
-                .await
-            {
-                Ok(bundle) => Some(bundle),
-                Err(err) => {
-                    let msg = format!("independent sandbox verifier failed: {err}");
-                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
-                    return DaemonResponse::Error {
-                        code: "verification_failed".into(),
-                        message: msg,
-                    };
-                }
+        // Phase 2c: Independently re-execute allowlisted tests in an isolated sandbox and obtain
+        // a signed VerificationBundle (fail closed if verifier is unavailable or times out).
+        let _verification_bundle = match self
+            .diff_verifier
+            .verify_diff(&VerificationRequest {
+                operation_id: op_id,
+                session_id: executed.session_name.clone(),
+                repo: req.repo.clone(),
+                branch: req.branch.clone(),
+                diff: executed.diff.clone(),
+            })
+            .await
+        {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                let _ = self.journal.mark_failed(op_id);
+                return DaemonResponse::Error {
+                    code: "verification_failed".into(),
+                    message: format!("independent sandbox verifier failed: {err}"),
+                };
             }
         } else {
             None
