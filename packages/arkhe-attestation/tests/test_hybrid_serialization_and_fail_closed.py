@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -163,3 +164,28 @@ def test_evaluate_hybrid_catches_verification_exceptions_fail_closed(monkeypatch
     )
     assert dec.allowed is False
     assert "falha simulada no kernel" in dec.reason
+
+
+def test_decode_attestation_cbor_no_duplicate_hybrid_json_keys():
+    base = _sample_base_attestation()
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    hybrid = base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+
+    raw_json = _native.decode_attestation_cbor(hybrid.to_canonical_cbor())
+    seen_keys: list[str] = []
+
+    def _collect_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        seen_keys.extend(k for k, _ in pairs)
+        return dict(pairs)
+
+    parsed = json.loads(raw_json, object_pairs_hook=_collect_keys)
+    assert len(seen_keys) == len(set(seen_keys))
+    for field in (
+        "ed25519_public_key",
+        "ed25519_signature",
+        "mldsa65_public_key",
+        "mldsa65_signature",
+    ):
+        assert seen_keys.count(field) == 1
+        assert field in parsed

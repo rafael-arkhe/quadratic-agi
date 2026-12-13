@@ -1,3 +1,4 @@
+use arkhe_core::canonical::{decode_canonical, Cbor};
 use arkhe_verify_core::attestation::{self, AttestationRecord};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -48,6 +49,10 @@ fn build_record(
         signature_algorithm,
         signer_public_key,
         signature,
+        ed25519_public_key: None,
+        ed25519_signature: None,
+        mldsa65_public_key: None,
+        mldsa65_signature: None,
     }
 }
 
