@@ -4,6 +4,7 @@ on:
     paths:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
+      - "packages/arkhe-attestation/**"
       - "tools/cross_verification/**"
       - "arkhe/crates/arkhe-wormgraph/**"
       - "uv.lock"
@@ -12,6 +13,7 @@ on:
     paths:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
+      - "packages/arkhe-attestation/**"
       - "tools/cross_verification/**"
       - "arkhe/crates/arkhe-wormgraph/**"
       - "uv.lock"

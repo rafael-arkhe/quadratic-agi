@@ -10,6 +10,8 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{self, CborValue};
+use crate::digest::ContentAddressed;
+use crate::{CanonicalError, ContentHash};
 
 /// Exact RFC-0002 Appendix B.1 Domain Separators (normative bytes).
 pub const DOMAIN_INTENT: &[u8] = b"AKG:INTENT:v1\0";
@@ -505,6 +507,17 @@ impl AttestationRecord {
         }
 
         Ok(rec)
+    }
+}
+
+impl ContentAddressed for AttestationRecord {
+    fn content_domain(&self) -> &'static [u8] {
+        DOMAIN_ATTESTATION
+    }
+
+    fn content_digest(&self) -> Result<ContentHash, CanonicalError> {
+        let payload = canonical::encode(&self.to_unsigned_cbor_value())?;
+        Ok(ContentHash(domain_blake3(DOMAIN_ATTESTATION, &payload)))
     }
 }
 
@@ -1146,6 +1159,8 @@ mod tests {
 
     #[test]
     fn inv_arkhe_13_evidence_maintains_stable_identity_while_sufficiency_is_contextual() {
+        use crate::digest::EvidenceRef;
+
         let rec = AttestationRecord {
             name: "verifier-v1".into(),
             item_count: 5,
@@ -1177,7 +1192,10 @@ mod tests {
         rec_with_hash.mldsa65_public_key = Some(vec![3u8; 1952]);
         rec_with_hash.mldsa65_signature = Some(vec![4u8; 3309]);
 
-        assert_eq!(rec.compute_digest(), rec_with_hash.compute_digest());
+        let ref_a = EvidenceRef::from_addressed(&rec).unwrap();
+        let ref_b = EvidenceRef::from_addressed(&rec_with_hash).unwrap();
+        assert_eq!(ref_a, ref_b);
+        assert_eq!(ref_a.digest.0, rec.compute_digest());
 
         // Sufficiency is contextual: the same signed verification record is sufficient under a matching
         // environment and insufficient when evaluated under a different required environment.

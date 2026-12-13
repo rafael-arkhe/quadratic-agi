@@ -11,6 +11,7 @@ on:
       - "scripts/generate_tee_vectors.py"
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
+      - "scripts/sync_vectors.py"
       - "arkhe/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -25,6 +26,7 @@ on:
       - "scripts/generate_tee_vectors.py"
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
+      - "scripts/sync_vectors.py"
       - "arkhe/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -60,8 +62,8 @@ jobs:
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
-      - name: Verify golden_vectors.json matches generator output
-        run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+      - name: Verify unified domain manifests and index match generator output
+        run: uv run --offline --no-sync python scripts/sync_vectors.py --check
 
   verify-rust-harness:
     name: Verify Native Rust Golden Vector Harness
@@ -85,8 +87,10 @@ jobs:
         with:
           workspaces: arkhe
 
-      - name: Run golden vector test harness
-        run: cargo test -p arkhe-crypto --test unified_golden_vectors
+      - name: Run unified vector test harness
+        run: |
+          cargo test --locked -p arkhe-crypto --test federated_vectors
+          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
 
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance
@@ -107,18 +111,9 @@ jobs:
         with:
           workspaces: arkhe
 
-      - name: Verify AFiR ML-DSA-65 vectors match generator
-        run: python3 scripts/generate_afir_vectors.py --check
+      - name: Verify all domain manifests and index match unified generator
+        run: python3 scripts/sync_vectors.py --check
 
-      - name: Verify TEE collateral vectors match generator
-        run: python3 scripts/generate_tee_vectors.py --check
-
-      - name: Verify RFC-0002 conformance vectors match generator
-        run: python3 scripts/generate_rfc0002_vectors.py --check
-
-      - name: Verify federated vector index matches manifests
-        run: python3 scripts/generate_vector_index.py --check
-
-      - name: Run Rust federated vector conformance tests
+      - name: Run Rust unified vector conformance tests
         working-directory: arkhe
-        run: cargo test -p arkhe-crypto --test federated_vectors
+        run: cargo test --locked -p arkhe-crypto --test federated_vectors
