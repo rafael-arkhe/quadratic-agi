@@ -1,11 +1,9 @@
 //! Logs estruturados JSON e exportação OTLP para o daemon `arkhe-jules-daemon`.
 //! Query strings, corpos de requisição, JWTs e identificadores de tenant nunca são atributos de telemetria.
 
-use opentelemetry::{global, trace::TracerProvider};
-use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
+use opentelemetry::global;
 use std::collections::HashMap;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 /// Campos canônicos exigidos nos logs estruturados JSON da plataforma Arkhe.
 pub const JSON_LOG_FIELDS: &[&str] = &["timestamp", "level", "fields", "target"];
@@ -20,73 +18,20 @@ pub const HTTP_SPAN_ATTRIBUTES: &[&str] = &[
     "otel.status_code",
 ];
 
-/// Inicializa o subscriber de logs JSON (`tracing_subscriber`) e, quando
-/// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` estiver configurado e não vazio,
-/// inicializa também o exportador OTLP HTTP/protobuf com propagação W3C `traceparent`.
+/// Inicializa o subscriber de logs JSON e o exportador OTLP HTTP/protobuf
+/// compartilhados via `arkhe-telemetry` com propagação W3C `traceparent`.
 pub async fn init(
     default_service: &str,
     default_filter: &str,
-) -> Result<Option<SdkTracerProvider>, String> {
-    global::set_text_map_propagator(TraceContextPropagator::new());
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
-    let fmt = tracing_subscriber::fmt::layer()
-        .json()
-        .with_current_span(false)
-        .with_span_list(false);
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-
-    if let Some(endpoint) = endpoint {
-        use opentelemetry_otlp::WithExportConfig;
-        let exporter = tokio::task::spawn_blocking(move || {
-            opentelemetry_otlp::SpanExporter::builder()
-                .with_http()
-                .with_endpoint(endpoint)
-                .with_timeout(std::time::Duration::from_secs(5))
-                .build()
-                .map_err(|e| e.to_string())
-        })
+) -> Result<arkhe_telemetry::TelemetryGuard, String> {
+    arkhe_telemetry::init(default_service, default_filter)
         .await
-        .map_err(|e| e.to_string())??;
-
-        let service = std::env::var("OTEL_SERVICE_NAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_service.to_string());
-        let provider = SdkTracerProvider::builder()
-            .with_batch_exporter(exporter)
-            .with_resource(
-                Resource::builder()
-                    .with_service_name(service.clone())
-                    .build(),
-            )
-            .build();
-        let tracer = provider.tracer(service);
-        global::set_tracer_provider(provider.clone());
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(fmt)
-            .with(tracing_opentelemetry::layer().with_tracer(tracer))
-            .try_init()
-            .map_err(|e| e.to_string())?;
-        Ok(Some(provider))
-    } else {
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(fmt)
-            .try_init()
-            .map_err(|e| e.to_string())?;
-        Ok(None)
-    }
+        .map_err(|e| e.to_string())
 }
 
-/// Encerra o provedor OTLP em thread bloqueante dedicada para drenar spans pendentes.
-pub async fn shutdown(provider: Option<SdkTracerProvider>) {
-    if let Some(provider) = provider {
-        let _ = tokio::task::spawn_blocking(move || provider.shutdown()).await;
-    }
+/// Encerra o provedor OTLP compartilhado para drenar spans pendentes.
+pub async fn shutdown(guard: arkhe_telemetry::TelemetryGuard) {
+    guard.shutdown().await;
 }
 
 /// Captura apenas metadados W3C permitidos (`traceparent` e `tracestate`, <= 512 bytes).

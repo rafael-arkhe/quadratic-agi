@@ -18,3 +18,4 @@ arkhe-agi-p2p/target/
 **/target/
 node_modules/
 dist/
+arkhe-jules/*.log

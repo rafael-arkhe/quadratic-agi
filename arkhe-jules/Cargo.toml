@@ -23,10 +23,10 @@ arkhe-jules-worker = { path = "crates/arkhe-jules-worker" }
 arkhe-jules-kernel = { path = "crates/arkhe-jules-kernel" }
 arkhe-jules-journal = { path = "crates/arkhe-jules-journal" }
 arkhe-jules-router = { path = "crates/arkhe-jules-router" }
-arkhe-jules-cost = { path = "crates/arkhe-jules-cost" }
 arkhe-jules-wormgraph = { path = "crates/arkhe-jules-wormgraph" }
 arkhe-jules-safety-sidecar = { path = "crates/arkhe-jules-safety-sidecar" }
 arkhe-jules-verifier = { path = "crates/arkhe-jules-verifier" }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
 
 blake3 = "1"
 sha2 = "0.10"
@@ -43,10 +43,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
-opentelemetry_sdk = "0.33"
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }

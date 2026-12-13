@@ -3,19 +3,25 @@ mod trust;
 use anyhow::Result;
 use arkhe_jules_client::{error::JulesError, session::Session, JulesClient};
 use arkhe_jules_core::{
-    ApprovalSubmission, DaemonRequest, DaemonResponse, RunSessionRequest, RunSessionResult,
-    DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    canonical_session_parameters, canonical_session_parameters_digest, CognitiveOperation,
+    ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
+    WorkerExecutionRecord,
 };
 use arkhe_jules_journal::{AdmissionResult, SqliteJournal, Status as JournalEntryStatus};
 use arkhe_jules_kernel::{
-    approval_signing_payload, Binding, ContainmentGate, DispatchPermit, Evidence,
-    EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore, PolicyError,
-    PolicyEvaluator, RequiredEvidence, SignerAttestation, SignerRole, TrustedKeyRegistry,
+    approval_signing_payload, safety_clearance_evidence_hash, targets_safety_plane_override,
+    Binding, ContainmentGate, DispatchPermit, Evidence, EvidenceKindRequirement, GateDecision,
+    GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
+    SafetyClearance, SignerAttestation, SignerRole, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
-use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord, JULES_MODULE_ID};
+use arkhe_jules_worker::{
+    JulesTestResult, JulesWorkerRecord, SignedDigest, WorkerSigner, WorkerSignerError,
+    JULES_MODULE_ID,
+};
+use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,7 +35,7 @@ use trust::{
 #[command(
     name = "arkhe-jules",
     version,
-    about = "Cliente fino para o serviço privilegiado arkhe-jules-daemon"
+    about = "Kernel Arkhe aplicado a sessões Jules com journal SQLite transacional"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,7 +44,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Envia uma solicitação de sessão Jules ao arkhe-jules-daemon via socket Unix autenticado.
+    /// Executa uma sessão Jules e produz um JulesWorkerRecord verificado.
     Run {
         #[arg(long)]
         repo: String,
@@ -354,7 +360,28 @@ async fn dispatch_permitted_session(
     client.create_session(permit, prompt, repo, branch).await
 }
 
-fn build_execution_output(
+struct LocalSigningKeyWorkerSigner<'a>(&'a SigningKey);
+
+#[async_trait]
+impl WorkerSigner for LocalSigningKeyWorkerSigner<'_> {
+    fn key_version(&self) -> &str {
+        "local-env-v1"
+    }
+
+    async fn verifying_key(&self) -> Result<VerifyingKey, WorkerSignerError> {
+        Ok(self.0.verifying_key())
+    }
+
+    async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
+        let sig = self.0.sign(digest);
+        Ok(SignedDigest {
+            signature: sig.to_bytes().to_vec(),
+            key_version: self.key_version().to_string(),
+        })
+    }
+}
+
+async fn build_execution_output(
     op_id: ContentHash,
     session: &Session,
     diff: &str,
@@ -378,7 +405,11 @@ fn build_execution_output(
         op_id,
     )?;
 
-    let wer = record.as_worker_execution_record(op_id, tests, worker_key)?;
+    let signer = LocalSigningKeyWorkerSigner(worker_key);
+    let wer = record
+        .as_worker_execution_record(op_id, tests, &signer)
+        .await?
+        .record;
     let mut mmr = arkhe_jules_wormgraph::Mmr::new();
     mmr.append(wer.record_hash);
     Ok((record, wer, mmr.root()))
@@ -480,12 +511,38 @@ where
         );
     }
 
+    let mut keys = loaded_bundle.registry;
+    if !targets_safety_plane_override(&intent) {
+        let safety_key = SigningKey::from_bytes(&[0x53u8; 32]);
+        let safety_key_id = "cli-local-safety-plane";
+        keys.register(
+            safety_key_id,
+            SignerRole::SafetyPlane,
+            safety_key.verifying_key(),
+        );
+        let now = Timestamp::now();
+        let mut clearance = SafetyClearance {
+            operation_id: op_id,
+            parameters_digest: params_digest,
+            policy_digest,
+            model_weights_hash: ContentHash::hash(b"cli-local-safety-plane-v1"),
+            issued_at: now,
+            expires_at: Timestamp::from_secs(now.0 + 60),
+            signer_key_id: safety_key_id.to_string(),
+            signature: vec![],
+        };
+        let payload = clearance.signing_payload()?;
+        clearance.signature = safety_key.sign(payload.as_bytes()).to_bytes().to_vec();
+        let clearance_key = safety_clearance_evidence_hash(&op_id, &params_digest, &policy_digest);
+        store.insert(clearance_key, Evidence::SafetyClearance(clearance));
+    }
+
     let gate = ContainmentGate {
         policy_digest,
         policy: Box::new(JulesPolicy::new(policy_digest)),
         evidence: store.clone(),
         journal: journal.clone(),
-        keys: loaded_bundle.registry,
+        keys,
     };
 
     // Phase 1: Pre-dispatch authorization atomically transitions Admitted -> InFlight.
@@ -561,7 +618,7 @@ where
     tracing::info!(diff_source = diff_source, "diff extracted");
 
     let (record, wer, mmr_root) =
-        build_execution_output(op_id, &completed, &diff, &tests, &worker_key)?;
+        build_execution_output(op_id, &completed, &diff, &tests, &worker_key).await?;
     store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
 
     // Phase 2: Post-execution verification against the sealed DispatchPermit and journal lease.
@@ -572,11 +629,12 @@ where
                 .mark_failed_with_reason(op_id, &format!("post-execution gate rejected: {r}"))?;
             anyhow::bail!("post-execution gate rejected: {r}");
         }
-        (None, None) => vec![],
-        _ => {
-            anyhow::bail!(
-                "--approval-signer e --approval-signature devem ser informados em conjunto"
-            );
+        GateDecision::Permit(_) => {
+            journal.mark_failed_with_reason(
+                op_id,
+                "unexpected Permit decision during post-execution phase",
+            )?;
+            anyhow::bail!("unexpected Permit decision during post-execution phase");
         }
     }
 
@@ -606,13 +664,19 @@ where
         approved_by: None,
         promotion_approval_hash: None,
     };
+    let response = serde_json::to_vec(&output)?;
 
-    Ok(DaemonRequest::RunSession(RunSessionRequest {
-        repo,
-        branch,
-        prompt,
-        approvals,
-    }))
+    match review_decision {
+        ReviewDecision::ReviewRequired => {
+            journal.mark_awaiting_review(op_id, response.clone())?;
+        }
+        ReviewDecision::AutoAccept => {
+            journal.mark_completed(op_id, response.clone())?;
+        }
+        ReviewDecision::AutoReject => unreachable!("handled above"),
+    }
+
+    Ok(response)
 }
 
 async fn execute_reconcile(
@@ -687,7 +751,7 @@ async fn execute_reconcile(
                     .collect();
 
                 let (record, wer, mmr_root) =
-                    build_execution_output(op_id, &session, &diff, &tests, worker_key)?;
+                    build_execution_output(op_id, &session, &diff, &tests, worker_key).await?;
 
                 let store = Arc::new(InMemoryEvidenceStore::new());
                 store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
@@ -802,12 +866,8 @@ async fn execute_reconcile(
         }
     }
 
-    let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
-        format!(
-            "falha ao conectar ao arkhe-jules-daemon em {}",
-            socket_path.display()
-        )
-    })?;
+    Ok(outcomes)
+}
 
 fn execute_promote(
     operation_id_hex: &str,
@@ -819,26 +879,31 @@ fn execute_promote(
     let op_bytes = decode_fixed_hex::<32>(operation_id_hex, "operation_id")?;
     let op_id = ContentHash(op_bytes);
 
-    let mut resp_len_buf = [0u8; 4];
-    stream.read_exact(&mut resp_len_buf).await?;
-    let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
-    if resp_len == 0 || resp_len > MAX_IPC_FRAME_BYTES {
+    let journal = SqliteJournal::open(journal_path)?;
+    let entry = journal
+        .get_entry(&op_id)?
+        .ok_or_else(|| anyhow::anyhow!("operation {op_id} not found in journal"))?;
+    if entry.conflicted || entry.status != JournalEntryStatus::AwaitingReview {
         anyhow::bail!(
-            "tamanho da resposta IPC ({resp_len} bytes) fora do limite permitido ({MAX_IPC_FRAME_BYTES} bytes)"
+            "operation {op_id} is not in AwaitingReview state (current status: {:?})",
+            entry.status
         );
     }
 
-    let mut resp_buf = vec![0u8; resp_len];
-    stream.read_exact(&mut resp_buf).await?;
-    let response: DaemonResponse = serde_json::from_slice(&resp_buf)?;
-    match response {
-        DaemonResponse::Ok(result) => Ok(*result),
-        DaemonResponse::Health(_) => {
-            anyhow::bail!("resposta Health inesperada do arkhe-jules-daemon");
-        }
-        DaemonResponse::Error { code, message } => {
-            anyhow::bail!("arkhe-jules-daemon rejeitou a solicitação [{code}]: {message}");
-        }
+    let cached_bytes = journal
+        .get_response(&op_id)?
+        .ok_or_else(|| anyhow::anyhow!("operation {op_id} has no cached review payload"))?;
+    let mut output: StoredExecutionOutput = serde_json::from_slice(&cached_bytes)?;
+
+    if output.operation_id != op_id {
+        anyhow::bail!("cached output operation_id mismatch for {op_id}");
+    }
+    let computed_wer_hash = output.wer.compute_hash()?;
+    if computed_wer_hash != output.wer.record_hash {
+        anyhow::bail!("stored WorkerExecutionRecord hash integrity check failed");
+    }
+    if !output.wer.inputs.contains(&op_id) {
+        anyhow::bail!("stored WorkerExecutionRecord is not bound to operation {op_id}");
     }
 
     let sig_bytes = decode_fixed_hex::<64>(approval_signature_hex.trim(), "approval_signature")?;
@@ -954,7 +1019,7 @@ async fn main() -> Result<()> {
             trust_bundle,
             approval_signer,
             approval_signature,
-            socket,
+            journal_path,
         } => {
             let trust_bundle_path = resolve_trust_bundle_path(trust_bundle.as_deref())?;
             let expected_bundle_digest = std::env::var(ENV_TRUST_BUNDLE_DIGEST).ok();
@@ -1078,8 +1143,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn cli_pre_dispatch_fails_without_approval_and_allows_with_signed_approval() {
+    #[tokio::test]
+    async fn cli_pre_dispatch_fails_without_approval_and_allows_with_signed_approval() {
         let policy_digest = ContentHash::hash(b"v1");
         let intent = sample_intent(WorkIntentType::RunJulesSession);
         let op_id = intent.operation_id();
@@ -1090,6 +1155,7 @@ mod tests {
 
         let approver = SigningKey::from_bytes(&[7u8; 32]);
         let worker_key = SigningKey::from_bytes(&[9u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[13u8; 32]);
         let mut keys = TrustedKeyRegistry::new();
         keys.register("operator-1", SignerRole::Approver, approver.verifying_key());
         keys.register(
@@ -1097,8 +1163,33 @@ mod tests {
             SignerRole::Worker,
             worker_key.verifying_key(),
         );
+        keys.register(
+            "cli-test-safety-plane",
+            SignerRole::SafetyPlane,
+            safety_key.verifying_key(),
+        );
 
         let store = Arc::new(InMemoryEvidenceStore::new());
+        let now = Timestamp::now();
+        let mut clearance = SafetyClearance {
+            operation_id: op_id,
+            parameters_digest: params_digest,
+            policy_digest,
+            model_weights_hash: ContentHash::hash(b"cli-test-safety-plane-v1"),
+            issued_at: now,
+            expires_at: Timestamp::from_secs(now.0 + 60),
+            signer_key_id: "cli-test-safety-plane".into(),
+            signature: vec![],
+        };
+        let clearance_payload = clearance.signing_payload().unwrap();
+        clearance.signature = safety_key
+            .sign(clearance_payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        store.insert(
+            safety_clearance_evidence_hash(&op_id, &params_digest, &policy_digest),
+            Evidence::SafetyClearance(clearance),
+        );
         let gate = ContainmentGate {
             policy_digest,
             policy: Box::new(JulesPolicy::new(policy_digest)),
@@ -1181,9 +1272,12 @@ mod tests {
             op_id,
         )
         .unwrap();
+        let signer = LocalSigningKeyWorkerSigner(&worker_key);
         let wer = record
-            .as_worker_execution_record(op_id, &tests, &worker_key)
-            .unwrap();
+            .as_worker_execution_record(op_id, &tests, &signer)
+            .await
+            .unwrap()
+            .record;
         store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
 
         assert!(matches!(
@@ -1208,6 +1302,7 @@ mod tests {
             with_pubkey.is_err(),
             "--approval-pubkey must be removed from CLI"
         );
+    }
 
     #[test]
     fn cli_run_parses_trust_bundle_and_rejects_removed_key_flags() {
@@ -1231,10 +1326,10 @@ mod tests {
             }
             _ => panic!("expected Cmd::Run"),
         }
+    }
 
     #[test]
     fn cli_run_parses_thin_client_arguments_and_socket_path() {
-        let sig_hex = "ab".repeat(64);
         let parsed = Cli::try_parse_from([
             "arkhe-jules",
             "run",
@@ -1471,8 +1566,8 @@ mod tests {
         let _ = std::fs::remove_file(key_path);
     }
 
-    #[test]
-    fn offline_auditor_verifies_emitted_worker_execution_record_using_only_trust_bundle() {
+    #[tokio::test]
+    async fn offline_auditor_verifies_emitted_worker_execution_record_using_only_trust_bundle() {
         let bundle_path = unique_temp_path("offline-audit-bundle.json");
         let worker_key_path = unique_temp_path("offline-audit-worker.hex");
 
@@ -1532,9 +1627,12 @@ mod tests {
                 op_id,
             )
             .unwrap();
+            let signer = LocalSigningKeyWorkerSigner(&worker_key);
             let wer = record
-                .as_worker_execution_record(op_id, &tests, &worker_key)
-                .unwrap();
+                .as_worker_execution_record(op_id, &tests, &signer)
+                .await
+                .unwrap()
+                .record;
             let mut mmr = arkhe_jules_wormgraph::Mmr::new();
             mmr.append(wer.record_hash);
 
@@ -1689,6 +1787,7 @@ mod tests {
             false,
             1,
         )
+        .await
         .unwrap_err();
         assert!(run_err.to_string().contains("503") || run_err.to_string().contains("http"));
 

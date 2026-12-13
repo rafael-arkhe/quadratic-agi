@@ -1,27 +1,34 @@
 use arkhe_jules_core::{
-    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, Did, ReconcileOutcome,
-    RequestIdentity, RunSessionRequest, RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
+    canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
+    DaemonRequest, DaemonResponse, Did, ExecutedTestSummary, RequestIdentity, RunSessionRequest,
+    SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
     MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, DaemonInitError,
-    DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
-    SafetyPlaneResponse, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
-    UnixSocketSafetyPlane, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, CreatedSession,
+    DaemonInitError, DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
+    RemoteSessionStatus, SafetyPlaneResponse, SessionExecutionError, SessionExecutor,
+    SocketCleanupGuard, CRASH_RECOVERY_QUARANTINE_REASON,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, verify_worker_record_offline, DispatchPermit, IndependentSafetyPlane,
-    SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, verify_worker_record_offline, DispatchPermit, SignerRole,
+    TrustRootError, TrustRootKeyEntry, TrustRootManifest,
 };
 use arkhe_jules_router::ReviewPolicy;
+use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
+use arkhe_jules_safety_sidecar::{
+    default_model_weights_hash, AsyncSafetyPlane, SafetyPlaneSidecar,
+};
+use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use std::collections::HashMap;
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,7 +103,7 @@ fn mock_executed_session(session_name: &str) -> ExecutedSession {
             stderr: String::new(),
             exit_code: 0,
         }],
-        vm_attestation: "mock-attestation".into(),
+        vm_attestation: Some("mock-attestation".into()),
         completed_at: Timestamp::from_secs(1_700_000_050),
     }
 }
@@ -111,8 +118,9 @@ struct MockSessionExecutor {
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
 }
 
+#[allow(dead_code)]
 impl MockSessionExecutor {
-    fn new(verifier_key: SigningKey) -> Self {
+    fn new(_verifier_key: SigningKey) -> Self {
         Self {
             dispatch_count: AtomicUsize::new(0),
             poll_count: AtomicUsize::new(0),
@@ -155,7 +163,7 @@ impl SessionExecutor for MockSessionExecutor {
     async fn create_session(
         &self,
         _permit: &DispatchPermit,
-        prompt: &str,
+        _prompt: &str,
         _repo: &str,
         _branch: &str,
     ) -> Result<CreatedSession, SessionExecutionError> {
@@ -293,6 +301,7 @@ struct TestEnv {
     root_signing_key: SigningKey,
     approver_key: SigningKey,
     verifier_key: SigningKey,
+    #[allow(dead_code)]
     safety_plane_key: SigningKey,
     worker_kms: Arc<MockKmsSigner>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
@@ -406,12 +415,13 @@ impl TestEnv {
     }
 
     fn build_intent(repo: &str, branch: &str, prompt: &str) -> WorkIntent {
-        let parameters = serde_json::to_vec(&serde_json::json!({
-            "repo": repo,
-            "branch": branch,
-            "prompt": prompt,
-        }))
-        .unwrap();
+        let envelope = wrap_untrusted_prompt(prompt);
+        let parameters = canonical_framed_session_parameters(
+            repo,
+            branch,
+            &envelope.framed_prompt,
+            &envelope.envelope_hash,
+        );
         WorkIntent {
             requested_by: Did("did:arkhe:user".into()),
             intent_type: WorkIntentType::RunJulesSession,
@@ -425,13 +435,16 @@ impl TestEnv {
         }
     }
 
-    async fn build_service_with_options(
+    async fn build_service_with_executor(
         &self,
         executor: Arc<dyn SessionExecutor>,
-        safety_plane: Option<Arc<dyn IndependentSafetyPlane>>,
-    ) -> Result<DaemonService, DaemonInitError> {
+    ) -> Result<Arc<DaemonService>, DaemonInitError> {
         let journal = Arc::new(DaemonJournal::open_sqlite(&self.journal_path).unwrap());
-        DaemonService::try_new(
+        let review_policy = ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        };
+        let service = DaemonService::try_new(
             &self.manifest,
             &self.root_signing_key.verifying_key(),
             self.policy_digest,
@@ -440,7 +453,6 @@ impl TestEnv {
             self.safety_plane.clone(),
             self.diff_verifier.clone(),
             executor,
-            safety_plane,
         )
         .await?
         .with_review_policy(review_policy);
@@ -660,7 +672,6 @@ async fn ipc_enforces_peer_uid_authentication_and_frame_size_limits() {
             approvals: vec![],
         }),
         DaemonRequest::Health,
-        DaemonRequest::Reconcile,
     ] {
         let resp = send_ipc(&env_auth.socket_path, &req).await;
         assert!(matches!(
@@ -752,12 +763,22 @@ struct BlockingSessionExecutor {
 
 #[async_trait]
 impl SessionExecutor for BlockingSessionExecutor {
-    async fn execute_permitted_session(
+    async fn create_session(
         &self,
         _permit: &DispatchPermit,
         _prompt: &str,
         _repo: &str,
         _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        Ok(CreatedSession {
+            session_name: "sessions/mock-blocking-1".into(),
+            session_url: None,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
         self.entered.notify_waiters();
         if self.hang_forever {
@@ -767,7 +788,7 @@ impl SessionExecutor for BlockingSessionExecutor {
         }
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
         let mut quote = SessionAttestationQuote {
-            session_name: "sessions/mock-blocking-1".into(),
+            session_name: session_name.into(),
             provider: "tee-confidential-vm".into(),
             quote_digest: ContentHash::hash(b"tee-quote-blocking"),
             diff_digest: ContentHash::hash(diff.as_bytes()),
@@ -779,7 +800,7 @@ impl SessionExecutor for BlockingSessionExecutor {
         quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
         let vm_attestation = quote.canonical_json().unwrap();
         Ok(ExecutedSession {
-            session_name: "sessions/mock-blocking-1".into(),
+            session_name: session_name.into(),
             plan: serde_json::json!({"plan": "apply fix"}),
             diff,
             diff_source: "mock".into(),
@@ -789,9 +810,18 @@ impl SessionExecutor for BlockingSessionExecutor {
                 stderr: String::new(),
                 exit_code: 0,
             }],
-            vm_attestation: Some("mock-attestation".into()),
+            vm_attestation: Some(vm_attestation),
             completed_at: Timestamp::from_secs(1_700_000_050),
         })
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        Ok(RemoteSessionStatus::Completed(
+            self.wait_for_completion(session_name).await?,
+        ))
     }
 }
 

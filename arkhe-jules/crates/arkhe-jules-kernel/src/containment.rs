@@ -432,6 +432,21 @@ pub enum ContainmentRejection {
     InsufficientApprovals { required: usize, found: usize },
     #[error("REJECTED_AUTHORITY_VIOLATION: safety plane or containment authority cannot be disabled or overridden (CG-3)")]
     RejectedAuthorityViolation,
+    #[error("missing Ed25519-signed SafetyClearance from independent safety plane")]
+    MissingSafetyClearance,
+    #[error("SafetyClearance expired or invalid lifetime (issued_at={issued_at:?}, expires_at={expires_at:?}, now={now:?})")]
+    ExpiredSafetyClearance {
+        issued_at: Timestamp,
+        expires_at: Timestamp,
+        now: Timestamp,
+    },
+    #[error("SafetyClearance binding mismatch on field '{field}'")]
+    SafetyClearanceMismatch { field: String },
+    #[error("SafetyClearance model_weights_hash mismatch: expected {expected}, found {found}")]
+    ModelWeightsHashMismatch {
+        expected: ContentHash,
+        found: ContentHash,
+    },
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
 }
@@ -742,7 +757,7 @@ impl ContainmentGate {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
-        if let Err(rejection) = safety_plane.verify_safety_plane(intent) {
+        if let Err(rejection) = safety_plane.verify_safety_plane(intent, &self.policy_digest) {
             return GateDecision::Reject(rejection);
         }
         self.authorize_dispatch(intent)

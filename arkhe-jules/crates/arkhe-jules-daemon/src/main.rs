@@ -7,6 +7,8 @@ use arkhe_jules_daemon::{
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
+use arkhe_jules_safety_sidecar::{UnixSafetyPlaneClient, DEFAULT_SIDECAR_TIMEOUT};
+use arkhe_jules_verifier::{SandboxVerificationRunner, SandboxVerifierConfig};
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::PathBuf;
@@ -49,7 +51,19 @@ struct DaemonCli {
     kms_bearer_token: Option<String>,
     /// Caminho do socket Unix do plano de segurança independente fora de processo.
     #[arg(long)]
-    safety_plane_socket: Option<PathBuf>,
+    safety_sidecar_socket: Option<PathBuf>,
+    /// Timeout em milissegundos para chamadas ao sidecar de segurança.
+    #[arg(long)]
+    safety_sidecar_timeout_ms: Option<u64>,
+    /// Chave privada Ed25519 (32 bytes em hex) usada pelo verificador independente de diffs.
+    #[arg(long)]
+    verifier_signing_key_hex: Option<String>,
+    /// Identificador da chave do verificador independente de diffs.
+    #[arg(long, default_value = "arkhe-verifier-v1")]
+    verifier_key_id: String,
+    /// Consulta a prontidão do daemon via IPC e encerra com código 0 (pronto) ou 1 (não pronto).
+    #[arg(long, default_value_t = false)]
+    check_health: bool,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
@@ -196,8 +210,6 @@ async fn main() -> Result<()> {
     let kms_bearer_token = cli
         .kms_bearer_token
         .or_else(|| std::env::var("ARKHE_KMS_BEARER_TOKEN").ok());
-    let safety_plane_socket =
-        require_path_or_env(cli.safety_plane_socket, "ARKHE_SAFETY_PLANE_SOCKET")?;
 
     let pinned_root_key = parse_pinned_root_key(&root_pubkey_hex)?;
 
@@ -259,10 +271,6 @@ async fn main() -> Result<()> {
         kms_bearer_token,
     )?);
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
-    let safety_plane = Arc::new(UnixSocketSafetyPlane::new(
-        safety_plane_socket,
-        DEFAULT_SAFETY_PLANE_TIMEOUT,
-    ));
 
     let policy_digest = ContentHash::hash(b"v1");
     let mut service = DaemonService::try_new(
@@ -271,6 +279,8 @@ async fn main() -> Result<()> {
         policy_digest,
         journal,
         kms_signer,
+        safety_plane,
+        diff_verifier,
         executor,
     )
     .await
