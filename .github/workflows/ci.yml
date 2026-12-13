@@ -63,6 +63,9 @@ jobs:
       - name: Check golden vectors for drift
         run: uv run --offline --no-sync python scripts/generate_vectors.py --check
 
+      - name: Check federated vector index for drift
+        run: python3 scripts/generate_vector_index.py --check
+
       - name: Check pt-BR locale guard
         run: python3 scripts/check_pt_br_locale.py
 
@@ -167,8 +170,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup Python CI (3.12)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: ""
