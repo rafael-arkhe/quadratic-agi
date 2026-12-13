@@ -1,6 +1,6 @@
 pub mod sqlite;
 
-pub use sqlite::{LegacyImportReport, SqliteJournal};
+pub use sqlite::{LegacyImportReport, SqliteJournal, SqliteJournalReader};
 
 use arkhe_jules_core::ContentHash;
 use serde::{Deserialize, Serialize};

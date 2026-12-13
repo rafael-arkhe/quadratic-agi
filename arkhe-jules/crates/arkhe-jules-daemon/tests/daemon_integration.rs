@@ -7,15 +7,15 @@ use arkhe_jules_core::{
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
     promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
-    serve_safety_plane_connection, write_frame, CreatedSession, DaemonInitError, DaemonService,
-    ExecutedSession, PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    SocketCleanupGuard, UnixSocketSafetyPlane, CRASH_RECOVERY_QUARANTINE_REASON,
-    DEFAULT_SAFETY_PLANE_TIMEOUT,
+    serve_safety_plane_connection, write_frame, AsyncSafetyPlane, AsyncSqliteJournal,
+    CreatedSession, DaemonInitError, DaemonService, ExecutedSession, PeerAuthPolicy,
+    RemoteSessionStatus, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
+    UnixSafetyPlaneClient, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, verify_worker_record_offline, DispatchPermit, IndependentSafetyPlane,
-    SafetyRejectionReceipt, SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, verify_worker_record_offline, DispatchPermit, SafetyRejectionReceipt,
+    SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
 };
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
@@ -236,7 +236,7 @@ impl SessionExecutor for MockSessionExecutor {
 }
 
 #[allow(dead_code)]
-fn spawn_mock_safety_plane_server(
+fn spawn_safety_plane_server(
     socket_path: PathBuf,
     sidecar: Arc<SafetyPlaneSidecar>,
     force_veto: bool,
@@ -503,8 +503,8 @@ impl TestEnv {
         }
     }
 
-    fn default_safety_plane(&self) -> Arc<dyn IndependentSafetyPlane> {
-        Arc::new(UnixSocketSafetyPlane::new(
+    fn default_safety_plane(&self) -> Arc<dyn AsyncSafetyPlane> {
+        Arc::new(UnixSafetyPlaneClient::new(
             &self.safety_plane_socket_path,
             DEFAULT_SAFETY_PLANE_TIMEOUT,
         ))
@@ -513,10 +513,10 @@ impl TestEnv {
     async fn build_service_with_options(
         &self,
         executor: Arc<dyn SessionExecutor>,
-        safety_plane: Option<Arc<dyn IndependentSafetyPlane>>,
+        safety_plane: Option<Arc<dyn AsyncSafetyPlane>>,
         review_policy: ReviewPolicy,
     ) -> Result<Arc<DaemonService>, DaemonInitError> {
-        let journal = Arc::new(SqliteJournal::open(&self.journal_path).unwrap());
+        let journal = Arc::new(AsyncSqliteJournal::open(&self.journal_path).unwrap());
         let service = DaemonService::try_new(
             &self.manifest,
             &self.root_signing_key.verifying_key(),
@@ -1072,7 +1072,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
         true,
         Duration::ZERO,
     );
-    let veto_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+    let veto_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &veto_sock,
         DEFAULT_SAFETY_PLANE_TIMEOUT,
     ));
@@ -1117,7 +1117,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
         .safety_plane_socket_path
         .with_file_name(format!("missing-sp-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&missing_sock);
-    let disc_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+    let disc_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &missing_sock,
         Duration::from_millis(200),
     ));
@@ -1340,43 +1340,7 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
-        Ok(CreatedSession {
-            session_name: "sessions/mock-blocking-1".into(),
-            session_url: Some("https://jules.example/sessions/mock-blocking-1".into()),
-        })
-    }
-
-    async fn wait_for_completion(
-        &self,
-        session_name: &str,
-    ) -> Result<ExecutedSession, SessionExecutionError> {
-        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
-        let mut quote = SessionAttestationQuote {
-            session_name: session_name.into(),
-            provider: "tee-confidential-vm".into(),
-            quote_digest: ContentHash::hash(b"tee-quote-blocking"),
-            diff_digest: ContentHash::hash(diff.as_bytes()),
-            issued_at: Timestamp::from_secs(1_700_000_050),
-            signer_key_id: VERIFIER_ID.into(),
-            signature_hex: String::new(),
-        };
-        let payload = quote.signing_payload().unwrap();
-        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
-        let vm_attestation = quote.canonical_json().unwrap();
-        Ok(ExecutedSession {
-            session_name: session_name.into(),
-            plan: serde_json::json!({"plan": "apply fix"}),
-            diff,
-            diff_source: "mock".into(),
-            tests: vec![JulesTestResult {
-                command: "cargo test".into(),
-                stdout: "test result: ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
-            vm_attestation: Some(vm_attestation),
-            completed_at: Timestamp::from_secs(1_700_000_050),
-        })
+        Ok(mock_executed_session(session_name))
     }
 
     async fn poll_session(
@@ -1458,7 +1422,7 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
     assert_eq!(env.executor.dispatches(), 0);
     assert_eq!(service.journal_mode(), "wal");
     assert_eq!(service.startup_quarantined_count(), 2);
-    assert_eq!(service.pending_reconciliation_count().unwrap(), 3);
+    assert_eq!(service.pending_reconciliation_count().await.unwrap(), 3);
 
     // Inspect SQLite directly to verify states and crash-recovery reasons.
     let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
