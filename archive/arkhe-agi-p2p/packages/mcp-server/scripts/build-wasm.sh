@@ -4,7 +4,7 @@ set -euo pipefail
 EXPECTED_WASM_BINDGEN_VERSION="0.2.130"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="$(cd "${PKG_DIR}/../../.." && pwd)"
+REPO_ROOT="$(cd "${PKG_DIR}/../../../.." && pwd)"
 CRATE_DIR="${REPO_ROOT}/crates/arkhe-mmr"
 OUT_DIR="${1:-${PKG_DIR}/wasm}"
 
