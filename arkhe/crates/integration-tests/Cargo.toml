@@ -20,5 +20,6 @@ arkhe-mmr.workspace = true
 rand.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
+rcgen = "0.13"
 sha2.workspace = true
 tokio.workspace = true

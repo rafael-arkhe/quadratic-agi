@@ -181,29 +181,52 @@ export async function verifyMmrConsistencyTool(
     }
 
     const raw = parsed as Record<string, unknown>;
-    const proofSource =
-      raw.consistency_proof &&
-      typeof raw.consistency_proof === "object" &&
-      !Array.isArray(raw.consistency_proof)
-        ? (raw.consistency_proof as Record<string, unknown>)
-        : raw.mmr_consistency_proof &&
-            typeof raw.mmr_consistency_proof === "object" &&
-            !Array.isArray(raw.mmr_consistency_proof)
-          ? (raw.mmr_consistency_proof as Record<string, unknown>)
-          : raw;
+    let proofSource: Record<string, unknown>;
+    if (raw.consistency_proof !== undefined) {
+      if (
+        !raw.consistency_proof ||
+        typeof raw.consistency_proof !== "object" ||
+        Array.isArray(raw.consistency_proof)
+      ) {
+        return { valid: false };
+      }
+      proofSource = raw.consistency_proof as Record<string, unknown>;
+    } else if (raw.mmr_consistency_proof !== undefined) {
+      if (
+        !raw.mmr_consistency_proof ||
+        typeof raw.mmr_consistency_proof !== "object" ||
+        Array.isArray(raw.mmr_consistency_proof)
+      ) {
+        return { valid: false };
+      }
+      proofSource = raw.mmr_consistency_proof as Record<string, unknown>;
+    } else {
+      proofSource = raw;
+    }
 
-    const oldCheckpoint =
-      raw.old_checkpoint &&
-      typeof raw.old_checkpoint === "object" &&
-      !Array.isArray(raw.old_checkpoint)
-        ? (raw.old_checkpoint as Record<string, unknown>)
-        : null;
-    const newCheckpoint =
-      raw.new_checkpoint &&
-      typeof raw.new_checkpoint === "object" &&
-      !Array.isArray(raw.new_checkpoint)
-        ? (raw.new_checkpoint as Record<string, unknown>)
-        : null;
+    let oldCheckpoint: Record<string, unknown> | null = null;
+    if (raw.old_checkpoint !== undefined) {
+      if (
+        !raw.old_checkpoint ||
+        typeof raw.old_checkpoint !== "object" ||
+        Array.isArray(raw.old_checkpoint)
+      ) {
+        return { valid: false };
+      }
+      oldCheckpoint = raw.old_checkpoint as Record<string, unknown>;
+    }
+
+    let newCheckpoint: Record<string, unknown> | null = null;
+    if (raw.new_checkpoint !== undefined) {
+      if (
+        !raw.new_checkpoint ||
+        typeof raw.new_checkpoint !== "object" ||
+        Array.isArray(raw.new_checkpoint)
+      ) {
+        return { valid: false };
+      }
+      newCheckpoint = raw.new_checkpoint as Record<string, unknown>;
+    }
 
     // Exige perfil explícito AKG-MMR-v2 para rejeitar provas AKG-MMR-v1 ou sem versão.
     if (proofSource.profile !== PROFILE_ID) {
@@ -249,6 +272,9 @@ export async function verifyMmrConsistencyTool(
     const oldRootFromCheckpoint = oldCheckpoint
       ? normalizeDigest32Hex(oldCheckpoint.bagged_peak_hash)
       : null;
+    if (oldCheckpoint && !oldRootFromCheckpoint) {
+      return { valid: false };
+    }
     const oldRootFromProof =
       normalizeDigest32Hex(proofSource.old_root_hex) ??
       normalizeDigest32Hex(proofSource.old_root);
@@ -256,18 +282,32 @@ export async function verifyMmrConsistencyTool(
       normalizeDigest32Hex(raw.old_root_hex) ??
       normalizeDigest32Hex(raw.old_root);
 
+    if (
+      oldRootFromCheckpoint &&
+      oldRootFromProof &&
+      oldRootFromCheckpoint !== oldRootFromProof
+    ) {
+      return { valid: false };
+    }
+    if (
+      oldRootFromCheckpoint &&
+      oldRootFromBundle &&
+      oldRootFromCheckpoint !== oldRootFromBundle
+    ) {
+      return { valid: false };
+    }
     const oldRootHex =
       oldRootFromCheckpoint ?? oldRootFromBundle ?? oldRootFromProof;
     if (!oldRootHex) {
-      return { valid: false };
-    }
-    if (oldRootFromCheckpoint && oldRootFromProof && oldRootFromCheckpoint !== oldRootFromProof) {
       return { valid: false };
     }
 
     const newRootFromCheckpoint = newCheckpoint
       ? normalizeDigest32Hex(newCheckpoint.bagged_peak_hash)
       : null;
+    if (newCheckpoint && !newRootFromCheckpoint) {
+      return { valid: false };
+    }
     const newRootFromProof =
       normalizeDigest32Hex(proofSource.new_root_hex) ??
       normalizeDigest32Hex(proofSource.new_root);
@@ -275,12 +315,23 @@ export async function verifyMmrConsistencyTool(
       normalizeDigest32Hex(raw.new_root_hex) ??
       normalizeDigest32Hex(raw.new_root);
 
+    if (
+      newRootFromCheckpoint &&
+      newRootFromProof &&
+      newRootFromCheckpoint !== newRootFromProof
+    ) {
+      return { valid: false };
+    }
+    if (
+      newRootFromCheckpoint &&
+      newRootFromBundle &&
+      newRootFromCheckpoint !== newRootFromBundle
+    ) {
+      return { valid: false };
+    }
     const newRootHex =
       newRootFromCheckpoint ?? newRootFromBundle ?? newRootFromProof;
     if (!newRootHex) {
-      return { valid: false };
-    }
-    if (newRootFromCheckpoint && newRootFromProof && newRootFromCheckpoint !== newRootFromProof) {
       return { valid: false };
     }
 

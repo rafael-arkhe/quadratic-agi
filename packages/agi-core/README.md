@@ -1,18 +1,14 @@
-# AGI Core (Archived)
+# `agi-core` (Consolidado)
 
-> **Status: ARCHIVED / DEPRECATED — Research Code Only**
->
-> This package (`quadratic-agi/packages/agi-core/`) is archived historical research code and is **not** used in active production runtimes. No new features or production integrations are maintained here.
->
-> For the single active, tested, and production-integrated Python cognitive runtime, see:
-> **[`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime)**.
+Este pacote foi consolidado e migrado para o runtime cognitivo canônico em **`rafael-arkhe/arkhe-chain`**:
 
-## Historical Scope
+- **Novo local**: [`cognition/arkhe-runtime/arkhe_runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime/arkhe_runtime)
+- **Módulos migrados**:
+  - `agi_core.core.registry` → `arkhe_runtime.registry`
+  - `agi_core.orchestration.cost_model` → `arkhe_runtime.cost_model`
+  - `agi_core.eval.harness.*` → `arkhe_runtime.eval_harness.*`
+  - `agi_core.teleology.*` → `arkhe_runtime.teleology.*`
+  - `agi_core.metacognition.*` → `arkhe_runtime.metacognition.*`
+- **Testes migrados**: `cognition/arkhe-runtime/tests/` em `rafael-arkhe/arkhe-chain`, executados continuamente em `scripts/cognition_conformance.py` e no workflow de CI.
 
-This archived package explored prototype implementations of:
-- ASM (Autonomous State Management)
-- UCCT/MACI
-- Nested Free Energy
-- MTF (Minimal Teleological Framework)
-- FINAL Bench
-- CDM (Cognitive Dark Matter)
+A duplicata neste repositório foi removida para eliminar divergência arquitetural entre os runtimes cognitivos.

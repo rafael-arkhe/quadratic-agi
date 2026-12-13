@@ -50,7 +50,7 @@ class TestReprotestAllowlist:
         res = _run_allowlist("discover")
         assert res.returncode == 0, res.stderr
         discovered = res.stdout.splitlines()
-        assert discovered == ["agi-core", "q-agi", "quadratic-agi"]
+        assert discovered == ["q-agi", "quadratic-agi"]
         for pkg in discovered:
             debian_dir = REPO_ROOT / "packages" / pkg / "debian"
             assert (debian_dir / "control").is_file()
@@ -97,7 +97,7 @@ class TestReprotestAllowlist:
 
         repo_res = _run_allowlist("discover", "--require-packages")
         assert repo_res.returncode == 0, repo_res.stderr
-        assert repo_res.stdout.splitlines() == ["agi-core", "q-agi", "quadratic-agi"]
+        assert repo_res.stdout.splitlines() == ["q-agi", "quadratic-agi"]
 
     def test_validate_and_gate_active_entry(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
