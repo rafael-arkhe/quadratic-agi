@@ -403,6 +403,7 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
     assert res.allowed is True
     assert res.lease_id == "gate-nominal-gate-test-1"
     assert len(res.ledger_entry_hash) == 64
+    assert res.policy_digest == client.config.policy.digest()
     assert res.cognitive_decision.anchor == "NOMINAL_ACTIVE"
     assert res.cognitive_decision.action == "MAINTAIN_STEADY_STATE"
     assert res.cognitive_decision.fallback_used is False
