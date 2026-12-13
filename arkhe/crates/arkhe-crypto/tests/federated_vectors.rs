@@ -96,6 +96,11 @@ fn verify_mldsa65_manifest(path: &Path) {
 
         let ctx = hex::decode(&vec.fips204_context_hex)
             .unwrap_or_else(|e| panic!("fips204_context_hex inválido em {}: {e}", vec.id));
+        assert!(
+            !ctx.is_empty(),
+            "fips204_context_hex não pode ser vazio em {}",
+            vec.id
+        );
         let msg = hex::decode(&vec.message_hex)
             .unwrap_or_else(|e| panic!("message_hex inválido em {}: {e}", vec.id));
         let actual_b3 = blake3::hash(&msg).to_hex().to_string();
