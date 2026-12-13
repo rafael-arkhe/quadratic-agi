@@ -68,6 +68,10 @@ _OPTIONAL_SIGNATURE_FIELDS = (
     "signer_public_key",
     "public_key",
     "signature",
+    "ed25519_public_key",
+    "ed25519_signature",
+    "mldsa65_public_key",
+    "mldsa65_signature",
 )
 
 _ALL_ATTESTATION_FIELDS = (
@@ -378,11 +382,17 @@ def _load_attestation_file(path: str) -> Tuple[Optional[AssumptionAttestation], 
         return None, f"campos desconhecidos na atestação: {', '.join(extra)}"
 
     decoded_hex: Dict[str, Optional[bytes]] = {}
-    for key in _ATTESTATION_HEX_FIELDS:
-        decoded, err = _decode_optional_hex(data, key)
+    for base_key, hex_key in (
+        ("ed25519_public_key", "ed25519_public_key_hex"),
+        ("ed25519_signature", "ed25519_signature_hex"),
+        ("mldsa65_public_key", "mldsa65_public_key_hex"),
+        ("mldsa65_signature", "mldsa65_signature_hex"),
+    ):
+        selected_key = hex_key if data.get(hex_key) is not None else base_key
+        decoded, err = _decode_optional_hex(data, selected_key)
         if err:
             return None, err
-        decoded_hex[key] = decoded
+        decoded_hex[hex_key] = decoded
 
     sig_alg = data.get("signature_algorithm")
     if sig_alg is not None and not isinstance(sig_alg, str):

@@ -26,6 +26,7 @@ members = [
 [manifest.dependency-groups]
 dev = [
     { name = "blake3", specifier = ">=1.0.0" },
+    { name = "pytest", specifier = ">=8.0" },
     { name = "scipy", specifier = ">=1.15.3" },
 ]
 

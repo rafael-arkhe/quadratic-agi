@@ -218,3 +218,87 @@ fn cli_delegates_run_reconcile_and_promote_exclusively_over_unix_ipc() {
 
     let _ = std::fs::remove_file(&sock_path);
 }
+
+#[test]
+fn cli_binary_rejects_partial_approval_flags() {
+    let missing_sig = Command::new(bin_path())
+        .args([
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix",
+            "--approval-signer",
+            "approver-1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_sig.status.success());
+    let stderr = String::from_utf8_lossy(&missing_sig.stderr);
+    assert!(
+        stderr.contains("--approval-signer"),
+        "expected paired approval flag error, got: {stderr}"
+    );
+
+    let sig_hex = "ab".repeat(64);
+    let missing_signer = Command::new(bin_path())
+        .args([
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix",
+            "--approval-signature",
+            &sig_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_signer.status.success());
+    let stderr = String::from_utf8_lossy(&missing_signer.stderr);
+    assert!(
+        stderr.contains("--approval-signer"),
+        "expected paired approval flag error, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_binary_fails_closed_on_oversized_ipc_payload() {
+    let socket_path = unique_temp_path("oversized.sock");
+    let oversized_prompt = "x".repeat(MAX_IPC_FRAME_BYTES + 1);
+
+    let out = Command::new(bin_path())
+        .env_remove("JULES_API_KEY")
+        .args([
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            &oversized_prompt,
+            "--socket",
+            socket_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fora do limite permitido"),
+        "expected oversized IPC frame error, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_binary_mmr_subcommand_computes_root() {
+    let hash_hex = "11".repeat(32);
+    let out = Command::new(bin_path())
+        .args(["mmr", "--hashes", &hash_hex])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected mmr subcommand to succeed, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.trim().is_empty());
+}

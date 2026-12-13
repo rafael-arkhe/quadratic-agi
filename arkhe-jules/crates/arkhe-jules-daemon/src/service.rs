@@ -1001,9 +1001,9 @@ impl DaemonService {
             }
         }
 
-        // Phase 2b: Optional independent sandbox diff verification (fail closed when configured).
-        if let Some(ref verifier) = self.diff_verifier {
-            if let Err(err) = verifier
+        // Phase 2b: Independent sandbox diff verification (fail closed when missing or invalid).
+        let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
+            match verifier
                 .verify_diff(&VerificationRequest {
                     operation_id: op_id,
                     session_id: executed.session_name.clone(),
@@ -1013,17 +1013,27 @@ impl DaemonService {
                 })
                 .await
             {
-                let msg = format!("independent sandbox verifier failed: {err}");
-                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
-                return DaemonResponse::Error {
-                    code: "verification_failed".into(),
-                    message: msg,
-                };
+                Ok(bundle) => Some(bundle),
+                Err(err) => {
+                    let msg = format!("independent sandbox verifier failed: {err}");
+                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                    return DaemonResponse::Error {
+                        code: "verification_failed".into(),
+                        message: msg,
+                    };
+                }
             }
-        }
+        } else {
+            None
+        };
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let mut review_decision = router.decide(&record, &executed.tests, &executed.diff);
+        let mut review_decision = router.decide(
+            &record,
+            verification_bundle.as_ref(),
+            &self.keys,
+            &executed.diff,
+        );
         if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
             tracing::warn!(
                 operation_id = %op_id,
@@ -1345,8 +1355,8 @@ impl DaemonService {
                         }
                     }
 
-                    if let Some(ref verifier) = self.diff_verifier {
-                        if let Err(err) = verifier
+                    let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
+                        match verifier
                             .verify_diff(&VerificationRequest {
                                 operation_id: op_id,
                                 session_id: executed.session_name.clone(),
@@ -1356,20 +1366,29 @@ impl DaemonService {
                             })
                             .await
                         {
-                            let reason = format!("independent sandbox verifier failed: {err}");
-                            let _ = self.journal.reconcile_to_failed(op_id, &reason);
-                            outcomes.push(ReconcileOutcome::Failed {
-                                operation_id: op_hex,
-                                session_name,
-                                reason,
-                            });
-                            continue;
+                            Ok(bundle) => Some(bundle),
+                            Err(err) => {
+                                let reason = format!("independent sandbox verifier failed: {err}");
+                                let _ = self.journal.reconcile_to_failed(op_id, &reason);
+                                outcomes.push(ReconcileOutcome::Failed {
+                                    operation_id: op_hex,
+                                    session_name,
+                                    reason,
+                                });
+                                continue;
+                            }
                         }
-                    }
+                    } else {
+                        None
+                    };
 
                     let router = ReviewRouter::new(self.review_policy.clone());
-                    let mut review_decision =
-                        router.decide(&record, &executed.tests, &executed.diff);
+                    let mut review_decision = router.decide(
+                        &record,
+                        verification_bundle.as_ref(),
+                        &self.keys,
+                        &executed.diff,
+                    );
                     if verified_attestation.is_none()
                         && review_decision == ReviewDecision::AutoAccept
                     {
