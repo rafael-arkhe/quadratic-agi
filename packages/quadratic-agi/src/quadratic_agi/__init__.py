@@ -6,16 +6,49 @@ from .policy import (
     StaticKeyProvider,
     VerificationPolicy,
 )
+from .relayer import (
+    APPROVED,
+    PROOF_SCHEME_BN254_GROTH16_TEE_V1,
+    REJECTED_DEPRECATED_PROOF_SCHEME,
+    REJECTED_INVALID_TEE_ATTESTATION,
+    REJECTED_INVALID_ZK_PROOF,
+    REJECTED_MISSING_TEE_ATTESTATION,
+    Bn254Groth16Proof,
+    DualFactorBundle,
+    DualFactorRelayer,
+    ProofSchemeStatus,
+    RelayerPolicy,
+    SubmissionReceipt,
+    WavsSgxSignature,
+    WavsSgxTeeAttestation,
+    derive_tee_report_data,
+    load_validity_slash_circuit_profile,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
-    "__version__",
+    "APPROVED",
+    "PROOF_SCHEME_BN254_GROTH16_TEE_V1",
+    "REJECTED_DEPRECATED_PROOF_SCHEME",
+    "REJECTED_INVALID_TEE_ATTESTATION",
+    "REJECTED_INVALID_ZK_PROOF",
+    "REJECTED_MISSING_TEE_ATTESTATION",
+    "Bn254Groth16Proof",
+    "DualFactorBundle",
+    "DualFactorRelayer",
     "EnvKeyProvider",
     "EphemeralLabKeyProvider",
     "KeyProvider",
     "KeyProviderError",
+    "ProofSchemeStatus",
+    "RelayerPolicy",
     "StaticKeyProvider",
+    "SubmissionReceipt",
     "VerificationPolicy",
+    "WavsSgxSignature",
+    "WavsSgxTeeAttestation",
+    "__version__",
+    "derive_tee_report_data",
+    "load_validity_slash_circuit_profile",
 ]
-
