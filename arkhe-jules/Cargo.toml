@@ -17,6 +17,8 @@ members = [
 
 [workspace.dependencies]
 arkhe-mmr = { path = "../crates/arkhe-mmr" }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
+arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 arkhe-jules-core = { path = "crates/arkhe-jules-core" }
 arkhe-jules-client = { path = "crates/arkhe-jules-client" }
 arkhe-jules-worker = { path = "crates/arkhe-jules-worker" }

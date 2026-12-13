@@ -1,6 +1,7 @@
 use arkhe_jules_core::{ContentHash, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{
     targets_safety_plane_override, ContainmentGate, ContainmentRejection, IndependentSafetyPlane,
+    SafetyClearance,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -23,6 +24,8 @@ pub struct SafetyPlaneResponse {
     pub allowed: bool,
     pub rejection_code: Option<String>,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub clearance: Option<SafetyClearance>,
 }
 
 /// Fail-closed Unix-socket IPC client for an out-of-process `IndependentSafetyPlane`.
@@ -82,7 +85,11 @@ fn read_sync_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, String> {
 }
 
 impl IndependentSafetyPlane for UnixSocketSafetyPlane {
-    fn verify_safety_plane(&self, intent: &WorkIntent) -> Result<(), ContainmentRejection> {
+    fn verify_safety_plane(
+        &self,
+        intent: &WorkIntent,
+        _policy_digest: &ContentHash,
+    ) -> Result<SafetyClearance, ContainmentRejection> {
         if targets_safety_plane_override(intent) {
             return Err(ContainmentRejection::RejectedAuthorityViolation);
         }
@@ -120,7 +127,8 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
         })?;
 
         if resp.allowed {
-            Ok(())
+            resp.clearance
+                .ok_or(ContainmentRejection::MissingSafetyClearance)
         } else if resp.rejection_code.as_deref()
             == Some(ContainmentGate::REJECTED_AUTHORITY_VIOLATION)
         {

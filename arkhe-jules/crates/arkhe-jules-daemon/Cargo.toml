@@ -34,11 +34,9 @@ thiserror = { workspace = true }
 arkhe-telemetry = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
 tracing-subscriber = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
-opentelemetry-otlp = { workspace = true }
-
-[dev-dependencies]
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }

@@ -110,6 +110,19 @@ pub fn is_framed_prompt(prompt: &str) -> bool {
     prompt.starts_with(PROMPT_ENVELOPE_HEADER) && prompt.ends_with(PROMPT_ENVELOPE_FOOTER)
 }
 
+/// Extracts the inner untrusted user task from a canonical framed prompt envelope, if present.
+pub fn extract_user_task(prompt: &str) -> Option<String> {
+    prompt
+        .strip_prefix(PROMPT_ENVELOPE_HEADER)?
+        .strip_suffix(PROMPT_ENVELOPE_FOOTER)
+        .map(str::to_string)
+}
+
+/// Frames an untrusted user prompt into the canonical delimited task envelope.
+pub fn frame_user_prompt(_repo: &str, _branch: &str, user_prompt: &str) -> String {
+    wrap_untrusted_prompt(user_prompt).framed_prompt
+}
+
 /// Wraps an untrusted user prompt in a deterministic structured task envelope.
 pub fn wrap_untrusted_prompt(user_prompt: &str) -> FramedPromptEnvelope {
     let framed_prompt = format!("{PROMPT_ENVELOPE_HEADER}{user_prompt}{PROMPT_ENVELOPE_FOOTER}");

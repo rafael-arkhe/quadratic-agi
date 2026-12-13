@@ -101,6 +101,42 @@ impl JournalStore for StaticJournalStore {
     fn lookup(&self, _operation_id: &ContentHash) -> JournalLookup {
         self.0.clone()
     }
+
+    fn acquire_dispatch_lease(
+        &self,
+        _operation_id: &ContentHash,
+        _parameters_digest: &ContentHash,
+        _lease_id: &str,
+    ) -> Result<(), ContainmentRejection> {
+        match &self.0 {
+            JournalLookup::Admitted {
+                status: JournalStatus::New,
+                ..
+            } => Ok(()),
+            JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
+            JournalLookup::Conflict => Err(ContainmentRejection::JournalConflict),
+            JournalLookup::Error(msg) => Err(ContainmentRejection::JournalError(msg.clone())),
+            JournalLookup::Admitted { .. } => Err(ContainmentRejection::LeaseMismatch),
+        }
+    }
+
+    fn verify_dispatch_lease(
+        &self,
+        _operation_id: &ContentHash,
+        _parameters_digest: &ContentHash,
+        _lease_id: &str,
+    ) -> Result<(), ContainmentRejection> {
+        match &self.0 {
+            JournalLookup::Admitted {
+                status: JournalStatus::Pending,
+                ..
+            } => Ok(()),
+            JournalLookup::Missing => Err(ContainmentRejection::JournalOperationMissing),
+            JournalLookup::Conflict => Err(ContainmentRejection::JournalConflict),
+            JournalLookup::Error(msg) => Err(ContainmentRejection::JournalError(msg.clone())),
+            JournalLookup::Admitted { .. } => Err(ContainmentRejection::LeaseMismatch),
+        }
+    }
 }
 
 struct Fixture {
@@ -1324,8 +1360,14 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
 struct AllowingSafetyPlane;
 
 impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
-    fn verify_safety_plane(&self, _intent: &WorkIntent) -> Result<(), ContainmentRejection> {
-        Ok(())
+    fn verify_safety_plane(
+        &self,
+        _intent: &WorkIntent,
+        _policy_digest: &ContentHash,
+    ) -> Result<SafetyClearance, ContainmentRejection> {
+        Err(ContainmentRejection::SafetyPlaneUnavailable(
+            "unexpected call to AllowingSafetyPlane in override-filter test".into(),
+        ))
     }
 }
 

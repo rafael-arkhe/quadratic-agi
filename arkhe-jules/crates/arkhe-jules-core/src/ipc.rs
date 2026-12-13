@@ -23,8 +23,46 @@ pub struct RunSessionRequest {
     pub repo: String,
     pub branch: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     #[serde(default)]
     pub approvals: Vec<ApprovalSubmission>,
+}
+
+/// Request to promote an `AwaitingReview` operation to `Completed` using a verified
+/// `SignerRole::Approver` Ed25519 signature resolved from the pinned `TrustRootManifest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteRequest {
+    pub operation_id: ContentHash,
+    pub approval: ApprovalSubmission,
+}
+
+/// Outcome of reconciling a single `InFlight` or `ManualReconciliationRequired` journal entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReconcileOutcome {
+    AwaitingReview {
+        operation_id: String,
+        session_name: String,
+    },
+    Completed {
+        operation_id: String,
+        session_name: String,
+    },
+    Failed {
+        operation_id: String,
+        session_name: String,
+        reason: String,
+    },
+    StillRunning {
+        operation_id: String,
+        session_name: String,
+        state: String,
+    },
+    RequiresOperatorResolution {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 /// Top-level IPC request envelope.
@@ -32,6 +70,10 @@ pub struct RunSessionRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
     RunSession(RunSessionRequest),
+    /// Reconciles `InFlight` and `ManualReconciliationRequired` operations with persisted `session_name`.
+    Reconcile,
+    /// Promotes an `AwaitingReview` operation to `Completed` after verifying an approver signature.
+    Promote(PromoteRequest),
     /// Consulta estruturada de prontidão e liveness do daemon.
     Health,
 }
@@ -65,6 +107,7 @@ pub struct RunSessionResult {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok(Box<RunSessionResult>),
+    Reconciled { outcomes: Vec<ReconcileOutcome> },
     Health(HealthStatus),
     Error { code: String, message: String },
 }

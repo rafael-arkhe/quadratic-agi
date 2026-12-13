@@ -136,10 +136,31 @@ impl DaemonJournal {
         }
     }
 
+    pub fn get_response(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        match self {
+            Self::Sqlite(j) => j.get_response(operation_id),
+            Self::File(j) => j.get_response(operation_id),
+        }
+    }
+
     pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
         match self {
             Self::Sqlite(j) => j.list_reconcilable(),
             Self::File(j) => j.list_reconcilable(),
+        }
+    }
+
+    pub fn mark_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.mark_awaiting_review(operation_id, response),
+            Self::File(j) => j.mark_awaiting_review(operation_id, response),
         }
     }
 
@@ -151,6 +172,50 @@ impl DaemonJournal {
         match self {
             Self::Sqlite(j) => j.mark_completed(operation_id, response),
             Self::File(j) => j.mark_completed(operation_id, response),
+        }
+    }
+
+    pub fn promote_to_completed(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.promote_to_completed(operation_id, response),
+            Self::File(j) => j.promote_to_completed(operation_id, response),
+        }
+    }
+
+    pub fn reconcile_to_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.reconcile_to_awaiting_review(operation_id, response),
+            Self::File(j) => j.reconcile_to_awaiting_review(operation_id, response),
+        }
+    }
+
+    pub fn reconcile_to_completed(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.reconcile_to_completed(operation_id, response),
+            Self::File(j) => j.reconcile_to_completed(operation_id, response),
+        }
+    }
+
+    pub fn reconcile_to_failed(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        match self {
+            Self::Sqlite(j) => j.reconcile_to_failed(operation_id, reason),
+            Self::File(j) => j.reconcile_to_failed(operation_id, reason),
         }
     }
 
@@ -179,7 +244,7 @@ impl DaemonJournal {
     ) -> Result<(), JournalError> {
         match self {
             Self::Sqlite(j) => j.set_request_payload(operation_id, payload),
-            Self::File(_) => Ok(()),
+            Self::File(j) => j.set_request_payload(operation_id, payload),
         }
     }
 

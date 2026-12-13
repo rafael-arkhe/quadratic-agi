@@ -13,12 +13,13 @@ pub use ipc::{
 };
 pub use journal::{DaemonJournal, JournalBackend};
 pub use kms::HttpKmsSigner;
-pub use policy::{approval_evidence_hash, JulesPolicy};
+pub use policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
 pub use safety_plane::{
     serve_safety_plane_connection, SafetyPlaneRequest, SafetyPlaneResponse, UnixSocketSafetyPlane,
     DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 pub use service::{
-    DaemonInitError, DaemonService, ExecutedSession, JulesSessionExecutor, SessionExecutionError,
-    SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON,
+    derive_request_identity, CreatedSession, DaemonInitError, DaemonService, ExecutedSession,
+    JulesSessionExecutor, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
+    CRASH_RECOVERY_QUARANTINE_REASON,
 };
