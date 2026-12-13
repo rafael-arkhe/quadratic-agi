@@ -20,14 +20,19 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         (target / "locales").mkdir(parents=True)
         (target / "docs").mkdir(parents=True)
         (target / "arkhe").mkdir(parents=True)
-        (target / "arkhe-agi-p2p").mkdir(parents=True)
+        (target / "arkhe-jules").mkdir(parents=True)
 
         shutil.copy2(ROOT / "architecture-registry.toml", target / "architecture-registry.toml")
         shutil.copy2(ROOT / "locales/pt-BR.json", target / "locales/pt-BR.json")
         shutil.copy2(ROOT / "locales/en-US.json", target / "locales/en-US.json")
         shutil.copy2(ROOT / "docs/ARCHITECTURE.md", target / "docs/ARCHITECTURE.md")
         shutil.copy2(ROOT / "arkhe/Cargo.toml", target / "arkhe/Cargo.toml")
-        shutil.copy2(ROOT / "arkhe-agi-p2p/Cargo.toml", target / "arkhe-agi-p2p/Cargo.toml")
+        (target / "arkhe-jules/Cargo.toml").write_text(
+            '[workspace]\nmembers = []\n\n[workspace.dependencies]\n'
+            'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
+            'rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }\n',
+            encoding="utf-8",
+        )
 
     def test_repository_passes_constitutional_manifest_guard(self) -> None:
         errors = check_architecture_registry.validate_repository(
@@ -42,7 +47,7 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             cargo_path = tmp_root / "arkhe/Cargo.toml"
             cargo_path.write_text(
                 cargo_path.read_text(encoding="utf-8").replace(
-                    "5ff0c474e7779d080bedf7e093ce04654840a993",
+                    "ec690651ded16889fccaf695d208d029caf635e6",
                     "df9ca646c9c6cdf0c76fc503962cade19ad17711",
                 ),
                 encoding="utf-8",
@@ -51,6 +56,102 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
                 tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
             )
             self.assertTrue(any("pino obsoleto ou divergente de arkhe-core" in e for e in errors))
+
+    def test_guard_rejects_missing_local_path_dependency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8") + '\nlocal-missing = { path = "../crates/inexistente" }\n',
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
+            )
+            self.assertTrue(any("aponta para caminho inexistente" in e for e in errors))
+
+    def test_guard_rejects_local_path_for_external_domain_crate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            fake_mmr = tmp_root / "crates/arkhe-mmr"
+            fake_mmr.mkdir(parents=True)
+            (fake_mmr / "Cargo.toml").write_text('[package]\nname = "arkhe-mmr"\nversion = "0.2.0"\n', encoding="utf-8")
+
+            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8").replace(
+                    'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }',
+                    'arkhe-mmr = { path = "../crates/arkhe-mmr" }',
+                ),
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
+            )
+            self.assertTrue(any("dependência path local proibida para 'arkhe-mmr'" in e for e in errors))
+
+    def test_guard_rejects_divergent_arkhe_mmr_rev_between_workspaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            jules_cargo = tmp_root / "arkhe-jules/Cargo.toml"
+            jules_cargo.write_text(
+                jules_cargo.read_text(encoding="utf-8").replace(
+                    "137a0be12491696a2005e636ef8ae7aee22590bd",
+                    "04dacb30b9c805eff2fb01d84e96df1aac0ff392",
+                ),
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
+            )
+            self.assertTrue(any("pino obsoleto ou divergente de 'arkhe-mmr'" in e for e in errors))
+
+    def test_guard_rejects_wrong_repo_or_short_rev_for_arkhe_mmr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8").replace(
+                    'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }',
+                    'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "137a0be" }',
+                ),
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
+            )
+            self.assertTrue(any("deve apontar via git para rafael-arkhe/arkhe" in e for e in errors))
+            self.assertTrue(any("deve fixar 'rev' Git completo de 40 hex" in e for e in errors))
+
+    def test_guard_supports_optional_allowed_revs_for_domain_crates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            extra_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
+            registry_path = tmp_root / "architecture-registry.toml"
+            registry_path.write_text(
+                registry_path.read_text(encoding="utf-8").replace(
+                    'allowed_revs = ["137a0be12491696a2005e636ef8ae7aee22590bd"]',
+                    f'allowed_revs = ["137a0be12491696a2005e636ef8ae7aee22590bd", "{extra_rev}"]',
+                ),
+                encoding="utf-8",
+            )
+            jules_cargo = tmp_root / "arkhe-jules/Cargo.toml"
+            jules_cargo.write_text(
+                jules_cargo.read_text(encoding="utf-8").replace(
+                    "137a0be12491696a2005e636ef8ae7aee22590bd",
+                    extra_rev,
+                ),
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", registry_path
+            )
+            self.assertEqual(errors, [])
 
     def test_guard_rejects_pt_br_locale_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

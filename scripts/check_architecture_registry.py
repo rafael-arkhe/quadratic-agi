@@ -53,6 +53,27 @@ def load_registry(registry_path: Path) -> dict:
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
                 raise ValueError(f"Crate reservado {crate_name!r} sem campo obrigatório {field!r}")
+    domain = data.get("domain_crates", {})
+    if not isinstance(domain, dict):
+        raise TypeError("Seção [domain_crates] inválida em architecture-registry.toml")
+    for crate_name, entry in domain.items():
+        if not isinstance(entry, dict):
+            raise TypeError(f"Crate de domínio {crate_name!r} inválido em architecture-registry.toml")
+        for field in ("owner_repo", "canonical_path", "min_rev"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(f"Crate de domínio {crate_name!r} sem campo obrigatório {field!r}")
+        if not GIT_REV_RE.match(entry["min_rev"]):
+            raise ValueError(
+                f"Crate de domínio {crate_name!r} com min_rev inválido (esperado 40 hex): {entry['min_rev']!r}"
+            )
+        allowed = entry.get("allowed_revs")
+        if allowed is not None and (
+            not isinstance(allowed, list)
+            or not all(isinstance(rev, str) and GIT_REV_RE.match(rev) for rev in allowed)
+        ):
+            raise ValueError(
+                f"Crate de domínio {crate_name!r} com allowed_revs inválido (esperada lista de SHAs de 40 hex)"
+            )
     return data
 
 
@@ -254,6 +275,131 @@ def validate_constitutional_manifest(
     return errors
 
 
+def _extract_github_repo(git_url: str) -> str | None:
+    """Extrai `owner/repo` de uma URL Git do GitHub."""
+    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?/?$", git_url.strip())
+    return match.group(1) if match else None
+
+
+def _iter_dependency_tables(manifest: dict) -> list[dict]:
+    """Retorna todas as tabelas de dependências de um Cargo.toml."""
+    tables: list[dict] = []
+    workspace = manifest.get("workspace")
+    if isinstance(workspace, dict) and isinstance(workspace.get("dependencies"), dict):
+        tables.append(workspace["dependencies"])
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        tbl = manifest.get(key)
+        if isinstance(tbl, dict):
+            tables.append(tbl)
+    targets = manifest.get("target")
+    if isinstance(targets, dict):
+        for target_cfg in targets.values():
+            if not isinstance(target_cfg, dict):
+                continue
+            for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                tbl = target_cfg.get(key)
+                if isinstance(tbl, dict):
+                    tables.append(tbl)
+    return tables
+
+
+def validate_cargo_dependencies(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+) -> list[str]:
+    """Valida caminhos `path` locais e pinos git de `[reserved_crates]` e `[domain_crates]`."""
+    errors: list[str] = []
+    reserved: dict[str, dict] = registry.get("reserved_crates", {})
+    domain: dict[str, dict] = registry.get("domain_crates", {})
+    governed: dict[str, dict] = {**reserved, **domain}
+
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        if "Cargo.toml" not in filenames:
+            continue
+        manifest_path = Path(dirpath) / "Cargo.toml"
+        rel_path = manifest_path.relative_to(repo_root).as_posix()
+        try:
+            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+
+        for deps in _iter_dependency_tables(manifest):
+            for dep_key, dep_spec in deps.items():
+                crate_name = (
+                    dep_spec["package"]
+                    if isinstance(dep_spec, dict) and isinstance(dep_spec.get("package"), str)
+                    else dep_key
+                )
+
+                if isinstance(dep_spec, dict) and "path" in dep_spec:
+                    raw_path = dep_spec.get("path")
+                    if not isinstance(raw_path, str) or not raw_path.strip():
+                        errors.append(f"{rel_path}: dependência local {crate_name!r} com campo 'path' inválido")
+                    else:
+                        target_dir = (manifest_path.parent / raw_path).resolve()
+                        if not target_dir.is_dir() or not (target_dir / "Cargo.toml").is_file():
+                            errors.append(
+                                f"{rel_path}: dependência local {crate_name!r} aponta para caminho inexistente "
+                                f"{raw_path!r} (esperado diretório com Cargo.toml)"
+                            )
+
+                    if crate_name in governed and governed[crate_name]["owner_repo"] != repo_name:
+                        owner_repo = governed[crate_name]["owner_repo"]
+                        errors.append(
+                            f"{rel_path}: dependência path local proibida para {crate_name!r}; "
+                            f"crate pertence a {owner_repo} (use dependência git fixada com 'rev' de 40 hex)"
+                        )
+                        continue
+
+                if crate_name not in domain:
+                    continue
+
+                domain_spec = domain[crate_name]
+                owner_repo = domain_spec["owner_repo"]
+                if owner_repo == repo_name:
+                    continue
+
+                if isinstance(dep_spec, dict) and dep_spec.get("workspace") is True:
+                    continue
+
+                if not isinstance(dep_spec, dict) or not isinstance(dep_spec.get("git"), str):
+                    errors.append(
+                        f"{rel_path}: dependência {crate_name!r} deve usar 'git' apontando para {owner_repo} "
+                        f"com 'rev' completo de 40 hex (obtido: {dep_spec!r})"
+                    )
+                    continue
+
+                git_url = dep_spec["git"]
+                extracted_repo = _extract_github_repo(git_url)
+                if extracted_repo != owner_repo:
+                    errors.append(
+                        f"{rel_path}: dependência {crate_name!r} deve apontar via git para {owner_repo} "
+                        f"(obtido: {git_url!r})"
+                    )
+
+                min_rev = domain_spec["min_rev"]
+                allowed_revs = {min_rev}
+                extra_allowed = domain_spec.get("allowed_revs")
+                if isinstance(extra_allowed, list):
+                    allowed_revs.update(str(r) for r in extra_allowed)
+
+                rev = dep_spec.get("rev")
+                if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                    errors.append(
+                        f"{rel_path}: dependência {crate_name!r} deve fixar 'rev' Git completo de 40 hex "
+                        f"(obtido: {rev!r})"
+                    )
+                elif rev not in allowed_revs:
+                    errors.append(
+                        f"{rel_path}: pino obsoleto ou divergente de {crate_name!r} (rev={rev}); "
+                        f"esperado mínimo/canônico {min_rev}"
+                    )
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -293,6 +439,7 @@ def validate_repository(
             )
 
     errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override))
+    errors.extend(validate_cargo_dependencies(repo_root, repo_name, registry))
 
     return errors
 
