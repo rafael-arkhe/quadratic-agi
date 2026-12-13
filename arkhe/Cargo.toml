@@ -18,7 +18,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-arkhe-mmr = { path = "../crates/arkhe-mmr" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
 arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
 arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
