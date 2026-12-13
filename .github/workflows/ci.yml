@@ -111,6 +111,12 @@ jobs:
         if: ${{ matrix.run_golden_vectors }}
         run: cargo test -p integration-tests --test golden_vectors
 
+      - name: Run behavioral adversarial suite
+        if: ${{ matrix.workspace == 'arkhe' }}
+        run: |
+          cargo test --locked -p arkhe-verify --test behavioral_adversarial
+          cargo test --locked -p integration-tests --test behavioral_adversarial
+
       - name: Run tests
         run: cargo test --locked --workspace
 

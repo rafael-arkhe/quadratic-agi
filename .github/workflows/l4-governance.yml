@@ -3,6 +3,10 @@ name: L4 Governance Tests
 on:
   push:
     paths:
+      - "arkhe/crates/arkhe-verify/**"
+      - "arkhe/crates/integration-tests/**"
+      - "arkhe/Cargo.toml"
+      - "arkhe/Cargo.lock"
       - "arkhe-agi-p2p/crates/common/**"
       - "arkhe-agi-p2p/crates/l4-governance/**"
       - "arkhe-agi-p2p/arkhe-test/**"
@@ -12,6 +16,10 @@ on:
       - ".github/workflows/l4-governance.yml"
   pull_request:
     paths:
+      - "arkhe/crates/arkhe-verify/**"
+      - "arkhe/crates/integration-tests/**"
+      - "arkhe/Cargo.toml"
+      - "arkhe/Cargo.lock"
       - "arkhe-agi-p2p/crates/common/**"
       - "arkhe-agi-p2p/crates/l4-governance/**"
       - "arkhe-agi-p2p/arkhe-test/**"
@@ -28,6 +36,33 @@ permissions:
   contents: read
 
 jobs:
+  test-l4-behavioral-adversarial:
+    name: Test L4 Governance & Containment Behavioral Probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: arkhe
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: arkhe
+
+      - name: Run L4 governance and containment behavioral adversarial tests
+        run: |
+          cargo test --locked -p arkhe-verify --test behavioral_adversarial
+          cargo test --locked -p integration-tests --test behavioral_adversarial
+
   test-l4:
     name: Test L4 Governance Crates
     runs-on: ubuntu-latest
