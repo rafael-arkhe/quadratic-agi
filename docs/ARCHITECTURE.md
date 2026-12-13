@@ -121,6 +121,12 @@ Congelamento público formal de especificações e metodologia:
 - Disciplina T0 com hashing canônico `sha256-hex-lowercase`.
 - Rastreamento explícito de `non-claims` e separação rigorosa entre formulação matemática e execuções pendentes.
 
+### 3.5. Supervisão de Liveness Juno (`x/clock` v2) e Exclusão de `cw-hooks` (ADR-020)
+A supervisão contínua de *liveness* entre a camada CosmWasm (Juno) e os portões de segurança da AGIEVM segue a decisão arquitetural canônica registrada em [`rafael-arkhe/arkhe-chain:docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md`](https://github.com/rafael-arkhe/arkhe-chain/blob/main/docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md):
+- **Supervisor `x/clock` v2 (`arkhe-chain:contracts/cosmwasm/xclock-heartbeat-supervisor`)**: contrato CosmWasm isolado que processa `SudoMsg::ClockEndBlock { hash }` em escrita `O(1)` (estritamente `< 100.000` gas, meta `<= 40.000` gas) e implementa `SudoMsg::Unjail {}` verificado por gate automatizado pré-registro antes de `junod tx clock register-contract`.
+- **Propagação de Heartbeat TTL para a AGIEVM**: o relayer off-chain propaga batimentos monotônicos para `SafetyPlane.sol` e `AegisSafetyPlane.sol` (`recordHeartbeat`); quando `heartbeatEnforced == true` e o TTL expira, o portão falha fechado com `ReasonCodes.REJECTED_INDETERMINATE`, preservando `ActionGate.sol` e sua ABI inalterados.
+- **Exclusão de Curto Prazo de `cw-hooks` (Juno Prop 380)**: integrações com `cw-hooks` são formalmente excluídas e bloqueadas em CI (`[excluded_integrations.juno-cw-hooks]` em `architecture-registry.toml`) devido aos limites impostos pela **Juno Governance Proposal 380 (`gas=1, failure=1, max=1`)**, que inviabilizam execução de produção.
+
 ---
 
 ## 4. Invariantes do Sistema (Fail-Closed Guarantees)
