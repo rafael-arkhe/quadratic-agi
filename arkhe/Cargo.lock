@@ -205,6 +205,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mmr"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=316087891ee2bb279c8d68a863d3ffda03a1d6f5#316087891ee2bb279c8d68a863d3ffda03a1d6f5"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+]
+
+[[package]]
 name = "arkhe-observability"
 version = "0.1.0"
 dependencies = [
