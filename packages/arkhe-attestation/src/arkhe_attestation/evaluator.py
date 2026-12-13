@@ -228,10 +228,14 @@ def evaluate(
     if hybrid_mode:
         ed_keys_bytes, ed_err = _validate_trusted_keys(trusted_ed25519_keys)
         if ed_keys_bytes is None:
-            return GateDecision(False, f"chaves confiáveis Ed25519: {ed_err}")
+            return GateDecision(
+                False, f"chaves confiáveis Ed25519 inválidas: {ed_err}"
+            )
         pq_keys_bytes, pq_err = _validate_trusted_keys(trusted_mldsa65_keys)
         if pq_keys_bytes is None:
-            return GateDecision(False, f"chaves confiáveis ML-DSA-65: {pq_err}")
+            return GateDecision(
+                False, f"chaves confiáveis ML-DSA-65 inválidas: {pq_err}"
+            )
 
         ed_pk = (
             ed25519_public_key

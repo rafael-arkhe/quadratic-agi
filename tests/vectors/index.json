@@ -1,14 +1,11 @@
 {
-  "schema_version": 1,
-  "index_id": "arkhe-federated-vectors-index-v1",
-  "version": "1.0.0",
+  "schema_version": 2,
+  "index_id": "arkhe-unified-vectors-index-v2",
+  "version": "2.0.0",
   "generator": "scripts/generate_vector_index.py",
+  "unified_entrypoint": "scripts/sync_vectors.py",
   "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
-  "legacy_golden_vectors": {
-    "path": "tests/golden_vectors.json",
-    "status": "preserved_unmodified",
-    "sha256": "03fd43f3cea5060f25a64b343c9ebdb711a86a9581cdc2b59235aeba2c26768f"
-  },
+  "deprecation_notice": "tests/golden_vectors.json está descontinuado e mantido apenas para período de transição de consumidores legados; utilize os manifestos de domínio registrados neste índice (schema_version=2).",
   "fips204_contexts": [
     {
       "id": "wormgraph-v1",
@@ -79,14 +76,54 @@
   ],
   "manifests": [
     {
+      "domain": "blake3",
+      "manifest_id": "blake3_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/blake3_v1.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 2,
+      "sha256": "ad59bd7cb92d568ad59d8a14000fe629ed6adb50ab80a07109b6f3a8d84d19c8"
+    },
+    {
+      "domain": "gguf_cbor",
+      "manifest_id": "gguf_cbor_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/gguf_cbor_v1.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 2,
+      "sha256": "dc671cf27b89e9fe29b50ff7440cde259b2eeafe90864304453019623551d866"
+    },
+    {
+      "domain": "wormgraph_mmr",
+      "manifest_id": "wormgraph_mmr_v2",
+      "version": "2.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/wormgraph_mmr_v2.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 17,
+      "sha256": "8044e9c376e4bd51756f5b35ce6c3113f97e6e10b3b74e3d4600af160449684a"
+    },
+    {
+      "domain": "c2pa_manifest",
+      "manifest_id": "c2pa_manifest_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/c2pa_manifest_v1.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 2,
+      "sha256": "bd1bb4e07c84d81363798a8866b33aadd3df8e201320eb0bf8b5c7c0e2cd84f6"
+    },
+    {
       "domain": "afir_mldsa65",
       "manifest_id": "afir_mldsa65_v1",
       "version": "2.0.0",
       "schema_version": 1,
       "path": "tests/vectors/afir_mldsa65_v1.json",
       "generator": "scripts/generate_afir_vectors.py",
-      "vector_count": 6,
-      "sha256": "89f337cf3d67e5e8b60ddb27238bf6b0442bf0bd50bff8f463e16cce09df7b33"
+      "vector_count": 8,
+      "sha256": "74efabea8cac1f8c714ef4d36d8ce8d1c0088cbdd99096f78f0e85e93a2ce1dc"
     },
     {
       "domain": "tee_collateral",
@@ -105,8 +142,8 @@
       "schema_version": 1,
       "path": "tests/vectors/rfc0002_conformance_v1.json",
       "generator": "scripts/generate_rfc0002_vectors.py",
-      "vector_count": 5,
-      "sha256": "973fbda90109c8cd775618ec6d052c76890f00a62f2a8a7cb26dcf76cb100988"
+      "vector_count": 13,
+      "sha256": "cbebdfe7df428d2b8889a2220814e169d78e3c81192c7b2deb977f7ce8f81e42"
     }
   ]
 }

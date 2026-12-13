@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Gerador do índice único de versões de vetores federados (`tests/vectors/index.json`).
+"""Gerador do índice único de versões de vetores unificados (`tests/vectors/index.json`).
 
 Consolida metadados, versões, contagens de vetores e digests SHA-256 de todos
-os manifestos normativos por domínio em `tests/vectors/`, preservando
-`tests/golden_vectors.json` intacto como referência legada/canônica.
+os manifestos normativos por domínio em `tests/vectors/` no esquema v2, sem
+dependência obrigatória de `legacy_golden_vectors`.
 
 Uso:
     python3 scripts/generate_vector_index.py --write
@@ -21,9 +21,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VECTORS_DIR = REPO_ROOT / "tests" / "vectors"
 INDEX_FILE = VECTORS_DIR / "index.json"
-LEGACY_GOLDEN_FILE = REPO_ROOT / "tests" / "golden_vectors.json"
 
 DOMAIN_MANIFESTS = [
+    ("blake3", "tests/vectors/blake3_v1.json"),
+    ("gguf_cbor", "tests/vectors/gguf_cbor_v1.json"),
+    ("wormgraph_mmr", "tests/vectors/wormgraph_mmr_v2.json"),
+    ("c2pa_manifest", "tests/vectors/c2pa_manifest_v1.json"),
     ("afir_mldsa65", "tests/vectors/afir_mldsa65_v1.json"),
     ("tee_collateral", "tests/vectors/tee_collateral_v1.json"),
     ("rfc0002_conformance", "tests/vectors/rfc0002_conformance_v1.json"),
@@ -40,7 +43,8 @@ def build_index() -> dict:
         full_path = REPO_ROOT / rel_path
         if not full_path.exists():
             raise FileNotFoundError(
-                f"Manifesto de domínio ausente: {rel_path}. Execute os geradores de domínio antes do índice."
+                f"Manifesto de domínio ausente: {rel_path}. "
+                "Execute `python3 scripts/sync_vectors.py --write` antes do índice."
             )
         data = json.loads(full_path.read_text(encoding="utf-8"))
         if data.get("domain") != expected_domain:
@@ -61,16 +65,17 @@ def build_index() -> dict:
         )
 
     return {
-        "schema_version": 1,
-        "index_id": "arkhe-federated-vectors-index-v1",
-        "version": "1.0.0",
+        "schema_version": 2,
+        "index_id": "arkhe-unified-vectors-index-v2",
+        "version": "2.0.0",
         "generator": "scripts/generate_vector_index.py",
+        "unified_entrypoint": "scripts/sync_vectors.py",
         "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
-        "legacy_golden_vectors": {
-            "path": "tests/golden_vectors.json",
-            "status": "preserved_unmodified",
-            "sha256": _sha256_file(LEGACY_GOLDEN_FILE),
-        },
+        "deprecation_notice": (
+            "tests/golden_vectors.json está descontinuado e mantido apenas para período de "
+            "transição de consumidores legados; utilize os manifestos de domínio registrados "
+            "neste índice (schema_version=2)."
+        ),
         "fips204_contexts": [
             {
                 "id": "wormgraph-v1",
