@@ -282,6 +282,7 @@ async fn end_to_end_daemon_ipc_kms_signing_and_offline_audit_verification() {
 
     let result = match resp {
         DaemonResponse::Ok(r) => r,
+        DaemonResponse::Health { .. } => panic!("expected Ok, got Health"),
         DaemonResponse::Error { code, message } => panic!("expected Ok, got [{code}] {message}"),
     };
 
@@ -467,4 +468,56 @@ async fn ipc_enforces_peer_uid_authentication_and_frame_size_limits() {
         DaemonResponse::Error { ref code, .. } if code == "ipc_frame_rejected"
     ));
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn ipc_health_request_and_cli_check_health_probe() {
+    let env = TestEnv::new("ipc-health");
+    let service = env.build_service().await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let server_handle = tokio::spawn(run_unix_server(listener, service.clone(), auth));
+
+    let resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    match resp {
+        DaemonResponse::Health {
+            ready,
+            trust_root_digest,
+        } => {
+            assert!(ready);
+            assert_eq!(trust_root_digest, service.trust_root_digest());
+        }
+        other => panic!("expected Health response, got {other:?}"),
+    }
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-jules-daemon");
+    let healthy_out = tokio::process::Command::new(bin)
+        .arg("--check-health")
+        .arg("--socket")
+        .arg(&env.socket_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        healthy_out.status.success(),
+        "expected exit 0 for healthy daemon, stderr={}",
+        String::from_utf8_lossy(&healthy_out.stderr)
+    );
+    let stdout_json: serde_json::Value = serde_json::from_slice(&healthy_out.stdout).unwrap();
+    assert_eq!(stdout_json["ready"], true);
+
+    server_handle.abort();
+
+    let missing_socket = env.socket_path.with_file_name("missing-health.sock");
+    let unhealthy_out = tokio::process::Command::new(bin)
+        .arg("--check-health")
+        .arg("--socket")
+        .arg(&missing_socket)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !unhealthy_out.status.success(),
+        "expected non-zero exit for unreachable daemon"
+    );
 }

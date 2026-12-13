@@ -31,6 +31,7 @@ pub struct RunSessionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    Health,
     RunSession(RunSessionRequest),
 }
 
@@ -50,6 +51,13 @@ pub struct RunSessionResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    Health {
+        ready: bool,
+        trust_root_digest: ContentHash,
+    },
     Ok(Box<RunSessionResult>),
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
 }

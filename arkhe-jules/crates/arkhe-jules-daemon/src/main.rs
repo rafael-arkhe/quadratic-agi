@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use arkhe_jules_core::{ContentHash, DEFAULT_DAEMON_SOCKET_PATH};
+use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
-    bind_restricted_unix_listener, run_unix_server, DaemonService, HttpKmsSigner,
-    JulesSessionExecutor, PeerAuthPolicy,
+    bind_restricted_unix_listener, check_daemon_health, run_unix_server, DaemonService,
+    HttpKmsSigner, JulesSessionExecutor, PeerAuthPolicy,
 };
 use arkhe_jules_journal::FileJournal;
 use arkhe_jules_kernel::TrustRootManifest;
@@ -42,6 +42,9 @@ struct DaemonCli {
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
+    /// Executa uma verificação local de saúde via IPC no socket Unix e encerra com código 0 (saudável) ou != 0.
+    #[arg(long, default_value_t = false)]
+    check_health: bool,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -80,6 +83,57 @@ async fn main() -> Result<()> {
         .socket
         .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
+
+    if cli.check_health {
+        match check_daemon_health(&socket).await {
+            Ok(DaemonResponse::Health {
+                ready: true,
+                trust_root_digest,
+            }) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": true,
+                        "service": "arkhe-jules-daemon",
+                        "trust_root_digest": trust_root_digest.to_string(),
+                    })
+                );
+                return Ok(());
+            }
+            Ok(DaemonResponse::Health { ready: false, .. }) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                    })
+                );
+                std::process::exit(1);
+            }
+            Ok(other) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": format!("unexpected_response:{other:?}"),
+                    })
+                );
+                std::process::exit(1);
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": err.to_string(),
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
+    }
     let journal_path = cli
         .journal_path
         .or_else(|| {

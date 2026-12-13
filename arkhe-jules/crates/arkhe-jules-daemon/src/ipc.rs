@@ -163,6 +163,10 @@ pub async fn serve_connection(
     };
 
     let response = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
+        Ok(DaemonRequest::Health) => DaemonResponse::Health {
+            ready: true,
+            trust_root_digest: service.trust_root_digest(),
+        },
         Ok(DaemonRequest::RunSession(req)) => service.handle_run_session(req).await,
         Err(err) => DaemonResponse::Error {
             code: "invalid_request".into(),
@@ -173,6 +177,17 @@ pub async fn serve_connection(
     let encoded_response = serde_json::to_vec(&response)?;
     write_frame(&mut stream, &encoded_response, max_frame_bytes).await?;
     Ok(())
+}
+
+/// Sends a local `health` IPC request over the Unix domain socket with a bounded timeout.
+pub async fn check_daemon_health(socket_path: &Path) -> Result<DaemonResponse, IpcError> {
+    let mut stream = tokio::time::timeout(IPC_IO_TIMEOUT, UnixStream::connect(socket_path))
+        .await
+        .map_err(|_| IpcError::Timeout)??;
+    let payload = serde_json::to_vec(&DaemonRequest::Health)?;
+    write_frame(&mut stream, &payload, MAX_IPC_FRAME_BYTES).await?;
+    let raw = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await?;
+    Ok(serde_json::from_slice(&raw)?)
 }
 
 /// Runs the Unix socket accept loop until the listener errors or task is cancelled.
