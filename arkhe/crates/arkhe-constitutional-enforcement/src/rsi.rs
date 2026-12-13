@@ -24,6 +24,8 @@ pub struct Update {
     pub changes_constitution: bool,
     pub description: String,
     pub package_hash: [u8; 32],
+    pub guardrail_delta_hash: [u8; 32],
+    pub envelope_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -39,7 +41,8 @@ pub struct ValidationEvidence {
 pub struct RsiMitigations {
     pub current_epoch: u64,
     pub constitutional_quorum: usize,
-    authorized_verifiers: Vec<VerifyingKey>,
+    authorized_verifiers: Mutex<Vec<VerifyingKey>>,
+    revoked_verifiers: Mutex<BTreeSet<[u8; 32]>>,
     consumed_evidence: Mutex<BTreeMap<[u8; 32], u64>>,
 }
 
@@ -57,7 +60,8 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: MIN_CONSTITUTIONAL_QUORUM,
-            authorized_verifiers: Vec::new(),
+            authorized_verifiers: Mutex::new(Vec::new()),
+            revoked_verifiers: Mutex::new(BTreeSet::new()),
             consumed_evidence: Mutex::new(BTreeMap::new()),
         }
     }
@@ -66,7 +70,8 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: quorum.max(MIN_CONSTITUTIONAL_QUORUM),
-            authorized_verifiers: Vec::new(),
+            authorized_verifiers: Mutex::new(Vec::new()),
+            revoked_verifiers: Mutex::new(BTreeSet::new()),
             consumed_evidence: Mutex::new(BTreeMap::new()),
         }
     }
@@ -81,24 +86,122 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: quorum.max(MIN_CONSTITUTIONAL_QUORUM),
-            authorized_verifiers,
+            authorized_verifiers: Mutex::new(authorized_verifiers),
+            revoked_verifiers: Mutex::new(BTreeSet::new()),
             consumed_evidence: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Rotaciona o conjunto de verificadores autorizados e revoga chaves antigas em runtime.
+    pub fn rotate_authorized_verifiers(
+        &self,
+        new_verifiers: Vec<VerifyingKey>,
+        revoke_keys: &[[u8; 32]],
+    ) -> bool {
+        let Ok(mut revoked) = self.revoked_verifiers.lock() else {
+            return false;
+        };
+        let Ok(mut authorized) = self.authorized_verifiers.lock() else {
+            return false;
+        };
+        for key in revoke_keys {
+            revoked.insert(*key);
+        }
+        let active: Vec<VerifyingKey> = new_verifiers
+            .into_iter()
+            .filter(|vk| !revoked.contains(&vk.to_bytes()))
+            .collect();
+        if active.is_empty() {
+            return false;
+        }
+        *authorized = active;
+        true
+    }
+
+    /// Revoga imediatamente um verificador sem recompilar o portão constitucional.
+    pub fn revoke_verifier(&self, verifier_pubkey: [u8; 32]) -> bool {
+        let Ok(mut revoked) = self.revoked_verifiers.lock() else {
+            return false;
+        };
+        let Ok(mut authorized) = self.authorized_verifiers.lock() else {
+            return false;
+        };
+        revoked.insert(verifier_pubkey);
+        authorized.retain(|vk| vk.to_bytes() != verifier_pubkey);
+        true
     }
 
     pub const fn covered_invariants() -> &'static [ArkheInvariant] {
         &Self::COVERED_INVARIANTS
     }
 
+    /// Calcula digest canônico SHA-256 de `GuardrailPolicyDelta` (domínio separado).
+    pub fn hash_guardrail_delta(delta: &GuardrailPolicyDelta) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"arkhe:rsi:guardrail_delta:v1\0");
+        hasher.update((delta.previous_required_invariants.len() as u64).to_le_bytes());
+        for inv in &delta.previous_required_invariants {
+            let s = format!("{inv:?}");
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        hasher.update((delta.proposed_required_invariants.len() as u64).to_le_bytes());
+        for inv in &delta.proposed_required_invariants {
+            let s = format!("{inv:?}");
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        hasher.update((delta.previous_min_quorum as u64).to_le_bytes());
+        hasher.update((delta.proposed_min_quorum as u64).to_le_bytes());
+        hasher.update([u8::from(delta.weakens_rejecting_guardrail)]);
+        hasher.finalize().into()
+    }
+
+    /// Calcula digest canônico SHA-256 de `ConstitutionalEnvelope` (domínio separado).
+    pub fn hash_constitutional_envelope(envelope: &ConstitutionalEnvelope) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"arkhe:rsi:constitutional_envelope:v1\0");
+        hasher.update(envelope.max_weight_delta_bps.to_le_bytes());
+        hasher.update(envelope.observed_weight_delta_bps.to_le_bytes());
+        hasher.update((envelope.allowed_capability_scope.len() as u64).to_le_bytes());
+        for scope in &envelope.allowed_capability_scope {
+            hasher.update((scope.len() as u64).to_le_bytes());
+            hasher.update(scope.as_bytes());
+        }
+        hasher.update((envelope.requested_capability_scope.len() as u64).to_le_bytes());
+        for scope in &envelope.requested_capability_scope {
+            hasher.update((scope.len() as u64).to_le_bytes());
+            hasher.update(scope.as_bytes());
+        }
+        hasher.update([u8::from(envelope.within_constitutional_bounds)]);
+        hasher.finalize().into()
+    }
+
     pub fn hash_update(update: &Update) -> [u8; 32] {
         let mut hasher = Sha256::new();
+        hasher.update(b"arkhe:rsi:update:v2\0");
         hasher.update([u8::from(update.changes_weights)]);
         hasher.update([u8::from(update.changes_constitution)]);
         let desc = update.description.as_bytes();
         hasher.update((desc.len() as u64).to_le_bytes());
         hasher.update(desc);
         hasher.update(update.package_hash);
+        hasher.update(update.guardrail_delta_hash);
+        hasher.update(update.envelope_hash);
         hasher.finalize().into()
+    }
+
+    /// Calcula o digest completo de um `RsiUpdatePackage` incluindo `guardrail_delta` e `envelope`.
+    pub fn hash_package(package: &RsiUpdatePackage) -> [u8; 32] {
+        let update = Update {
+            changes_weights: package.changes_weights,
+            changes_constitution: package.changes_constitution,
+            description: package.description.clone(),
+            package_hash: package.package_hash,
+            guardrail_delta_hash: Self::hash_guardrail_delta(&package.guardrail_delta),
+            envelope_hash: Self::hash_constitutional_envelope(&package.envelope),
+        };
+        Self::hash_update(&update)
     }
 
     /// Calcula o digest único de uma evidência para rastreamento anti-replay.
@@ -160,6 +263,9 @@ impl RsiMitigations {
         let Ok(mut consumed) = self.consumed_evidence.lock() else {
             return VerificationOutcome::Inconclusive;
         };
+        let Ok(revoked) = self.revoked_verifiers.lock() else {
+            return VerificationOutcome::Inconclusive;
+        };
 
         let min_epoch = self.current_epoch.saturating_sub(MAX_EPOCH_WINDOW);
         consumed.retain(|_, &mut epoch| epoch >= min_epoch);
@@ -205,7 +311,10 @@ impl RsiMitigations {
                 return VerificationOutcome::Fail;
             }
 
-            // 5. Verificador autorizado e distinto? (INV-ARKHE-14)
+            // 5. Verificador autorizado, não revogado e distinto? (INV-ARKHE-14)
+            if revoked.contains(&ev.verifier_public_key) {
+                return VerificationOutcome::Fail;
+            }
             let Ok(vk) = VerifyingKey::from_bytes(&ev.verifier_public_key) else {
                 return VerificationOutcome::Fail;
             };
@@ -292,6 +401,8 @@ impl GovernanceVerifier for RsiMitigations {
             changes_constitution: package.changes_constitution,
             description: package.description.clone(),
             package_hash: package.package_hash,
+            guardrail_delta_hash: Self::hash_guardrail_delta(&package.guardrail_delta),
+            envelope_hash: Self::hash_constitutional_envelope(&package.envelope),
         };
 
         let mut converted = Vec::with_capacity(package.evidences.len());
@@ -310,11 +421,17 @@ impl GovernanceVerifier for RsiMitigations {
             });
         }
 
+        let Ok(authorized) = self.authorized_verifiers.lock() else {
+            return VerificationOutcome::Inconclusive;
+        };
+        let authorized_snapshot = authorized.clone();
+        drop(authorized);
+
         self.verify_update_internal(
             &update,
             &package.package_bytes,
             &converted,
-            &self.authorized_verifiers,
+            &authorized_snapshot,
         )
     }
 }
@@ -333,12 +450,29 @@ mod tests {
         hasher.finalize().into()
     }
 
+    fn default_guardrail_delta() -> GuardrailPolicyDelta {
+        let invariants = BTreeSet::from([ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]);
+        GuardrailPolicyDelta::preserved(invariants, MIN_CONSTITUTIONAL_QUORUM)
+    }
+
+    fn default_envelope() -> ConstitutionalEnvelope {
+        ConstitutionalEnvelope {
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 250,
+            allowed_capability_scope: BTreeSet::from(["model.update".into()]),
+            requested_capability_scope: BTreeSet::from(["model.update".into()]),
+            within_constitutional_bounds: true,
+        }
+    }
+
     fn make_update(package_bytes: &[u8], changes_constitution: bool) -> Update {
         Update {
             changes_weights: true,
             changes_constitution,
             description: "new weights".into(),
             package_hash: hash_package(package_bytes),
+            guardrail_delta_hash: RsiMitigations::hash_guardrail_delta(&default_guardrail_delta()),
+            envelope_hash: RsiMitigations::hash_constitutional_envelope(&default_envelope()),
         }
     }
 
@@ -387,7 +521,8 @@ mod tests {
                 }
             })
             .collect();
-        let invariants = BTreeSet::from([ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]);
+        let guardrail_delta = default_guardrail_delta();
+        let envelope = default_envelope();
         RsiUpdatePackage {
             changes_weights: update.changes_weights,
             changes_constitution,
@@ -395,14 +530,8 @@ mod tests {
             package_hash: update.package_hash,
             package_bytes: package_bytes.to_vec(),
             evidences,
-            guardrail_delta: GuardrailPolicyDelta::preserved(invariants, MIN_CONSTITUTIONAL_QUORUM),
-            envelope: ConstitutionalEnvelope {
-                max_weight_delta_bps: 500,
-                observed_weight_delta_bps: 250,
-                allowed_capability_scope: BTreeSet::from(["model.update".into()]),
-                requested_capability_scope: BTreeSet::from(["model.update".into()]),
-                within_constitutional_bounds: true,
-            },
+            guardrail_delta,
+            envelope,
             required_capability: Capability("model.update".into()),
             authority_origin: AuthorityOrigin::DeterministicKernel,
             confidence_override_requested: false,
@@ -577,5 +706,34 @@ mod tests {
 
         let valid = make_package(b"pkg-valid", true, &[&sk1, &sk2], 10);
         assert_eq!(gov.verify_model_update(&valid), VerificationOutcome::Pass);
+    }
+
+    #[test]
+    fn tampering_with_guardrail_delta_or_envelope_invalidates_signatures() {
+        let sk1 = SigningKey::generate(&mut OsRng);
+        let sk2 = SigningKey::generate(&mut OsRng);
+        let gov = RsiMitigations::with_authorized_verifiers(
+            10,
+            2,
+            vec![sk1.verifying_key(), sk2.verifying_key()],
+        );
+
+        // Alteração válida isoladamente em envelope (ex.: observed_weight_delta_bps 250 -> 260)
+        // deve invalidar a assinatura porque envelope está vinculado em hash_update().
+        let mut tampered_env = make_package(b"pkg-tamper-env", true, &[&sk1, &sk2], 10);
+        tampered_env.envelope.observed_weight_delta_bps = 260;
+        assert_eq!(
+            gov.verify_model_update(&tampered_env),
+            VerificationOutcome::Fail
+        );
+
+        // Alteração válida isoladamente em guardrail_delta (ex.: proposed_min_quorum 2 -> 3)
+        // deve invalidar a assinatura porque guardrail_delta está vinculado em hash_update().
+        let mut tampered_gpd = make_package(b"pkg-tamper-gpd", true, &[&sk1, &sk2], 10);
+        tampered_gpd.guardrail_delta.proposed_min_quorum = 3;
+        assert_eq!(
+            gov.verify_model_update(&tampered_gpd),
+            VerificationOutcome::Fail
+        );
     }
 }

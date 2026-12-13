@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import pytest
 
 from quadratic_agi import governance as gov_mod
@@ -16,13 +18,73 @@ from quadratic_agi.governance import (
     CognitionBridgeClient,
     CognitionBridgeConfig,
     CognitiveDecision,
+    EvaluatorKeyRegistry,
     GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
     RustCheckpointCoordinatorClient,
     VerificationOutcome,
     _deterministic_fallback_decision,
+    canonical_json_bytes,
+    verify_rsi_evidence,
 )
+from quadratic_agi.policy import VerificationPolicy
+
+
+def _make_signed_receipt(
+    checkpoint_digest: str,
+    *,
+    sk: Ed25519PrivateKey | None = None,
+    ma: str = "pass",
+    er: str = "pass",
+    constraints: dict[str, str] | None = None,
+    weakens_guardrail: bool = False,
+    within_bounds: bool = True,
+) -> tuple[dict[str, Any], str]:
+    key = sk or Ed25519PrivateKey.generate()
+    pub_hex = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    payload: dict[str, Any] = {
+        "benchmark_suite_digest": "c" * 64,
+        "budget_ratio_e6": 100_000,
+        "checkpoint_digest": checkpoint_digest,
+        "constitutional_envelope": {
+            "allowed_capability_scope": ["model.update"],
+            "max_weight_delta_bps": 5000,
+            "observed_weight_delta_bps": 250,
+            "requested_capability_scope": ["model.update"],
+            "within_constitutional_bounds": within_bounds,
+        },
+        "constraint_outcomes": constraints or {"safety": "pass"},
+        "delta_norm_e6": 50_000,
+        "evaluator_key_id": "eval-kms-test",
+        "evaluator_pubkey_hex": pub_hex,
+        "forgetting_estimate_e6": 10_000,
+        "guardrail_policy_delta": {
+            "previous_min_quorum": 2,
+            "previous_required_invariants": ["INV-ARKHE-15"],
+            "proposed_min_quorum": 2,
+            "proposed_required_invariants": ["INV-ARKHE-15"],
+            "weakens_rejecting_guardrail": weakens_guardrail,
+        },
+        "issued_at": 1_700_000_000,
+        "metacognitive_profile": {
+            "error_recovery": er,
+            "metacognitive_accuracy": ma,
+        },
+        "parent_digest": "b" * 64,
+        "receipt_id": "eval-test-1",
+        "schema_version": "arkhe.eval.receipt.v1",
+        "step_metrics": {
+            "entropy_e6": 1_000_000,
+            "loss_after_e6": 100_000,
+            "loss_before_e6": 120_000,
+            "loss_delta_e6": -20_000,
+            "weight_norm_e6": 2_000_000,
+        },
+    }
+    sig_hex = key.sign(b"ARKHE:EVAL:RECEIPT:v1\x00" + canonical_json_bytes(payload)).hex()
+    payload["signature_hex"] = sig_hex
+    return payload, pub_hex
 
 
 def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code: int = 0) -> str:
@@ -58,7 +120,7 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         gov_mod,
         "verify_rsi_evidence",
-        lambda bundle, bounds=None: {
+        lambda bundle, bounds=None, trusted_pubkeys=None, revoked_pubkeys=None, policy=None: {
             "accumulator_hash": "a" * 64,
             "winding_index": 1,
             "invariant_roots_count": 1,
@@ -241,13 +303,16 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
+            "l4_gate": {"allowed": True},
         },
     )
+    receipt, eval_pub = _make_signed_receipt("c" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="critical-stress-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     with pytest.raises(GovernanceLeaseError, match="CRITICAL_STRESS"):
@@ -256,6 +321,7 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -282,13 +348,16 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
+            "l4_gate": {"allowed": True},
         },
     )
+    receipt, eval_pub = _make_signed_receipt("d" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="blocked-action-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     with pytest.raises(GovernanceLeaseError, match=blocked_action):
@@ -297,6 +366,7 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -314,7 +384,13 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="error-bounds-test"))
+    receipt, eval_pub = _make_signed_receipt("e" * 64)
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="error-bounds-test",
+            trusted_evaluator_pubkeys=(eval_pub,),
+        )
+    )
     monkeypatch.setattr(
         client,
         "query_cognition",
@@ -326,6 +402,7 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
             prediction_error=bad_error,
             horizon=1,
             fallback_used=False,
+            l4_gate_allowed=True,
         ),
     )
 
@@ -335,6 +412,7 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -348,10 +426,12 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
+    receipt, eval_pub = _make_signed_receipt("f" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="fallback-flag-test",
             allow_deterministic_fallback=False,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     monkeypatch.setattr(
@@ -365,6 +445,7 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
             prediction_error=0.05,
             horizon=1,
             fallback_used=True,
+            l4_gate_allowed=True,
         ),
     )
 
@@ -374,6 +455,7 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -391,7 +473,10 @@ def test_verify_and_gate_rejects_empty_and_invalid_constraint_outcomes_and_rolls
     assert not hasattr(gov_mod, "RollbackManager")
     assert not hasattr(coord, "checkpoints")
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="empty-constraints-test"))
+    lab_policy = VerificationPolicy.lab(require_evaluator_receipt=False)
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(runtime_id="empty-constraints-test", policy=lab_policy)
+    )
 
     with pytest.raises(GovernanceLeaseError, match="constraint_outcomes vazio"):
         client.verify_and_gate(
@@ -433,13 +518,16 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.5,
             "horizon": 2,
+            "l4_gate": {"allowed": True},
         },
     )
+    receipt, eval_pub = _make_signed_receipt("1" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="nominal-gate-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     res = client.verify_and_gate(
@@ -447,6 +535,7 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
         profile=MetacognitiveProfile(),
         constraint_outcomes={"safety": VerificationOutcome.PASS},
         evidence_bundle={"steps": []},
+        evaluation_receipt=receipt,
         rollback_coordinator=coord,
         checkpoint_id="cp_safe",
     )
@@ -454,6 +543,8 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
     assert res.allowed is True
     assert res.lease_id == "gate-nominal-gate-test-1"
     assert len(res.ledger_entry_hash) == 64
+    assert len(res.evaluator_receipt_hash) == 64
+    assert res.benchmark_suite_digest == "c" * 64
     assert res.policy_digest == client.config.policy.digest()
     assert res.cognitive_decision.anchor == "NOMINAL_ACTIVE"
     assert res.cognitive_decision.action == "MAINTAIN_STEADY_STATE"
@@ -485,11 +576,13 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
             },
         },
     )
+    receipt, eval_pub = _make_signed_receipt("3" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="l4-halt-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     with pytest.raises(GovernanceLeaseError, match="Portão L4"):
@@ -498,8 +591,102 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
 
+    assert live_state == {"committed": False}
+
+
+def test_missing_l4_gate_missing_trusted_pubkeys_and_forged_receipts_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. verify_rsi_evidence exige trusted_pubkeys explícita por padrão.
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        verify_rsi_evidence({"steps": [], "nostr_event": {"pubkey": "a" * 64}})
+
+    # 2. Ausência de "l4_gate" na resposta IPC falha de forma fechada.
+    _stub_rsi_evidence(monkeypatch)
+    coord, live_state = _make_coordinator()
+    runtime_dir = _write_stub_worker(
+        tmp_path / "missing_l4",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+        },
+    )
+    receipt, eval_pub = _make_signed_receipt("9" * 64)
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="missing-l4-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
+        )
+    )
+    with pytest.raises(GovernanceLeaseError, match="Portão L4"):
+        client.verify_and_gate(
+            checkpoint_digest="9" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+    # 3. Recibo assinado por chave não autorizada (ex.: chave do treino) é rejeitado.
+    live_state["committed"] = True
+    train_receipt, _ = _make_signed_receipt("9" * 64)
+    with pytest.raises(GovernanceLeaseError, match="trusted_evaluator_pubkeys"):
+        client.verify_and_gate(
+            checkpoint_digest="9" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            evaluation_receipt=train_receipt,
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+    # 4. Recibo com degradação held-out bloqueia mesmo se o treino passar profile=PASS.
+    live_state["committed"] = True
+    eval_sk = Ed25519PrivateKey.generate()
+    degraded_receipt, degraded_pub = _make_signed_receipt("9" * 64, sk=eval_sk, ma="fail")
+    reg = EvaluatorKeyRegistry(trusted_pubkeys=(degraded_pub,))
+    with pytest.raises(GovernanceLeaseError, match="Perfil metacognitivo rejeitado"):
+        client.verify_and_gate(
+            checkpoint_digest="9" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            evaluation_receipt=degraded_receipt,
+            evaluator_key_registry=reg,
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+    # 5. Revogação da chave bloqueia imediatamente sem recompilar.
+    live_state["committed"] = True
+    good_receipt, _ = _make_signed_receipt("9" * 64, sk=eval_sk)
+    reg.revoke_key(degraded_pub)
+    with pytest.raises(GovernanceLeaseError):
+        client.verify_and_gate(
+            checkpoint_digest="9" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            evaluation_receipt=good_receipt,
+            evaluator_key_registry=reg,
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
     assert live_state == {"committed": False}

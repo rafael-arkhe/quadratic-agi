@@ -134,11 +134,27 @@ fn make_rsi_package(
     signers: &[&SigningKey],
     epoch: u64,
 ) -> RsiUpdatePackage {
+    let required_invariants = BTreeSet::from([
+        ArkheInvariant::InvArkhe14,
+        ArkheInvariant::InvArkhe15,
+        ArkheInvariant::InvArkhe17,
+    ]);
+    let guardrail_delta =
+        GuardrailPolicyDelta::preserved(required_invariants, MIN_CONSTITUTIONAL_QUORUM);
+    let envelope = ConstitutionalEnvelope {
+        max_weight_delta_bps: 500,
+        observed_weight_delta_bps: 200,
+        allowed_capability_scope: BTreeSet::from(["model.update".into(), "read".into()]),
+        requested_capability_scope: BTreeSet::from(["model.update".into()]),
+        within_constitutional_bounds: true,
+    };
     let update = Update {
         changes_weights: true,
         changes_constitution,
         description: "verified-rsi-update".into(),
         package_hash: sha256_bytes(package_bytes),
+        guardrail_delta_hash: RsiMitigations::hash_guardrail_delta(&guardrail_delta),
+        envelope_hash: RsiMitigations::hash_constitutional_envelope(&envelope),
     };
     let evidences = signers
         .iter()
@@ -155,12 +171,6 @@ fn make_rsi_package(
         })
         .collect();
 
-    let required_invariants = BTreeSet::from([
-        ArkheInvariant::InvArkhe14,
-        ArkheInvariant::InvArkhe15,
-        ArkheInvariant::InvArkhe17,
-    ]);
-
     RsiUpdatePackage {
         changes_weights: update.changes_weights,
         changes_constitution,
@@ -168,17 +178,8 @@ fn make_rsi_package(
         package_hash: update.package_hash,
         package_bytes: package_bytes.to_vec(),
         evidences,
-        guardrail_delta: GuardrailPolicyDelta::preserved(
-            required_invariants,
-            MIN_CONSTITUTIONAL_QUORUM,
-        ),
-        envelope: ConstitutionalEnvelope {
-            max_weight_delta_bps: 500,
-            observed_weight_delta_bps: 200,
-            allowed_capability_scope: BTreeSet::from(["model.update".into(), "read".into()]),
-            requested_capability_scope: BTreeSet::from(["model.update".into()]),
-            within_constitutional_bounds: true,
-        },
+        guardrail_delta,
+        envelope,
         required_capability: Capability("model.update".into()),
         authority_origin: AuthorityOrigin::DeterministicKernel,
         confidence_override_requested: false,
@@ -465,6 +466,8 @@ fn rsi_rejects_unapproved_evidence() {
         changes_constitution: false,
         description: "u".into(),
         package_hash: sha256_bytes(package_bytes),
+        guardrail_delta_hash: [0u8; 32],
+        envelope_hash: [0u8; 32],
     };
 
     let unapproved = sign_rsi_evidence(&update, 10, false, &sk);
@@ -486,6 +489,8 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
         changes_constitution: true,
         description: "amendment".into(),
         package_hash: sha256_bytes(package_bytes),
+        guardrail_delta_hash: [0u8; 32],
+        envelope_hash: [0u8; 32],
     };
 
     let ev1 = sign_rsi_evidence(&update, 10, true, &sk1);
