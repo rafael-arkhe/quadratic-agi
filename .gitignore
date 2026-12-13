@@ -12,9 +12,7 @@ build/
 traces.jsonl
 arkhe/target/
 arkhe-linux/verify/arkhe-verify-host/target/
-arkhe-agi-p2p/target/
 target/
-arkhe-agi-p2p/target/
 **/target/
 node_modules/
 dist/
