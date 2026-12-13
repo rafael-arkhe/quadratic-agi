@@ -13,6 +13,9 @@ use arkhe_jules_kernel::{
     approval_signing_payload, DispatchPermit, IndependentSafetyPlane, SignerRole,
     TrustRootKeyEntry, TrustRootManifest,
 };
+use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
+use arkhe_jules_safety_sidecar::{default_model_weights_hash, SafetyPlaneSidecar};
+use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
@@ -26,6 +29,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
 const APPROVER_ID: &str = "approver-sigterm-1";
+const VERIFIER_ID: &str = "verifier-sigterm-1";
+const SAFETY_PLANE_ID: &str = "safety-plane-sigterm-1";
 const KMS_KEY_VERSION: &str =
     "projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1";
 
@@ -52,9 +57,47 @@ impl WorkerSigner for MockKmsSigner {
     }
 }
 
+struct MockDiffVerifier {
+    verifier_key: SigningKey,
+}
+
+#[async_trait]
+impl DiffVerifier for MockDiffVerifier {
+    async fn verify_diff(
+        &self,
+        req: &VerificationRequest,
+    ) -> Result<VerificationBundle, VerifierError> {
+        let mut bundle = VerificationBundle {
+            operation_id: req.operation_id,
+            session_id: req.session_id.clone(),
+            diff_digest: ContentHash::hash(req.diff.as_bytes()),
+            modified_paths: vec!["a".into()],
+            disallowed_paths: vec![],
+            executed_tests: vec![ExecutedTestSummary {
+                command: "cargo test".into(),
+                exit_code: 0,
+                stdout_digest: ContentHash::hash(b"ok"),
+                stderr_digest: ContentHash::hash(b""),
+            }],
+            passed: true,
+            verified_at: Timestamp::now(),
+            signer_key_id: VERIFIER_ID.into(),
+            signature: vec![],
+        };
+        let payload = bundle.signing_payload().unwrap();
+        bundle.signature = self
+            .verifier_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        Ok(bundle)
+    }
+}
+
 struct DelayedExecutor {
     entered: Arc<Notify>,
     release: Arc<Notify>,
+    verifier_key: SigningKey,
 }
 
 #[async_trait]
@@ -68,10 +111,23 @@ impl SessionExecutor for DelayedExecutor {
     ) -> Result<ExecutedSession, SessionExecutionError> {
         self.entered.notify_waiters();
         self.release.notified().await;
+        let diff = "diff --git a/a b/a\n+ok\n".to_string();
+        let mut quote = SessionAttestationQuote {
+            session_name: "sessions/sigterm-1".into(),
+            provider: "tee-confidential-vm".into(),
+            quote_digest: ContentHash::hash(b"tee-quote-sigterm"),
+            diff_digest: ContentHash::hash(diff.as_bytes()),
+            issued_at: Timestamp::from_secs(1_700_000_050),
+            signer_key_id: VERIFIER_ID.into(),
+            signature_hex: String::new(),
+        };
+        let payload = quote.signing_payload().unwrap();
+        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
+        let vm_attestation = quote.canonical_json().unwrap();
         Ok(ExecutedSession {
             session_name: "sessions/sigterm-1".into(),
             plan: serde_json::json!({"plan": "ok"}),
-            diff: "diff --git a/a b/a\n+ok\n".into(),
+            diff,
             diff_source: "mock".into(),
             tests: vec![JulesTestResult {
                 command: "cargo test".into(),
@@ -115,9 +171,11 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let root_key = SigningKey::from_bytes(&[11u8; 32]);
     let approver_key = SigningKey::from_bytes(&[22u8; 32]);
     let worker_key = SigningKey::from_bytes(&[33u8; 32]);
+    let verifier_key = SigningKey::from_bytes(&[44u8; 32]);
+    let safety_plane_key = SigningKey::from_bytes(&[55u8; 32]);
     let policy_digest = ContentHash::hash(b"v1");
 
-    let manifest = TrustRootManifest::sign(
+    let manifest = TrustRootManifest::sign_with_model_weights_hash(
         1,
         Timestamp::from_secs(1_700_000_000),
         vec![
@@ -128,12 +186,25 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
                 kms_key_version: None,
             },
             TrustRootKeyEntry {
+                key_id: VERIFIER_ID.into(),
+                role: SignerRole::Verifier,
+                verifying_key_hex: hex::encode(verifier_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: SAFETY_PLANE_ID.into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(safety_plane_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
                 key_id: JULES_MODULE_ID.into(),
                 role: SignerRole::Worker,
                 verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
                 kms_key_version: Some(KMS_KEY_VERSION.into()),
             },
         ],
+        Some(default_model_weights_hash()),
         &root_key,
     )
     .unwrap();
@@ -143,7 +214,15 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let executor = Arc::new(DelayedExecutor {
         entered: entered.clone(),
         release: release.clone(),
+        verifier_key: verifier_key.clone(),
     });
+    let safety_plane = Arc::new(SafetyPlaneSidecar::new(
+        SAFETY_PLANE_ID,
+        safety_plane_key,
+        PinnedSemanticClassifier::load_default().unwrap(),
+        60,
+    ));
+    let diff_verifier = Arc::new(MockDiffVerifier { verifier_key });
     let journal = Arc::new(DaemonJournal::open_sqlite(&journal_path).unwrap());
     let service = Arc::new(
         DaemonService::try_new(
@@ -152,6 +231,8 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
             policy_digest,
             journal,
             Arc::new(MockKmsSigner { key: worker_key }),
+            safety_plane,
+            diff_verifier,
             executor,
             Some(safety_plane),
         )

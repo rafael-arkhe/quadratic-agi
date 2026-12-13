@@ -90,6 +90,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "arkhe-health"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=a2d594136f80ee9dc187e20aacb3eb8a61740a3a#a2d594136f80ee9dc187e20aacb3eb8a61740a3a"
+dependencies = [
+ "async-trait",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-jules-cli"
 version = "0.1.0"
 dependencies = [
@@ -127,6 +137,7 @@ dependencies = [
 name = "arkhe-jules-core"
 version = "0.1.0"
 dependencies = [
+ "arkhe-health",
  "blake3",
  "chrono",
  "ciborium",
@@ -145,13 +156,17 @@ name = "arkhe-jules-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-health",
  "arkhe-jules-client",
  "arkhe-jules-core",
  "arkhe-jules-journal",
  "arkhe-jules-kernel",
  "arkhe-jules-router",
+ "arkhe-jules-safety-sidecar",
+ "arkhe-jules-verifier",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
+ "arkhe-telemetry",
  "async-trait",
  "chrono",
  "clap",
@@ -202,9 +217,43 @@ name = "arkhe-jules-router"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
+ "arkhe-jules-kernel",
  "arkhe-jules-worker",
+ "ed25519-dalek",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-jules-safety-sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-jules-core",
+ "arkhe-jules-kernel",
+ "async-trait",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "arkhe-jules-verifier"
+version = "0.1.0"
+dependencies = [
+ "arkhe-jules-core",
+ "async-trait",
+ "ed25519-dalek",
+ "serde",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -238,6 +287,21 @@ dependencies = [
  "blake3",
  "hex",
  "serde",
+]
+
+[[package]]
+name = "arkhe-telemetry"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=7e7bd10cf9052acaa17bca9fcac039c250f9e66f#7e7bd10cf9052acaa17bca9fcac039c250f9e66f"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

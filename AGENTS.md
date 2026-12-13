@@ -21,11 +21,11 @@ python3 tools/scripts/check_ptbr_hygiene.py
 
 Workflow de CI: jobs `ptbr-hygiene` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
 
-## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**`)
+## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**` e `.github/actions/**`)
 
-Todas as referências externas `uses:` em `.github/workflows/**` devem estar fixadas em SHAs de commit de 40 caracteres hexadecimais, sem pipes remotos não verificados (`curl | sh`) nem `git clone` não fixado em etapas shell.
+Todas as referências externas `uses:` em `.github/workflows/**` e `.github/actions/**` devem estar fixadas em SHAs de commit de 40 caracteres hexadecimais, sem pipes remotos não verificados (`curl | sh`) nem `git clone` não fixado em etapas shell.
 
-Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
+Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (job `CI Supply Chain Audit`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
 
 Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute na raiz do repositório:
 

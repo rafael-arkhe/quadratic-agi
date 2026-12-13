@@ -1,3 +1,4 @@
+pub mod attestation;
 pub mod cbor;
 pub mod error;
 pub mod hash;
@@ -6,6 +7,10 @@ pub mod types;
 pub mod wer;
 pub mod work_intent;
 
+pub use attestation::{
+    ExecutedTestSummary, SessionAttestationQuote, VerificationBundle, SESSION_ATTESTATION_DOMAIN,
+    VERIFICATION_BUNDLE_DOMAIN,
+};
 pub use error::ArkheError;
 pub use hash::ContentHash;
 pub use ipc::{
