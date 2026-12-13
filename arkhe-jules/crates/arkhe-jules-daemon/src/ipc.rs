@@ -277,6 +277,17 @@ pub async fn serve_connection(
     Ok(())
 }
 
+/// Sends a local `health` IPC request over the Unix domain socket with a bounded timeout.
+pub async fn check_daemon_health(socket_path: &Path) -> Result<DaemonResponse, IpcError> {
+    let mut stream = tokio::time::timeout(IPC_IO_TIMEOUT, UnixStream::connect(socket_path))
+        .await
+        .map_err(|_| IpcError::Timeout)??;
+    let payload = serde_json::to_vec(&DaemonRequest::Health)?;
+    write_frame(&mut stream, &payload, MAX_IPC_FRAME_BYTES).await?;
+    let raw = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
 /// Resolves when the process receives `SIGTERM` or `SIGINT`.
 pub async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};

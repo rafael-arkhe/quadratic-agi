@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use arkhe_jules_core::{ContentHash, DEFAULT_DAEMON_SOCKET_PATH};
+use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
-    bind_restricted_unix_listener, run_unix_server_with_shutdown, shutdown_signal, DaemonJournal,
-    DaemonService, HttpKmsSigner, JournalBackend, JulesSessionExecutor, PeerAuthPolicy,
-    DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
+    shutdown_signal, DaemonJournal, DaemonService, HttpKmsSigner, JournalBackend,
+    JulesSessionExecutor, PeerAuthPolicy, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use clap::{Parser, ValueEnum};
@@ -127,6 +127,62 @@ async fn main() -> Result<()> {
         .socket
         .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
+    if cli.check_health {
+        match check_daemon_health(&socket).await {
+            Ok(DaemonResponse::Health(health)) if health.ready => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": true,
+                        "service": "arkhe-jules-daemon",
+                        "shutting_down": health.shutting_down,
+                        "journal_mode": health.journal_mode,
+                        "trust_root_digest": health.trust_root_digest.to_string(),
+                        "active_requests": health.active_requests,
+                        "pending_reconciliation_count": health.pending_reconciliation_count,
+                    })
+                );
+                return Ok(());
+            }
+            Ok(DaemonResponse::Health(health)) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "shutting_down": health.shutting_down,
+                        "journal_mode": health.journal_mode,
+                        "trust_root_digest": health.trust_root_digest.to_string(),
+                        "active_requests": health.active_requests,
+                        "pending_reconciliation_count": health.pending_reconciliation_count,
+                    })
+                );
+                std::process::exit(1);
+            }
+            Ok(other) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": format!("unexpected_response:{other:?}"),
+                    })
+                );
+                std::process::exit(1);
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": err.to_string(),
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
+    }
     let journal_backend = resolve_journal_backend(cli.journal_backend)?;
     let journal_path = cli
         .journal_path
