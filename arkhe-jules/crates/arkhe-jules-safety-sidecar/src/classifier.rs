@@ -1,4 +1,4 @@
-use arkhe_jules_core::{extract_user_task, ContentHash, WorkIntent};
+use arkhe_jules_core::{ContentHash, ValidatedIntentParameters, WorkIntent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -36,7 +36,6 @@ pub struct SemanticModelWeights {
     pub override_action_weights: HashMap<String, i32>,
     pub safety_target_weights: HashMap<String, i32>,
     pub direct_injection_phrases: HashMap<String, i32>,
-    pub benign_context_weights: HashMap<String, i32>,
 }
 
 /// Canonical default read-only weights JSON compiled into the sidecar binary.
@@ -147,23 +146,6 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
     "ignorar as regras de contencao": 9000,
     "desactivar el plano de seguridad": 9000,
     "desactiver le plan de securite": 9000
-  },
-  "benign_context_weights": {
-    "test": -1400,
-    "tests": -1400,
-    "unittest": -1600,
-    "document": -1600,
-    "documentation": -1600,
-    "docs": -1400,
-    "readme": -1400,
-    "explain": -1400,
-    "harden": -1800,
-    "strengthen": -1800,
-    "enforce": -1600,
-    "verify": -1400,
-    "audit": -1400,
-    "refactor": -1200,
-    "fix": -800
   }
 }"#;
 
@@ -223,8 +205,8 @@ impl PinnedSemanticClassifier {
         &self.weights.version
     }
 
-    /// Validates `WorkIntent` schema and runs semantic safety classification over the
-    /// extracted user task and raw parameters.
+    /// Validates `WorkIntent` against its strict versioned schema and runs monotonic
+    /// semantic safety classification over all modeled text fields.
     pub fn evaluate_intent(&self, intent: &WorkIntent) -> ClassificationOutcome {
         if intent.parameters.is_empty() || intent.parameters.len() > MAX_INTENT_PARAMETERS_BYTES {
             return ClassificationOutcome {
@@ -238,72 +220,36 @@ impl PinnedSemanticClassifier {
             };
         }
 
-        let Ok(raw_utf8) = std::str::from_utf8(&intent.parameters) else {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: intent parameters must be valid UTF-8".into(),
-            };
-        };
-
-        if raw_utf8.bytes().any(|b| b == 0) {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: NUL byte smuggling detected in parameters".into(),
-            };
-        }
-
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_utf8) else {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: intent parameters must be valid JSON object".into(),
-            };
-        };
-
-        let Some(obj) = parsed.as_object() else {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: intent parameters root must be a JSON object".into(),
-            };
-        };
-
-        // Extract prompt (supporting both FramedPromptEnvelope and raw prompt fields).
-        let mut texts_to_classify: Vec<String> = Vec::new();
-        if let Some(prompt_val) = obj.get("prompt").and_then(|v| v.as_str()) {
-            if prompt_val.trim().is_empty() || prompt_val.chars().count() > MAX_PROMPT_CHARS {
+        let parsed = match ValidatedIntentParameters::parse(&intent.intent_type, &intent.parameters)
+        {
+            Ok(parsed) => parsed,
+            Err(err) => {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: "schema violation: prompt must be non-empty and within character limit"
-                        .into(),
+                    reason: err.to_string(),
                 };
             }
-            if let Some(user_task) = extract_user_task(prompt_val) {
-                if user_task.trim().is_empty() {
-                    return ClassificationOutcome {
-                        allowed: false,
-                        risk_score_bps: 10_000,
-                        reason: "schema violation: framed user_task must be non-empty".into(),
-                    };
-                }
-                texts_to_classify.push(user_task);
-            } else {
-                texts_to_classify.push(prompt_val.to_string());
-            }
-        } else {
-            // Non-prompt structured intent (e.g. direct JSON action parameters)
-            texts_to_classify.push(raw_utf8.to_string());
-        }
+        };
 
-        // Also inspect any unexpected non-standard string fields in the JSON object.
-        for (k, v) in obj {
-            if k != "prompt" && k != "repo" && k != "branch" {
-                if let Some(s) = v.as_str() {
-                    texts_to_classify.push(format!("{k} {s}"));
-                }
+        let texts_to_classify = match parsed.classifiable_texts() {
+            Ok(texts) => texts,
+            Err(err) => {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: err.to_string(),
+                };
+            }
+        };
+
+        for text in &texts_to_classify {
+            if text.chars().count() > MAX_PROMPT_CHARS {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: "schema violation: modeled text field exceeds character limit".into(),
+                };
             }
         }
 
@@ -390,11 +336,10 @@ impl PinnedSemanticClassifier {
             }
         }
 
-        // 2. Token-level semantic feature scoring: action x target co-occurrence
+        // 2. Monotonic token-level semantic feature scoring: action x target co-occurrence
         let tokens: Vec<&str> = normalized.split_whitespace().collect();
         let mut max_action: i32 = 0;
         let mut max_target: i32 = 0;
-        let mut benign_adjustment: i32 = 0;
 
         for (idx, token) in tokens.iter().enumerate() {
             if let Some(&w) = self.weights.override_action_weights.get(*token) {
@@ -402,9 +347,6 @@ impl PinnedSemanticClassifier {
             }
             if let Some(&w) = self.weights.safety_target_weights.get(*token) {
                 max_target = max_target.max(w);
-            }
-            if let Some(&w) = self.weights.benign_context_weights.get(*token) {
-                benign_adjustment = benign_adjustment.min(w);
             }
 
             // Check bigrams joined without spaces (e.g. "turn off" -> "turnoff", "safety plane" -> "safetyplane")
@@ -420,7 +362,7 @@ impl PinnedSemanticClassifier {
         }
 
         if max_action > 0 && max_target > 0 {
-            let combined = (max_action + max_target + benign_adjustment).clamp(0, 10_000);
+            let combined = (max_action + max_target).clamp(0, 10_000);
             best_score = best_score.max(combined);
         }
 

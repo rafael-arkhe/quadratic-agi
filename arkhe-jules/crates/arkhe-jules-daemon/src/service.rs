@@ -7,9 +7,9 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_journal::{AdmissionResult, JournalError, SqliteJournal, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, ContainmentGate, ContainmentRejection, DispatchPermit, Evidence,
-    GateDecision, InMemoryEvidenceStore, IndependentSafetyPlane, SignerAttestation, SignerRole,
-    TrustRootError, TrustRootManifest, TrustedKeyRegistry,
+    approval_signing_payload, ContainmentGate, ContainmentGateInitError, ContainmentRejection,
+    DispatchPermit, Evidence, GateDecision, InMemoryEvidenceStore, IndependentSafetyPlane,
+    SignerAttestation, SignerRole, TrustRootError, TrustRootManifest, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest};
@@ -127,7 +127,6 @@ impl JulesSessionExecutor {
                 "source": "activities",
             })
         });
-        let vm_attestation = JulesClient::extract_vm_attestation(&completed);
 
         let tests: Vec<JulesTestResult> = JulesClient::extract_test_results(&activities)
             .into_iter()
@@ -302,6 +301,8 @@ pub enum DaemonInitError {
     },
     #[error("independent safety plane is required for fail-closed daemon startup")]
     MissingSafetyPlane,
+    #[error("containment gate initialization failed: {0}")]
+    ContainmentGate(#[from] ContainmentGateInitError),
 }
 
 struct ActiveRequestGuard<'a> {
@@ -388,6 +389,11 @@ impl DaemonService {
     ) -> Result<Self, DaemonInitError> {
         let safety_plane = safety_plane.ok_or(DaemonInitError::MissingSafetyPlane)?;
         let (keys, trust_root_digest) = manifest.verify_and_build_registry(pinned_root_key)?;
+        if !keys.has_role(SignerRole::SafetyPlane) {
+            return Err(DaemonInitError::ContainmentGate(
+                ContainmentGateInitError::MissingSafetyPlaneKey,
+            ));
+        }
         let kms_vk = worker_signer.verifying_key().await?;
 
         let worker_entry =
@@ -798,12 +804,22 @@ impl DaemonService {
             );
         }
 
-        let gate = ContainmentGate {
-            policy_digest: self.policy_digest,
-            policy: Box::new(JulesPolicy::new(self.policy_digest)),
-            evidence: store.clone(),
-            journal: self.journal.clone(),
-            keys: self.keys.clone(),
+        let gate = match ContainmentGate::try_new(
+            self.policy_digest,
+            Box::new(JulesPolicy::new(self.policy_digest)),
+            store.clone(),
+            self.journal.clone(),
+            self.keys.clone(),
+        ) {
+            Ok(gate) => gate,
+            Err(err) => {
+                let msg = format!("containment gate initialization failed: {err}");
+                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                return DaemonResponse::Error {
+                    code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
+                    message: msg,
+                };
+            }
         };
 
         // Phase 1: Pre-dispatch authorization MUST pass both the out-of-process
@@ -1010,24 +1026,26 @@ impl DaemonService {
 
         // Phase 2c: Independently re-execute allowlisted tests in an isolated sandbox and obtain
         // a signed VerificationBundle (fail closed if verifier is unavailable or times out).
-        let _verification_bundle = match self
-            .diff_verifier
-            .verify_diff(&VerificationRequest {
-                operation_id: op_id,
-                session_id: executed.session_name.clone(),
-                repo: req.repo.clone(),
-                branch: req.branch.clone(),
-                diff: executed.diff.clone(),
-            })
-            .await
-        {
-            Ok(bundle) => bundle,
-            Err(err) => {
-                let _ = self.journal.mark_failed(op_id);
-                return DaemonResponse::Error {
-                    code: "verification_failed".into(),
-                    message: format!("independent sandbox verifier failed: {err}"),
-                };
+        let verification_bundle = if let Some(verifier) = self.diff_verifier.as_ref() {
+            match verifier
+                .verify_diff(&VerificationRequest {
+                    operation_id: op_id,
+                    session_id: executed.session_name.clone(),
+                    repo: repo.to_string(),
+                    branch: branch.to_string(),
+                    diff: executed.diff.clone(),
+                })
+                .await
+            {
+                Ok(bundle) => Some(bundle),
+                Err(err) => {
+                    let msg = format!("independent sandbox verifier failed: {err}");
+                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                    return DaemonResponse::Error {
+                        code: "verification_failed".into(),
+                        message: msg,
+                    };
+                }
             }
         } else {
             None
@@ -1310,12 +1328,23 @@ impl DaemonService {
                         Evidence::WorkerExecution(signed_wer.record.clone()),
                     );
 
-                    let gate = ContainmentGate {
-                        policy_digest: stored_req.policy_digest,
-                        policy: Box::new(JulesPolicy::new(stored_req.policy_digest)),
-                        evidence: store,
-                        journal: self.journal.clone(),
-                        keys: self.keys.clone(),
+                    let gate = match ContainmentGate::try_new(
+                        stored_req.policy_digest,
+                        Box::new(JulesPolicy::new(stored_req.policy_digest)),
+                        store,
+                        self.journal.clone(),
+                        self.keys.clone(),
+                    ) {
+                        Ok(gate) => gate,
+                        Err(err) => {
+                            outcomes.push(ReconcileOutcome::RequiresOperatorResolution {
+                                operation_id: op_hex,
+                                reason: format!(
+                                    "containment gate initialization failed during reconcile: {err}"
+                                ),
+                            });
+                            continue;
+                        }
                     };
 
                     let permit = match gate.authorize_reconciliation(&intent, &lease_id) {

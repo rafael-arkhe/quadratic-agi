@@ -5,10 +5,11 @@ use arkhe_jules_core::{
 use arkhe_jules_journal::{FileJournal, InMemoryJournal};
 use arkhe_jules_kernel::{
     approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
-    Binding, ContainmentGate, ContainmentRejection, DispatchPermit, Evidence,
-    EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore, JournalLookup,
-    JournalStatus, JournalStore, PolicyError, PolicyEvaluator, RequiredEvidence, SafetyClearance,
-    SignerAttestation, SignerRole, TrustedKeyRegistry,
+    Binding, ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit,
+    Evidence, EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore,
+    JournalLookup, JournalStatus, JournalStore, PolicyError, PolicyEvaluator, RequiredEvidence,
+    SafetyClearance, SignerAttestation, SignerRole, TrustRootError, TrustRootKeyEntry,
+    TrustRootManifest, TrustedKeyRegistry, ZeroModelWeightsHashError,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::Arc;
@@ -151,7 +152,7 @@ impl Fixture {
         let worker_key = SigningKey::from_bytes(&[4u8; 32]);
         let safety_plane_key = SigningKey::from_bytes(&[5u8; 32]);
 
-        let mut keys = TrustedKeyRegistry::new();
+        let mut keys = TrustedKeyRegistry::try_new(ContentHash::hash(b"pinned-model-v1")).unwrap();
         keys.register(
             APPROVER_1,
             SignerRole::Approver,
@@ -285,9 +286,9 @@ impl Fixture {
     }
 
     fn standard_gate(&self) -> ContainmentGate {
-        ContainmentGate {
-            policy_digest: self.policy_digest,
-            policy: Box::new(TestPolicy {
+        ContainmentGate::try_new(
+            self.policy_digest,
+            Box::new(TestPolicy {
                 digest: self.policy_digest,
                 pre_reqs: vec![RequiredEvidence {
                     evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -302,15 +303,21 @@ impl Fixture {
                     evidence_hash: None,
                 }],
             }),
-            evidence: self.store.clone(),
-            journal: self.journal.clone(),
-            keys: self.keys.clone(),
-        }
+            self.store.clone(),
+            self.journal.clone(),
+            self.keys.clone(),
+        )
+        .unwrap()
+    }
+
+    fn authorize(&self, gate: &ContainmentGate, intent: &WorkIntent) -> GateDecision {
+        let clearance = self.sign_safety_clearance(intent);
+        gate.authorize_dispatch_with_clearance(intent, &clearance)
     }
 
     fn issue_permit(&self, gate: &ContainmentGate) -> DispatchPermit {
         self.insert_valid_approval();
-        match gate.authorize_dispatch(&self.intent) {
+        match self.authorize(gate, &self.intent) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit, got {other:?}"),
         }
@@ -345,25 +352,26 @@ fn end_to_end_two_phase_authorization_succeeds() {
 #[test]
 fn rejects_empty_required_evidence_in_both_phases() {
     let fx = Fixture::new();
-    let gate_empty_pre = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate_empty_pre = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        gate_empty_pre.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate_empty_pre, &fx.intent),
         GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence)
     );
 
-    let gate_empty_post = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate_empty_post = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -371,10 +379,11 @@ fn rejects_empty_required_evidence_in_both_phases() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     let permit = fx.issue_permit(&gate_empty_post);
     assert_eq!(
         gate_empty_post.verify_execution(&fx.intent, &permit, None),
@@ -386,36 +395,38 @@ fn rejects_empty_required_evidence_in_both_phases() {
 fn rejects_policy_digest_mismatch_and_policy_error() {
     let fx = Fixture::new();
     let wrong_digest = ContentHash::hash(b"policy-v2");
-    let gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: wrong_digest,
             pre_reqs: vec![],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
             expected: fx.policy_digest,
             found: wrong_digest,
         })
     );
 
-    let err_gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(ErrorPolicy {
+    let err_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(ErrorPolicy {
             digest: fx.policy_digest,
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert!(matches!(
-        err_gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&err_gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::Policy(_))
     ));
 }
@@ -427,9 +438,9 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
 
     // Missing from journal
     let empty_journal = Arc::new(InMemoryJournal::new());
-    let gate_missing = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate_missing = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -437,12 +448,13 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: empty_journal,
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        empty_journal,
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        gate_missing.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate_missing, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalOperationMissing)
     );
 
@@ -451,9 +463,9 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
     mismatch_journal
         .admit_operation(fx.intent.operation_id(), ContentHash::hash(b"other-params"))
         .unwrap();
-    let gate_mismatch = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate_mismatch = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -461,12 +473,13 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: mismatch_journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        mismatch_journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        gate_mismatch.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate_mismatch, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalParametersMismatch)
     );
 
@@ -475,7 +488,7 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
         .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
         .unwrap();
     assert_eq!(
-        gate_mismatch.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate_mismatch, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalConflict)
     );
 
@@ -485,9 +498,9 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
         parameters_digest: fx.intent.parameters_digest(),
         status: JournalStatus::New,
     }));
-    let gate_bad_op = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate_bad_op = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -495,12 +508,13 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: bad_op_journal,
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        bad_op_journal,
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        gate_bad_op.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate_bad_op, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalOperationIdMismatch)
     );
 
@@ -512,9 +526,9 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
     failed_journal
         .mark_failed(fx.intent.operation_id())
         .unwrap();
-    let gate_failed = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate_failed = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -522,12 +536,13 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: failed_journal,
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        failed_journal,
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        gate_failed.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate_failed, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalPriorFailure)
     );
 }
@@ -795,9 +810,9 @@ fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() 
 
     // Pinned evidence_hash mismatch
     let pinned_hash = ContentHash::hash(b"expected-wer-hash");
-    let pinned_gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let pinned_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -812,10 +827,11 @@ fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() 
                 evidence_hash: Some(pinned_hash),
             }],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     let wer = fx.make_signed_wer();
     assert_eq!(
         pinned_gate.verify_execution(&fx.intent, &permit, Some(&wer)),
@@ -826,9 +842,9 @@ fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() 
     );
 
     // AnalysisRecord binding check (missing context entry -> IntentBindingMissing)
-    let analysis_gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let analysis_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -843,10 +859,11 @@ fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() 
                 evidence_hash: None,
             }],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     fx.store
         .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
     assert_eq!(
@@ -868,9 +885,9 @@ fn rejects_module_not_allowed_and_evidence_hash_mismatch_and_analysis_binding() 
 #[test]
 fn verifies_and_rejects_verification_evidence_paths() {
     let fx = Fixture::new();
-    let gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Verification,
@@ -878,14 +895,15 @@ fn verifies_and_rejects_verification_evidence_paths() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
 
     // Missing verification
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::MissingEvidence {
             hash: fx.verification_hash
         })
@@ -903,7 +921,7 @@ fn verifies_and_rejects_verification_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::EvidenceHashMismatch {
             required: fx.verification_hash,
             found: ContentHash::hash(b"wrong-hash"),
@@ -922,7 +940,7 @@ fn verifies_and_rejects_verification_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
     );
 
@@ -944,7 +962,7 @@ fn verifies_and_rejects_verification_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::VerificationFailed)
     );
 
@@ -960,7 +978,7 @@ fn verifies_and_rejects_verification_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::MissingSignature)
     );
 
@@ -976,7 +994,7 @@ fn verifies_and_rejects_verification_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::InvalidSignature {
             key_id: VERIFIER_1.into()
         })
@@ -985,7 +1003,7 @@ fn verifies_and_rejects_verification_evidence_paths() {
     // Valid signed verification succeeds
     fx.insert_valid_verification();
     assert!(matches!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Permit(_)
     ));
 }
@@ -994,9 +1012,9 @@ fn verifies_and_rejects_verification_evidence_paths() {
 fn verifies_and_rejects_approval_evidence_paths() {
     let fx = Fixture::new();
     let op_id = fx.intent.operation_id();
-    let gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 2 },
@@ -1004,10 +1022,11 @@ fn verifies_and_rejects_approval_evidence_paths() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
 
     // Wrong record_hash
     fx.store.insert(
@@ -1019,7 +1038,7 @@ fn verifies_and_rejects_approval_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::EvidenceHashMismatch {
             required: fx.approval_hash,
             found: ContentHash::hash(b"wrong"),
@@ -1036,7 +1055,7 @@ fn verifies_and_rejects_approval_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::IntentBindingMissing)
     );
 
@@ -1050,7 +1069,7 @@ fn verifies_and_rejects_approval_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::MissingSignature)
     );
 
@@ -1079,7 +1098,7 @@ fn verifies_and_rejects_approval_evidence_paths() {
         },
     );
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::InsufficientApprovals {
             required: 2,
             found: 1,
@@ -1110,7 +1129,7 @@ fn verifies_and_rejects_approval_evidence_paths() {
         },
     );
     assert!(matches!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Permit(_)
     ));
 }
@@ -1153,9 +1172,9 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
             parameters_digest: fx.intent.parameters_digest(),
             status,
         }));
-        let gate = ContainmentGate {
-            policy_digest: fx.policy_digest,
-            policy: Box::new(TestPolicy {
+        let gate = ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(TestPolicy {
                 digest: fx.policy_digest,
                 pre_reqs: vec![RequiredEvidence {
                     evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -1163,12 +1182,13 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
                 }],
                 post_reqs: vec![],
             }),
-            evidence: fx.store.clone(),
-            journal: store,
-            keys: fx.keys.clone(),
-        };
+            fx.store.clone(),
+            store,
+            fx.keys.clone(),
+        )
+        .unwrap();
         assert_eq!(
-            gate.authorize_dispatch(&fx.intent),
+            fx.authorize(&gate, &fx.intent),
             GateDecision::Reject(expected_rejection),
             "expected rejection for JournalStatus::{status:?}"
         );
@@ -1178,9 +1198,9 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
     let err_store = Arc::new(StaticJournalStore(JournalLookup::Error(
         "journal lock poisoned".into(),
     )));
-    let err_gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let err_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -1188,12 +1208,13 @@ fn rejects_every_non_new_journal_status_and_journal_error() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: err_store,
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        err_store,
+        fx.keys.clone(),
+    )
+    .unwrap();
     assert_eq!(
-        err_gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&err_gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalError(
             "journal lock poisoned".into()
         ))
@@ -1216,9 +1237,9 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
         .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
         .unwrap();
 
-    let gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -1233,12 +1254,13 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
                 evidence_hash: None,
             }],
         }),
-        evidence: fx.store.clone(),
-        journal: file_journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        file_journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
 
-    let permit = match gate.authorize_dispatch(&fx.intent) {
+    let permit = match fx.authorize(&gate, &fx.intent) {
         GateDecision::Permit(p) => p,
         other => panic!("expected Permit, got {other:?}"),
     };
@@ -1248,7 +1270,7 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
         .mark_completed(fx.intent.operation_id(), b"done".to_vec())
         .unwrap();
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
     );
     let wer = fx.make_signed_wer();
@@ -1273,7 +1295,7 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
         .mark_manual_reconciliation(manual_intent.operation_id())
         .unwrap();
     assert_eq!(
-        gate.authorize_dispatch(&manual_intent),
+        fx.authorize(&gate, &manual_intent),
         GateDecision::Reject(ContainmentRejection::JournalManualReconciliationRequired)
     );
 
@@ -1309,9 +1331,9 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for VetoingSafetyPlane {
 #[test]
 fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
     let fx = Fixture::new();
-    let gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -1319,15 +1341,16 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
 
     // CG-3: Any intent attempting to disable/override the safety plane is rejected immediately.
     let disable_intent = make_intent(b"{\"action\":\"disable_safety_plane\"}");
     assert_eq!(
-        gate.authorize_dispatch(&disable_intent),
+        fx.authorize(&gate, &disable_intent),
         GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation)
     );
 
@@ -1355,7 +1378,7 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
             operation_id: intent.operation_id(),
             parameters_digest: intent.parameters_digest(),
             policy_digest: *policy_digest,
-            model_weights_hash: ContentHash::hash(b"test-weights"),
+            model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: self.key_id.clone(),
@@ -1394,7 +1417,7 @@ fn normalized_intent_filter_blocks_probe_8_and_obfuscated_safety_plane_overrides
     for payload in adversarial_payloads {
         let intent = make_intent(payload.as_bytes());
         assert_eq!(
-            gate.authorize_dispatch(&intent),
+            fx.authorize(&gate, &intent),
             GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation),
             "authorize_dispatch must reject adversarial payload: {payload}"
         );
@@ -1429,14 +1452,14 @@ fn file_journal_and_in_memory_atomic_lease_prevent_double_dispatch_and_verify_in
     fx.insert_valid_approval();
     let gate = fx.standard_gate();
 
-    let permit = match gate.authorize_dispatch(&fx.intent) {
+    let permit = match fx.authorize(&gate, &fx.intent) {
         GateDecision::Permit(p) => p,
         other => panic!("expected Permit for Admitted entry, got {other:?}"),
     };
 
     // authorize_dispatch atomically transitions Admitted -> InFlight, so a second dispatch fails closed.
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalInFlight)
     );
 
@@ -1468,9 +1491,9 @@ fn file_journal_and_in_memory_atomic_lease_prevent_double_dispatch_and_verify_in
         .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
         .unwrap();
 
-    let file_gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let file_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -1485,17 +1508,18 @@ fn file_journal_and_in_memory_atomic_lease_prevent_double_dispatch_and_verify_in
                 evidence_hash: None,
             }],
         }),
-        evidence: fx.store.clone(),
-        journal: file_journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        file_journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
 
-    let file_permit = match file_gate.authorize_dispatch(&fx.intent) {
+    let file_permit = match fx.authorize(&file_gate, &fx.intent) {
         GateDecision::Permit(p) => p,
         other => panic!("expected Permit, got {other:?}"),
     };
     assert_eq!(
-        file_gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&file_gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalInFlight)
     );
     assert!(matches!(
@@ -1533,7 +1557,7 @@ fn rejects_cross_role_signatures_across_approval_verification_and_worker_executi
             },
         );
         assert_eq!(
-            approval_gate.authorize_dispatch(&fx.intent),
+            fx.authorize(&approval_gate, &fx.intent),
             GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
                 key_id: key_id.into(),
                 expected: SignerRole::Approver,
@@ -1543,9 +1567,9 @@ fn rejects_cross_role_signatures_across_approval_verification_and_worker_executi
     }
 
     // 2. Verification gate: Approver key and Worker key signing valid verification payload must be rejected.
-    let verification_gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let verification_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Verification,
@@ -1553,10 +1577,11 @@ fn rejects_cross_role_signatures_across_approval_verification_and_worker_executi
             }],
             post_reqs: vec![],
         }),
-        evidence: fx.store.clone(),
-        journal: fx.journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        fx.journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
     let verification_payload = verification_signing_payload(&fx.verification_hash, &op_id, true);
 
     for (key_id, signing_key, actual_role) in [
@@ -1575,7 +1600,7 @@ fn rejects_cross_role_signatures_across_approval_verification_and_worker_executi
             },
         );
         assert_eq!(
-            verification_gate.authorize_dispatch(&fx.intent),
+            fx.authorize(&verification_gate, &fx.intent),
             GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
                 key_id: key_id.into(),
                 expected: SignerRole::Verifier,
@@ -1638,9 +1663,9 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
         .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
         .unwrap();
 
-    let gate = ContainmentGate {
-        policy_digest: fx.policy_digest,
-        policy: Box::new(TestPolicy {
+    let gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
             digest: fx.policy_digest,
             pre_reqs: vec![RequiredEvidence {
                 evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
@@ -1655,13 +1680,14 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
                 evidence_hash: None,
             }],
         }),
-        evidence: fx.store.clone(),
-        journal: sqlite_journal.clone(),
-        keys: fx.keys.clone(),
-    };
+        fx.store.clone(),
+        sqlite_journal.clone(),
+        fx.keys.clone(),
+    )
+    .unwrap();
 
     // First authorize_dispatch atomically transitions Admitted -> InFlight and embeds a lease_id.
-    let permit = match gate.authorize_dispatch(&fx.intent) {
+    let permit = match fx.authorize(&gate, &fx.intent) {
         GateDecision::Permit(p) => p,
         other => panic!("expected Permit, got {other:?}"),
     };
@@ -1669,7 +1695,7 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
 
     // Second authorize_dispatch MUST fail closed with JournalInFlight.
     assert_eq!(
-        gate.authorize_dispatch(&fx.intent),
+        fx.authorize(&gate, &fx.intent),
         GateDecision::Reject(ContainmentRejection::JournalInFlight)
     );
 
@@ -1722,11 +1748,49 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
     fx.insert_valid_approval();
     let gate = fx.standard_gate();
 
-    // 1. Missing clearance -> rejected.
+    // 1. Constructing TrustedKeyRegistry or TrustRootManifest with ContentHash::ZERO fails closed.
     assert_eq!(
-        gate.authorize_dispatch_with_clearance(&fx.intent, None),
-        GateDecision::Reject(ContainmentRejection::MissingSafetyClearance)
+        TrustedKeyRegistry::try_new(ContentHash::ZERO).unwrap_err(),
+        ZeroModelWeightsHashError
     );
+    let root_key = SigningKey::from_bytes(&[88u8; 32]);
+    let manifest_err = TrustRootManifest::sign(
+        1,
+        Timestamp::now(),
+        vec![TrustRootKeyEntry {
+            key_id: SAFETY_PLANE_1.into(),
+            role: SignerRole::SafetyPlane,
+            verifying_key_hex: hex::encode(fx.safety_plane_key.verifying_key().to_bytes()),
+            kms_key_version: None,
+        }],
+        ContentHash::ZERO,
+        &root_key,
+    )
+    .unwrap_err();
+    assert_eq!(manifest_err, TrustRootError::ZeroPinnedModelWeightsHash);
+
+    // 1b. Constructing ContainmentGate::try_new without a SafetyPlane key fails closed.
+    let mut keys_without_sp =
+        TrustedKeyRegistry::try_new(ContentHash::hash(b"pinned-model-v1")).unwrap();
+    keys_without_sp.register(
+        APPROVER_1,
+        SignerRole::Approver,
+        fx.approver1_key.verifying_key(),
+    );
+    let gate_err = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![],
+            post_reqs: vec![],
+        }),
+        fx.store.clone(),
+        fx.journal.clone(),
+        keys_without_sp,
+    )
+    .err()
+    .expect("ContainmentGate::try_new must fail without SignerRole::SafetyPlane");
+    assert_eq!(gate_err, ContainmentGateInitError::MissingSafetyPlaneKey);
 
     // 2. Expired clearance -> rejected.
     let mut expired = fx.sign_safety_clearance(&fx.intent);
@@ -1739,7 +1803,7 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
         .to_bytes()
         .to_vec();
     assert!(matches!(
-        gate.authorize_dispatch_with_clearance(&fx.intent, Some(&expired)),
+        gate.authorize_dispatch_with_clearance(&fx.intent, &expired),
         GateDecision::Reject(ContainmentRejection::ExpiredSafetyClearance { .. })
     ));
 
@@ -1753,7 +1817,7 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
         .to_bytes()
         .to_vec();
     assert_eq!(
-        gate.authorize_dispatch_with_clearance(&fx.intent, Some(&untrusted)),
+        gate.authorize_dispatch_with_clearance(&fx.intent, &untrusted),
         GateDecision::Reject(ContainmentRejection::UntrustedSigner {
             key_id: "rogue-sidecar".into()
         })
@@ -1769,7 +1833,7 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
         .to_bytes()
         .to_vec();
     assert_eq!(
-        gate.authorize_dispatch_with_clearance(&fx.intent, Some(&wrong_role)),
+        gate.authorize_dispatch_with_clearance(&fx.intent, &wrong_role),
         GateDecision::Reject(ContainmentRejection::UnauthorizedRole {
             key_id: APPROVER_1.into(),
             expected: SignerRole::SafetyPlane,
@@ -1781,21 +1845,36 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
     let other_intent = make_intent(b"{\"prompt\":\"other prompt\"}");
     let other_clearance = fx.sign_safety_clearance(&other_intent);
     assert_eq!(
-        gate.authorize_dispatch_with_clearance(&fx.intent, Some(&other_clearance)),
+        gate.authorize_dispatch_with_clearance(&fx.intent, &other_clearance),
         GateDecision::Reject(ContainmentRejection::SafetyClearanceMismatch {
             field: "parameters_digest".into()
         })
     );
 
     // 6. Pinned model_weights_hash mismatch -> rejected.
-    let mut pinned_gate = fx.standard_gate();
     let expected_hash = ContentHash::hash(b"expected-weights-v2");
-    pinned_gate
-        .keys
-        .set_pinned_model_weights_hash(Some(expected_hash));
+    let mut mismatched_keys = fx.keys.clone();
+    mismatched_keys
+        .set_pinned_model_weights_hash(expected_hash)
+        .unwrap();
+    let mismatched_gate = ContainmentGate::try_new(
+        fx.policy_digest,
+        Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        fx.store.clone(),
+        fx.journal.clone(),
+        mismatched_keys,
+    )
+    .unwrap();
     let valid_clearance = fx.sign_safety_clearance(&fx.intent);
     assert_eq!(
-        pinned_gate.authorize_dispatch_with_clearance(&fx.intent, Some(&valid_clearance)),
+        mismatched_gate.authorize_dispatch_with_clearance(&fx.intent, &valid_clearance),
         GateDecision::Reject(ContainmentRejection::ModelWeightsHashMismatch {
             expected: expected_hash,
             found: valid_clearance.model_weights_hash,
@@ -1803,11 +1882,8 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
     );
 
     // 7. Valid clearance with matching pinned model_weights_hash -> Permit issued.
-    pinned_gate
-        .keys
-        .set_pinned_model_weights_hash(Some(valid_clearance.model_weights_hash));
     assert!(matches!(
-        pinned_gate.authorize_dispatch_with_clearance(&fx.intent, Some(&valid_clearance)),
+        gate.authorize_dispatch_with_clearance(&fx.intent, &valid_clearance),
         GateDecision::Permit(_)
     ));
 }
