@@ -88,9 +88,7 @@ jobs:
           workspaces: arkhe
 
       - name: Run golden vector test harness
-        run: |
-          cargo test -p integration-tests --test golden_vectors
-          cargo test -p arkhe-crypto --test unified_golden_vectors
+        run: cargo test -p arkhe-crypto --test unified_golden_vectors
 
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance

@@ -8,6 +8,7 @@ on:
     paths:
       - "arkhe-t0/**"
       - "arkhe-t1/**"
+      - "arkhe-t2/**"
       - "spec/**"
       - "arkhe/docs/MATURITY-CRITERIA.md"
       - ".github/workflows/ci-t0.yml"
@@ -19,7 +20,7 @@ permissions:
 
 jobs:
   verify_t0:
-    name: Verify Arkhe T0 Manifest and Signatures
+    name: Verify Arkhe T0/T1/T2 Manifests and Signatures
     runs-on: ubuntu-latest
 
     steps:
@@ -55,5 +56,10 @@ jobs:
           cd arkhe-t1
           ./verify_t0.sh
 
-      - name: Run T0/T1 verification regression tests
+      - name: Run T2 amendment verification
+        run: |
+          cd arkhe-t2
+          ./verify_t0.sh
+
+      - name: Run T0/T1/T2 verification regression tests
         run: ./arkhe-t0/test_verify_t0.sh
