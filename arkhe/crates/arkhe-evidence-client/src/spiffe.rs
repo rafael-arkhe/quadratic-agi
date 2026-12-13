@@ -1,4 +1,11 @@
-//! SPIFFE/SPIRE workload identity validation and X.509 SAN URI extraction.
+//! SPIFFE/SPIRE workload identity validation and strict X.509-SVID SAN URI extraction.
+
+use x509_cert::certificate::Version;
+use x509_cert::der::oid::AssociatedOid;
+use x509_cert::der::Decode;
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::Certificate;
 
 use crate::types::EvidentialError;
 
@@ -240,6 +247,7 @@ fn parse_spiffe_id_from_cert_der(der: &[u8]) -> Option<String> {
                 }
                 gn_pos = next_gn_pos;
             }
+            san_ext_value = Some(ext.extn_value.as_bytes());
         }
 
         ext_pos = next_ext_pos;
