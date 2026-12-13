@@ -150,6 +150,8 @@ dependencies = [
  "arkhe-jules-journal",
  "arkhe-jules-kernel",
  "arkhe-jules-router",
+ "arkhe-jules-safety-sidecar",
+ "arkhe-jules-verifier",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
  "arkhe-telemetry",
@@ -158,12 +160,17 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -198,9 +205,43 @@ name = "arkhe-jules-router"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
+ "arkhe-jules-kernel",
  "arkhe-jules-worker",
+ "ed25519-dalek",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-jules-safety-sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-jules-core",
+ "arkhe-jules-kernel",
+ "async-trait",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "arkhe-jules-verifier"
+version = "0.1.0"
+dependencies = [
+ "arkhe-jules-core",
+ "async-trait",
+ "ed25519-dalek",
+ "serde",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1373,6 +1414,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1823,7 +1865,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2543,7 +2585,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
