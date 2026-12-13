@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""Verificador externo independente de recibos selados AGI-N1 (Estágio 0 — M3).
+
+Audita recibos JSON emitidos por `AgiN1ActionGate.sol` consultando diretamente o nó Anvil/EVM
+via JSON-RPC, re-derivando todos os hashes de forma autônoma em Python puro (stdlib apenas) e
+falhando fechado caso qualquer módulo do copiloto (`arkhe_runtime` ou `agi_core.copilot`)
+esteja presente em `sys.modules`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
+    "arkhe_runtime",
+    "agi_core.copilot",
+    "agi_n1_copilot",
+)
+
+MUTABLE_MODEL_ALIASES: frozenset[str] = frozenset(
+    {
+        "",
+        "latest",
+        "current",
+        "stable",
+        "prod",
+        "production",
+        "default",
+        "canary",
+        "staging",
+        "head",
+        "main",
+    }
+)
+
+# Padrões de detecção de dados pessoais em texto claro (LGPD / Decreto 13.135/2026).
+_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cpf_formatado", re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")),
+    ("cpf_rotulado", re.compile(r"(?i)\bcpf\s*[:=#]?\s*\d{11}\b")),
+    ("cnpj_formatado", re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("telefone_br", re.compile(r"(?:\+55\s*)?\(\d{2}\)\s*9?\d{4}-\d{4}\b")),
+)
+
+
+class VerifierIsolationError(RuntimeError):
+    """Erro disparado quando módulos do copiloto estão carregados em `sys.modules`."""
+
+
+def assert_no_copilot_modules_loaded() -> None:
+    """Garante isolamento estrito entre produtor (copiloto) e auditor (verificador)."""
+    loaded = sorted(
+        name
+        for name in sys.modules
+        if any(
+            name == prefix or name.startswith(prefix + ".")
+            for prefix in FORBIDDEN_MODULE_PREFIXES
+        )
+    )
+    if loaded:
+        raise VerifierIsolationError(
+            "isolamento violado: módulos proibidos do copiloto presentes em sys.modules: "
+            + ", ".join(loaded)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Keccak-256 (Ethereum padding 0x01) em Python puro — zero dependências externas.
+# ---------------------------------------------------------------------------
+
+_KECCAK_RC = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+
+_KECCAK_ROT = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+
+_MASK64 = (1 << 64) - 1
+
+
+def _rotl64(value: int, shift: int) -> int:
+    return ((value << shift) | (value >> (64 - shift))) & _MASK64
+
+
+def _keccak_f1600(state: list[int]) -> None:
+    for rc in _KECCAK_RC:
+        c = [
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            for x in range(5)
+        ]
+        d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+        for x in range(5):
+            for y in range(5):
+                state[x + 5 * y] ^= d[x]
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
+                    state[x + 5 * y], _KECCAK_ROT[x][y]
+                )
+        for x in range(5):
+            for y in range(5):
+                state[x + 5 * y] = b[x + 5 * y] ^ (
+                    (~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]
+                )
+        state[0] ^= rc
+
+
+def keccak256(data: bytes) -> bytes:
+    """Calcula Ethereum Keccak-256 (padding 0x01) em Python puro."""
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != 0:
+        padded.append(0x00)
+    padded[-1] |= 0x80
+
+    state = [0] * 25
+    for offset in range(0, len(padded), rate):
+        block = padded[offset : offset + rate]
+        for lane in range(rate // 8):
+            state[lane] ^= int.from_bytes(block[lane * 8 : (lane + 1) * 8], "little")
+        _keccak_f1600(state)
+
+    out = bytearray()
+    for lane in range(4):
+        out.extend(state[lane].to_bytes(8, "little"))
+    return bytes(out)
+
+
+def keccak256_hex(data: bytes) -> str:
+    return "0x" + keccak256(data).hex()
+
+
+REASON_APPROVED = keccak256_hex(b"APPROVED")
+RECEIPT_SEALED_EVENT_SIGNATURE = (
+    "ReceiptSealed("
+    "bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
+    "(bool,bytes32,bytes32,bytes,address))"
+)
+RECEIPT_SEALED_TOPIC0 = keccak256_hex(RECEIPT_SEALED_EVENT_SIGNATURE.encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Utilitários ABI / JSON-RPC autônomos
+# ---------------------------------------------------------------------------
+
+
+def _pad32(data: bytes) -> bytes:
+    rem = len(data) % 32
+    return data if rem == 0 else data + (b"\x00" * (32 - rem))
+
+
+def _encode_uint256(value: int) -> bytes:
+    return int(value).to_bytes(32, "big")
+
+
+def _encode_bool(value: bool) -> bytes:
+    return _encode_uint256(1 if value else 0)
+
+
+def _encode_bytes32(hex_value: str) -> bytes:
+    clean = hex_value.removeprefix("0x")
+    raw = bytes.fromhex(clean)
+    if len(raw) != 32:
+        raise ValueError(f"bytes32 inválido: {hex_value!r}")
+    return raw
+
+
+def _encode_address(address_hex: str) -> bytes:
+    clean = address_hex.removeprefix("0x")
+    raw = bytes.fromhex(clean)
+    if len(raw) != 20:
+        raise ValueError(f"endereço EVM inválido: {address_hex!r}")
+    return (b"\x00" * 12) + raw
+
+
+def _encode_string(value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return _encode_uint256(len(raw)) + _pad32(raw)
+
+
+def _decode_dynamic_bytes(buf: bytes, offset: int) -> bytes:
+    length = int.from_bytes(buf[offset : offset + 32], "big")
+    return buf[offset + 32 : offset + 32 + length]
+
+
+def _decode_string(buf: bytes, offset: int) -> str:
+    return _decode_dynamic_bytes(buf, offset).decode("utf-8")
+
+
+def _norm_hex32(value: str) -> str:
+    clean = value.lower()
+    clean = clean.removeprefix("0x")
+    if len(clean) != 64:
+        raise ValueError(f"bytes32 inválido: {value!r}")
+    bytes.fromhex(clean)
+    return "0x" + clean
+
+
+def _norm_address(value: str) -> str:
+    clean = value.lower()
+    clean = clean.removeprefix("0x")
+    if len(clean) != 40:
+        raise ValueError(f"endereço inválido: {value!r}")
+    bytes.fromhex(clean)
+    return "0x" + clean
+
+
+def _json_rpc(
+    rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0
+) -> Any:
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        rpc_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    if "error" in body and body["error"] is not None:
+        raise RuntimeError(f"erro JSON-RPC em {method}: {body['error']}")
+    return body.get("result")
+
+
+def rederive_receipt_hash(
+    *,
+    chain_id: int,
+    gate_address: str,
+    model_name: str,
+    model_version: str,
+    policy_id: str,
+    policy_version: str,
+    context_hash: str,
+    evidence_coverage: int,
+    risk_score: int,
+    safety_approved: bool,
+    safety_reason_code: str,
+    safety_veto_hash: str,
+    decision_code: str,
+) -> str:
+    """Re-deriva de forma autônoma o `receiptHash` definido em `AgiN1ActionGate._finalize`."""
+    enc_model_name = _encode_string(model_name)
+    enc_model_version = _encode_string(model_version)
+    enc_policy_version = _encode_string(policy_version)
+
+    head_size = 32 * 13
+    off_model_name = head_size
+    off_model_version = off_model_name + len(enc_model_name)
+    off_policy_version = off_model_version + len(enc_model_version)
+
+    head = (
+        _encode_uint256(chain_id)
+        + _encode_address(gate_address)
+        + _encode_uint256(off_model_name)
+        + _encode_uint256(off_model_version)
+        + _encode_bytes32(policy_id)
+        + _encode_uint256(off_policy_version)
+        + _encode_bytes32(context_hash)
+        + _encode_uint256(evidence_coverage)
+        + _encode_uint256(risk_score)
+        + _encode_bool(safety_approved)
+        + _encode_bytes32(safety_reason_code)
+        + _encode_bytes32(safety_veto_hash)
+        + _encode_bytes32(decision_code)
+    )
+    return keccak256_hex(head + enc_model_name + enc_model_version + enc_policy_version)
+
+
+def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
+    """Decodifica um log JSON-RPC `ReceiptSealed` de forma independente."""
+    topics = log.get("topics") or []
+    if len(topics) != 4:
+        raise ValueError(f"evento ReceiptSealed requer 4 topics, obtido {len(topics)}")
+    if _norm_hex32(str(topics[0])) != RECEIPT_SEALED_TOPIC0:
+        raise ValueError(f"topic0 inesperado em ReceiptSealed: {topics[0]}")
+
+    data_hex = str(log.get("data", ""))
+    data = bytes.fromhex(data_hex.removeprefix("0x"))
+
+    off_model_name = int.from_bytes(data[0:32], "big")
+    off_model_version = int.from_bytes(data[32:64], "big")
+    policy_id = "0x" + data[64:96].hex()
+    off_policy_version = int.from_bytes(data[96:128], "big")
+    evidence_coverage = int.from_bytes(data[128:160], "big")
+    risk_score = int.from_bytes(data[160:192], "big")
+    off_safety = int.from_bytes(data[192:224], "big")
+
+    sd = data[off_safety:]
+    sd_approved = int.from_bytes(sd[0:32], "big") != 0
+    sd_reason_code = "0x" + sd[32:64].hex()
+    sd_veto_hash = "0x" + sd[64:96].hex()
+    sd_sig_offset = int.from_bytes(sd[96:128], "big")
+    sd_signer = "0x" + sd[128 + 12 : 160].hex()
+    sd_sig = _decode_dynamic_bytes(sd, sd_sig_offset)
+
+    return {
+        "receipt_hash": _norm_hex32(str(topics[1])),
+        "context_hash": _norm_hex32(str(topics[2])),
+        "decision_code": _norm_hex32(str(topics[3])),
+        "model_name": _decode_string(data, off_model_name),
+        "model_version": _decode_string(data, off_model_version),
+        "policy_id": policy_id,
+        "policy_version": _decode_string(data, off_policy_version),
+        "evidence_coverage": evidence_coverage,
+        "risk_score": risk_score,
+        "safety_plane_decision": {
+            "approved": sd_approved,
+            "reason_code": sd_reason_code,
+            "veto_hash": sd_veto_hash,
+            "signature_hex": "0x" + sd_sig.hex(),
+            "safety_signer": sd_signer,
+        },
+    }
+
+
+def _check_cleartext_pii(raw_text: str) -> str | None:
+    for label, pattern in _PII_PATTERNS:
+        if pattern.search(raw_text):
+            return label
+    return None
+
+
+def verify_receipt(
+    receipt_data: dict[str, Any],
+    *,
+    rpc_url: str,
+    timeout_secs: float = 10.0,
+) -> dict[str, Any]:
+    """Audita um recibo AGI-N1 contra o nó Anvil/EVM e retorna o veredito estruturado."""
+    assert_no_copilot_modules_loaded()
+    errors: list[str] = []
+
+    raw_json = json.dumps(receipt_data, sort_keys=True, separators=(",", ":"))
+    pii_hit = _check_cleartext_pii(raw_json)
+    if pii_hit is not None:
+        errors.append(
+            f"violação LGPD / Decreto 13.135/2026: PII em texto claro ({pii_hit})"
+        )
+
+    required_fields = (
+        "model_name",
+        "model_version",
+        "policy_id",
+        "policy_version",
+        "context_hash",
+        "evidence_coverage",
+        "risk_score",
+        "safety_plane_decision",
+        "decision_code",
+        "receipt_hash",
+        "chain_id",
+        "gate_address",
+        "tx_hash",
+    )
+    missing = [key for key in required_fields if receipt_data.get(key) is None]
+    if missing:
+        errors.append(f"campos obrigatórios ausentes no recibo: {', '.join(missing)}")
+        return {"ok": False, "errors": errors}
+
+    chain_id = int(receipt_data["chain_id"])
+    gate_address = _norm_address(str(receipt_data["gate_address"]))
+    tx_hash = _norm_hex32(str(receipt_data["tx_hash"]))
+    decision_code = _norm_hex32(str(receipt_data["decision_code"]))
+    expected_receipt_hash = _norm_hex32(str(receipt_data["receipt_hash"]))
+    model_version = str(receipt_data["model_version"])
+
+    if decision_code == REASON_APPROVED and model_version in MUTABLE_MODEL_ALIASES:
+        errors.append(
+            f"model_version inválido ou alias mutável proibido: {model_version!r}"
+        )
+    elif model_version and model_version in MUTABLE_MODEL_ALIASES:
+        errors.append(f"model_version usa alias mutável proibido: {model_version!r}")
+
+    # 1. Consulta chainId no nó Anvil
+    rpc_chain_id_raw = _json_rpc(rpc_url, "eth_chainId", [], timeout_secs=timeout_secs)
+    rpc_chain_id = (
+        int(rpc_chain_id_raw, 16)
+        if isinstance(rpc_chain_id_raw, str)
+        else int(rpc_chain_id_raw)
+    )
+    if rpc_chain_id != chain_id:
+        errors.append(f"chain_id divergente: recibo={chain_id}, nó={rpc_chain_id}")
+
+    # 2. Re-derivação autônoma do receipt_hash a partir dos campos do recibo JSON
+    sd = receipt_data["safety_plane_decision"]
+    rederived_hash = rederive_receipt_hash(
+        chain_id=chain_id,
+        gate_address=gate_address,
+        model_name=str(receipt_data["model_name"]),
+        model_version=model_version,
+        policy_id=_norm_hex32(str(receipt_data["policy_id"])),
+        policy_version=str(receipt_data["policy_version"]),
+        context_hash=_norm_hex32(str(receipt_data["context_hash"])),
+        evidence_coverage=int(receipt_data["evidence_coverage"]),
+        risk_score=int(receipt_data["risk_score"]),
+        safety_approved=bool(sd["approved"]),
+        safety_reason_code=_norm_hex32(str(sd["reason_code"])),
+        safety_veto_hash=_norm_hex32(str(sd["veto_hash"])),
+        decision_code=decision_code,
+    )
+    if rederived_hash != expected_receipt_hash:
+        errors.append(
+            f"receipt_hash não confere na re-derivação: esperado={expected_receipt_hash}, "
+            f"calculado={rederived_hash}"
+        )
+
+    # 3. Consulta o recibo da transação on-chain e decodifica o evento ReceiptSealed
+    tx_receipt = _json_rpc(
+        rpc_url, "eth_getTransactionReceipt", [tx_hash], timeout_secs=timeout_secs
+    )
+    if not tx_receipt:
+        errors.append(f"transação não encontrada no nó RPC: {tx_hash}")
+        return {"ok": False, "errors": errors, "rederived_receipt_hash": rederived_hash}
+
+    tx_status = str(tx_receipt.get("status", "0x0")).lower()
+    if tx_status != "0x1":
+        errors.append(
+            f"transação revertida ou sem sucesso on-chain (status={tx_status})"
+        )
+
+    sealed_log_decoded: dict[str, Any] | None = None
+    for log in tx_receipt.get("logs") or []:
+        topics = log.get("topics") or []
+        if not topics or str(topics[0]).lower() != RECEIPT_SEALED_TOPIC0:
+            continue
+        if _norm_address(str(log.get("address", "0x" + "00" * 20))) != gate_address:
+            continue
+        sealed_log_decoded = decode_receipt_sealed_log(log)
+        break
+
+    if sealed_log_decoded is None:
+        errors.append(
+            f"evento ReceiptSealed não encontrado nos logs da transação {tx_hash} para {gate_address}"
+        )
+    else:
+        for field in (
+            "receipt_hash",
+            "context_hash",
+            "decision_code",
+            "model_name",
+            "model_version",
+            "policy_id",
+            "policy_version",
+            "evidence_coverage",
+            "risk_score",
+        ):
+            rec_val = receipt_data[field]
+            log_val = sealed_log_decoded[field]
+            if isinstance(rec_val, str) and rec_val.startswith("0x"):
+                rec_val = rec_val.lower()
+            if rec_val != log_val:
+                errors.append(
+                    f"divergência on-chain no campo {field}: recibo={rec_val!r}, evento={log_val!r}"
+                )
+
+        log_sd = sealed_log_decoded["safety_plane_decision"]
+        if bool(sd["approved"]) != log_sd["approved"]:
+            errors.append("divergência on-chain em safety_plane_decision.approved")
+        if _norm_hex32(str(sd["reason_code"])) != log_sd["reason_code"]:
+            errors.append("divergência on-chain em safety_plane_decision.reason_code")
+        if _norm_hex32(str(sd["veto_hash"])) != log_sd["veto_hash"]:
+            errors.append("divergência on-chain em safety_plane_decision.veto_hash")
+        if _norm_address(str(sd["safety_signer"])) != log_sd["safety_signer"]:
+            errors.append("divergência on-chain em safety_plane_decision.safety_signer")
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "chain_id": rpc_chain_id,
+        "gate_address": gate_address,
+        "tx_hash": tx_hash,
+        "receipt_hash": expected_receipt_hash,
+        "rederived_receipt_hash": rederived_hash,
+        "decision_code": decision_code,
+        "approved": decision_code == REASON_APPROVED,
+        "model_name": str(receipt_data["model_name"]),
+        "model_version": model_version,
+    }
+
+
+def verify_receipt_file(
+    receipt_path: str | Path,
+    *,
+    rpc_url: str,
+    timeout_secs: float = 10.0,
+) -> dict[str, Any]:
+    """Lê um arquivo de recibo JSON e executa a verificação independente contra o nó RPC."""
+    assert_no_copilot_modules_loaded()
+    data = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
+    return verify_receipt(data, rpc_url=rpc_url, timeout_secs=timeout_secs)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        assert_no_copilot_modules_loaded()
+    except VerifierIsolationError as exc:
+        print(
+            json.dumps({"ok": False, "errors": [str(exc)]}, indent=2), file=sys.stderr
+        )
+        return 2
+
+    parser = argparse.ArgumentParser(
+        description="Verifica de forma independente um recibo JSON do AGI-N1 ActionGate contra um nó Anvil/EVM."
+    )
+    parser.add_argument(
+        "--receipt", required=True, help="Caminho para o arquivo JSON do recibo."
+    )
+    parser.add_argument(
+        "--rpc-url", required=True, help="URL JSON-RPC do nó Anvil/EVM."
+    )
+    parser.add_argument(
+        "--timeout-secs",
+        type=float,
+        default=10.0,
+        help="Tempo limite de chamada JSON-RPC em segundos.",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        verdict = verify_receipt_file(
+            args.receipt, rpc_url=args.rpc_url, timeout_secs=args.timeout_secs
+        )
+    except VerifierIsolationError as exc:
+        print(
+            json.dumps({"ok": False, "errors": [str(exc)]}, indent=2), file=sys.stderr
+        )
+        return 2
+    except (OSError, ValueError, RuntimeError, KeyError, json.JSONDecodeError) as exc:
+        print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2))
+        return 1
+
+    print(json.dumps(verdict, indent=2, sort_keys=True))
+    return 0 if verdict.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

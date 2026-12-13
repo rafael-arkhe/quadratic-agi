@@ -6,11 +6,15 @@ on:
       - main
     paths:
       - "causal-topological-blockchain/**"
+      - "scripts/verify_proposal_receipt.py"
+      - "tests/test_copilot_path.py"
       - "pyproject.toml"
       - ".github/workflows/ci-python.yml"
   pull_request:
     paths:
       - "causal-topological-blockchain/**"
+      - "scripts/verify_proposal_receipt.py"
+      - "tests/test_copilot_path.py"
       - "pyproject.toml"
       - ".github/workflows/ci-python.yml"
 
@@ -30,6 +34,8 @@ jobs:
             tests: causal-topological-blockchain/tests/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Python CI (with pip cache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
@@ -42,3 +48,28 @@ jobs:
           pip install -e "${{ matrix.package }}"
       - name: Run pytest
         run: pytest "${{ matrix.tests }}" -v
+
+  agi-n1-copilot-verifier:
+    name: Python (AGI-N1 Copilot & External Verifier)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ARKHE_CHAIN_COMMIT_SHA: "fed3a8260f620025a14ec20b32ffa49691c331ea"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python CI (with pip cache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install pinned arkhe-runtime (AGI-N1) and pytest
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest "arkhe-runtime[agi-n1] @ git+https://github.com/rafael-arkhe/arkhe-chain.git@${ARKHE_CHAIN_COMMIT_SHA}#subdirectory=cognition/arkhe-runtime"
+      - name: Run M3/M5 copilot path and external verifier tests
+        run: pytest tests/test_copilot_path.py -v
