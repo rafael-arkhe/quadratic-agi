@@ -4,10 +4,11 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    write_frame, DaemonInitError, DaemonService, ExecutedSession, PeerAuthPolicy,
-    SessionExecutionError, SessionExecutor,
+    run_unix_server_with_shutdown, write_frame, DaemonInitError, DaemonJournal, DaemonService,
+    ExecutedSession, JournalBackend, PeerAuthPolicy, SessionExecutionError, SessionExecutor,
+    SocketCleanupGuard, CRASH_RECOVERY_QUARANTINE_REASON,
 };
-use arkhe_jules_journal::FileJournal;
+use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
     approval_signing_payload, verify_worker_record_offline, DispatchPermit, SignerRole,
     TrustRootError, TrustRootKeyEntry, TrustRootManifest,
@@ -20,7 +21,9 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::UnixStream;
+use tokio::sync::{oneshot, Notify};
 
 const APPROVER_ID: &str = "approver-prod-1";
 const VERIFIER_ID: &str = "verifier-prod-1";
@@ -180,7 +183,7 @@ impl TestEnv {
             executor,
             manifest,
             policy_digest: ContentHash::hash(b"v1"),
-            journal_path: std::env::temp_dir().join(format!("{unique}-journal.json")),
+            journal_path: std::env::temp_dir().join(format!("{unique}-journal.db")),
             socket_path: std::env::temp_dir().join(format!("{unique}.sock")),
         }
     }
@@ -222,14 +225,22 @@ impl TestEnv {
     }
 
     async fn build_service(&self) -> Result<Arc<DaemonService>, DaemonInitError> {
-        let journal = Arc::new(FileJournal::open(&self.journal_path).unwrap());
+        self.build_service_with_executor(self.executor.clone())
+            .await
+    }
+
+    async fn build_service_with_executor(
+        &self,
+        executor: Arc<dyn SessionExecutor>,
+    ) -> Result<Arc<DaemonService>, DaemonInitError> {
+        let journal = Arc::new(DaemonJournal::open_sqlite(&self.journal_path).unwrap());
         let service = DaemonService::try_new(
             &self.manifest,
             &self.root_signing_key.verifying_key(),
             self.policy_digest,
             journal,
             self.worker_kms.clone(),
-            self.executor.clone(),
+            executor,
         )
         .await?;
         Ok(Arc::new(service))
@@ -239,6 +250,8 @@ impl TestEnv {
 impl Drop for TestEnv {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.journal_path);
+        let _ = std::fs::remove_file(format!("{}-wal", self.journal_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.journal_path.display()));
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -282,7 +295,7 @@ async fn end_to_end_daemon_ipc_kms_signing_and_offline_audit_verification() {
 
     let result = match resp {
         DaemonResponse::Ok(r) => r,
-        DaemonResponse::Health { .. } => panic!("expected Ok, got Health"),
+        DaemonResponse::Health(h) => panic!("expected Ok, got Health({h:?})"),
         DaemonResponse::Error { code, message } => panic!("expected Ok, got [{code}] {message}"),
     };
 
@@ -480,12 +493,11 @@ async fn ipc_health_request_and_cli_check_health_probe() {
 
     let resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
     match resp {
-        DaemonResponse::Health {
-            ready,
-            trust_root_digest,
-        } => {
-            assert!(ready);
-            assert_eq!(trust_root_digest, service.trust_root_digest());
+        DaemonResponse::Health(health) => {
+            assert!(health.ready);
+            assert!(!health.shutting_down);
+            assert_eq!(health.journal_mode, "wal");
+            assert_eq!(health.trust_root_digest, service.trust_root_digest());
         }
         other => panic!("expected Health response, got {other:?}"),
     }
@@ -505,6 +517,7 @@ async fn ipc_health_request_and_cli_check_health_probe() {
     );
     let stdout_json: serde_json::Value = serde_json::from_slice(&healthy_out.stdout).unwrap();
     assert_eq!(stdout_json["ready"], true);
+    assert_eq!(stdout_json["journal_mode"], "wal");
 
     server_handle.abort();
 
@@ -520,4 +533,466 @@ async fn ipc_health_request_and_cli_check_health_probe() {
         !unhealthy_out.status.success(),
         "expected non-zero exit for unreachable daemon"
     );
+}
+
+struct BlockingSessionExecutor {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    hang_forever: bool,
+}
+
+#[async_trait]
+impl SessionExecutor for BlockingSessionExecutor {
+    async fn execute_permitted_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        self.entered.notify_waiters();
+        if self.hang_forever {
+            std::future::pending::<()>().await;
+        } else {
+            self.release.notified().await;
+        }
+        Ok(ExecutedSession {
+            session_name: "sessions/mock-blocking-1".into(),
+            plan: serde_json::json!({"plan": "apply fix"}),
+            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".into(),
+            diff_source: "mock".into(),
+            tests: vec![JulesTestResult {
+                command: "cargo test".into(),
+                stdout: "test result: ok".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            }],
+            vm_attestation: "mock-attestation".into(),
+            completed_at: Timestamp::from_secs(1_700_000_050),
+        })
+    }
+}
+
+#[tokio::test]
+async fn sqlite_journal_defaults_to_wal_full_sync_and_protects_legacy_json() {
+    let env = TestEnv::new("sqlite-wal-and-legacy");
+    let journal = DaemonJournal::open_sqlite(&env.journal_path).unwrap();
+    assert_eq!(journal.journal_mode().unwrap(), "wal");
+    // SQLite PRAGMA synchronous = FULL corresponds to numeric value 2.
+    assert_eq!(journal.synchronous_mode().unwrap(), Some(2));
+
+    // Legacy JSON file must not be overwritten when SQLite backend is selected.
+    let legacy_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-legacy-json-{}-{}.json",
+        std::process::id(),
+        Timestamp::now().0
+    ));
+    {
+        let legacy = FileJournal::open(&legacy_path).unwrap();
+        let op = ContentHash::hash(b"legacy-op");
+        let params = ContentHash::hash(b"legacy-params");
+        legacy.admit_operation(op, params).unwrap();
+    }
+    let original_bytes = std::fs::read(&legacy_path).unwrap();
+
+    let sqlite_err = DaemonJournal::open_with_backend(&legacy_path, JournalBackend::Sqlite);
+    assert!(
+        sqlite_err.is_err(),
+        "opening a legacy JSON file with SQLite backend must fail closed"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_path).unwrap(),
+        original_bytes,
+        "legacy JSON file bytes must remain untouched"
+    );
+
+    let file_journal = DaemonJournal::open_with_backend(&legacy_path, JournalBackend::File)
+        .expect("explicit --journal-backend=file must open legacy JSON");
+    assert_eq!(file_journal.journal_mode().unwrap(), "file");
+
+    let _ = std::fs::remove_file(&legacy_path);
+    let _ = std::fs::remove_file(format!("{}.lock", legacy_path.display()));
+}
+
+#[tokio::test]
+async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconciliation() {
+    let env = TestEnv::new("startup-quarantine");
+    let op_inflight_1 = ContentHash::hash(b"op-inflight-1");
+    let op_inflight_2 = ContentHash::hash(b"op-inflight-2");
+    let op_existing_manual = ContentHash::hash(b"op-existing-manual");
+    let op_completed = ContentHash::hash(b"op-completed");
+    let params = ContentHash::hash(b"params");
+
+    // Seed SQLite journal simulating a crash with 2 InFlight entries, 1 existing manual entry, and 1 Completed entry.
+    {
+        let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+        sqlite.admit_operation(op_inflight_1, params).unwrap();
+        sqlite
+            .acquire_lease(op_inflight_1, params, "lease-crash-1")
+            .unwrap();
+
+        sqlite.admit_operation(op_inflight_2, params).unwrap();
+        sqlite
+            .acquire_lease(op_inflight_2, params, "lease-crash-2")
+            .unwrap();
+
+        sqlite.admit_operation(op_existing_manual, params).unwrap();
+        sqlite
+            .mark_manual_reconciliation_with_reason(op_existing_manual, "prior operator hold")
+            .unwrap();
+
+        sqlite.admit_operation(op_completed, params).unwrap();
+        sqlite
+            .mark_completed(op_completed, b"{\"ok\":true}".to_vec())
+            .unwrap();
+    }
+
+    // Starting DaemonService must quarantine InFlight entries deterministically with zero remote dispatches.
+    let service = env.build_service().await.unwrap();
+    assert_eq!(env.executor.dispatches(), 0);
+    assert_eq!(service.journal_mode(), "wal");
+    assert_eq!(service.startup_quarantined_count(), 2);
+    assert_eq!(service.pending_reconciliation_count().unwrap(), 3);
+
+    // Inspect SQLite directly to verify states and crash-recovery reasons.
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    for op in [op_inflight_1, op_inflight_2] {
+        let entry = sqlite.get_entry(&op).unwrap().unwrap();
+        assert_eq!(entry.status, Status::ManualReconciliationRequired);
+        assert_eq!(
+            entry.failure_reason.as_deref(),
+            Some(CRASH_RECOVERY_QUARANTINE_REASON)
+        );
+    }
+    let existing = sqlite.get_entry(&op_existing_manual).unwrap().unwrap();
+    assert_eq!(existing.status, Status::ManualReconciliationRequired);
+    assert_eq!(
+        existing.failure_reason.as_deref(),
+        Some("prior operator hold")
+    );
+    assert_eq!(
+        sqlite.get_status(&op_completed).unwrap(),
+        Some(Status::Completed)
+    );
+
+    // Verify Health IPC reports wal mode, trust_root_digest, and pending_reconciliation_count == 3.
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle = tokio::spawn(run_unix_server_with_shutdown(
+        listener,
+        service.clone(),
+        auth,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_secs(5),
+    ));
+
+    let resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    match resp {
+        DaemonResponse::Health(health) => {
+            assert!(health.ready);
+            assert!(!health.shutting_down);
+            assert_eq!(health.journal_mode, "wal");
+            assert_eq!(health.trust_root_digest, service.trust_root_digest());
+            assert_eq!(health.active_requests, 0);
+            assert_eq!(health.pending_reconciliation_count, 3);
+        }
+        other => panic!("expected Health response, got {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap().unwrap();
+    assert!(!env.socket_path.exists());
+}
+
+#[tokio::test]
+async fn health_ipc_reports_active_requests_and_rejects_unauthorized_peer() {
+    let env = TestEnv::new("health-active-and-auth");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executor = Arc::new(BlockingSessionExecutor {
+        entered: entered.clone(),
+        release: release.clone(),
+        hang_forever: false,
+    });
+    let service = env.build_service_with_executor(executor).await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle = tokio::spawn(run_unix_server_with_shutdown(
+        listener,
+        service.clone(),
+        auth,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_secs(5),
+    ));
+
+    let approval = env.sign_approval(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "check active health",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let socket_path = env.socket_path.clone();
+    let entered_wait = entered.notified();
+    let session_task = tokio::spawn(async move {
+        send_ipc(
+            &socket_path,
+            &DaemonRequest::RunSession(RunSessionRequest {
+                repo: "rafael-arkhe/quadratic-agi".into(),
+                branch: "main".into(),
+                prompt: "check active health".into(),
+                approvals: vec![approval],
+            }),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("session should enter executor");
+
+    // While session is in flight, Health must report active_requests == 1.
+    let resp = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    match resp {
+        DaemonResponse::Health(health) => {
+            assert!(health.ready);
+            assert_eq!(health.journal_mode, "wal");
+            assert_eq!(health.trust_root_digest, service.trust_root_digest());
+            assert_eq!(health.active_requests, 1);
+            assert_eq!(health.pending_reconciliation_count, 0);
+        }
+        other => panic!("expected Health response, got {other:?}"),
+    }
+
+    release.notify_waiters();
+    let session_resp = session_task.await.unwrap();
+    assert!(matches!(session_resp, DaemonResponse::Ok(_)));
+
+    // After completion, active_requests returns to 0.
+    let resp_after = send_ipc(&env.socket_path, &DaemonRequest::Health).await;
+    match resp_after {
+        DaemonResponse::Health(health) => assert_eq!(health.active_requests, 0),
+        other => panic!("expected Health response, got {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap().unwrap();
+
+    // Unauthorized UID sending Health must be rejected with unauthorized_peer.
+    let env_unauth = TestEnv::new("health-unauth");
+    let service_unauth = env_unauth.build_service().await.unwrap();
+    let listener_unauth = bind_restricted_unix_listener(&env_unauth.socket_path).unwrap();
+    let deny_all = Arc::new(PeerAuthPolicy::from_uids([u32::MAX - 1]));
+    let (tx_u, rx_u) = oneshot::channel();
+    let server_unauth = tokio::spawn(run_unix_server_with_shutdown(
+        listener_unauth,
+        service_unauth,
+        deny_all,
+        async move {
+            let _ = rx_u.await;
+        },
+        Duration::from_secs(5),
+    ));
+
+    let resp_unauth = send_ipc(&env_unauth.socket_path, &DaemonRequest::Health).await;
+    assert!(matches!(
+        resp_unauth,
+        DaemonResponse::Error { ref code, .. } if code == "unauthorized_peer"
+    ));
+
+    let _ = tx_u.send(());
+    server_unauth.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn graceful_shutdown_drains_active_session_rejects_new_requests_and_deletes_socket() {
+    let env = TestEnv::new("graceful-drain");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executor = Arc::new(BlockingSessionExecutor {
+        entered: entered.clone(),
+        release: release.clone(),
+        hang_forever: false,
+    });
+    let service = env.build_service_with_executor(executor).await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle = tokio::spawn(run_unix_server_with_shutdown(
+        listener,
+        service.clone(),
+        auth,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_secs(5),
+    ));
+
+    let approval = env.sign_approval(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "drain active session",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let socket_path = env.socket_path.clone();
+    let entered_wait = entered.notified();
+    let session_task = tokio::spawn(async move {
+        send_ipc(
+            &socket_path,
+            &DaemonRequest::RunSession(RunSessionRequest {
+                repo: "rafael-arkhe/quadratic-agi".into(),
+                branch: "main".into(),
+                prompt: "drain active session".into(),
+                approvals: vec![approval],
+            }),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("session should be in flight");
+
+    // Trigger shutdown while session is active.
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // New RunSession requests must be rejected with shutting_down.
+    let rejected = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "after shutdown".into(),
+            approvals: vec![],
+        })
+        .await;
+    assert!(matches!(
+        rejected,
+        DaemonResponse::Error { ref code, .. } if code == "shutting_down"
+    ));
+
+    // New Unix connections must no longer be accepted once shutdown stops the listener.
+    assert!(
+        UnixStream::connect(&env.socket_path).await.is_err(),
+        "listener should stop accepting new connections during shutdown"
+    );
+
+    // Release active session so it drains cleanly within the timeout.
+    release.notify_waiters();
+    let session_resp = tokio::time::timeout(Duration::from_secs(5), session_task)
+        .await
+        .expect("active session should complete before drain timeout")
+        .unwrap();
+    assert!(matches!(session_resp, DaemonResponse::Ok(_)));
+
+    // Server must exit cleanly and remove the Unix socket file.
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("server should exit cleanly after drain")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !env.socket_path.exists(),
+        "Unix socket file must be removed on graceful shutdown"
+    );
+}
+
+#[tokio::test]
+async fn forced_shutdown_aborts_hanging_session_after_timeout_and_deletes_socket() {
+    let env = TestEnv::new("forced-timeout");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executor = Arc::new(BlockingSessionExecutor {
+        entered: entered.clone(),
+        release,
+        hang_forever: true,
+    });
+    let service = env.build_service_with_executor(executor).await.unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle = tokio::spawn(run_unix_server_with_shutdown(
+        listener,
+        service.clone(),
+        auth,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_millis(150),
+    ));
+
+    let approval = env.sign_approval(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "hang past timeout",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let socket_path = env.socket_path.clone();
+    let entered_wait = entered.notified();
+    let _hanging_client = tokio::spawn(async move {
+        let mut stream = UnixStream::connect(&socket_path).await.unwrap();
+        let bytes = serde_json::to_vec(&DaemonRequest::RunSession(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "hang past timeout".into(),
+            approvals: vec![approval],
+        }))
+        .unwrap();
+        let _ = write_frame(&mut stream, &bytes, MAX_IPC_FRAME_BYTES).await;
+        let _ = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("hanging session should enter executor");
+    assert_eq!(service.active_requests(), 1);
+
+    let _ = shutdown_tx.send(());
+
+    // Server must abort the hanging task after 150ms and exit without hanging.
+    tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("server must not hang past shutdown timeout")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(service.active_requests(), 0);
+    assert!(
+        !env.socket_path.exists(),
+        "Unix socket file must be removed even after forced drain abort"
+    );
+}
+
+#[test]
+fn socket_cleanup_guard_does_not_delete_replaced_inode() {
+    let base = format!(
+        "arkhe-jules-guard-test-{}-{}",
+        std::process::id(),
+        Timestamp::now().0
+    );
+    let path = std::env::temp_dir().join(format!("{base}.sock"));
+    let replacement = std::env::temp_dir().join(format!("{base}.replacement"));
+    std::fs::write(&path, b"first").unwrap();
+    let guard = SocketCleanupGuard::capture(path.clone());
+
+    // Create the replacement file while `path` still exists so it gets a distinct inode,
+    // then atomically rename it over `path`.
+    std::fs::write(&replacement, b"second").unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+
+    drop(guard);
+    assert!(
+        path.exists(),
+        "SocketCleanupGuard must not remove a path replaced by another inode"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    let _ = std::fs::remove_file(&path);
 }
