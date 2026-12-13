@@ -1,11 +1,7 @@
-#[allow(dead_code, unused_imports)]
-mod canonical;
-#[allow(dead_code)]
-mod digest;
-#[allow(dead_code)]
-mod evidence;
+pub mod canonical;
+pub mod evidence;
 
-use crate::evidence::AttestationRecord;
+use evidence::AttestationRecord;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -25,6 +21,10 @@ fn build_record(
     signature_algorithm: Option<String>,
     signer_public_key: Option<Vec<u8>>,
     signature: Option<Vec<u8>>,
+    ed25519_public_key: Option<Vec<u8>>,
+    ed25519_signature: Option<Vec<u8>>,
+    mldsa65_public_key: Option<Vec<u8>>,
+    mldsa65_signature: Option<Vec<u8>>,
 ) -> AttestationRecord {
     AttestationRecord {
         name,
@@ -40,11 +40,15 @@ fn build_record(
         signature_algorithm,
         signer_public_key,
         signature,
+        ed25519_public_key,
+        ed25519_signature,
+        mldsa65_public_key,
+        mldsa65_signature,
     }
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode_attestation_cbor<'py>(
     py: Python<'py>,
@@ -61,6 +65,10 @@ fn encode_attestation_cbor<'py>(
     signature_algorithm: Option<String>,
     signer_public_key: Option<Vec<u8>>,
     signature: Option<Vec<u8>>,
+    ed25519_public_key: Option<Vec<u8>>,
+    ed25519_signature: Option<Vec<u8>>,
+    mldsa65_public_key: Option<Vec<u8>>,
+    mldsa65_signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -76,6 +84,10 @@ fn encode_attestation_cbor<'py>(
         signature_algorithm,
         signer_public_key,
         signature,
+        ed25519_public_key,
+        ed25519_signature,
+        mldsa65_public_key,
+        mldsa65_signature,
     );
     PyBytes::new(py, &rec.to_canonical_cbor())
 }
@@ -88,7 +100,7 @@ fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_digest(
     name: String,
@@ -104,6 +116,10 @@ fn attestation_digest(
     signature_algorithm: Option<String>,
     signer_public_key: Option<Vec<u8>>,
     signature: Option<Vec<u8>>,
+    ed25519_public_key: Option<Vec<u8>>,
+    ed25519_signature: Option<Vec<u8>>,
+    mldsa65_public_key: Option<Vec<u8>>,
+    mldsa65_signature: Option<Vec<u8>>,
 ) -> String {
     let rec = build_record(
         name,
@@ -119,12 +135,16 @@ fn attestation_digest(
         signature_algorithm,
         signer_public_key,
         signature,
+        ed25519_public_key,
+        ed25519_signature,
+        mldsa65_public_key,
+        mldsa65_signature,
     );
     hex::encode(rec.compute_digest())
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None))]
+#[pyo3(signature = (name, item_count, falsifier_count, status, artifact_hash, tree_commit, counterexamples_executed=0, counterexamples_survived=0, counterexamples_equivalent=0, record_hash=None, signature_algorithm=None, signer_public_key=None, signature=None, ed25519_public_key=None, ed25519_signature=None, mldsa65_public_key=None, mldsa65_signature=None))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_signing_message<'py>(
     py: Python<'py>,
@@ -141,6 +161,10 @@ fn attestation_signing_message<'py>(
     signature_algorithm: Option<String>,
     signer_public_key: Option<Vec<u8>>,
     signature: Option<Vec<u8>>,
+    ed25519_public_key: Option<Vec<u8>>,
+    ed25519_signature: Option<Vec<u8>>,
+    mldsa65_public_key: Option<Vec<u8>>,
+    mldsa65_signature: Option<Vec<u8>>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -156,6 +180,10 @@ fn attestation_signing_message<'py>(
         signature_algorithm,
         signer_public_key,
         signature,
+        ed25519_public_key,
+        ed25519_signature,
+        mldsa65_public_key,
+        mldsa65_signature,
     );
     PyBytes::new(py, &rec.signing_message())
 }

@@ -63,6 +63,9 @@ jobs:
       - name: Check golden vectors for drift
         run: uv run --offline --no-sync python scripts/generate_vectors.py --check
 
+      - name: Check federated vector index for drift
+        run: python3 scripts/generate_vector_index.py --check
+
       - name: Check pt-BR locale guard
         run: python3 scripts/check_pt_br_locale.py
 
@@ -93,6 +96,8 @@ jobs:
           - workspace: arkhe-jules
             run_golden_vectors: false
           - workspace: arkhe-linux/verify/arkhe-verify-host
+            run_golden_vectors: false
+          - workspace: crates/arkhe-mmr
             run_golden_vectors: false
 
     defaults:
@@ -127,7 +132,7 @@ jobs:
 
       - name: Run golden vector verification suite
         if: ${{ matrix.run_golden_vectors }}
-        run: cargo test -p integration-tests --test golden_vectors
+        run: cargo test -p arkhe-crypto --test unified_golden_vectors
 
       - name: Run tests
         run: cargo test --locked --workspace
@@ -166,11 +171,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: ""
       - name: Install pre-commit and PyYAML
         run: python -m pip install --no-cache-dir pre-commit pyyaml
       - name: Validate .pre-commit-config.yaml syntax
