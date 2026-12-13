@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arkhe_wormgraph::{current_unix_timestamp, EvidentialLogClient, UnixEvidentialClient};
+use arkhe_evidence_client::EvidentialLogClient;
 
 use crate::autonomy::{Action, Operation};
 use crate::capabilities::{Capability, CapabilityNamespace};
@@ -177,19 +177,21 @@ pub struct Executor<E: Effect> {
 }
 
 impl<E: Effect> Executor<E> {
-    pub fn new(effect: E) -> Self {
-        Self::with_evidential_client(effect, UnixEvidentialClient::from_env())
+    /// Cria o executor exigindo explicitamente um cliente remoto compartilhado
+    /// [`EvidentialLogClient`] (sem daemon em processo).
+    pub fn new(effect: E, evidential_client: Arc<dyn EvidentialLogClient>) -> Self {
+        Self {
+            effect,
+            evidential_client,
+            governance_hook: None,
+        }
     }
 
     pub fn with_evidential_client(
         effect: E,
         evidential_client: Arc<dyn EvidentialLogClient>,
     ) -> Self {
-        Self {
-            effect,
-            evidential_client,
-            governance_hook: None,
-        }
+        Self::new(effect, evidential_client)
     }
 
     /// Configura o predicado de governança pré-execução exigido para aprovar `Operation::ModelUpdate`.
@@ -206,29 +208,28 @@ impl<E: Effect> Executor<E> {
     }
 
     /// Executa uma ação autorizada. Exige o token `AuthorizedAction` portador de prova,
-    /// valida o vínculo criptográfico com a operação e a capacidade exigida, verifica o
-    /// gancho de aprovação de governança para `Operation::ModelUpdate`, e registra
-    /// intenção + resultado no daemon evidencial isolado em modo fail-closed.
+    /// registra negação de capacidade, valida o vínculo criptográfico com a operação e a
+    /// capacidade exigida, verifica o gancho de aprovação de governança para
+    /// `Operation::ModelUpdate`, e registra intenção + resultado no serviço evidencial
+    /// remoto em modo fail-closed com carimbo monotônico emitido pelo enclave.
     pub fn run(&self, auth: AuthorizedAction, required: &Capability) -> Result<(), String> {
-        if let Err(err) = auth.verify_binding(required) {
-            if !auth.capabilities.has(required) {
-                let denial_payload = serde_json::to_vec(&serde_json::json!({
-                    "kind": "executor.capability_denied",
-                    "operation": auth.action.operation.kind_name(),
-                    "operation_digest": hex::encode(auth.operation_digest.0),
-                    "required_capability": required.0,
-                }))
-                .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
-                let ts = current_unix_timestamp()
-                    .map_err(|e| format!("evidential clock failed closed: {e}"))?;
-                self.evidential_client
-                    .append(denial_payload, ts)
-                    .map_err(|e| {
-                        format!("evidential log failed closed on capability denial: {e}")
-                    })?;
-            }
-            return Err(err);
+        if !auth.capabilities.has(required) {
+            let denial_payload = serde_json::to_vec(&serde_json::json!({
+                "kind": "executor.capability_denied",
+                "operation": auth.action.operation.kind_name(),
+                "operation_digest": hex::encode(auth.operation_digest.0),
+                "required_capability": required.0,
+            }))
+            .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
+
+            self.evidential_client
+                .append(denial_payload)
+                .map_err(|e| format!("evidential log failed closed on capability denial: {e}"))?;
+
+            return Err(format!("capability {} not granted", required.0));
         }
+
+        auth.verify_binding(required)?;
 
         if matches!(auth.action.operation, Operation::ModelUpdate(_)) {
             let approved = self
@@ -253,10 +254,8 @@ impl<E: Effect> Executor<E> {
         }))
         .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
 
-        let intent_ts =
-            current_unix_timestamp().map_err(|e| format!("evidential clock failed closed: {e}"))?;
         self.evidential_client
-            .append(intent_payload, intent_ts)
+            .append(intent_payload)
             .map_err(|e| format!("evidential log failed closed before execution: {e}"))?;
 
         let result = self.effect.apply(&auth.action);
@@ -269,10 +268,8 @@ impl<E: Effect> Executor<E> {
         }))
         .map_err(|e| format!("evidential serialization failed closed: {e}"))?;
 
-        let completion_ts =
-            current_unix_timestamp().map_err(|e| format!("evidential clock failed closed: {e}"))?;
         self.evidential_client
-            .append(completion_payload, completion_ts)
+            .append(completion_payload)
             .map_err(|e| format!("evidential log failed closed after execution: {e}"))?;
 
         result
@@ -283,6 +280,7 @@ impl<E: Effect> Executor<E> {
 mod tests {
     use super::*;
     use crate::autonomy::{Action, Operation};
+    use arkhe_evidence_client::LocalDevSimulatorClient;
     use std::sync::Mutex;
 
     struct RecordingEffect {
@@ -310,47 +308,48 @@ mod tests {
     }
 
     #[test]
-    fn executor_requires_capability() {
+    fn executor_requires_capability_and_logs_denial_with_monotonic_timestamp() {
+        let client = LocalDevSimulatorClient::new_arc();
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let client =
-            arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("ephemeral test daemon");
-        let executor = Executor::with_evidential_client(effect, Arc::clone(&client));
+        let executor = Executor::new(effect, Arc::clone(&client));
         let auth = mint_test_token(CapabilityNamespace::new(), None);
         let required = Capability("write".into());
         assert!(executor.run(auth, &required).is_err());
 
-        let records = client.all_records().expect("all_records");
+        let records = client.all_records().unwrap();
         assert_eq!(records.len(), 1);
-        let event: serde_json::Value =
-            serde_json::from_slice(&records[0].payload).expect("valid json payload");
-        assert_eq!(event["kind"], "executor.capability_denied");
-        assert_eq!(event["required_capability"], "write");
+        assert!(records[0].timestamp > 0);
+        let payload: serde_json::Value = serde_json::from_slice(&records[0].payload).unwrap();
+        assert_eq!(payload["kind"], "executor.capability_denied");
+        assert_eq!(payload["required_capability"], "write");
     }
 
     #[test]
-    fn executor_runs_with_valid_proof_token_and_capability() {
+    fn executor_runs_with_valid_proof_token_and_logs_monotonic_timestamps() {
+        let client = LocalDevSimulatorClient::new_arc();
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let client =
-            arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("ephemeral test daemon");
-        let executor = Executor::with_evidential_client(effect, client);
+        let executor = Executor::new(effect, Arc::clone(&client));
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("test".into()));
         let auth = mint_test_token(caps, Some(Capability("test".into())));
         assert!(executor.run(auth, &Capability("test".into())).is_ok());
+
+        let records = client.all_records().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records[1].timestamp > records[0].timestamp);
     }
 
     #[test]
     fn executor_rejects_tampered_digest_or_mismatched_capability() {
+        let client = LocalDevSimulatorClient::new_arc();
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let client =
-            arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("ephemeral test daemon");
-        let executor = Executor::with_evidential_client(effect, client);
+        let executor = Executor::new(effect, Arc::clone(&client));
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("test".into()));
         caps.grant(Capability("other".into()));
@@ -414,7 +413,7 @@ mod tests {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let executor = Executor::new(effect);
+        let executor = Executor::new(effect, LocalDevSimulatorClient::new_arc());
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("model_update".into()));
         let auth = mint_model_update_token(caps);
@@ -429,7 +428,8 @@ mod tests {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let executor = Executor::new(effect).with_governance_hook(|_| false);
+        let executor = Executor::new(effect, LocalDevSimulatorClient::new_arc())
+            .with_governance_hook(|_| false);
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("model_update".into()));
         let auth = mint_model_update_token(caps);
@@ -443,9 +443,7 @@ mod tests {
         let effect = RecordingEffect {
             calls: Mutex::new(Vec::new()),
         };
-        let client =
-            arkhe_wormgraph::spawn_ephemeral_isolated_client().expect("ephemeral test daemon");
-        let executor = Executor::with_evidential_client(effect, client)
+        let executor = Executor::new(effect, LocalDevSimulatorClient::new_arc())
             .with_governance_hook(|a| matches!(a.operation, Operation::ModelUpdate(_)));
         let mut caps = CapabilityNamespace::new();
         caps.grant(Capability("model_update".into()));
