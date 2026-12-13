@@ -170,6 +170,11 @@ class CognitionBridgeConfig:
         "TRIGGER_AGRESSIVE_PURGE",
         "SCALE_UP_RESOURCES",
     )
+    allowed_actions: tuple[str, ...] = (
+        "MAINTAIN_STEADY_STATE",
+        "OPTIMIZE_CONGESTION",
+        "COLLECT_METRICS",
+    )
 
     def __post_init__(self) -> None:
         effective_policy = self.policy

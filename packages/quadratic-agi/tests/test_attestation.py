@@ -8,6 +8,7 @@ from arkhe_attestation import (
 )
 from quadratic_agi.train.attestation import (
     VerifierAttestation,
+    attest_evaluation_summary,
     evaluate_verifier,
 )
 
