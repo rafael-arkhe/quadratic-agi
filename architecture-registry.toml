@@ -8,6 +8,16 @@ schema_version = 1
 canonical_source = "rafael-arkhe/arkhe-chain"
 canonical_registry_path = "architecture-registry.toml"
 
+[constitutional_manifest]
+version = "1.0.0"
+canonical_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "formal/constitutional_invariants.json"
+sha256 = "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
+pt_br_invariants_sha256 = "952512b145189b6ac3ea78d412484a26dfaccc3f6708334670284322a7a5f750"
+en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b9151243aca994"
+architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
+min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
+
 [toolchain]
 rust_edition = "2021"
 baremetal_edition = "2024"
