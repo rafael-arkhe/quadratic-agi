@@ -1,10 +1,11 @@
+use crate::journal::DaemonJournal;
 use crate::policy::{approval_evidence_hash, JulesPolicy};
-use arkhe_jules_client::JulesClient;
+use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
-    ContentHash, DaemonResponse, Did, RequestIdentity, RunSessionRequest, RunSessionResult,
-    Timestamp, WorkIntent, WorkIntentType,
+    ContentHash, DaemonResponse, Did, HealthStatus, RequestIdentity, RunSessionRequest,
+    RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
 };
-use arkhe_jules_journal::{AdmissionResult, FileJournal, JournalError};
+use arkhe_jules_journal::{AdmissionResult, JournalError, Status};
 use arkhe_jules_kernel::{
     ContainmentGate, DispatchPermit, Evidence, GateDecision, InMemoryEvidenceStore,
     SignerAttestation, SignerRole, TrustRootError, TrustRootManifest, TrustedKeyRegistry,
@@ -15,17 +16,35 @@ use arkhe_jules_worker::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
+
+/// Default per-session timeout used when polling remote sessions during reconciliation.
+pub const DEFAULT_RECONCILE_POLL_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub const CRASH_RECOVERY_QUARANTINE_REASON: &str =
+    "daemon crash recovery: operation was InFlight on startup and quarantined for manual reconciliation";
 
 #[derive(Debug, Error)]
 pub enum SessionExecutionError {
     #[error("remote session dispatch failed: {0}")]
     DispatchFailed(String),
+    #[error("ambiguous remote session dispatch failure: {0}")]
+    AmbiguousDispatchFailed(String),
     #[error("post-dispatch remote session monitoring failed: {0}")]
     PostDispatchFailed(String),
 }
 
+/// Metadata returned immediately after `create_session` succeeds, before waiting for completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedSession {
+    pub session_name: String,
+    pub session_url: Option<String>,
+}
+
+/// Completed remote session artifacts ready for signing and post-execution verification.
 #[derive(Debug, Clone)]
 pub struct ExecutedSession {
     pub session_name: String,
@@ -37,16 +56,36 @@ pub struct ExecutedSession {
     pub completed_at: Timestamp,
 }
 
+/// Single-poll status of an existing remote session used during crash recovery reconciliation.
+#[derive(Debug, Clone)]
+pub enum RemoteSessionStatus {
+    Completed(ExecutedSession),
+    Failed { reason: String },
+    Running { state: String },
+}
+
 /// Privileged remote session execution boundary requiring a sealed `DispatchPermit`.
+/// Split into `create_session`, `wait_for_completion`, and `poll_session` so the daemon
+/// can durably checkpoint `session_name` in SQLite before polling for completion.
 #[async_trait]
 pub trait SessionExecutor: Send + Sync {
-    async fn execute_permitted_session(
+    async fn create_session(
         &self,
         permit: &DispatchPermit,
         prompt: &str,
         repo: &str,
         branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError>;
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError>;
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError>;
 }
 
 /// Production `SessionExecutor` backed by `JulesClient` and `JULES_API_KEY`.
@@ -60,42 +99,20 @@ impl JulesSessionExecutor {
             client: JulesClient::new(api_key),
         }
     }
-}
 
-#[async_trait]
-impl SessionExecutor for JulesSessionExecutor {
-    async fn execute_permitted_session(
+    async fn fetch_completed_artifacts(
         &self,
-        permit: &DispatchPermit,
-        prompt: &str,
-        repo: &str,
-        branch: &str,
+        completed: Session,
+        session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
-        tracing::info!(
-            operation_id = %permit.operation_id(),
-            policy_digest = %permit.policy_digest(),
-            "dispatching permitted Jules session"
-        );
-        let session = self
-            .client
-            .create_session(permit, prompt, repo, branch)
-            .await
-            .map_err(|e| SessionExecutionError::DispatchFailed(e.to_string()))?;
-
-        tracing::info!(session = %session.name, "sessão criada");
-        let completed = self
-            .client
-            .wait_for_completion(&session.name, 120)
-            .await
-            .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
         let (diff, diff_source) = self
             .client
-            .extract_diff(&completed, &session.name)
+            .extract_diff(&completed, session_name)
             .await
             .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
         let activities = self
             .client
-            .get_activities(&session.name)
+            .get_activities(session_name)
             .await
             .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
 
@@ -112,7 +129,7 @@ impl SessionExecutor for JulesSessionExecutor {
             .unwrap_or_else(Timestamp::now);
 
         Ok(ExecutedSession {
-            session_name: session.name,
+            session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "from-activity"}),
             diff,
             diff_source: diff_source.to_string(),
@@ -123,12 +140,139 @@ impl SessionExecutor for JulesSessionExecutor {
     }
 }
 
+#[async_trait]
+impl SessionExecutor for JulesSessionExecutor {
+    async fn create_session(
+        &self,
+        permit: &DispatchPermit,
+        prompt: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        tracing::info!(
+            operation_id = %permit.operation_id(),
+            policy_digest = %permit.policy_digest(),
+            lease_id = %permit.lease_id(),
+            "dispatching permitted Jules session"
+        );
+        let session = self
+            .client
+            .create_session(permit, prompt, repo, branch)
+            .await
+            .map_err(|e| {
+                if e.is_ambiguous() {
+                    SessionExecutionError::AmbiguousDispatchFailed(e.to_string())
+                } else {
+                    SessionExecutionError::DispatchFailed(e.to_string())
+                }
+            })?;
+
+        tracing::info!(session = %session.name, url = ?session.url, "sessão criada");
+        Ok(CreatedSession {
+            session_name: session.name,
+            session_url: session.url,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        let completed = self
+            .client
+            .wait_for_completion(session_name, 120)
+            .await
+            .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
+        self.fetch_completed_artifacts(completed, session_name)
+            .await
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        let session = self
+            .client
+            .get_session(session_name)
+            .await
+            .map_err(|e| SessionExecutionError::PostDispatchFailed(e.to_string()))?;
+
+        match session.state.as_str() {
+            "COMPLETED" => {
+                let executed = self
+                    .fetch_completed_artifacts(session, session_name)
+                    .await?;
+                Ok(RemoteSessionStatus::Completed(executed))
+            }
+            "FAILED" => Ok(RemoteSessionStatus::Failed {
+                reason: "remote Jules session entered FAILED state".into(),
+            }),
+            other => Ok(RemoteSessionStatus::Running {
+                state: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredDaemonRequest {
+    repo: String,
+    branch: String,
+    prompt: String,
+    request_identity: ContentHash,
+    policy_digest: ContentHash,
+    created_at_secs: i64,
+}
+
+impl StoredDaemonRequest {
+    fn to_intent(&self) -> Result<WorkIntent, serde_json::Error> {
+        let parameters = serde_json::to_vec(&serde_json::json!({
+            "repo": self.repo,
+            "branch": self.branch,
+            "prompt": self.prompt,
+        }))?;
+        Ok(WorkIntent {
+            requested_by: Did("did:arkhe:user".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(self.repo.as_bytes()),
+            parameters,
+            context: vec![],
+            request_identity: RequestIdentity(self.request_identity),
+            created_at: Timestamp::from_secs(self.created_at_secs),
+        })
+    }
+}
+
+struct ActiveOperationGuard {
+    active: Arc<Mutex<HashSet<ContentHash>>>,
+    op_id: ContentHash,
+}
+
+impl ActiveOperationGuard {
+    fn new(active: Arc<Mutex<HashSet<ContentHash>>>, op_id: ContentHash) -> Self {
+        if let Ok(mut guard) = active.lock() {
+            guard.insert(op_id);
+        }
+        Self { active, op_id }
+    }
+}
+
+impl Drop for ActiveOperationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.op_id);
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum DaemonInitError {
     #[error("trust root verification failed: {0}")]
     TrustRoot(#[from] TrustRootError),
     #[error("KMS backend verification failed: {0}")]
     Kms(#[from] WorkerSignerError),
+    #[error("journal initialization or startup quarantine failed: {0}")]
+    Journal(#[from] JournalError),
     #[error("trust root manifest does not register a Worker key for '{module_id}'")]
     MissingWorkerKey { module_id: String },
     #[error("KMS verifying key does not match the Worker key registered for '{module_id}'")]
@@ -141,29 +285,56 @@ pub enum DaemonInitError {
     },
 }
 
+struct ActiveRequestGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ActiveRequestGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Privileged containment daemon service owning the verified trust root,
-/// `FileJournal`, external KMS `WorkerSigner`, and `SessionExecutor`.
+/// `DaemonJournal` (`SqliteJournal` or legacy `FileJournal`), external KMS `WorkerSigner`,
+/// and `SessionExecutor`.
 pub struct DaemonService {
     policy_digest: ContentHash,
-    journal: Arc<FileJournal>,
+    journal: Arc<DaemonJournal>,
+    journal_mode: String,
+    startup_quarantined_count: usize,
+    shutting_down: AtomicBool,
+    active_requests: AtomicUsize,
     keys: TrustedKeyRegistry,
     trust_root_digest: ContentHash,
     worker_signer: Arc<dyn WorkerSigner>,
     executor: Arc<dyn SessionExecutor>,
     review_policy: ReviewPolicy,
+    reconcile_poll_timeout: Duration,
+    active_operations: Arc<Mutex<HashSet<ContentHash>>>,
+    reconcile_lock: AsyncMutex<()>,
 }
 
 impl DaemonService {
-    /// Initializes `DaemonService` with fail-closed trust-root and KMS key checks:
+    /// Initializes `DaemonService` with fail-closed trust-root, KMS key, and journal startup quarantine checks:
     /// 1. Verifies `manifest` against `pinned_root_key`.
     /// 2. Queries `worker_signer.verifying_key()`.
     /// 3. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
     ///    the KMS-published public key (and `kms_key_version`, if pinned in the manifest).
+    /// 4. Queries journal mode and quarantines any stranded `InFlight` journal entries into
+    ///    `ManualReconciliationRequired` with a crash-recovery reason (without contacting remote APIs).
     pub async fn try_new(
         manifest: &TrustRootManifest,
         pinned_root_key: &VerifyingKey,
         policy_digest: ContentHash,
-        journal: Arc<FileJournal>,
+        journal: Arc<DaemonJournal>,
         worker_signer: Arc<dyn WorkerSigner>,
         executor: Arc<dyn SessionExecutor>,
     ) -> Result<Self, DaemonInitError> {
@@ -199,15 +370,73 @@ impl DaemonService {
             }
         }
 
+        let journal_mode = journal.journal_mode()?;
+        let reconcilable = journal.list_reconcilable()?;
+        let mut startup_quarantined_count = 0usize;
+        let mut pending_reconciliation_count = 0usize;
+
+        for entry in reconcilable {
+            match entry.status {
+                Status::InFlight => {
+                    journal.mark_manual_reconciliation_with_reason(
+                        entry.operation_id,
+                        CRASH_RECOVERY_QUARANTINE_REASON,
+                    )?;
+                    startup_quarantined_count += 1;
+                    pending_reconciliation_count += 1;
+                }
+                Status::ManualReconciliationRequired => {
+                    pending_reconciliation_count += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if startup_quarantined_count > 0 {
+            tracing::warn!(
+                journal_mode = %journal_mode,
+                startup_quarantined_count,
+                pending_reconciliation_count,
+                "quarantined stranded InFlight journal entries during daemon startup"
+            );
+        } else {
+            tracing::info!(
+                journal_mode = %journal_mode,
+                pending_reconciliation_count,
+                "daemon startup journal reconciliation scan complete"
+            );
+        }
+
         Ok(Self {
             policy_digest,
             journal,
+            journal_mode,
+            startup_quarantined_count,
+            shutting_down: AtomicBool::new(false),
+            active_requests: AtomicUsize::new(0),
             keys,
             trust_root_digest,
             worker_signer,
             executor,
             review_policy: ReviewPolicy::default(),
+            reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
+            active_operations: Arc::new(Mutex::new(HashSet::new())),
+            reconcile_lock: AsyncMutex::new(()),
         })
+    }
+
+    pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
+        self.review_policy = review_policy;
+        self
+    }
+
+    pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
+        self.reconcile_poll_timeout = timeout;
+        self
+    }
+
+    pub fn journal(&self) -> &Arc<SqliteJournal> {
+        &self.journal
     }
 
     pub fn trust_root_digest(&self) -> ContentHash {
@@ -218,10 +447,76 @@ impl DaemonService {
         self.policy_digest
     }
 
+    pub fn journal_mode(&self) -> &str {
+        &self.journal_mode
+    }
+
+    pub fn startup_quarantined_count(&self) -> usize {
+        self.startup_quarantined_count
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::SeqCst)
+    }
+
+    pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
+        let reconcilable = self.journal.list_reconcilable()?;
+        Ok(reconcilable
+            .into_iter()
+            .filter(|entry| entry.status == Status::ManualReconciliationRequired)
+            .count())
+    }
+
+    /// Returns daemon readiness, journal mode, verified trust root digest, active request count,
+    /// and pending manual reconciliation count.
+    pub fn handle_health(&self) -> DaemonResponse {
+        match self.pending_reconciliation_count() {
+            Ok(pending_reconciliation_count) => {
+                let shutting_down = self.is_shutting_down();
+                DaemonResponse::Health(HealthStatus {
+                    ready: !shutting_down,
+                    shutting_down,
+                    journal_mode: self.journal_mode.clone(),
+                    trust_root_digest: self.trust_root_digest,
+                    active_requests: self.active_requests(),
+                    pending_reconciliation_count,
+                })
+            }
+            Err(err) => DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: err.to_string(),
+            },
+        }
+    }
+
     /// Processes a session execution request from the thin CLI.
     /// Caller-supplied public keys are never accepted; only `key_id` + signature pairs
     /// verified against the daemon's signed trust root and `SignerRole::Approver` are honored.
     pub async fn handle_run_session(&self, req: RunSessionRequest) -> DaemonResponse {
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down and not accepting new sessions"
+                    .into(),
+            };
+        }
+        let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
+        if self.is_shutting_down() {
+            return DaemonResponse::Error {
+                code: "shutting_down".into(),
+                message: "arkhe-jules-daemon is shutting down and not accepting new sessions"
+                    .into(),
+            };
+        }
+
         if req.repo.trim().is_empty()
             || req.branch.trim().is_empty()
             || req.prompt.trim().is_empty()
@@ -246,16 +541,16 @@ impl DaemonService {
             }
         };
 
+        let created_at = Timestamp::now();
+        let request_identity = ContentHash::hash(format!("{}:{}", req.repo, req.branch).as_bytes());
         let intent = WorkIntent {
             requested_by: Did("did:arkhe:user".into()),
             intent_type: WorkIntentType::RunJulesSession,
             target: ContentHash::hash(req.repo.as_bytes()),
             parameters: parameters_bytes,
             context: vec![],
-            request_identity: RequestIdentity(ContentHash::hash(
-                format!("{}:{}", req.repo, req.branch).as_bytes(),
-            )),
-            created_at: Timestamp::now(),
+            request_identity: RequestIdentity(request_identity),
+            created_at,
         };
 
         let op_id = intent.operation_id();
@@ -308,6 +603,34 @@ impl DaemonService {
                     message: err.to_string(),
                 };
             }
+        }
+
+        let _active_guard = ActiveOperationGuard::new(self.active_operations.clone(), op_id);
+
+        let stored_req = StoredDaemonRequest {
+            repo: req.repo.clone(),
+            branch: req.branch.clone(),
+            prompt: req.prompt.clone(),
+            request_identity,
+            policy_digest: self.policy_digest,
+            created_at_secs: created_at.0,
+        };
+        let stored_req_bytes = match serde_json::to_vec(&stored_req) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = self.journal.mark_failed(op_id);
+                return DaemonResponse::Error {
+                    code: "serialization_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+        if let Err(err) = self.journal.set_request_payload(op_id, stored_req_bytes) {
+            let _ = self.journal.mark_failed(op_id);
+            return DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: err.to_string(),
+            };
         }
 
         let store = Arc::new(InMemoryEvidenceStore::new());
@@ -382,22 +705,76 @@ impl DaemonService {
             }
         };
 
-        // Dispatch permitted session through privileged executor.
-        let executed = match self
+        // Dispatch permitted session and immediately checkpoint session_name before waiting.
+        let created = match self
             .executor
-            .execute_permitted_session(&permit, &req.prompt, &req.repo, &req.branch)
+            .create_session(&permit, &req.prompt, &req.repo, &req.branch)
             .await
         {
-            Ok(executed) => executed,
+            Ok(created) => created,
             Err(SessionExecutionError::DispatchFailed(msg)) => {
-                let _ = self.journal.mark_failed(op_id);
+                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
                 return DaemonResponse::Error {
                     code: "dispatch_failed".into(),
                     message: msg,
                 };
             }
+            Err(SessionExecutionError::AmbiguousDispatchFailed(msg)) => {
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(op_id, &msg);
+                return DaemonResponse::Error {
+                    code: "dispatch_ambiguous".into(),
+                    message: msg,
+                };
+            }
             Err(SessionExecutionError::PostDispatchFailed(msg)) => {
-                let _ = self.journal.mark_manual_reconciliation(op_id);
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(op_id, &msg);
+                return DaemonResponse::Error {
+                    code: "post_dispatch_failed".into(),
+                    message: msg,
+                };
+            }
+        };
+
+        if let Err(err) = self.journal.record_session(
+            op_id,
+            permit.lease_id(),
+            &created.session_name,
+            created.session_url.as_deref(),
+        ) {
+            let reason = format!("failed to persist session_name in journal: {err}");
+            let _ = self
+                .journal
+                .mark_manual_reconciliation_with_reason(op_id, &reason);
+            return DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: reason,
+            };
+        }
+
+        let executed = match self
+            .executor
+            .wait_for_completion(&created.session_name)
+            .await
+        {
+            Ok(executed) => executed,
+            Err(SessionExecutionError::DispatchFailed(msg)) => {
+                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                return DaemonResponse::Error {
+                    code: "dispatch_failed".into(),
+                    message: msg,
+                };
+            }
+            Err(
+                SessionExecutionError::PostDispatchFailed(msg)
+                | SessionExecutionError::AmbiguousDispatchFailed(msg),
+            ) => {
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(op_id, &msg);
                 return DaemonResponse::Error {
                     code: "post_dispatch_failed".into(),
                     message: msg,
@@ -433,7 +810,9 @@ impl DaemonService {
         {
             Ok(signed) => signed,
             Err(err) => {
-                let _ = self.journal.mark_manual_reconciliation(op_id);
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(op_id, &err.to_string());
                 return DaemonResponse::Error {
                     code: "kms_signing_failed".into(),
                     message: err.to_string(),
