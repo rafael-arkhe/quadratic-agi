@@ -1220,6 +1220,7 @@ O conceito Arkhe Cloud usa nomenclatura levemente diferente. Mapeamento:
 - **Ministério da Gestão — Soberania digital** (jul 2025) — parceria Serpro/Dataprev
 - **Resolução BCB 195/2022** — SPI (Sistema de Pagamentos Instantâneos)
 - **LGPD (Lei 13.709/2018)** — `https://www.gov.br/anpd/pt-br`
+- **Decreto 13.135/2026 (Conformidade M6 / AGI-N1)** — controles técnicos obrigatórios de governança algorítmica, supervisão humana efetiva (copiloto sem autoridade sobre o efeito final), registro imutável de `consent_scope` com revogação *fail-closed*, compromisso criptográfico de PII sanitizado (`pii_commitment`) sem exposição de dados brutos em recibos, fixação explícita de versão de modelo (`pin`/`promote`/`resolve`) e trilha auditável verificável por script externo isolado (`scripts/verify_agi_n1_compliance.py`). A flag estática `lgpd_anonymization_opinion: false` do crate `arkhe-anonymize` nunca é tratada como aprovação legal automática.
 - **LC 214/2025** — reforma tributária, split payment tributário (art. 31)
 - **Lei 14.478/2022** — Cripto-Lei brasileira
 - **IN RFB 1888/2019** — declaração mensal de operações com criptoativos
