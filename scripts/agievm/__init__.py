@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from .anchor_relayer import (
+    COMPACT_SIGNATURE_LENGTH,
     FAIL_CLOSED_REJECTION_CODES,
     FEEPAY_ZERO_FEE,
+    REJECTED_HIGH_S_SIGNATURE,
     REJECTED_INVALID_SIGNATURE,
+    REJECTED_RATE_LIMIT_EXCEEDED,
     REJECTED_SPONSOR_EXHAUSTED,
     REJECTED_UNAUTHORIZED_RELAYER,
     REJECTED_UNKNOWN_EMITTER,
+    SECP256K1_N,
+    SECP256K1_N_DIV_2,
     SPONSOR_EXHAUSTED_MARKERS,
     AnchorReceiptPayload,
     JunoAnchorRelayer,
@@ -18,16 +23,23 @@ from .anchor_relayer import (
     build_junod_execute_cmd,
     classify_fail_closed_rejection,
     compute_anchor_receipt_digest,
+    is_low_s,
     is_sponsor_exhausted,
+    normalize_low_s,
 )
 
 __all__ = [
+    "COMPACT_SIGNATURE_LENGTH",
     "FAIL_CLOSED_REJECTION_CODES",
     "FEEPAY_ZERO_FEE",
+    "REJECTED_HIGH_S_SIGNATURE",
     "REJECTED_INVALID_SIGNATURE",
+    "REJECTED_RATE_LIMIT_EXCEEDED",
     "REJECTED_SPONSOR_EXHAUSTED",
     "REJECTED_UNAUTHORIZED_RELAYER",
     "REJECTED_UNKNOWN_EMITTER",
+    "SECP256K1_N",
+    "SECP256K1_N_DIV_2",
     "SPONSOR_EXHAUSTED_MARKERS",
     "AnchorReceiptPayload",
     "JunoAnchorRelayer",
@@ -37,5 +49,7 @@ __all__ = [
     "build_junod_execute_cmd",
     "classify_fail_closed_rejection",
     "compute_anchor_receipt_digest",
+    "is_low_s",
     "is_sponsor_exhausted",
+    "normalize_low_s",
 ]

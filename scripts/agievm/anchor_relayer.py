@@ -1,30 +1,38 @@
 #!/usr/bin/env python3
-"""Relayer fail-closed de ancoragem de recibos Arkhe–Juno via x/feepay (v1.2).
+"""Relayer fail-closed de ancoragem de recibos Arkhe–Juno via x/feepay (v1.3).
 
-Submete mensagens `anchor_receipt` no esquema v1.2 (`source_chain`,
+Submete mensagens `anchor_receipt` no esquema v1.2/v1.3 (`source_chain`,
 `receipt_hash`, `timestamp`, `emitter_address`, `signature`) ao contrato
 CosmWasm `ReceiptAnchor` na rede Juno utilizando `--fees 0ujuno` (`x/feepay`).
 
-Campos v1.2 do emissor (`ActionGate`):
+Campos do emissor (`ActionGate`):
 - `emitter_address`: chave pública secp256k1 em hexadecimal do `ActionGate` emissor.
 - `signature`: assinatura compacta `ECDSA_SECP256K1` de 64 bytes (`r || s`,
   low-`s`) codificada em base64 sobre
   `sha256(f"{source_chain}:{receipt_hash}:{timestamp}".encode("utf-8"))`.
 
-Falha de forma fechada (fail-closed) e retorna `False` imediatamente sem retry
-quando:
-- `emitter_address` ou `signature` estiver ausente/vazio antes do broadcast
-  (sem chamar RPC);
-- a resposta ou erro RPC/tx da Juno indicar esgotamento do patrocinador
-  (`sponsor exhausted` ou `out of gas`, case-insensitive) -> registra
-  `REJECTED_SPONSOR_EXHAUSTED`;
-- a resposta ou erro contiver `REJECTED_UNKNOWN_EMITTER`,
-  `REJECTED_INVALID_SIGNATURE` ou `REJECTED_UNAUTHORIZED_RELAYER`.
+Endurecimento de segurança v1.3:
+- Valida e normaliza a assinatura de 64 bytes para forma canônica low-`s`
+  (`s <= SECP256K1_N_DIV_2`) antes do broadcast (com opção fail-closed sem
+  normalização via `normalize_signature=False` e rejeição fail-closed de
+  assinaturas malformadas ou com tamanho diferente de 64 bytes antes do RPC).
+- Falha de forma fechada (fail-closed) e retorna `False` imediatamente sem retry
+  quando:
+  - `emitter_address` ou `signature` estiver ausente/vazio ou a assinatura for
+    inválida antes do broadcast (sem chamar RPC);
+  - a resposta ou erro RPC/tx da Juno indicar esgotamento do patrocinador
+    (`sponsor exhausted` ou `out of gas`, case-insensitive) -> registra
+    `REJECTED_SPONSOR_EXHAUSTED`;
+  - a resposta ou erro contiver `REJECTED_UNKNOWN_EMITTER`,
+    `REJECTED_INVALID_SIGNATURE`, `REJECTED_UNAUTHORIZED_RELAYER`,
+    `REJECTED_HIGH_S_SIGNATURE` ou `REJECTED_RATE_LIMIT_EXCEEDED`.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -32,10 +40,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 LOGGER = logging.getLogger(__name__)
+
+SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+SECP256K1_N_DIV_2 = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+COMPACT_SIGNATURE_LENGTH = 64
 
 FEEPAY_ZERO_FEE = "0ujuno"
 REJECTED_SPONSOR_EXHAUSTED = "REJECTED_SPONSOR_EXHAUSTED"
@@ -46,10 +58,14 @@ SPONSOR_EXHAUSTED_MARKERS: tuple[str, ...] = (
 REJECTED_UNKNOWN_EMITTER = "REJECTED_UNKNOWN_EMITTER"
 REJECTED_INVALID_SIGNATURE = "REJECTED_INVALID_SIGNATURE"
 REJECTED_UNAUTHORIZED_RELAYER = "REJECTED_UNAUTHORIZED_RELAYER"
+REJECTED_HIGH_S_SIGNATURE = "REJECTED_HIGH_S_SIGNATURE"
+REJECTED_RATE_LIMIT_EXCEEDED = "REJECTED_RATE_LIMIT_EXCEEDED"
 FAIL_CLOSED_REJECTION_CODES: tuple[str, ...] = (
     REJECTED_UNKNOWN_EMITTER,
     REJECTED_INVALID_SIGNATURE,
     REJECTED_UNAUTHORIZED_RELAYER,
+    REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_RATE_LIMIT_EXCEEDED,
 )
 
 DEFAULT_JUNOD_BIN = "junod"
@@ -82,6 +98,69 @@ def compute_anchor_receipt_digest(
     """Calcula o resumo SHA-256 canônico v1.2 para assinatura `ECDSA_SECP256K1`."""
     canonical = f"{source_chain}:{receipt_hash}:{timestamp}".encode()
     return hashlib.sha256(canonical).digest()
+
+
+def is_low_s(sig_bytes: bytes) -> bool:
+    """Retorna `True` se `sig_bytes` for uma assinatura compacta de 64 bytes com `1 <= s <= N/2`."""
+    if not isinstance(sig_bytes, (bytes, bytearray)):
+        return False
+    if len(sig_bytes) != COMPACT_SIGNATURE_LENGTH:
+        return False
+    s = int.from_bytes(sig_bytes[32:], "big")
+    return 1 <= s <= SECP256K1_N_DIV_2
+
+
+def normalize_low_s(sig_bytes: bytes, *, normalize: bool = True) -> bytes:
+    """Valida assinatura compacta secp256k1 de 64 bytes e normaliza para forma low-`s`.
+
+    Se `s > SECP256K1_N_DIV_2`:
+    - com `normalize=True` (padrão), substitui `s` por `SECP256K1_N - s`;
+    - com `normalize=False`, falha de forma fechada lançando `ValueError`
+      contendo `REJECTED_HIGH_S_SIGNATURE`.
+
+    Assinaturas que não sejam bytes de 64 bytes ou com `s` fora de `[1, N-1]`
+    lançam `ValueError`.
+    """
+    if not isinstance(sig_bytes, (bytes, bytearray)):
+        raise TypeError("Assinatura secp256k1 deve ser bytes.")
+    raw = bytes(sig_bytes)
+    if len(raw) != COMPACT_SIGNATURE_LENGTH:
+        raise ValueError(
+            f"Assinatura compacta secp256k1 deve ter {COMPACT_SIGNATURE_LENGTH} bytes "
+            f"(recebido: {len(raw)})."
+        )
+    s = int.from_bytes(raw[32:], "big")
+    if s == 0 or s >= SECP256K1_N:
+        raise ValueError(
+            "Componente s da assinatura secp256k1 fora do intervalo [1, N-1]."
+        )
+    if s > SECP256K1_N_DIV_2:
+        if not normalize:
+            raise ValueError(
+                f"{REJECTED_HIGH_S_SIGNATURE}: assinatura secp256k1 com s alto (s > N/2)."
+            )
+        low_s = SECP256K1_N - s
+        return raw[:32] + low_s.to_bytes(32, "big")
+    return raw
+
+
+def _prepare_signature_b64(
+    signature: str, *, normalize: bool = True
+) -> tuple[str, bool]:
+    """Decodifica base64, valida 64 bytes e aplica normalização/validação low-`s`.
+
+    Retorna `(signature_base64_normalizada, foi_normalizada)`.
+    """
+    stripped = signature.strip()
+    try:
+        decoded = base64.b64decode(stripped, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Assinatura base64 malformada: {exc}") from exc
+
+    normalized_bytes = normalize_low_s(decoded, normalize=normalize)
+    was_normalized = normalized_bytes != decoded
+    encoded = base64.b64encode(normalized_bytes).decode("ascii")
+    return encoded, was_normalized
 
 
 @dataclass(frozen=True)
@@ -141,6 +220,7 @@ class JunoRelayerConfig:
     max_retries: int = DEFAULT_MAX_RETRIES
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    normalize_signature: bool = True
 
     def __post_init__(self) -> None:
         if (
@@ -307,8 +387,11 @@ class JunoAnchorRelayer:
 
         Retorna `True` em caso de sucesso, ou `False` em falha fechada quando:
         - `emitter_address` ou `signature` estiver ausente/vazio antes do broadcast;
+        - `signature` em base64 for malformada, não tiver 64 bytes ou possuir `s`
+          alto com `normalize_signature=False` (sem chamar RPC);
         - a Juno rejeitar com `REJECTED_UNKNOWN_EMITTER`,
-          `REJECTED_INVALID_SIGNATURE`, `REJECTED_UNAUTHORIZED_RELAYER` ou
+          `REJECTED_INVALID_SIGNATURE`, `REJECTED_UNAUTHORIZED_RELAYER`,
+          `REJECTED_HIGH_S_SIGNATURE`, `REJECTED_RATE_LIMIT_EXCEEDED` ou
           esgotamento de patrocinador (`REJECTED_SPONSOR_EXHAUSTED`, sem retry);
         - todas as tentativas para erros transitórios se esgotarem.
         """
@@ -326,7 +409,35 @@ class JunoAnchorRelayer:
             )
             return False
 
-        msg = payload.to_execute_msg()
+        try:
+            prepared_sig, was_normalized = _prepare_signature_b64(
+                payload.signature,
+                normalize=self.config.normalize_signature,
+            )
+        except ValueError as exc:
+            self._logger.error(
+                "Falha fechada antes do broadcast ao ancorar recibo %s "
+                "(source_chain=%s): assinatura inválida: %s",
+                payload.receipt_hash,
+                payload.source_chain,
+                exc,
+            )
+            return False
+
+        if was_normalized:
+            self._logger.info(
+                "Assinatura high-S normalizada para forma canônica low-S antes do "
+                "broadcast para o recibo %s (source_chain=%s).",
+                payload.receipt_hash,
+                payload.source_chain,
+            )
+
+        effective_payload = (
+            replace(payload, signature=prepared_sig)
+            if prepared_sig != payload.signature
+            else payload
+        )
+        msg = effective_payload.to_execute_msg()
         cmd = build_junod_execute_cmd(self.config, msg)
         total_attempts = 1 + self.config.max_retries
 
@@ -483,10 +594,11 @@ def anchor_receipt(
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    normalize_signature: bool = True,
     runner: CommandRunner | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> bool:
-    """Função utilitária de alto nível para submeter `anchor_receipt` v1.2 via `x/feepay`."""
+    """Função utilitária de alto nível para submeter `anchor_receipt` v1.3 via `x/feepay`."""
     config = JunoRelayerConfig(
         contract_address=contract_address,
         from_key=from_key,
@@ -499,6 +611,7 @@ def anchor_receipt(
         max_retries=max_retries,
         retry_backoff_seconds=retry_backoff_seconds,
         timeout_seconds=timeout_seconds,
+        normalize_signature=normalize_signature,
     )
     relayer = JunoAnchorRelayer(config, runner=runner, sleep_fn=sleep_fn)
     return relayer.anchor_receipt(
@@ -598,11 +711,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT_SECONDS,
         help=f"Timeout por tentativa em segundos (padrão: {DEFAULT_TIMEOUT_SECONDS}).",
     )
+    parser.add_argument(
+        "--strict-low-s",
+        action="store_true",
+        default=False,
+        help=(
+            "Rejeita assinaturas high-S antes do broadcast em vez de normalizá-las "
+            "automaticamente para low-S."
+        ),
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Ponto de entrada CLI do relayer de ancoragem Arkhe–Juno (v1.2)."""
+    """Ponto de entrada CLI do relayer de ancoragem Arkhe–Juno (v1.3)."""
     logging.basicConfig(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
     )
@@ -624,6 +746,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_retries=args.max_retries,
         retry_backoff_seconds=args.retry_backoff_seconds,
         timeout_seconds=args.timeout_seconds,
+        normalize_signature=not args.strict_low_s,
     )
     return 0 if ok else 1
 
