@@ -112,7 +112,14 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,arkhe_jules_daemon=info".into()),
+        )
         .init();
 
     let cli = DaemonCli::parse();
