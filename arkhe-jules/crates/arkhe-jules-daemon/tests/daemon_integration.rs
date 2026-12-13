@@ -1,6 +1,7 @@
 use arkhe_jules_core::{
-    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, Did, RequestIdentity,
-    RunSessionRequest, Timestamp, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
+    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, Did, ReconcileOutcome,
+    RequestIdentity, RunSessionRequest, RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
+    MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
@@ -13,11 +14,13 @@ use arkhe_jules_kernel::{
     approval_signing_payload, verify_worker_record_offline, DispatchPermit, SignerRole,
     TrustRootError, TrustRootKeyEntry, TrustRootManifest,
 };
+use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -79,46 +82,122 @@ impl WorkerSigner for MockKmsSigner {
     }
 }
 
+fn mock_executed_session(session_name: &str) -> ExecutedSession {
+    ExecutedSession {
+        session_name: session_name.to_string(),
+        plan: serde_json::json!({"plan": "apply fix"}),
+        diff: "diff --git a/src/lib.rs b/src/lib.rs\n+fn fixed() {}\n".into(),
+        diff_source: "mock".into(),
+        tests: vec![JulesTestResult {
+            command: "cargo test".into(),
+            stdout: "test result: ok".into(),
+            stderr: String::new(),
+            exit_code: 0,
+        }],
+        vm_attestation: "mock-attestation".into(),
+        completed_at: Timestamp::from_secs(1_700_000_050),
+    }
+}
+
 struct MockSessionExecutor {
     dispatch_count: AtomicUsize,
+    poll_count: AtomicUsize,
+    session_name: String,
+    wait_started: Option<Arc<Notify>>,
+    wait_release: Option<Arc<Notify>>,
+    poll_delay: Mutex<Duration>,
+    poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
 }
 
 impl MockSessionExecutor {
     fn new() -> Self {
         Self {
             dispatch_count: AtomicUsize::new(0),
+            poll_count: AtomicUsize::new(0),
+            session_name: "sessions/mock-42".into(),
+            wait_started: None,
+            wait_release: None,
+            poll_delay: Mutex::new(Duration::ZERO),
+            poll_statuses: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn with_wait_barrier(mut self, started: Arc<Notify>, release: Arc<Notify>) -> Self {
+        self.wait_started = Some(started);
+        self.wait_release = Some(release);
+        self
+    }
+
+    fn set_poll_status(&self, session_name: &str, status: RemoteSessionStatus) {
+        self.poll_statuses
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), status);
+    }
+
+    fn set_poll_delay(&self, delay: Duration) {
+        *self.poll_delay.lock().unwrap() = delay;
     }
 
     fn dispatches(&self) -> usize {
         self.dispatch_count.load(Ordering::SeqCst)
     }
+
+    fn polls(&self) -> usize {
+        self.poll_count.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
 impl SessionExecutor for MockSessionExecutor {
-    async fn execute_permitted_session(
+    async fn create_session(
         &self,
         _permit: &DispatchPermit,
         _prompt: &str,
         _repo: &str,
         _branch: &str,
-    ) -> Result<ExecutedSession, SessionExecutionError> {
+    ) -> Result<CreatedSession, SessionExecutionError> {
         self.dispatch_count.fetch_add(1, Ordering::SeqCst);
-        Ok(ExecutedSession {
-            session_name: "sessions/mock-42".into(),
-            plan: serde_json::json!({"plan": "apply fix"}),
-            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+fn fixed() {}\n".into(),
-            diff_source: "mock".into(),
-            tests: vec![JulesTestResult {
-                command: "cargo test".into(),
-                stdout: "test result: ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
-            vm_attestation: "mock-attestation".into(),
-            completed_at: Timestamp::from_secs(1_700_000_050),
+        Ok(CreatedSession {
+            session_name: self.session_name.clone(),
+            session_url: Some(format!("https://jules.example/{}", self.session_name)),
         })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        if let Some(ref started) = self.wait_started {
+            started.notify_waiters();
+        }
+        if let Some(ref release) = self.wait_release {
+            release.notified().await;
+        }
+        Ok(mock_executed_session(session_name))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        self.poll_count.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.poll_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(status) = self
+            .poll_statuses
+            .lock()
+            .unwrap()
+            .get(session_name)
+            .cloned()
+        {
+            return Ok(status);
+        }
+        Ok(RemoteSessionStatus::Completed(mock_executed_session(
+            session_name,
+        )))
     }
 }
 
@@ -196,13 +275,26 @@ impl TestEnv {
         signer_id: &str,
         signing_key: &SigningKey,
     ) -> ApprovalSubmission {
+        let intent = Self::build_intent(repo, branch, prompt);
+        let op_id = intent.operation_id();
+        let approval_hash =
+            approval_evidence_hash(&op_id, &intent.parameters_digest(), &self.policy_digest);
+        let payload = approval_signing_payload(&approval_hash, &op_id);
+        let sig = signing_key.sign(payload.as_bytes());
+        ApprovalSubmission {
+            key_id: signer_id.to_string(),
+            signature_hex: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    fn build_intent(repo: &str, branch: &str, prompt: &str) -> WorkIntent {
         let parameters = serde_json::to_vec(&serde_json::json!({
             "repo": repo,
             "branch": branch,
             "prompt": prompt,
         }))
         .unwrap();
-        let intent = WorkIntent {
+        WorkIntent {
             requested_by: Did("did:arkhe:user".into()),
             intent_type: WorkIntentType::RunJulesSession,
             target: ContentHash::hash(repo.as_bytes()),
@@ -212,15 +304,6 @@ impl TestEnv {
                 format!("{repo}:{branch}").as_bytes(),
             )),
             created_at: Timestamp::from_secs(1_700_000_000),
-        };
-        let op_id = intent.operation_id();
-        let approval_hash =
-            approval_evidence_hash(&op_id, &intent.parameters_digest(), &self.policy_digest);
-        let payload = approval_signing_payload(&approval_hash, &op_id);
-        let sig = signing_key.sign(payload.as_bytes());
-        ApprovalSubmission {
-            key_id: signer_id.to_string(),
-            signature_hex: hex::encode(sig.to_bytes()),
         }
     }
 
@@ -242,7 +325,8 @@ impl TestEnv {
             self.worker_kms.clone(),
             executor,
         )
-        .await?;
+        .await?
+        .with_review_policy(review_policy);
         Ok(Arc::new(service))
     }
 }
@@ -438,28 +522,29 @@ async fn daemon_fails_closed_on_invalid_trust_root_unreachable_kms_and_worker_ke
 
 #[tokio::test]
 async fn ipc_enforces_peer_uid_authentication_and_frame_size_limits() {
-    // 1. Unauthorized peer UID is rejected.
+    // 1. Unauthorized peer UID is rejected for RunSession, Health, and Reconcile.
     let env_auth = TestEnv::new("peer-auth");
     let service = env_auth.build_service().await.unwrap();
     let listener = bind_restricted_unix_listener(&env_auth.socket_path).unwrap();
-    // Allow only a non-matching UID.
     let deny_all_auth = Arc::new(PeerAuthPolicy::from_uids([u32::MAX - 1]));
     let server_handle = tokio::spawn(run_unix_server(listener, service, deny_all_auth));
 
-    let resp = send_ipc(
-        &env_auth.socket_path,
-        &DaemonRequest::RunSession(RunSessionRequest {
+    for req in [
+        DaemonRequest::RunSession(RunSessionRequest {
             repo: "owner/repo".into(),
             branch: "main".into(),
             prompt: "unauthorized uid".into(),
             approvals: vec![],
         }),
-    )
-    .await;
-    assert!(matches!(
-        resp,
-        DaemonResponse::Error { ref code, .. } if code == "unauthorized_peer"
-    ));
+        DaemonRequest::Health,
+        DaemonRequest::Reconcile,
+    ] {
+        let resp = send_ipc(&env_auth.socket_path, &req).await;
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error { ref code, .. } if code == "unauthorized_peer"
+        ));
+    }
     server_handle.abort();
 
     // 2. Oversized IPC frame header is rejected before allocation.

@@ -49,9 +49,12 @@ struct DaemonCli {
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
-    /// Executa uma verificação local de saúde via IPC no socket Unix e encerra com código 0 (saudável) ou != 0.
+    /// Tempo limite (em segundos) para drenar tarefas ativas ao receber SIGTERM/SIGINT.
+    #[arg(long)]
+    shutdown_timeout_secs: Option<u64>,
+    /// Permite autoaceitação quando a política e todos os testes aprovarem.
     #[arg(long, default_value_t = false)]
-    check_health: bool,
+    auto_accept: bool,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -109,7 +112,14 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,arkhe_jules_daemon=info".into()),
+        )
         .init();
 
     let cli = DaemonCli::parse();
@@ -221,18 +231,24 @@ async fn main() -> Result<()> {
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
 
     let policy_digest = ContentHash::hash(b"v1");
-    let service = Arc::new(
-        DaemonService::try_new(
-            &manifest,
-            &pinned_root_key,
-            policy_digest,
-            journal,
-            kms_signer,
-            executor,
-        )
-        .await
-        .context("inicialização fail-closed do arkhe-jules-daemon falhou")?,
-    );
+    let mut service = DaemonService::try_new(
+        &manifest,
+        &pinned_root_key,
+        policy_digest,
+        journal,
+        kms_signer,
+        executor,
+    )
+    .await
+    .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
+
+    if cli.auto_accept {
+        service = service.with_review_policy(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+    }
+    let service = Arc::new(service);
 
     let auth = if cli.allowed_peer_uids.is_empty() {
         Arc::new(PeerAuthPolicy::current_process_uid()?)
