@@ -20,6 +20,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run pt-BR hygiene checker
         run: python3 tools/scripts/check_ptbr_hygiene.py
+      - name: Verify arkhe-telemetry dependency contract
+        run: python3 scripts/check_telemetry_deps.py
 
   behavioral-redteam:
     name: Behavioral Red-Team PR Suite
@@ -61,6 +63,9 @@ jobs:
       - name: Check golden vectors for drift
         run: uv run --offline --no-sync python scripts/generate_vectors.py --check
 
+      - name: Check federated vector index for drift
+        run: python3 scripts/generate_vector_index.py --check
+
       - name: Check pt-BR locale guard
         run: python3 scripts/check_pt_br_locale.py
 
@@ -88,8 +93,6 @@ jobs:
         include:
           - workspace: arkhe
             run_golden_vectors: true
-          - workspace: arkhe-agi-p2p
-            run_golden_vectors: false
           - workspace: arkhe-jules
             run_golden_vectors: false
           - workspace: arkhe-linux/verify/arkhe-verify-host
@@ -199,3 +202,11 @@ jobs:
               sys.exit(1)
           print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs.")
           PY
+
+  adversarial-harness:
+    name: Behavioral Adversarial Red-Teaming
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@59b605e2facd42cb8734771ab5a55bd38b0d46a9 # adversarial-harness-v1.0.0
+    with:
+      target_repo: quadratic-agi
+      artifact_name: adversarial-verdict-quadratic-agi-${{ github.run_attempt }}
+      enable_attestation: false

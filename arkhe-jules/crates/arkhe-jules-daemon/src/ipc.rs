@@ -60,35 +60,6 @@ impl Default for ServerConfig {
     }
 }
 
-/// RAII guard that removes the bound Unix domain socket file when the server exits.
-struct SocketCleanupGuard {
-    path: Option<PathBuf>,
-}
-
-impl SocketCleanupGuard {
-    fn new(path: Option<PathBuf>) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for SocketCleanupGuard {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.path {
-            if path.exists() {
-                if let Err(err) = std::fs::remove_file(path) {
-                    tracing::warn!(
-                        socket = %path.display(),
-                        error = %err,
-                        "failed to unlink Unix socket on shutdown"
-                    );
-                } else {
-                    tracing::info!(socket = %path.display(), "unlinked Unix socket");
-                }
-            }
-        }
-    }
-}
-
 /// Peer authentication policy enforced on Unix domain socket connections via `SO_PEERCRED`.
 #[derive(Debug, Clone)]
 pub struct PeerAuthPolicy {
@@ -265,7 +236,7 @@ pub async fn serve_connection(
 
     let response = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
         Ok(DaemonRequest::RunSession(req)) => service.handle_run_session(req).await,
-        Ok(DaemonRequest::Health) => service.handle_health(),
+        Ok(DaemonRequest::Health) => service.handle_health().await,
         Err(err) => DaemonResponse::Error {
             code: "invalid_request".into(),
             message: format!("malformed IPC request JSON: {err}"),
@@ -356,6 +327,7 @@ where
     tokio::pin!(shutdown);
 
     let mut accept_err: Option<std::io::Error> = None;
+    let mut ticker = tokio::time::interval(Duration::from_secs(5));
 
     loop {
         tokio::select! {
@@ -364,9 +336,13 @@ where
                 service.begin_shutdown();
                 break;
             }
+            _ = ticker.tick() => {
+                service.heartbeat_lease().beat();
+            }
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
+                        service.heartbeat_lease().beat();
                         let service = service.clone();
                         let auth = auth.clone();
                         tasks.spawn(async move {

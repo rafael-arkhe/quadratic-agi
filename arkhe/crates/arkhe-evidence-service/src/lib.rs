@@ -7,6 +7,7 @@
 
 pub mod enclave;
 pub mod service;
+pub mod telemetry;
 pub mod witness;
 
 pub use enclave::{EnclaveSigner, MonotonicEnclaveClock, SealedEnclaveSigner};

@@ -1,8 +1,113 @@
-use arkhe_jules_core::{ContentHash, WorkerExecutionRecord};
+use arkhe_jules_core::{cbor, ArkheError, ContentHash, Timestamp, WorkerExecutionRecord};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+pub const SAFETY_CLEARANCE_DOMAIN: &str = "ARKHE/JULES/SAFETY_CLEARANCE/v1";
+pub const SAFETY_REJECTION_DOMAIN: &str = "ARKHE/JULES/SAFETY_REJECTION/v1";
+pub const MAX_SAFETY_CLEARANCE_TTL_SECS: i64 = 300;
+
+/// Short-lived Ed25519-signed clearance token issued by the isolated semantic
+/// safety-plane sidecar for a specific `(operation_id, parameters_digest, policy_digest)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyClearance {
+    pub operation_id: ContentHash,
+    pub parameters_digest: ContentHash,
+    pub policy_digest: ContentHash,
+    pub model_weights_hash: ContentHash,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub signer_key_id: String,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct UnsignedSafetyClearance<'a> {
+    operation_id: &'a ContentHash,
+    parameters_digest: &'a ContentHash,
+    policy_digest: &'a ContentHash,
+    model_weights_hash: &'a ContentHash,
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+    signer_key_id: &'a str,
+}
+
+impl SafetyClearance {
+    pub fn signing_payload(&self) -> Result<ContentHash, ArkheError> {
+        let unsigned = UnsignedSafetyClearance {
+            operation_id: &self.operation_id,
+            parameters_digest: &self.parameters_digest,
+            policy_digest: &self.policy_digest,
+            model_weights_hash: &self.model_weights_hash,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+            signer_key_id: &self.signer_key_id,
+        };
+        let bytes = cbor::canonical(&unsigned)?;
+        Ok(ContentHash::domain(SAFETY_CLEARANCE_DOMAIN, &[&bytes]))
+    }
+}
+
+/// Cryptographically signed rejection receipt issued by the semantic safety-plane sidecar
+/// when a `WorkIntent` fails schema validation or semantic safety classification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyRejectionReceipt {
+    pub operation_id: ContentHash,
+    pub parameters_digest: ContentHash,
+    pub policy_digest: ContentHash,
+    pub model_weights_hash: ContentHash,
+    pub reason: String,
+    pub risk_score_bps: u32,
+    pub issued_at: Timestamp,
+    pub signer_key_id: String,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct UnsignedSafetyRejection<'a> {
+    operation_id: &'a ContentHash,
+    parameters_digest: &'a ContentHash,
+    policy_digest: &'a ContentHash,
+    model_weights_hash: &'a ContentHash,
+    reason: &'a str,
+    risk_score_bps: u32,
+    issued_at: Timestamp,
+    signer_key_id: &'a str,
+}
+
+impl SafetyRejectionReceipt {
+    pub fn signing_payload(&self) -> Result<ContentHash, ArkheError> {
+        let unsigned = UnsignedSafetyRejection {
+            operation_id: &self.operation_id,
+            parameters_digest: &self.parameters_digest,
+            policy_digest: &self.policy_digest,
+            model_weights_hash: &self.model_weights_hash,
+            reason: &self.reason,
+            risk_score_bps: self.risk_score_bps,
+            issued_at: self.issued_at,
+            signer_key_id: &self.signer_key_id,
+        };
+        let bytes = cbor::canonical(&unsigned)?;
+        Ok(ContentHash::domain(SAFETY_REJECTION_DOMAIN, &[&bytes]))
+    }
+}
+
+/// Deterministic store key for `Evidence::SafetyClearance`.
+pub fn safety_clearance_evidence_hash(
+    operation_id: &ContentHash,
+    parameters_digest: &ContentHash,
+    policy_digest: &ContentHash,
+) -> ContentHash {
+    ContentHash::domain(
+        "ARKHE/JULES/SAFETY_CLEARANCE_REF/v1",
+        &[
+            operation_id.as_bytes(),
+            parameters_digest.as_bytes(),
+            policy_digest.as_bytes(),
+        ],
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerAttestation {
@@ -25,6 +130,7 @@ pub enum Evidence {
         operation_id: ContentHash,
         approvals: Vec<SignerAttestation>,
     },
+    SafetyClearance(SafetyClearance),
 }
 
 /// Canonical domain-separated signing payload for `Evidence::Verification`.
@@ -60,6 +166,7 @@ pub enum SignerRole {
     Approver,
     Verifier,
     Worker,
+    SafetyPlane,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,13 +194,23 @@ pub enum KeyVerificationError {
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeyRegistry {
     keys: HashMap<String, TrustedKey>,
+    pinned_model_weights_hash: Option<ContentHash>,
 }
 
 impl TrustedKeyRegistry {
     pub fn new() -> Self {
         Self {
             keys: HashMap::new(),
+            pinned_model_weights_hash: None,
         }
+    }
+
+    pub fn set_pinned_model_weights_hash(&mut self, hash: Option<ContentHash>) {
+        self.pinned_model_weights_hash = hash;
+    }
+
+    pub fn pinned_model_weights_hash(&self) -> Option<ContentHash> {
+        self.pinned_model_weights_hash
     }
 
     pub fn register(
