@@ -1324,8 +1324,14 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
 struct AllowingSafetyPlane;
 
 impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
-    fn verify_safety_plane(&self, _intent: &WorkIntent) -> Result<(), ContainmentRejection> {
-        Ok(())
+    fn verify_safety_plane(
+        &self,
+        _intent: &WorkIntent,
+        _policy_digest: &ContentHash,
+    ) -> Result<SafetyClearance, ContainmentRejection> {
+        Err(ContainmentRejection::SafetyPlaneUnavailable(
+            "should not be reached for override payloads".into(),
+        ))
     }
 }
 

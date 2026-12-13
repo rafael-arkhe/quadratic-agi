@@ -3,8 +3,9 @@ mod trust;
 use anyhow::Result;
 use arkhe_jules_client::{error::JulesError, session::Session, JulesClient};
 use arkhe_jules_core::{
-    ApprovalSubmission, DaemonRequest, DaemonResponse, RunSessionRequest, RunSessionResult,
-    DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    canonical_session_parameters, canonical_session_parameters_digest, CognitiveOperation,
+    ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
+    WorkerExecutionRecord,
 };
 use arkhe_jules_journal::{AdmissionResult, SqliteJournal, Status as JournalEntryStatus};
 use arkhe_jules_kernel::{
@@ -13,9 +14,13 @@ use arkhe_jules_kernel::{
     PolicyEvaluator, RequiredEvidence, SignerAttestation, SignerRole, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
-use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord, JULES_MODULE_ID};
+use arkhe_jules_worker::{
+    JulesTestResult, JulesWorkerRecord, SignedDigest, WorkerSigner, WorkerSignerError,
+    JULES_MODULE_ID,
+};
+use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,7 +34,7 @@ use trust::{
 #[command(
     name = "arkhe-jules",
     version,
-    about = "Cliente fino para o serviço privilegiado arkhe-jules-daemon"
+    about = "Kernel Arkhe aplicado a sessões Jules com journal SQLite transacional"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,7 +43,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Envia uma solicitação de sessão Jules ao arkhe-jules-daemon via socket Unix autenticado.
+    /// Executa uma sessão Jules e produz um JulesWorkerRecord verificado.
     Run {
         #[arg(long)]
         repo: String,
@@ -354,7 +359,40 @@ async fn dispatch_permitted_session(
     client.create_session(permit, prompt, repo, branch).await
 }
 
-fn build_execution_output(
+struct LocalWorkerSigner<'a> {
+    key: &'a SigningKey,
+    key_version: &'static str,
+}
+
+impl<'a> LocalWorkerSigner<'a> {
+    fn new(key: &'a SigningKey) -> Self {
+        Self {
+            key,
+            key_version: "local-ed25519",
+        }
+    }
+}
+
+#[async_trait]
+impl WorkerSigner for LocalWorkerSigner<'_> {
+    fn key_version(&self) -> &str {
+        self.key_version
+    }
+
+    async fn verifying_key(&self) -> Result<VerifyingKey, WorkerSignerError> {
+        Ok(self.key.verifying_key())
+    }
+
+    async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
+        let sig = self.key.sign(digest);
+        Ok(SignedDigest {
+            signature: sig.to_bytes().to_vec(),
+            key_version: self.key_version.to_string(),
+        })
+    }
+}
+
+async fn build_execution_output(
     op_id: ContentHash,
     session: &Session,
     diff: &str,
@@ -378,7 +416,11 @@ fn build_execution_output(
         op_id,
     )?;
 
-    let wer = record.as_worker_execution_record(op_id, tests, worker_key)?;
+    let signer = LocalWorkerSigner::new(worker_key);
+    let signed_wer = record
+        .as_worker_execution_record(op_id, tests, &signer)
+        .await?;
+    let wer = signed_wer.record;
     let mut mmr = arkhe_jules_wormgraph::Mmr::new();
     mmr.append(wer.record_hash);
     Ok((record, wer, mmr.root()))
@@ -561,7 +603,7 @@ where
     tracing::info!(diff_source = diff_source, "diff extracted");
 
     let (record, wer, mmr_root) =
-        build_execution_output(op_id, &completed, &diff, &tests, &worker_key)?;
+        build_execution_output(op_id, &completed, &diff, &tests, &worker_key).await?;
     store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
 
     // Phase 2: Post-execution verification against the sealed DispatchPermit and journal lease.
@@ -572,11 +614,12 @@ where
                 .mark_failed_with_reason(op_id, &format!("post-execution gate rejected: {r}"))?;
             anyhow::bail!("post-execution gate rejected: {r}");
         }
-        (None, None) => vec![],
-        _ => {
-            anyhow::bail!(
-                "--approval-signer e --approval-signature devem ser informados em conjunto"
-            );
+        GateDecision::Permit(_) => {
+            journal.mark_failed_with_reason(
+                op_id,
+                "unexpected Permit decision during post-execution phase",
+            )?;
+            anyhow::bail!("unexpected Permit decision during post-execution phase");
         }
     }
 
@@ -606,13 +649,19 @@ where
         approved_by: None,
         promotion_approval_hash: None,
     };
+    let response = serde_json::to_vec(&output)?;
 
-    Ok(DaemonRequest::RunSession(RunSessionRequest {
-        repo,
-        branch,
-        prompt,
-        approvals,
-    }))
+    match review_decision {
+        ReviewDecision::ReviewRequired => {
+            journal.mark_awaiting_review(op_id, response.clone())?;
+        }
+        ReviewDecision::AutoAccept => {
+            journal.mark_completed(op_id, response.clone())?;
+        }
+        ReviewDecision::AutoReject => unreachable!("handled above"),
+    }
+
+    Ok(response)
 }
 
 async fn execute_reconcile(
@@ -687,7 +736,7 @@ async fn execute_reconcile(
                     .collect();
 
                 let (record, wer, mmr_root) =
-                    build_execution_output(op_id, &session, &diff, &tests, worker_key)?;
+                    build_execution_output(op_id, &session, &diff, &tests, worker_key).await?;
 
                 let store = Arc::new(InMemoryEvidenceStore::new());
                 store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
@@ -802,12 +851,8 @@ async fn execute_reconcile(
         }
     }
 
-    let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
-        format!(
-            "falha ao conectar ao arkhe-jules-daemon em {}",
-            socket_path.display()
-        )
-    })?;
+    Ok(outcomes)
+}
 
 fn execute_promote(
     operation_id_hex: &str,
@@ -819,26 +864,31 @@ fn execute_promote(
     let op_bytes = decode_fixed_hex::<32>(operation_id_hex, "operation_id")?;
     let op_id = ContentHash(op_bytes);
 
-    let mut resp_len_buf = [0u8; 4];
-    stream.read_exact(&mut resp_len_buf).await?;
-    let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
-    if resp_len == 0 || resp_len > MAX_IPC_FRAME_BYTES {
+    let journal = SqliteJournal::open(journal_path)?;
+    let entry = journal
+        .get_entry(&op_id)?
+        .ok_or_else(|| anyhow::anyhow!("operation {op_id} not found in journal"))?;
+    if entry.conflicted || entry.status != JournalEntryStatus::AwaitingReview {
         anyhow::bail!(
-            "tamanho da resposta IPC ({resp_len} bytes) fora do limite permitido ({MAX_IPC_FRAME_BYTES} bytes)"
+            "operation {op_id} is not in AwaitingReview state (current status: {:?})",
+            entry.status
         );
     }
 
-    let mut resp_buf = vec![0u8; resp_len];
-    stream.read_exact(&mut resp_buf).await?;
-    let response: DaemonResponse = serde_json::from_slice(&resp_buf)?;
-    match response {
-        DaemonResponse::Ok(result) => Ok(*result),
-        DaemonResponse::Health(_) => {
-            anyhow::bail!("resposta Health inesperada do arkhe-jules-daemon");
-        }
-        DaemonResponse::Error { code, message } => {
-            anyhow::bail!("arkhe-jules-daemon rejeitou a solicitação [{code}]: {message}");
-        }
+    let cached_bytes = journal
+        .get_response(&op_id)?
+        .ok_or_else(|| anyhow::anyhow!("operation {op_id} has no cached review payload"))?;
+    let mut output: StoredExecutionOutput = serde_json::from_slice(&cached_bytes)?;
+
+    if output.operation_id != op_id {
+        anyhow::bail!("cached output operation_id mismatch for {op_id}");
+    }
+    let computed_wer_hash = output.wer.compute_hash()?;
+    if computed_wer_hash != output.wer.record_hash {
+        anyhow::bail!("stored WorkerExecutionRecord hash integrity check failed");
+    }
+    if !output.wer.inputs.contains(&op_id) {
+        anyhow::bail!("stored WorkerExecutionRecord is not bound to operation {op_id}");
     }
 
     let sig_bytes = decode_fixed_hex::<64>(approval_signature_hex.trim(), "approval_signature")?;
@@ -954,7 +1004,7 @@ async fn main() -> Result<()> {
             trust_bundle,
             approval_signer,
             approval_signature,
-            socket,
+            journal_path,
         } => {
             let trust_bundle_path = resolve_trust_bundle_path(trust_bundle.as_deref())?;
             let expected_bundle_digest = std::env::var(ENV_TRUST_BUNDLE_DIGEST).ok();
@@ -1078,8 +1128,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn cli_pre_dispatch_fails_without_approval_and_allows_with_signed_approval() {
+    #[tokio::test]
+    async fn cli_pre_dispatch_fails_without_approval_and_allows_with_signed_approval() {
         let policy_digest = ContentHash::hash(b"v1");
         let intent = sample_intent(WorkIntentType::RunJulesSession);
         let op_id = intent.operation_id();
@@ -1181,9 +1231,12 @@ mod tests {
             op_id,
         )
         .unwrap();
+        let signer = LocalWorkerSigner::new(&worker_key);
         let wer = record
-            .as_worker_execution_record(op_id, &tests, &worker_key)
-            .unwrap();
+            .as_worker_execution_record(op_id, &tests, &signer)
+            .await
+            .unwrap()
+            .record;
         store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
 
         assert!(matches!(
@@ -1192,22 +1245,58 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn local_worker_signer_produces_verifiable_64_byte_ed25519_signature() {
+        let worker_key = SigningKey::from_bytes(&[42u8; 32]);
+        let signer = LocalWorkerSigner::new(&worker_key);
+        let digest = ContentHash::hash(b"worker-record-digest");
+
+        let vk = signer.verifying_key().await.unwrap();
+        assert_eq!(vk, worker_key.verifying_key());
+
+        let signed = signer.sign_digest(digest.as_bytes()).await.unwrap();
+        assert_eq!(signed.signature.len(), 64);
+        assert_eq!(signed.key_version, signer.key_version());
+
+        let sig_bytes: [u8; 64] = signed.signature.try_into().unwrap();
+        let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(digest.as_bytes(), &signature).unwrap();
+    }
+
     #[test]
-    fn cli_rejects_removed_approval_pubkey_and_worker_signing_key_flags() {
-        let with_pubkey = Cli::try_parse_from([
-            "arkhe-jules",
-            "run",
-            "--repo",
+    fn different_prompts_on_same_branch_produce_distinct_operation_ids_without_conflict() {
+        let intent_a = build_run_intent(
             "owner/repo",
-            "--prompt",
-            "fix bug",
-            "--approval-pubkey",
-            "00".repeat(32).as_str(),
-        ]);
-        assert!(
-            with_pubkey.is_err(),
-            "--approval-pubkey must be removed from CLI"
+            "main",
+            "fix memory leak",
+            None,
+            Timestamp::from_secs(1_700_000_000),
         );
+        let intent_b = build_run_intent(
+            "owner/repo",
+            "main",
+            "add retry backoff",
+            None,
+            Timestamp::from_secs(1_700_000_001),
+        );
+        assert_ne!(intent_a.operation_id(), intent_b.operation_id());
+
+        let db_path = unique_db_path("distinct-prompts");
+        let journal = SqliteJournal::open(&db_path).unwrap();
+        assert_eq!(
+            journal
+                .admit_operation(intent_a.operation_id(), intent_a.parameters_digest())
+                .unwrap(),
+            AdmissionResult::New
+        );
+        assert_eq!(
+            journal
+                .admit_operation(intent_b.operation_id(), intent_b.parameters_digest())
+                .unwrap(),
+            AdmissionResult::New
+        );
+        let _ = std::fs::remove_file(&db_path);
+    }
 
     #[test]
     fn cli_run_parses_trust_bundle_and_rejects_removed_key_flags() {
@@ -1232,16 +1321,11 @@ mod tests {
             _ => panic!("expected Cmd::Run"),
         }
 
-    #[test]
-    fn cli_run_parses_thin_client_arguments_and_socket_path() {
-        let sig_hex = "ab".repeat(64);
-        let parsed = Cli::try_parse_from([
+        let custom_cli = Cli::try_parse_from([
             "arkhe-jules",
             "run",
             "--repo",
             "owner/repo",
-            "--branch",
-            "develop",
             "--prompt",
             "fix bug",
             "--trust-bundle",
@@ -1252,8 +1336,7 @@ mod tests {
             "job-42",
         ])
         .unwrap();
-
-        match parsed.cmd {
+        match custom_cli.cmd {
             Cmd::Run {
                 journal_path,
                 trust_bundle,
@@ -1471,8 +1554,8 @@ mod tests {
         let _ = std::fs::remove_file(key_path);
     }
 
-    #[test]
-    fn offline_auditor_verifies_emitted_worker_execution_record_using_only_trust_bundle() {
+    #[tokio::test]
+    async fn offline_auditor_verifies_emitted_worker_execution_record_using_only_trust_bundle() {
         let bundle_path = unique_temp_path("offline-audit-bundle.json");
         let worker_key_path = unique_temp_path("offline-audit-worker.hex");
 
@@ -1532,9 +1615,12 @@ mod tests {
                 op_id,
             )
             .unwrap();
+            let signer = LocalWorkerSigner::new(&worker_key);
             let wer = record
-                .as_worker_execution_record(op_id, &tests, &worker_key)
-                .unwrap();
+                .as_worker_execution_record(op_id, &tests, &signer)
+                .await
+                .unwrap()
+                .record;
             let mut mmr = arkhe_jules_wormgraph::Mmr::new();
             mmr.append(wer.record_hash);
 
@@ -1689,6 +1775,7 @@ mod tests {
             false,
             1,
         )
+        .await
         .unwrap_err();
         assert!(run_err.to_string().contains("503") || run_err.to_string().contains("http"));
 
