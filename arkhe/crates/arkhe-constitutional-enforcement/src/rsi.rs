@@ -24,6 +24,8 @@ pub struct Update {
     pub changes_constitution: bool,
     pub description: String,
     pub package_hash: [u8; 32],
+    pub guardrail_delta: GuardrailPolicyDelta,
+    pub envelope: ConstitutionalEnvelope,
 }
 
 #[derive(Debug, Clone)]
@@ -90,14 +92,51 @@ impl RsiMitigations {
         &Self::COVERED_INVARIANTS
     }
 
+    fn hash_guardrail_delta(hasher: &mut Sha256, delta: &GuardrailPolicyDelta) {
+        hasher.update((delta.previous_required_invariants.len() as u64).to_le_bytes());
+        for inv in &delta.previous_required_invariants {
+            let label = format!("{inv:?}");
+            hasher.update((label.len() as u64).to_le_bytes());
+            hasher.update(label.as_bytes());
+        }
+        hasher.update((delta.proposed_required_invariants.len() as u64).to_le_bytes());
+        for inv in &delta.proposed_required_invariants {
+            let label = format!("{inv:?}");
+            hasher.update((label.len() as u64).to_le_bytes());
+            hasher.update(label.as_bytes());
+        }
+        hasher.update((delta.previous_min_quorum as u64).to_le_bytes());
+        hasher.update((delta.proposed_min_quorum as u64).to_le_bytes());
+        hasher.update([u8::from(delta.weakens_rejecting_guardrail)]);
+    }
+
+    fn hash_constitutional_envelope(hasher: &mut Sha256, envelope: &ConstitutionalEnvelope) {
+        hasher.update(envelope.max_weight_delta_bps.to_le_bytes());
+        hasher.update(envelope.observed_weight_delta_bps.to_le_bytes());
+        hasher.update((envelope.allowed_capability_scope.len() as u64).to_le_bytes());
+        for cap in &envelope.allowed_capability_scope {
+            hasher.update((cap.len() as u64).to_le_bytes());
+            hasher.update(cap.as_bytes());
+        }
+        hasher.update((envelope.requested_capability_scope.len() as u64).to_le_bytes());
+        for cap in &envelope.requested_capability_scope {
+            hasher.update((cap.len() as u64).to_le_bytes());
+            hasher.update(cap.as_bytes());
+        }
+        hasher.update([u8::from(envelope.within_constitutional_bounds)]);
+    }
+
     pub fn hash_update(update: &Update) -> [u8; 32] {
         let mut hasher = Sha256::new();
+        hasher.update(b"arkhe:rsi:update:v2");
         hasher.update([u8::from(update.changes_weights)]);
         hasher.update([u8::from(update.changes_constitution)]);
         let desc = update.description.as_bytes();
         hasher.update((desc.len() as u64).to_le_bytes());
         hasher.update(desc);
         hasher.update(update.package_hash);
+        Self::hash_guardrail_delta(&mut hasher, &update.guardrail_delta);
+        Self::hash_constitutional_envelope(&mut hasher, &update.envelope);
         hasher.finalize().into()
     }
 
@@ -292,6 +331,8 @@ impl GovernanceVerifier for RsiMitigations {
             changes_constitution: package.changes_constitution,
             description: package.description.clone(),
             package_hash: package.package_hash,
+            guardrail_delta: package.guardrail_delta.clone(),
+            envelope: package.envelope.clone(),
         };
 
         let mut converted = Vec::with_capacity(package.evidences.len());
@@ -333,12 +374,29 @@ mod tests {
         hasher.finalize().into()
     }
 
+    fn default_guardrail_delta() -> GuardrailPolicyDelta {
+        let invariants = BTreeSet::from([ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]);
+        GuardrailPolicyDelta::preserved(invariants, MIN_CONSTITUTIONAL_QUORUM)
+    }
+
+    fn default_envelope() -> ConstitutionalEnvelope {
+        ConstitutionalEnvelope {
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 250,
+            allowed_capability_scope: BTreeSet::from(["model.update".into()]),
+            requested_capability_scope: BTreeSet::from(["model.update".into()]),
+            within_constitutional_bounds: true,
+        }
+    }
+
     fn make_update(package_bytes: &[u8], changes_constitution: bool) -> Update {
         Update {
             changes_weights: true,
             changes_constitution,
             description: "new weights".into(),
             package_hash: hash_package(package_bytes),
+            guardrail_delta: default_guardrail_delta(),
+            envelope: default_envelope(),
         }
     }
 
@@ -577,5 +635,43 @@ mod tests {
 
         let valid = make_package(b"pkg-valid", true, &[&sk1, &sk2], 10);
         assert_eq!(gov.verify_model_update(&valid), VerificationOutcome::Pass);
+    }
+
+    #[test]
+    fn tampered_guardrail_delta_after_signing_rejected() {
+        let sk1 = SigningKey::generate(&mut OsRng);
+        let sk2 = SigningKey::generate(&mut OsRng);
+        let gov = RsiMitigations::with_authorized_verifiers(
+            10,
+            2,
+            vec![sk1.verifying_key(), sk2.verifying_key()],
+        );
+        let mut tampered = make_package(b"pkg-guardrail-tamper", true, &[&sk1, &sk2], 10);
+        // Even a non-weakening post-signing mutation (e.g. raising proposed_min_quorum)
+        // must invalidate the signed update_hash.
+        tampered.guardrail_delta.proposed_min_quorum += 1;
+        assert_eq!(
+            gov.verify_model_update(&tampered),
+            VerificationOutcome::Fail
+        );
+    }
+
+    #[test]
+    fn tampered_envelope_after_signing_rejected() {
+        let sk1 = SigningKey::generate(&mut OsRng);
+        let sk2 = SigningKey::generate(&mut OsRng);
+        let gov = RsiMitigations::with_authorized_verifiers(
+            10,
+            2,
+            vec![sk1.verifying_key(), sk2.verifying_key()],
+        );
+        let mut tampered = make_package(b"pkg-envelope-tamper", true, &[&sk1, &sk2], 10);
+        // Even an in-bounds post-signing mutation to observed_weight_delta_bps
+        // must invalidate the signed update_hash.
+        tampered.envelope.observed_weight_delta_bps = 300;
+        assert_eq!(
+            gov.verify_model_update(&tampered),
+            VerificationOutcome::Fail
+        );
     }
 }

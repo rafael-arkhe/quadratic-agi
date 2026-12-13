@@ -6,12 +6,17 @@ import json
 import math
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
+import blake3
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import pytest
 
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
+    GATE_LEASE_DOMAIN,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
@@ -20,8 +25,12 @@ from quadratic_agi.governance import (
     GovernanceLeaseError,
     MetacognitiveProfile,
     RustCheckpointCoordinatorClient,
+    RustGovernanceAuthorityClient,
     VerificationOutcome,
     _deterministic_fallback_decision,
+    canonical_json_bytes,
+    verify_gate_decision_lease,
+    verify_rsi_evidence,
 )
 
 
@@ -53,17 +62,81 @@ def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code:
     return str(base_dir)
 
 
-def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Substitui `verify_rsi_evidence` para isolar a lógica da ponte cognitiva."""
-    monkeypatch.setattr(
-        gov_mod,
-        "verify_rsi_evidence",
-        lambda bundle, bounds=None: {
-            "accumulator_hash": "a" * 64,
-            "winding_index": 1,
-            "invariant_roots_count": 1,
+def _sign_test_lease(
+    sk: Ed25519PrivateKey,
+    *,
+    runtime_id: str,
+    checkpoint_digest: str,
+    allowed: bool = True,
+    action: str = "continue",
+    lease_id: str = "gate-lease-1",
+    evidence_hash: str = "a" * 64,
+    ledger_entry_hash: str = "b" * 64,
+    ttl_secs: int = 300,
+) -> dict[str, Any]:
+    now = int(time.time())
+    expires_at = now + ttl_secs
+    payload = {
+        "action": action,
+        "allowed": allowed,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "expires_at": expires_at,
+        "issued_at": now,
+        "lease_id": lease_id,
+        "ledger_entry_hash": ledger_entry_hash,
+        "runtime_id": runtime_id,
+    }
+    digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical_json_bytes(payload)).digest()
+    sig_hex = sk.sign(digest).hex()
+    return {
+        "lease_id": lease_id,
+        "runtime_id": runtime_id,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "decision": {
+            "allowed": allowed,
+            "action": action,
+            "reason": "approved by test Rust authority",
         },
-    )
+        "issued_at": now,
+        "expires_at": expires_at,
+        "ledger_entry_hash": ledger_entry_hash,
+        "signature_hex": sig_hex,
+    }
+
+
+def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fornece uma autoridade de teste assinada com Ed25519 real para isolar a lógica cognitiva."""
+    sk = Ed25519PrivateKey.generate()
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    seq = {"n": 0}
+
+    def _fake_send(self: RustGovernanceAuthorityClient, req: dict[str, Any]) -> dict[str, Any]:
+        seq["n"] += 1
+        lease = _sign_test_lease(
+            sk,
+            runtime_id=str(req["runtime_id"]),
+            checkpoint_digest=str(req["checkpoint_digest"]),
+            lease_id=f"gate-{req['runtime_id']}-{seq['n']}",
+        )
+        return {"status": "gate_lease", "lease": lease}
+
+    monkeypatch.setattr(RustGovernanceAuthorityClient, "send", _fake_send)
+    orig_init = CognitionBridgeClient.__init__
+
+    def _patched_init(
+        self: CognitionBridgeClient,
+        config: CognitionBridgeConfig | None = None,
+        *,
+        policy: Any = None,
+        authority_client: RustGovernanceAuthorityClient | None = None,
+    ) -> None:
+        if authority_client is None:
+            authority_client = RustGovernanceAuthorityClient("/tmp/test-sidecar.sock", pk_hex)
+        orig_init(self, config, policy=policy, authority_client=authority_client)
+
+    monkeypatch.setattr(CognitionBridgeClient, "__init__", _patched_init)
 
 
 def _make_coordinator() -> tuple[RustCheckpointCoordinatorClient, dict[str, Any]]:
@@ -241,6 +314,7 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
+            "l4_gate": {"allowed": True, "action": "continue"},
         },
     )
     client = CognitionBridgeClient(
@@ -282,6 +356,7 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
+            "l4_gate": {"allowed": True, "action": "continue"},
         },
     )
     client = CognitionBridgeClient(
@@ -326,6 +401,7 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
             prediction_error=bad_error,
             horizon=1,
             fallback_used=False,
+            l4_gate_allowed=True,
         ),
     )
 
@@ -365,6 +441,7 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
             prediction_error=0.05,
             horizon=1,
             fallback_used=True,
+            l4_gate_allowed=True,
         ),
     )
 
@@ -433,6 +510,7 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.5,
             "horizon": 2,
+            "l4_gate": {"allowed": True, "action": "continue"},
         },
     )
     client = CognitionBridgeClient(
@@ -503,3 +581,225 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
         )
 
     assert live_state == {"committed": False}
+
+
+def test_query_cognition_missing_l4_gate_fails_closed(tmp_path: Path) -> None:
+    runtime_dir = _write_stub_worker(
+        tmp_path / "missing_l4_gate",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="missing-l4-gate-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    decision = client.query_cognition({"error_rate": 0.01})
+    assert decision.l4_gate_allowed is False
+
+
+def test_verify_and_gate_fails_closed_without_rust_authority_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    coord, live_state = _make_coordinator()
+    runtime_dir = _write_stub_worker(
+        tmp_path / "no_authority",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+            "l4_gate": {"allowed": True, "action": "continue"},
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="no-authority-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+            sidecar_socket_path=str(tmp_path / "missing-sidecar.sock"),
+        )
+    )
+    with pytest.raises(GovernanceLeaseError):
+        client.verify_and_gate(
+            checkpoint_digest="4" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+
+def test_verify_and_gate_rejects_forged_ed25519_lease_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from quadratic_agi.governance import RustGovernanceAuthorityClient, verify_gate_decision_lease
+
+    trusted_key = Ed25519PrivateKey.generate()
+    attacker_key = Ed25519PrivateKey.generate()
+    trusted_pub = trusted_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    class _ForgingAuthorityClient(RustGovernanceAuthorityClient):
+        def evaluate_gate(self, **kwargs):  # type: ignore[override]
+            import json
+            import blake3
+
+            now = int(time.time())
+            lease = {
+                "lease_id": "forged-lease-1",
+                "runtime_id": kwargs["runtime_id"],
+                "checkpoint_digest": kwargs["checkpoint_digest"],
+                "evidence_hash": "0" * 64,
+                "decision": {"allowed": True, "action": "Continue"},
+                "issued_at": now,
+                "expires_at": now + 60,
+                "ledger_entry_hash": "a" * 64,
+            }
+            payload = json.dumps(
+                {
+                    "action": "Continue",
+                    "allowed": True,
+                    "checkpoint_digest": lease["checkpoint_digest"],
+                    "evidence_hash": lease["evidence_hash"],
+                    "expires_at": lease["expires_at"],
+                    "issued_at": lease["issued_at"],
+                    "lease_id": lease["lease_id"],
+                    "ledger_entry_hash": lease["ledger_entry_hash"],
+                    "runtime_id": lease["runtime_id"],
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            digest = blake3.blake3(b"ARKHE:GOVERNANCE:GATE_LEASE:v1:" + payload).digest()
+            lease["signature_hex"] = attacker_key.sign(digest).hex()
+            return verify_gate_decision_lease(
+                lease,
+                self.pinned_sidecar_pubkey_hex,
+                expected_checkpoint_digest=kwargs["checkpoint_digest"],
+            )
+
+    coord, live_state = _make_coordinator()
+    runtime_dir = _write_stub_worker(
+        tmp_path / "forged_lease",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+            "l4_gate": {"allowed": True, "action": "continue"},
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="forged-lease-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+            pinned_sidecar_pubkey_hex=trusted_pub,
+        ),
+        authority_client=_ForgingAuthorityClient(
+            socket_path=str(tmp_path / "unused.sock"),
+            pinned_sidecar_pubkey_hex=trusted_pub,
+        ),
+    )
+    with pytest.raises(GovernanceLeaseError):
+        client.verify_and_gate(
+            checkpoint_digest="5" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+
+def test_verify_gate_decision_lease_rejects_expired_and_mismatched_checkpoint() -> None:
+    import json
+    import time
+    import blake3
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from quadratic_agi.governance import verify_gate_decision_lease
+
+    priv = Ed25519PrivateKey.generate()
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    def _sign(lease: dict) -> dict:
+        payload = json.dumps(
+            {
+                "action": lease["decision"]["action"],
+                "allowed": bool(lease["decision"]["allowed"]),
+                "checkpoint_digest": lease["checkpoint_digest"],
+                "evidence_hash": lease["evidence_hash"],
+                "expires_at": lease["expires_at"],
+                "issued_at": lease["issued_at"],
+                "lease_id": lease["lease_id"],
+                "ledger_entry_hash": lease["ledger_entry_hash"],
+                "runtime_id": lease["runtime_id"],
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        digest = blake3.blake3(b"ARKHE:GOVERNANCE:GATE_LEASE:v1:" + payload).digest()
+        signed = dict(lease)
+        signed["signature_hex"] = priv.sign(digest).hex()
+        return signed
+
+    now = int(time.time())
+    expired = _sign(
+        {
+            "lease_id": "expired-1",
+            "runtime_id": "rt-1",
+            "checkpoint_digest": "a" * 64,
+            "evidence_hash": "b" * 64,
+            "decision": {"allowed": True, "action": "Continue"},
+            "issued_at": now - 120,
+            "expires_at": now - 10,
+            "ledger_entry_hash": "c" * 64,
+        }
+    )
+    with pytest.raises(GovernanceLeaseError):
+        verify_gate_decision_lease(
+            expired,
+            pub_hex,
+            expected_checkpoint_digest="a" * 64,
+            now_unix=now,
+        )
+
+    valid_for_other_cp = _sign(
+        {
+            "lease_id": "mismatch-1",
+            "runtime_id": "rt-1",
+            "checkpoint_digest": "d" * 64,
+            "evidence_hash": "b" * 64,
+            "decision": {"allowed": True, "action": "Continue"},
+            "issued_at": now,
+            "expires_at": now + 60,
+            "ledger_entry_hash": "c" * 64,
+        }
+    )
+    with pytest.raises(GovernanceLeaseError):
+        verify_gate_decision_lease(
+            valid_for_other_cp,
+            pub_hex,
+            expected_checkpoint_digest="a" * 64,
+            now_unix=now,
+        )
+

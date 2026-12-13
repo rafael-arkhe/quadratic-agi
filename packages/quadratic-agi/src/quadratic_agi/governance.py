@@ -19,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -31,6 +32,11 @@ import blake3
 from .policy import NON_PRODUCTION_TAG, VerificationPolicy
 
 try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey as _Ed25519PublicKey
+except ImportError:  # pragma: no cover
+    _Ed25519PublicKey = None  # type: ignore[assignment]
+
+try:
     import arkhe_ann_py  # type: ignore[import-not-found]
 
     HAS_ARKHE_ANN_PY = True
@@ -41,6 +47,7 @@ except ImportError:  # pragma: no cover - ambiente sem extensão PyO3 compilada
 _DOMAIN_CHECKPOINT = b"AKG:COGNITIVE:CHECKPOINT:v1\0"
 _DOMAIN_LAYER_STATE = b"AKG:COGNITIVE:LAYER-STATE:v1\0"
 _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
+GATE_LEASE_DOMAIN = b"ARKHE:GOVERNANCE:GATE_LEASE:v1:"
 
 
 class VerificationOutcome(str, Enum):
@@ -80,6 +87,166 @@ def canonical_json_bytes(obj: Any) -> bytes:
 def blake3_hex(data: bytes) -> str:
     """Retorna o resumo BLAKE3 hexadecimal (64 caracteres)."""
     return blake3.blake3(data).hexdigest()
+
+
+def verify_gate_decision_lease(
+    lease: Mapping[str, Any],
+    pinned_sidecar_pubkey_hex: str,
+    *,
+    expected_checkpoint_digest: Optional[str] = None,
+    now_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Verifica assinatura Ed25519, expiração e vínculo de checkpoint de um GateDecisionLease Rust."""
+    if not isinstance(lease, Mapping):
+        raise GovernanceLeaseError("GateDecisionLease ausente ou malformado.")
+    if not isinstance(pinned_sidecar_pubkey_hex, str) or len(pinned_sidecar_pubkey_hex.strip()) != 64:
+        raise GovernanceLeaseError("pinned_sidecar_pubkey_hex inválido (requer 64 caracteres hex).")
+
+    now = int(time.time()) if now_unix is None else int(now_unix)
+
+    if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None and hasattr(arkhe_ann_py, "verify_gate_decision_lease"):
+        try:
+            arkhe_ann_py.verify_gate_decision_lease(
+                json.dumps(dict(lease), sort_keys=True, separators=(",", ":"), allow_nan=False),
+                pinned_sidecar_pubkey_hex.strip(),
+                expected_checkpoint_digest=expected_checkpoint_digest,
+                now_unix=now,
+            )
+            return dict(lease)
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Verificação Rust de GateDecisionLease falhou: {exc}") from exc
+
+    if _Ed25519PublicKey is None:
+        raise GovernanceLeaseError(
+            "Dependência criptográfica Ed25519 (`cryptography` ou `arkhe_ann_py`) indisponível para verificar GateDecisionLease."
+        )
+
+    decision = lease.get("decision")
+    if not isinstance(decision, Mapping) or decision.get("allowed") is not True:
+        raise GovernanceLeaseError("GateDecisionLease rejeitado pela autoridade Rust (allowed != True).")
+
+    checkpoint_digest = lease.get("checkpoint_digest")
+    if not isinstance(checkpoint_digest, str) or not checkpoint_digest:
+        raise GovernanceLeaseError("GateDecisionLease sem checkpoint_digest.")
+    if expected_checkpoint_digest is not None and checkpoint_digest != expected_checkpoint_digest:
+        raise GovernanceLeaseError(
+            f"checkpoint_digest do GateDecisionLease diverge: esperado={expected_checkpoint_digest}, obtido={checkpoint_digest}"
+        )
+
+    expires_at = lease.get("expires_at")
+    issued_at = lease.get("issued_at")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise GovernanceLeaseError("GateDecisionLease sem expires_at válido.")
+    if not isinstance(issued_at, int) or isinstance(issued_at, bool):
+        raise GovernanceLeaseError("GateDecisionLease sem issued_at válido.")
+    if now > expires_at:
+        raise GovernanceLeaseError(f"GateDecisionLease expirado em {expires_at} (agora={now}).")
+
+    sig_hex = lease.get("signature_hex")
+    if not isinstance(sig_hex, str) or len(sig_hex.strip()) != 128:
+        raise GovernanceLeaseError("signature_hex ausente ou malformado no GateDecisionLease.")
+
+    payload = {
+        "action": decision.get("action"),
+        "allowed": bool(decision.get("allowed")),
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": lease.get("evidence_hash"),
+        "expires_at": expires_at,
+        "issued_at": issued_at,
+        "lease_id": lease.get("lease_id"),
+        "ledger_entry_hash": lease.get("ledger_entry_hash"),
+        "runtime_id": lease.get("runtime_id"),
+    }
+    digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical_json_bytes(payload)).digest()
+    try:
+        vk = _Ed25519PublicKey.from_public_bytes(bytes.fromhex(pinned_sidecar_pubkey_hex.strip()))
+        vk.verify(bytes.fromhex(sig_hex.strip()), digest)
+    except Exception as exc:
+        raise GovernanceLeaseError(f"Assinatura Ed25519 do GateDecisionLease inválida: {exc}") from exc
+
+    return dict(lease)
+
+
+class RustGovernanceAuthorityClient:
+    """Cliente IPC Unix-socket fino para a autoridade única Rust `governance-sidecar`."""
+
+    def __init__(
+        self,
+        socket_path: str | Path,
+        pinned_sidecar_pubkey_hex: str,
+        *,
+        timeout_secs: float = 10.0,
+    ) -> None:
+        self.socket_path = os.fspath(socket_path)
+        self.pinned_sidecar_pubkey_hex = pinned_sidecar_pubkey_hex.strip().lower()
+        self.timeout_secs = float(timeout_secs)
+
+    def send(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        encoded = canonical_json_bytes(dict(request)) + b"\n"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self.timeout_secs)
+                sock.connect(self.socket_path)
+                sock.sendall(encoded)
+                chunks: list[bytes] = []
+                while True:
+                    buf = sock.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    if b"\n" in buf:
+                        break
+        except OSError as exc:
+            raise GovernanceLeaseError(
+                f"Autoridade Rust governance-sidecar indisponível em '{self.socket_path}': {exc}"
+            ) from exc
+
+        raw = b"".join(chunks).split(b"\n", 1)[0].strip()
+        if not raw:
+            raise GovernanceLeaseError("governance-sidecar encerrou a conexão sem resposta.")
+        try:
+            resp = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Resposta IPC malformada do governance-sidecar: {exc}") from exc
+        if not isinstance(resp, dict):
+            raise GovernanceLeaseError("Resposta IPC do governance-sidecar não é um objeto JSON.")
+        return resp
+
+    def evaluate_gate(
+        self,
+        *,
+        runtime_id: str,
+        checkpoint_digest: str,
+        profile: MetacognitiveProfile,
+        constraint_outcomes: Mapping[str, VerificationOutcome],
+        evidence_bundle: Optional[Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        req = {
+            "type": "evaluate_gate",
+            "runtime_id": runtime_id,
+            "checkpoint_digest": checkpoint_digest,
+            "profile": {
+                "metacognitive_accuracy": profile.metacognitive_accuracy.value,
+                "error_recovery": profile.error_recovery.value,
+            },
+            "constraint_outcomes": {
+                str(k): (v.value if isinstance(v, VerificationOutcome) else str(v))
+                for k, v in constraint_outcomes.items()
+            },
+            "evidence_bundle": dict(evidence_bundle) if isinstance(evidence_bundle, Mapping) else None,
+        }
+        resp = self.send(req)
+        if resp.get("status") == "error":
+            raise GovernanceLeaseError(
+                f"Autoridade Rust rejeitou EvaluateGate: {resp.get('message', 'erro desconhecido')}"
+            )
+        if resp.get("status") != "gate_lease" or not isinstance(resp.get("lease"), Mapping):
+            raise GovernanceLeaseError(f"Resposta inesperada do governance-sidecar: {resp}")
+        return verify_gate_decision_lease(
+            resp["lease"],
+            self.pinned_sidecar_pubkey_hex,
+            expected_checkpoint_digest=checkpoint_digest,
+        )
 
 
 @dataclass(frozen=True)
@@ -368,6 +535,9 @@ class CognitionBridgeConfig:
         "OPTIMIZE_CONGESTION",
         "COLLECT_METRICS",
     )
+    sidecar_socket_path: Optional[str] = None
+    pinned_sidecar_pubkey_hex: Optional[str] = None
+    sidecar_timeout_secs: float = 10.0
 
     def __post_init__(self) -> None:
         effective_policy = self.policy
@@ -434,6 +604,9 @@ class CognitionBridgeConfig:
             policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
+            sidecar_socket_path=os.environ.get("ARKHE_GOVERNANCE_SIDECAR_SOCKET") or None,
+            pinned_sidecar_pubkey_hex=os.environ.get("ARKHE_GOVERNANCE_SIDECAR_PUBKEY_HEX") or None,
+            sidecar_timeout_secs=float(os.environ.get("ARKHE_GOVERNANCE_SIDECAR_TIMEOUT_SECS", "10.0")),
         )
 
 
@@ -449,12 +622,12 @@ class CognitiveDecision:
     horizon: int
     env_keys_seen: Sequence[str] = field(default_factory=tuple)
     fallback_used: bool = False
-    l4_gate_allowed: bool = True
+    l4_gate_allowed: bool = False
 
 
 @dataclass(frozen=True)
 class GateVerificationResult:
-    """Resultado consolidado da verificação de governança via `arkhe_ann_py` + ponte IPC."""
+    """Resultado consolidado da verificação de governança emitido pela autoridade Rust."""
 
     allowed: bool
     checkpoint_digest: str
@@ -464,6 +637,7 @@ class GateVerificationResult:
     lease_id: str
     ledger_entry_hash: str
     policy_digest: str = ""
+    lease: Optional[Dict[str, Any]] = None
 
 
 def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
@@ -501,17 +675,36 @@ def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
     bounds: Any = None,
+    trusted_pubkeys: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+    """Verifica um pacote RSI via `arkhe_ann_py` com allowlist explícita de `trusted_pubkeys`.
 
-    Falha de forma fechada caso `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
+    Falha de forma fechada caso `arkhe_ann_py` não esteja disponível, `trusted_pubkeys` seja
+    vazio ou a verificação Rust rejeite o pacote.
     """
     if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
         raise GovernanceError(
             "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
         )
+    if trusted_pubkeys is None or len(trusted_pubkeys) == 0:
+        raise GovernanceLeaseError(
+            "Política fail-closed: trusted_pubkeys obrigatório e não pode ser vazio em verify_rsi_evidence."
+        )
     bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
     try:
+        if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_json"):
+            acc_hex = arkhe_ann_py.verify_rsi_evidence_bundle_json(
+                bundle_json,
+                policy_ceiling=bounds,
+                trusted_pubkeys=list(trusted_pubkeys),
+            )
+            parsed = json.loads(bundle_json)
+            steps = parsed.get("steps", []) if isinstance(parsed, Mapping) else []
+            return {
+                "accumulator_hash": str(acc_hex),
+                "winding_index": len(steps),
+                "invariant_roots_count": 0,
+            }
         if bounds is not None:
             state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
         else:
@@ -561,6 +754,7 @@ class CognitionBridgeClient:
         config: Optional[CognitionBridgeConfig] = None,
         *,
         policy: Optional[VerificationPolicy] = None,
+        authority_client: Optional[RustGovernanceAuthorityClient] = None,
     ) -> None:
         if config is None:
             self.config = CognitionBridgeConfig.from_env(policy=policy)
@@ -574,6 +768,16 @@ class CognitionBridgeClient:
             )
         else:
             self.config = config
+        if authority_client is not None:
+            self._authority_client: Optional[RustGovernanceAuthorityClient] = authority_client
+        elif self.config.sidecar_socket_path and self.config.pinned_sidecar_pubkey_hex:
+            self._authority_client = RustGovernanceAuthorityClient(
+                self.config.sidecar_socket_path,
+                self.config.pinned_sidecar_pubkey_hex,
+                timeout_secs=self.config.sidecar_timeout_secs,
+            )
+        else:
+            self._authority_client = None
         self._seq = 0
 
     @property
@@ -638,11 +842,7 @@ class CognitionBridgeClient:
             if not isinstance(data, dict):
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
-            l4_gate_allowed = True
-            if isinstance(l4_gate, Mapping):
-                l4_gate_allowed = bool(l4_gate.get("allowed", False))
-            elif l4_gate is not None:
-                l4_gate_allowed = False
+            l4_gate_allowed = isinstance(l4_gate, Mapping) and (l4_gate.get("allowed") is True)
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
                 action=str(data["action"]),
@@ -710,8 +910,20 @@ class CognitionBridgeClient:
                 "Pacote de evidências marcado como não produtivo rejeitado pela política estrita."
             )
 
+        if self._authority_client is None:
+            _fail(
+                "Autoridade Rust governance-sidecar não configurada "
+                "(defina sidecar_socket_path e pinned_sidecar_pubkey_hex); aprovação local proibida."
+            )
+
         try:
-            verified = verify_rsi_evidence(evidence_bundle)
+            verified_lease = self._authority_client.evaluate_gate(
+                runtime_id=self.config.runtime_id,
+                checkpoint_digest=checkpoint_digest,
+                profile=profile,
+                constraint_outcomes=constraint_outcomes,
+                evidence_bundle=evidence_bundle,
+            )
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover
@@ -768,28 +980,16 @@ class CognitionBridgeClient:
             )
 
         self._seq += 1
-        lease_id = f"gate-{self.config.runtime_id}-{self._seq}"
         policy_digest = self.config.policy.digest()
-        ledger_entry_hash = blake3_hex(
-            canonical_json_bytes(
-                {
-                    "accumulator_hash": verified["accumulator_hash"],
-                    "action": decision.action,
-                    "anchor": decision.anchor,
-                    "checkpoint_digest": checkpoint_digest,
-                    "lease_id": lease_id,
-                    "policy_digest": policy_digest,
-                    "runtime_id": self.config.runtime_id,
-                }
-            )
-        )
+        steps = evidence_bundle.get("steps", []) if isinstance(evidence_bundle, Mapping) else []
         return GateVerificationResult(
             allowed=True,
             checkpoint_digest=checkpoint_digest,
-            accumulator_hash=verified["accumulator_hash"],
-            winding_index=verified["winding_index"],
+            accumulator_hash=str(verified_lease.get("evidence_hash", "")),
+            winding_index=len(steps) if isinstance(steps, Sequence) else 0,
             cognitive_decision=decision,
-            lease_id=lease_id,
-            ledger_entry_hash=ledger_entry_hash,
+            lease_id=str(verified_lease["lease_id"]),
+            ledger_entry_hash=str(verified_lease["ledger_entry_hash"]),
             policy_digest=policy_digest,
+            lease=verified_lease,
         )
