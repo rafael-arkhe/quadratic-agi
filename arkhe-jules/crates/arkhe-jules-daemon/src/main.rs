@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
-    shutdown_signal, DaemonService, HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig,
-    PeerAuthPolicy, UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    shutdown_signal, AsyncSafetyPlane, DaemonService, HttpKmsSigner, JulesSessionExecutor,
+    KmsTlsConfig, PeerAuthPolicy, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_journal::SqliteJournal;
@@ -289,7 +289,7 @@ async fn main() -> Result<()> {
         kms_tls,
     )?);
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
-    let safety_plane = Arc::new(UnixSocketSafetyPlane::new(
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         safety_plane_socket,
         safety_plane_timeout,
     ));

@@ -5,24 +5,25 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity, read_frame,
-    run_unix_server, serve_safety_plane_connection, write_frame, CreatedSession, DaemonService,
-    ExecutedSession, PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    run_unix_server, write_frame, AsyncSafetyPlane, CreatedSession, DaemonService, ExecutedSession,
+    PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
+    UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::SqliteJournal;
 use arkhe_jules_kernel::{
-    approval_signing_payload, DispatchPermit, IndependentSafetyPlane, SignerRole,
-    TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
 };
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
-use arkhe_jules_safety_sidecar::{default_model_weights_hash, SafetyPlaneSidecar};
+use arkhe_jules_safety_sidecar::{
+    bind_sidecar_unix_listener, default_model_weights_hash, run_sidecar_unix_server,
+    SafetyPlaneSidecar,
+};
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use std::os::unix::net::UnixListener as StdUnixListener;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -178,18 +179,9 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         60,
     ));
 
-    let _ = std::fs::remove_file(&safety_plane_socket_path);
-    let sp_listener = StdUnixListener::bind(&safety_plane_socket_path).unwrap();
-    let sidecar_for_thread = sidecar.clone();
-    std::thread::spawn(move || {
-        for stream in sp_listener.incoming().flatten() {
-            let sidecar_ref = sidecar_for_thread.clone();
-            let _ = serve_safety_plane_connection(stream, |req| {
-                sidecar_ref.evaluate(&req.intent, &req.policy_digest)
-            });
-        }
-    });
-    let safety_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+    let sp_listener = bind_sidecar_unix_listener(&safety_plane_socket_path).unwrap();
+    let _sidecar_server = tokio::spawn(run_sidecar_unix_server(sp_listener, sidecar.clone()));
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &safety_plane_socket_path,
         DEFAULT_SAFETY_PLANE_TIMEOUT,
     ));
