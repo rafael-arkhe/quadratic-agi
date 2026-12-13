@@ -1,8 +1,0 @@
-[package]
-name = "arkhe-wormgraph"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-arkhe-mmr.workspace = true
-blake3.workspace = true
