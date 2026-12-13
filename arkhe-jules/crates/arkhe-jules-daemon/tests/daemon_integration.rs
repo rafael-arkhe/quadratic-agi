@@ -31,6 +31,7 @@ use tokio::sync::{oneshot, Notify};
 
 const APPROVER_ID: &str = "approver-prod-1";
 const VERIFIER_ID: &str = "verifier-prod-1";
+const SAFETY_PLANE_ID: &str = "safety-plane-prod-1";
 const KMS_KEY_VERSION: &str =
     "projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1";
 
@@ -111,7 +112,7 @@ struct MockSessionExecutor {
 }
 
 impl MockSessionExecutor {
-    fn new() -> Self {
+    fn new(verifier_key: SigningKey) -> Self {
         Self {
             dispatch_count: AtomicUsize::new(0),
             poll_count: AtomicUsize::new(0),
@@ -233,11 +234,69 @@ fn spawn_mock_safety_plane_server(
     })
 }
 
+struct MockDiffVerifier {
+    verifier_key: SigningKey,
+    should_pass: AtomicBool,
+    tamper_diff_digest: AtomicBool,
+}
+
+impl MockDiffVerifier {
+    fn new(verifier_key: SigningKey) -> Self {
+        Self {
+            verifier_key,
+            should_pass: AtomicBool::new(true),
+            tamper_diff_digest: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+impl DiffVerifier for MockDiffVerifier {
+    async fn verify_diff(
+        &self,
+        req: &VerificationRequest,
+    ) -> Result<VerificationBundle, VerifierError> {
+        let passed = self.should_pass.load(Ordering::SeqCst);
+        let diff_digest = if self.tamper_diff_digest.load(Ordering::SeqCst) {
+            ContentHash::hash(b"forged-other-diff")
+        } else {
+            ContentHash::hash(req.diff.as_bytes())
+        };
+        let mut bundle = VerificationBundle {
+            operation_id: req.operation_id,
+            session_id: req.session_id.clone(),
+            diff_digest,
+            modified_paths: vec!["src/lib.rs".into()],
+            disallowed_paths: vec![],
+            executed_tests: vec![ExecutedTestSummary {
+                command: "cargo test".into(),
+                exit_code: if passed { 0 } else { 1 },
+                stdout_digest: ContentHash::hash(b"stdout"),
+                stderr_digest: ContentHash::hash(b"stderr"),
+            }],
+            passed,
+            verified_at: Timestamp::now(),
+            signer_key_id: VERIFIER_ID.into(),
+            signature: vec![],
+        };
+        let payload = bundle.signing_payload().unwrap();
+        bundle.signature = self
+            .verifier_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        Ok(bundle)
+    }
+}
+
 struct TestEnv {
     root_signing_key: SigningKey,
     approver_key: SigningKey,
     verifier_key: SigningKey,
+    safety_plane_key: SigningKey,
     worker_kms: Arc<MockKmsSigner>,
+    safety_plane: Arc<dyn AsyncSafetyPlane>,
+    diff_verifier: Arc<MockDiffVerifier>,
     executor: Arc<MockSessionExecutor>,
     manifest: TrustRootManifest,
     policy_digest: ContentHash,
@@ -257,10 +316,20 @@ impl TestEnv {
         let root_signing_key = SigningKey::from_bytes(&[10u8; 32]);
         let approver_key = SigningKey::from_bytes(&[20u8; 32]);
         let verifier_key = SigningKey::from_bytes(&[30u8; 32]);
+        let safety_plane_key = SigningKey::from_bytes(&[50u8; 32]);
         let worker_kms = Arc::new(MockKmsSigner::new([40u8; 32], KMS_KEY_VERSION));
-        let executor = Arc::new(MockSessionExecutor::new());
+        let executor = Arc::new(MockSessionExecutor::new(verifier_key.clone()));
+        let diff_verifier = Arc::new(MockDiffVerifier::new(verifier_key.clone()));
 
-        let manifest = TrustRootManifest::sign(
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(SafetyPlaneSidecar::new(
+            SAFETY_PLANE_ID,
+            safety_plane_key.clone(),
+            classifier,
+            60,
+        ));
+
+        let manifest = TrustRootManifest::sign_with_model_weights_hash(
             1,
             Timestamp::from_secs(1_700_000_000),
             vec![
@@ -277,12 +346,19 @@ impl TestEnv {
                     kms_key_version: None,
                 },
                 TrustRootKeyEntry {
+                    key_id: SAFETY_PLANE_ID.into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_plane_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
                     key_id: JULES_MODULE_ID.into(),
                     role: SignerRole::Worker,
                     verifying_key_hex: hex::encode(worker_kms.key.verifying_key().as_bytes()),
                     kms_key_version: Some(KMS_KEY_VERSION.into()),
                 },
             ],
+            Some(default_model_weights_hash()),
             &root_signing_key,
         )
         .unwrap();
@@ -296,7 +372,10 @@ impl TestEnv {
             root_signing_key,
             approver_key,
             verifier_key,
+            safety_plane_key,
             worker_kms,
+            safety_plane,
+            diff_verifier,
             executor,
             manifest,
             policy_digest: ContentHash::hash(b"v1"),
@@ -358,6 +437,8 @@ impl TestEnv {
             self.policy_digest,
             journal,
             self.worker_kms.clone(),
+            self.safety_plane.clone(),
+            self.diff_verifier.clone(),
             executor,
             safety_plane,
         )
@@ -666,6 +747,7 @@ struct BlockingSessionExecutor {
     entered: Arc<Notify>,
     release: Arc<Notify>,
     hang_forever: bool,
+    verifier_key: SigningKey,
 }
 
 #[async_trait]
@@ -683,10 +765,23 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
+        let mut quote = SessionAttestationQuote {
+            session_name: "sessions/mock-blocking-1".into(),
+            provider: "tee-confidential-vm".into(),
+            quote_digest: ContentHash::hash(b"tee-quote-blocking"),
+            diff_digest: ContentHash::hash(diff.as_bytes()),
+            issued_at: Timestamp::from_secs(1_700_000_050),
+            signer_key_id: VERIFIER_ID.into(),
+            signature_hex: String::new(),
+        };
+        let payload = quote.signing_payload().unwrap();
+        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
+        let vm_attestation = quote.canonical_json().unwrap();
         Ok(ExecutedSession {
             session_name: "sessions/mock-blocking-1".into(),
             plan: serde_json::json!({"plan": "apply fix"}),
-            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".into(),
+            diff,
             diff_source: "mock".into(),
             tests: vec![JulesTestResult {
                 command: "cargo test".into(),
@@ -843,6 +938,7 @@ async fn health_ipc_reports_active_requests_and_rejects_unauthorized_peer() {
         entered: entered.clone(),
         release: release.clone(),
         hang_forever: false,
+        verifier_key: env.verifier_key.clone(),
     });
     let service = env.build_service_with_executor(executor).await.unwrap();
     let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
@@ -946,6 +1042,7 @@ async fn graceful_shutdown_drains_active_session_rejects_new_requests_and_delete
         entered: entered.clone(),
         release: release.clone(),
         hang_forever: false,
+        verifier_key: env.verifier_key.clone(),
     });
     let service = env.build_service_with_executor(executor).await.unwrap();
     let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
@@ -1040,6 +1137,7 @@ async fn forced_shutdown_aborts_hanging_session_after_timeout_and_deletes_socket
         entered: entered.clone(),
         release,
         hang_forever: true,
+        verifier_key: env.verifier_key.clone(),
     });
     let service = env.build_service_with_executor(executor).await.unwrap();
     let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();

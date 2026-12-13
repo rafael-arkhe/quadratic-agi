@@ -8,7 +8,7 @@ use arkhe_jules_daemon::{
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
 use clap::{Parser, ValueEnum};
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -209,6 +209,39 @@ async fn main() -> Result<()> {
     })?;
     let manifest = TrustRootManifest::from_json_str(&manifest_json)
         .context("falha ao interpretar manifesto de trust root")?;
+
+    let safety_sidecar_socket =
+        require_path_or_env(cli.safety_sidecar_socket, "ARKHE_SAFETY_SIDECAR_SOCKET")?;
+    let safety_sidecar_timeout = cli
+        .safety_sidecar_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_SIDECAR_TIMEOUT);
+    let safety_plane = Arc::new(UnixSafetyPlaneClient::new(
+        safety_sidecar_socket,
+        safety_sidecar_timeout,
+    ));
+
+    let verifier_key_hex = require_arg_or_env(
+        cli.verifier_signing_key_hex,
+        "ARKHE_VERIFIER_SIGNING_KEY_HEX",
+    )?;
+    let verifier_key_bytes: [u8; 32] = hex::decode(verifier_key_hex.trim())
+        .context("verifier_signing_key_hex inválido")?
+        .try_into()
+        .map_err(|v: Vec<u8>| {
+            anyhow::anyhow!(
+                "verifier_signing_key_hex deve ter 32 bytes (recebido {})",
+                v.len()
+            )
+        })?;
+    let verifier_config = SandboxVerifierConfig {
+        signer_key_id: cli.verifier_key_id,
+        ..SandboxVerifierConfig::default()
+    };
+    let diff_verifier = Arc::new(SandboxVerificationRunner::new(
+        verifier_config,
+        SigningKey::from_bytes(&verifier_key_bytes),
+    ));
 
     let api_key = std::env::var("JULES_API_KEY")
         .context("variável de ambiente JULES_API_KEY obrigatória no daemon")?;
