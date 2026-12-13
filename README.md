@@ -21,9 +21,9 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 - **`tools/cross_verification`**: Validação cruzada entre `q-agi` e `quadratic-agi`.
 - **`causal-topological-blockchain`**: Protótipo de pesquisa de camada física quântica (QKD-ICO e Wegman-Carter MACs).
 
-### 2. Crates de Especificação e Protocolo (`crates/`, `arkhe-agi-p2p/crates/`)
+### 2. Crates de Especificação e Protocolo (`crates/`)
 - **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).
-- **`arkhe-agi-p2p/crates/`**: Crates de especificação e protocolo verificáveis (como `arkhe-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-spice`, `arkhe-mobile-mmr`, `arkhe-openclaw` e `arkhe-ann-spec`), sem os serviços de runtime arquivados.
+- **Camada P2P consolidada (`arkhe-openclaw`, `arkhe-ann-spec` e crates L1–L4)**: Movida para [`rafael-arkhe/arkhe-chain/p2p/crates/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p/crates) conforme `architecture-registry.toml`. Consulte [`arkhe-agi-p2p/README.md`](arkhe-agi-p2p/README.md).
 
 ### 3. Artefatos Selados (`arkhe-t0/`, `arkhe-t1/`)
 - **`arkhe-t0/`**: Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), com scripts de verificação (`verify_t0.sh` e `test_verify_t0.sh`).
