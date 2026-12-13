@@ -141,14 +141,6 @@ impl JulesSessionExecutor {
             .map(|dt: chrono::DateTime<chrono::FixedOffset>| Timestamp::from_secs(dt.timestamp()))
             .unwrap_or_else(Timestamp::now);
 
-        let _plan = JulesClient::extract_plan(&activities).unwrap_or_else(|| {
-            serde_json::json!({
-                "status": "unavailable",
-                "source": "activities",
-            })
-        });
-        let vm_attestation = JulesClient::extract_vm_attestation(&completed);
-
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
             plan,
@@ -330,6 +322,7 @@ fn is_authority_or_safety_plane_rejection(rejection: &ContainmentRejection) -> b
             | ContainmentRejection::ExpiredSafetyClearance { .. }
             | ContainmentRejection::SafetyClearanceMismatch { .. }
             | ContainmentRejection::ModelWeightsHashMismatch { .. }
+            | ContainmentRejection::MissingPinnedModelWeightsHash
     )
 }
 
@@ -388,6 +381,19 @@ impl DaemonService {
     ) -> Result<Self, DaemonInitError> {
         let safety_plane = safety_plane.ok_or(DaemonInitError::MissingSafetyPlane)?;
         let (keys, trust_root_digest) = manifest.verify_and_build_registry(pinned_root_key)?;
+        if !keys.has_role(SignerRole::SafetyPlane) {
+            return Err(DaemonInitError::TrustRoot(
+                TrustRootError::MissingSafetyPlaneKey,
+            ));
+        }
+        match keys.pinned_model_weights_hash() {
+            Some(hash) if hash != ContentHash::ZERO => {}
+            _ => {
+                return Err(DaemonInitError::TrustRoot(
+                    TrustRootError::MissingPinnedModelWeightsHash,
+                ));
+            }
+        }
         let kms_vk = worker_signer.verifying_key().await?;
 
         let worker_entry =
@@ -532,7 +538,9 @@ impl DaemonService {
             }
         }
 
-        let trust_root_ok = self.keys.get(JULES_MODULE_ID).is_some();
+        let trust_root_ok = self.keys.get(JULES_MODULE_ID).is_some()
+            && self.keys.has_role(SignerRole::SafetyPlane)
+            && self.keys.pinned_model_weights_hash().is_some();
         let registry = arkhe_health::HealthRegistry::new("arkhe-jules-daemon")
             .with_check(arkhe_health::SyncHealthCheck::new(
                 "trust_root",
@@ -1010,24 +1018,26 @@ impl DaemonService {
 
         // Phase 2c: Independently re-execute allowlisted tests in an isolated sandbox and obtain
         // a signed VerificationBundle (fail closed if verifier is unavailable or times out).
-        let _verification_bundle = match self
-            .diff_verifier
-            .verify_diff(&VerificationRequest {
-                operation_id: op_id,
-                session_id: executed.session_name.clone(),
-                repo: req.repo.clone(),
-                branch: req.branch.clone(),
-                diff: executed.diff.clone(),
-            })
-            .await
-        {
-            Ok(bundle) => bundle,
-            Err(err) => {
-                let _ = self.journal.mark_failed(op_id);
-                return DaemonResponse::Error {
-                    code: "verification_failed".into(),
-                    message: format!("independent sandbox verifier failed: {err}"),
-                };
+        let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
+            match verifier
+                .verify_diff(&VerificationRequest {
+                    operation_id: op_id,
+                    session_id: executed.session_name.clone(),
+                    repo: repo.to_string(),
+                    branch: branch.to_string(),
+                    diff: executed.diff.clone(),
+                })
+                .await
+            {
+                Ok(bundle) => Some(bundle),
+                Err(err) => {
+                    let msg = format!("independent sandbox verifier failed: {err}");
+                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                    return DaemonResponse::Error {
+                        code: "verification_failed".into(),
+                        message: msg,
+                    };
+                }
             }
         } else {
             None

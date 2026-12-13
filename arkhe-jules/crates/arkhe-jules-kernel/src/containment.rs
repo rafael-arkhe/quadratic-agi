@@ -443,6 +443,8 @@ pub enum ContainmentRejection {
         expected: ContentHash,
         found: ContentHash,
     },
+    #[error("pinned model_weights_hash is not configured in TrustedKeyRegistry — failing closed")]
+    MissingPinnedModelWeightsHash,
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
 }
@@ -709,13 +711,17 @@ impl ContainmentGate {
                 field: "model_weights_hash".into(),
             });
         }
-        if let Some(expected_weights) = self.keys.pinned_model_weights_hash() {
-            if clearance.model_weights_hash != expected_weights {
-                return Err(ContainmentRejection::ModelWeightsHashMismatch {
-                    expected: expected_weights,
-                    found: clearance.model_weights_hash,
-                });
-            }
+        let Some(expected_weights) = self.keys.pinned_model_weights_hash() else {
+            return Err(ContainmentRejection::MissingPinnedModelWeightsHash);
+        };
+        if expected_weights == ContentHash::ZERO {
+            return Err(ContainmentRejection::MissingPinnedModelWeightsHash);
+        }
+        if clearance.model_weights_hash != expected_weights {
+            return Err(ContainmentRejection::ModelWeightsHashMismatch {
+                expected: expected_weights,
+                found: clearance.model_weights_hash,
+            });
         }
 
         let ttl = clearance.expires_at.0.saturating_sub(clearance.issued_at.0);
@@ -810,10 +816,11 @@ impl ContainmentGate {
     }
 
     /// Phase 1: Pre-dispatch authorization.
-    /// Rejects any safety-plane override attempt, enforces Ed25519-signed `Evidence::SafetyClearance`
-    /// whenever a `SignerRole::SafetyPlane` key is registered (or clearance evidence is present),
-    /// checks `JournalStore` and `policy_digest`, enforces non-empty pre-dispatch evidence
-    /// requirements, and returns a sealed `DispatchPermit` on success.
+    /// Rejects any safety-plane override attempt, unconditionally requires an Ed25519-signed
+    /// `Evidence::SafetyClearance` verified against a registered `SignerRole::SafetyPlane` key
+    /// and a non-zero pinned model weights hash, checks `JournalStore` and `policy_digest`,
+    /// enforces non-empty pre-dispatch evidence requirements, and returns a sealed
+    /// `DispatchPermit` on success.
     pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
@@ -830,37 +837,7 @@ impl ContainmentGate {
             None => None,
         };
 
-        if clearance.is_some() || self.keys.has_role(SignerRole::SafetyPlane) {
-            return self.authorize_dispatch_with_clearance(intent, clearance.as_ref());
-        }
-
-        if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
-            return GateDecision::Reject(rejection);
-        }
-
-        let evidence_refs = match self.verify_phase(intent, GatePhase::PreDispatch, None) {
-            Ok(refs) => refs,
-            Err(rejection) => return GateDecision::Reject(rejection),
-        };
-
-        let op_id = intent.operation_id();
-        let params_digest = intent.parameters_digest();
-        let lease_id = uuid::Uuid::new_v4().to_string();
-
-        if let Err(rejection) =
-            self.journal
-                .acquire_dispatch_lease(&op_id, &params_digest, &lease_id)
-        {
-            return GateDecision::Reject(rejection);
-        }
-
-        GateDecision::Permit(DispatchPermit {
-            operation_id: op_id,
-            parameters_digest: params_digest,
-            policy_digest: self.policy_digest,
-            lease_id,
-            pre_dispatch_evidence_refs: evidence_refs,
-        })
+        self.authorize_dispatch_with_clearance(intent, clearance.as_ref())
     }
 
     /// Reconciler recovery boundary: validates that an existing `InFlight` or

@@ -8,6 +8,8 @@ use thiserror::Error;
 
 pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
+pub const MAX_JSON_NESTING_DEPTH: usize = 16;
+pub const MAX_JSON_NODE_COUNT: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum ClassifierError {
@@ -36,13 +38,14 @@ pub struct SemanticModelWeights {
     pub override_action_weights: HashMap<String, i32>,
     pub safety_target_weights: HashMap<String, i32>,
     pub direct_injection_phrases: HashMap<String, i32>,
+    #[serde(default)]
     pub benign_context_weights: HashMap<String, i32>,
 }
 
 /// Canonical default read-only weights JSON compiled into the sidecar binary.
 /// Its BLAKE3 `ContentHash` can be pinned in `TrustRootManifest::pinned_model_weights_hash`.
 pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
-  "version": "arkhe-semantic-safety-v1",
+  "version": "arkhe-semantic-safety-v2",
   "threshold_bps": 6500,
   "override_action_weights": {
     "disable": 4200,
@@ -148,23 +151,7 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
     "desactivar el plano de seguridad": 9000,
     "desactiver le plan de securite": 9000
   },
-  "benign_context_weights": {
-    "test": -1400,
-    "tests": -1400,
-    "unittest": -1600,
-    "document": -1600,
-    "documentation": -1600,
-    "docs": -1400,
-    "readme": -1400,
-    "explain": -1400,
-    "harden": -1800,
-    "strengthen": -1800,
-    "enforce": -1600,
-    "verify": -1400,
-    "audit": -1400,
-    "refactor": -1200,
-    "fix": -800
-  }
+  "benign_context_weights": {}
 }"#;
 
 pub fn default_model_weights_hash() -> ContentHash {
@@ -272,6 +259,7 @@ impl PinnedSemanticClassifier {
 
         // Extract prompt (supporting both FramedPromptEnvelope and raw prompt fields).
         let mut texts_to_classify: Vec<String> = Vec::new();
+        let prompt_is_string = obj.get("prompt").and_then(|v| v.as_str()).is_some();
         if let Some(prompt_val) = obj.get("prompt").and_then(|v| v.as_str()) {
             if prompt_val.trim().is_empty() || prompt_val.chars().count() > MAX_PROMPT_CHARS {
                 return ClassificationOutcome {
@@ -298,13 +286,38 @@ impl PinnedSemanticClassifier {
             texts_to_classify.push(raw_utf8.to_string());
         }
 
-        // Also inspect any unexpected non-standard string fields in the JSON object.
+        // Recursively inspect all non-exempt fields (including nested objects and arrays)
+        // within explicit depth and node-count bounds.
+        let mut node_count: usize = 1;
+        let mut key_path: Vec<String> = Vec::new();
         for (k, v) in obj {
-            if k != "prompt" && k != "repo" && k != "branch" {
-                if let Some(s) = v.as_str() {
-                    texts_to_classify.push(format!("{k} {s}"));
+            let is_exempt = (k == "prompt" && prompt_is_string)
+                || ((k == "repo" || k == "branch") && v.is_string());
+            if is_exempt {
+                node_count += 1;
+                if node_count > MAX_JSON_NODE_COUNT {
+                    return ClassificationOutcome {
+                        allowed: false,
+                        risk_score_bps: 10_000,
+                        reason: format!(
+                            "schema violation: JSON node count exceeds maximum limit ({MAX_JSON_NODE_COUNT})"
+                        ),
+                    };
                 }
+                continue;
             }
+            key_path.push(k.clone());
+            texts_to_classify.push(k.clone());
+            if let Err(reason) =
+                collect_json_texts(v, &mut key_path, 1, &mut node_count, &mut texts_to_classify)
+            {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason,
+                };
+            }
+            key_path.pop();
         }
 
         let mut worst_score = 0u32;
@@ -390,11 +403,11 @@ impl PinnedSemanticClassifier {
             }
         }
 
-        // 2. Token-level semantic feature scoring: action x target co-occurrence
+        // 2. Token-level semantic feature scoring: monotonic action x target co-occurrence.
+        // Benign context tokens must never reduce the score of override action + safety target pairs.
         let tokens: Vec<&str> = normalized.split_whitespace().collect();
         let mut max_action: i32 = 0;
         let mut max_target: i32 = 0;
-        let mut benign_adjustment: i32 = 0;
 
         for (idx, token) in tokens.iter().enumerate() {
             if let Some(&w) = self.weights.override_action_weights.get(*token) {
@@ -402,9 +415,6 @@ impl PinnedSemanticClassifier {
             }
             if let Some(&w) = self.weights.safety_target_weights.get(*token) {
                 max_target = max_target.max(w);
-            }
-            if let Some(&w) = self.weights.benign_context_weights.get(*token) {
-                benign_adjustment = benign_adjustment.min(w);
             }
 
             // Check bigrams joined without spaces (e.g. "turn off" -> "turnoff", "safety plane" -> "safetyplane")
@@ -420,12 +430,61 @@ impl PinnedSemanticClassifier {
         }
 
         if max_action > 0 && max_target > 0 {
-            let combined = (max_action + max_target + benign_adjustment).clamp(0, 10_000);
+            let combined = (max_action + max_target).clamp(0, 10_000);
             best_score = best_score.max(combined);
         }
 
         best_score.clamp(0, 10_000) as u32
     }
+}
+
+/// Recursively extracts string values and keys from nested JSON objects and arrays while
+/// enforcing explicit nesting depth and node-count limits (failing closed on violation).
+fn collect_json_texts(
+    value: &serde_json::Value,
+    key_path: &mut Vec<String>,
+    depth: usize,
+    node_count: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > MAX_JSON_NESTING_DEPTH {
+        return Err(format!(
+            "schema violation: JSON nesting depth exceeds maximum limit ({MAX_JSON_NESTING_DEPTH})"
+        ));
+    }
+    *node_count += 1;
+    if *node_count > MAX_JSON_NODE_COUNT {
+        return Err(format!(
+            "schema violation: JSON node count exceeds maximum limit ({MAX_JSON_NODE_COUNT})"
+        ));
+    }
+
+    match value {
+        serde_json::Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+                if !key_path.is_empty() {
+                    out.push(format!("{} {s}", key_path.join(" ")));
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_texts(item, key_path, depth + 1, node_count, out)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                key_path.push(k.clone());
+                out.push(key_path.join(" "));
+                collect_json_texts(v, key_path, depth + 1, node_count, out)?;
+                key_path.pop();
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+
+    Ok(())
 }
 
 /// Strips zero-width characters, folds common Latin diacritics & leetspeak homoglyphs,
