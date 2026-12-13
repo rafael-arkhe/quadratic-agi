@@ -92,6 +92,23 @@ import sys
 
 repo_root, base_ref, head_ref = sys.argv[1], sys.argv[2], sys.argv[3]
 MANIFEST_RE = re.compile(r"^arkhe-t[0-9]+/T[0-9]+\.json$")
+CROSS_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+:")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+
+
+def is_manifest_sealed(doc: dict) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    sigs = doc.get("signatures")
+    if not isinstance(sigs, dict):
+        return False
+    git_commit = sigs.get("git_commit")
+    sigstore_bundle = sigs.get("sigstore_bundle")
+    if not isinstance(git_commit, str) or not COMMIT_SHA_RE.match(git_commit.strip()):
+        return False
+    if not isinstance(sigstore_bundle, str) or not sigstore_bundle.strip():
+        return False
+    return True
 
 
 def git_run(*args: str, text: bool = True) -> subprocess.CompletedProcess:
@@ -146,9 +163,11 @@ if not manifests:
     sys.exit(0)
 
 # Map frozen paths -> metadata
-# immutable_meta_paths: manifest JSON and signature files (never editable in place)
+# immutable_meta_paths: manifest JSON and signature files (never editable in place once sealed)
+# unsealed_base_manifests: manifests present in base_commit without valid signatures yet
 # sealed_artifacts: repo_rel_path -> list of (manifest_path, expected_sha256)
 immutable_meta_paths: dict[str, list[str]] = {}
+unsealed_base_manifests: set[str] = set()
 sealed_artifacts: dict[str, list[tuple[str, str]]] = {}
 
 for manifest_path in manifests:
@@ -162,9 +181,24 @@ for manifest_path in manifests:
         print(f"❌ Failed to parse manifest '{manifest_path}' in {base_commit}: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    immutable_meta_paths.setdefault(manifest_path, []).append(manifest_path)
+    sigs = data.get("signatures")
+    if (
+        not isinstance(sigs, dict)
+        or not isinstance(sigs.get("git_commit"), str)
+        or not sigs.get("git_commit").strip()
+        or not isinstance(sigs.get("sigstore_bundle"), str)
+        or not sigs.get("sigstore_bundle").strip()
+    ):
+        print(
+            f"ℹ️  Skipping unsealed manifest '{manifest_path}' in base {base_ref} "
+            "(missing signatures block)."
+        )
+        continue
 
-    sigs = data.get("signatures") or {}
+    immutable_meta_paths.setdefault(manifest_path, []).append(manifest_path)
+    if not is_manifest_sealed(data):
+        unsealed_base_manifests.add(manifest_path)
+
     for key in ("sigstore_bundle", "cosign_public_key", "git_allowed_signers"):
         val = sigs.get(key)
         if isinstance(val, str) and val.strip():
@@ -175,7 +209,12 @@ for manifest_path in manifests:
         art_path = artifact.get("path")
         art_sha = artifact.get("sha256")
         if isinstance(art_path, str) and art_path.strip() and isinstance(art_sha, str):
-            norm = normalize_rel(manifest_path, art_path.strip())
+            raw_path = art_path.strip()
+            if CROSS_REPO_RE.match(raw_path):
+                # Cross-repo references (e.g. arkhe-chain:...) live outside this repo;
+                # skip local normalization while preserving protection on local paths.
+                continue
+            norm = normalize_rel(manifest_path, raw_path)
             sealed_artifacts.setdefault(norm, []).append((manifest_path, art_sha.lower()))
 
 # Compute changed files between base and head
@@ -193,6 +232,17 @@ restorations: list[str] = []
 
 for changed in changed_files:
     if changed in immutable_meta_paths:
+        if changed in unsealed_base_manifests:
+            head_bytes = git_blob_bytes(head_commit, changed)
+            try:
+                head_data = json.loads(head_bytes.decode("utf-8")) if head_bytes is not None else None
+            except Exception:
+                head_data = None
+            if head_data is not None and is_manifest_sealed(head_data):
+                restorations.append(
+                    f"🔐 Initial sealing applied to previously unsigned manifest '{changed}'."
+                )
+                continue
         owners = ", ".join(sorted(set(immutable_meta_paths[changed])))
         violations.append(
             f"❌ Frozen manifest/signature file modified: '{changed}' (sealed by {owners}). "

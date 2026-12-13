@@ -409,3 +409,92 @@ impl EvidentialLogClient for MtlsEvidentialLogClient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simulator::LocalDevSimulatorClient;
+    use crate::types::EvidentialReceipt;
+
+    fn sample_receipt() -> (Vec<u8>, EvidentialReceipt, PinnedEnclaveTrust) {
+        let sim = LocalDevSimulatorClient::new();
+        let _ = sim.append(b"first-entry".to_vec()).expect("append 1");
+        let payload = b"second-entry-payload".to_vec();
+        let receipt = sim.append(payload.clone()).expect("append 2").into_inner();
+        (payload, receipt, sim.pinned_trust().clone())
+    }
+
+    #[test]
+    fn accepts_valid_append_receipt() {
+        let (payload, receipt, trust) = sample_receipt();
+        assert!(VerifiedReceipt::verify(receipt, &payload, &trust).is_ok());
+    }
+
+    #[test]
+    fn rejects_tampered_payload() {
+        let (_payload, receipt, trust) = sample_receipt();
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, b"different-submitted-payload", &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_mutated_record_hashes() {
+        let (payload, mut receipt, trust) = sample_receipt();
+        receipt.record.hash[0] ^= 0xFF;
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::Chain(_))
+        ));
+
+        let (payload, mut receipt, trust) = sample_receipt();
+        receipt.record.record_hash[0] ^= 0xFF;
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::Chain(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_mismatched_checkpoint_metadata() {
+        let (payload, mut receipt, trust) = sample_receipt();
+        receipt.tree_size += 1;
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
+        ));
+
+        let (payload, mut receipt, trust) = sample_receipt();
+        receipt.mmr_root_hex = "00".repeat(32);
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
+        ));
+
+        let (payload, mut receipt, trust) = sample_receipt();
+        receipt.inclusion_proof.leaf_index = 0;
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
+        ));
+
+        let (payload, mut receipt, trust) = sample_receipt();
+        receipt.inclusion_proof.total_leaves += 1;
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_inclusion_proof() {
+        let (payload, mut receipt, trust) = sample_receipt();
+        assert!(!receipt.inclusion_proof.hashes.is_empty());
+        receipt.inclusion_proof.hashes[0][0] ^= 0x01;
+        assert!(matches!(
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
+        ));
+    }
+}

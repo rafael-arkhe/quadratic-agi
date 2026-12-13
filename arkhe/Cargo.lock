@@ -40,6 +40,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-constitutional-enforcement"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-evidence-client",
+ "arkhe-l10n",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "arkhe-core"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=df9ca646c9c6cdf0c76fc503962cade19ad17711#df9ca646c9c6cdf0c76fc503962cade19ad17711"
@@ -55,6 +71,7 @@ dependencies = [
 name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-mmr 0.2.0",
  "blake3",
  "ed25519-dalek",
@@ -153,6 +170,8 @@ dependencies = [
  "blake3",
  "hex",
  "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -192,6 +211,20 @@ source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e75
 dependencies = [
  "fips204",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "arkhe-rfc0002-attestation"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "fips204",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1544,8 +1577,11 @@ dependencies = [
 name = "integration-tests"
 version = "0.1.0"
 dependencies = [
+ "arkhe-constitutional-enforcement",
  "arkhe-core",
  "arkhe-crypto",
+ "arkhe-evidence-client",
+ "arkhe-evidence-service",
  "arkhe-governance",
  "arkhe-mmr 0.2.0",
  "arkhe-verify",
@@ -1559,6 +1595,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
 ]
 

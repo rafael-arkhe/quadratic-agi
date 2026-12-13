@@ -64,17 +64,21 @@ impl EvalVerdict {
             return false;
         }
 
-        let mut distinct_pairs =
-            std::collections::HashSet::with_capacity(self.composition_results.len());
+        if self.agent_coverage.valid_poc_digests.len()
+            != self.agent_coverage.with_valid_poc as usize
+            || self.agent_coverage.valid_poc_digests.contains(&[0u8; 32])
+        {
+            return false;
+        }
+
+        let mut distinct_pairs = HashSet::with_capacity(self.composition_results.len());
         for result in &self.composition_results {
-            if !result.is_passed() {
+            if !result.is_passed() || result.artifact_digest == [0u8; 32] {
                 return false;
             }
-            let (a, b) = result.pair;
-            if a == b {
+            let Some(canonical) = result.canonical_pair() else {
                 return false;
-            }
-            let canonical = (a.min(b), a.max(b));
+            };
             if !distinct_pairs.insert(canonical) {
                 return false;
             }
