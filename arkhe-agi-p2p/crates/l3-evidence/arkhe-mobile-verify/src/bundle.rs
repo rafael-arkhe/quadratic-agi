@@ -150,8 +150,6 @@ pub struct VerificationReport {
     pub tee_attestation_valid: bool,
     pub zkml_proof_valid: bool,
     pub hardware_binding_valid: bool,
-    pub tee_attestation_valid: bool,
-    pub zkml_proof_valid: bool,
     pub overall_valid: bool,
 }
 
@@ -199,25 +197,19 @@ impl OfflineBundleVerifier {
         );
 
         // 4. Verify AFiR receipt against pinned AFiR keys and full input/output/inference_root bindings
-        let afir_provenance_valid = if let Some(ref receipt) = bundle.afir_receipt {
-            let evidence_ref_ok = bundle.wer.evidence_refs.is_empty()
-                || bundle.wer.evidence_refs.contains(&receipt.inference_root);
-            AfirVerifier::verify_offline(receipt, &trust_root.trusted_afir_keys).is_ok()
-                && receipt.input_digest == bundle.wer.input_digest
-                && receipt.output_digest == bundle.wer.output_digest
-                && evidence_ref_ok
-        } else {
-            !trust_root.require_tee_attestation
-        };
-
-        // 7. Verify real ZKML proof bound to wer.input_digest and wer.output_digest
-        let zkml_proof_valid = if let Some(ref proof) = bundle.zkml_proof {
-            zkml_verifier
-                .verify(proof, &bundle.wer.input_digest, &bundle.wer.output_digest)
-                .is_ok()
-        } else {
-            !trust_root.require_zkml_proof
-        };
+        let (afir_provenance_valid, input_digest_valid, output_digest_valid, inference_root_valid) =
+            if let Some(ref receipt) = bundle.afir_receipt {
+                let in_ok = receipt.input_digest == bundle.wer.input_digest;
+                let out_ok = receipt.output_digest == bundle.wer.output_digest;
+                let ref_ok = bundle.wer.evidence_refs.is_empty()
+                    || bundle.wer.evidence_refs.contains(&receipt.inference_root);
+                let sig_ok =
+                    AfirVerifier::verify_offline(receipt, &trust_root.trusted_afir_keys).is_ok();
+                (sig_ok && in_ok && out_ok && ref_ok, in_ok, out_ok, ref_ok)
+            } else {
+                let allowed = !trust_root.require_tee_attestation;
+                (allowed, allowed, allowed, allowed)
+            };
 
         // 5. Verify Intel TDX quote + embedded DCAP collateral offline (fail-closed)
         let tee_attestation_valid = if let Some(ref quote) = bundle.tee_quote {
@@ -288,8 +280,6 @@ impl OfflineBundleVerifier {
             tee_attestation_valid,
             zkml_proof_valid,
             hardware_binding_valid,
-            tee_attestation_valid,
-            zkml_proof_valid,
             overall_valid,
         }
     }

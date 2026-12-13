@@ -1684,6 +1684,8 @@ version = "0.7.3"
 source = { editable = "packages/quadratic-agi" }
 dependencies = [
     { name = "arkhe-attestation" },
+    { name = "blake3", version = "1.0.10", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "blake3", version = "1.0.12", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "ortools" },
 ]
 
@@ -1699,6 +1701,7 @@ train = [
 [package.metadata]
 requires-dist = [
     { name = "arkhe-attestation", editable = "packages/arkhe-attestation" },
+    { name = "blake3", specifier = ">=1.0.0" },
     { name = "ortools", specifier = ">=9.0" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "torch", marker = "extra == 'train'", specifier = ">=2.0" },

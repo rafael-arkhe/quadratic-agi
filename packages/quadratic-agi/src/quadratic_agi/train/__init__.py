@@ -18,9 +18,9 @@ __all__ = [
     "evaluate_verifier",
     "attest_checkpoint_evaluation",
     "verify_checkpoint_attestation",
-    "save_traces",
-    "load_traces",
     "RSI_STEP_DELTA_SCHEMA_VERSION",
     "build_rsi_evidence_bundle",
     "compute_eval_verdict_digest",
+    "save_traces",
+    "load_traces",
 ]
