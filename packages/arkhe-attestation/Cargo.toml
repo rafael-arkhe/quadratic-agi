@@ -9,7 +9,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-blake3 = "1.5"
+blake3 = "1.8"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 fips204 = "=0.4.6"
 hex = "0.4"
