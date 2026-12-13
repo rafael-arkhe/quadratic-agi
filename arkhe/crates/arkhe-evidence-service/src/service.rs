@@ -327,10 +327,32 @@ pub fn spawn_mtls_service(
                                 continue;
                             }
                         }
-                        let resp = match serde_json::from_str::<RpcRequest>(line.trim()) {
-                            Ok(req) => service.handle_request(req),
-                            Err(e) => RpcResponse::Err(format!("invalid request: {e}")),
+                        let start = std::time::Instant::now();
+                        let (method, resp) = match serde_json::from_str::<RpcRequest>(line.trim()) {
+                            Ok(req) => {
+                                let method: &'static str = match &req {
+                                    RpcRequest::Append { .. } => "append",
+                                    RpcRequest::Len => "len",
+                                    RpcRequest::AllRecords => "all_records",
+                                    RpcRequest::LatestCheckpoint => "latest_checkpoint",
+                                    RpcRequest::ConsistencyProof { .. } => "consistency_proof",
+                                    RpcRequest::PublicKeyHex => "public_key_hex",
+                                };
+                                let span = tracing::info_span!(
+                                    "rpc.server",
+                                    otel.kind = "server",
+                                    rpc.system = "mtls-json-rpc",
+                                    rpc.method = method,
+                                );
+                                let _entered = span.enter();
+                                (method, service.handle_request(req))
+                            }
+                            Err(e) => {
+                                ("invalid", RpcResponse::Err(format!("invalid request: {e}")))
+                            }
                         };
+                        let ok = !matches!(resp, RpcResponse::Err(_));
+                        crate::telemetry::record_rpc(method, ok, start.elapsed().as_secs_f64());
                         if let Ok(mut out) = serde_json::to_string(&resp) {
                             out.push('\n');
                             let _ = tls_stream.write_all(out.as_bytes());
