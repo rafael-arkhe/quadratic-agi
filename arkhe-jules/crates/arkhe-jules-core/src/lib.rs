@@ -9,8 +9,9 @@ pub mod work_intent;
 pub use error::ArkheError;
 pub use hash::ContentHash;
 pub use ipc::{
-    ApprovalSubmission, DaemonRequest, DaemonResponse, RunSessionRequest, RunSessionResult,
-    DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    ApprovalSubmission, DaemonRequest, DaemonResponse, HealthStatus, ReconcileOutcome,
+    ReconcileResult, RunSessionRequest, RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH,
+    MAX_IPC_FRAME_BYTES,
 };
 pub use types::{Did, RequestIdentity, Timestamp};
 pub use wer::{CognitiveOperation, SelfCheckResult, WorkerExecutionRecord};
