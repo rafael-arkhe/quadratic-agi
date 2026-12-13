@@ -15,6 +15,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -25,6 +26,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_REL = "docs/i18n-manifest.json"
+
+SEALED_MANIFEST_RE = re.compile(r"^arkhe-t[0-9]+/T[0-9]+\.json$")
+CROSS_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+:")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
@@ -139,8 +144,115 @@ def get_changed_files(root: Path, base_ref: str) -> set[str] | None:
     return None
 
 
+def is_manifest_sealed(doc: dict) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    sigs = doc.get("signatures")
+    if not isinstance(sigs, dict):
+        return False
+    git_commit = sigs.get("git_commit")
+    sigstore_bundle = sigs.get("sigstore_bundle")
+    if not isinstance(git_commit, str) or not COMMIT_SHA_RE.match(git_commit.strip()):
+        return False
+    if not isinstance(sigstore_bundle, str) or not sigstore_bundle.strip():
+        return False
+    return True
+
+
+def collect_sealed_paths(
+    root: Path,
+) -> tuple[dict[str, list[str]], dict[str, list[tuple[str, str]]]]:
+    """Collect immutable metadata paths and sealed artifact hashes from arkhe-t*/T*.json."""
+    immutable_meta_paths: dict[str, list[str]] = {}
+    sealed_artifacts: dict[str, list[tuple[str, str]]] = {}
+
+    for manifest_file in sorted(root.glob("arkhe-t*/T*.json")):
+        if not manifest_file.is_file():
+            continue
+        manifest_rel = manifest_file.relative_to(root).as_posix()
+        if not SEALED_MANIFEST_RE.match(manifest_rel):
+            continue
+        try:
+            data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not is_manifest_sealed(data):
+            continue
+
+        manifest_dir = posixpath.dirname(manifest_rel)
+        immutable_meta_paths.setdefault(manifest_rel, []).append(manifest_rel)
+
+        sigs = data.get("signatures", {})
+        for key in ("sigstore_bundle", "cosign_public_key", "git_allowed_signers"):
+            val = sigs.get(key)
+            if isinstance(val, str) and val.strip():
+                norm = normalize_relative(manifest_dir, val.strip())
+                if norm:
+                    immutable_meta_paths.setdefault(norm, []).append(manifest_rel)
+
+        for artifact in data.get("artifacts") or []:
+            art_path = artifact.get("path")
+            art_sha = artifact.get("sha256")
+            if isinstance(art_path, str) and art_path.strip() and isinstance(art_sha, str):
+                raw_path = art_path.strip()
+                if CROSS_REPO_RE.match(raw_path):
+                    continue
+                norm = normalize_relative(manifest_dir, raw_path)
+                if norm:
+                    sealed_artifacts.setdefault(norm, []).append((manifest_rel, art_sha.lower()))
+
+    return immutable_meta_paths, sealed_artifacts
+
+
+def check_sealed_compatibility(
+    doc_rel: str,
+    root: Path,
+    manifest_rel: str,
+    immutable_meta_paths: dict[str, list[str]],
+    sealed_artifacts: dict[str, list[tuple[str, str]]],
+) -> list[tuple[str, int, str]]:
+    """Reject sealed paths in i18n-manifest.json whose SHA-256 diverges from T0/T1/T2."""
+    issues: list[tuple[str, int, str]] = []
+    norm_doc = posixpath.normpath(doc_rel)
+
+    if norm_doc in immutable_meta_paths:
+        owners = ", ".join(sorted(set(immutable_meta_paths[norm_doc])))
+        issues.append(
+            (
+                manifest_rel,
+                1,
+                f"immutable sealed manifest/signature path '{doc_rel}' (sealed by {owners}) "
+                f"cannot be registered in '{manifest_rel}'",
+            )
+        )
+        return issues
+
+    if norm_doc not in sealed_artifacts:
+        return issues
+
+    doc_path = root / norm_doc
+    actual_sha = hashlib.sha256(doc_path.read_bytes()).hexdigest()
+    for owner_manifest, expected_sha in sealed_artifacts[norm_doc]:
+        if actual_sha != expected_sha:
+            issues.append(
+                (
+                    manifest_rel,
+                    1,
+                    f"sealed path '{doc_rel}' does not match sealed SHA-256 in '{owner_manifest}' "
+                    f"(expected {expected_sha}, actual {actual_sha}); restore the sealed file "
+                    f"and remove it from '{manifest_rel}'",
+                )
+            )
+    return issues
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify pt-BR canonical <-> docs/en/ mirror parity.")
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root directory (defaults to parent of scripts/).",
+    )
     parser.add_argument(
         "--manifest",
         default=MANIFEST_REL,
@@ -159,7 +271,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    manifest_path = ROOT / args.manifest
+    repo_root = Path(args.repo_root).resolve() if args.repo_root else ROOT
+    manifest_path = repo_root / args.manifest
     if not manifest_path.is_file():
         print(f"::error file={args.manifest}::missing i18n manifest {args.manifest}")
         return 1
@@ -168,12 +281,13 @@ def main() -> int:
     mode = args.mode or manifest.get("mode", "warn")
     pairs = manifest.get("pairs", [])
     issues: list[tuple[str, int, str]] = []
+    immutable_meta_paths, sealed_artifacts = collect_sealed_paths(repo_root)
 
     for pair in pairs:
         canonical = pair.get("canonical", "")
         mirror = pair.get("mirror", "")
-        c_path = ROOT / canonical
-        m_path = ROOT / mirror
+        c_path = repo_root / canonical
+        m_path = repo_root / mirror
 
         if not c_path.is_file():
             issues.append((args.manifest, 1, f"missing canonical file '{canonical}'"))
@@ -182,13 +296,31 @@ def main() -> int:
             issues.append((args.manifest, 1, f"missing mirror file '{mirror}'"))
             continue
 
+        # 0. Sealed manifest hash compatibility (T0/T1/T2)
+        issues.extend(
+            check_sealed_compatibility(
+                canonical, repo_root, args.manifest, immutable_meta_paths, sealed_artifacts
+            )
+        )
+        issues.extend(
+            check_sealed_compatibility(
+                mirror, repo_root, args.manifest, immutable_meta_paths, sealed_artifacts
+            )
+        )
+
         c_text = c_path.read_text(encoding="utf-8")
         m_text = m_path.read_text(encoding="utf-8")
 
         # 1. Bilingual navigation headers
+        c_norm = posixpath.normpath(canonical)
+        c_sealed_hint = ""
+        if c_norm in sealed_artifacts:
+            owners = ", ".join(sorted({owner for owner, _ in sealed_artifacts[c_norm]}))
+            c_sealed_hint = f" (sealed by {owners}; do not edit in place — remove from {args.manifest})"
+
         c_lineno, c_header = find_header_after_h1(c_text)
         if not c_header:
-            issues.append((canonical, 1, "missing bilingual header below H1"))
+            issues.append((canonical, 1, f"missing bilingual header below H1{c_sealed_hint}"))
         else:
             m = CANONICAL_HEADER_RE.match(c_header)
             if not m:
@@ -196,24 +328,32 @@ def main() -> int:
                     (
                         canonical,
                         c_lineno or 1,
-                        "header below H1 does not match 'Idioma: Português (canônico) | [English](...)'",
+                        "header below H1 does not match 'Idioma: Português (canônico) | [English](...)'"
+                        f"{c_sealed_hint}",
                     )
                 )
             else:
-                c_base = "" if c_path.parent == ROOT else c_path.parent.relative_to(ROOT).as_posix()
+                c_base = "" if c_path.parent == repo_root else c_path.parent.relative_to(repo_root).as_posix()
                 resolved = normalize_relative(c_base, m.group(1))
                 if resolved != mirror:
                     issues.append(
                         (
                             canonical,
                             c_lineno or 1,
-                            f"bilingual header link '{m.group(1)}' resolves to '{resolved}', expected '{mirror}'",
+                            f"bilingual header link '{m.group(1)}' resolves to '{resolved}', expected '{mirror}'"
+                            f"{c_sealed_hint}",
                         )
                     )
 
+        m_norm = posixpath.normpath(mirror)
+        m_sealed_hint = ""
+        if m_norm in sealed_artifacts:
+            owners = ", ".join(sorted({owner for owner, _ in sealed_artifacts[m_norm]}))
+            m_sealed_hint = f" (sealed by {owners}; do not edit in place — remove from {args.manifest})"
+
         m_lineno, m_header = find_header_after_h1(m_text)
         if not m_header:
-            issues.append((mirror, 1, "missing bilingual header below H1"))
+            issues.append((mirror, 1, f"missing bilingual header below H1{m_sealed_hint}"))
         else:
             m = MIRROR_HEADER_RE.match(m_header)
             if not m:
@@ -221,23 +361,25 @@ def main() -> int:
                     (
                         mirror,
                         m_lineno or 1,
-                        "header below H1 does not match 'Language: [Português (canonical)](...) | English (reference mirror)'",
+                        "header below H1 does not match 'Language: [Português (canonical)](...) | English (reference mirror)'"
+                        f"{m_sealed_hint}",
                     )
                 )
             else:
-                m_base = "" if m_path.parent == ROOT else m_path.parent.relative_to(ROOT).as_posix()
+                m_base = "" if m_path.parent == repo_root else m_path.parent.relative_to(repo_root).as_posix()
                 resolved = normalize_relative(m_base, m.group(1))
                 if resolved != canonical:
                     issues.append(
                         (
                             mirror,
                             m_lineno or 1,
-                            f"bilingual header link '{m.group(1)}' resolves to '{resolved}', expected '{canonical}'",
+                            f"bilingual header link '{m.group(1)}' resolves to '{resolved}', expected '{canonical}'"
+                            f"{m_sealed_hint}",
                         )
                     )
 
         # 2. Relative links inside mirror
-        issues.extend(check_relative_links(mirror, ROOT))
+        issues.extend(check_relative_links(mirror, repo_root))
 
         # 3. Cryptographic domain token parity
         c_tokens = set(DOMAIN_TOKEN_RE.findall(c_text))
@@ -264,7 +406,7 @@ def main() -> int:
         )
         changed = None
         for candidate in ref_candidates:
-            changed = get_changed_files(ROOT, candidate)
+            changed = get_changed_files(repo_root, candidate)
             if changed is not None:
                 break
         if changed is not None:
