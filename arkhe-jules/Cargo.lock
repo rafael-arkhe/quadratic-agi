@@ -104,14 +104,10 @@ name = "arkhe-jules-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arkhe-jules-client",
  "arkhe-jules-core",
  "arkhe-jules-wormgraph",
- "async-trait",
- "chrono",
  "clap",
  "hex",
- "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -282,6 +278,7 @@ dependencies = [
 [[package]]
 name = "arkhe-mmr"
 version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
 dependencies = [
  "blake3",
  "hex",
