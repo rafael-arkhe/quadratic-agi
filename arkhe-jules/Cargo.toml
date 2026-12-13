@@ -45,8 +45,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
-opentelemetry_sdk = "0.33"
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
