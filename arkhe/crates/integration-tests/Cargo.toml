@@ -10,7 +10,10 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
+arkhe-constitutional-enforcement = { path = "../arkhe-constitutional-enforcement" }
 arkhe-core.workspace = true
+arkhe-evidence-client = { path = "../arkhe-evidence-client", features = ["local-dev-simulator"] }
+arkhe-evidence-service = { path = "../arkhe-evidence-service" }
 arkhe-governance.workspace = true
 arkhe-wormgraph.workspace = true
 arkhe-verify-core.workspace = true
@@ -22,4 +25,5 @@ ed25519-dalek.workspace = true
 fips204.workspace = true
 rcgen = "0.13"
 sha2.workspace = true
+tempfile = "3"
 tokio.workspace = true
