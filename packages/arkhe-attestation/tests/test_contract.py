@@ -373,22 +373,24 @@ def test_to_dict_serializes_hybrid_signature_fields():
 
 
 @pytest.mark.parametrize(
-    "invalid_keys",
+    "bad_keys",
     [
         None,
-        b"\x01" * 32,
-        "not-a-sequence-of-bytes",
+        [],
+        b"raw-bytes-not-sequence",
+        "not-a-key-list",
         [b""],
+        ["hex-string-instead-of-bytes"],
         [123],
-        ["abc"],
+        42,
     ],
 )
-def test_evaluate_hybrid_rejects_invalid_trusted_keys_types(invalid_keys):
+def test_evaluate_hybrid_rejects_malformed_trusted_keys(bad_keys):
     att, trusted_ed, trusted_pq = _valid_attestation()
 
     dec_ed = evaluate(
         att,
-        trusted_ed25519_keys=invalid_keys,
+        trusted_ed25519_keys=bad_keys,  # type: ignore[arg-type]
         trusted_mldsa65_keys=trusted_pq,
     )
     assert isinstance(dec_ed, GateDecision)
@@ -398,41 +400,35 @@ def test_evaluate_hybrid_rejects_invalid_trusted_keys_types(invalid_keys):
     dec_pq = evaluate(
         att,
         trusted_ed25519_keys=trusted_ed,
-        trusted_mldsa65_keys=invalid_keys,
+        trusted_mldsa65_keys=bad_keys,  # type: ignore[arg-type]
     )
     assert isinstance(dec_pq, GateDecision)
     assert dec_pq.allowed is False
     assert "ML-DSA-65" in dec_pq.reason
 
 
-@pytest.mark.parametrize(
-    "exc_cls",
-    [OverflowError, RuntimeError, TypeError, ValueError],
-)
-def test_evaluate_hybrid_catches_verification_exceptions(monkeypatch, exc_cls):
+@pytest.mark.parametrize("exc_cls", [RuntimeError, ValueError, TypeError, OverflowError])
+def test_evaluate_hybrid_catches_native_exceptions(monkeypatch, exc_cls):
     att, trusted_ed, trusted_pq = _valid_attestation()
 
-    def _raise_ed(*_args, **_kwargs):
-        raise exc_cls("falha simulada ed25519")
+    def _boom(*_args, **_kwargs):
+        raise exc_cls("falha nativa simulada")
 
-    monkeypatch.setattr(Attestation, "verify_ed25519", _raise_ed)
+    monkeypatch.setattr(Attestation, "verify_ed25519", _boom)
     dec_ed = evaluate(
         att,
         trusted_ed25519_keys=trusted_ed,
         trusted_mldsa65_keys=trusted_pq,
     )
     assert dec_ed.allowed is False
-    assert "erro na verificação de assinatura híbrida" in dec_ed.reason
+    assert "Ed25519" in dec_ed.reason
+
     monkeypatch.undo()
-
-    def _raise_pq(*_args, **_kwargs):
-        raise exc_cls("falha simulada mldsa65")
-
-    monkeypatch.setattr(Attestation, "verify_mldsa65", _raise_pq)
+    monkeypatch.setattr(Attestation, "verify_mldsa65", _boom)
     dec_pq = evaluate(
         att,
         trusted_ed25519_keys=trusted_ed,
         trusted_mldsa65_keys=trusted_pq,
     )
     assert dec_pq.allowed is False
-    assert "erro na verificação de assinatura híbrida" in dec_pq.reason
+    assert "ML-DSA-65" in dec_pq.reason

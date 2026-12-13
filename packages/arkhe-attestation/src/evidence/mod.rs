@@ -10,8 +10,6 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{self, CborValue};
-use crate::contracts::{CanonicalError, ContentHash};
-use crate::digest::ContentAddressed;
 
 /// Exact RFC-0002 Appendix B.1 Domain Separators (normative bytes).
 pub const DOMAIN_INTENT: &[u8] = b"AKG:INTENT:v1\0";
@@ -367,28 +365,28 @@ impl AttestationRecord {
                 CborValue::Bytes(sig.clone()),
             );
         }
-        if let Some(ref ed_pk) = self.ed25519_public_key {
+        if let Some(ref pk) = self.ed25519_public_key {
             map.insert(
                 CborValue::Text("ed25519_public_key".into()),
-                CborValue::Bytes(ed_pk.clone()),
+                CborValue::Bytes(pk.clone()),
             );
         }
-        if let Some(ref ed_sig) = self.ed25519_signature {
+        if let Some(ref sig) = self.ed25519_signature {
             map.insert(
                 CborValue::Text("ed25519_signature".into()),
-                CborValue::Bytes(ed_sig.clone()),
+                CborValue::Bytes(sig.clone()),
             );
         }
-        if let Some(ref pq_pk) = self.mldsa65_public_key {
+        if let Some(ref pk) = self.mldsa65_public_key {
             map.insert(
                 CborValue::Text("mldsa65_public_key".into()),
-                CborValue::Bytes(pq_pk.clone()),
+                CborValue::Bytes(pk.clone()),
             );
         }
-        if let Some(ref pq_sig) = self.mldsa65_signature {
+        if let Some(ref sig) = self.mldsa65_signature {
             map.insert(
                 CborValue::Text("mldsa65_signature".into()),
-                CborValue::Bytes(pq_sig.clone()),
+                CborValue::Bytes(sig.clone()),
             );
         }
         canonical::encode(&CborValue::Map(map))
@@ -507,17 +505,6 @@ impl AttestationRecord {
         }
 
         Ok(rec)
-    }
-}
-
-impl ContentAddressed for AttestationRecord {
-    fn content_domain(&self) -> &'static [u8] {
-        DOMAIN_ATTESTATION
-    }
-
-    fn content_digest(&self) -> Result<ContentHash, CanonicalError> {
-        let payload = canonical::encode(&self.to_unsigned_cbor_value())?;
-        Ok(ContentHash(domain_blake3(DOMAIN_ATTESTATION, &payload)))
     }
 }
 
@@ -1159,8 +1146,6 @@ mod tests {
 
     #[test]
     fn inv_arkhe_13_evidence_maintains_stable_identity_while_sufficiency_is_contextual() {
-        use crate::digest::EvidenceRef;
-
         let rec = AttestationRecord {
             name: "verifier-v1".into(),
             item_count: 5,
@@ -1187,11 +1172,12 @@ mod tests {
         rec_with_hash.signature_algorithm = Some("ed25519".into());
         rec_with_hash.signer_public_key = Some(vec![7u8; 32]);
         rec_with_hash.signature = Some(vec![9u8; 64]);
+        rec_with_hash.ed25519_public_key = Some(vec![1u8; 32]);
+        rec_with_hash.ed25519_signature = Some(vec![2u8; 64]);
+        rec_with_hash.mldsa65_public_key = Some(vec![3u8; 1952]);
+        rec_with_hash.mldsa65_signature = Some(vec![4u8; 3309]);
 
-        let ref_a = EvidenceRef::from_addressed(&rec).unwrap();
-        let ref_b = EvidenceRef::from_addressed(&rec_with_hash).unwrap();
-        assert_eq!(ref_a, ref_b);
-        assert_eq!(ref_a.digest.0, rec.compute_digest());
+        assert_eq!(rec.compute_digest(), rec_with_hash.compute_digest());
 
         // Sufficiency is contextual: the same signed verification record is sufficient under a matching
         // environment and insufficient when evaluated under a different required environment.
