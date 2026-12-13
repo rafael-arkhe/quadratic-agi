@@ -167,6 +167,11 @@ class CognitionBridgeConfig:
         "TRIGGER_AGRESSIVE_PURGE",
         "SCALE_UP_RESOURCES",
     )
+    allowed_actions: tuple[str, ...] = (
+        "MAINTAIN_STEADY_STATE",
+        "OPTIMIZE_CONGESTION",
+        "COLLECT_METRICS",
+    )
 
     @classmethod
     def from_env(cls, runtime_id: str = "quadratic-agi") -> "CognitionBridgeConfig":
@@ -375,6 +380,11 @@ class CognitionBridgeClient:
                 f"recovery={profile.error_recovery.value}"
             )
 
+        if not constraint_outcomes:
+            _fail(
+                "Nenhuma restrição teleológica informada para verificação no portão de governança."
+            )
+
         for cname, outcome in constraint_outcomes.items():
             if outcome != VerificationOutcome.PASS:
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome.value}")
@@ -400,10 +410,9 @@ class CognitionBridgeClient:
             _fail(str(exc))
             raise  # pragma: no cover
 
-        if decision.fallback_used and not self.config.allow_deterministic_fallback:
+        if decision.fallback_used:
             _fail(
-                "Decisão cognitiva degradada por fallback rejeitada com "
-                "allow_deterministic_fallback=False."
+                "Decisão cognitiva degradada por fallback rejeitada pelo portão de governança."
             )
 
         if decision.anchor in self.config.blocked_anchors:
@@ -411,6 +420,9 @@ class CognitionBridgeClient:
 
         if decision.action in self.config.blocked_actions:
             _fail(f"Ação cognitiva bloqueada pelo portão de governança: {decision.action}")
+
+        if decision.action not in self.config.allowed_actions:
+            _fail(f"Ação cognitiva não permitida pelo portão de governança: {decision.action}")
 
         if (
             not math.isfinite(self.config.max_prediction_error)

@@ -408,3 +408,167 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
     assert res.cognitive_decision.fallback_used is False
     # Estado pendente preservado (sem rollback)
     assert rb.state_store.get_layer_state("state") == {"committed": True}
+
+
+def test_query_cognition_fails_closed_on_timeout(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "timeout_worker" / "arkhe_runtime"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "bridge_worker.py").write_text(
+        "import time\ntime.sleep(5)\n",
+        encoding="utf-8",
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="timeout-test",
+            python_bin=sys.executable,
+            runtime_dir=str(tmp_path / "timeout_worker"),
+            wall_timeout_secs=0.1,
+        )
+    )
+    with pytest.raises(GovernanceError):
+        client.query_cognition({"cpu_usage": 20.0})
+
+
+def test_verify_and_gate_rejects_empty_constraint_outcomes_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="empty-constraints"))
+    with pytest.raises(GovernanceLeaseError, match="restrição teleológica"):
+        client.verify_and_gate(
+            checkpoint_digest="2" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+def test_verify_and_gate_rejects_fallback_decision_even_when_fallback_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="fallback-even-allowed",
+            allow_deterministic_fallback=True,
+        )
+    )
+    monkeypatch.setattr(
+        client,
+        "query_cognition",
+        lambda telemetry, external_goal=None: CognitiveDecision(
+            anchor="NOMINAL_ACTIVE",
+            action="MAINTAIN_STEADY_STATE",
+            saturation=0.2,
+            goal=external_goal or "MAINTAIN_STABILITY",
+            prediction_error=0.05,
+            horizon=1,
+            fallback_used=True,
+        ),
+    )
+
+    with pytest.raises(GovernanceLeaseError, match="fallback"):
+        client.verify_and_gate(
+            checkpoint_digest="3" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+@pytest.mark.parametrize(
+    "unknown_action",
+    ["UNKNOWN_ACTION", "EMERGENCY_HALT", ""],
+)
+def test_verify_and_gate_rejects_unknown_actions_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unknown_action: str
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    safe_dir_name = unknown_action or "empty_action"
+    runtime_dir = _write_stub_worker(
+        tmp_path / safe_dir_name,
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": unknown_action,
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="unknown-action-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    with pytest.raises(GovernanceLeaseError, match="não permitida"):
+        client.verify_and_gate(
+            checkpoint_digest="4" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_manager=rb,
+            checkpoint_id="cp_safe",
+        )
+
+    assert rb.state_store.get_layer_state("state") == {"committed": False}
+
+
+@pytest.mark.parametrize(
+    "safe_action",
+    ["MAINTAIN_STEADY_STATE", "OPTIMIZE_CONGESTION", "COLLECT_METRICS"],
+)
+def test_verify_and_gate_allows_explicit_safe_actions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, safe_action: str
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    rb = _make_rollback_manager()
+
+    runtime_dir = _write_stub_worker(
+        tmp_path / safe_action,
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": safe_action,
+            "saturation": 0.25,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.1,
+            "horizon": 2,
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="safe-action-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+    res = client.verify_and_gate(
+        checkpoint_digest="5" * 64,
+        profile=MetacognitiveProfile(),
+        constraint_outcomes={"safety": VerificationOutcome.PASS},
+        evidence_bundle={"steps": []},
+        rollback_manager=rb,
+        checkpoint_id="cp_safe",
+    )
+
+    assert res.allowed is True
+    assert res.cognitive_decision.action == safe_action
+    assert rb.state_store.get_layer_state("state") == {"committed": True}
+

@@ -182,20 +182,23 @@ def attest_evaluation_summary(
     ).encode("utf-8")
     artifact_hash = hashlib.sha256(canonical_payload).hexdigest()
 
-    episodes = max(1, int(summary.get("episodes", 1)))
+    episodes = int(summary.get("episodes", 0))
     passed = int(summary.get("solved_episodes", 0))
-    failed = max(0, episodes - passed)
-    status = "verified" if summary.get("verified", passed > 0) else "failed"
+    executed = max(0, episodes)
+    failed = max(0, episodes - passed) if episodes > 0 else 0
+    invariant_count = max(1, executed)
+    falsifier_count = max(invariant_count, executed)
+    status = "verified" if episodes > 0 and failed == 0 and passed == episodes else "failed"
 
     base = VerifierAttestation.from_domain(
         name=name,
-        invariant_count=episodes,
-        falsifier_count=episodes,
+        invariant_count=invariant_count,
+        falsifier_count=falsifier_count,
         status=status,
         verifier_hash=artifact_hash,
         tree_commit=tree_commit,
-        mutants_executed=episodes,
-        mutants_survived=0 if status == "verified" else failed,
+        mutants_executed=executed,
+        mutants_survived=failed,
         mutants_equivalent=0,
     )
     signed = replace(
@@ -205,6 +208,5 @@ def attest_evaluation_summary(
         signer_public_key=public_key,
         signature=base.sign_mldsa65(secret_key),
     )
-    keys = list(trusted_keys) if trusted_keys is not None else [public_key]
-    decision = evaluate_verifier(signed, trusted_keys=keys)
+    decision = evaluate_verifier(signed, trusted_keys=trusted_keys)
     return signed, decision
