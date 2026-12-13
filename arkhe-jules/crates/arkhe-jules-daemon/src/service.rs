@@ -353,11 +353,11 @@ pub struct DaemonService {
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     diff_verifier: Arc<dyn DiffVerifier>,
     executor: Arc<dyn SessionExecutor>,
-    heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     active_operations: Arc<Mutex<HashSet<ContentHash>>>,
     reconcile_lock: AsyncMutex<()>,
+    heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
 
 impl DaemonService {
@@ -461,11 +461,11 @@ impl DaemonService {
             safety_plane,
             diff_verifier,
             executor,
-            heartbeat: arkhe_health::heartbeat::HeartbeatLease::new(Duration::from_secs(30)),
             review_policy: ReviewPolicy::default(),
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             active_operations: Arc::new(Mutex::new(HashSet::new())),
             reconcile_lock: AsyncMutex::new(()),
+            heartbeat: arkhe_health::heartbeat::HeartbeatLease::new(Duration::from_secs(30)),
         })
     }
 
@@ -989,7 +989,12 @@ impl DaemonService {
         }
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let mut review_decision = router.decide(&record, &executed.tests, &executed.diff);
+        let mut review_decision = router.decide(
+            &record,
+            Some(&verification_bundle),
+            &self.keys,
+            &executed.diff,
+        );
         if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
             tracing::warn!(
                 operation_id = %op_id,
@@ -1454,8 +1459,12 @@ impl DaemonService {
                     }
 
                     let router = ReviewRouter::new(self.review_policy.clone());
-                    let mut review_decision =
-                        router.decide(&record, &executed.tests, &executed.diff);
+                    let mut review_decision = router.decide(
+                        &record,
+                        Some(&verification_bundle),
+                        &self.keys,
+                        &executed.diff,
+                    );
                     if verified_attestation.is_none()
                         && review_decision == ReviewDecision::AutoAccept
                     {

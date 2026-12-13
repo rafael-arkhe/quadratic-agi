@@ -24,6 +24,7 @@ pub use work_intent::{
     canonical_framed_session_parameters, canonical_framed_session_parameters_digest,
     canonical_session_parameters, canonical_session_parameters_digest, extract_user_task,
     frame_user_prompt, is_framed_prompt, prompt_envelope_hash, wrap_untrusted_prompt, ContextEntry,
-    ContextKind, FramedPromptEnvelope, WorkIntent, WorkIntentType, PROMPT_ENVELOPE_FOOTER,
-    PROMPT_ENVELOPE_HEADER, PROMPT_ENVELOPE_VERSION,
+    ContextKind, FramedPromptEnvelope, WorkIntent, WorkIntentType, FRAMED_PROMPT_SCHEMA_V1,
+    FRAMED_PROMPT_SYSTEM_CONSTRAINTS, PROMPT_ENVELOPE_FOOTER, PROMPT_ENVELOPE_HEADER,
+    PROMPT_ENVELOPE_VERSION,
 };

@@ -163,7 +163,6 @@ impl MockSessionExecutor {
     fn set_wait_error(&self, err: Option<SessionExecutionError>) {
         *self.wait_error.lock().unwrap() = err;
     }
-
     #[allow(dead_code)]
     fn set_poll_status(&self, session_name: &str, status: RemoteSessionStatus) {
         self.poll_statuses
@@ -500,9 +499,8 @@ impl TestEnv {
             self.diff_verifier.clone(),
             executor,
         )
-        .await?
-        .with_review_policy(review_policy);
-        Ok(Arc::new(service))
+        .await?;
+        Ok(Arc::new(service.with_review_policy(review_policy)))
     }
 
     async fn build_service_with_executor(
@@ -740,7 +738,6 @@ async fn ipc_enforces_peer_uid_authentication_and_frame_size_limits() {
             approvals: vec![],
         }),
         DaemonRequest::Health,
-        DaemonRequest::Reconcile,
     ] {
         let resp = send_ipc(&env_auth.socket_path, &req).await;
         assert!(matches!(

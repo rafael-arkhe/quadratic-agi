@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn build_run_request_validates_paired_approval_arguments() {
-        let err = build_run_request(
+        let missing_sig = build_run_request(
             "owner/repo".into(),
             "main".into(),
             "fix".into(),
@@ -332,9 +332,20 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("--approval-signer"));
+        assert!(missing_sig.to_string().contains("--approval-signer"));
 
         let sig_hex = "cd".repeat(64);
+        let missing_signer = build_run_request(
+            "owner/repo".into(),
+            "main".into(),
+            "fix".into(),
+            None,
+            None,
+            Some(sig_hex.clone()),
+        )
+        .unwrap_err();
+        assert!(missing_signer.to_string().contains("--approval-signer"));
+
         let req = build_run_request(
             "owner/repo".into(),
             "main".into(),
@@ -357,5 +368,21 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn send_daemon_request_rejects_oversized_ipc_frame() {
+        let oversized_prompt = "a".repeat(MAX_IPC_FRAME_BYTES + 1);
+        let req = DaemonRequest::RunSession(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: oversized_prompt,
+            idempotency_key: None,
+            approvals: vec![],
+        });
+        let err = send_daemon_request(Path::new("/tmp/nonexistent-arkhe-jules.sock"), &req)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("excede o limite"));
     }
 }

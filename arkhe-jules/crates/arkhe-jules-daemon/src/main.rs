@@ -49,7 +49,7 @@ struct DaemonCli {
     /// Token bearer opcional para autenticação junto ao KMS/HSM.
     #[arg(long)]
     kms_bearer_token: Option<String>,
-    /// Executa apenas a verificação de prontidão/saúde via socket Unix e encerra.
+    /// Consulta a saúde do daemon via socket Unix e encerra com código 0 se pronto.
     #[arg(long, default_value_t = false)]
     check_health: bool,
     /// Caminho do socket Unix do sidecar isolado de plano de segurança semântico.

@@ -1365,9 +1365,7 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
         _intent: &WorkIntent,
         _policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection> {
-        Err(ContainmentRejection::SafetyPlaneUnavailable(
-            "unexpected call to AllowingSafetyPlane in override-filter test".into(),
-        ))
+        Err(ContainmentRejection::MissingSafetyClearance)
     }
 }
 
