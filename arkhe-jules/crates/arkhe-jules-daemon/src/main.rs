@@ -71,9 +71,9 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let telemetry = arkhe_telemetry::init("arkhe-jules-daemon", "info,arkhe_jules_daemon=info")
+        .await
+        .map_err(|e| anyhow::anyhow!("falha ao inicializar telemetria: {e}"))?;
 
     let cli = DaemonCli::parse();
     let socket = cli
@@ -145,6 +145,14 @@ async fn main() -> Result<()> {
         "arkhe-jules-daemon pronto para receber conexões IPC autenticadas"
     );
 
-    run_unix_server(listener, service, auth).await?;
+    let result = tokio::select! {
+        res = run_unix_server(listener, service, auth) => res,
+        _ = arkhe_telemetry::shutdown_signal() => {
+            tracing::info!("arkhe-jules-daemon encerrando após sinal de término");
+            Ok(())
+        }
+    };
+    telemetry.shutdown().await;
+    result?;
     Ok(())
 }

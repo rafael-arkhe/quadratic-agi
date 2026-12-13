@@ -20,6 +20,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run pt-BR hygiene checker
         run: python3 tools/scripts/check_ptbr_hygiene.py
+      - name: Verify arkhe-telemetry dependency contract
+        run: python3 scripts/check_telemetry_deps.py
 
   verify_golden_vectors:
     name: Verify Golden Vectors Reproducibility
