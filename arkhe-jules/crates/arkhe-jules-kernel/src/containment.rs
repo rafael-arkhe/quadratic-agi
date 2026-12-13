@@ -814,10 +814,15 @@ impl ContainmentGate {
     }
 
     /// Phase 1: Pre-dispatch authorization.
-    /// Looks up a signed `Evidence::SafetyClearance` in `self.evidence`, verifies it
-    /// cryptographically, checks `JournalStore` and `policy_digest`, enforces non-empty
-    /// pre-dispatch evidence requirements, and returns a sealed `DispatchPermit` on success.
+    /// Rejects any safety-plane override attempt, enforces Ed25519-signed `Evidence::SafetyClearance`
+    /// whenever a `SignerRole::SafetyPlane` key is registered (or clearance evidence is present),
+    /// checks `JournalStore` and `policy_digest`, enforces non-empty pre-dispatch evidence
+    /// requirements, and returns a sealed `DispatchPermit` on success.
     pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
+        if targets_safety_plane_override(intent) {
+            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
+
         let clearance_key = safety_clearance_evidence_hash(
             &intent.operation_id(),
             &intent.parameters_digest(),
@@ -828,7 +833,38 @@ impl ContainmentGate {
             Some(_) => return GateDecision::Reject(ContainmentRejection::UnsupportedEvidenceKind),
             None => None,
         };
-        self.authorize_dispatch_with_clearance(intent, clearance.as_ref())
+
+        if clearance.is_some() || self.keys.has_role(SignerRole::SafetyPlane) {
+            return self.authorize_dispatch_with_clearance(intent, clearance.as_ref());
+        }
+
+        if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
+            return GateDecision::Reject(rejection);
+        }
+
+        let evidence_refs = match self.verify_phase(intent, GatePhase::PreDispatch, None) {
+            Ok(refs) => refs,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
+
+        let op_id = intent.operation_id();
+        let params_digest = intent.parameters_digest();
+        let lease_id = uuid::Uuid::new_v4().to_string();
+
+        if let Err(rejection) =
+            self.journal
+                .acquire_dispatch_lease(&op_id, &params_digest, &lease_id)
+        {
+            return GateDecision::Reject(rejection);
+        }
+
+        GateDecision::Permit(DispatchPermit {
+            operation_id: op_id,
+            parameters_digest: params_digest,
+            policy_digest: self.policy_digest,
+            lease_id,
+            pre_dispatch_evidence_refs: evidence_refs,
+        })
     }
 
     /// Reconciler recovery boundary: validates that an existing `InFlight` or

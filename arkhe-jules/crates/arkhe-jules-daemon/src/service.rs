@@ -134,7 +134,7 @@ impl JulesSessionExecutor {
             .map(|dt: chrono::DateTime<chrono::FixedOffset>| Timestamp::from_secs(dt.timestamp()))
             .unwrap_or_else(Timestamp::now);
 
-        let plan = JulesClient::extract_plan(&activities).unwrap_or_else(|| {
+        let _plan = JulesClient::extract_plan(&activities).unwrap_or_else(|| {
             serde_json::json!({
                 "status": "unavailable",
                 "source": "activities",
@@ -405,12 +405,11 @@ pub struct DaemonService {
 
 impl DaemonService {
     /// Initializes `DaemonService` with fail-closed safety-plane, trust-root, KMS key, and journal startup quarantine checks:
-    /// 1. Requires a configured `IndependentSafetyPlane` (failing closed if absent).
-    /// 2. Verifies `manifest` against `pinned_root_key`.
-    /// 3. Queries `worker_signer.verifying_key()`.
-    /// 4. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
+    /// 1. Verifies `manifest` against `pinned_root_key`.
+    /// 2. Queries `worker_signer.verifying_key()`.
+    /// 3. Confirms `JULES_MODULE_ID` is registered with `SignerRole::Worker` and matches
     ///    the KMS-published public key (and `kms_key_version`, if pinned in the manifest).
-    /// 5. Queries journal mode and quarantines any stranded `InFlight` journal entries into
+    /// 4. Queries journal mode and quarantines any stranded `InFlight` journal entries into
     ///    `ManualReconciliationRequired` with a crash-recovery reason (without contacting remote APIs).
     #[allow(clippy::too_many_arguments)]
     pub async fn try_new(
@@ -999,7 +998,7 @@ impl DaemonService {
 
         // Phase 2c: Independently re-execute allowlisted tests in an isolated sandbox and obtain
         // a signed VerificationBundle (fail closed if verifier is unavailable or times out).
-        let verification_bundle = match self
+        let _verification_bundle = match self
             .diff_verifier
             .verify_diff(&VerificationRequest {
                 operation_id: op_id,

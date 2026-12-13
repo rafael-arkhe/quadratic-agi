@@ -96,7 +96,6 @@ impl DiffVerifier for MockDiffVerifier {
 struct DelayedExecutor {
     entered: Arc<Notify>,
     release: Arc<Notify>,
-    verifier_key: SigningKey,
 }
 
 #[async_trait]
@@ -136,7 +135,7 @@ impl SessionExecutor for DelayedExecutor {
         Ok(ExecutedSession {
             session_name: session_name.into(),
             plan: serde_json::json!({"plan": "ok"}),
-            diff,
+            diff: "diff --git a/a b/a\n+ok\n".into(),
             diff_source: "mock".into(),
             tests: vec![JulesTestResult {
                 command: "cargo test".into(),
@@ -216,7 +215,6 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let executor = Arc::new(DelayedExecutor {
         entered: entered.clone(),
         release: release.clone(),
-        verifier_key: verifier_key.clone(),
     });
     let safety_plane = Arc::new(SafetyPlaneSidecar::new(
         SAFETY_PLANE_ID,
@@ -331,5 +329,4 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let _ = std::fs::remove_file(&journal_path);
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
-    let _ = std::fs::remove_file(&safety_plane_socket_path);
 }

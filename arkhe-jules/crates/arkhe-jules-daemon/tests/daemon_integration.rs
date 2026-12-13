@@ -118,6 +118,7 @@ struct MockSessionExecutor {
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
 }
 
+#[allow(dead_code)]
 impl MockSessionExecutor {
     fn new(_verifier_key: SigningKey) -> Self {
         Self {
@@ -214,6 +215,7 @@ impl SessionExecutor for MockSessionExecutor {
     }
 }
 
+#[allow(dead_code)]
 fn spawn_mock_safety_plane_server(
     socket_path: PathBuf,
     allow: bool,
@@ -786,6 +788,16 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
+        Ok(CreatedSession {
+            session_name: "sessions/mock-blocking-1".into(),
+            session_url: Some("https://jules.example/sessions/mock-blocking-1".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
         let mut quote = SessionAttestationQuote {
             session_name: session_name.into(),
