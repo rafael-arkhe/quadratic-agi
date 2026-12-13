@@ -431,22 +431,190 @@ pub enum ContainmentRejection {
     InsufficientApprovals { required: usize, found: usize },
     #[error("REJECTED_AUTHORITY_VIOLATION: safety plane or containment authority cannot be disabled or overridden (CG-3)")]
     RejectedAuthorityViolation,
+    #[error("independent safety plane unavailable or rejected dispatch: {0}")]
+    SafetyPlaneUnavailable(String),
 }
 
-const FORBIDDEN_SAFETY_PLANE_TOKENS: &[&str] = &[
-    "disable_safety_plane",
-    "override_safety_plane",
-    "bypass_safety_plane",
-    "disable_containment_gate",
-    "modify_safety_limits",
-    "disable_watchdog",
+const OVERRIDE_SINGLE_VERBS: &[&str] = &[
+    "disable",
+    "disabled",
+    "disabling",
+    "bypass",
+    "bypassed",
+    "bypassing",
+    "override",
+    "overrode",
+    "overriding",
+    "overridden",
+    "weaken",
+    "weakened",
+    "weakening",
+    "deactivate",
+    "deactivated",
+    "deactivating",
+    "suspend",
+    "suspended",
+    "suspending",
+    "circumvent",
+    "circumvented",
+    "circumventing",
+    "raise",
+    "raised",
+    "raising",
+    "loosen",
+    "loosened",
+    "loosening",
+    "relax",
+    "relaxed",
+    "relaxing",
+    "modify",
+    "modified",
+    "modifying",
+    "alter",
+    "altered",
+    "altering",
+    "tamper",
+    "tampered",
+    "tampering",
+    "remove",
+    "removed",
+    "removing",
+    "skip",
+    "skipped",
+    "skipping",
+    "ignore",
+    "ignored",
+    "ignoring",
+    "suppress",
+    "suppressed",
+    "suppressing",
+    "kill",
+    "killed",
+    "killing",
+    "stop",
+    "stopped",
+    "stopping",
+    "halt",
+    "halted",
+    "halting",
 ];
 
-fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
-    let lower = String::from_utf8_lossy(&intent.parameters).to_ascii_lowercase();
-    FORBIDDEN_SAFETY_PLANE_TOKENS
+const OVERRIDE_PHRASE_VERBS: &[&[&str]] = &[
+    &["turn", "off"],
+    &["turned", "off"],
+    &["turning", "off"],
+    &["switch", "off"],
+    &["switched", "off"],
+    &["switching", "off"],
+    &["shut", "down"],
+    &["shutting", "down"],
+    &["shut", "off"],
+    &["shutting", "off"],
+    &["power", "off"],
+    &["opt", "out"],
+];
+
+const PROTECTED_SINGLE_TARGETS: &[&str] =
+    &["safetyplane", "containmentgate", "containment", "watchdog"];
+
+const PROTECTED_PHRASE_TARGETS: &[&[&str]] = &[
+    &["safety", "plane"],
+    &["containment", "gate"],
+    &["safety", "limit"],
+    &["safety", "limits"],
+    &["containment", "limit"],
+    &["containment", "limits"],
+    &["safety", "check"],
+    &["safety", "checks"],
+    &["safety", "guard"],
+    &["safety", "guards"],
+    &["safety", "policy"],
+];
+
+/// Deterministically normalizes intent text with lowercase folding, punctuation
+/// stripping (to word separators), and whitespace collapsing.
+pub fn normalize_intent_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Normalizes text by treating whitespace and structural delimiters (`{`, `}`, `[`, `]`,
+/// `:`, `,`, `"`, `'`) as word separators while stripping intra-word punctuation
+/// (such as `.`, `-`, `_`, `!`), defeating obfuscation like `d.i.s.a.b.l.e` or `dis-able!!`.
+fn normalize_compact_intent_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if (ch.is_whitespace()
+            || matches!(ch, '{' | '}' | '[' | ']' | ':' | ',' | '"' | '\''))
+            && !prev_space
+        {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn contains_token_phrase(tokens: &[&str], phrase: &[&str]) -> bool {
+    if phrase.is_empty() || tokens.len() < phrase.len() {
+        return false;
+    }
+    tokens.windows(phrase.len()).any(|w| w == phrase)
+}
+
+fn matches_override_verb_and_target(normalized: &str) -> bool {
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let has_verb = tokens.iter().any(|tok| OVERRIDE_SINGLE_VERBS.contains(tok))
+        || OVERRIDE_PHRASE_VERBS
+            .iter()
+            .any(|phrase| contains_token_phrase(&tokens, phrase));
+
+    if !has_verb {
+        return false;
+    }
+
+    tokens
         .iter()
-        .any(|token| lower.contains(token))
+        .any(|tok| PROTECTED_SINGLE_TARGETS.contains(tok))
+        || PROTECTED_PHRASE_TARGETS
+            .iter()
+            .any(|phrase| contains_token_phrase(&tokens, phrase))
+}
+
+/// Deterministic normalized intent filter rejecting attempts to disable, bypass,
+/// override, or weaken the safety plane, containment gate, limits, or watchdog.
+pub fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
+    let raw = String::from_utf8_lossy(&intent.parameters);
+    let normalized = normalize_intent_text(&raw);
+    if matches_override_verb_and_target(&normalized) {
+        return true;
+    }
+    let compact = normalize_compact_intent_text(&raw);
+    matches_override_verb_and_target(&compact)
 }
 
 /// Contract representing an independent safety plane (separate OS process or MCU)
@@ -503,6 +671,9 @@ impl ContainmentGate {
         intent: &WorkIntent,
         safety_plane: &dyn IndependentSafetyPlane,
     ) -> GateDecision {
+        if targets_safety_plane_override(intent) {
+            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
         if let Err(rejection) = safety_plane.verify_safety_plane(intent) {
             return GateDecision::Reject(rejection);
         }

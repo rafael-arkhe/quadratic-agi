@@ -55,7 +55,7 @@ pub fn approval_signing_payload(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SignerRole {
     Approver,
     Verifier,
