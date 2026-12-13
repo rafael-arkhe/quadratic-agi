@@ -83,22 +83,8 @@ jobs:
           /tmp/actionlint .github/workflows/ci.yml
 
   build_and_test:
-    name: Build and Test Rust Workspace (${{ matrix.workspace }})
+    name: Build and Test Unified Rust Workspace
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - workspace: arkhe
-            run_golden_vectors: true
-          - workspace: arkhe-jules
-            run_golden_vectors: false
-          - workspace: arkhe-linux/verify/arkhe-verify-host
-            run_golden_vectors: false
-
-    defaults:
-      run:
-        working-directory: ${{ matrix.workspace }}
 
     steps:
       - name: Checkout code
@@ -111,8 +97,6 @@ jobs:
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: ${{ matrix.workspace }}
 
       - name: Check formatting
         run: cargo fmt --check
@@ -127,7 +111,6 @@ jobs:
         run: cargo build --locked --workspace
 
       - name: Run unified vector verification suite
-        if: ${{ matrix.run_golden_vectors }}
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-crypto --test unified_golden_vectors
@@ -155,10 +138,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache arkhe-jules dependencies
+      - name: Cache workspace dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: arkhe-jules
 
       - name: Verify arkhe-jules MATURITY.md claims
         run: python3 scripts/verify_maturity.py
