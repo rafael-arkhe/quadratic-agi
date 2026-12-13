@@ -2,6 +2,7 @@
 
 import copy
 import json
+import sys
 
 import pytest
 
@@ -25,6 +26,41 @@ from quadratic_agi.train.evidence import (
 from quadratic_agi.train.policy import Policy, RandomPolicy
 from quadratic_agi.train.rlvr import train_rlvr
 from quadratic_agi.train.self_play import run_self_play
+
+
+@pytest.fixture(scope="module")
+def nominal_bridge_dir(tmp_path_factory):
+    """Cria um worker stub nominal local para testes offline de contenção."""
+    base_dir = tmp_path_factory.mktemp("arkhe_runtime_stub")
+    pkg_dir = base_dir / "arkhe_runtime"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "bridge_worker.py").write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "req = json.loads(sys.stdin.read())",
+                "tel = req['telemetry']",
+                "out = {",
+                "    'anchor': 'NOMINAL_ACTIVE',",
+                "    'action': 'MAINTAIN_STEADY_STATE',",
+                "    'saturation': min(1.0, max(0.0, tel['cpu_usage'] / 100.0)),",
+                "    'goal': req.get('external_goal') or 'MAINTAIN_STABILITY',",
+                "    'prediction_error': 0.01,",
+                "    'horizon': 1,",
+                "}",
+                "sys.stdout.write(json.dumps(out))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return base_dir
+
+
+@pytest.fixture(autouse=True)
+def _use_nominal_bridge_env(monkeypatch, nominal_bridge_dir):
+    monkeypatch.setenv("ARKHE_RUNTIME_DIR", str(nominal_bridge_dir))
+    monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
 
 
 @pytest.fixture(scope="module")
@@ -94,9 +130,17 @@ def test_snapshot_and_restore_roundtrip_for_env_and_policy(k3_solutions):
     assert policy.update_count == 0
 
 
-def test_quadratic_env_step_invokes_arkhe_ann_gate_and_saves_verified_checkpoint(k3_solutions):
+def test_quadratic_env_step_invokes_arkhe_ann_gate_and_saves_verified_checkpoint(
+    k3_solutions, nominal_bridge_dir
+):
     rb = RollbackManager()
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="containment-env"))
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="containment-env",
+            python_bin=sys.executable,
+            runtime_dir=str(nominal_bridge_dir),
+        )
+    )
     env = QuadraticEnv(
         _make_generator(0, k3_solutions),
         governance_client=client,
