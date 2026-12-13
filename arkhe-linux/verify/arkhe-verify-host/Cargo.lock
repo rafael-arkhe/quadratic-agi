@@ -80,14 +80,22 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "arkhe-verify-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "const-oid",
  "hex",
+ "olpc-cjson",
+ "openssl",
+ "pem",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
  "sigstore",
+ "sigstore_protobuf_specs",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "x509-cert",
 ]
 
 [[package]]

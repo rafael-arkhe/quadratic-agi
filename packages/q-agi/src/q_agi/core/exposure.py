@@ -70,8 +70,8 @@ class ExposureModel:
     ))
     chaincode: ExposureBucket = field(default_factory=lambda: ExposureBucket(
         name="chaincode_2025",
-        btc=4_000_000.0,  # intervalo 20-50%, ponto médio
-        fraction=0.20,
+        btc=6_965_000.0,  # intervalo 20-50%, ponto médio (35% de 19.9M BTC)
+        fraction=0.35,
         exposure_type="mixed",
         source="Chaincode Labs (Maio 2025)",
         falsifiers=[

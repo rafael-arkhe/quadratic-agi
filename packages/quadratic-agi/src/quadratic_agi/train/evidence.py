@@ -10,6 +10,16 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import blake3
 
+from ..policy import (
+    KeyProvider,
+    KeyProviderError,
+    NON_PRODUCTION_TAG,
+    VerificationPolicy,
+    generate_ephemeral_bip340_secret_key,
+    parse_bip340_secret_key_hex,
+    validate_bip340_secret_key_bytes,
+)
+
 RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 METRIC_SCALE = 1_000_000.0
 FIXED_POINT_SCALE = 1_000_000
@@ -190,6 +200,42 @@ def _compute_transition_hash(
     return _blake3_bytes(data)
 
 
+def _resolve_bip340_signing_key(
+    *,
+    signing_key_hex: Optional[str],
+    key_provider: Optional[KeyProvider],
+    policy: VerificationPolicy,
+) -> bytes:
+    """Resolve e valida a chave secreta BIP-340 segundo `VerificationPolicy` e `KeyProvider`.
+
+    Nunca deriva chaves secretas de `seed`, `mode` ou qualquer dado público.
+    """
+    if signing_key_hex is not None:
+        return parse_bip340_secret_key_hex(signing_key_hex)
+
+    if key_provider is not None:
+        if policy.is_production and getattr(key_provider, "is_ephemeral", False):
+            raise KeyProviderError(
+                "Provedor de chaves efêmero não é permitido sob política de produção."
+            )
+        candidate = key_provider.get_bip340_signing_key()
+        if candidate is not None:
+            return validate_bip340_secret_key_bytes(candidate)
+        if policy.allow_ephemeral_signing_key and not policy.is_production:
+            return generate_ephemeral_bip340_secret_key()
+        raise KeyProviderError(
+            "Chave de assinatura BIP-340 ausente no KeyProvider sob política estrita."
+        )
+
+    if policy.allow_ephemeral_signing_key and not policy.is_production:
+        return generate_ephemeral_bip340_secret_key()
+
+    raise KeyProviderError(
+        "Chave de assinatura BIP-340 obrigatória sob política estrita; "
+        "forneça signing_key_hex ou key_provider."
+    )
+
+
 def build_rsi_evidence_bundle(
     trajectories: Sequence[Dict[str, Any]],
     *,
@@ -203,13 +249,22 @@ def build_rsi_evidence_bundle(
     created_at: int = 1_767_225_600,
     convergence_bounds: Optional[Dict[str, int]] = None,
     signing_key_hex: Optional[str] = None,
+    key_provider: Optional[KeyProvider] = None,
+    policy: Optional[VerificationPolicy] = None,
 ) -> Dict[str, Any]:
     """Converte trajetórias de treino em um `RsiEvidenceBundle` v2 verificável por `arkhe_ann_py`."""
+    active_policy = policy if policy is not None else VerificationPolicy.strict()
     if not trajectories:
         raise ValueError("Não é possível construir pacote de evidências RSI a partir de trajetórias vazias.")
     if quasi_periodic_modulus <= 0:
         raise ValueError("quasi_periodic_modulus deve ser > 0.")
     sk_bytes = _parse_signing_key_hex(signing_key_hex)
+
+    sk_bytes = _resolve_bip340_signing_key(
+        signing_key_hex=signing_key_hex,
+        key_provider=key_provider,
+        policy=active_policy,
+    )
 
     bounds = dict(DEFAULT_CONVERGENCE_BOUNDS)
     if convergence_bounds is not None:
@@ -386,6 +441,9 @@ def build_rsi_evidence_bundle(
         ["d", f"arkhe-rsi:{script_version}:{mode}"],
         ["schema", RSI_STEP_DELTA_SCHEMA_VERSION],
     ]
+    if not active_policy.is_production:
+        tags.append(["policy_profile", active_policy.profile_name])
+        tags.append([NON_PRODUCTION_TAG[0], NON_PRODUCTION_TAG[1]])
 
     # Deriva chave pública BIP-340 antes de calcular o event_id NIP-01
     d0 = int.from_bytes(sk_bytes, "big")
