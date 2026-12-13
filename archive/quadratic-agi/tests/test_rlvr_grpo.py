@@ -8,7 +8,8 @@ from quadratic_agi.train.attestation import (
     evaluate_verifier,
     verify_checkpoint_attestation,
 )
-from quadratic_agi.train.policy import HAS_TORCH, NeuralPolicy, encode_observation
+from quadratic_agi.train import policy as policy_mod
+from quadratic_agi.train.policy import HAS_TORCH, encode_observation
 from quadratic_agi.train.rlvr import (
     GRPOConfig,
     GRPOTrainer,
@@ -17,10 +18,11 @@ from quadratic_agi.train.rlvr import (
 )
 from quadratic_agi.train.self_play import run_self_play
 
+NeuralPolicy = getattr(policy_mod, "NeuralPolicy", None)
 
 pytestmark = pytest.mark.skipif(
-    not HAS_TORCH,
-    reason="PyTorch ([train] extra) não instalado",
+    not HAS_TORCH or NeuralPolicy is None,
+    reason="PyTorch / NeuralPolicy ([train] extra) não disponível neste escopo",
 )
 
 

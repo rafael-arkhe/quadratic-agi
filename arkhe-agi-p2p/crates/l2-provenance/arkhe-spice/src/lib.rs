@@ -14,7 +14,7 @@ pub use tee::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use tee::{
     evaluate_verification_policies, CollateralPolicy, TeeQuoteVerifier, TeeVerificationError,
-    TeeVerifierConfig, VerifiedTeeAttestation,
+    TeeVerifierBackend, TeeVerifierConfig, VerifiedTeeAttestation,
 };
 #[cfg(feature = "zkml-halo2")]
 pub use zkml::Halo2ZkmlBackend;

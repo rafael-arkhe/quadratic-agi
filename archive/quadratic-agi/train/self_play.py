@@ -1,22 +1,31 @@
-from typing import Dict, List, Mapping, Optional
+"""Self-play adversário e enumeração verificada com governança via `arkhe_ann_py` e IPC `arkhe-chain`."""
 
-from agi_core.infra import (
-    GovernanceSidecarClient,
-    SidecarConfig,
-    blake3_hex,
-    build_rsi_evidence_bundle,
-    canonical_json_bytes,
+from __future__ import annotations
+
+import math
+import random
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+from ..core.quadratic_audit_v7 import (
+    classify_h_graph,
+    enumerate_quadratic_h,
+    h_to_g,
+    is_agl_equivalent,
 )
-from agi_core.metacognition import (
+from ..env.environment import QuadraticEnv
+from ..env.tasks import Task, TaskGenerator
+from ..governance import (
+    CognitionBridgeClient,
+    CognitionBridgeConfig,
     MetacognitiveProfile,
     RollbackManager,
     VerificationOutcome,
+    blake3_hex,
+    canonical_json_bytes,
 )
-
-from ..env.environment import QuadraticEnv
-from ..env.tasks import Task, TaskGenerator
-from .policy import Policy, RandomPolicy
-from .rlvr import DEFAULT_KINDS, GRPOConfig, GRPOTrainer, rollout_episode
+from .evidence import build_rsi_evidence_bundle
+from .policy import Policy, TabularReinforcePolicy
+from .rlvr import DEFAULT_KINDS, rollout_episode
 
 
 class EloTracker:
@@ -88,8 +97,6 @@ class AdversarialProposer:
         """Atualiza peso do braço: recompensa tarefas desafiadoras próximas da fronteira."""
         arm = (kind, int(k))
         self.arm_pass_rates.setdefault(arm, []).append(float(solver_pass_rate))
-        # Recompensa adversária: alta quando o solucionador não domina trivialmente,
-        # com pico na fronteira de aprendizado (target_pass_rate) e pressão contra trivialidade.
         frontier_bonus = 1.0 - abs(solver_pass_rate - self.target_pass_rate)
         difficulty_pressure = 1.0 - solver_pass_rate
         proposer_reward = 0.5 * frontier_bonus + 0.5 * difficulty_pressure
@@ -104,46 +111,116 @@ class AdversarialProposer:
         return {f"{kind}:k={k}": round(w, 6) for (kind, k), w in self.weights.items()}
 
 
-class _SelfPlayStateLayer:
-    """RestorableLayer wrapping the self-play results buffer for O(1) rollback."""
+class TaskProposer:
+    """Proponente leve para self-play interativo (kind, k) com rastreamento de estatísticas."""
 
-    def __init__(self) -> None:
-        self._layer_name: str = "self_play"
-        self._state_store: Any = None
-        self.results: List[Dict[str, Any]] = []
-        self.processed_count: int = 0
-        self.agl_error_count: int = 0
-
-    @property
-    def layer_name(self) -> str:
-        return self._layer_name
-
-    def bind_store(self, store: Any) -> None:
-        store.bind_layer(self._layer_name)
-        self._state_store = store
-
-    def read_state(self) -> Any:
-        if (
-            self._state_store is not None
-            and self._state_store.active_snapshot is not None
-        ):
-            return self._state_store.get_layer_state(self._layer_name)
-        return self.snapshot_state()
-
-    def snapshot_state(self) -> Dict[str, Any]:
-        return {
-            "accepted_count": len(self.results),
-            "processed_count": int(self.processed_count),
-            "agl_error_count": int(self.agl_error_count),
+    def __init__(
+        self,
+        kinds: Sequence[str] = DEFAULT_KINDS,
+        k_values: Sequence[int] = (2, 3, 4),
+        seed: int = 0,
+    ):
+        self.arms: List[Tuple[str, int]] = [(kind, int(k)) for kind in kinds for k in k_values]
+        if not self.arms:
+            raise ValueError("TaskProposer requer pelo menos um par (kind, k).")
+        self.rng = random.Random(seed)
+        self.stats: Dict[str, Dict[str, float]] = {
+            f"{kind}:k={k}": {"count": 0.0, "mean_reward": 0.5}
+            for kind, k in self.arms
         }
 
-    def restore_state(self, state: Any) -> None:
-        if not isinstance(state, dict):
-            raise TypeError("_SelfPlayStateLayer.restore_state expects a dict.")
-        accepted = int(state["accepted_count"])
-        del self.results[accepted:]
-        self.processed_count = int(state["processed_count"])
-        self.agl_error_count = int(state["agl_error_count"])
+    def select(self) -> Tuple[str, int, float]:
+        # Garante cobertura mínima de todos os braços antes de explorar por dificuldade
+        unseen = [arm for arm in self.arms if self.stats[f"{arm[0]}:k={arm[1]}"]["count"] < 1.0]
+        if unseen:
+            kind, k = unseen[0]
+            return kind, k, 1.0
+        weights = [
+            max(0.1, 1.0 - abs(self.stats[f"{kind}:k={k}"]["mean_reward"] - 0.5))
+            for kind, k in self.arms
+        ]
+        kind, k = self.rng.choices(self.arms, weights=weights, k=1)[0]
+        return kind, k, 1.0 - self.stats[f"{kind}:k={k}"]["mean_reward"]
+
+    def record(self, kind: str, k: int, reward: float) -> None:
+        key = f"{kind}:k={k}"
+        st = self.stats.setdefault(key, {"count": 0.0, "mean_reward": 0.5})
+        n = st["count"] + 1.0
+        st["mean_reward"] = ((st["mean_reward"] * st["count"]) + float(reward)) / n
+        st["count"] = n
+
+
+def _run_interactive_self_play(
+    *,
+    solver: Policy,
+    env: QuadraticEnv,
+    episodes: int,
+    k_values: Sequence[int],
+    kinds: Sequence[str],
+    batch_size: int,
+    seed: int,
+    proposer: Optional[TaskProposer],
+    governance_client: Optional[CognitionBridgeClient],
+    rollback_manager: Optional[RollbackManager],
+    profile: MetacognitiveProfile,
+    constraint_outcomes: Mapping[str, VerificationOutcome],
+) -> Dict[str, Any]:
+    client = governance_client or getattr(env, "governance_client", None) or CognitionBridgeClient(
+        CognitionBridgeConfig.from_env(runtime_id="quadratic-agi-self-play")
+    )
+    rb_manager = rollback_manager or RollbackManager()
+    active_proposer = proposer or TaskProposer(kinds=kinds, k_values=k_values, seed=seed)
+
+    trajectories: List[Dict[str, Any]] = []
+    batch: List[Dict[str, Any]] = []
+    steps_total = 0
+
+    for ep in range(episodes):
+        kind, k, proposer_score = active_proposer.select()
+        rec = rollout_episode(solver, env, kind=kind, k=k, greedy=False)
+        rec["episode"] = ep
+        rec["proposer_score"] = proposer_score
+        active_proposer.record(kind, k, float(rec["reward"]))
+        trajectories.append(rec)
+        batch.append(rec)
+        steps_total += int(rec["steps"])
+
+        if len(batch) >= max(1, batch_size):
+            digest = blake3_hex(
+                canonical_json_bytes({"episode": ep, "batch_len": len(batch), "seed": seed})
+            )
+            bundle = build_rsi_evidence_bundle(
+                batch,
+                dim=max(k_values) if k_values else 4,
+                mode="quadratic_self_play_interactive",
+                optimizer="self_play_batch",
+                seed=seed,
+            )
+            client.verify_and_gate(
+                checkpoint_digest=digest,
+                profile=profile,
+                constraint_outcomes=constraint_outcomes,
+                evidence_bundle=bundle,
+                rollback_manager=rb_manager,
+                external_goal="self_play_batch",
+            )
+            solver.update(batch)
+            batch.clear()
+
+    if batch:
+        solver.update(batch)
+        batch.clear()
+
+    mean_reward = (
+        sum(float(t["reward"]) for t in trajectories) / len(trajectories) if trajectories else 0.0
+    )
+    return {
+        "episodes": len(trajectories),
+        "mean_reward": mean_reward,
+        "mean_steps": steps_total / len(trajectories) if trajectories else 0.0,
+        "trajectories": trajectories,
+        "proposer_stats": dict(active_proposer.stats),
+    }
 
 
 def run_self_play(
@@ -152,19 +229,23 @@ def run_self_play(
     max_solutions: int = 1_000_000,
     require_complete: bool = True,
     *,
-    governance_client: Optional[GovernanceSidecarClient] = None,
+    solver: Optional[Policy] = None,
+    env: Optional[QuadraticEnv] = None,
+    episodes: Optional[int] = None,
+    k_values: Sequence[int] = (2, 3, 4),
+    kinds: Sequence[str] = DEFAULT_KINDS,
+    batch_size: int = 16,
+    seed: int = 0,
+    proposer: Optional[TaskProposer] = None,
+    governance_client: Optional[CognitionBridgeClient] = None,
     rollback_manager: Optional[RollbackManager] = None,
     checkpoint_window: int = 256,
     profile: Optional[MetacognitiveProfile] = None,
     constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
-) -> List[Dict]:
-    if checkpoint_window <= 0:
-        raise ValueError("checkpoint_window deve ser > 0.")
-
-    client = governance_client or GovernanceSidecarClient(
-        SidecarConfig.from_env(runtime_id="quadratic-agi-self-play")
-    )
-    rb_manager = rollback_manager or RollbackManager()
+) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    """Executa self-play interativo (quando `solver`/`env`/`episodes` são fornecidos)
+    ou enumeração verificada CP-SAT com portão RSI via `arkhe_ann_py` e ponte IPC `arkhe-chain`.
+    """
     active_profile = profile or MetacognitiveProfile(
         metacognitive_accuracy=VerificationOutcome.PASS,
         error_recovery=VerificationOutcome.PASS,
@@ -175,36 +256,49 @@ def run_self_play(
         else {"self_play_integrity": VerificationOutcome.PASS}
     )
 
+    if solver is not None or env is not None or episodes is not None:
+        active_env = env or QuadraticEnv(TaskGenerator(seed=seed), max_steps=4)
+        active_solver = solver or TabularReinforcePolicy(seed=seed)
+        return _run_interactive_self_play(
+            solver=active_solver,
+            env=active_env,
+            episodes=int(episodes if episodes is not None else 32),
+            k_values=k_values,
+            kinds=kinds,
+            batch_size=batch_size,
+            seed=seed,
+            proposer=proposer,
+            governance_client=governance_client,
+            rollback_manager=rollback_manager,
+            profile=active_profile,
+            constraint_outcomes=active_constraints,
+        )
+
+    if checkpoint_window <= 0:
+        raise ValueError("checkpoint_window deve ser > 0.")
+
+    client = governance_client or CognitionBridgeClient(
+        CognitionBridgeConfig.from_env(runtime_id="quadratic-agi-self-play")
+    )
+    rb_manager = rollback_manager or RollbackManager()
+
     sols, timed_out = enumerate_quadratic_h(
         k, timeout=timeout, max_solutions=max_solutions, verbose=False
     )
-    active_solver = (
-        solver if solver is not None else TabularReinforcePolicy(seed=seed)
-    )
-    active_proposer = (
-        proposer
-        if proposer is not None
-        else TaskProposer(kinds=kinds, k_values=k_values, seed=seed)
-    )
-
-    trajectories: List[Dict[str, Any]] = []
-    batch: List[Dict[str, Any]] = []
-
-    for ep in range(episodes):
-        kind, k, proposer_score = active_proposer.select()
-        ep_rec = rollout_episode(
-            active_solver, active_env, kind=kind, k=k, greedy=False
+    if require_complete and (timed_out or len(sols) >= max_solutions):
+        raise RuntimeError(
+            f"Enumeração CP-SAT incompleta para k={k} (timed_out={timed_out}, count={len(sols)})."
         )
 
-    results: List[Dict] = []
-    staged: List[Dict] = []
+    results: List[Dict[str, Any]] = []
+    staged: List[Dict[str, Any]] = []
     window_index = 0
 
     if not rb_manager.state_store.is_bound("self_play"):
         rb_manager.state_store.bind_layer("self_play", {"committed_count": 0, "k": k})
 
-    def _merged_layers(committed_count: int) -> Dict:
-        layers: Dict = {}
+    def _merged_layers(committed_count: int) -> Dict[str, Any]:
+        layers: Dict[str, Any] = {}
         if rb_manager.current_state_id and rb_manager.current_state_id in rb_manager.checkpoints:
             prev = rb_manager.checkpoints[rb_manager.current_state_id].layer_states
             for lname, lval in prev.items():
@@ -234,28 +328,28 @@ def run_self_play(
         evidence_bundle = build_rsi_evidence_bundle(
             [
                 {
-                    "effective_rank": float(max(1, len(staged))),
+                    "effective_rank": float(min(k, max(1, len(staged)))),
                     "entropy": 0.5,
                     "grad_norm": 0.0,
                     "loss": 0.0,
                     "purity": 1.0,
                     "visibility": 1.0,
-                    "s_measure": 1.0,
+                    "weight_norm": 1.0,
                     "param_delta_hash": checkpoint_digest,
                 }
             ],
             dim=k,
             mode="quadratic_self_play",
             optimizer="cp_sat_batch",
-            signing_key=client.config.telemetry_signing_key_hex,
         )
-        client.request_gate_lease(
+        client.verify_and_gate(
             checkpoint_digest=checkpoint_digest,
             profile=active_profile,
             constraint_outcomes=active_constraints,
             evidence_bundle=evidence_bundle,
             rollback_manager=rb_manager,
             checkpoint_id=last_cp_id,
+            external_goal="self_play_enumeration",
         )
         results.extend(staged)
         staged.clear()
@@ -284,39 +378,6 @@ def run_self_play(
                     "sol": sol,
                 }
             )
-            train_metrics = {"loss": 0.0, "grad_norm": 0.0, "kl": 0.0, "mean_reward": pass_rate}
-
-        proposer_reward = proposer.update(kind, k, pass_rate)
-        solver_elo, proposer_elo = elo.record_match(kind, pass_rate)
-        family_totals.setdefault(kind, []).append(pass_rate)
-
-        round_records.append(
-            {
-                "round": round_idx,
-                "kind": kind,
-                "k": k,
-                "tasks": len(tasks),
-                "rollouts": len(trajectories),
-                "pass_rate": pass_rate,
-                "proposer_reward": proposer_reward,
-                "solver_elo": solver_elo,
-                "proposer_elo": proposer_elo,
-                "proposer_weights": proposer.weights_snapshot(),
-                "train_metrics": train_metrics,
-            }
-        )
-
-    family_pass_rates = {
-        kind: (sum(vals) / len(vals) if vals else 0.0)
-        for kind, vals in family_totals.items()
-    }
-    family_elos = {
-        kind: {
-            "solver": elo.family_solver_elo.get(kind, elo.initial_rating),
-            "proposer": elo.family_proposer_elo.get(kind, elo.initial_rating),
-        }
-        for kind in active_kinds
-    }
 
         if window_seen >= checkpoint_window:
             _commit_window(window_seen)
