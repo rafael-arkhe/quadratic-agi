@@ -88,8 +88,6 @@ jobs:
         include:
           - workspace: arkhe
             run_golden_vectors: true
-          - workspace: arkhe-agi-p2p
-            run_golden_vectors: false
           - workspace: arkhe-jules
             run_golden_vectors: false
           - workspace: arkhe-linux/verify/arkhe-verify-host
