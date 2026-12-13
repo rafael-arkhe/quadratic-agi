@@ -46,6 +46,8 @@ pub struct TeeEvidentialService {
     clock: MonotonicEnclaveClock,
     signer: Arc<dyn EnclaveSigner>,
     quorum: Arc<WitnessQuorumAnchor>,
+    #[cfg(test)]
+    fail_next_wal_write: AtomicBool,
 }
 
 impl TeeEvidentialService {
@@ -88,7 +90,14 @@ impl TeeEvidentialService {
             clock,
             signer,
             quorum,
+            #[cfg(test)]
+            fail_next_wal_write: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    fn inject_next_wal_write_failure(&self) {
+        self.fail_next_wal_write.store(true, Ordering::SeqCst);
     }
 
     pub fn handle_request(&self, req: RpcRequest) -> RpcResponse {
@@ -130,19 +139,32 @@ impl TeeEvidentialService {
                     witness_cosignatures: Vec::new(),
                 };
 
-                // Obtain remote witness quorum co-signatures BEFORE committing WAL or issuing receipt.
-                let cosigned_checkpoint = match self.quorum.anchor_and_cosign(unsigned_witness_cp) {
-                    Ok(cp) => cp,
-                    Err(e) => return RpcResponse::Err(format!("witness quorum failed: {e}")),
-                };
-
+                // Persist record to WAL BEFORE contacting witnesses so a WAL write
+                // failure never mutates witness state or triggers equivocation on retry.
                 let line = match serde_json::to_string(&record) {
                     Ok(l) => l,
                     Err(e) => return RpcResponse::Err(format!("serialize error: {e}")),
                 };
-                if let Err(e) = append_wal_line(&state.wal_path, &line) {
-                    return RpcResponse::Err(format!("wal write failed: {e}"));
+                #[cfg(test)]
+                if self.fail_next_wal_write.swap(false, Ordering::SeqCst) {
+                    return RpcResponse::Err(
+                        "wal write failed: injected WAL write failure".to_string(),
+                    );
                 }
+                let pre_wal_len = match append_wal_line(&state.wal_path, &line) {
+                    Ok(prev_len) => prev_len,
+                    Err(e) => return RpcResponse::Err(format!("wal write failed: {e}")),
+                };
+
+                // Obtain remote witness quorum co-signatures; on quorum failure, roll back
+                // the WAL via truncation so disk and in-memory state stay fail-closed.
+                let cosigned_checkpoint = match self.quorum.anchor_and_cosign(unsigned_witness_cp) {
+                    Ok(cp) => cp,
+                    Err(e) => {
+                        let _ = rollback_wal(&state.wal_path, pre_wal_len);
+                        return RpcResponse::Err(format!("witness quorum failed: {e}"));
+                    }
+                };
 
                 state.mmr = next_mmr;
                 state.records.push(record.clone());
@@ -180,9 +202,21 @@ impl TeeEvidentialService {
     }
 }
 
-fn append_wal_line(path: &Path, line: &str) -> Result<(), std::io::Error> {
+fn append_wal_line(path: &Path, line: &str) -> Result<u64, std::io::Error> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{line}")?;
+    let pre_len = file.metadata()?.len();
+    let write_res = writeln!(file, "{line}").and_then(|()| file.sync_all());
+    if let Err(e) = write_res {
+        let _ = file.set_len(pre_len);
+        let _ = file.sync_all();
+        return Err(e);
+    }
+    Ok(pre_len)
+}
+
+fn rollback_wal(path: &Path, pre_len: u64) -> Result<(), std::io::Error> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(pre_len)?;
     file.sync_all()?;
     Ok(())
 }
@@ -519,5 +553,153 @@ mod tests {
         assert!(body.contains("arkhe_evidence_request_duration_seconds_bucket"));
         assert!(body.contains("http_requests_total"));
         assert!(body.contains("http_request_duration_seconds_bucket"));
+    }
+
+    fn build_test_service(
+        wal_path: PathBuf,
+    ) -> (
+        Arc<TeeEvidentialService>,
+        Arc<InMemoryWitness>,
+        Arc<InMemoryWitness>,
+        PinnedEnclaveTrust,
+    ) {
+        let root_sk = Ed25519SigningKey::from_bytes(&[9u8; 32]);
+        let measurement = "bb".repeat(32);
+        let signer = Arc::new(
+            SealedEnclaveSigner::provision(TeePlatform::IntelTdx, measurement.clone(), &root_sk)
+                .unwrap(),
+        );
+        let w1 = Arc::new(InMemoryWitness::new("w1", [11u8; 32]));
+        let w2 = Arc::new(InMemoryWitness::new("w2", [22u8; 32]));
+        let trust = PinnedEnclaveTrust {
+            expected_platform: TeePlatform::IntelTdx,
+            expected_measurement_hex: measurement,
+            attestation_root_public_key_hex: hex::encode(root_sk.verifying_key().to_bytes()),
+            pinned_public_key_hex: signer.public_key_hex(),
+            trusted_witnesses: vec![w1.trusted_descriptor(), w2.trusted_descriptor()],
+            witness_quorum_threshold: 2,
+        };
+        let quorum = Arc::new(
+            WitnessQuorumAnchor::new(vec![w1.clone(), w2.clone()], 2, trust.clone()).unwrap(),
+        );
+        let svc = Arc::new(TeeEvidentialService::open(wal_path, signer, quorum).unwrap());
+        (svc, w1, w2, trust)
+    }
+
+    #[test]
+    fn wal_write_failure_occurs_before_witness_anchoring_without_equivocation() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("evidence_wal_fail.wal");
+        let (svc, _w1, _w2, trust) = build_test_service(wal_path.clone());
+
+        // First append succeeds cleanly at tree_size = 1.
+        match svc.handle_request(RpcRequest::Append {
+            payload: b"first-record".to_vec(),
+        }) {
+            RpcResponse::Receipt(r) => {
+                assert_eq!(r.tree_size, 1);
+                r.checkpoint.verify_pinned(&trust).unwrap();
+            }
+            other => panic!("expected first append receipt, got {other:?}"),
+        }
+
+        // Inject a WAL write failure on the second append (tree_size = 2).
+        svc.inject_next_wal_write_failure();
+        match svc.handle_request(RpcRequest::Append {
+            payload: b"failed-wal-record".to_vec(),
+        }) {
+            RpcResponse::Err(msg) => {
+                assert!(
+                    msg.contains("wal write failed"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected WAL write error, got {other:?}"),
+        }
+
+        // State must still have only 1 record.
+        match svc.handle_request(RpcRequest::Len) {
+            RpcResponse::Len(n) => assert_eq!(n, 1),
+            other => panic!("expected Len(1), got {other:?}"),
+        }
+
+        // Subsequent append with different payload at tree_size = 2 MUST succeed
+        // without triggering witness equivocation errors because witnesses were
+        // never contacted during the failed WAL write.
+        match svc.handle_request(RpcRequest::Append {
+            payload: b"retry-second-record".to_vec(),
+        }) {
+            RpcResponse::Receipt(r) => {
+                assert_eq!(r.tree_size, 2);
+                r.checkpoint.verify_pinned(&trust).unwrap();
+            }
+            other => {
+                panic!("expected clean retry after WAL failure without equivocation, got {other:?}")
+            }
+        }
+
+        // WAL on disk must contain exactly 2 valid records.
+        let wal_contents = std::fs::read_to_string(&wal_path).unwrap();
+        assert_eq!(wal_contents.lines().count(), 2);
+    }
+
+    #[test]
+    fn quorum_failure_rolls_back_wal_via_truncation() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("evidence_quorum_rollback.wal");
+        let (svc, _w1, w2, trust) = build_test_service(wal_path.clone());
+
+        // Append 1 record cleanly.
+        match svc.handle_request(RpcRequest::Append {
+            payload: b"baseline-record".to_vec(),
+        }) {
+            RpcResponse::Receipt(r) => assert_eq!(r.tree_size, 1),
+            other => panic!("expected receipt, got {other:?}"),
+        }
+        let baseline_wal = std::fs::read(&wal_path).unwrap();
+
+        // Take witness 2 offline so 2-of-2 quorum fails.
+        w2.set_online(false);
+        match svc.handle_request(RpcRequest::Append {
+            payload: b"should-roll-back".to_vec(),
+        }) {
+            RpcResponse::Err(msg) => {
+                assert!(
+                    msg.contains("witness quorum failed"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected quorum failure, got {other:?}"),
+        }
+
+        // WAL file must be truncated back to exact pre-append bytes.
+        let rolled_back_wal = std::fs::read(&wal_path).unwrap();
+        assert_eq!(
+            rolled_back_wal, baseline_wal,
+            "WAL must be rolled back via truncation on witness quorum failure"
+        );
+        match svc.handle_request(RpcRequest::Len) {
+            RpcResponse::Len(n) => assert_eq!(n, 1),
+            other => panic!("expected Len(1) after rollback, got {other:?}"),
+        }
+
+        // Bring witness 2 back online; next append must verify cleanly.
+        w2.set_online(true);
+        // Note: w1 already saw tree_size=2 for the failed attempt; verify that
+        // equivocation detection rejects a conflicting root at tree_size=2.
+        match svc.handle_request(RpcRequest::Append {
+            payload: b"conflicting-second-record".to_vec(),
+        }) {
+            RpcResponse::Err(msg) => {
+                assert!(
+                    msg.contains("equivocation"),
+                    "expected witness equivocation rejection, got: {msg}"
+                );
+                // And WAL must STILL be rolled back to baseline!
+                assert_eq!(std::fs::read(&wal_path).unwrap(), baseline_wal);
+            }
+            other => panic!("expected equivocation rejection from w1, got {other:?}"),
+        }
+        let _ = trust;
     }
 }
