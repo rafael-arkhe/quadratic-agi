@@ -11,6 +11,11 @@ repos:
 
   - repo: local
     hooks:
+      - id: check-cargo-manifests
+        name: Validador de manifestos Cargo.toml e marcadores de conflito
+        entry: python3 scripts/check_cargo_manifests.py
+        language: system
+        pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
