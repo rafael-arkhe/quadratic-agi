@@ -132,7 +132,6 @@ struct MockSessionExecutor {
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
 }
 
-#[allow(dead_code)]
 impl MockSessionExecutor {
     fn new() -> Self {
         Self {
@@ -235,8 +234,7 @@ impl SessionExecutor for MockSessionExecutor {
     }
 }
 
-#[allow(dead_code)]
-fn spawn_mock_safety_plane_server(
+fn spawn_safety_plane_server(
     socket_path: PathBuf,
     sidecar: Arc<SafetyPlaneSidecar>,
     force_veto: bool,
@@ -1340,43 +1338,7 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
-        Ok(CreatedSession {
-            session_name: "sessions/mock-blocking-1".into(),
-            session_url: Some("https://jules.example/sessions/mock-blocking-1".into()),
-        })
-    }
-
-    async fn wait_for_completion(
-        &self,
-        session_name: &str,
-    ) -> Result<ExecutedSession, SessionExecutionError> {
-        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
-        let mut quote = SessionAttestationQuote {
-            session_name: session_name.into(),
-            provider: "tee-confidential-vm".into(),
-            quote_digest: ContentHash::hash(b"tee-quote-blocking"),
-            diff_digest: ContentHash::hash(diff.as_bytes()),
-            issued_at: Timestamp::from_secs(1_700_000_050),
-            signer_key_id: VERIFIER_ID.into(),
-            signature_hex: String::new(),
-        };
-        let payload = quote.signing_payload().unwrap();
-        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
-        let vm_attestation = quote.canonical_json().unwrap();
-        Ok(ExecutedSession {
-            session_name: session_name.into(),
-            plan: serde_json::json!({"plan": "apply fix"}),
-            diff,
-            diff_source: "mock".into(),
-            tests: vec![JulesTestResult {
-                command: "cargo test".into(),
-                stdout: "test result: ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
-            vm_attestation: Some(vm_attestation),
-            completed_at: Timestamp::from_secs(1_700_000_050),
-        })
+        Ok(mock_executed_session(session_name))
     }
 
     async fn poll_session(
@@ -1805,4 +1767,280 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
     let _ = std::fs::remove_file(&path);
+}
+
+fn spawn_concurrent_safety_plane_server(
+    socket_path: PathBuf,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    delay: Duration,
+    on_accept: Option<std::sync::mpsc::Sender<()>>,
+) -> std::thread::JoinHandle<()> {
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = StdUnixListener::bind(&socket_path).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if let Some(ref tx) = on_accept {
+                let _ = tx.send(());
+            }
+            let sidecar_ref = sidecar.clone();
+            std::thread::spawn(move || {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let _ = serve_safety_plane_connection(stream, |req| {
+                    sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                });
+            });
+        }
+    })
+}
+
+#[test]
+fn health_responds_promptly_on_single_worker_while_run_session_blocks_on_safety_plane() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build 1-worker tokio runtime");
+
+    rt.block_on(async {
+        let env = TestEnv::new("single-worker-health-nonblocking");
+        let delayed_socket = env.safety_plane_socket_path.with_extension("delayed.sock");
+        let sidecar_delay = Duration::from_millis(400);
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let _server = spawn_concurrent_safety_plane_server(
+            delayed_socket.clone(),
+            env.sidecar.clone(),
+            sidecar_delay,
+            Some(accepted_tx),
+        );
+
+        let safety_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+            &delayed_socket,
+            DEFAULT_SAFETY_PLANE_TIMEOUT,
+        ));
+        let service = env
+            .build_service_with_options(
+                env.executor.clone(),
+                Some(safety_plane),
+                ReviewPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut run_handles = Vec::new();
+        for i in 0..3 {
+            let prompt = format!("concurrent blocked safety-plane session #{i}");
+            let approval = env.sign_approval(
+                "rafael-arkhe/quadratic-agi",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            let svc = service.clone();
+            run_handles.push(tokio::spawn(async move {
+                svc.handle_run_session(RunSessionRequest {
+                    repo: "rafael-arkhe/quadratic-agi".into(),
+                    branch: "main".into(),
+                    prompt,
+                    idempotency_key: None,
+                    approvals: vec![approval],
+                })
+                .await
+            }));
+        }
+
+        // Wait deterministically until at least one RunSession has connected to the delayed sidecar
+        // and is actively blocked waiting for its response (without relying on Tokio timers).
+        accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sidecar should accept at least one RunSession connection");
+
+        let health_start = std::time::Instant::now();
+        let svc_health = service.clone();
+        let health_resp = tokio::spawn(async move { svc_health.handle_health().await })
+            .await
+            .unwrap();
+        let health_elapsed = health_start.elapsed();
+
+        assert!(
+            matches!(health_resp, DaemonResponse::Health(ref h) if h.ready),
+            "expected ready Health response, got: {health_resp:?}"
+        );
+        assert!(
+            health_elapsed < Duration::from_millis(200),
+            "handle_health took {health_elapsed:?} on 1-worker runtime while RunSession blocked for {sidecar_delay:?}; Tokio worker thread was stalled"
+        );
+
+        for handle in run_handles {
+            let resp = handle.await.unwrap();
+            assert!(
+                matches!(resp, DaemonResponse::Ok(_)),
+                "expected Ok RunSession response, got: {resp:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&delayed_socket);
+    });
+}
+
+#[tokio::test]
+async fn safety_plane_panic_maps_to_pre_dispatch_rejected_without_crashing() {
+    struct PanickingSafetyPlane;
+
+    impl IndependentSafetyPlane for PanickingSafetyPlane {
+        fn verify_safety_plane(
+            &self,
+            _intent: &WorkIntent,
+            _policy_digest: &ContentHash,
+        ) -> Result<arkhe_jules_kernel::SafetyClearance, arkhe_jules_kernel::ContainmentRejection>
+        {
+            panic!("simulated safety plane panic");
+        }
+    }
+
+    let env = TestEnv::new("safety-plane-panic-fail-closed");
+    let safety_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(PanickingSafetyPlane);
+    let service = env
+        .build_service_with_options(
+            env.executor.clone(),
+            Some(safety_plane),
+            ReviewPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    let prompt = "trigger panicking safety plane";
+    let approval = env.sign_approval(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        prompt,
+        APPROVER_ID,
+        &env.approver_key,
+    );
+
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+
+    match resp {
+        DaemonResponse::Error { code, .. } => {
+            assert_eq!(code, "pre_dispatch_rejected");
+        }
+        other => panic!("expected pre_dispatch_rejected error, got: {other:?}"),
+    }
+
+    // Service must remain healthy and responsive after a blocking-task panic.
+    let health = service.handle_health().await;
+    assert!(matches!(health, DaemonResponse::Health(ref h) if h.ready));
+}
+
+#[test]
+#[ignore = "benchmark harness run manually for before/after latency and throughput measurements"]
+fn bench_concurrent_health_latency_and_run_session_throughput() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build 2-worker tokio runtime");
+
+    rt.block_on(async {
+        let env = TestEnv::new("bench-health-and-run-session");
+        let delayed_socket = env.safety_plane_socket_path.with_extension("bench.sock");
+        let sidecar_delay = Duration::from_millis(150);
+        let _server = spawn_concurrent_safety_plane_server(
+            delayed_socket.clone(),
+            env.sidecar.clone(),
+            sidecar_delay,
+            None,
+        );
+
+        let safety_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+            &delayed_socket,
+            DEFAULT_SAFETY_PLANE_TIMEOUT,
+        ));
+        let service = env
+            .build_service_with_options(
+                env.executor.clone(),
+                Some(safety_plane),
+                ReviewPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        let total_sessions = 12usize;
+        let bench_start = std::time::Instant::now();
+        let mut run_handles = Vec::with_capacity(total_sessions);
+        for i in 0..total_sessions {
+            let prompt = format!("benchmark concurrent session #{i}");
+            let approval = env.sign_approval(
+                "rafael-arkhe/quadratic-agi",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            let svc = service.clone();
+            run_handles.push(tokio::spawn(async move {
+                svc.handle_run_session(RunSessionRequest {
+                    repo: "rafael-arkhe/quadratic-agi".into(),
+                    branch: "main".into(),
+                    prompt,
+                    idempotency_key: None,
+                    approvals: vec![approval],
+                })
+                .await
+            }));
+        }
+
+        let health_samples = 40usize;
+        let svc_health = service.clone();
+        let mut latencies_us = Vec::with_capacity(health_samples);
+        for _ in 0..health_samples {
+            let start = std::time::Instant::now();
+            let svc = svc_health.clone();
+            let resp = tokio::spawn(async move { svc.handle_health().await })
+                .await
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert!(matches!(resp, DaemonResponse::Health(ref h) if h.ready));
+            latencies_us.push(elapsed.as_micros());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut ok_count = 0usize;
+        for handle in run_handles {
+            if matches!(handle.await.unwrap(), DaemonResponse::Ok(_)) {
+                ok_count += 1;
+            }
+        }
+        let total_elapsed = bench_start.elapsed();
+        latencies_us.sort_unstable();
+
+        let p50_ms = latencies_us[latencies_us.len() / 2] as f64 / 1000.0;
+        let p99_idx = ((latencies_us.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(latencies_us.len() - 1);
+        let p99_ms = latencies_us[p99_idx] as f64 / 1000.0;
+        let max_ms = *latencies_us.last().unwrap() as f64 / 1000.0;
+        let throughput = ok_count as f64 / total_elapsed.as_secs_f64();
+
+        println!(
+            "BENCH_RESULT sessions_ok={ok_count}/{total_sessions} total_ms={:.2} run_session_rps={:.2} health_p50_ms={:.2} health_p99_ms={:.2} health_max_ms={:.2}",
+            total_elapsed.as_secs_f64() * 1000.0,
+            throughput,
+            p50_ms,
+            p99_ms,
+            max_ms
+        );
+
+        let _ = std::fs::remove_file(&delayed_socket);
+    });
 }
