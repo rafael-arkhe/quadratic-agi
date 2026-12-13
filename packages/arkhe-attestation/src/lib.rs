@@ -1,7 +1,4 @@
-use std::collections::BTreeMap;
-
-use arkhe_core::canonical::{self, CborValue};
-use arkhe_core::evidence::{self, AttestationRecord};
+use arkhe_rfc0002_attestation::evidence::{self, AttestationRecord};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
