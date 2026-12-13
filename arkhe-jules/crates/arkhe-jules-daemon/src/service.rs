@@ -538,6 +538,49 @@ impl DaemonService {
         self.trust_root_digest
     }
 
+    /// Retorna o lease de heartbeat do laço principal do daemon.
+    pub fn heartbeat_lease(&self) -> Arc<arkhe_health::heartbeat::HeartbeatLease> {
+        Arc::clone(&self.heartbeat)
+    }
+
+    /// Substitui o lease de heartbeat (útil em testes ou configuração de limite customizado).
+    pub fn with_heartbeat_lease(
+        mut self,
+        heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
+    ) -> Self {
+        self.heartbeat = heartbeat;
+        self
+    }
+
+    /// Avalia a prontidão das dependências críticas do daemon (`trust_root`, `kms_signer`, `daemon_loop`).
+    pub async fn health_response(&self) -> arkhe_health::ipc::HealthIpcResponse {
+        struct KmsHealthCheck(Arc<dyn WorkerSigner>);
+
+        #[async_trait]
+        impl arkhe_health::HealthCheck for KmsHealthCheck {
+            fn name(&self) -> &str {
+                "kms_signer"
+            }
+
+            async fn check(&self) -> arkhe_health::ComponentStatus {
+                arkhe_health::ComponentStatus::from_ready(self.0.verifying_key().await.is_ok())
+            }
+        }
+
+        let trust_root_ok = self.keys.get(JULES_MODULE_ID).is_some();
+        let registry = arkhe_health::HealthRegistry::new("arkhe-jules-daemon")
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "trust_root",
+                move || trust_root_ok,
+            ))
+            .with_check(KmsHealthCheck(Arc::clone(&self.worker_signer)))
+            .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
+                "daemon_loop",
+                Arc::clone(&self.heartbeat),
+            ));
+        arkhe_health::ipc::HealthIpcResponse::from_report(registry.readiness().await)
+    }
+
     pub fn policy_digest(&self) -> ContentHash {
         self.policy_digest
     }
@@ -571,18 +614,20 @@ impl DaemonService {
     }
 
     /// Returns daemon readiness, journal mode, verified trust root digest, active request count,
-    /// and pending manual reconciliation count.
-    pub fn handle_health(&self) -> DaemonResponse {
+    /// pending manual reconciliation count, and the canonical `arkhe-health` IPC probe report.
+    pub async fn handle_health(&self) -> DaemonResponse {
         match self.pending_reconciliation_count() {
             Ok(pending_reconciliation_count) => {
                 let shutting_down = self.is_shutting_down();
+                let health = self.health_response().await;
                 DaemonResponse::Health(HealthStatus {
-                    ready: !shutting_down,
+                    ready: !shutting_down && health.ready,
                     shutting_down,
                     journal_mode: self.journal_mode.clone(),
                     trust_root_digest: self.trust_root_digest,
                     active_requests: self.active_requests(),
                     pending_reconciliation_count,
+                    health,
                 })
             }
             Err(err) => DaemonResponse::Error {
