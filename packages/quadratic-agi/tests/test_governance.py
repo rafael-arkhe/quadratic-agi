@@ -58,7 +58,7 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         gov_mod,
         "verify_rsi_evidence",
-        lambda bundle, bounds=None: {
+        lambda bundle, *, trusted_pubkeys=None, bounds=None: {
             "accumulator_hash": "a" * 64,
             "winding_index": 1,
             "invariant_roots_count": 1,
@@ -502,4 +502,81 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
             checkpoint_id="cp_safe",
         )
 
+    assert live_state == {"committed": False}
+
+
+def test_verify_rsi_evidence_requires_non_empty_trusted_pubkeys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_rsi_evidence deve falhar fechado quando trusted_pubkeys for ausente ou vazia."""
+    calls: list[dict[str, Any]] = []
+
+    class _FakeState:
+        accumulator_hash_hex = "a" * 64
+        winding_index = 2
+        invariant_roots = ["r1"]
+
+    class _FakeArkheAnnPy:
+        @staticmethod
+        def verify_rsi_evidence_bundle(bundle_json: str, *, trusted_pubkeys: list[str]) -> _FakeState:
+            calls.append({"fn": "bundle", "bundle_json": bundle_json, "trusted_pubkeys": trusted_pubkeys})
+            return _FakeState()
+
+        @staticmethod
+        def verify_rsi_evidence_bundle_with_bounds(
+            bundle_json: str, bounds: Any, *, trusted_pubkeys: list[str]
+        ) -> _FakeState:
+            calls.append(
+                {
+                    "fn": "bounds",
+                    "bundle_json": bundle_json,
+                    "bounds": bounds,
+                    "trusted_pubkeys": trusted_pubkeys,
+                }
+            )
+            return _FakeState()
+
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", True)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", _FakeArkheAnnPy)
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []})
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[])
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=["   "])
+
+    pk = "11" * 32
+    res = gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pk])
+    assert res["accumulator_hash"] == "a" * 64
+    assert calls[-1]["fn"] == "bundle"
+    assert calls[-1]["trusted_pubkeys"] == [pk]
+
+    res_bounds = gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pk], bounds="b")
+    assert res_bounds["winding_index"] == 2
+    assert calls[-1]["fn"] == "bounds"
+    assert calls[-1]["trusted_pubkeys"] == [pk]
+
+
+def test_verify_and_gate_fails_closed_without_trusted_telemetry_pubkeys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sem trusted_telemetry_pubkeys configurado, verify_and_gate falha fechado e faz rollback."""
+    monkeypatch.setenv("ARKHE_TRUSTED_TELEMETRY_PUBKEYS", f"{'22' * 32}, {'33' * 32}")
+    env_cfg = CognitionBridgeConfig.from_env(runtime_id="env-pubkeys")
+    assert env_cfg.trusted_telemetry_pubkeys == ("22" * 32, "33" * 32)
+
+    coord, live_state = _make_coordinator()
+    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="no-pubkeys"))
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        client.verify_and_gate(
+            checkpoint_digest="4" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
     assert live_state == {"committed": False}
