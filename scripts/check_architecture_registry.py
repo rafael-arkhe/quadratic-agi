@@ -254,6 +254,90 @@ def validate_constitutional_manifest(
     return errors
 
 
+EXCLUDED_INTEGRATION_EXTENSIONS = {
+    ".rs",
+    ".toml",
+    ".sol",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".go",
+    ".json",
+    ".yml",
+    ".yaml",
+    ".sh",
+}
+
+
+def validate_excluded_integrations(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+) -> list[str]:
+    """Falha fechado se qualquer arquivo de código ou manifesto referenciar integração excluída por ADR."""
+    errors: list[str] = []
+    excluded: dict[str, dict] = registry.get("excluded_integrations", {})
+    if not isinstance(excluded, dict) or not excluded:
+        return errors
+
+    active_rules: list[tuple[str, dict, list[re.Pattern[str]], list[str]]] = []
+    for integration_id, spec in sorted(excluded.items()):
+        if not isinstance(spec, dict) or spec.get("status") != "excluded":
+            continue
+        target_repos = spec.get("target_repos")
+        if isinstance(target_repos, list) and target_repos and repo_name not in target_repos:
+            continue
+        patterns = [
+            re.compile(re.escape(str(p)), re.IGNORECASE)
+            for p in spec.get("forbidden_patterns", [])
+            if isinstance(p, str) and p.strip()
+        ]
+        if not patterns:
+            continue
+        allowed_prefixes = [
+            str(p).strip().lstrip("./")
+            for p in spec.get("allowed_path_prefixes", [])
+            if isinstance(p, str) and p.strip()
+        ]
+        active_rules.append((integration_id, spec, patterns, allowed_prefixes))
+
+    if not active_rules:
+        return errors
+
+    skip_dirs = IGNORED_DIRS | {"lib", "out", "cache"}
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        for filename in sorted(filenames):
+            file_path = Path(dirpath) / filename
+            if file_path.suffix.lower() not in EXCLUDED_INTEGRATION_EXTENSIONS:
+                continue
+            rel_file = file_path.relative_to(repo_root).as_posix()
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            for integration_id, spec, patterns, allowed_prefixes in active_rules:
+                if any(
+                    rel_file == pref or rel_file.startswith(pref if pref.endswith("/") else f"{pref}/")
+                    for pref in allowed_prefixes
+                ):
+                    continue
+                for lineno, line in enumerate(content.splitlines(), start=1):
+                    matched_pat = next((pat for pat in patterns if pat.search(line)), None)
+                    if matched_pat is not None:
+                        adr_ref = spec.get("adr", "ADR-020")
+                        reason = spec.get("reason", "integração excluída")
+                        errors.append(
+                            f"Integração excluída [{integration_id}] proibida em "
+                            f"{repo_name}:{rel_file}:{lineno} (padrão {matched_pat.pattern!r}): "
+                            f"{reason}. Consulte {adr_ref}."
+                        )
+                        break
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -293,6 +377,7 @@ def validate_repository(
             )
 
     errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override))
+    errors.extend(validate_excluded_integrations(repo_root, repo_name, registry))
 
     return errors
 

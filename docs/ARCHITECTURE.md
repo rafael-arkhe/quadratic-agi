@@ -121,6 +121,12 @@ Congelamento público formal de especificações e metodologia:
 - Disciplina T0 com hashing canônico `sha256-hex-lowercase`.
 - Rastreamento explícito de `non-claims` e separação rigorosa entre formulação matemática e execuções pendentes.
 
+### 3.5. Supervisão On-Chain Juno `x/clock` v2 e Exclusão de `cw-hooks` (`ADR-020`)
+Conforme formalizado em `rafael-arkhe/arkhe-chain:docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md`:
+- **Contratos canônicos em `arkhe-chain`**: o supervisor CosmWasm `x/clock` v2 (`contracts/cosmwasm/xclock-heartbeat-supervisor/`, com `SudoMsg::ClockEndBlock` `O(1)` abaixo de 100k gás/contrato e recuperação pré-verificada `Sudo(unjail)`) e o portão EVM `ActionGate.sol` (com TTL de heartbeat *fail-closed* retornando `ReasonCodes.REJECTED_INDETERMINATE`) permanecem exclusivamente em `rafael-arkhe/arkhe-chain`, sem duplicação em `arkhe-os` ou `arkhe-solana`.
+- **Papel de `quadratic-agi`**: mantém apenas integrações off-chain de relayer/cliente e referências arquiteturais.
+- **Exclusão explícita de `cw-hooks` (Juno Prop 380)**: o módulo `cw-hooks` está explicitamente excluído de curto prazo porque a **Juno Prop 380** neutralizou seus parâmetros para **`gas=1, failure=1, max=1`**. Qualquer PR em `arkhe-chain` ou `quadratic-agi` que introduza código ou dependências `cw-hooks` é rejeitado automaticamente pelo workflow `architecture-registry-guard.yml`.
+
 ---
 
 ## 4. Invariantes do Sistema (Fail-Closed Guarantees)
