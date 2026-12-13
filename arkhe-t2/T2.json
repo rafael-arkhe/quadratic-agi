@@ -41,6 +41,13 @@
       "tau": "THEOREM",
       "normative": true,
       "note": "módulo WASM puro sem imports (wasm32-unknown-unknown) de invariantes AGI e kill-switch validado por Lean 4, Z3 e Kani"
+    },
+    {
+      "path": "arkhe-chain:verification/artifacts/arkhe_verify_invariants.sha256.json",
+      "sha256": "d68cefc2ea03a3ca18ed79f3634a6ccb05835b22bfe9c58a4935e1ecf14532f1",
+      "tau": "THEOREM",
+      "normative": true,
+      "note": "manifesto SHA-256 e metadados de exportação do verificador WASM determinístico em arkhe-chain"
     }
   ],
   "claims": [
@@ -52,6 +59,12 @@
       "falsifier": "qualquer divergência de veredito entre Lean 4, Rust e WASM ou alteração de hash SHA-256 deve falhar em modo fail-closed"
     }
   ],
+  "signatures": {
+    "git_commit": "3c6b9eb87ba262b54d715bb97635ee48e7b712d9",
+    "git_allowed_signers": "allowed_signers",
+    "sigstore_bundle": "T2.json.bundle",
+    "cosign_public_key": "cosign.pub"
+  },
   "amendment_policy": {
     "t0_immutable": true,
     "t1_immutable": true,
