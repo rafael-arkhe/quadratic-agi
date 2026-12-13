@@ -94,6 +94,8 @@ jobs:
             run_golden_vectors: false
           - workspace: arkhe-linux/verify/arkhe-verify-host
             run_golden_vectors: false
+          - workspace: crates/arkhe-mmr
+            run_golden_vectors: false
 
     defaults:
       run:
@@ -127,7 +129,7 @@ jobs:
 
       - name: Run golden vector verification suite
         if: ${{ matrix.run_golden_vectors }}
-        run: cargo test -p integration-tests --test golden_vectors
+        run: cargo test -p arkhe-crypto --test unified_golden_vectors
 
       - name: Run tests
         run: cargo test --locked --workspace
