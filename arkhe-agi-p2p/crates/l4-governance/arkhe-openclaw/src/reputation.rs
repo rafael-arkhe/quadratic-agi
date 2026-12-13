@@ -1,4 +1,6 @@
-use ed25519_dalek::VerifyingKey;
+use arkhe_ann_spec::canonical_codec::{hash_domain, to_canonical_cbor};
+use arkhe_core::Digest32;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -8,6 +10,9 @@ pub const MAX_REPUTATION_BPS: u32 = 10_000;
 pub const INITIAL_REPUTATION_BPS: u32 = 1_000;
 /// Minimum number of verified inferences required to graduate from cold-start ramp.
 pub const MIN_BURN_IN_INFERENCES: u64 = 20;
+pub const DEFAULT_MIN_BOND: u64 = 1_000;
+
+const AGENT_REGISTRATION_DOMAIN: &str = "ARKHE:OPENCLAW:AGENT_REGISTRATION:v1";
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum ReputationError {
@@ -22,6 +27,110 @@ pub enum ReputationError {
         agent_id: String,
         existing_agent_id: String,
     },
+    #[error("Caução insuficiente para registro do agente: fornecido {provided}, mínimo exigido {required}")]
+    InsufficientBond { provided: u64, required: u64 },
+    #[error("Hash da transação de caução não pode ser nulo")]
+    ZeroBondTxHash,
+    #[error("Chave pública Ed25519 inválida para registro de identidade")]
+    InvalidPublicKey,
+    #[error("Prova de registro sem assinatura Ed25519")]
+    UnsignedRegistration,
+    #[error(
+        "Assinatura Ed25519 malformada no registro: esperado {expected} bytes, obtido {actual}"
+    )]
+    MalformedSignature { expected: usize, actual: usize },
+    #[error("Assinatura Ed25519 inválida no registro do agente '{agent_id}'")]
+    InvalidSignature { agent_id: String },
+    #[error("Agente já registrado no rastreador de reputação: {0}")]
+    AgentAlreadyRegistered(String),
+    #[error("Chave pública divergente para o agente já registrado '{agent_id}'")]
+    PublicKeyMismatch { agent_id: String },
+    #[error("Erro de serialização CBOR canônica: {0}")]
+    SerializationError(String),
+}
+
+#[derive(Serialize)]
+struct RegistrationSigningPayload<'a> {
+    agent_id: &'a str,
+    public_key: &'a [u8; 32],
+    bond_amount: u64,
+    bond_tx_hash: &'a Digest32,
+}
+
+/// Cryptographically signed identity and minimum-bond proof required to register
+/// a new agent in [`AgentReputationTracker`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationProof {
+    pub agent_id: String,
+    pub public_key: [u8; 32],
+    pub bond_amount: u64,
+    pub bond_tx_hash: Digest32,
+    pub signature: Vec<u8>,
+}
+
+impl RegistrationProof {
+    pub fn signing_digest(&self) -> Result<Digest32, ReputationError> {
+        let payload = RegistrationSigningPayload {
+            agent_id: &self.agent_id,
+            public_key: &self.public_key,
+            bond_amount: self.bond_amount,
+            bond_tx_hash: &self.bond_tx_hash,
+        };
+        let encoded = to_canonical_cbor(&payload).map_err(ReputationError::SerializationError)?;
+        Ok(hash_domain(AGENT_REGISTRATION_DOMAIN, &encoded))
+    }
+
+    pub fn new_signed(
+        agent_id: impl Into<String>,
+        bond_amount: u64,
+        bond_tx_hash: Digest32,
+        signing_key: &SigningKey,
+    ) -> Result<Self, ReputationError> {
+        let mut proof = Self {
+            agent_id: agent_id.into(),
+            public_key: signing_key.verifying_key().to_bytes(),
+            bond_amount,
+            bond_tx_hash,
+            signature: Vec::new(),
+        };
+        let digest = proof.signing_digest()?;
+        let sig = signing_key.sign(&digest.0);
+        proof.signature = sig.to_bytes().to_vec();
+        Ok(proof)
+    }
+
+    pub fn verify(&self, min_bond: u64) -> Result<VerifyingKey, ReputationError> {
+        if self.bond_amount < min_bond {
+            return Err(ReputationError::InsufficientBond {
+                provided: self.bond_amount,
+                required: min_bond,
+            });
+        }
+        if self.bond_tx_hash == Digest32::ZERO {
+            return Err(ReputationError::ZeroBondTxHash);
+        }
+        let verifying_key = VerifyingKey::from_bytes(&self.public_key)
+            .map_err(|_| ReputationError::InvalidPublicKey)?;
+        if self.signature.is_empty() {
+            return Err(ReputationError::UnsignedRegistration);
+        }
+        if self.signature.len() != 64 {
+            return Err(ReputationError::MalformedSignature {
+                expected: 64,
+                actual: self.signature.len(),
+            });
+        }
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(&self.signature);
+        let signature = Signature::from_bytes(&sig_bytes);
+        let digest = self.signing_digest()?;
+        verifying_key
+            .verify_strict(&digest.0, &signature)
+            .map_err(|_| ReputationError::InvalidSignature {
+                agent_id: self.agent_id.clone(),
+            })?;
+        Ok(verifying_key)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,15 +221,25 @@ pub struct AgentReputationTracker {
     reputations: HashMap<String, AgentReputation>,
     registered_keys: HashMap<String, VerifyingKey>,
     key_owners: HashMap<[u8; 32], String>,
+    min_bond: u64,
 }
 
 impl AgentReputationTracker {
     pub fn new() -> Self {
+        Self::with_min_bond(DEFAULT_MIN_BOND)
+    }
+
+    pub fn with_min_bond(min_bond: u64) -> Self {
         Self {
             reputations: HashMap::new(),
             registered_keys: HashMap::new(),
             key_owners: HashMap::new(),
+            min_bond,
         }
+    }
+
+    pub fn min_bond(&self) -> u64 {
+        self.min_bond
     }
 
     /// Registers an agent with its authenticated Ed25519 `VerifyingKey` at cold-start reputation.
@@ -181,6 +300,73 @@ impl AgentReputationTracker {
         rep.record_dispute();
         Ok(rep.reputation_bps())
     }
+
+    /// Registers a new agent only after verifying its Ed25519 identity signature
+    /// and minimum bond proof, rejecting duplicate IDs and duplicate Ed25519 keys.
+    pub fn register(
+        &mut self,
+        proof: &RegistrationProof,
+    ) -> Result<&mut AgentReputation, ReputationError> {
+        if self.reputations.contains_key(&proof.agent_id) {
+            return Err(ReputationError::AgentAlreadyRegistered(
+                proof.agent_id.clone(),
+            ));
+        }
+        let verifying_key = proof.verify(self.min_bond)?;
+        let key_bytes = verifying_key.to_bytes();
+        if let Some(existing_agent_id) = self.key_owners.get(&key_bytes) {
+            return Err(ReputationError::DuplicateVerifyingKey {
+                agent_id: proof.agent_id.clone(),
+                existing_agent_id: existing_agent_id.clone(),
+            });
+        }
+        self.registered_keys
+            .insert(proof.agent_id.clone(), verifying_key);
+        self.key_owners.insert(key_bytes, proof.agent_id.clone());
+        Ok(self
+            .reputations
+            .entry(proof.agent_id.clone())
+            .or_insert_with(|| AgentReputation::new(proof.agent_id.clone())))
+    }
+
+    /// Returns an existing agent's reputation (verifying public key ownership)
+    /// or registers the agent after verifying its identity signature and minimum bond proof.
+    pub fn get_or_register(
+        &mut self,
+        proof: &RegistrationProof,
+    ) -> Result<&mut AgentReputation, ReputationError> {
+        let verifying_key = proof.verify(self.min_bond)?;
+        if let Some(existing_key) = self.registered_keys.get(&proof.agent_id) {
+            if existing_key.to_bytes() != proof.public_key {
+                return Err(ReputationError::PublicKeyMismatch {
+                    agent_id: proof.agent_id.clone(),
+                });
+            }
+        } else {
+            let key_bytes = verifying_key.to_bytes();
+            if let Some(existing_agent_id) = self.key_owners.get(&key_bytes) {
+                return Err(ReputationError::DuplicateVerifyingKey {
+                    agent_id: proof.agent_id.clone(),
+                    existing_agent_id: existing_agent_id.clone(),
+                });
+            }
+            self.registered_keys
+                .insert(proof.agent_id.clone(), verifying_key);
+            self.key_owners.insert(key_bytes, proof.agent_id.clone());
+        }
+        Ok(self
+            .reputations
+            .entry(proof.agent_id.clone())
+            .or_insert_with(|| AgentReputation::new(proof.agent_id.clone())))
+    }
+
+    /// Internal helper used by BFT consensus slashing to record a dispute for a
+    /// registered validator in the active `ValidatorSet`.
+    pub(crate) fn record_validator_dispute(&mut self, validator_id: &str) {
+        if let Ok(rep) = self.get_mut(validator_id) {
+            rep.record_dispute();
+        }
+    }
 }
 
 impl Default for AgentReputationTracker {
@@ -192,13 +378,23 @@ impl Default for AgentReputationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_ann_spec::canonical_codec::{from_canonical_cbor, to_canonical_cbor};
+    use arkhe_ann_spec::canonical_codec::{from_canonical_cbor, hash_blake3, to_canonical_cbor};
     use ed25519_dalek::SigningKey;
 
     fn make_verifying_key(seed_id: u64) -> VerifyingKey {
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&seed_id.to_le_bytes());
         SigningKey::from_bytes(&seed).verifying_key()
+    }
+
+    fn make_signing_key(seed_byte: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed_byte; 32])
+    }
+
+    fn make_valid_proof(agent_id: &str, seed_byte: u8, bond_amount: u64) -> RegistrationProof {
+        let sk = make_signing_key(seed_byte);
+        let bond_tx = hash_blake3(format!("bond-{agent_id}-{bond_amount}").as_bytes());
+        RegistrationProof::new_signed(agent_id, bond_amount, bond_tx, &sk).unwrap()
     }
 
     #[test]
@@ -287,6 +483,67 @@ mod tests {
         let fresh = tracker.register_agent("agent-fresh", vk_fresh).unwrap();
         assert_eq!(fresh.reputation_bps(), INITIAL_REPUTATION_BPS);
         assert!(fresh.reputation_bps() < MAX_REPUTATION_BPS);
+    }
+
+    #[test]
+    fn test_registration_requires_valid_signature_and_minimum_bond() {
+        let mut tracker = AgentReputationTracker::with_min_bond(5_000);
+
+        // Insufficient bond rejected
+        let low_bond = make_valid_proof("agent-low", 1, 4_999);
+        assert_eq!(
+            tracker.register(&low_bond).unwrap_err(),
+            ReputationError::InsufficientBond {
+                provided: 4_999,
+                required: 5_000,
+            }
+        );
+
+        // Zero bond tx hash rejected
+        let sk = make_signing_key(2);
+        let zero_tx =
+            RegistrationProof::new_signed("agent-zero-tx", 5_000, Digest32::ZERO, &sk).unwrap();
+        assert_eq!(
+            tracker.register(&zero_tx).unwrap_err(),
+            ReputationError::ZeroBondTxHash
+        );
+
+        // Forged signature rejected
+        let mut forged = make_valid_proof("agent-forged", 3, 5_000);
+        forged.signature[0] ^= 0xFF;
+        assert_eq!(
+            tracker.register(&forged).unwrap_err(),
+            ReputationError::InvalidSignature {
+                agent_id: "agent-forged".into(),
+            }
+        );
+
+        // Valid proof succeeds, duplicate registration rejected
+        let valid = make_valid_proof("agent-ok", 4, 5_000);
+        assert!(tracker.register(&valid).is_ok());
+        assert_eq!(
+            tracker.register(&valid).unwrap_err(),
+            ReputationError::AgentAlreadyRegistered("agent-ok".into())
+        );
+
+        // Sybil alias reusing the same Ed25519 key via RegistrationProof rejected
+        let sybil_alias = make_valid_proof("agent-ok-alias", 4, 5_000);
+        assert_eq!(
+            tracker.register(&sybil_alias).unwrap_err(),
+            ReputationError::DuplicateVerifyingKey {
+                agent_id: "agent-ok-alias".into(),
+                existing_agent_id: "agent-ok".into(),
+            }
+        );
+
+        // get_or_register with mismatched pubkey rejected
+        let imposter = make_valid_proof("agent-ok", 9, 5_000);
+        assert_eq!(
+            tracker.get_or_register(&imposter).unwrap_err(),
+            ReputationError::PublicKeyMismatch {
+                agent_id: "agent-ok".into(),
+            }
+        );
     }
 
     #[test]

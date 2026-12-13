@@ -47,6 +47,8 @@ pub enum ConsensusError {
         author: String,
         proof: Box<EquivocationProof>,
     },
+    #[error("validador bloqueado por equivocação: {0}")]
+    JailedValidator(String),
     #[error("prova de equivocação inválida: {0}")]
     InvalidEquivocationProof(&'static str),
 }
@@ -233,6 +235,7 @@ pub struct MysticetiDagState {
     finalized_blocks: HashSet<Digest32>,
     committed_waves: HashMap<u64, WaveCertificate>,
     equivocations: Vec<EquivocationProof>,
+    jailed_validators: HashSet<String>,
 }
 
 impl MysticetiDagState {
@@ -249,6 +252,7 @@ impl MysticetiDagState {
             finalized_blocks: HashSet::new(),
             committed_waves: HashMap::new(),
             equivocations: Vec::new(),
+            jailed_validators: HashSet::new(),
         }
     }
 
@@ -278,6 +282,7 @@ impl MysticetiDagState {
             finalized_blocks: HashSet::new(),
             committed_waves: HashMap::new(),
             equivocations: Vec::new(),
+            jailed_validators: HashSet::new(),
         })
     }
 
@@ -304,13 +309,30 @@ impl MysticetiDagState {
         2 * f + 1
     }
 
-    /// Deterministically selects the leader for 1-indexed `wave`.
+    /// Deterministically selects the leader for 1-indexed `wave`, skipping
+    /// any validators jailed for equivocation while keeping `quorum_threshold`
+    /// tied to the full epoch committee size.
     pub fn wave_leader(&self, wave: u64) -> Option<&str> {
-        if wave == 0 || self.ordered_validators.is_empty() {
+        let n = self.ordered_validators.len();
+        if wave == 0 || n == 0 {
             return None;
         }
-        let idx = ((wave - 1) as usize) % self.ordered_validators.len();
-        self.ordered_validators.get(idx).map(String::as_str)
+        let start = ((wave - 1) as usize) % n;
+        for offset in 0..n {
+            let candidate = &self.ordered_validators[(start + offset) % n];
+            if !self.jailed_validators.contains(candidate) {
+                return Some(candidate.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn is_jailed(&self, author: &str) -> bool {
+        self.jailed_validators.contains(author)
+    }
+
+    pub fn jailed_validators(&self) -> &HashSet<String> {
+        &self.jailed_validators
     }
 
     pub fn equivocations(&self) -> &[EquivocationProof] {
@@ -344,6 +366,11 @@ impl MysticetiDagState {
             || !self.trust_roots.is_mldsa65_trusted(&block.author_pubkey)
         {
             return Err(ConsensusError::UntrustedValidator(block.author.clone()));
+        }
+
+        // 1b. Reject blocks from validators jailed for equivocation
+        if self.jailed_validators.contains(&block.author) {
+            return Err(ConsensusError::JailedValidator(block.author.clone()));
         }
 
         // 2. Verify canonical block hash and ML-DSA-65 signature
@@ -405,6 +432,7 @@ impl MysticetiDagState {
                 block_a: existing_block.clone(),
                 block_b: block,
             };
+            self.jailed_validators.insert(proof.author.clone());
             self.equivocations.push(proof.clone());
             return Err(ConsensusError::EquivocationDetected {
                 round: proof.round,
@@ -637,6 +665,51 @@ mod tests {
         }
         assert_eq!(dag.equivocations().len(), 1);
         assert!(dag.equivocations()[0].verify(dag.trust_roots()).is_ok());
+        assert!(dag.is_jailed("val1"));
+        assert!(dag.jailed_validators().contains("val1"));
+    }
+
+    #[test]
+    fn test_equivocation_jails_author_skips_wave_leader_and_keeps_quorum_threshold() {
+        let (validators, mut dag) = setup_4_validator_committee();
+        let initial_quorum = dag.quorum_threshold();
+        assert_eq!(initial_quorum, 3);
+        assert_eq!(dag.wave_leader(1), Some("val1"));
+
+        let (id1, kp1) = &validators[0];
+        let b1 = DagBlock::new_signed(1, id1.clone(), vec![], b"payload-A", kp1);
+        let b1_hash = b1.block_hash;
+        let b2 = DagBlock::new_signed(1, id1.clone(), vec![], b"payload-B", kp1);
+        dag.insert_block(b1).unwrap();
+
+        // Equivocation immediately jails val1
+        assert!(matches!(
+            dag.insert_block(b2),
+            Err(ConsensusError::EquivocationDetected { .. })
+        ));
+        assert!(dag.is_jailed("val1"));
+
+        // Quorum threshold remains tied to full epoch committee size (3f + 1 -> 2f + 1 = 3)
+        assert_eq!(dag.quorum_threshold(), initial_quorum);
+
+        // wave_leader skips jailed val1 and selects val2
+        assert_eq!(dag.wave_leader(1), Some("val2"));
+        assert_eq!(dag.wave_leader(5), Some("val2"));
+
+        // Future blocks from jailed val1 are rejected
+        let r2_jailed = DagBlock::new_signed(2, id1.clone(), vec![b1_hash], b"r2-from-jailed", kp1);
+        assert_eq!(
+            dag.insert_block(r2_jailed),
+            Err(ConsensusError::JailedValidator("val1".into()))
+        );
+
+        // Honest validators can still propose and advance rounds
+        let (id2, kp2) = &validators[1];
+        let r1_v2 = DagBlock::new_signed(1, id2.clone(), vec![], b"r1-v2", kp2);
+        let r1_v2_hash = r1_v2.block_hash;
+        dag.insert_block(r1_v2).unwrap();
+        let r2_v2 = DagBlock::new_signed(2, id2.clone(), vec![r1_v2_hash], b"r2-v2", kp2);
+        assert!(dag.insert_block(r2_v2).is_ok());
     }
 
     #[test]

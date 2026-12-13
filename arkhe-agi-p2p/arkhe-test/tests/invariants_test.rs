@@ -722,22 +722,25 @@ fn test_committed_policy_files_enforced() {
 fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum() {
     use arkhe_openclaw::{
         BftConsensusSimulator, BftRoundState, BftVote, GovernanceExecutionGate,
-        GovernanceGateError, HumanQuorumAttestation, ProposalScope,
+        GovernanceGateError, HumanQuorumAttestation, ProposalScope, ValidatorSet,
     };
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::collections::HashMap;
 
-    let mut validators: HashMap<String, VerifyingKey> = HashMap::new();
+    let mut validators = Vec::new();
     let mut val_keys = Vec::new();
     for i in 0..4u64 {
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&(i + 1).to_le_bytes());
         let sk = SigningKey::from_bytes(&seed);
         let id = format!("val_{i}");
-        validators.insert(id.clone(), sk.verifying_key());
+        validators.push((id.clone(), sk.verifying_key()));
         val_keys.push((id, sk));
     }
-    let mut bft = BftConsensusSimulator::new(validators, 1).expect("valid 4-node BFT");
+    let validator_set =
+        ValidatorSet::new("arkhe-main", 1, validators, 1).expect("valid 4-node validator set");
+    let mut bft =
+        BftConsensusSimulator::new(validator_set.clone()).expect("valid 4-node BFT");
 
     let mut humans: HashMap<String, VerifyingKey> = HashMap::new();
     let mut human_keys = Vec::new();
@@ -749,7 +752,8 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         humans.insert(id.clone(), sk.verifying_key());
         human_keys.push((id, sk));
     }
-    let gate = GovernanceExecutionGate::new(humans, 2).expect("valid 2-of-3 human quorum");
+    let gate = GovernanceExecutionGate::new(validator_set.clone(), humans, 2)
+        .expect("valid 2-of-3 human quorum");
 
     let proposal = SelfImprovementProposal::new(
         "autonomous_agent_42".into(),
@@ -762,11 +766,17 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // 3 of 4 validators commit in BFT
     for (vid, sk) in &val_keys[0..3] {
-        let vote = BftVote::new_signed(vid.clone(), proposal.proposal_id, true, 1, sk).unwrap();
+        let vote =
+            BftVote::new_signed(&validator_set, vid.clone(), proposal.proposal_id, true, 1, sk)
+                .unwrap();
         bft.cast_vote(vote).unwrap();
     }
     let round_state = bft.evaluate_proposal(&proposal.proposal_id, 1);
     assert_eq!(round_state, BftRoundState::FinalizedCommit);
+    let quorum_cert = bft
+        .quorum_certificate(&proposal.proposal_id, 1)
+        .expect("quorum certificate must be sealed")
+        .clone();
 
     // Verdict for constitutional amendment must be RequiresHumanQuorum, never ApprovedByBft
     assert_eq!(
@@ -776,7 +786,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // Explicitly passing ApprovedByBft for a protected proposal must be rejected
     assert_eq!(
-        gate.authorize_with_verdict(&proposal, ProposalVerdict::ApprovedByBft, &[])
+        gate.authorize_with_verdict(&proposal, &quorum_cert, ProposalVerdict::ApprovedByBft, &[])
             .unwrap_err(),
         GovernanceGateError::BftApprovalInsufficientForProtectedScope {
             scope: ProposalScope::ConstitutionalAmendment,
@@ -786,7 +796,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // Without human quorum signatures -> blocked
     assert_eq!(
-        gate.authorize_execution(&proposal, &round_state, &[])
+        gate.authorize_execution(&proposal, &quorum_cert, &[])
             .unwrap_err(),
         GovernanceGateError::HumanQuorumRequired {
             verdict: ProposalVerdict::RequiresHumanQuorum,
@@ -814,7 +824,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     .unwrap();
 
     let permit = gate
-        .authorize_execution(&proposal, &round_state, &[att0, att1])
+        .authorize_execution(&proposal, &quorum_cert, &[att0, att1])
         .expect("2-of-3 valid Ed25519 human attestations must authorize execution");
     assert_eq!(permit.proposal_id, proposal.proposal_id);
     assert_eq!(permit.eval_verdict_hash, proposal.eval_verdict_hash);

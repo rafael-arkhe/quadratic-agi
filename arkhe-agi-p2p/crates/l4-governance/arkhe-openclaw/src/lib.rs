@@ -12,6 +12,6 @@ pub use gate::{
 };
 pub use proposal::{ProposalScope, ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{
-    AgentReputation, AgentReputationTracker, ReputationError, INITIAL_REPUTATION_BPS,
-    MAX_REPUTATION_BPS, MIN_BURN_IN_INFERENCES,
+    AgentReputation, AgentReputationTracker, RegistrationProof, ReputationError, DEFAULT_MIN_BOND,
+    INITIAL_REPUTATION_BPS, MAX_REPUTATION_BPS, MIN_BURN_IN_INFERENCES,
 };

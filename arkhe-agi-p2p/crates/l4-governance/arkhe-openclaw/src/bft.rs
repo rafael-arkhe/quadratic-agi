@@ -838,9 +838,7 @@ impl BftConsensusSimulator {
         let voter_id = proof.voter_id.clone();
         if self.jailed_validators.insert(voter_id.clone()) {
             self.votes.retain(|(_, _, vid), _| vid != &voter_id);
-            if let Ok(rep) = self.reputation.get_mut(&voter_id) {
-                rep.record_dispute();
-            }
+            self.reputation.record_validator_dispute(&voter_id);
             self.equivocation_proofs.insert(voter_id, proof);
         }
     }

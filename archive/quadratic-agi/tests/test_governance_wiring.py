@@ -52,6 +52,41 @@ def _strict_offline_client(tmp_dir: str) -> CognitionBridgeClient:
     )
 
 
+def _nominal_stub_client(tmp_dir: str, runtime_id: str) -> CognitionBridgeClient:
+    """Cria um worker stub nominal local para testes offline da fiação de governança."""
+    pkg_dir = Path(tmp_dir) / "arkhe_runtime"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "bridge_worker.py").write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "req = json.loads(sys.stdin.read())",
+                "tel = req['telemetry']",
+                "out = {",
+                "    'anchor': 'NOMINAL_ACTIVE',",
+                "    'action': 'MAINTAIN_STEADY_STATE',",
+                "    'saturation': min(1.0, max(0.0, tel['cpu_usage'] / 100.0)),",
+                "    'goal': req.get('external_goal') or 'MAINTAIN_STABILITY',",
+                "    'prediction_error': 0.01,",
+                "    'horizon': 1,",
+                "}",
+                "sys.stdout.write(json.dumps(out))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id=runtime_id,
+            python_bin=sys.executable,
+            runtime_dir=tmp_dir,
+            wall_timeout_secs=2.0,
+            allow_deterministic_fallback=False,
+        )
+    )
+
+
 def test_quadratic_env_step_fails_closed_and_rolls_back_when_bridge_unavailable():
     with tempfile.TemporaryDirectory() as tmp:
         rb = RollbackManager()
@@ -76,81 +111,86 @@ def test_quadratic_env_step_fails_closed_and_rolls_back_when_bridge_unavailable(
 
 
 def test_train_rlvr_refuses_policy_update_and_rolls_back_on_veto():
-    rb = RollbackManager()
-    rb.state_store.bind_layer("policy_state", {"version": 99})
-    rb.save_checkpoint("cp_policy_0", {"policy_state": {"version": 0}})
+    with tempfile.TemporaryDirectory() as tmp:
+        rb = RollbackManager()
+        rb.state_store.bind_layer("policy_state", {"version": 99})
+        rb.save_checkpoint("cp_policy_0", {"policy_state": {"version": 0}})
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="rlvr-veto-test"))
-    env = QuadraticEnv(TaskGenerator(seed=0), governance_client=client)
-    policy = RecordingPolicy(seed=0)
+        client = _nominal_stub_client(tmp, "rlvr-veto-test")
+        env = QuadraticEnv(TaskGenerator(seed=0), governance_client=client)
+        policy = RecordingPolicy(seed=0)
 
-    with pytest.raises(GovernanceLeaseError):
-        train_rlvr(
-            policy,
-            env,
-            episodes=4,
-            seed=0,
-            k_schedule=(3,),
-            governance_client=client,
-            rollback_manager=rb,
-            profile=MetacognitiveProfile(
-                metacognitive_accuracy=VerificationOutcome.PASS,
-                error_recovery=VerificationOutcome.FAIL,
-            ),
-        )
+        with pytest.raises(GovernanceLeaseError):
+            train_rlvr(
+                policy,
+                env,
+                episodes=4,
+                seed=0,
+                k_schedule=(3,),
+                governance_client=client,
+                rollback_manager=rb,
+                profile=MetacognitiveProfile(
+                    metacognitive_accuracy=VerificationOutcome.PASS,
+                    error_recovery=VerificationOutcome.FAIL,
+                ),
+            )
 
-    assert policy.update_called is False
-    assert dict(rb.state_store.get_layer_state("policy_state")) == {"version": 0}
+        assert policy.update_called is False
+        assert dict(rb.state_store.get_layer_state("policy_state")) == {"version": 0}
 
 
 def test_run_self_play_refuses_output_and_rolls_back_on_constraint_veto():
-    rb = RollbackManager()
-    rb.state_store.bind_layer("self_play_state", {"committed": 99})
-    rb.save_checkpoint("cp_sp_0", {"self_play_state": {"committed": 0}})
+    with tempfile.TemporaryDirectory() as tmp:
+        rb = RollbackManager()
+        rb.state_store.bind_layer("self_play_state", {"committed": 99})
+        rb.save_checkpoint("cp_sp_0", {"self_play_state": {"committed": 0}})
 
-    with pytest.raises(GovernanceLeaseError):
-        run_self_play(
-            k=3,
-            timeout=15,
-            max_solutions=20,
-            require_complete=False,
-            governance_client=CognitionBridgeClient(
-                CognitionBridgeConfig(runtime_id="sp-veto-test")
-            ),
-            rollback_manager=rb,
-            checkpoint_window=10,
-            constraint_outcomes={"teleology_integrity": VerificationOutcome.FAIL},
-        )
+        with pytest.raises(GovernanceLeaseError):
+            run_self_play(
+                k=3,
+                timeout=15,
+                max_solutions=20,
+                require_complete=False,
+                governance_client=_nominal_stub_client(tmp, "sp-veto-test"),
+                rollback_manager=rb,
+                checkpoint_window=10,
+                constraint_outcomes={"teleology_integrity": VerificationOutcome.FAIL},
+            )
 
-    assert dict(rb.state_store.get_layer_state("self_play_state")) == {"committed": 0}
+        assert dict(rb.state_store.get_layer_state("self_play_state")) == {"committed": 0}
 
 
 def test_rollout_episode_and_arkhe_ann_py_evidence_verification():
-    env = QuadraticEnv(TaskGenerator(seed=7), max_steps=4)
-    policy = RandomPolicy(seed=7)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = QuadraticEnv(
+            TaskGenerator(seed=7),
+            max_steps=4,
+            governance_client=_nominal_stub_client(tmp, "rollout-evidence-test"),
+        )
+        policy = RandomPolicy(seed=7)
 
-    rec = rollout_episode(policy, env, kind="classify_graph", k=3)
-    assert rec["done"] is True
-    assert rec["steps"] >= 1
-    assert "observation" in rec and "final_observation" in rec
+        rec = rollout_episode(policy, env, kind="classify_graph", k=3)
+        assert rec["done"] is True
+        assert rec["steps"] >= 1
+        assert "observation" in rec and "final_observation" in rec
 
-    bundle = build_rsi_evidence_bundle(
-        [rec],
-        dim=3,
-        mode="test_rollout_episode",
-        optimizer="random_policy",
-    )
-    assert bundle["schema_version"] == RSI_STEP_DELTA_SCHEMA_VERSION
+        bundle = build_rsi_evidence_bundle(
+            [rec],
+            dim=3,
+            mode="test_rollout_episode",
+            optimizer="random_policy",
+        )
+        assert bundle["schema_version"] == RSI_STEP_DELTA_SCHEMA_VERSION
 
-    verified = verify_rsi_evidence(bundle)
-    assert verified["accumulator_hash"] == bundle["final_accumulator_hash"]
-    assert verified["winding_index"] == 1
+        verified = verify_rsi_evidence(bundle)
+        assert verified["accumulator_hash"] == bundle["final_accumulator_hash"]
+        assert verified["winding_index"] == 1
 
-    # Pacote adulterado deve ser rejeitado fail-closed por arkhe_ann_py
-    tampered = json.loads(json.dumps(bundle))
-    tampered["steps"][0]["payload"]["loss_e6"] += 500_000
-    with pytest.raises(GovernanceLeaseError):
-        verify_rsi_evidence(tampered)
+        # Pacote adulterado deve ser rejeitado fail-closed por arkhe_ann_py
+        tampered = json.loads(json.dumps(bundle))
+        tampered["steps"][0]["payload"]["loss_e6"] += 500_000
+        with pytest.raises(GovernanceLeaseError):
+            verify_rsi_evidence(tampered)
 
 
 def test_cognition_bridge_worker_isolated_stdin_stdout_ipc(monkeypatch):
