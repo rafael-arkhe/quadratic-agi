@@ -236,6 +236,8 @@ pub async fn serve_connection(
 
     let response = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
         Ok(DaemonRequest::RunSession(req)) => service.handle_run_session(req).await,
+        Ok(DaemonRequest::Reconcile) => service.handle_reconcile().await,
+        Ok(DaemonRequest::Promote(req)) => service.handle_promote(req).await,
         Ok(DaemonRequest::Health) => service.handle_health().await,
         Err(err) => DaemonResponse::Error {
             code: "invalid_request".into(),

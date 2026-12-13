@@ -41,21 +41,17 @@ pub trait JournalStore: Send + Sync {
 
     fn acquire_dispatch_lease(
         &self,
-        _operation_id: &ContentHash,
-        _parameters_digest: &ContentHash,
-        _lease_id: &str,
-    ) -> Result<(), ContainmentRejection> {
-        Ok(())
-    }
+        operation_id: &ContentHash,
+        parameters_digest: &ContentHash,
+        lease_id: &str,
+    ) -> Result<(), ContainmentRejection>;
 
     fn verify_dispatch_lease(
         &self,
-        _operation_id: &ContentHash,
-        _parameters_digest: &ContentHash,
-        _lease_id: &str,
-    ) -> Result<(), ContainmentRejection> {
-        Ok(())
-    }
+        operation_id: &ContentHash,
+        parameters_digest: &ContentHash,
+        lease_id: &str,
+    ) -> Result<(), ContainmentRejection>;
 
     fn resume_reconciliation_lease(
         &self,

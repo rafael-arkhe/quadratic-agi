@@ -30,13 +30,37 @@ enum Cmd {
         branch: String,
         #[arg(long)]
         prompt: String,
-        /// Identificador do signatário de aprovação registrado no trust root do daemon.
+        /// Chave opcional de idempotência para derivar a identidade da requisição.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Identificador do signatário confiável de aprovação pré-despacho.
         #[arg(long)]
         approval_signer: Option<String>,
         /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de aprovação.
         #[arg(long)]
         approval_signature: Option<String>,
-        /// Caminho do socket Unix restrito do arkhe-jules-daemon.
+        /// Caminho do socket Unix do arkhe-jules-daemon (ou ARKHE_JULES_SOCKET).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Solicita ao arkhe-jules-daemon a reconciliação de operações pendentes no SqliteJournal.
+    Reconcile {
+        /// Caminho do socket Unix do arkhe-jules-daemon (ou ARKHE_JULES_SOCKET).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Promove uma operação em AwaitingReview para Completed no daemon após verificação de aprovação.
+    Promote {
+        /// Identificador operation_id (32 bytes em hex) da operação em AwaitingReview.
+        #[arg(long)]
+        operation_id: String,
+        /// Identificador do signatário confiável de aprovação pós-execução.
+        #[arg(long)]
+        approval_signer: String,
+        /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de promoção.
+        #[arg(long)]
+        approval_signature: String,
+        /// Caminho do socket Unix do arkhe-jules-daemon (ou ARKHE_JULES_SOCKET).
         #[arg(long)]
         socket: Option<PathBuf>,
     },
@@ -47,30 +71,33 @@ enum Cmd {
     },
 }
 
-fn decode_fixed_hex<const N: usize>(input: &str, label: &str) -> Result<[u8; N]> {
-    let bytes = hex::decode(input)?;
-    if bytes.len() != N {
-        anyhow::bail!("{label} must be {N} bytes (got {})", bytes.len());
-    }
-    let mut arr = [0u8; N];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
+fn resolve_socket_path(cli_socket: Option<PathBuf>) -> PathBuf {
+    cli_socket
+        .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH))
+}
+
+fn decode_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N]> {
+    let bytes = hex::decode(raw.trim()).with_context(|| format!("{label} em hex inválido"))?;
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| anyhow::anyhow!("{label} deve ter {N} bytes (recebido {})", v.len()))
 }
 
 fn build_run_request(
     repo: String,
     branch: String,
     prompt: String,
+    idempotency_key: Option<String>,
     approval_signer: Option<String>,
     approval_signature: Option<String>,
 ) -> Result<DaemonRequest> {
     let approvals = match (approval_signer, approval_signature) {
         (Some(key_id), Some(signature_hex)) => {
-            // Validate 64-byte hex format locally before sending to daemon.
-            let _ = decode_fixed_hex::<64>(&signature_hex, "approval_signature")?;
+            decode_fixed_hex::<64>(&signature_hex, "approval_signature")?;
             vec![ApprovalSubmission {
                 key_id,
-                signature_hex,
+                signature_hex: signature_hex.trim().to_string(),
             }]
         }
         GateDecision::Permit(_) => {
@@ -96,24 +123,40 @@ fn build_run_request(
     Ok(response)
 }
 
+fn build_promote_request(
+    operation_id: String,
+    approval_signer: String,
+    approval_signature: String,
+) -> Result<DaemonRequest> {
+    decode_fixed_hex::<32>(&operation_id, "operation_id")?;
+    decode_fixed_hex::<64>(&approval_signature, "approval_signature")?;
+    Ok(DaemonRequest::Promote(PromoteRequest {
+        operation_id: operation_id.trim().to_string(),
+        approval: ApprovalSubmission {
+            key_id: approval_signer,
+            signature_hex: approval_signature.trim().to_string(),
+        },
+    }))
+}
+
 async fn send_daemon_request(
     socket_path: &Path,
     request: &DaemonRequest,
-) -> Result<RunSessionResult> {
+) -> Result<DaemonResponse> {
     let payload = serde_json::to_vec(request)?;
     if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {
         anyhow::bail!(
-            "tamanho da requisição IPC ({} bytes) excede o limite de {} bytes",
-            payload.len(),
-            MAX_IPC_FRAME_BYTES
+            "tamanho da requisição IPC ({} bytes) fora do limite permitido ({MAX_IPC_FRAME_BYTES} bytes)",
+            payload.len()
         );
     }
 
     Ok(outcomes)
 }
 
-    let req_len = u32::try_from(payload.len())?;
-    stream.write_all(&req_len.to_be_bytes()).await?;
+    let len =
+        u32::try_from(payload.len()).context("comprimento do quadro IPC excede o limite de u32")?;
+    stream.write_all(&len.to_be_bytes()).await?;
     stream.write_all(&payload).await?;
     stream.flush().await?;
 
@@ -157,23 +200,44 @@ async fn main() -> Result<()> {
             repo,
             branch,
             prompt,
+            idempotency_key,
             approval_signer,
             approval_signature,
             journal_path,
         } => {
-            let socket_path = socket
-                .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
-            let request =
-                build_run_request(repo, branch, prompt, approval_signer, approval_signature)?;
-            let result = send_daemon_request(&socket_path, &request).await?;
-            println!("{}", serde_json::to_string(&result)?);
+            let socket_path = resolve_socket_path(socket);
+            let req = build_run_request(
+                repo,
+                branch,
+                prompt,
+                idempotency_key,
+                approval_signer,
+                approval_signature,
+            )?;
+            let result = execute_run_via_daemon(&socket_path, &req).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Cmd::Reconcile { socket } => {
+            let socket_path = resolve_socket_path(socket);
+            let outcomes = execute_reconcile_via_daemon(&socket_path).await?;
+            println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        }
+        Cmd::Promote {
+            operation_id,
+            approval_signer,
+            approval_signature,
+            socket,
+        } => {
+            let socket_path = resolve_socket_path(socket);
+            let req = build_promote_request(operation_id, approval_signer, approval_signature)?;
+            let result = execute_run_via_daemon(&socket_path, &req).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Cmd::Mmr { hashes } => {
             let mut m = arkhe_jules_wormgraph::Mmr::new();
             for h in hashes {
                 let arr = decode_fixed_hex::<32>(&h, "hash")?;
-                m.append(arkhe_jules_core::ContentHash(arr));
+                m.append(ContentHash(arr));
             }
             println!("{}", m.root());
         }
@@ -184,6 +248,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UnixListener;
 
     #[tokio::test]
     async fn local_worker_signer_produces_verifiable_64_byte_ed25519_signature() {
@@ -246,12 +311,19 @@ mod tests {
             "--prompt",
             "fix bug",
             "--worker-signing-key",
-            "11".repeat(32).as_str(),
-        ]);
-        assert!(
-            with_worker_key.is_err(),
-            "--worker-signing-key must be removed from CLI"
-        );
+        ] {
+            let res = Cli::try_parse_from([
+                "arkhe-jules",
+                "run",
+                "--repo",
+                "owner/repo",
+                "--prompt",
+                "fix bug",
+                flag,
+                "value",
+            ]);
+            assert!(res.is_err(), "removed flag {flag} must be rejected");
+        }
     }
 
         let custom_cli = Cli::try_parse_from([
@@ -285,16 +357,14 @@ mod tests {
                 assert_eq!(approval_signature.as_deref(), Some(sig_hex.as_str()));
                 assert_eq!(socket, Some(PathBuf::from("/tmp/test-daemon.sock")));
             }
-            _ => panic!("expected Cmd::Run"),
+            other => panic!("expected RunSession, got {other:?}"),
         }
-    }
 
-    #[test]
-    fn build_run_request_validates_paired_approval_arguments() {
-        let missing_sig = build_run_request(
+        assert!(build_run_request(
             "owner/repo".into(),
             "main".into(),
-            "fix".into(),
+            "fix bug".into(),
+            None,
             Some("approver-1".into()),
             None,
         )
@@ -302,37 +372,45 @@ mod tests {
         .unwrap_err();
         assert!(missing_sig.to_string().contains("--approval-signer"));
 
-        let sig_hex = "cd".repeat(64);
-        let missing_signer = build_run_request(
-            "owner/repo".into(),
-            "main".into(),
-            "fix".into(),
-            None,
-            Some(sig_hex.clone()),
-        )
-        .unwrap_err();
-        assert!(missing_signer.to_string().contains("--approval-signer"));
+    #[tokio::test]
+    async fn thin_cli_sends_reconcile_and_promote_over_unix_socket() {
+        let sock =
+            std::env::temp_dir().join(format!("arkhe-jules-thin-cli-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
 
-        let req = build_run_request(
-            "owner/repo".into(),
-            "main".into(),
-            "fix".into(),
-            Some("approver-1".into()),
-            Some(sig_hex.clone()),
-        )
-        .unwrap();
-        assert_eq!(
-            req,
-            DaemonRequest::RunSession(RunSessionRequest {
-                repo: "owner/repo".into(),
-                branch: "main".into(),
-                prompt: "fix".into(),
-                approvals: vec![ApprovalSubmission {
-                    key_id: "approver-1".into(),
-                    signature_hex: sig_hex,
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf).await.unwrap();
+            let req: DaemonRequest = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(req, DaemonRequest::Reconcile);
+
+            let resp = DaemonResponse::Reconciled {
+                outcomes: vec![ReconcileOutcome::AwaitingReview {
+                    operation_id: ContentHash::hash(b"op-1").to_hex(),
+                    session_name: "sessions/42".into(),
                 }],
-            })
-        );
+            };
+            let encoded = serde_json::to_vec(&resp).unwrap();
+            let resp_len = u32::try_from(encoded.len()).unwrap();
+            stream.write_all(&resp_len.to_be_bytes()).await.unwrap();
+            stream.write_all(&encoded).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let outcomes = execute_reconcile_via_daemon(&sock).await.unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            outcomes[0],
+            ReconcileOutcome::AwaitingReview { .. }
+        ));
     }
 
     #[tokio::test]
@@ -342,11 +420,12 @@ mod tests {
             repo: "owner/repo".into(),
             branch: "main".into(),
             prompt: oversized_prompt,
+            idempotency_key: None,
             approvals: vec![],
         });
         let err = send_daemon_request(Path::new("/tmp/nonexistent-arkhe-jules.sock"), &req)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("excede o limite"));
+        assert!(err.to_string().contains("fora do limite permitido"));
     }
 }
