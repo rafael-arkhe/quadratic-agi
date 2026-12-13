@@ -63,6 +63,9 @@ jobs:
       - name: Check unified domain vectors and index for drift
         run: uv run --offline --no-sync python scripts/sync_vectors.py --check
 
+      - name: Check federated vector index for drift
+        run: python3 scripts/generate_vector_index.py --check
+
       - name: Check pt-BR locale guard
         run: python3 scripts/check_pt_br_locale.py
 
