@@ -683,4 +683,198 @@ impl SqliteJournal {
         tx.commit()?;
         Ok(())
     }
+
+    /// Atomically imports entries from a legacy `FileJournal` JSON file into this `SqliteJournal`
+    /// inside a single `BEGIN IMMEDIATE` transaction, then renames the legacy JSON file as a backup.
+    ///
+    /// Existing rows in SQLite are preserved (`INSERT OR IGNORE`) so repeated or partial upgrades
+    /// remain idempotent. If `legacy_json_path` does not exist, returns an empty report.
+    pub fn import_legacy_json_file(
+        &self,
+        legacy_json_path: &Path,
+    ) -> Result<LegacyImportReport, JournalError> {
+        if !legacy_json_path.exists() {
+            return Ok(LegacyImportReport {
+                imported: 0,
+                skipped: 0,
+                backup_path: None,
+            });
+        }
+
+        let entries = crate::load_entries_from_disk(legacy_json_path)?;
+        let now = now_unix_secs();
+
+        let (imported, skipped) = {
+            let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut imported = 0usize;
+            let mut skipped = 0usize;
+
+            for (operation_id, entry) in entries {
+                let op_hex = operation_id.to_hex();
+                let params_hex = entry.parameters_digest.to_hex();
+                let status_str = status_to_str(entry.status);
+                let conflicted_int = i64::from(entry.conflicted);
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO operations \
+                     (operation_id, parameters_digest, status, conflicted, lease_id, \
+                      session_name, session_url, failure_reason, request_payload, \
+                      response_payload, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                    params![
+                        op_hex,
+                        params_hex,
+                        status_str,
+                        conflicted_int,
+                        entry.lease_id,
+                        entry.session_name,
+                        entry.session_url,
+                        entry.failure_reason,
+                        entry.request_payload,
+                        entry.response,
+                        now,
+                    ],
+                )?;
+                if changed > 0 {
+                    imported += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+
+            tx.commit()?;
+            (imported, skipped)
+        };
+
+        let backup_path = next_backup_path(legacy_json_path);
+        fs::rename(legacy_json_path, &backup_path)?;
+
+        Ok(LegacyImportReport {
+            imported,
+            skipped,
+            backup_path: Some(backup_path),
+        })
+    }
+}
+
+/// Summary of a one-time legacy `FileJournal` JSON import into `SqliteJournal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyImportReport {
+    pub imported: usize,
+    pub skipped: usize,
+    pub backup_path: Option<PathBuf>,
+}
+
+fn next_backup_path(legacy_path: &Path) -> PathBuf {
+    let mut base = legacy_path.as_os_str().to_os_string();
+    base.push(".bak");
+    let candidate = PathBuf::from(&base);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let ts = now_unix_secs();
+    for seq in 0u64.. {
+        let mut alt = legacy_path.as_os_str().to_os_string();
+        alt.push(format!(".bak.{ts}.{seq}"));
+        let path = PathBuf::from(alt);
+        if !path.exists() {
+            return path;
+        }
+    }
+    unreachable!("unbounded sequence always yields an unused backup path")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FileJournal;
+
+    fn temp_path(label: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "arkhe-jules-sqlite-unit-{label}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn import_legacy_json_file_is_atomic_preserves_entries_and_creates_backup() {
+        let legacy_path = temp_path("legacy.json");
+        let sqlite_path = temp_path("unified.db");
+
+        let op_completed = ContentHash::hash(b"legacy-completed");
+        let op_inflight = ContentHash::hash(b"legacy-inflight");
+        let params = ContentHash::hash(b"legacy-params");
+
+        {
+            let legacy = FileJournal::open(&legacy_path).unwrap();
+            legacy.admit_operation(op_completed, params).unwrap();
+            legacy
+                .acquire_lease(op_completed, params, "lease-legacy-completed")
+                .unwrap();
+            legacy
+                .record_session_metadata(
+                    op_completed,
+                    "sessions/legacy-1".to_string(),
+                    Some("https://jules/1".to_string()),
+                )
+                .unwrap();
+            legacy
+                .mark_completed(op_completed, b"{\"ok\":true}".to_vec())
+                .unwrap();
+
+            legacy.admit_operation(op_inflight, params).unwrap();
+            legacy
+                .acquire_lease(op_inflight, params, "lease-legacy")
+                .unwrap();
+            legacy
+                .record_session_metadata(op_inflight, "sessions/legacy-2".to_string(), None)
+                .unwrap();
+        }
+
+        let sqlite = SqliteJournal::open(&sqlite_path).unwrap();
+        assert_eq!(sqlite.journal_mode().unwrap(), "wal");
+        assert_eq!(sqlite.synchronous_mode().unwrap(), 2);
+
+        let report = sqlite.import_legacy_json_file(&legacy_path).unwrap();
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.skipped, 0);
+        let backup = report.backup_path.expect("backup path should be returned");
+        assert!(backup.exists(), "backup file must exist");
+        assert!(
+            !legacy_path.exists(),
+            "original legacy JSON must be renamed to backup"
+        );
+
+        let completed_entry = sqlite.get_entry(&op_completed).unwrap().unwrap();
+        assert_eq!(completed_entry.status, Status::Completed);
+        assert_eq!(
+            completed_entry.session_name.as_deref(),
+            Some("sessions/legacy-1")
+        );
+        assert!(matches!(
+            sqlite.admit_operation(op_completed, params).unwrap(),
+            AdmissionResult::AlreadyCompleted { response, .. } if response == b"{\"ok\":true}"
+        ));
+
+        let inflight_entry = sqlite.get_entry(&op_inflight).unwrap().unwrap();
+        assert_eq!(inflight_entry.status, Status::InFlight);
+        assert_eq!(
+            inflight_entry.session_name.as_deref(),
+            Some("sessions/legacy-2")
+        );
+
+        // Re-running when legacy file no longer exists is a safe no-op.
+        let noop = sqlite.import_legacy_json_file(&legacy_path).unwrap();
+        assert_eq!(noop.imported, 0);
+        assert_eq!(noop.skipped, 0);
+        assert!(noop.backup_path.is_none());
+
+        let _ = fs::remove_file(&backup);
+        let _ = fs::remove_file(format!("{}.lock", legacy_path.display()));
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
 }

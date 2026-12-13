@@ -1,6 +1,6 @@
-use arkhe_jules_worker::JULES_MODULE_ID;
-use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest, Sha256};
+use arkhe_jules_core::{DaemonRequest, DaemonResponse, MAX_IPC_FRAME_BYTES};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -17,214 +17,204 @@ fn unique_temp_path(label: &str) -> PathBuf {
     ))
 }
 
-fn write_trust_bundle(approver: &SigningKey, worker: &SigningKey) -> (PathBuf, String) {
-    let path = unique_temp_path("trust-bundle.json");
-    let json = serde_json::json!({
-        "version": 1,
-        "keys": [
-            {
-                "key_id": "operator-1",
-                "role": "approver",
-                "public_key": hex::encode(approver.verifying_key().to_bytes()),
-            },
-            {
-                "key_id": JULES_MODULE_ID,
-                "role": "worker",
-                "public_key": hex::encode(worker.verifying_key().to_bytes()),
-            }
-        ]
-    });
-    let bytes = serde_json::to_vec_pretty(&json).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    let digest = hex::encode(Sha256::digest(&bytes));
-    (path, digest)
+fn read_frame<R: Read>(reader: &mut R) -> Vec<u8> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    assert!(len > 0 && len <= MAX_IPC_FRAME_BYTES);
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).unwrap();
+    buf
+}
+
+fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) {
+    let len = u32::try_from(payload.len()).unwrap();
+    writer.write_all(&len.to_be_bytes()).unwrap();
+    writer.write_all(payload).unwrap();
+    writer.flush().unwrap();
 }
 
 #[test]
-fn cli_binary_rejects_removed_key_flags() {
-    let out1 = Command::new(bin_path())
-        .args([
+fn cli_binary_rejects_removed_local_execution_and_key_flags() {
+    let removed_cases: &[&[&str]] = &[
+        &[
             "run",
             "--repo",
             "owner/repo",
             "--prompt",
             "fix",
             "--approval-pubkey",
-            &"00".repeat(32),
-        ])
-        .output()
-        .unwrap();
-    assert!(!out1.status.success());
-
-    let out2 = Command::new(bin_path())
-        .args([
+            "00",
+        ],
+        &[
             "run",
             "--repo",
             "owner/repo",
             "--prompt",
             "fix",
             "--worker-signing-key",
-            &"00".repeat(32),
-        ])
-        .output()
-        .unwrap();
-    assert!(!out2.status.success());
+            "00",
+        ],
+        &[
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix",
+            "--trust-bundle",
+            "/tmp/bundle.json",
+        ],
+        &[
+            "run",
+            "--repo",
+            "owner/repo",
+            "--prompt",
+            "fix",
+            "--journal-path",
+            "/tmp/journal.db",
+        ],
+    ];
+
+    for args in removed_cases {
+        let out = Command::new(bin_path()).args(*args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected removed flag invocation {args:?} to fail"
+        );
+    }
 }
 
 #[test]
-fn cli_binary_fails_closed_without_trust_bundle_or_worker_key_or_matching_worker_key() {
-    let approver = SigningKey::from_bytes(&[1u8; 32]);
-    let worker = SigningKey::from_bytes(&[2u8; 32]);
-    let wrong_worker = SigningKey::from_bytes(&[3u8; 32]);
-    let (bundle_path, bundle_digest) = write_trust_bundle(&approver, &worker);
-    let journal_path = unique_temp_path("journal.json");
+fn cli_binary_fails_closed_when_daemon_socket_is_unreachable() {
+    let missing_sock = unique_temp_path("missing.sock");
+    let sock_str = missing_sock.to_str().unwrap();
 
-    // 1. Missing trust bundle fails closed.
-    let no_bundle = Command::new(bin_path())
-        .env_remove("ARKHE_TRUST_BUNDLE")
-        .env_remove("ARKHE_TRUST_BUNDLE_DIGEST")
-        .env_remove("ARKHE_WORKER_KEY_PATH")
-        .env_remove("ARKHE_WORKER_SIGNING_KEY")
-        .env_remove("JULES_API_KEY")
-        .args([
+    for args in [
+        vec![
             "run",
+            "--socket",
+            sock_str,
             "--repo",
             "owner/repo",
             "--prompt",
             "fix",
-            "--journal-path",
-            journal_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!no_bundle.status.success());
-    let stderr = String::from_utf8_lossy(&no_bundle.stderr);
-    assert!(
-        stderr.contains("trust bundle"),
-        "expected trust bundle error, got: {stderr}"
-    );
-
-    // 2. Missing worker key fails closed (no ephemeral key generation).
-    let no_worker = Command::new(bin_path())
-        .env_remove("ARKHE_TRUST_BUNDLE")
-        .env_remove("ARKHE_TRUST_BUNDLE_DIGEST")
-        .env_remove("ARKHE_WORKER_KEY_PATH")
-        .env_remove("ARKHE_WORKER_SIGNING_KEY")
-        .env_remove("JULES_API_KEY")
-        .args([
-            "run",
-            "--repo",
-            "owner/repo",
-            "--prompt",
-            "fix",
-            "--trust-bundle",
-            bundle_path.to_str().unwrap(),
-            "--journal-path",
-            journal_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!no_worker.status.success());
-    let stderr = String::from_utf8_lossy(&no_worker.stderr);
-    assert!(
-        stderr.contains("worker signing key"),
-        "expected worker key error, got: {stderr}"
-    );
-
-    // 3. Mismatched worker key fails closed at startup.
-    let wrong_worker_out = Command::new(bin_path())
-        .env_remove("ARKHE_WORKER_KEY_PATH")
-        .env_remove("JULES_API_KEY")
-        .env("ARKHE_TRUST_BUNDLE_DIGEST", &bundle_digest)
-        .env(
-            "ARKHE_WORKER_SIGNING_KEY",
-            hex::encode(wrong_worker.to_bytes()),
-        )
-        .args([
-            "run",
-            "--repo",
-            "owner/repo",
-            "--prompt",
-            "fix",
-            "--trust-bundle",
-            bundle_path.to_str().unwrap(),
-            "--journal-path",
-            journal_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!wrong_worker_out.status.success());
-    let stderr = String::from_utf8_lossy(&wrong_worker_out.stderr);
-    assert!(
-        stderr.contains("does not match registered Worker public key"),
-        "expected worker key mismatch error, got: {stderr}"
-    );
-
-    // 4. Untrusted approval signer rejected before JULES_API_KEY is read.
-    let rogue_key = SigningKey::from_bytes(&[99u8; 32]);
-    let fake_sig = hex::encode(rogue_key.sign(b"forged").to_bytes());
-    let untrusted_out = Command::new(bin_path())
-        .env_remove("ARKHE_WORKER_KEY_PATH")
-        .env_remove("JULES_API_KEY")
-        .env("ARKHE_TRUST_BUNDLE_DIGEST", &bundle_digest)
-        .env("ARKHE_WORKER_SIGNING_KEY", hex::encode(worker.to_bytes()))
-        .args([
-            "run",
-            "--repo",
-            "owner/repo",
-            "--prompt",
-            "fix-untrusted",
-            "--trust-bundle",
-            bundle_path.to_str().unwrap(),
+        ],
+        vec!["reconcile", "--socket", sock_str],
+        vec![
+            "promote",
+            "--socket",
+            sock_str,
+            "--operation-id",
+            &"aa".repeat(32),
             "--approval-signer",
-            "rogue-caller",
+            "approver-1",
             "--approval-signature",
-            &fake_sig,
-            "--journal-path",
-            journal_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!untrusted_out.status.success());
-    let stderr = String::from_utf8_lossy(&untrusted_out.stderr);
-    assert!(
-        stderr.contains("untrusted signer 'rogue-caller'"),
-        "expected untrusted signer rejection before JULES_API_KEY, got: {stderr}"
-    );
+            &"bb".repeat(64),
+        ],
+    ] {
+        let out = Command::new(bin_path())
+            .env_remove("JULES_API_KEY")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected unreachable daemon to fail closed for {args:?}"
+        );
+    }
+}
 
-    // 5. Worker key attempting to sign approval rejected with unauthorized role before JULES_API_KEY.
-    let journal_path_role = unique_temp_path("journal-role.json");
-    let worker_sig = hex::encode(worker.sign(b"any-payload").to_bytes());
-    let role_mismatch_out = Command::new(bin_path())
-        .env_remove("ARKHE_WORKER_KEY_PATH")
+#[test]
+fn cli_delegates_run_reconcile_and_promote_exclusively_over_unix_ipc() {
+    let sock_path = unique_temp_path("ipc.sock");
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let raw = read_frame(&mut stream);
+            let req: DaemonRequest = serde_json::from_slice(&raw).unwrap();
+            let resp = match &req {
+                DaemonRequest::RunSession(_) => DaemonResponse::Error {
+                    code: "pre_dispatch_rejected".into(),
+                    message: "expected Approver".into(),
+                },
+                DaemonRequest::Reconcile => DaemonResponse::Reconciled { outcomes: vec![] },
+                DaemonRequest::Promote(_) => DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: "invalid signature".into(),
+                },
+                other => panic!("unexpected request: {other:?}"),
+            };
+            received.push(req);
+            write_frame(&mut stream, &serde_json::to_vec(&resp).unwrap());
+        }
+        received
+    });
+
+    let sock_str = sock_path.to_str().unwrap();
+
+    let run_out = Command::new(bin_path())
         .env_remove("JULES_API_KEY")
-        .env("ARKHE_TRUST_BUNDLE_DIGEST", &bundle_digest)
-        .env("ARKHE_WORKER_SIGNING_KEY", hex::encode(worker.to_bytes()))
         .args([
             "run",
+            "--socket",
+            sock_str,
             "--repo",
             "owner/repo",
+            "--branch",
+            "main",
             "--prompt",
-            "fix-wrong-role",
-            "--trust-bundle",
-            bundle_path.to_str().unwrap(),
-            "--approval-signer",
-            JULES_MODULE_ID,
-            "--approval-signature",
-            &worker_sig,
-            "--journal-path",
-            journal_path_role.to_str().unwrap(),
+            "delegated prompt",
+            "--idempotency-key",
+            "idem-1",
         ])
         .output()
         .unwrap();
-    assert!(!role_mismatch_out.status.success());
-    let stderr = String::from_utf8_lossy(&role_mismatch_out.stderr);
+    assert!(!run_out.status.success());
+
+    let reconcile_out = Command::new(bin_path())
+        .env_remove("JULES_API_KEY")
+        .args(["reconcile", "--socket", sock_str])
+        .output()
+        .unwrap();
     assert!(
-        stderr.contains("unauthorized role Worker, expected Approver"),
-        "expected unauthorized role rejection before JULES_API_KEY, got: {stderr}"
+        reconcile_out.status.success(),
+        "reconcile failed: {}",
+        String::from_utf8_lossy(&reconcile_out.stderr)
     );
 
-    let _ = std::fs::remove_file(bundle_path);
-    let _ = std::fs::remove_file(journal_path);
-    let _ = std::fs::remove_file(journal_path_role);
+    let promote_out = Command::new(bin_path())
+        .env_remove("JULES_API_KEY")
+        .args([
+            "promote",
+            "--socket",
+            sock_str,
+            "--operation-id",
+            &"11".repeat(32),
+            "--approval-signer",
+            "approver-1",
+            "--approval-signature",
+            &"22".repeat(64),
+        ])
+        .output()
+        .unwrap();
+    assert!(!promote_out.status.success());
+
+    let received = server.join().unwrap();
+    assert_eq!(received.len(), 3);
+    assert!(matches!(
+        &received[0],
+        DaemonRequest::RunSession(r)
+            if r.repo == "owner/repo" && r.idempotency_key.as_deref() == Some("idem-1")
+    ));
+    assert!(matches!(&received[1], DaemonRequest::Reconcile));
+    assert!(matches!(
+        &received[2],
+        DaemonRequest::Promote(p) if p.approval.key_id == "approver-1"
+    ));
+
+    let _ = std::fs::remove_file(&sock_path);
 }
