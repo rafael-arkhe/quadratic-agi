@@ -1,3 +1,22 @@
+from .mcp_discovery import (
+    JUNO_MAINNET_CHAIN_ID,
+    JUNO_SKILL_REGISTRY_CODE_ID,
+    REASON_CODE_APPROVED,
+    REASON_CODE_REVOKED_SKILL,
+    REASON_CODE_SKILL_HASH_MISMATCH,
+    REASON_CODE_UNPINNED_SKILL,
+    AegisPolicyRegistryAbi,
+    AegisSkillPinVerifier,
+    DiscoveredSkill,
+    JunoSkillRegistryClient,
+    McpDiscoveryError,
+    SkillDiscoveryMcpClient,
+    SkillPinStatus,
+    compute_skill_hash,
+    compute_skill_id,
+    keccak256,
+    keccak256_hex,
+)
 from .policy import (
     EnvKeyProvider,
     EphemeralLabKeyProvider,
@@ -10,12 +29,29 @@ from .policy import (
 __version__ = "0.1.0"
 
 __all__ = [
-    "__version__",
+    "JUNO_MAINNET_CHAIN_ID",
+    "JUNO_SKILL_REGISTRY_CODE_ID",
+    "REASON_CODE_APPROVED",
+    "REASON_CODE_REVOKED_SKILL",
+    "REASON_CODE_SKILL_HASH_MISMATCH",
+    "REASON_CODE_UNPINNED_SKILL",
+    "AegisPolicyRegistryAbi",
+    "AegisSkillPinVerifier",
+    "DiscoveredSkill",
     "EnvKeyProvider",
     "EphemeralLabKeyProvider",
+    "JunoSkillRegistryClient",
     "KeyProvider",
     "KeyProviderError",
+    "McpDiscoveryError",
+    "SkillDiscoveryMcpClient",
+    "SkillPinStatus",
     "StaticKeyProvider",
     "VerificationPolicy",
+    "__version__",
+    "compute_skill_hash",
+    "compute_skill_id",
+    "keccak256",
+    "keccak256_hex",
 ]
 
