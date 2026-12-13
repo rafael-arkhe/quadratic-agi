@@ -6,11 +6,17 @@ on:
       - main
     paths:
       - "causal-topological-blockchain/**"
+      - "packages/agi-core/**"
+      - "scripts/verify_proposal_receipt.py"
+      - "tests/test_copilot_path.py"
       - "pyproject.toml"
       - ".github/workflows/ci-python.yml"
   pull_request:
     paths:
       - "causal-topological-blockchain/**"
+      - "packages/agi-core/**"
+      - "scripts/verify_proposal_receipt.py"
+      - "tests/test_copilot_path.py"
       - "pyproject.toml"
       - ".github/workflows/ci-python.yml"
 
@@ -28,6 +34,9 @@ jobs:
           - name: causal-topological-blockchain
             package: causal-topological-blockchain
             tests: causal-topological-blockchain/tests/
+          - name: agi-core-copilot
+            package: packages/agi-core
+            tests: tests/test_copilot_path.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Python CI (with pip cache)
