@@ -71,6 +71,7 @@ dependencies = [
 name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-mmr",
  "blake3",
  "ed25519-dalek",
