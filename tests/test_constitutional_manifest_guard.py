@@ -19,15 +19,12 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
     def _clone_minimal_repo(self, target: Path) -> None:
         (target / "locales").mkdir(parents=True)
         (target / "docs").mkdir(parents=True)
-        (target / "arkhe").mkdir(parents=True)
-        (target / "arkhe-agi-p2p").mkdir(parents=True)
 
         shutil.copy2(ROOT / "architecture-registry.toml", target / "architecture-registry.toml")
         shutil.copy2(ROOT / "locales/pt-BR.json", target / "locales/pt-BR.json")
         shutil.copy2(ROOT / "locales/en-US.json", target / "locales/en-US.json")
         shutil.copy2(ROOT / "docs/ARCHITECTURE.md", target / "docs/ARCHITECTURE.md")
-        shutil.copy2(ROOT / "arkhe/Cargo.toml", target / "arkhe/Cargo.toml")
-        shutil.copy2(ROOT / "arkhe-agi-p2p/Cargo.toml", target / "arkhe-agi-p2p/Cargo.toml")
+        shutil.copy2(ROOT / "Cargo.toml", target / "Cargo.toml")
 
     def test_repository_passes_constitutional_manifest_guard(self) -> None:
         errors = check_architecture_registry.validate_repository(
@@ -39,10 +36,10 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
-            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path = tmp_root / "Cargo.toml"
             cargo_path.write_text(
                 cargo_path.read_text(encoding="utf-8").replace(
-                    "5ff0c474e7779d080bedf7e093ce04654840a993",
+                    "da33b924d68eb382ba206ccdadb6f5ad5ca654cf",
                     "df9ca646c9c6cdf0c76fc503962cade19ad17711",
                 ),
                 encoding="utf-8",

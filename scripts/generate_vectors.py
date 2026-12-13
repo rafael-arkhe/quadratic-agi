@@ -342,10 +342,10 @@ _MLDSA65_CACHE: dict[tuple[str, str, str, str], dict] = {}
 
 
 def _resolve_mldsa65_helper() -> list[str]:
-    debug_bin = REPO_ROOT / "arkhe" / "target" / "debug" / "mldsa65_vector_gen"
+    debug_bin = REPO_ROOT / "target" / "debug" / "mldsa65_vector_gen"
     if debug_bin.is_file():
         return [str(debug_bin)]
-    release_bin = REPO_ROOT / "arkhe" / "target" / "release" / "mldsa65_vector_gen"
+    release_bin = REPO_ROOT / "target" / "release" / "mldsa65_vector_gen"
     if release_bin.is_file():
         return [str(release_bin)]
     return [
@@ -353,7 +353,7 @@ def _resolve_mldsa65_helper() -> list[str]:
         "run",
         "--quiet",
         "--manifest-path",
-        str(REPO_ROOT / "arkhe" / "Cargo.toml"),
+        str(REPO_ROOT / "Cargo.toml"),
         "-p",
         "arkhe-crypto",
         "--bin",
