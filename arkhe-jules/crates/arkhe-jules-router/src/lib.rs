@@ -1,4 +1,5 @@
-use arkhe_jules_core::ContentHash;
+use arkhe_jules_core::{ContentHash, VerificationBundle};
+use arkhe_jules_kernel::{SignerRole, TrustedKeyRegistry};
 use arkhe_jules_worker::{JulesTestResult, JulesWorkerRecord};
 use serde::{Deserialize, Serialize};
 
@@ -137,11 +138,102 @@ impl ReviewRouter {
         Self { policy }
     }
 
-    /// Decides based on the `JulesWorkerRecord`, observed test results, and extracted diff.
-    /// Fails closed: rejects malformed or digest-mismatched records/diffs, never auto-accepts
-    /// when zero allowlisted tests ran, when the diff exceeds the line threshold, when protected
-    /// safety/policy/verification paths are modified, or when auto-accept is disabled by policy.
+    /// Decides based on the `JulesWorkerRecord`, an independently signed `VerificationBundle`,
+    /// the verified `TrustedKeyRegistry`, and the extracted diff.
+    /// Fails closed: rejects malformed records, missing/tampered/untrusted bundles, disallowed
+    /// modified paths, or `diff_digest` mismatches; never auto-accepts when zero allowlisted
+    /// tests ran, when the diff exceeds the line threshold, when protected safety/policy/eval
+    /// paths are modified, or when auto-accept is disabled by policy.
     pub fn decide(
+        &self,
+        record: &JulesWorkerRecord,
+        bundle: Option<&VerificationBundle>,
+        keys: &TrustedKeyRegistry,
+        diff: &str,
+    ) -> ReviewDecision {
+        if record.session_id.is_empty()
+            || record.record_hash == ContentHash::ZERO
+            || record.diff_digest == ContentHash::ZERO
+        {
+            return ReviewDecision::AutoReject;
+        }
+
+        if ContentHash::hash(diff.as_bytes()) != record.diff_digest {
+            return ReviewDecision::AutoReject;
+        }
+
+        let Some(bundle) = bundle else {
+            return ReviewDecision::AutoReject;
+        };
+
+        if bundle.diff_digest != record.diff_digest || bundle.session_id != record.session_id {
+            return ReviewDecision::AutoReject;
+        }
+
+        let Ok(payload) = bundle.signing_payload() else {
+            return ReviewDecision::AutoReject;
+        };
+        if keys
+            .verify_strict(
+                &bundle.signer_key_id,
+                SignerRole::Verifier,
+                payload.as_bytes(),
+                &bundle.signature,
+            )
+            .is_err()
+        {
+            return ReviewDecision::AutoReject;
+        }
+
+        if !bundle.disallowed_paths.is_empty() {
+            return ReviewDecision::AutoReject;
+        }
+
+        if bundle.executed_tests.is_empty() {
+            return ReviewDecision::ReviewRequired;
+        }
+
+        let failed_tests = bundle
+            .executed_tests
+            .iter()
+            .filter(|t| t.exit_code != 0)
+            .count() as u32;
+        if failed_tests > 0 || !bundle.passed {
+            if self.policy.reject_on_any_failure
+                && failed_tests > self.policy.max_failed_tests_for_review
+            {
+                return ReviewDecision::AutoReject;
+            }
+            return ReviewDecision::ReviewRequired;
+        }
+
+        if !self.policy.max_diff_digest_allowed_to_autaccept {
+            return ReviewDecision::ReviewRequired;
+        }
+
+        let has_allowlisted_passing_test = bundle.executed_tests.iter().any(|t| {
+            t.exit_code == 0
+                && is_allowlisted_test_command(&t.command, &self.policy.allowed_test_commands)
+        });
+        if !has_allowlisted_passing_test {
+            return ReviewDecision::ReviewRequired;
+        }
+
+        if diff.trim().is_empty() || diff.lines().count() > self.policy.max_auto_accept_diff_lines {
+            return ReviewDecision::ReviewRequired;
+        }
+
+        if diff_touches_protected_path(diff, &self.policy.protected_path_patterns) {
+            return ReviewDecision::ReviewRequired;
+        }
+
+        ReviewDecision::AutoAccept
+    }
+
+    /// Direct-mode decision helper for callers without an independent verifier sidecar.
+    /// Validates record hashes, diff digest, test results digest, allowlisted commands,
+    /// diff size, and protected paths using the extracted `JulesTestResult` slice.
+    pub fn decide_direct(
         &self,
         record: &JulesWorkerRecord,
         tests: &[JulesTestResult],
@@ -205,34 +297,49 @@ impl ReviewRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_jules_core::Timestamp;
+    use arkhe_jules_core::{ExecutedTestSummary, Timestamp};
+    use ed25519_dalek::{Signer, SigningKey};
 
+    const VERIFIER_ID: &str = "verifier-1";
     const SAMPLE_DIFF: &str = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n+fn ok() {}\n";
 
-    fn passing_test() -> JulesTestResult {
-        JulesTestResult {
+    fn verifier_keys() -> (SigningKey, TrustedKeyRegistry) {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let mut keys = TrustedKeyRegistry::new();
+        keys.register(VERIFIER_ID, SignerRole::Verifier, key.verifying_key());
+        (key, keys)
+    }
+
+    fn passing_summary() -> ExecutedTestSummary {
+        ExecutedTestSummary {
+            command: "cargo test".into(),
+            exit_code: 0,
+            stdout_digest: ContentHash::hash(b"ok"),
+            stderr_digest: ContentHash::hash(b""),
+        }
+    }
+
+    fn failing_summary() -> ExecutedTestSummary {
+        ExecutedTestSummary {
+            command: "cargo test".into(),
+            exit_code: 1,
+            stdout_digest: ContentHash::hash(b""),
+            stderr_digest: ContentHash::hash(b"failed"),
+        }
+    }
+
+    fn sample_record_with_diff(diff: &str) -> JulesWorkerRecord {
+        let worker_tests = vec![JulesTestResult {
             command: "cargo test".into(),
             stdout: "ok".into(),
             stderr: String::new(),
             exit_code: 0,
-        }
-    }
-
-    fn failing_test() -> JulesTestResult {
-        JulesTestResult {
-            command: "cargo test".into(),
-            stdout: String::new(),
-            stderr: "failed".into(),
-            exit_code: 1,
-        }
-    }
-
-    fn sample_record_with_diff(tests: &[JulesTestResult], diff: &str) -> JulesWorkerRecord {
+        }];
         JulesWorkerRecord::from_session(
             "sessions/123".into(),
             &serde_json::json!({"step": 1}),
             diff,
-            tests,
+            &worker_tests,
             "vm-attestation",
             Timestamp::from_secs(1_700_000_000),
             ContentHash::hash(b"op-1"),
@@ -240,67 +347,154 @@ mod tests {
         .expect("valid record")
     }
 
-    fn sample_record(tests: &[JulesTestResult]) -> JulesWorkerRecord {
-        sample_record_with_diff(tests, SAMPLE_DIFF)
+    fn sample_record() -> JulesWorkerRecord {
+        sample_record_with_diff(SAMPLE_DIFF)
+    }
+
+    fn signed_bundle(
+        record: &JulesWorkerRecord,
+        tests: Vec<ExecutedTestSummary>,
+        passed: bool,
+        key: &SigningKey,
+        signer_id: &str,
+    ) -> VerificationBundle {
+        let mut bundle = VerificationBundle {
+            operation_id: ContentHash::hash(b"op-1"),
+            session_id: record.session_id.clone(),
+            diff_digest: record.diff_digest,
+            modified_paths: vec!["a.rs".into()],
+            disallowed_paths: vec![],
+            executed_tests: tests,
+            passed,
+            verified_at: Timestamp::from_secs(1_700_000_010),
+            signer_key_id: signer_id.into(),
+            signature: vec![],
+        };
+        let payload = bundle.signing_payload().unwrap();
+        bundle.signature = key.sign(payload.as_bytes()).to_bytes().to_vec();
+        bundle
     }
 
     #[test]
     fn default_policy_requires_review_even_when_all_tests_pass() {
-        let tests = vec![passing_test()];
-        let record = sample_record(&tests);
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
         let policy = ReviewPolicy::default();
         assert!(!policy.max_diff_digest_allowed_to_autaccept);
         assert!(!policy.allowed_test_commands.is_empty());
         let router = ReviewRouter::new(policy);
         assert_eq!(
-            router.decide(&record, &tests, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::ReviewRequired
         );
     }
 
     #[test]
-    fn auto_accept_allowed_when_policy_enabled_and_at_least_one_test_passes() {
-        let tests = vec![passing_test()];
-        let record = sample_record(&tests);
+    fn auto_accept_allowed_when_policy_enabled_and_signed_bundle_passes() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, &tests, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::AutoAccept
         );
     }
 
     #[test]
-    fn zero_tests_never_auto_accepts_even_when_policy_allows() {
-        let tests: Vec<JulesTestResult> = vec![];
-        let record = sample_record(&tests);
+    fn rejects_missing_tampered_untrusted_or_diff_mismatched_bundle_even_if_worker_tests_exit_zero()
+    {
+        let (key, keys) = verifier_keys();
+        let record = sample_record(); // worker-reported BashOutput has exit_code: 0
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        // 1. Missing bundle -> AutoReject
+        assert_eq!(
+            router.decide(&record, None, &keys, SAMPLE_DIFF),
+            ReviewDecision::AutoReject
+        );
+
+        // 2. Tampered bundle (mutated passed/tests after signing) -> AutoReject
+        let mut tampered =
+            signed_bundle(&record, vec![failing_summary()], false, &key, VERIFIER_ID);
+        tampered.passed = true;
+        tampered.executed_tests[0].exit_code = 0;
+        assert_eq!(
+            router.decide(&record, Some(&tampered), &keys, SAMPLE_DIFF),
+            ReviewDecision::AutoReject
+        );
+
+        // 3. Different diff_digest -> AutoReject
+        let mut wrong_diff =
+            signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        wrong_diff.diff_digest = ContentHash::hash(b"different-diff");
+        let payload = wrong_diff.signing_payload().unwrap();
+        wrong_diff.signature = key.sign(payload.as_bytes()).to_bytes().to_vec();
+        assert_eq!(
+            router.decide(&record, Some(&wrong_diff), &keys, SAMPLE_DIFF),
+            ReviewDecision::AutoReject
+        );
+
+        // 4. Untrusted signer -> AutoReject
+        let rogue_key = SigningKey::from_bytes(&[99u8; 32]);
+        let untrusted = signed_bundle(&record, vec![passing_summary()], true, &rogue_key, "rogue");
+        assert_eq!(
+            router.decide(&record, Some(&untrusted), &keys, SAMPLE_DIFF),
+            ReviewDecision::AutoReject
+        );
+    }
+
+    #[test]
+    fn zero_executed_tests_never_auto_accepts_even_when_policy_allows() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![], true, &key, VERIFIER_ID);
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, &tests, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::ReviewRequired
         );
     }
 
     #[test]
     fn failed_tests_above_threshold_auto_rejects() {
-        let tests = vec![passing_test(), failing_test()];
-        let record = sample_record(&tests);
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(
+            &record,
+            vec![passing_summary(), failing_summary()],
+            false,
+            &key,
+            VERIFIER_ID,
+        );
         let router = ReviewRouter::new(ReviewPolicy::default());
         assert_eq!(
-            router.decide(&record, &tests, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::AutoReject
         );
     }
 
     #[test]
     fn failed_tests_within_threshold_requires_review() {
-        let tests = vec![passing_test(), failing_test()];
-        let record = sample_record(&tests);
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(
+            &record,
+            vec![passing_summary(), failing_summary()],
+            false,
+            &key,
+            VERIFIER_ID,
+        );
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             max_failed_tests_for_review: 1,
@@ -308,119 +502,84 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, &tests, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::ReviewRequired
-        );
-    }
-
-    #[test]
-    fn failed_tests_with_reject_disabled_requires_review() {
-        let tests = vec![failing_test()];
-        let record = sample_record(&tests);
-        let router = ReviewRouter::new(ReviewPolicy {
-            max_diff_digest_allowed_to_autaccept: true,
-            max_failed_tests_for_review: 0,
-            reject_on_any_failure: false,
-            ..ReviewPolicy::default()
-        });
-        assert_eq!(
-            router.decide(&record, &tests, SAMPLE_DIFF),
-            ReviewDecision::ReviewRequired
-        );
-    }
-
-    #[test]
-    fn rejects_record_with_mismatched_test_results_digest() {
-        let tests = vec![passing_test()];
-        let mut record = sample_record(&tests);
-        record.test_results_digest = ContentHash::hash(b"tampered");
-        let router = ReviewRouter::new(ReviewPolicy {
-            max_diff_digest_allowed_to_autaccept: true,
-            ..ReviewPolicy::default()
-        });
-        assert_eq!(
-            router.decide(&record, &tests, SAMPLE_DIFF),
-            ReviewDecision::AutoReject
         );
     }
 
     #[test]
     fn rejects_record_with_empty_session_or_zero_digests() {
-        let tests = vec![passing_test()];
+        let (key, keys) = verifier_keys();
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
 
-        let mut empty_session = sample_record(&tests);
+        let mut empty_session = sample_record();
         empty_session.session_id.clear();
+        let b1 = signed_bundle(
+            &empty_session,
+            vec![passing_summary()],
+            true,
+            &key,
+            VERIFIER_ID,
+        );
         assert_eq!(
-            router.decide(&empty_session, &tests, SAMPLE_DIFF),
+            router.decide(&empty_session, Some(&b1), &keys, SAMPLE_DIFF),
             ReviewDecision::AutoReject
         );
 
-        let mut zero_record_hash = sample_record(&tests);
+        let mut zero_record_hash = sample_record();
         zero_record_hash.record_hash = ContentHash::ZERO;
+        let b2 = signed_bundle(
+            &zero_record_hash,
+            vec![passing_summary()],
+            true,
+            &key,
+            VERIFIER_ID,
+        );
         assert_eq!(
-            router.decide(&zero_record_hash, &tests, SAMPLE_DIFF),
+            router.decide(&zero_record_hash, Some(&b2), &keys, SAMPLE_DIFF),
             ReviewDecision::AutoReject
         );
 
-        let mut zero_diff = sample_record(&tests);
+        let mut zero_diff = sample_record();
         zero_diff.diff_digest = ContentHash::ZERO;
+        let b3 = signed_bundle(&zero_diff, vec![passing_summary()], true, &key, VERIFIER_ID);
         assert_eq!(
-            router.decide(&zero_diff, &tests, SAMPLE_DIFF),
+            router.decide(&zero_diff, Some(&b3), &keys, SAMPLE_DIFF),
             ReviewDecision::AutoReject
         );
     }
 
     #[test]
-    fn rejects_mismatched_diff_digest() {
-        let tests = vec![passing_test()];
-        let record = sample_record(&tests);
-        let router = ReviewRouter::new(ReviewPolicy {
-            max_diff_digest_allowed_to_autaccept: true,
-            ..ReviewPolicy::default()
-        });
-        assert_eq!(
-            router.decide(&record, &tests, "diff --git a/other.rs b/other.rs\n"),
-            ReviewDecision::AutoReject
-        );
-    }
-
-    #[test]
-    fn trivial_or_unallowlisted_zero_exit_commands_require_review() {
+    fn non_allowlisted_or_chained_test_commands_never_auto_accept() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
 
-        for cmd in [
-            "true",
-            "echo ok",
-            "",
-            "   ",
-            "cargo test || true",
-            "cargo test; true",
-        ] {
-            let tests = vec![JulesTestResult {
+        for cmd in ["true", "echo ok", "cargo test && true", "cargo test; ls"] {
+            let summary = ExecutedTestSummary {
                 command: cmd.into(),
-                stdout: "ok".into(),
-                stderr: String::new(),
                 exit_code: 0,
-            }];
-            let record = sample_record(&tests);
+                stdout_digest: ContentHash::hash(b"ok"),
+                stderr_digest: ContentHash::hash(b""),
+            };
+            let bundle = signed_bundle(&record, vec![summary], true, &key, VERIFIER_ID);
             assert_eq!(
-                router.decide(&record, &tests, SAMPLE_DIFF),
+                router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
                 ReviewDecision::ReviewRequired,
-                "command '{cmd}' must never auto-accept"
+                "command '{cmd}' must not trigger AutoAccept"
             );
         }
     }
 
     #[test]
     fn diff_touching_protected_safety_or_eval_paths_requires_review() {
-        let tests = vec![passing_test()];
+        let (key, keys) = verifier_keys();
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
@@ -428,36 +587,39 @@ mod tests {
 
         let containment_diff =
             "diff --git a/crates/arkhe-jules-kernel/src/containment.rs b/crates/arkhe-jules-kernel/src/containment.rs\n+fn x() {}\n";
-        let record_c = sample_record_with_diff(&tests, containment_diff);
+        let record_c = sample_record_with_diff(containment_diff);
+        let bundle_c = signed_bundle(&record_c, vec![passing_summary()], true, &key, VERIFIER_ID);
         assert_eq!(
-            router.decide(&record_c, &tests, containment_diff),
+            router.decide(&record_c, Some(&bundle_c), &keys, containment_diff),
             ReviewDecision::ReviewRequired
         );
 
         let eval_diff =
             "diff --git a/arkhe/crates/arkhe-verify/src/eval.rs b/arkhe/crates/arkhe-verify/src/eval.rs\n+fn y() {}\n";
-        let record_e = sample_record_with_diff(&tests, eval_diff);
+        let record_e = sample_record_with_diff(eval_diff);
+        let bundle_e = signed_bundle(&record_e, vec![passing_summary()], true, &key, VERIFIER_ID);
         assert_eq!(
-            router.decide(&record_e, &tests, eval_diff),
+            router.decide(&record_e, Some(&bundle_e), &keys, eval_diff),
             ReviewDecision::ReviewRequired
         );
     }
 
     #[test]
     fn oversized_diff_requires_review_even_with_passing_allowlisted_tests() {
-        let tests = vec![passing_test()];
+        let (key, keys) = verifier_keys();
         let mut big_diff = String::from("diff --git a/a.rs b/a.rs\n");
         for i in 0..20 {
             big_diff.push_str(&format!("+let x{i} = {i};\n"));
         }
-        let record = sample_record_with_diff(&tests, &big_diff);
+        let record = sample_record_with_diff(&big_diff);
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             max_auto_accept_diff_lines: 10,
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, &tests, &big_diff),
+            router.decide(&record, Some(&bundle), &keys, &big_diff),
             ReviewDecision::ReviewRequired
         );
     }

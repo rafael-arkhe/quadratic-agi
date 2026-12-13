@@ -4,12 +4,13 @@ use arkhe_jules_core::{
     SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
     MAX_IPC_FRAME_BYTES,
 };
+use arkhe_jules_daemon::service::{CreatedSession, RemoteSessionStatus};
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, CreatedSession,
-    DaemonInitError, DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
-    RemoteSessionStatus, SafetyPlaneResponse, SessionExecutionError, SessionExecutor,
-    SocketCleanupGuard, CRASH_RECOVERY_QUARANTINE_REASON,
+    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, DaemonInitError,
+    DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
+    SafetyPlaneResponse, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
+    CRASH_RECOVERY_QUARANTINE_REASON,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
@@ -117,7 +118,6 @@ struct MockSessionExecutor {
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
 }
 
-#[allow(dead_code)]
 impl MockSessionExecutor {
     fn new(_verifier_key: SigningKey) -> Self {
         Self {
@@ -131,12 +131,14 @@ impl MockSessionExecutor {
         }
     }
 
+    #[allow(dead_code)]
     fn with_wait_barrier(mut self, started: Arc<Notify>, release: Arc<Notify>) -> Self {
         self.wait_started = Some(started);
         self.wait_release = Some(release);
         self
     }
 
+    #[allow(dead_code)]
     fn set_poll_status(&self, session_name: &str, status: RemoteSessionStatus) {
         self.poll_statuses
             .lock()
@@ -144,6 +146,7 @@ impl MockSessionExecutor {
             .insert(session_name.to_string(), status);
     }
 
+    #[allow(dead_code)]
     fn set_poll_delay(&self, delay: Duration) {
         *self.poll_delay.lock().unwrap() = delay;
     }
@@ -152,6 +155,7 @@ impl MockSessionExecutor {
         self.dispatch_count.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
     fn polls(&self) -> usize {
         self.poll_count.load(Ordering::SeqCst)
     }
@@ -210,7 +214,6 @@ impl SessionExecutor for MockSessionExecutor {
     }
 }
 
-#[allow(dead_code)]
 fn spawn_mock_safety_plane_server(
     socket_path: PathBuf,
     allow: bool,
@@ -767,15 +770,9 @@ impl SessionExecutor for BlockingSessionExecutor {
         _repo: &str,
         _branch: &str,
     ) -> Result<CreatedSession, SessionExecutionError> {
-        self.entered.notify_waiters();
-        if self.hang_forever {
-            std::future::pending::<()>().await;
-        } else {
-            self.release.notified().await;
-        }
         Ok(CreatedSession {
             session_name: "sessions/mock-blocking-1".into(),
-            session_url: Some("https://jules.example/sessions/mock-blocking-1".into()),
+            session_url: None,
         })
     }
 
@@ -783,9 +780,15 @@ impl SessionExecutor for BlockingSessionExecutor {
         &self,
         session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
+        self.entered.notify_waiters();
+        if self.hang_forever {
+            std::future::pending::<()>().await;
+        } else {
+            self.release.notified().await;
+        }
         let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
         let mut quote = SessionAttestationQuote {
-            session_name: session_name.to_string(),
+            session_name: session_name.into(),
             provider: "tee-confidential-vm".into(),
             quote_digest: ContentHash::hash(b"tee-quote-blocking"),
             diff_digest: ContentHash::hash(diff.as_bytes()),
@@ -797,7 +800,7 @@ impl SessionExecutor for BlockingSessionExecutor {
         quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
         let vm_attestation = quote.canonical_json().unwrap();
         Ok(ExecutedSession {
-            session_name: session_name.to_string(),
+            session_name: session_name.into(),
             plan: serde_json::json!({"plan": "apply fix"}),
             diff,
             diff_source: "mock".into(),

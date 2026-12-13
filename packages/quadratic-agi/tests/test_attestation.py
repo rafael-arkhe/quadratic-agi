@@ -8,6 +8,7 @@ from arkhe_attestation import (
 )
 from quadratic_agi.train.attestation import (
     VerifierAttestation,
+    attest_evaluation_summary,
     evaluate_verifier,
 )
 
@@ -127,3 +128,76 @@ def test_evaluate_verifier_rejects_empty_or_untrusted_keys():
     assert evaluate_verifier(signed).allowed is False
     assert evaluate_verifier(signed, trusted_keys=[]).allowed is False
     assert evaluate_verifier(signed, trusted_keys=[other_pk]).allowed is False
+
+
+def test_attest_evaluation_summary_strict_accepts_full_pass_with_key_provider():
+    from quadratic_agi.policy import StaticKeyProvider, VerificationPolicy
+    from quadratic_agi.train.attestation import attest_evaluation_summary
+
+    pk, sk = generate_mldsa65_keypair()
+    provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
+    signed, decision = attest_evaluation_summary(
+        {"episodes": 4, "solved_episodes": 4, "verified": True},
+        secret_key=sk,
+        public_key=pk,
+        key_provider=provider,
+        policy=VerificationPolicy.strict(),
+    )
+
+    assert signed.status == "verified"
+    assert signed.counterexamples_executed == 4
+    assert signed.counterexamples_survived == 0
+    assert decision == GateDecision(True, "ok")
+
+
+def test_attest_evaluation_summary_strict_rejects_partial_failures_and_records_survived():
+    from quadratic_agi.policy import StaticKeyProvider, VerificationPolicy
+    from quadratic_agi.train.attestation import attest_evaluation_summary
+
+    pk, sk = generate_mldsa65_keypair()
+    provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
+    signed, decision = attest_evaluation_summary(
+        {"episodes": 5, "solved_episodes": 3, "verified": True},
+        secret_key=sk,
+        public_key=pk,
+        key_provider=provider,
+        policy=VerificationPolicy.strict(),
+    )
+
+    assert signed.status == "failed"
+    assert signed.counterexamples_executed == 5
+    assert signed.counterexamples_survived == 2
+    assert decision.allowed is False
+
+
+def test_attest_evaluation_summary_strict_rejects_non_positive_episodes():
+    from quadratic_agi.policy import StaticKeyProvider
+    from quadratic_agi.train.attestation import attest_evaluation_summary
+
+    pk, sk = generate_mldsa65_keypair()
+    provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
+
+    for bad_episodes in (0, -2):
+        signed, decision = attest_evaluation_summary(
+            {"episodes": bad_episodes, "solved_episodes": 0, "verified": True},
+            secret_key=sk,
+            public_key=pk,
+            key_provider=provider,
+        )
+        assert signed.status == "failed"
+        assert decision.allowed is False
+
+
+def test_attest_evaluation_summary_eliminates_self_trust_without_trusted_keys():
+    from quadratic_agi.train.attestation import attest_evaluation_summary
+
+    pk, sk = generate_mldsa65_keypair()
+    signed, decision = attest_evaluation_summary(
+        {"episodes": 3, "solved_episodes": 3, "verified": True},
+        secret_key=sk,
+        public_key=pk,
+    )
+
+    assert signed.status == "verified"
+    assert decision.allowed is False
+
