@@ -114,6 +114,9 @@ jobs:
         with:
           workspaces: ${{ matrix.workspace }}
 
+      - name: Verify Cargo workspace metadata
+        run: cargo metadata --no-deps --format-version 1 > /dev/null
+
       - name: Check formatting
         run: cargo fmt --check
 
