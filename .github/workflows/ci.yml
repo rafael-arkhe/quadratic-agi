@@ -21,6 +21,24 @@ jobs:
       - name: Run pt-BR hygiene checker
         run: python3 tools/scripts/check_ptbr_hygiene.py
 
+  behavioral-redteam:
+    name: Behavioral Red-Team PR Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run deterministic behavioral red-team PR harness
+        run: python3 scripts/run_behavioral_redteam.py --repo quadratic-agi --output /tmp/quadratic-agi-behavioral-report.json
+      - name: Run behavioral red-team regression unit tests
+        run: python3 -m unittest tests/test_behavioral_redteam.py -v
+
   verify_golden_vectors:
     name: Verify Golden Vectors Reproducibility
     runs-on: ubuntu-latest

@@ -190,6 +190,7 @@ fn append_wal_line(path: &Path, line: &str) -> Result<(), std::io::Error> {
 /// Handle to a running mTLS [`TeeEvidentialService`] listener.
 pub struct MtlsServerHandle {
     local_addr: SocketAddr,
+    metrics_handle: Option<arkhe_observability::SyncMetricsServerHandle>,
     stop: Arc<AtomicBool>,
 }
 
@@ -202,6 +203,11 @@ impl MtlsServerHandle {
         self.local_addr.to_string()
     }
 
+    /// Address of the dedicated loopback/internal Prometheus HTTP `/metrics` listener.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_handle.as_ref().map(|h| h.local_addr())
+    }
+
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.local_addr);
@@ -211,15 +217,50 @@ impl MtlsServerHandle {
 impl Drop for MtlsServerHandle {
     fn drop(&mut self) {
         self.shutdown();
+        if let Some(metrics_handle) = self.metrics_handle.take() {
+            metrics_handle.shutdown();
+        }
     }
 }
 
-/// Starts a mutual-TLS + SPIFFE-authenticated listener for [`TeeEvidentialService`].
+fn rpc_method_label(req: &RpcRequest) -> &'static str {
+    match req {
+        RpcRequest::Append { .. } => "append",
+        RpcRequest::Len => "len",
+        RpcRequest::AllRecords => "all_records",
+        RpcRequest::LatestCheckpoint => "latest_checkpoint",
+        RpcRequest::ConsistencyProof { .. } => "consistency_proof",
+        RpcRequest::PublicKeyHex => "public_key_hex",
+    }
+}
+
+/// Starts a mutual-TLS + SPIFFE-authenticated listener for [`TeeEvidentialService`]
+/// along with a dedicated loopback Prometheus HTTP `/metrics` listener.
 pub fn spawn_mtls_service(
     service: Arc<TeeEvidentialService>,
     bind_addr: &str,
     mtls: MtlsServerConfig,
 ) -> Result<MtlsServerHandle, EvidentialError> {
+    let metrics_bind = std::env::var("ARKHE_EVIDENCE_METRICS_ADDR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:0".to_string());
+    spawn_mtls_service_with_metrics(service, bind_addr, &metrics_bind, mtls)
+}
+
+/// Starts a mutual-TLS + SPIFFE-authenticated listener for [`TeeEvidentialService`]
+/// with an explicit loopback/internal Prometheus HTTP `/metrics` bind address.
+pub fn spawn_mtls_service_with_metrics(
+    service: Arc<TeeEvidentialService>,
+    bind_addr: &str,
+    metrics_bind_addr: &str,
+    mtls: MtlsServerConfig,
+) -> Result<MtlsServerHandle, EvidentialError> {
+    let _ = arkhe_observability::prometheus_handle();
+    let metrics_handle =
+        arkhe_observability::spawn_sync_metrics_server(metrics_bind_addr, "arkhe-evidence-service")
+            .map_err(|e| EvidentialError::Io(format!("bind metrics {metrics_bind_addr}: {e}")))?;
+
     let mut client_roots = RootCertStore::empty();
     let mut ca_cursor = Cursor::new(&mtls.client_ca_bundle_pem);
     let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_cursor)
@@ -292,10 +333,22 @@ pub fn spawn_mtls_service(
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let req_start = std::time::Instant::now();
+                        metrics::counter!(
+                            "arkhe_evidence_tcp_connections_total",
+                            "service" => "arkhe-evidence-service",
+                            "outcome" => "accepted"
+                        )
+                        .increment(1);
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(io_timeout));
                         let _ = stream.set_write_timeout(Some(io_timeout));
                         let Ok(mut conn) = ServerConnection::new(Arc::clone(&server_cfg)) else {
+                            metrics::counter!(
+                                "arkhe_evidence_tls_handshake_errors_total",
+                                "service" => "arkhe-evidence-service"
+                            )
+                            .increment(1);
                             continue;
                         };
                         let mut handshake_ok = true;
@@ -306,6 +359,11 @@ pub fn spawn_mtls_service(
                             }
                         }
                         if !handshake_ok {
+                            metrics::counter!(
+                                "arkhe_evidence_tls_handshake_errors_total",
+                                "service" => "arkhe-evidence-service"
+                            )
+                            .increment(1);
                             continue;
                         }
                         let peer_authorized = conn
@@ -317,8 +375,20 @@ pub fn spawn_mtls_service(
                             })
                             .unwrap_or(false);
                         if !peer_authorized {
+                            metrics::counter!(
+                                "arkhe_evidence_tcp_connections_total",
+                                "service" => "arkhe-evidence-service",
+                                "outcome" => "unauthorized"
+                            )
+                            .increment(1);
                             continue;
                         }
+                        metrics::counter!(
+                            "arkhe_evidence_tcp_connections_total",
+                            "service" => "arkhe-evidence-service",
+                            "outcome" => "authorized"
+                        )
+                        .increment(1);
                         let mut tls_stream = StreamOwned::new(conn, stream);
                         let mut line = String::new();
                         {
@@ -327,32 +397,24 @@ pub fn spawn_mtls_service(
                                 continue;
                             }
                         }
-                        let start = std::time::Instant::now();
-                        let (method, resp) = match serde_json::from_str::<RpcRequest>(line.trim()) {
-                            Ok(req) => {
-                                let method: &'static str = match &req {
-                                    RpcRequest::Append { .. } => "append",
-                                    RpcRequest::Len => "len",
-                                    RpcRequest::AllRecords => "all_records",
-                                    RpcRequest::LatestCheckpoint => "latest_checkpoint",
-                                    RpcRequest::ConsistencyProof { .. } => "consistency_proof",
-                                    RpcRequest::PublicKeyHex => "public_key_hex",
-                                };
-                                let span = tracing::info_span!(
-                                    "rpc.server",
-                                    otel.kind = "server",
-                                    rpc.system = "mtls-json-rpc",
-                                    rpc.method = method,
-                                );
-                                let _entered = span.enter();
-                                (method, service.handle_request(req))
-                            }
-                            Err(e) => {
-                                ("invalid", RpcResponse::Err(format!("invalid request: {e}")))
-                            }
+                        let (method_label, resp) =
+                            match serde_json::from_str::<RpcRequest>(line.trim()) {
+                                Ok(req) => (rpc_method_label(&req), service.handle_request(req)),
+                                Err(e) => {
+                                    ("invalid", RpcResponse::Err(format!("invalid request: {e}")))
+                                }
+                            };
+                        let status_label = match &resp {
+                            RpcResponse::Err(_) => "error",
+                            _ => "ok",
                         };
-                        let ok = !matches!(resp, RpcResponse::Err(_));
-                        crate::telemetry::record_rpc(method, ok, start.elapsed().as_secs_f64());
+                        metrics::histogram!(
+                            "arkhe_evidence_request_duration_seconds",
+                            "service" => "arkhe-evidence-service",
+                            "method" => method_label,
+                            "status" => status_label
+                        )
+                        .record(req_start.elapsed().as_secs_f64());
                         if let Ok(mut out) = serde_json::to_string(&resp) {
                             out.push('\n');
                             let _ = tls_stream.write_all(out.as_bytes());
@@ -368,5 +430,94 @@ pub fn spawn_mtls_service(
         })
         .map_err(|e| EvidentialError::Io(format!("spawn service thread: {e}")))?;
 
-    Ok(MtlsServerHandle { local_addr, stop })
+    Ok(MtlsServerHandle {
+        local_addr,
+        metrics_handle: Some(metrics_handle),
+        stop,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enclave::SealedEnclaveSigner;
+    use crate::witness::{InMemoryWitness, WitnessQuorumAnchor};
+    use arkhe_evidence_client::{PinnedEnclaveTrust, SpiffeIdentity, TeePlatform};
+    use ed25519_dalek::SigningKey as Ed25519SigningKey;
+    use std::io::Read;
+    use tempfile::tempdir;
+
+    #[test]
+    fn loopback_metrics_listener_reports_tcp_connections_and_tls_errors() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("evidence.wal");
+        let root_sk = Ed25519SigningKey::from_bytes(&[7u8; 32]);
+        let measurement = "aa".repeat(32);
+        let signer = Arc::new(
+            SealedEnclaveSigner::provision(
+                TeePlatform::AwsNitroEnclave,
+                measurement.clone(),
+                &root_sk,
+            )
+            .unwrap(),
+        );
+        let witness = Arc::new(InMemoryWitness::new("w1", [1u8; 32]));
+        let trust = PinnedEnclaveTrust {
+            expected_platform: TeePlatform::AwsNitroEnclave,
+            expected_measurement_hex: measurement,
+            attestation_root_public_key_hex: hex::encode(root_sk.verifying_key().to_bytes()),
+            pinned_public_key_hex: signer.public_key_hex(),
+            trusted_witnesses: vec![],
+            witness_quorum_threshold: 1,
+        };
+        let quorum = Arc::new(WitnessQuorumAnchor::new(vec![witness], 1, trust).unwrap());
+        let svc = Arc::new(TeeEvidentialService::open(wal_path, signer, quorum).unwrap());
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = cert.cert.pem().into_bytes();
+        let key_pem = cert.key_pair.serialize_pem().into_bytes();
+
+        let mtls = MtlsServerConfig {
+            server_cert_pem: cert_pem.clone(),
+            server_key_pem: key_pem,
+            client_ca_bundle_pem: cert_pem,
+            allowed_client_spiffe_ids: vec![
+                SpiffeIdentity::parse("spiffe://arkhe.local/client").unwrap()
+            ],
+            io_timeout: Duration::from_millis(200),
+        };
+
+        let handle =
+            spawn_mtls_service_with_metrics(svc, "127.0.0.1:0", "127.0.0.1:0", mtls).unwrap();
+
+        // Trigger a TCP connection + TLS handshake error with non-TLS bytes.
+        let mut bad_client = TcpStream::connect(handle.local_addr()).unwrap();
+        let _ = bad_client.write_all(b"NOT_TLS_HANDSHAKE\r\n");
+        let _ = bad_client.shutdown(std::net::Shutdown::Write);
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Record a sample RPC latency observation to verify histogram bucket emission.
+        metrics::histogram!(
+            "arkhe_evidence_request_duration_seconds",
+            "service" => "arkhe-evidence-service",
+            "method" => "len",
+            "status" => "ok"
+        )
+        .record(0.012);
+
+        let metrics_addr = handle.metrics_addr().expect("metrics listener addr");
+        let mut metrics_stream = TcpStream::connect(metrics_addr).unwrap();
+        metrics_stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        metrics_stream.read_to_string(&mut body).unwrap();
+
+        assert!(body.starts_with("HTTP/1.1 200 OK"));
+        assert!(body.contains("arkhe_evidence_tcp_connections_total"));
+        assert!(body.contains("arkhe_evidence_tls_handshake_errors_total"));
+        assert!(body.contains("arkhe_evidence_request_duration_seconds_bucket"));
+        assert!(body.contains("http_requests_total"));
+        assert!(body.contains("http_request_duration_seconds_bucket"));
+    }
 }
