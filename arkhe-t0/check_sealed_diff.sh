@@ -162,9 +162,22 @@ for manifest_path in manifests:
         print(f"❌ Failed to parse manifest '{manifest_path}' in {base_commit}: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    sigs = data.get("signatures")
+    if (
+        not isinstance(sigs, dict)
+        or not isinstance(sigs.get("git_commit"), str)
+        or not sigs.get("git_commit").strip()
+        or not isinstance(sigs.get("sigstore_bundle"), str)
+        or not sigs.get("sigstore_bundle").strip()
+    ):
+        print(
+            f"ℹ️  Skipping unsealed manifest '{manifest_path}' in base {base_ref} "
+            "(missing signatures block)."
+        )
+        continue
+
     immutable_meta_paths.setdefault(manifest_path, []).append(manifest_path)
 
-    sigs = data.get("signatures") or {}
     for key in ("sigstore_bundle", "cosign_public_key", "git_allowed_signers"):
         val = sigs.get(key)
         if isinstance(val, str) and val.strip():
