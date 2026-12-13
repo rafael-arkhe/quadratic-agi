@@ -9,6 +9,8 @@ dependencies = [
  "arkhe-rfc0002-attestation",
  "hex",
  "pyo3",
+ "rand",
+ "serde",
  "serde_json",
 ]
 

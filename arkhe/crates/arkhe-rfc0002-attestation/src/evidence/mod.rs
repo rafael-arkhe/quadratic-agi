@@ -285,6 +285,14 @@ pub struct AttestationRecord {
     pub signer_public_key: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_public_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_signature: Option<Vec<u8>>,
 }
 
 impl AttestationRecord {
@@ -359,6 +367,30 @@ impl AttestationRecord {
                 CborValue::Bytes(sig.clone()),
             );
         }
+        if let Some(ref pk) = self.ed25519_public_key {
+            map.insert(
+                CborValue::Text("ed25519_public_key".into()),
+                CborValue::Bytes(pk.clone()),
+            );
+        }
+        if let Some(ref sig) = self.ed25519_signature {
+            map.insert(
+                CborValue::Text("ed25519_signature".into()),
+                CborValue::Bytes(sig.clone()),
+            );
+        }
+        if let Some(ref pk) = self.mldsa65_public_key {
+            map.insert(
+                CborValue::Text("mldsa65_public_key".into()),
+                CborValue::Bytes(pk.clone()),
+            );
+        }
+        if let Some(ref sig) = self.mldsa65_signature {
+            map.insert(
+                CborValue::Text("mldsa65_signature".into()),
+                CborValue::Bytes(sig.clone()),
+            );
+        }
         canonical::encode(&CborValue::Map(map))
             .expect("AttestationRecord contains only valid Text, Bytes, and Unsigned CBOR values")
     }
@@ -402,6 +434,10 @@ impl AttestationRecord {
             "signature_algorithm",
             "signer_public_key",
             "signature",
+            "ed25519_public_key",
+            "ed25519_signature",
+            "mldsa65_public_key",
+            "mldsa65_signature",
         ];
         for key in map.keys() {
             match key {
@@ -454,6 +490,10 @@ impl AttestationRecord {
             signature_algorithm: get_opt_text("signature_algorithm")?,
             signer_public_key: get_opt_bytes("signer_public_key")?,
             signature: get_opt_bytes("signature")?,
+            ed25519_public_key: get_opt_bytes("ed25519_public_key")?,
+            ed25519_signature: get_opt_bytes("ed25519_signature")?,
+            mldsa65_public_key: get_opt_bytes("mldsa65_public_key")?,
+            mldsa65_signature: get_opt_bytes("mldsa65_signature")?,
         };
 
         if let Some(ref rh) = rec.record_hash {
@@ -1003,6 +1043,10 @@ mod tests {
             signature_algorithm: None,
             signer_public_key: None,
             signature: None,
+            ed25519_public_key: None,
+            ed25519_signature: None,
+            mldsa65_public_key: None,
+            mldsa65_signature: None,
         };
 
         let cbor = rec.to_canonical_cbor();
@@ -1131,6 +1175,10 @@ mod tests {
             signature_algorithm: None,
             signer_public_key: None,
             signature: None,
+            ed25519_public_key: None,
+            ed25519_signature: None,
+            mldsa65_public_key: None,
+            mldsa65_signature: None,
         };
 
         // Content-addressed identity is identical whether `record_hash` / signature fields are populated or not.
@@ -1139,6 +1187,10 @@ mod tests {
         rec_with_hash.signature_algorithm = Some("ed25519".into());
         rec_with_hash.signer_public_key = Some(vec![7u8; 32]);
         rec_with_hash.signature = Some(vec![9u8; 64]);
+        rec_with_hash.ed25519_public_key = Some(vec![1u8; 32]);
+        rec_with_hash.ed25519_signature = Some(vec![2u8; 64]);
+        rec_with_hash.mldsa65_public_key = Some(vec![3u8; 1952]);
+        rec_with_hash.mldsa65_signature = Some(vec![4u8; 3309]);
 
         let ref_a = EvidenceRef::from_addressed(&rec).unwrap();
         let ref_b = EvidenceRef::from_addressed(&rec_with_hash).unwrap();
