@@ -1,13 +1,12 @@
 use anyhow::{Context, Result};
-use arkhe_jules_core::{ContentHash, DEFAULT_DAEMON_SOCKET_PATH};
+use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
-    bind_restricted_unix_listener, run_unix_server_with_shutdown, shutdown_signal, DaemonJournal,
-    DaemonService, HttpKmsSigner, JournalBackend, JulesSessionExecutor, PeerAuthPolicy,
-    DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
+    shutdown_signal, DaemonJournal, DaemonService, HttpKmsSigner, JournalBackend,
+    JulesSessionExecutor, PeerAuthPolicy, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
-use arkhe_jules_safety_sidecar::{UnixSafetyPlaneClient, DEFAULT_SIDECAR_TIMEOUT};
-use arkhe_jules_verifier::{SandboxVerificationRunner, SandboxVerifierConfig};
+use arkhe_jules_router::ReviewPolicy;
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::PathBuf;
@@ -48,21 +47,15 @@ struct DaemonCli {
     /// Token bearer opcional para autenticação junto ao KMS/HSM.
     #[arg(long)]
     kms_bearer_token: Option<String>,
+    /// Caminho do socket Unix do plano de segurança independente fora de processo.
+    #[arg(long)]
+    safety_plane_socket: Option<PathBuf>,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
-    /// Caminho do socket Unix do sidecar isolado de plano de segurança semântico.
-    #[arg(long)]
-    safety_sidecar_socket: Option<PathBuf>,
-    /// Tempo limite em milissegundos para chamadas ao sidecar de segurança.
-    #[arg(long)]
-    safety_sidecar_timeout_ms: Option<u64>,
-    /// Chave privada Ed25519 (32 bytes em hex) do verificador independente de sandbox (ou ARKHE_VERIFIER_SIGNING_KEY_HEX).
-    #[arg(long)]
-    verifier_signing_key_hex: Option<String>,
-    /// Identificador da chave do verificador no TrustRootManifest.
-    #[arg(long, default_value = "verifier-sandbox-v1")]
-    verifier_key_id: String,
+    /// Permite autoaceitação quando a política e todos os testes aprovarem.
+    #[arg(long, default_value_t = false)]
+    auto_accept: bool,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -119,15 +112,72 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let telemetry =
+        arkhe_jules_daemon::telemetry::init("arkhe-jules-daemon", "info,arkhe_jules_daemon=info")
+            .await
+            .map_err(anyhow::Error::msg)?;
 
     let cli = DaemonCli::parse();
     let socket = cli
         .socket
         .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
+    if cli.check_health {
+        match check_daemon_health(&socket).await {
+            Ok(DaemonResponse::Health(health)) if health.ready => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": true,
+                        "service": "arkhe-jules-daemon",
+                        "shutting_down": health.shutting_down,
+                        "journal_mode": health.journal_mode,
+                        "trust_root_digest": health.trust_root_digest.to_string(),
+                        "active_requests": health.active_requests,
+                        "pending_reconciliation_count": health.pending_reconciliation_count,
+                    })
+                );
+                return Ok(());
+            }
+            Ok(DaemonResponse::Health(health)) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "shutting_down": health.shutting_down,
+                        "journal_mode": health.journal_mode,
+                        "trust_root_digest": health.trust_root_digest.to_string(),
+                        "active_requests": health.active_requests,
+                        "pending_reconciliation_count": health.pending_reconciliation_count,
+                    })
+                );
+                std::process::exit(1);
+            }
+            Ok(other) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": format!("unexpected_response:{other:?}"),
+                    })
+                );
+                std::process::exit(1);
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "arkhe-jules-daemon",
+                        "error": err.to_string(),
+                    })
+                );
+                std::process::exit(1);
+            }
+        }
+    }
     let journal_backend = resolve_journal_backend(cli.journal_backend)?;
     let journal_path = cli
         .journal_path
@@ -146,6 +196,8 @@ async fn main() -> Result<()> {
     let kms_bearer_token = cli
         .kms_bearer_token
         .or_else(|| std::env::var("ARKHE_KMS_BEARER_TOKEN").ok());
+    let safety_plane_socket =
+        require_path_or_env(cli.safety_plane_socket, "ARKHE_SAFETY_PLANE_SOCKET")?;
 
     let pinned_root_key = parse_pinned_root_key(&root_pubkey_hex)?;
 
@@ -207,22 +259,30 @@ async fn main() -> Result<()> {
         kms_bearer_token,
     )?);
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
+    let safety_plane = Arc::new(UnixSocketSafetyPlane::new(
+        safety_plane_socket,
+        DEFAULT_SAFETY_PLANE_TIMEOUT,
+    ));
 
     let policy_digest = ContentHash::hash(b"v1");
-    let service = Arc::new(
-        DaemonService::try_new(
-            &manifest,
-            &pinned_root_key,
-            policy_digest,
-            journal,
-            kms_signer,
-            safety_plane,
-            diff_verifier,
-            executor,
-        )
-        .await
-        .context("inicialização fail-closed do arkhe-jules-daemon falhou")?,
-    );
+    let mut service = DaemonService::try_new(
+        &manifest,
+        &pinned_root_key,
+        policy_digest,
+        journal,
+        kms_signer,
+        executor,
+    )
+    .await
+    .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
+
+    if cli.auto_accept {
+        service = service.with_review_policy(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+    }
+    let service = Arc::new(service);
 
     let auth = if cli.allowed_peer_uids.is_empty() {
         Arc::new(PeerAuthPolicy::current_process_uid()?)
@@ -240,8 +300,11 @@ async fn main() -> Result<()> {
         "arkhe-jules-daemon pronto para receber conexões IPC autenticadas"
     );
 
-    run_unix_server_with_shutdown(listener, service, auth, shutdown_signal(), shutdown_timeout)
-        .await?;
+    let result =
+        run_unix_server_with_shutdown(listener, service, auth, shutdown_signal(), shutdown_timeout)
+            .await;
+    arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
+    result?;
     Ok(())
 }
 

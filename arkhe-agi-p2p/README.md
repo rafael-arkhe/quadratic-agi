@@ -1,4 +1,10 @@
-# Arkhe AGI-P2P: Pilha de Verificação em Profundidade
+# Arkhe AGI-P2P (Arquivado — Consolidado em `rafael-arkhe/arkhe-chain/p2p/`)
+
+> **Aviso de Consolidação Arquitetural:** Os crates Rust duplicados sob `arkhe-agi-p2p/crates/` e os workflows de CI P2P deste repositório foram arquivados e removidos. A fonte canônica única e verificada de todos os crates e serviços da camada P2P (L1–L4) agora reside em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) sob licença `Apache-2.0 OR MIT`.
+>
+> Este repositório (`rafael-arkhe/quadratic-agi`) preserva sua fronteira de licença `MIT` e permanece como fonte canônica para pesquisa, especificações de protocolo e `crates/arkhe-mmr`.
+
+## Arquitetura de Referência (Camadas L1–L4)
 
 O framework AGI-P2P integrado materializa uma **pilha de verificação em profundidade**, organizando os principais ecossistemas P2P (Petals, Hyperspace, OmniNode, A.N.N., OpenCLAW-P2P, SPICE, AFiR) e adicionando a camada de evidência local (L3) auditável offline: o **ArkheOS Mobile**.
 
@@ -21,16 +27,11 @@ O framework AGI-P2P integrado materializa uma **pilha de verificação em profun
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
-## Estrutura do Workspace
+## Onde Encontrar o Código Canônico
 
-- `crates/l1-distribution/`: `arkhe-omninode-client`, `arkhe-hyperspace-sdk`, `arkhe-petals-adapter`
-- `crates/l2-provenance/`: `arkhe-spice`, `arkhe-afir`, `arkhe-inference-router`
-- `crates/l3-evidence/`: `arkhe-mobile-wer`, `arkhe-mobile-mmr`, `arkhe-mobile-verify`
-- `crates/l4-governance/`: `arkhe-openclaw`, `arkhe-ann-spec`
-- `crates/common/`: `arkhe-core`, `arkhe-crypto`, `arkhe-test-utils`
-- `services/`: nós autônomos OmniNode e Hyperspace, relay Petals
-- `contracts/`: contratos Solidity para atestação e liquidação
-- `mobile/`: ArkheOS Mobile (Android app Kotlin + bridge Rust JNI)
-- `packages/`: `mcp-server`, `sdk-ts`, `omninode-client-js`
-- `docs/`: documentação arquitetural e ADRs
-- `tests/`: testes e2e e fixtures
+- **Crates P2P (`L1–L4` e comuns):** `rafael-arkhe/arkhe-chain/p2p/crates/`
+- **Serviços P2P (`hyperspace-node`, `omninode`, `governance-sidecar`, `l4-governance-gateway`):** `rafael-arkhe/arkhe-chain/p2p/services/`
+- **Testes de integração e E2E P2P:** `rafael-arkhe/arkhe-chain/p2p/arkhe-p2p-test/` e `rafael-arkhe/arkhe-chain/p2p/tests/`
+- **CI canônico:** job `rust-p2p` em `rafael-arkhe/arkhe-chain/.github/workflows/monorepo-ci.yml`
+- **Registro de propriedade:** `rafael-arkhe/arkhe-chain/architecture-registry.toml`
+

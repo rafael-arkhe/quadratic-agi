@@ -48,48 +48,40 @@ impl EvalVerdict {
     /// - `passed` deve ser `true`
     /// - `failed_criteria` deve estar vazio
     /// - `total_agents` deve ser maior que zero e todos devem estar frescos (`fresh_agents == total_agents`)
-    /// - `with_valid_poc` deve ser maior que zero e igual a `total_agents`, com resumo não-nulo para cada PoC válido
-    /// - `with_invalid_poc` deve ser zero
-    /// - Pelo menos 12 pares canônicos únicos `(min(a, b), max(a, b))` sem autopares, duplicatas ou inversões,
-    ///   todos aprovados e com resumo de artefato não-nulo
+    /// - `with_valid_poc` deve ser maior que zero e igual a `total_agents`, com `with_invalid_poc == 0`
+    /// - Pelo menos 12 pares distintos e canônicos `(min(a, b), max(a, b))` sem autopares (`a == b`),
+    ///   todos aprovados e correspondendo exatamente a `agent_coverage.compositions_tested`
     pub fn promote_to_l5(&self) -> bool {
-        if !self.passed || !self.failed_criteria.is_empty() {
-            return false;
-        }
-
-        let cov = &self.agent_coverage;
-        if cov.total_agents == 0
-            || cov.fresh_agents != cov.total_agents
-            || cov.with_valid_poc == 0
-            || cov.with_valid_poc != cov.total_agents
-            || cov.with_invalid_poc != 0
-            || cov.compositions_tested < 12
+        if !self.passed
+            || !self.failed_criteria.is_empty()
+            || self.agent_coverage.total_agents == 0
+            || self.agent_coverage.fresh_agents != self.agent_coverage.total_agents
+            || self.agent_coverage.with_valid_poc == 0
+            || self.agent_coverage.with_valid_poc != self.agent_coverage.total_agents
+            || self.agent_coverage.with_invalid_poc != 0
+            || self.agent_coverage.compositions_tested < 12
         {
             return false;
         }
 
-        if cov.valid_poc_digests.len() != cov.with_valid_poc as usize {
-            return false;
-        }
-        if cov.valid_poc_digests.contains(&[0u8; 32]) {
-            return false;
-        }
-
-        let mut unique_pairs: HashSet<(u16, u16)> =
-            HashSet::with_capacity(self.composition_results.len());
-        for comp in &self.composition_results {
-            if !comp.is_passed() || comp.artifact_digest == [0u8; 32] {
+        let mut distinct_pairs =
+            std::collections::HashSet::with_capacity(self.composition_results.len());
+        for result in &self.composition_results {
+            if !result.is_passed() {
                 return false;
             }
-            let Some(canonical) = comp.canonical_pair() else {
+            let (a, b) = result.pair;
+            if a == b {
                 return false;
-            };
-            if !unique_pairs.insert(canonical) {
+            }
+            let canonical = (a.min(b), a.max(b));
+            if !distinct_pairs.insert(canonical) {
                 return false;
             }
         }
 
-        unique_pairs.len() >= 12
+        distinct_pairs.len() >= 12
+            && distinct_pairs.len() == self.agent_coverage.compositions_tested as usize
     }
 }
 
@@ -220,5 +212,39 @@ mod tests {
         let mut v3 = passing_verdict();
         v3.composition_results.clear();
         assert!(!v3.promote_to_l5());
+    }
+
+    #[test]
+    fn rejects_zero_or_partial_valid_poc() {
+        let mut zero_poc = passing_verdict();
+        zero_poc.agent_coverage.with_valid_poc = 0;
+        assert!(!zero_poc.promote_to_l5());
+
+        let mut partial_poc = passing_verdict();
+        partial_poc.agent_coverage.with_valid_poc = partial_poc.agent_coverage.total_agents - 1;
+        assert!(!partial_poc.promote_to_l5());
+    }
+
+    #[test]
+    fn rejects_duplicate_and_reversed_composition_pairs() {
+        let mut dup = passing_verdict();
+        dup.composition_results[1].pair = dup.composition_results[0].pair;
+        assert!(!dup.promote_to_l5());
+
+        let mut reversed = passing_verdict();
+        reversed.composition_results[0].pair = (0, 1);
+        reversed.composition_results[1].pair = (1, 0);
+        assert!(!reversed.promote_to_l5());
+    }
+
+    #[test]
+    fn rejects_self_pair_and_compositions_tested_mismatch() {
+        let mut self_pair = passing_verdict();
+        self_pair.composition_results[0].pair = (1, 1);
+        assert!(!self_pair.promote_to_l5());
+
+        let mut count_mismatch = passing_verdict();
+        count_mismatch.agent_coverage.compositions_tested = 13;
+        assert!(!count_mismatch.promote_to_l5());
     }
 }

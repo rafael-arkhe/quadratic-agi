@@ -3,7 +3,10 @@ pub mod error;
 pub mod session;
 
 use activity::{Activity, Artifact, TestResult};
-use arkhe_jules_core::{canonical_session_parameters_digest, SessionAttestationQuote};
+use arkhe_jules_core::{
+    canonical_framed_session_parameters_digest, canonical_session_parameters_digest,
+    is_framed_prompt, prompt_envelope_hash,
+};
 use arkhe_jules_kernel::DispatchPermit;
 use error::JulesError;
 use reqwest::Client;
@@ -89,7 +92,12 @@ impl JulesClient {
         repo: &str,
         branch: &str,
     ) -> Result<Session, JulesError> {
-        let actual_digest = canonical_session_parameters_digest(repo, branch, prompt);
+        let actual_digest = if is_framed_prompt(prompt) {
+            let envelope_hash = prompt_envelope_hash(prompt);
+            canonical_framed_session_parameters_digest(repo, branch, prompt, &envelope_hash)
+        } else {
+            canonical_session_parameters_digest(repo, branch, prompt)
+        };
         if actual_digest != permit.parameters_digest() {
             return Err(JulesError::PermitParametersMismatch {
                 expected: permit.parameters_digest(),
@@ -206,63 +214,41 @@ impl JulesClient {
         out
     }
 
-    /// Extracts plan artifacts emitted by the remote session. Fails closed with
-    /// `JulesError::MissingPlan` if no `planGenerated` artifact is present.
-    pub fn extract_plan(activities: &[Activity]) -> Result<serde_json::Value, JulesError> {
-        let mut plans = Vec::new();
-        for a in activities {
-            if let Some(arts) = &a.artifacts {
-                for art in arts {
-                    if let Artifact::PlanGenerated { plan_generated } = art {
-                        if !plan_generated.is_null() {
-                            plans.push(plan_generated.clone());
-                        }
+    /// Extracts the latest `PlanGenerated` payload from session activities, if present.
+    pub fn extract_plan(activities: &[Activity]) -> Option<serde_json::Value> {
+        let mut latest_plan = None;
+        for activity in activities {
+            if let Some(artifacts) = &activity.artifacts {
+                for artifact in artifacts {
+                    if let Artifact::PlanGenerated { plan_generated } = artifact {
+                        latest_plan = Some(plan_generated.clone());
                     }
                 }
             }
         }
-        match plans.len() {
-            0 => Err(JulesError::MissingPlan),
-            1 => Ok(plans.into_iter().next().unwrap()),
-            _ => Ok(serde_json::Value::Array(plans)),
-        }
+        latest_plan
     }
 
-    /// Extracts a verifiable `SessionAttestationQuote` from the completed session or
-    /// its activity artifacts. Fails closed if missing or malformed.
-    pub fn extract_session_attestation(
-        session: &Session,
-        activities: &[Activity],
-    ) -> Result<SessionAttestationQuote, JulesError> {
-        let raw = if let Some(att) = &session.attestation {
-            att.clone()
-        } else {
-            let mut found = None;
-            for a in activities {
-                if let Some(arts) = &a.artifacts {
-                    for art in arts {
-                        if let Artifact::Attestation { attestation } = art {
-                            found = Some(attestation.clone());
-                            break;
-                        }
-                    }
-                }
-                if found.is_some() {
-                    break;
+    /// Extracts a non-empty remote VM attestation payload from session metadata, if present.
+    pub fn extract_vm_attestation(session: &Session) -> Option<String> {
+        if let Some(raw) = session.vm_attestation.as_deref() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        match &session.attestation {
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
                 }
             }
-            found.ok_or(JulesError::MissingAttestation)?
-        };
-
-        let quote: SessionAttestationQuote = serde_json::from_value(raw)
-            .map_err(|e| JulesError::InvalidAttestation(e.to_string()))?;
-        if quote.session_name != session.name {
-            return Err(JulesError::InvalidAttestation(format!(
-                "attestation session_name '{}' does not match session '{}'",
-                quote.session_name, session.name
-            )));
+            Some(val) if !val.is_null() => serde_json::to_string(val).ok(),
+            _ => None,
         }
-        Ok(quote)
     }
 }
 
@@ -541,5 +527,151 @@ mod tests {
                 "status {status_line} dispatch ambiguity mismatch"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn create_session_verifies_framed_prompt_envelope_digest() {
+        use arkhe_jules_core::{canonical_framed_session_parameters, wrap_untrusted_prompt};
+
+        let envelope = wrap_untrusted_prompt("implement safe parser");
+        let policy_digest = ContentHash::hash(b"client-framed-policy");
+        let params = canonical_framed_session_parameters(
+            "owner/repo",
+            "main",
+            &envelope.framed_prompt,
+            &envelope.envelope_hash,
+        );
+        let intent = WorkIntent {
+            requested_by: Did("did:arkhe:test".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(b"owner/repo"),
+            parameters: params,
+            context: vec![],
+            request_identity: RequestIdentity(ContentHash::hash(b"framed-req")),
+            created_at: Timestamp::from_secs(1_700_000_000),
+        };
+        let op_id = intent.operation_id();
+        let approval_hash = ContentHash::hash(b"client-framed-approval");
+
+        let journal = Arc::new(InMemoryJournal::new());
+        journal
+            .admit_operation(op_id, intent.parameters_digest())
+            .unwrap();
+
+        let approver = SigningKey::from_bytes(&[12u8; 32]);
+        let mut keys = TrustedKeyRegistry::new();
+        keys.register("op", SignerRole::Approver, approver.verifying_key());
+
+        let store = Arc::new(InMemoryEvidenceStore::new());
+        let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
+        store.insert(
+            approval_hash,
+            Evidence::Approval {
+                record_hash: approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: "op".into(),
+                    signature: sig.to_bytes().to_vec(),
+                }],
+            },
+        );
+
+        let gate = ContainmentGate {
+            policy_digest,
+            policy: Box::new(SingleApprovalPolicy {
+                digest: policy_digest,
+                approval_hash,
+            }),
+            evidence: store,
+            journal,
+            keys,
+        };
+        let permit = match gate.authorize_dispatch(&intent) {
+            GateDecision::Permit(p) => p,
+            other => panic!("expected Permit, got {other:?}"),
+        };
+
+        // Raw unframed prompt MUST be rejected against a framed permit.
+        let client_unused = JulesClient::with_base_url("test-key".into(), "http://127.0.0.1:1");
+        let raw_err = client_unused
+            .create_session(&permit, "implement safe parser", "owner/repo", "main")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            raw_err,
+            JulesError::PermitParametersMismatch { .. }
+        ));
+
+        // Exact framed payload MUST be accepted and sent verbatim.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"name":"sessions/99","state":"IN_PROGRESS"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            req_text
+        });
+
+        let client = JulesClient::with_base_url("test-key".into(), format!("http://{addr}"));
+        let session = client
+            .create_session(&permit, &envelope.framed_prompt, "owner/repo", "main")
+            .await
+            .unwrap();
+        assert_eq!(session.name, "sessions/99");
+        let captured = server.await.unwrap();
+        assert!(captured.contains("ARKHE_SYSTEM_POLICY_BOUNDARY"));
+        assert!(captured.contains("implement safe parser"));
+    }
+
+    #[test]
+    fn extract_plan_and_vm_attestation_from_remote_metadata() {
+        let activities = vec![
+            Activity {
+                name: "sessions/1/activities/1".into(),
+                artifacts: Some(vec![Artifact::PlanGenerated {
+                    plan_generated: serde_json::json!({"steps": ["edit", "test"]}),
+                }]),
+            },
+            Activity {
+                name: "sessions/1/activities/2".into(),
+                artifacts: Some(vec![Artifact::PlanGenerated {
+                    plan_generated: serde_json::json!({"steps": ["edit", "test", "verify"]}),
+                }]),
+            },
+        ];
+        assert_eq!(
+            JulesClient::extract_plan(&activities),
+            Some(serde_json::json!({"steps": ["edit", "test", "verify"]}))
+        );
+        assert_eq!(JulesClient::extract_plan(&[]), None);
+
+        let attested_session: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/1",
+            "state": "COMPLETED",
+            "vmAttestation": "tee-quote-v1:abc123"
+        }))
+        .unwrap();
+        assert_eq!(
+            JulesClient::extract_vm_attestation(&attested_session).as_deref(),
+            Some("tee-quote-v1:abc123")
+        );
+
+        let unattested_session: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/2",
+            "state": "COMPLETED"
+        }))
+        .unwrap();
+        assert_eq!(
+            JulesClient::extract_vm_attestation(&unattested_session),
+            None
+        );
     }
 }

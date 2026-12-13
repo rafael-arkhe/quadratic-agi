@@ -1,16 +1,17 @@
 use arkhe_jules_core::{
-    canonical_session_parameters, frame_user_prompt, ApprovalSubmission, ContentHash,
-    DaemonRequest, DaemonResponse, Did, ExecutedTestSummary, RequestIdentity, RunSessionRequest,
-    SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
-    MAX_IPC_FRAME_BYTES,
+    canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
+    DaemonRequest, DaemonResponse, Did, RequestIdentity, RunSessionRequest, Timestamp, WorkIntent,
+    WorkIntentType, MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    write_frame, DaemonJournal, DaemonService, ExecutedSession, PeerAuthPolicy,
-    SessionExecutionError, SessionExecutor,
+    serve_safety_plane_connection, write_frame, DaemonJournal, DaemonService, ExecutedSession,
+    PeerAuthPolicy, SafetyPlaneResponse, SessionExecutionError, SessionExecutor,
+    UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_kernel::{
-    approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, DispatchPermit, IndependentSafetyPlane, SignerRole,
+    TrustRootKeyEntry, TrustRootManifest,
 };
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{default_model_weights_hash, SafetyPlaneSidecar};
@@ -20,6 +21,7 @@ use arkhe_jules_worker::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,7 +135,7 @@ impl SessionExecutor for DelayedExecutor {
                 stderr: String::new(),
                 exit_code: 0,
             }],
-            vm_attestation,
+            vm_attestation: Some("mock".into()),
             completed_at: Timestamp::from_secs(1_700_000_050),
         })
     }
@@ -148,6 +150,23 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     );
     let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
     let socket_path = std::env::temp_dir().join(format!("{unique}.sock"));
+    let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
+
+    let _ = std::fs::remove_file(&safety_plane_socket_path);
+    let sp_listener = StdUnixListener::bind(&safety_plane_socket_path).unwrap();
+    std::thread::spawn(move || {
+        for stream in sp_listener.incoming().flatten() {
+            let _ = serve_safety_plane_connection(stream, |_req| SafetyPlaneResponse {
+                allowed: true,
+                rejection_code: None,
+                reason: None,
+            });
+        }
+    });
+    let safety_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+        &safety_plane_socket_path,
+        DEFAULT_SAFETY_PLANE_TIMEOUT,
+    ));
 
     let root_key = SigningKey::from_bytes(&[11u8; 32]);
     let approver_key = SigningKey::from_bytes(&[22u8; 32]);
@@ -215,6 +234,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
             safety_plane,
             diff_verifier,
             executor,
+            Some(safety_plane),
         )
         .await
         .unwrap(),
@@ -230,8 +250,13 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let repo = "rafael-arkhe/quadratic-agi";
     let branch = "main";
     let prompt = "sigterm drain test";
-    let framed = frame_user_prompt(repo, branch, prompt);
-    let parameters = canonical_session_parameters(repo, branch, &framed);
+    let envelope = wrap_untrusted_prompt(prompt);
+    let parameters = canonical_framed_session_parameters(
+        repo,
+        branch,
+        &envelope.framed_prompt,
+        &envelope.envelope_hash,
+    );
     let intent = WorkIntent {
         requested_by: Did("did:arkhe:user".into()),
         intent_type: WorkIntentType::RunJulesSession,
@@ -305,4 +330,5 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let _ = std::fs::remove_file(&journal_path);
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
+    let _ = std::fs::remove_file(&safety_plane_socket_path);
 }
