@@ -79,7 +79,7 @@ def build_index() -> dict:
         "fips204_contexts": [
             {
                 "id": "default",
-                "source": "arkhe-crypto-pqc/src/signature.rs:L19",
+                "source": "arkhe-crypto-pqc/src/signature.rs:L20",
                 "ascii": "",
                 "fips204_context_hex": "",
             },
@@ -96,16 +96,52 @@ def build_index() -> dict:
                 "fips204_context_hex": "61726b68652d65766964656e7469616c2d7632",
             },
             {
+                "id": "evidential-v3",
+                "source": "arkhe-evidence-client/src/types.rs:L26",
+                "ascii": "arkhe-evidential-v3",
+                "fips204_context_hex": "61726b68652d65766964656e7469616c2d7633",
+            },
+            {
                 "id": "afir-v2",
-                "source": "scripts/generate_vectors.py:L386",
+                "source": "arkhe-verify-primitives/src/signature.rs:L50",
                 "ascii": "arkhe-afir-v2",
                 "fips204_context_hex": "61726b68652d616669722d7632",
             },
             {
                 "id": "rfc0002-v1",
-                "source": "scripts/generate_vectors.py:L623",
+                "source": "arkhe-verify-primitives/src/signature.rs:L53",
                 "ascii": "arkhe-rfc0002-v1",
                 "fips204_context_hex": "61726b68652d726663303030322d7631",
+            },
+            {
+                "id": "c2pa-claim-v1",
+                "source": "arkhe-verify-primitives/src/signature.rs:L56",
+                "ascii": "arkhe-c2pa-claim-v1",
+                "fips204_context_hex": "61726b68652d633270612d636c61696d2d7631",
+            },
+            {
+                "id": "rbb-evidence-v3",
+                "source": "arkhe-verify-primitives/src/signature.rs:L59",
+                "ascii": "ARKHE_RBB_EVIDENCE_V3",
+                "fips204_context_hex": "41524b48455f5242425f45564944454e43455f5633",
+            },
+            {
+                "id": "rbb-attest-v1",
+                "source": "arkhe-verify-primitives/src/signature.rs:L62",
+                "ascii": "ARKHE_RBB_ATTEST_V1",
+                "fips204_context_hex": "41524b48455f5242425f4154544553545f5631",
+            },
+            {
+                "id": "chain-mldsa65-v1",
+                "source": "arkhe-verify-primitives/src/signature.rs:L65",
+                "ascii": "AKG:CHAIN:MLDSA65:v1",
+                "fips204_context_hex": "414b473a434841494e3a4d4c44534136353a7631",
+            },
+            {
+                "id": "receipt-envelope-v1",
+                "source": "arkhe-verify-primitives/src/signature.rs:L68",
+                "ascii": "arkhe-receipt-envelope-v1",
+                "fips204_context_hex": "61726b68652d726563656970742d656e76656c6f70652d7631",
             },
         ],
         "manifests": manifests,

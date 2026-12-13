@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   verify_t0:
-    name: Verify Arkhe T0 Manifest and Signatures
+    name: Verify Arkhe T0/T1/T2 Manifests and Signatures
     runs-on: ubuntu-latest
 
     steps:
