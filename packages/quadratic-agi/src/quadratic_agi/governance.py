@@ -225,7 +225,7 @@ def verify_rsi_evidence(
     """
     if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
         raise GovernanceError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
+            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `p2p/crates/l4-governance/arkhe-ann-py` em `rafael-arkhe/arkhe-chain`."
         )
     bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
     try:
