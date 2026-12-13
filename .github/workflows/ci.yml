@@ -60,8 +60,8 @@ jobs:
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
-      - name: Check golden vectors for drift
-        run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+      - name: Check unified domain vectors and index for drift
+        run: uv run --offline --no-sync python scripts/sync_vectors.py --check
 
       - name: Check pt-BR locale guard
         run: python3 scripts/check_pt_br_locale.py
@@ -125,9 +125,11 @@ jobs:
       - name: Build workspace
         run: cargo build --locked --workspace
 
-      - name: Run golden vector verification suite
+      - name: Run unified vector verification suite
         if: ${{ matrix.run_golden_vectors }}
-        run: cargo test -p integration-tests --test golden_vectors
+        run: |
+          cargo test --locked -p arkhe-crypto --test federated_vectors
+          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
 
       - name: Run tests
         run: cargo test --locked --workspace

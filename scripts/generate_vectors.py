@@ -1,5 +1,9 @@
 """Gerador determinístico de referência para os golden vectors do Arkhe (golden-vectors-v2).
 
+AVISO DE DESCONTINUAÇÃO: `tests/golden_vectors.json` e este ponto de entrada estão em
+período de transição para consumidores legados. Utilize o ponto de entrada unificado
+`python3 scripts/sync_vectors.py --write|--check` e o índice v2 em `tests/vectors/index.json`.
+
 Cobre BLAKE3, GGUF (AKG-CBOR-v1), WormGraph MMR (AKG-MMR-v2), C2PA, recibos AFiR
 (perfis 0x01 e 0x03 com ML-DSA-65 / FIPS 204), decisões de colateral TEE e casos de
 conformidade RFC-0002 (Appendix B.1).
