@@ -6,15 +6,19 @@ edition.workspace = true
 [dev-dependencies]
 arkhe-agents = { path = "../arkhe-agents" }
 arkhe-core = { path = "../arkhe-core" }
+arkhe-evidence-client = { path = "../arkhe-evidence-client", features = ["local-dev-simulator"] }
+arkhe-evidence-service = { path = "../arkhe-evidence-service" }
 arkhe-verify = { path = "../arkhe-verify" }
 arkhe-crypto = { path = "../arkhe-crypto" }
 arkhe-governance = { path = "../arkhe-governance" }
 arkhe-mmr = { path = "../../../crates/arkhe-mmr", features = ["wasm"] }
-arkhe-wormgraph = { path = "../arkhe-wormgraph", features = ["ephemeral-dev"] }
+arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 rand.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
+rcgen = "0.13"
 sha2.workspace = true
+tempfile = "3"
 
 [dependencies]
 hex.workspace = true

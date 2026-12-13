@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 arkhe-l10n = { path = "../arkhe-l10n" }
-arkhe-wormgraph = { path = "../arkhe-wormgraph" }
+arkhe-evidence-client = { path = "../arkhe-evidence-client" }
 blake3 = "1.8.7"
 ed25519-dalek.workspace = true
 fips204.workspace = true
@@ -17,4 +17,4 @@ serde_json = "1.0.154"
 sha2.workspace = true
 
 [dev-dependencies]
-arkhe-wormgraph = { path = "../arkhe-wormgraph", features = ["ephemeral-dev"] }
+arkhe-evidence-client = { path = "../arkhe-evidence-client", features = ["local-dev-simulator"] }
