@@ -16,5 +16,7 @@ extension-module = ["pyo3/extension-module"]
 [dependencies]
 arkhe-ann-spec.workspace = true
 arkhe-core.workspace = true
+arkhe-openclaw.workspace = true
+hex.workspace = true
 pyo3 = { version = "0.23", features = ["abi3-py310"] }
 serde_json.workspace = true

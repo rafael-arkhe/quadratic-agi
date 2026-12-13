@@ -199,25 +199,73 @@ class GateVerificationResult:
     ledger_entry_hash: str
 
 
-def verify_rsi_evidence(
-    bundle: Mapping[str, Any] | str,
+def verify_governance_registry(
+    snapshot: Any,
     *,
-    bounds: Any = None,
-) -> Dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+    previous_registry: Any = None,
+) -> Any:
+    """Verifica um snapshot assinado de `GovernanceRegistry` via `arkhe_ann_py`.
 
-    Falha de forma fechada caso `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
+    Valida o quórum humano Ed25519 sobre o hash CBOR canônico e, quando
+    `previous_registry` é fornecido, exige progressão estritamente monotônica de época.
     """
     if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
         raise GovernanceError(
             "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
         )
-    bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+    if isinstance(snapshot, arkhe_ann_py.GovernanceRegistry):
+        if previous_registry is None:
+            return snapshot
+        snapshot_json = snapshot.to_json()
+    elif isinstance(snapshot, str):
+        snapshot_json = snapshot
+    elif isinstance(snapshot, Mapping):
+        snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+    else:
+        raise GovernanceLeaseError(
+            "Snapshot de `GovernanceRegistry` inválido: esperado GovernanceRegistry, JSON ou Mapping."
+        )
+
+    try:
+        return arkhe_ann_py.verify_governance_registry_json(snapshot_json, previous_registry)
+    except Exception as exc:
+        raise GovernanceLeaseError(
+            f"Verificação do registro de governança falhou em arkhe_ann_py: {exc}"
+        ) from exc
+
+
+def verify_rsi_evidence(
+    bundle: Mapping[str, Any] | str,
+    *,
+    registry: Any,
+    bounds: Any = None,
+) -> Dict[str, Any]:
+    """Verifica um pacote RSI via `arkhe_ann_py` ancorado a um `GovernanceRegistry` assinado.
+
+    Falha de forma fechada caso `arkhe_ann_py` não esteja disponível, o registro
+    esteja ausente/inválido ou a chave BIP-340 de telemetria não esteja ativa no registro.
+    """
+    if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
+        raise GovernanceError(
+            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
+        )
+    if registry is None:
+        raise GovernanceLeaseError(
+            "Snapshot assinado de `GovernanceRegistry` é obrigatório para verificação RSI."
+        )
+    verified_registry = verify_governance_registry(registry)
+    bundle_json = (
+        bundle
+        if isinstance(bundle, str)
+        else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+    )
     try:
         if bounds is not None:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(
+                bundle_json, verified_registry, bounds
+            )
         else:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json, verified_registry)
     except Exception as exc:
         raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
 
@@ -225,6 +273,8 @@ def verify_rsi_evidence(
         "accumulator_hash": str(state.accumulator_hash_hex),
         "winding_index": int(state.winding_index),
         "invariant_roots_count": len(state.invariant_roots),
+        "registry_epoch": int(verified_registry.epoch),
+        "registry_hash": str(verified_registry.registry_hash_hex),
     }
 
 
@@ -258,9 +308,27 @@ def _deterministic_fallback_decision(
 class CognitionBridgeClient:
     """Cliente IPC isolado para `arkhe_runtime.bridge_worker` (JSON stdin/stdout) + `arkhe_ann_py`."""
 
-    def __init__(self, config: Optional[CognitionBridgeConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[CognitionBridgeConfig] = None,
+        *,
+        registry: Any = None,
+    ) -> None:
         self.config = config or CognitionBridgeConfig.from_env()
         self._seq = 0
+        self._active_registry: Any = None
+        if registry is not None:
+            self.activate_registry(registry)
+
+    @property
+    def active_registry(self) -> Any:
+        return self._active_registry
+
+    def activate_registry(self, snapshot: Any) -> Any:
+        """Verifica e ativa um snapshot de `GovernanceRegistry` com época monotônica."""
+        verified = verify_governance_registry(snapshot, previous_registry=self._active_registry)
+        self._active_registry = verified
+        return verified
 
     def query_cognition(
         self,
@@ -340,12 +408,13 @@ class CognitionBridgeClient:
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
         evidence_bundle: Mapping[str, Any],
+        registry: Any = None,
         rollback_manager: Optional[RollbackManager] = None,
         checkpoint_id: Optional[str] = None,
         telemetry: Optional[Mapping[str, float]] = None,
         external_goal: Optional[str] = None,
     ) -> GateVerificationResult:
-        """Executa o portão fail-closed: perfil + restrições + `arkhe_ann_py` + `bridge_worker`."""
+        """Executa o portão fail-closed: perfil + restrições + `GovernanceRegistry` + `arkhe_ann_py` + `bridge_worker`."""
         def _fail(reason: str) -> None:
             if rollback_manager is not None and checkpoint_id and checkpoint_id in rollback_manager.checkpoints:
                 rollback_manager.rollback(checkpoint_id)
@@ -364,8 +433,9 @@ class CognitionBridgeClient:
             if outcome != VerificationOutcome.PASS:
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome.value}")
 
+        active_registry = registry if registry is not None else self._active_registry
         try:
-            verified = verify_rsi_evidence(evidence_bundle)
+            verified = verify_rsi_evidence(evidence_bundle, registry=active_registry)
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover

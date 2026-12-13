@@ -2,10 +2,12 @@ use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_bounds as rust_verify_rsi_evidence_bundle_with_bounds,
     verify_rsi_evidence_bundle_with_policy as rust_verify_rsi_evidence_bundle_with_policy,
     AnnSpecError, ConvergenceBounds as RustConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
-    StepMetrics as RustStepMetrics, WindingAccumulatorState as RustWindingAccumulatorState,
-    DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
+    RsiTrustAnchor, StepMetrics as RustStepMetrics,
+    WindingAccumulatorState as RustWindingAccumulatorState, DEFAULT_MAX_GRAD_NORM_FP,
+    FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
+use arkhe_openclaw::{GovernanceRegistry as RustGovernanceRegistry, RegistryError};
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -101,10 +103,85 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
     }
 }
 
+fn registry_error_to_py(err: RegistryError) -> PyErr {
+    AnnVerificationError::new_err(format!("[GovernanceRegistry] {err}"))
+}
+
 fn parse_digest_hex(field: &str, hex_str: &str) -> PyResult<Digest32> {
-    Digest32::from_hex(hex_str).map_err(|_| {
+    let bytes = hex::decode(hex_str).map_err(|_| {
         AnnVerificationError::new_err(format!("[InvalidDigest] invalid_digest:{field}"))
-    })
+    })?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        AnnVerificationError::new_err(format!("[InvalidDigest] invalid_digest:{field}"))
+    })?;
+    Ok(Digest32(arr))
+}
+
+/// Verified, human-quorum-signed L4 `GovernanceRegistry` trust root exposed to Python.
+#[pyclass(name = "GovernanceRegistry")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PyGovernanceRegistry {
+    inner: RustGovernanceRegistry,
+}
+
+#[pymethods]
+impl PyGovernanceRegistry {
+    /// Parses and cryptographically verifies a genesis `GovernanceRegistry` JSON snapshot.
+    #[staticmethod]
+    fn from_verified_json(snapshot_json: &str) -> PyResult<Self> {
+        let inner: RustGovernanceRegistry = serde_json::from_str(snapshot_json)
+            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+        inner.verify_genesis().map_err(registry_error_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Verifies a strictly monotonic successor epoch snapshot co-signed by `self`'s human quorum.
+    fn verify_successor_json(&self, next_snapshot_json: &str) -> PyResult<Self> {
+        let next: RustGovernanceRegistry = serde_json::from_str(next_snapshot_json)
+            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+        next.verify_successor(&self.inner)
+            .map_err(registry_error_to_py)?;
+        Ok(Self { inner: next })
+    }
+
+    #[getter]
+    fn chain_id(&self) -> &str {
+        &self.inner.chain_id
+    }
+
+    #[getter]
+    fn epoch(&self) -> u64 {
+        self.inner.epoch
+    }
+
+    #[getter]
+    fn registry_hash_hex(&self) -> String {
+        self.inner.registry_hash.to_hex()
+    }
+
+    #[getter]
+    fn human_quorum_threshold(&self) -> u32 {
+        self.inner.human_quorum_threshold
+    }
+
+    #[getter]
+    fn trusted_rsi_pubkeys(&self) -> Vec<String> {
+        self.inner.trusted_rsi_pubkeys.iter().cloned().collect()
+    }
+
+    #[getter]
+    fn admitted_agent_ids(&self) -> Vec<String> {
+        self.inner.admitted_agents.keys().cloned().collect()
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner)
+            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
 }
 
 #[pyclass(name = "ConvergenceBounds")]
@@ -280,7 +357,7 @@ impl PyWindingAccumulatorState {
 
     #[getter]
     fn accumulator_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.accumulator_hash().as_bytes())
+        PyBytes::new(py, &self.inner.accumulator_hash().0)
     }
 
     #[getter]
@@ -303,7 +380,7 @@ impl PyWindingAccumulatorState {
         self.inner
             .invariant_roots()
             .iter()
-            .map(Digest32::to_hex)
+            .map(|d| d.to_hex())
             .collect()
     }
 
@@ -382,21 +459,39 @@ impl PyWindingAccumulatorState {
     }
 }
 
-/// Verify a canonical `arkhe.rsi.step_delta.v2` JSON bundle using Rust `arkhe-ann-spec`.
+/// Verify a signed `GovernanceRegistry` JSON snapshot (genesis or monotonic successor).
+#[pyfunction]
+#[pyo3(signature = (snapshot_json, previous_registry = None))]
+fn verify_governance_registry_json(
+    snapshot_json: &str,
+    previous_registry: Option<&PyGovernanceRegistry>,
+) -> PyResult<PyGovernanceRegistry> {
+    match previous_registry {
+        Some(prev) => prev.verify_successor_json(snapshot_json),
+        None => PyGovernanceRegistry::from_verified_json(snapshot_json),
+    }
+}
+
+/// Verify a canonical `arkhe.rsi.step_delta.v2` JSON bundle using Rust `arkhe-ann-spec`
+/// anchored to a verified `GovernanceRegistry` (or explicit non-empty `trusted_pubkeys`).
 ///
-/// Returns the verified `final_accumulator_hash` hex string on success, or raises
-/// `AnnVerificationError` / `ConvergenceViolationError` with structured `[Variant] step=N: reason`
-/// formatting on failure.
+/// Fails closed if no trust anchor is supplied. Returns the verified
+/// `final_accumulator_hash` hex string on success, or raises `AnnVerificationError` /
+/// `ConvergenceViolationError` on failure.
 #[pyfunction]
 #[pyo3(signature = (
     bundle_json,
     *,
+    registry = None,
+    registry_json = None,
     policy_ceiling = None,
     max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
     trusted_pubkeys = None,
 ))]
 fn verify_rsi_evidence_bundle_json(
     bundle_json: &str,
+    registry: Option<&PyGovernanceRegistry>,
+    registry_json: Option<&str>,
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
     trusted_pubkeys: Option<Vec<String>>,
@@ -404,33 +499,78 @@ fn verify_rsi_evidence_bundle_json(
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
-    let acc = rust_verify_rsi_evidence_bundle_with_policy(
-        &bundle,
-        ceiling,
-        max_grad_norm_fp,
-        trusted_pubkeys.as_deref(),
-    )
-    .map_err(rsi_evidence_error_to_py)?;
+
+    let acc = if let Some(reg) = registry {
+        let anchor = reg
+            .inner
+            .to_rsi_trust_anchor()
+            .map_err(registry_error_to_py)?;
+        rust_verify_rsi_evidence_bundle_with_policy(
+            &bundle,
+            ceiling,
+            max_grad_norm_fp,
+            RsiTrustAnchor::VerifiedRegistry(&anchor),
+        )
+        .map_err(rsi_evidence_error_to_py)?
+    } else if let Some(raw_reg) = registry_json {
+        let verified = PyGovernanceRegistry::from_verified_json(raw_reg)?;
+        let anchor = verified
+            .inner
+            .to_rsi_trust_anchor()
+            .map_err(registry_error_to_py)?;
+        rust_verify_rsi_evidence_bundle_with_policy(
+            &bundle,
+            ceiling,
+            max_grad_norm_fp,
+            RsiTrustAnchor::VerifiedRegistry(&anchor),
+        )
+        .map_err(rsi_evidence_error_to_py)?
+    } else if let Some(keys) = trusted_pubkeys {
+        rust_verify_rsi_evidence_bundle_with_policy(
+            &bundle,
+            ceiling,
+            max_grad_norm_fp,
+            RsiTrustAnchor::PubkeyAllowlist(&keys),
+        )
+        .map_err(rsi_evidence_error_to_py)?
+    } else {
+        return Err(AnnVerificationError::new_err(
+            "[UnsignedOrUnboundTelemetry] missing_trust_anchor: forneça registry, registry_json ou trusted_pubkeys",
+        ));
+    };
+
     Ok(acc.accumulator_hash().to_hex())
 }
 
 #[pyfunction]
-#[pyo3(signature = (bundle_json, bounds = None))]
+#[pyo3(signature = (bundle_json, registry, bounds = None))]
 fn verify_rsi_evidence_bundle_with_bounds(
     bundle_json: &str,
+    registry: &PyGovernanceRegistry,
     bounds: Option<&PyConvergenceBounds>,
 ) -> PyResult<PyWindingAccumulatorState> {
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let rust_bounds = bounds.map(|b| b.inner).unwrap_or_default();
-    let state = rust_verify_rsi_evidence_bundle_with_bounds(&bundle, &rust_bounds)
-        .map_err(rsi_evidence_error_to_py)?;
+    let anchor = registry
+        .inner
+        .to_rsi_trust_anchor()
+        .map_err(registry_error_to_py)?;
+    let state = rust_verify_rsi_evidence_bundle_with_bounds(
+        &bundle,
+        &rust_bounds,
+        RsiTrustAnchor::VerifiedRegistry(&anchor),
+    )
+    .map_err(rsi_evidence_error_to_py)?;
     Ok(PyWindingAccumulatorState { inner: state })
 }
 
 #[pyfunction]
-fn verify_rsi_evidence_bundle(bundle_json: &str) -> PyResult<PyWindingAccumulatorState> {
-    verify_rsi_evidence_bundle_with_bounds(bundle_json, None)
+fn verify_rsi_evidence_bundle(
+    bundle_json: &str,
+    registry: &PyGovernanceRegistry,
+) -> PyResult<PyWindingAccumulatorState> {
+    verify_rsi_evidence_bundle_with_bounds(bundle_json, registry, None)
 }
 
 #[pymodule]
@@ -453,6 +593,8 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConvergenceBounds>()?;
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;
+    m.add_class::<PyGovernanceRegistry>()?;
+    m.add_function(wrap_pyfunction!(verify_governance_registry_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle, m)?)?;

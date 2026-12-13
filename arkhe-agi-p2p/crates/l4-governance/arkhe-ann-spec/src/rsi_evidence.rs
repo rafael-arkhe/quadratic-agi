@@ -1,11 +1,57 @@
 use std::collections::HashSet;
 
 use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE};
-use arkhe_core::{hash_blake3, Digest32};
+use arkhe_core::Digest32;
 use k256::schnorr::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+fn hash_blake3(data: &[u8]) -> Digest32 {
+    Digest32::blake3(b"", data)
+}
+
+/// Immutable trust anchor extracted from a human-quorum-verified `GovernanceRegistry` snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedRegistryTrustAnchor {
+    pub chain_id: String,
+    pub epoch: u64,
+    pub registry_hash: Digest32,
+    pub trusted_rsi_pubkeys: Vec<String>,
+}
+
+/// Mandatory trust anchor for BIP-340 `kind:39000` RSI telemetry authentication.
+///
+/// Eliminates fail-open `trusted_pubkeys = None` paths by requiring either a
+/// human-quorum-verified `GovernanceRegistry` trust anchor or an explicit
+/// non-empty allowlist of 64-char lowercase hex BIP-340 x-only pubkeys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RsiTrustAnchor<'a> {
+    /// Explicit non-empty allowlist of 64-char lowercase hex BIP-340 pubkeys.
+    PubkeyAllowlist(&'a [String]),
+    /// Trust anchor extracted from a verified `GovernanceRegistry` snapshot.
+    VerifiedRegistry(&'a VerifiedRegistryTrustAnchor),
+}
+
+impl<'a> RsiTrustAnchor<'a> {
+    pub fn trusted_pubkeys(&self) -> &'a [String] {
+        match self {
+            Self::PubkeyAllowlist(keys) => keys,
+            Self::VerifiedRegistry(anchor) => &anchor.trusted_rsi_pubkeys,
+        }
+    }
+}
+
+/// Validates that `pubkey_hex` is a 64-char lowercase hex encoding of a valid BIP-340 x-only key.
+pub fn validate_bip340_pubkey_hex(pubkey_hex: &str) -> bool {
+    if !is_lowercase_hex(pubkey_hex, 64) {
+        return false;
+    }
+    let Ok(bytes) = hex::decode(pubkey_hex) else {
+        return false;
+    };
+    VerifyingKey::from_bytes(&bytes).is_ok()
+}
 
 /// Versioned canonical RSI step-delta schema identifier shared with `arkhe-rsi-jax`.
 pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v2";
@@ -166,11 +212,12 @@ impl RsiStepDeltaPayload {
 
     /// Convert this v2 payload's exact fixed-point fields directly into [`StepMetrics`].
     pub fn to_step_metrics(&self, step: u64) -> Result<StepMetrics, RsiEvidenceError> {
-        let weight_norm_fp =
-            u64::try_from(self.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+        let weight_norm_fp = u64::try_from(self.weight_norm_e6).map_err(|_| {
+            RsiEvidenceError::ConvergenceViolation {
                 step,
                 reason: "weight_norm_e6_negative".to_string(),
-            })?;
+            }
+        })?;
         let entropy_fp =
             u64::try_from(self.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
                 step,
@@ -191,11 +238,12 @@ pub fn extract_step_metrics(
     previous_loss_e6: Option<i64>,
 ) -> Result<StepMetrics, RsiEvidenceError> {
     let step = payload.step_index;
-    let weight_norm_fp =
-        u64::try_from(payload.weight_norm_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
+    let weight_norm_fp = u64::try_from(payload.weight_norm_e6).map_err(|_| {
+        RsiEvidenceError::ConvergenceViolation {
             step,
             reason: "weight_norm_e6_negative".to_string(),
-        })?;
+        }
+    })?;
     let entropy_fp =
         u64::try_from(payload.entropy_e6).map_err(|_| RsiEvidenceError::ConvergenceViolation {
             step,
@@ -289,10 +337,17 @@ fn parse_digest(field: &'static str, hex_str: &str) -> Result<Digest32, RsiEvide
             reason: "must be 64-char lowercase hex".to_string(),
         });
     }
-    Digest32::from_hex(hex_str).map_err(|e| RsiEvidenceError::InvalidDigest {
+    let bytes = hex::decode(hex_str).map_err(|e| RsiEvidenceError::InvalidDigest {
         field,
         reason: e.to_string(),
-    })
+    })?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| RsiEvidenceError::InvalidDigest {
+            field,
+            reason: "must decode to 32 bytes".to_string(),
+        })?;
+    Ok(Digest32(arr))
 }
 
 fn scale_metric(value: f64) -> Result<i64, RsiEvidenceError> {
@@ -536,57 +591,56 @@ fn validate_step_physical_bounds(
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using the default policy ceiling and default `max_grad_norm_fp`.
+/// using the default policy ceiling, default `max_grad_norm_fp`, and a mandatory [`RsiTrustAnchor`].
 pub fn verify_rsi_evidence_bundle(
     bundle: &RsiEvidenceBundle,
+    trust_anchor: RsiTrustAnchor<'_>,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
     verify_rsi_evidence_bundle_with_policy(
         bundle,
         ConvergenceBounds::default(),
         DEFAULT_MAX_GRAD_NORM_FP,
-        None,
+        trust_anchor,
     )
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using an explicit [`ConvergenceBounds`] policy ceiling and default `max_grad_norm_fp`.
+/// using an explicit [`ConvergenceBounds`] policy ceiling, default `max_grad_norm_fp`,
+/// and a mandatory [`RsiTrustAnchor`].
 pub fn verify_rsi_evidence_bundle_with_bounds(
     bundle: &RsiEvidenceBundle,
     bounds: &ConvergenceBounds,
+    trust_anchor: RsiTrustAnchor<'_>,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    verify_rsi_evidence_bundle_with_policy(bundle, *bounds, DEFAULT_MAX_GRAD_NORM_FP, None)
+    verify_rsi_evidence_bundle_with_policy(bundle, *bounds, DEFAULT_MAX_GRAD_NORM_FP, trust_anchor)
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
 /// enforcing committed convergence bounds against `policy_ceiling`, physical & gradient bounds,
-/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding.
+/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding
+/// authenticated against a mandatory [`RsiTrustAnchor`].
 pub fn verify_rsi_evidence_bundle_with_policy(
     bundle: &RsiEvidenceBundle,
     policy_ceiling: ConvergenceBounds,
     max_grad_norm_fp: u64,
-    trusted_pubkeys: Option<&[String]>,
+    trust_anchor: RsiTrustAnchor<'_>,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    let trusted_set: Option<HashSet<&str>> = match trusted_pubkeys {
-        None => None,
-        Some(keys) => {
-            if keys.is_empty() {
-                return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                    "empty_trusted_pubkeys".to_string(),
-                ));
-            }
-            let mut set = HashSet::with_capacity(keys.len());
-            for pk in keys {
-                if !is_lowercase_hex(pk, 64) {
-                    return Err(RsiEvidenceError::InvalidDigest {
-                        field: "trusted_pubkeys",
-                        reason: "must be 64-char lowercase hex".to_string(),
-                    });
-                }
-                set.insert(pk.as_str());
-            }
-            Some(set)
+    let keys = trust_anchor.trusted_pubkeys();
+    if keys.is_empty() {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "empty_trusted_pubkeys".to_string(),
+        ));
+    }
+    let mut trusted_set = HashSet::with_capacity(keys.len());
+    for pk in keys {
+        if !validate_bip340_pubkey_hex(pk) {
+            return Err(RsiEvidenceError::InvalidDigest {
+                field: "trusted_pubkeys",
+                reason: "must be valid 64-char lowercase hex BIP-340 pubkey".to_string(),
+            });
         }
-    };
+        trusted_set.insert(pk.as_str());
+    }
 
     if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
         return Err(RsiEvidenceError::UnsupportedSchemaVersion {
@@ -686,7 +740,7 @@ pub fn verify_rsi_evidence_bundle_with_policy(
                 step: expected_step,
             });
         }
-        concatenated_delta_digests.extend_from_slice(computed_delta_digest.as_bytes());
+        concatenated_delta_digests.extend_from_slice(&computed_delta_digest.0);
 
         // Verify previous accumulator hash matches current state
         let declared_prev_hash = parse_digest(
@@ -754,12 +808,10 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     if nostr.kind != NOSTR_KIND_RSI_EVIDENCE {
         return Err(RsiEvidenceError::InvalidNostrKind(nostr.kind));
     }
-    if let Some(allowed) = &trusted_set {
-        if !allowed.contains(nostr.pubkey.as_str()) {
-            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "untrusted_nostr_pubkey".to_string(),
-            ));
-        }
+    if !trusted_set.contains(nostr.pubkey.as_str()) {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "untrusted_nostr_pubkey".to_string(),
+        ));
     }
     let expected_event_id = compute_nip01_event_id(nostr)?;
     if nostr.id != expected_event_id {
@@ -1041,5 +1093,55 @@ mod tests {
             "unknown_bundle_field": "reject"
         });
         assert!(serde_json::from_value::<RsiEvidenceBundle>(bundle_json).is_err());
+    }
+
+    #[test]
+    fn test_verify_rsi_evidence_enforces_mandatory_trust_anchor() {
+        const FIXTURE_JSON: &str =
+            include_str!("../../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+        let bundle: RsiEvidenceBundle =
+            serde_json::from_str(FIXTURE_JSON).expect("valid v2 RSI fixture");
+        let fixture_pubkey = bundle.nostr_event.pubkey.clone();
+
+        // 1. Empty allowlist fails closed.
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            verify_rsi_evidence_bundle(&bundle, RsiTrustAnchor::PubkeyAllowlist(&empty)),
+            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "empty_trusted_pubkeys".to_string()
+            ))
+        );
+
+        // 2. Verified registry trust anchor containing fixture pubkey succeeds.
+        let anchor = VerifiedRegistryTrustAnchor {
+            chain_id: "arkhe-testnet".to_string(),
+            epoch: 1,
+            registry_hash: Digest32::blake3(b"TEST:REGISTRY", b"epoch-1"),
+            trusted_rsi_pubkeys: vec![fixture_pubkey.clone()],
+        };
+        let acc = verify_rsi_evidence_bundle(&bundle, RsiTrustAnchor::VerifiedRegistry(&anchor))
+            .expect("verified registry anchor must authenticate RSI fixture");
+        assert_eq!(
+            acc.accumulator_hash().to_hex(),
+            bundle.final_accumulator_hash
+        );
+
+        // 3. Rotated registry trust anchor revoking fixture pubkey fails closed.
+        // Use generator x-coordinate (valid secp256k1 BIP-340 pubkey) as replacement key.
+        let rotated_key =
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_string();
+        assert_ne!(rotated_key, fixture_pubkey);
+        let rotated_anchor = VerifiedRegistryTrustAnchor {
+            chain_id: "arkhe-testnet".to_string(),
+            epoch: 2,
+            registry_hash: Digest32::blake3(b"TEST:REGISTRY", b"epoch-2"),
+            trusted_rsi_pubkeys: vec![rotated_key],
+        };
+        assert_eq!(
+            verify_rsi_evidence_bundle(&bundle, RsiTrustAnchor::VerifiedRegistry(&rotated_anchor)),
+            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "untrusted_nostr_pubkey".to_string()
+            ))
+        );
     }
 }
