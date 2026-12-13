@@ -1,5 +1,8 @@
 use crate::bft::{BftConsensusSimulator, BftRoundState};
 use crate::proposal::{ProposalVerdict, SelfImprovementProposal};
+use arkhe_consensus_core::{
+    QuorumCertificate as CanonicalQuorumCertificate, ValidatorSet as CanonicalValidatorSet,
+};
 use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -79,6 +82,16 @@ pub enum GovernanceGateError {
     DuplicateHumanSigner(String),
     #[error("Erro de serialização CBOR canônica: {0}")]
     SerializationError(String),
+    #[error(
+        "Certificado de quórum canônico (QuorumCertificate) obrigatório ausente: vereditos não certificados são rejeitados"
+    )]
+    MissingQuorumCertificate,
+    #[error("Certificado de quórum canônico inválido: {0}")]
+    InvalidQuorumCertificate(String),
+    #[error("Certificado de quórum referencia bloco/proposta divergente")]
+    CertificateProposalMismatch,
+    #[error("Certificado de quórum rejeitou a proposta")]
+    CertificateRejectedProposal,
 }
 
 #[derive(Serialize)]
@@ -140,8 +153,8 @@ impl HumanQuorumAttestation {
     }
 }
 
-/// Verified authorization receipt emitted only when all BFT and human-quorum
-/// invariants pass.
+/// Verified authorization receipt emitted only when a canonical `QuorumCertificate`
+/// and all required human-quorum invariants pass.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceExecutionPermit {
     pub proposal_id: Digest32,
@@ -149,6 +162,7 @@ pub struct GovernanceExecutionPermit {
     pub verdict: ProposalVerdict,
     pub scope: ProposalScope,
     pub verified_human_signers: Vec<String>,
+    pub quorum_certificate_hash: [u8; 32],
 }
 
 /// Fail-closed L4 governance execution gate enforcing BFT consensus and
@@ -224,7 +238,57 @@ impl GovernanceExecutionGate {
         self.evaluate_verdict(&state, scope)
     }
 
-    /// Authorizes execution directly from a `BftRoundState`, scope, and human attestations.
+    /// Authorizes execution ONLY after verifying an `arkhe-consensus-core`
+    /// [`CanonicalQuorumCertificate`] against the active [`CanonicalValidatorSet`],
+    /// and enforcing Ed25519 human quorum attestations for `ProtectedWeights` and
+    /// `ConstitutionalAmendment` scopes (Invariant I-07).
+    pub fn authorize_with_certificate(
+        &self,
+        proposal: &SelfImprovementProposal,
+        cert: &CanonicalQuorumCertificate,
+        validator_set: &CanonicalValidatorSet,
+        scope: ProposalScope,
+        attestations: &[HumanQuorumAttestation],
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        if proposal.eval_verdict_hash == Digest32::ZERO {
+            return Err(GovernanceGateError::ZeroEvalVerdictHash);
+        }
+
+        cert.verify(validator_set)
+            .map_err(|err| GovernanceGateError::InvalidQuorumCertificate(err.to_string()))?;
+
+        if cert.block_id != *proposal.proposal_id.as_bytes() {
+            return Err(GovernanceGateError::CertificateProposalMismatch);
+        }
+        if !cert.approve {
+            return Err(GovernanceGateError::CertificateRejectedProposal);
+        }
+
+        if scope.requires_human_quorum() {
+            let verified_human_signers = self.verify_human_quorum(proposal, attestations)?;
+            Ok(GovernanceExecutionPermit {
+                proposal_id: proposal.proposal_id,
+                eval_verdict_hash: proposal.eval_verdict_hash,
+                verdict: ProposalVerdict::RequiresHumanQuorum,
+                scope,
+                verified_human_signers,
+                quorum_certificate_hash: cert.certificate_hash,
+            })
+        } else {
+            Ok(GovernanceExecutionPermit {
+                proposal_id: proposal.proposal_id,
+                eval_verdict_hash: proposal.eval_verdict_hash,
+                verdict: ProposalVerdict::ApprovedByBft,
+                scope,
+                verified_human_signers: Vec::new(),
+                quorum_certificate_hash: cert.certificate_hash,
+            })
+        }
+    }
+
+    /// Rejects raw uncertified `BftRoundState` execution requests (fail-closed).
+    /// Callers must supply a verified `arkhe_consensus_core::QuorumCertificate` via
+    /// [`Self::authorize_with_certificate`].
     pub fn authorize_execution(
         &self,
         proposal: &SelfImprovementProposal,
@@ -236,15 +300,16 @@ impl GovernanceExecutionGate {
         self.authorize_with_verdict(proposal, verdict, scope, attestations)
     }
 
-    /// Authorizes execution given an explicit `ProposalVerdict`, rejecting
-    /// `ApprovedByBft` for protected scopes and enforcing Ed25519 human quorum
-    /// verification for `RequiresHumanQuorum`.
+    /// Rejects raw uncertified `ProposalVerdict` execution requests (fail-closed).
+    /// Preserves specific error diagnostics for zero hashes, rejected/pending verdicts,
+    /// and protected-scope violations, and fails closed with [`GovernanceGateError::MissingQuorumCertificate`]
+    /// instead of issuing an uncertified [`GovernanceExecutionPermit`].
     pub fn authorize_with_verdict(
         &self,
         proposal: &SelfImprovementProposal,
         verdict: ProposalVerdict,
         scope: ProposalScope,
-        attestations: &[HumanQuorumAttestation],
+        _attestations: &[HumanQuorumAttestation],
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
         if proposal.eval_verdict_hash == Digest32::ZERO {
             return Err(GovernanceGateError::ZeroEvalVerdictHash);
@@ -263,23 +328,10 @@ impl GovernanceExecutionGate {
                         },
                     );
                 }
-                Ok(GovernanceExecutionPermit {
-                    proposal_id: proposal.proposal_id,
-                    eval_verdict_hash: proposal.eval_verdict_hash,
-                    verdict,
-                    scope,
-                    verified_human_signers: Vec::new(),
-                })
+                Err(GovernanceGateError::MissingQuorumCertificate)
             }
             ProposalVerdict::RequiresHumanQuorum => {
-                let verified_human_signers = self.verify_human_quorum(proposal, attestations)?;
-                Ok(GovernanceExecutionPermit {
-                    proposal_id: proposal.proposal_id,
-                    eval_verdict_hash: proposal.eval_verdict_hash,
-                    verdict,
-                    scope,
-                    verified_human_signers,
-                })
+                Err(GovernanceGateError::MissingQuorumCertificate)
             }
         }
     }
@@ -479,17 +531,64 @@ mod tests {
         }
     }
 
+    fn make_validator_set_and_cert(
+        proposal: &SelfImprovementProposal,
+        approved: bool,
+    ) -> (CanonicalValidatorSet, CanonicalQuorumCertificate) {
+        let mut validators = Vec::new();
+        let mut signing_keys = Vec::new();
+        for i in 0..4u8 {
+            let sk = SigningKey::from_bytes(&[0xD0 + i; 32]);
+            let id = format!("val_{i}");
+            validators.push((id.clone(), sk.verifying_key()));
+            signing_keys.push((id, sk));
+        }
+        let vs = CanonicalValidatorSet::new("arkhe-l4", 1, validators, 1).unwrap();
+        let block_id = *proposal.proposal_id.as_bytes();
+        let votes: Vec<arkhe_consensus_core::CertifiedVote> = signing_keys[..3]
+            .iter()
+            .map(|(id, sk)| {
+                arkhe_consensus_core::CertifiedVote::new_signed(
+                    &vs,
+                    id.clone(),
+                    1,
+                    1,
+                    block_id,
+                    approved,
+                    sk,
+                )
+                .unwrap()
+            })
+            .collect();
+        let cert = CanonicalQuorumCertificate::seal(&vs, 1, 1, block_id, approved, votes).unwrap();
+        (vs, cert)
+    }
+
     #[test]
     fn test_requires_valid_ed25519_human_quorum_attestations() {
         let (signers, keys) = make_human_signers(3);
         let gate = GovernanceExecutionGate::new(signers, 2).unwrap();
         let proposal = make_proposal();
+        let (vs, cert) = make_validator_set_and_cert(&proposal, true);
 
-        // 0 signatures -> blocked
+        // Uncertified raw verdict is rejected fail-closed
         assert_eq!(
             gate.authorize_execution(
                 &proposal,
                 &BftRoundState::FinalizedCommit,
+                ProposalScope::ConstitutionalAmendment,
+                &[],
+            )
+            .unwrap_err(),
+            GovernanceGateError::MissingQuorumCertificate
+        );
+
+        // 0 signatures -> blocked
+        assert_eq!(
+            gate.authorize_with_certificate(
+                &proposal,
+                &cert,
+                &vs,
                 ProposalScope::ConstitutionalAmendment,
                 &[],
             )
@@ -511,9 +610,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            gate.authorize_execution(
+            gate.authorize_with_certificate(
                 &proposal,
-                &BftRoundState::FinalizedCommit,
+                &cert,
+                &vs,
                 ProposalScope::ConstitutionalAmendment,
                 std::slice::from_ref(&att0),
             )
@@ -527,9 +627,10 @@ mod tests {
 
         // Duplicate signer replay -> rejected
         assert_eq!(
-            gate.authorize_execution(
+            gate.authorize_with_certificate(
                 &proposal,
-                &BftRoundState::FinalizedCommit,
+                &cert,
+                &vs,
                 ProposalScope::ConstitutionalAmendment,
                 &[att0.clone(), att0.clone()],
             )
@@ -548,9 +649,10 @@ mod tests {
         .unwrap();
         forged.signature[0] ^= 0xFF;
         assert_eq!(
-            gate.authorize_execution(
+            gate.authorize_with_certificate(
                 &proposal,
-                &BftRoundState::FinalizedCommit,
+                &cert,
+                &vs,
                 ProposalScope::ConstitutionalAmendment,
                 &[att0.clone(), forged],
             )
@@ -560,7 +662,7 @@ mod tests {
             }
         );
 
-        // 2 distinct valid signatures -> authorized!
+        // 2 distinct valid signatures + valid QuorumCertificate -> authorized!
         let att1 = HumanQuorumAttestation::new_signed(
             keys[1].0.clone(),
             &proposal,
@@ -570,15 +672,17 @@ mod tests {
         )
         .unwrap();
         let permit = gate
-            .authorize_execution(
+            .authorize_with_certificate(
                 &proposal,
-                &BftRoundState::FinalizedCommit,
+                &cert,
+                &vs,
                 ProposalScope::ConstitutionalAmendment,
                 &[att0, att1],
             )
             .unwrap();
         assert_eq!(permit.proposal_id, proposal.proposal_id);
         assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
+        assert_eq!(permit.quorum_certificate_hash, cert.certificate_hash);
         assert_eq!(
             permit.verified_human_signers,
             vec!["human_0".to_string(), "human_1".to_string()]

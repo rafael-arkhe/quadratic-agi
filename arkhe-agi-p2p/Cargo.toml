@@ -3,12 +3,15 @@ resolver = "2"
 # Serviços P2P quebrados e a cópia divergente local `crates/common/arkhe-core`
 # foram arquivados conforme `architecture-registry.toml`. Os contratos centrais
 # da AGI agora são consumidos exclusivamente de `rafael-arkhe/arkhe-chain`.
-members = []
-exclude = [
+members = [
     "crates/common/arkhe-crypto",
+    "crates/l1-distribution/arkhe-hyperspace-sdk",
+    "crates/l4-governance/arkhe-ann-spec",
+    "crates/l4-governance/arkhe-openclaw",
+]
+exclude = [
     "crates/common/arkhe-test-utils",
     "crates/l1-distribution/arkhe-omninode-client",
-    "crates/l1-distribution/arkhe-hyperspace-sdk",
     "crates/l1-distribution/arkhe-petals-adapter",
     "crates/l2-provenance/arkhe-spice",
     "crates/l2-provenance/arkhe-afir",
@@ -16,9 +19,7 @@ exclude = [
     "crates/l3-evidence/arkhe-mobile-wer",
     "crates/l3-evidence/arkhe-mobile-mmr",
     "crates/l3-evidence/arkhe-mobile-verify",
-    "crates/l4-governance/arkhe-openclaw",
     "crates/l4-governance/arkhe-ann-py",
-    "crates/l4-governance/arkhe-ann-spec",
     "mobile/native",
     "tests",
     "arkhe-test",
@@ -32,7 +33,8 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 arkhe-mmr = { path = "../crates/arkhe-mmr" }
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
+arkhe-core = { package = "arkhe-p2p-core", git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "1434e374269d9aae270e7f87816f8d7d2ff5920f" }
+arkhe-consensus-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "1434e374269d9aae270e7f87816f8d7d2ff5920f" }
 arkhe-crypto = { path = "crates/common/arkhe-crypto" }
 arkhe-omninode-client = { path = "crates/l1-distribution/arkhe-omninode-client" }
 arkhe-hyperspace-sdk = { path = "crates/l1-distribution/arkhe-hyperspace-sdk" }

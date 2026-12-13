@@ -1,3 +1,6 @@
+use arkhe_consensus_core::{
+    ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
+};
 use arkhe_core::Digest32;
 use arkhe_crypto::{
     MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65Signature, TrustRootRegistry, MLDSA65_PUBLIC_KEY_LEN,
@@ -49,6 +52,8 @@ pub enum ConsensusError {
     },
     #[error("prova de equivocação inválida: {0}")]
     InvalidEquivocationProof(&'static str),
+    #[error("validador '{0}' está encarcerado por equivocação")]
+    ValidatorJailed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +212,17 @@ impl EquivocationProof {
         self.block_b.verify()?;
         Ok(())
     }
+
+    /// Converts this verified DAG equivocation proof into canonical [`EquivocationEvidence`]
+    /// accepted by [`ValidatorRegistry`] and reputation trackers.
+    pub fn to_evidence(&self) -> Result<EquivocationEvidence, ConsensusCoreError> {
+        EquivocationEvidence::new(
+            self.author.clone(),
+            self.round,
+            *self.block_a.block_hash.as_bytes(),
+            *self.block_b.block_hash.as_bytes(),
+        )
+    }
 }
 
 /// Record of a committed 3-round Mysticeti wave.
@@ -233,6 +249,7 @@ pub struct MysticetiDagState {
     finalized_blocks: HashSet<Digest32>,
     committed_waves: HashMap<u64, WaveCertificate>,
     equivocations: Vec<EquivocationProof>,
+    registry: ValidatorRegistry,
 }
 
 impl MysticetiDagState {
@@ -249,6 +266,7 @@ impl MysticetiDagState {
             finalized_blocks: HashSet::new(),
             committed_waves: HashMap::new(),
             equivocations: Vec::new(),
+            registry: ValidatorRegistry::new(),
         }
     }
 
@@ -261,10 +279,14 @@ impl MysticetiDagState {
         if validators.is_empty() {
             return Err(ConsensusError::InvalidCommittee);
         }
-        for pk in validators.values() {
+        let mut registry = ValidatorRegistry::new();
+        for (id, pk) in &validators {
             if !trust_roots.is_mldsa65_trusted(pk) {
                 return Err(ConsensusError::InvalidCommittee);
             }
+            registry
+                .register_committee_member(id.clone(), 1)
+                .map_err(|_| ConsensusError::InvalidCommittee)?;
         }
         let ordered_validators = validators.keys().cloned().collect();
         Ok(Self {
@@ -278,6 +300,7 @@ impl MysticetiDagState {
             finalized_blocks: HashSet::new(),
             committed_waves: HashMap::new(),
             equivocations: Vec::new(),
+            registry,
         })
     }
 
@@ -304,13 +327,40 @@ impl MysticetiDagState {
         2 * f + 1
     }
 
-    /// Deterministically selects the leader for 1-indexed `wave`.
+    /// Deterministically selects the leader for 1-indexed `wave`, excluding jailed validators.
     pub fn wave_leader(&self, wave: u64) -> Option<&str> {
         if wave == 0 || self.ordered_validators.is_empty() {
             return None;
         }
-        let idx = ((wave - 1) as usize) % self.ordered_validators.len();
-        self.ordered_validators.get(idx).map(String::as_str)
+        let active: Vec<&str> = self
+            .ordered_validators
+            .iter()
+            .filter(|id| !self.registry.is_jailed(id))
+            .map(String::as_str)
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let idx = ((wave - 1) as usize) % active.len();
+        active.get(idx).copied()
+    }
+
+    pub fn validator_registry(&self) -> &ValidatorRegistry {
+        &self.registry
+    }
+
+    pub fn is_validator_jailed(&self, validator_id: &str) -> bool {
+        self.registry.is_jailed(validator_id)
+    }
+
+    /// Prepares the next-epoch [`ValidatorSet`] excluding all validators jailed by equivocation.
+    pub fn prepare_next_epoch(
+        &self,
+        current: &ValidatorSet,
+        next_byzantine_nodes: usize,
+    ) -> Result<ValidatorSet, ConsensusCoreError> {
+        self.registry
+            .prepare_next_epoch(current, next_byzantine_nodes)
     }
 
     pub fn equivocations(&self) -> &[EquivocationProof] {
@@ -340,6 +390,9 @@ impl MysticetiDagState {
         let Some(expected_pk) = self.validators.get(&block.author) else {
             return Err(ConsensusError::UntrustedValidator(block.author.clone()));
         };
+        if self.registry.is_jailed(&block.author) {
+            return Err(ConsensusError::ValidatorJailed(block.author.clone()));
+        }
         if expected_pk != &block.author_pubkey
             || !self.trust_roots.is_mldsa65_trusted(&block.author_pubkey)
         {
@@ -405,6 +458,9 @@ impl MysticetiDagState {
                 block_a: existing_block.clone(),
                 block_b: block,
             };
+            if let Ok(evidence) = proof.to_evidence() {
+                let _ = self.registry.record_equivocation(&evidence);
+            }
             self.equivocations.push(proof.clone());
             return Err(ConsensusError::EquivocationDetected {
                 round: proof.round,
@@ -637,6 +693,22 @@ mod tests {
         }
         assert_eq!(dag.equivocations().len(), 1);
         assert!(dag.equivocations()[0].verify(dag.trust_roots()).is_ok());
+        // Equivocator is jailed immediately and excluded from wave_leader
+        assert!(dag.is_validator_jailed("val1"));
+        assert_eq!(dag.wave_leader(1), Some("val2"));
+
+        // Subsequent blocks from jailed author are rejected immediately
+        let b3 = DagBlock::new_signed(
+            2,
+            id.clone(),
+            vec![dag.equivocations()[0].block_a.block_hash],
+            b"after-jail",
+            kp,
+        );
+        assert_eq!(
+            dag.insert_block(b3),
+            Err(ConsensusError::ValidatorJailed("val1".into()))
+        );
     }
 
     #[test]
