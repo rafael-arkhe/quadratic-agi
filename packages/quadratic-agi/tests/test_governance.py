@@ -27,6 +27,7 @@ from quadratic_agi.governance import (
 
 FIXTURE_PATH = (
     Path(__file__).resolve().parents[3]
+    / "archive"
     / "arkhe-agi-p2p"
     / "tests"
     / "fixtures"
