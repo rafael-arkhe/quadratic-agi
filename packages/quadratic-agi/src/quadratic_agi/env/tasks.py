@@ -1,6 +1,7 @@
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
 import random
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 from ..core.quadratic_audit_v7 import (
     HAS_BOOLCRYPT,
@@ -19,9 +20,9 @@ class Task:
     id: str
     kind: str
     prompt: str
-    payload: Dict[str, Any]
-    solution: Optional[Any] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    payload: dict[str, Any]
+    solution: Any | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class TaskGenerator:
@@ -37,43 +38,39 @@ class TaskGenerator:
         seed: int = 0,
         bounded_timeout: int = 10,
         bounded_batch_size: int = 64,
-        k5_timeout: Optional[int] = None,
-        k5_max_solutions: Optional[int] = None,
+        k5_timeout: int | None = None,
+        k5_max_solutions: int | None = None,
     ):
         self.rng = random.Random(seed)
         self.bounded_timeout = k5_timeout if k5_timeout is not None else bounded_timeout
         self.bounded_batch_size = (
             k5_max_solutions if k5_max_solutions is not None else bounded_batch_size
         )
-        self._sol_cache: Dict[int, List[dict]] = {}
-        self._bounded_pool: Dict[int, List[dict]] = {}
+        self._sol_cache: dict[int, list[dict]] = {}
+        self._bounded_pool: dict[int, list[dict]] = {}
 
     def _get_solutions(
         self,
         k: int,
         *,
-        timeout: Optional[int] = None,
-        max_solutions: Optional[int] = None,
-    ) -> List[dict]:
+        timeout: int | None = None,
+        max_solutions: int | None = None,
+    ) -> list[dict]:
         if k <= 0:
             raise ValueError(f"Dimensão inválida k={k}; esperado k >= 1")
         if k <= 4:
             if k not in self._sol_cache:
                 sols, timed_out = enumerate_quadratic_h(k, verbose=False)
                 if timed_out or not sols:
-                    raise RuntimeError(
-                        f"Falha ao enumerar soluções CP-SAT completas para k={k}"
-                    )
+                    raise RuntimeError(f"Falha ao enumerar soluções CP-SAT completas para k={k}")
                 self._sol_cache[k] = sols
             return self._sol_cache[k]
 
         if not HAS_BOOLCRYPT:
-            raise ValueError(
-                f"Busca para k={k} requer boolcrypt instalado (HAS_BOOLCRYPT=False)."
-            )
+            raise ValueError(f"Busca para k={k} requer boolcrypt instalado (HAS_BOOLCRYPT=False).")
         return self._sample_bounded_pool(k)
 
-    def _sample_bounded_pool(self, k: int) -> List[dict]:
+    def _sample_bounded_pool(self, k: int) -> list[dict]:
         pool = self._bounded_pool.get(k)
         if not pool:
             sols, _ = enumerate_quadratic_h(
@@ -83,9 +80,7 @@ class TaskGenerator:
                 verbose=False,
             )
             if not sols:
-                raise RuntimeError(
-                    f"Falha na amostragem CP-SAT limitada sob demanda para k={k}"
-                )
+                raise RuntimeError(f"Falha na amostragem CP-SAT limitada sob demanda para k={k}")
             self._bounded_pool[k] = sols
             pool = sols
         return pool
@@ -94,12 +89,10 @@ class TaskGenerator:
         self,
         k: int,
         *,
-        timeout: Optional[int] = None,
-        max_solutions: Optional[int] = None,
+        timeout: int | None = None,
+        max_solutions: int | None = None,
     ) -> dict:
-        sols = self._get_solutions(
-            k, timeout=timeout, max_solutions=max_solutions
-        )
+        sols = self._get_solutions(k, timeout=timeout, max_solutions=max_solutions)
         sol = self.rng.choice(sols)
         return {
             "a0": sol["a0"],
@@ -140,13 +133,11 @@ class TaskGenerator:
         kind: str,
         k: int = 4,
         *,
-        timeout: Optional[int] = None,
-        max_solutions: Optional[int] = None,
+        timeout: int | None = None,
+        max_solutions: int | None = None,
     ) -> Task:
         if kind == "classify_graph":
-            sol = self._sample_sol(
-                k, timeout=timeout, max_solutions=max_solutions
-            )
+            sol = self._sample_sol(k, timeout=timeout, max_solutions=max_solutions)
             gtype, cycles = classify_h_graph(sol, k)
             return Task(
                 id=f"classify_{k}_{self.rng.randint(0, 10**9)}",
@@ -158,9 +149,7 @@ class TaskGenerator:
             )
 
         if kind == "compute_arf":
-            sol = self._sample_sol(
-                k, timeout=timeout, max_solutions=max_solutions
-            )
+            sol = self._sample_sol(k, timeout=timeout, max_solutions=max_solutions)
             rank, arf = compute_arf_binary(sol, k)
             return Task(
                 id=f"arf_{k}_{self.rng.randint(0, 10**9)}",
@@ -173,15 +162,9 @@ class TaskGenerator:
 
         if kind == "agl_equiv":
             if k >= 5 and not HAS_BOOLCRYPT:
-                raise ValueError(
-                    f"Oráculo AGL indisponível para k={k} (boolcrypt não instalado)"
-                )
-            sol1 = self._sample_sol(
-                k, timeout=timeout, max_solutions=max_solutions
-            )
-            sol2 = self._sample_sol(
-                k, timeout=timeout, max_solutions=max_solutions
-            )
+                raise ValueError(f"Oráculo AGL indisponível para k={k} (boolcrypt não instalado)")
+            sol1 = self._sample_sol(k, timeout=timeout, max_solutions=max_solutions)
+            sol2 = self._sample_sol(k, timeout=timeout, max_solutions=max_solutions)
             g1 = h_to_g(sol1, k)
             g2 = h_to_g(sol2, k)
             X = frozenset(x for x, v in g1.items() if v == 1)
@@ -189,8 +172,7 @@ class TaskGenerator:
             answer = is_agl_equivalent(X, Y, k)
             if answer is None:
                 raise ValueError(
-                    f"Oráculo AGL retornou None para k={k}; "
-                    "boolcrypt é necessário para k >= 5"
+                    f"Oráculo AGL retornou None para k={k}; boolcrypt é necessário para k >= 5"
                 )
             return Task(
                 id=f"agl_{k}_{self.rng.randint(0, 10**9)}",

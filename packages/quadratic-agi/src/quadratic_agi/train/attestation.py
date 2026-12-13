@@ -1,7 +1,8 @@
-from dataclasses import dataclass, replace
 import hashlib
 import json
-from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Any
 
 from arkhe_attestation import (
     SIGNATURE_ALGORITHM_ED25519,
@@ -29,14 +30,14 @@ class VerifierAttestation(Attestation):
         mutants_executed=0,
         mutants_survived=0,
         mutants_equivalent=0,
-        record_hash: Optional[str] = None,
-        signature_algorithm: Optional[str] = None,
-        signer_public_key: Optional[bytes] = None,
-        signature: Optional[bytes] = None,
-        ed25519_public_key: Optional[bytes] = None,
-        ed25519_signature: Optional[bytes] = None,
-        mldsa65_public_key: Optional[bytes] = None,
-        mldsa65_signature: Optional[bytes] = None,
+        record_hash: str | None = None,
+        signature_algorithm: str | None = None,
+        signer_public_key: bytes | None = None,
+        signature: bytes | None = None,
+        ed25519_public_key: bytes | None = None,
+        ed25519_signature: bytes | None = None,
+        mldsa65_public_key: bytes | None = None,
+        mldsa65_signature: bytes | None = None,
     ):
         return cls(
             name=name,
@@ -58,14 +59,10 @@ class VerifierAttestation(Attestation):
             mldsa65_signature=mldsa65_signature,
         )
 
-    def to_signed_mldsa65(
-        self, secret_key: bytes, public_key: bytes
-    ) -> SignedAttestation:
+    def to_signed_mldsa65(self, secret_key: bytes, public_key: bytes) -> SignedAttestation:
         return SignedAttestation.sign_mldsa65(self, secret_key, public_key)
 
-    def to_signed_ed25519(
-        self, secret_key: bytes, public_key: bytes
-    ) -> SignedAttestation:
+    def to_signed_ed25519(self, secret_key: bytes, public_key: bytes) -> SignedAttestation:
         return SignedAttestation.sign_ed25519(self, secret_key, public_key)
 
 
@@ -83,15 +80,15 @@ def sign_verifier_attestation(
 
 
 def evaluate_verifier(
-    att: Union[VerifierAttestation, SignedAttestation],
-    trusted_keys: Optional[Sequence[bytes]] = None,
+    att: VerifierAttestation | SignedAttestation,
+    trusted_keys: Sequence[bytes] | None = None,
     *,
     trusted_ed25519_keys: Sequence[bytes] = (),
     trusted_mldsa65_keys: Sequence[bytes] = (),
-    ed25519_public_key: Optional[bytes] = None,
-    ed25519_signature: Optional[bytes] = None,
-    mldsa65_public_key: Optional[bytes] = None,
-    mldsa65_signature: Optional[bytes] = None,
+    ed25519_public_key: bytes | None = None,
+    ed25519_signature: bytes | None = None,
+    mldsa65_public_key: bytes | None = None,
+    mldsa65_signature: bytes | None = None,
 ) -> GateDecision:
     return evaluate(
         att,
@@ -146,15 +143,15 @@ def attest_checkpoint_evaluation(
 
 
 def verify_checkpoint_attestation(
-    signed_att: Union[VerifierAttestation, SignedAttestation],
-    trusted_keys: Optional[Sequence[bytes]] = None,
+    signed_att: VerifierAttestation | SignedAttestation,
+    trusted_keys: Sequence[bytes] | None = None,
     *,
     trusted_ed25519_keys: Sequence[bytes] = (),
     trusted_mldsa65_keys: Sequence[bytes] = (),
-    ed25519_public_key: Optional[bytes] = None,
-    ed25519_signature: Optional[bytes] = None,
-    mldsa65_public_key: Optional[bytes] = None,
-    mldsa65_signature: Optional[bytes] = None,
+    ed25519_public_key: bytes | None = None,
+    ed25519_signature: bytes | None = None,
+    mldsa65_public_key: bytes | None = None,
+    mldsa65_signature: bytes | None = None,
 ) -> GateDecision:
     """Valida a atestação de checkpoint em modo fail-closed via evaluate_verifier."""
     return evaluate_verifier(
@@ -170,16 +167,16 @@ def verify_checkpoint_attestation(
 
 
 def attest_evaluation_summary(
-    summary: Dict[str, Any],
+    summary: dict[str, Any],
     *,
     secret_key: bytes,
     public_key: bytes,
-    trusted_keys: Optional[Sequence[bytes]] = None,
-    key_provider: Optional[KeyProvider] = None,
-    policy: Optional[VerificationPolicy] = None,
+    trusted_keys: Sequence[bytes] | None = None,
+    key_provider: KeyProvider | None = None,
+    policy: VerificationPolicy | None = None,
     name: str = "quadratic-rlvr-checkpoint",
     tree_commit: str = "0" * 40,
-) -> Tuple[VerifierAttestation, GateDecision]:
+) -> tuple[VerifierAttestation, GateDecision]:
     """Cria, assina com ML-DSA-65 e valida via `evaluate_verifier` uma atestação de avaliação.
 
     Consulta `VerificationPolicy` (padrão `VerificationPolicy.strict()`) e `KeyProvider`
@@ -208,7 +205,9 @@ def attest_evaluation_summary(
     if episodes <= 0 or passed < 0 or passed > episodes:
         status = "failed"
     elif active_policy.require_all_episodes_passed:
-        status = "verified" if (failed == 0 and passed == episodes and summary_verified) else "failed"
+        status = (
+            "verified" if (failed == 0 and passed == episodes and summary_verified) else "failed"
+        )
     else:
         status = "verified" if (passed > 0 and summary_verified) else "failed"
 

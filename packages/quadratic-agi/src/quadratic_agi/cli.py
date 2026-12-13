@@ -7,6 +7,7 @@ Uso:
     quadratic-agi audit --k 4 --json results.json
     quadratic-agi gl
 """
+
 import argparse
 import json
 import sys
@@ -23,23 +24,33 @@ def main(argv=None):
 
     p_audit = sub.add_parser("audit", help="Enumera e audita h quadráticas")
     p_audit.add_argument(
-        "--k", type=int, nargs="+", default=[4],
+        "--k",
+        type=int,
+        nargs="+",
+        default=[4],
         help="Dimensões a auditar (default: 4)",
     )
     p_audit.add_argument(
-        "--timeout", type=int, default=3600,
+        "--timeout",
+        type=int,
+        default=3600,
         help="Timeout do CP-SAT em segundos (default: 3600)",
     )
     p_audit.add_argument(
-        "--max-solutions", type=int, default=1_000_000,
+        "--max-solutions",
+        type=int,
+        default=1_000_000,
         help="Cap de soluções (default: 1_000_000)",
     )
     p_audit.add_argument(
-        "--json", type=str, default=None,
+        "--json",
+        type=str,
+        default=None,
         help="Exportar resultados para JSON",
     )
     p_audit.add_argument(
-        "--quiet", action="store_true",
+        "--quiet",
+        action="store_true",
         help="Suprimir progresso",
     )
 
@@ -75,10 +86,7 @@ def main(argv=None):
                 continue
 
             results.append(r)
-            if (
-                not r.get("agl_certified", False)
-                or r.get("bound_violations", 0) > 0
-            ):
+            if not r.get("agl_certified", False) or r.get("bound_violations", 0) > 0:
                 failed = True
 
         if args.json:

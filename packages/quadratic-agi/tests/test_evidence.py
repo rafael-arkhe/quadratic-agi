@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, List
+from typing import Any
 
 import pytest
-
 from quadratic_agi.policy import (
     EnvKeyProvider,
     EphemeralLabKeyProvider,
@@ -16,10 +15,10 @@ from quadratic_agi.policy import (
     VerificationPolicy,
 )
 from quadratic_agi.train.evidence import (
-    RSI_STEP_DELTA_SCHEMA_VERSION,
     _SECP256K1_G,
     _SECP256K1_N,
     _SECP256K1_P,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
     _blake3_bytes,
     _point_mul,
     _tagged_hash,
@@ -27,7 +26,7 @@ from quadratic_agi.train.evidence import (
     compute_eval_verdict_digest,
 )
 
-SAMPLE_TRAJECTORIES: List[Dict[str, Any]] = [
+SAMPLE_TRAJECTORIES: list[dict[str, Any]] = [
     {"episode": 0, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.05},
     {"episode": 1, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.02},
 ]

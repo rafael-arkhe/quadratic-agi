@@ -20,6 +20,7 @@ def test_affine_subspace():
     assert is_affine_subspace_or_coset({0, 1, 2, 3})
     assert not is_affine_subspace_or_coset({0, 1, 2})
 
+
 @pytest.mark.slow
 @pytest.mark.very_slow
 def test_k5_terminates():
@@ -33,17 +34,15 @@ def test_k5_terminates():
          (verifica que o bound não introduziu um filtro incorrecto).
     """
     from quadratic_agi.core.quadratic_audit_v7 import enumerate_quadratic_h
-    sols, timed_out = enumerate_quadratic_h(
-        5, timeout=300, max_solutions=100_000, verbose=False
-    )
-    assert len(sols) > 0, (
-        "k=5 sem soluções — bound pode estar demasiado restritivo"
-    )
+
+    sols, timed_out = enumerate_quadratic_h(5, timeout=300, max_solutions=100_000, verbose=False)
+    assert len(sols) > 0, "k=5 sem soluções — bound pode estar demasiado restritivo"
     if not timed_out:
         assert len(sols) > 1000, (
             f"k=5 terminou mas com apenas {len(sols)} soluções — "
             "verificar se o bound introduziu um filtro incorrecto"
         )
+
 
 def test_derivative_bound_preserves_counts():
     """
@@ -52,14 +51,12 @@ def test_derivative_bound_preserves_counts():
     Verificação: k=3/k=4 devem reproduzir os counts validados.
     """
     from quadratic_agi.core.quadratic_audit_v7 import audit
+
     r3 = audit(3, timeout=120, verbose=False)
-    assert r3["total"] == 1107, (
-        f"k=3 total={r3['total']}, esperado 1107 — bound incorrecto?"
-    )
+    assert r3["total"] == 1107, f"k=3 total={r3['total']}, esperado 1107 — bound incorrecto?"
     r4 = audit(4, timeout=600, verbose=False)
-    assert r4["total"] == 13699, (
-        f"k=4 total={r4['total']}, esperado 13699 — bound incorrecto?"
-    )
+    assert r4["total"] == 13699, f"k=4 total={r4['total']}, esperado 13699 — bound incorrecto?"
+
 
 def test_timed_out_flag_semantics():
     """
@@ -76,21 +73,15 @@ def test_timed_out_flag_semantics():
     from quadratic_agi.core.quadratic_audit_v7 import enumerate_quadratic_h
 
     # (1) Cap baixo → incompleto por cap (determinístico)
-    _, timed_out = enumerate_quadratic_h(
-        4, timeout=120, max_solutions=10, verbose=False
-    )
+    _, timed_out = enumerate_quadratic_h(4, timeout=120, max_solutions=10, verbose=False)
     assert timed_out is True
 
     # (2) Timeout apertado em k=5 → incompleto por tempo
-    _, timed_out = enumerate_quadratic_h(
-        5, timeout=1, max_solutions=1_000_000, verbose=False
-    )
+    _, timed_out = enumerate_quadratic_h(5, timeout=1, max_solutions=1_000_000, verbose=False)
     assert timed_out is True
 
     # (3) Completude em k=3 → timed_out=False
-    sols, timed_out = enumerate_quadratic_h(
-        3, timeout=120, max_solutions=100_000, verbose=False
-    )
+    sols, timed_out = enumerate_quadratic_h(3, timeout=120, max_solutions=100_000, verbose=False)
     assert timed_out is False
     assert len(sols) == 1107
 
@@ -273,9 +264,7 @@ def test_enumerate_quadratic_h_rejects_model_invalid_and_infeasible(monkeypatch)
         validate = Validate
 
     # MODEL_INVALID deve incluir StatusName e diagnóstico de model.Validate()
-    monkeypatch.setattr(
-        qa.cp_model, "CpSolver", lambda: FakeSolver(qa.cp_model.MODEL_INVALID)
-    )
+    monkeypatch.setattr(qa.cp_model, "CpSolver", lambda: FakeSolver(qa.cp_model.MODEL_INVALID))
     monkeypatch.setattr(qa.cp_model, "CpModel", InvalidModel)
     with pytest.raises(RuntimeError) as exc_invalid:
         qa.enumerate_quadratic_h(2, verbose=False)
@@ -283,9 +272,7 @@ def test_enumerate_quadratic_h_rejects_model_invalid_and_infeasible(monkeypatch)
     assert "variável fora do domínio" in str(exc_invalid.value)
 
     # INFEASIBLE deve levantar RuntimeError com StatusName
-    monkeypatch.setattr(
-        qa.cp_model, "CpSolver", lambda: FakeSolver(qa.cp_model.INFEASIBLE)
-    )
+    monkeypatch.setattr(qa.cp_model, "CpSolver", lambda: FakeSolver(qa.cp_model.INFEASIBLE))
     with pytest.raises(RuntimeError) as exc_infeasible:
         qa.enumerate_quadratic_h(2, verbose=False)
     assert "INFEASIBLE" in str(exc_infeasible.value)
@@ -403,11 +390,8 @@ def test_cli_audit_exit_codes_and_json_output(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "audit", mixed_audit)
     out_mixed = tmp_path / "mixed.json"
     capsys.readouterr()
-    code = cli.main(
-        ["audit", "--k", "3", "5", "--json", str(out_mixed), "--quiet"]
-    )
+    code = cli.main(["audit", "--k", "3", "5", "--json", str(out_mixed), "--quiet"])
     captured = capsys.readouterr()
     assert code == 1
     assert "MODEL_INVALID" in captured.err
     assert json.loads(out_mixed.read_text(encoding="utf-8")) == [ok_result]
-

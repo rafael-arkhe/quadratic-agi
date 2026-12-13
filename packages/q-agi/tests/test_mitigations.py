@@ -6,6 +6,7 @@ Cada mitigação é verificada nos três eixos:
   2. Nível de coerção.
   3. Adotabilidade (só True se todas as críticas estão verificadas).
 """
+
 import hashlib
 import json
 
@@ -13,13 +14,12 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from q_agi.core.mitigations import (
+    _SECP256K1_G,
+    _SECP256K1_N,
     BLOCKS_PER_DAY,
     CoercionLevel,
     FalsifierRunner,
     FixtureFalsifierRunner,
-    MitigationStatus,
-    _SECP256K1_G,
-    _SECP256K1_N,
     _decode_compact_target,
     _hash160,
     _ripemd160_pure,
@@ -28,7 +28,6 @@ from q_agi.core.mitigations import (
     _tagged_hash,
     adoptable_mitigations,
     all_mitigations,
-    bip322_tagged_hash,
     compute_bip322_to_spend_txid,
     make_hourglass_v2,
     make_pacts,
@@ -44,10 +43,10 @@ def _mine_block_header(merkle_root: bytes, nbits: int = 0x207FFFFF) -> bytes:
     assert target is not None
     prefix = (
         (0x20000000).to_bytes(4, "little")  # nVersion
-        + (b"\x00" * 32)                    # hashPrevBlock
-        + merkle_root                       # hashMerkleRoot [36:68]
+        + (b"\x00" * 32)  # hashPrevBlock
+        + merkle_root  # hashMerkleRoot [36:68]
         + (1714521600).to_bytes(4, "little")  # nTime
-        + nbits.to_bytes(4, "little")       # nBits [72:76]
+        + nbits.to_bytes(4, "little")  # nBits [72:76]
     )
     for nonce in range(100_000):
         header = prefix + nonce.to_bytes(4, "little")
@@ -75,7 +74,10 @@ def _sign_bip340(secret_int: int, msg: bytes) -> tuple[bytes, bytes]:
     assert r_point is not None
     k = k0 if r_point[1] % 2 == 0 else _SECP256K1_N - k0
     r_bytes = r_point[0].to_bytes(32, "big")
-    e = int.from_bytes(_tagged_hash(b"BIP0340/challenge", r_bytes + pk_xonly + msg), "big") % _SECP256K1_N
+    e = (
+        int.from_bytes(_tagged_hash(b"BIP0340/challenge", r_bytes + pk_xonly + msg), "big")
+        % _SECP256K1_N
+    )
     s = (k + e * d) % _SECP256K1_N
     return pk_xonly, r_bytes + s.to_bytes(32, "big")
 
@@ -236,6 +238,7 @@ def _build_valid_fixtures() -> dict:
 # ---------------------------------------------------------------------
 # PACTs — fail-closed sem fixtures e verificação com fixtures empíricos
 # ---------------------------------------------------------------------
+
 
 def test_pacts_no_coercion():
     m = make_pacts()
@@ -419,25 +422,38 @@ def test_ripemd160_pure_fallback_matches_vectors(monkeypatch):
 def test_ots_rejects_tampered_block_header_invalid_pow_and_legacy_fixture():
     # 1. Cabeçalho com raiz Merkle adulterada
     fixtures_bad_root = _build_valid_fixtures()
-    hdr = bytearray.fromhex(fixtures_bad_root["opentimestamps"]["merkle_proofs"][0]["block_header_hex"])
+    hdr = bytearray.fromhex(
+        fixtures_bad_root["opentimestamps"]["merkle_proofs"][0]["block_header_hex"]
+    )
     hdr[36] ^= 0xFF
     fixtures_bad_root["opentimestamps"]["merkle_proofs"][0]["block_header_hex"] = hdr.hex()
     m_root = make_pacts(runner=FixtureFalsifierRunner(fixtures_bad_root))
-    assert next(a for a in m_root.assumptions if a.name == "opentimestamps_anchoring").status == "falsified"
+    assert (
+        next(a for a in m_root.assumptions if a.name == "opentimestamps_anchoring").status
+        == "falsified"
+    )
 
     # 2. Cabeçalho com PoW impossível (alvo extremamente difícil sem nonce válido)
     fixtures_bad_pow = _build_valid_fixtures()
-    hdr_pow = bytearray.fromhex(fixtures_bad_pow["opentimestamps"]["merkle_proofs"][0]["block_header_hex"])
+    hdr_pow = bytearray.fromhex(
+        fixtures_bad_pow["opentimestamps"]["merkle_proofs"][0]["block_header_hex"]
+    )
     hdr_pow[72:76] = (0x03000001).to_bytes(4, "little")
     fixtures_bad_pow["opentimestamps"]["merkle_proofs"][0]["block_header_hex"] = hdr_pow.hex()
     m_pow = make_pacts(runner=FixtureFalsifierRunner(fixtures_bad_pow))
-    assert next(a for a in m_pow.assumptions if a.name == "opentimestamps_anchoring").status == "falsified"
+    assert (
+        next(a for a in m_pow.assumptions if a.name == "opentimestamps_anchoring").status
+        == "falsified"
+    )
 
     # 3. Fixture legado sem block_header_hex falha fechado sem exceção
     fixtures_legacy = _build_valid_fixtures()
     del fixtures_legacy["opentimestamps"]["merkle_proofs"][0]["block_header_hex"]
     runner_legacy = FixtureFalsifierRunner(fixtures_legacy)
-    assert runner_legacy.run("PACTs", "opentimestamps_anchoring", "opentimestamps_merkle_proof") is False
+    assert (
+        runner_legacy.run("PACTs", "opentimestamps_anchoring", "opentimestamps_merkle_proof")
+        is False
+    )
 
 
 def test_privacy_timing_rejects_violated_window_mismatched_count_and_legacy_fixture():
@@ -446,20 +462,26 @@ def test_privacy_timing_rejects_violated_window_mismatched_count_and_legacy_fixt
     fixtures_win["privacy"]["timing_batches"][0]["commitment_timestamps"] = [1000, 1700]
     fixtures_win["privacy"]["timing_batches"][0]["commitments_in_batch"] = 2
     m_win = make_pacts(runner=FixtureFalsifierRunner(fixtures_win))
-    assert next(a for a in m_win.assumptions if a.name == "privacy_preservation").status == "falsified"
+    assert (
+        next(a for a in m_win.assumptions if a.name == "privacy_preservation").status == "falsified"
+    )
 
     # 2. Contagem divergente de commitment_timestamps
     fixtures_cnt = _build_valid_fixtures()
     fixtures_cnt["privacy"]["timing_batches"][0]["commitments_in_batch"] = 99
     m_cnt = make_pacts(runner=FixtureFalsifierRunner(fixtures_cnt))
-    assert next(a for a in m_cnt.assumptions if a.name == "privacy_preservation").status == "falsified"
+    assert (
+        next(a for a in m_cnt.assumptions if a.name == "privacy_preservation").status == "falsified"
+    )
 
     # 3. k-anonimato insuficiente (< 2 timestamps)
     fixtures_k1 = _build_valid_fixtures()
     fixtures_k1["privacy"]["timing_batches"][0]["commitment_timestamps"] = [1000]
     fixtures_k1["privacy"]["timing_batches"][0]["commitments_in_batch"] = 1
     m_k1 = make_pacts(runner=FixtureFalsifierRunner(fixtures_k1))
-    assert next(a for a in m_k1.assumptions if a.name == "privacy_preservation").status == "falsified"
+    assert (
+        next(a for a in m_k1.assumptions if a.name == "privacy_preservation").status == "falsified"
+    )
 
     # 4. Fixture legado sem commitment_timestamps falha fechado sem exceção
     fixtures_legacy = _build_valid_fixtures()
@@ -471,6 +493,7 @@ def test_privacy_timing_rejects_violated_window_mismatched_count_and_legacy_fixt
 # ---------------------------------------------------------------------
 # Hourglass V2
 # ---------------------------------------------------------------------
+
 
 def test_hourglass_mild_coercion():
     m = make_hourglass_v2()
@@ -524,6 +547,7 @@ def test_hourglass_v2_daily_rate_and_236_day_drainage():
 # Quantum-Agile
 # ---------------------------------------------------------------------
 
+
 def test_quantum_agile_no_coercion():
     m = make_quantum_agile()
     assert m.coercion == CoercionLevel.NONE
@@ -545,9 +569,7 @@ def test_quantum_agile_verified_with_nist_pqc_fixtures(tmp_path):
     fixtures = _build_valid_fixtures()
     fixture_dir = tmp_path / "fixtures"
     fixture_dir.mkdir()
-    (fixture_dir / "nist_pqc.json").write_text(
-        json.dumps(fixtures["nist_pqc"]), encoding="utf-8"
-    )
+    (fixture_dir / "nist_pqc.json").write_text(json.dumps(fixtures["nist_pqc"]), encoding="utf-8")
     runner = FixtureFalsifierRunner.from_path(fixture_dir)
 
     m = make_quantum_agile(runner=runner)
@@ -559,7 +581,9 @@ def test_quantum_agile_verified_with_nist_pqc_fixtures(tmp_path):
 def test_quantum_agile_falsified_on_insufficient_families_or_bad_overhead():
     fixtures = _build_valid_fixtures()
     fixtures["nist_pqc"]["families"] = fixtures["nist_pqc"]["families"][:2]
-    fixtures["nist_pqc"]["benchmarks"]["measurements"][0]["signature_bytes"] = 64  # ratio 1.0 < 10.0
+    fixtures["nist_pqc"]["benchmarks"]["measurements"][0]["signature_bytes"] = (
+        64  # ratio 1.0 < 10.0
+    )
 
     runner = FixtureFalsifierRunner(fixtures)
     m = make_quantum_agile(runner=runner)
@@ -571,6 +595,7 @@ def test_quantum_agile_falsified_on_insufficient_families_or_bad_overhead():
 # ---------------------------------------------------------------------
 # Catálogo
 # ---------------------------------------------------------------------
+
 
 def test_all_mitigations_count():
     ms = all_mitigations()
@@ -599,8 +624,7 @@ def test_coercion_gradient():
     """PACTs < Hourglass < BIP-361 < Burn em termos de coerção."""
     pacts = make_pacts()
     hourglass = make_hourglass_v2()
-    order = [CoercionLevel.NONE, CoercionLevel.MILD,
-             CoercionLevel.HIGH, CoercionLevel.CONFISCATORY]
+    order = [CoercionLevel.NONE, CoercionLevel.MILD, CoercionLevel.HIGH, CoercionLevel.CONFISCATORY]
     assert order.index(pacts.coercion) < order.index(hourglass.coercion)
 
 
