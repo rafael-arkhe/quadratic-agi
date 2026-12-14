@@ -6,10 +6,12 @@ exclude-dependencies = ["boolcrypt"]
 
 [tool.uv.workspace]
 members = [
+    "packages/agievm-client",
     "packages/arkhe-attestation",
     "packages/q-agi",
     "packages/quadratic-agi",
     "tools/cross_verification",
+    "tools/agievm_verifier",
     "causal-topological-blockchain",
 ]
 

@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Janela controlada de verificação dual para assinaturas RFC-0002 legadas com contexto vazio (&[]).
+# Remoção planejada após 2027-06-30T00:00:00Z. Nunca expõe assinatura com contexto vazio.
+legacy-empty-ctx-verify = []
+
 [dependencies]
 blake3.workspace = true
 ed25519-dalek.workspace = true

@@ -707,6 +707,44 @@ mod tests {
     }
 
     #[test]
+    fn tampered_guardrail_delta_after_signing_rejected() {
+        let sk1 = SigningKey::generate(&mut OsRng);
+        let sk2 = SigningKey::generate(&mut OsRng);
+        let gov = RsiMitigations::with_authorized_verifiers(
+            10,
+            2,
+            vec![sk1.verifying_key(), sk2.verifying_key()],
+        );
+        let mut tampered = make_package(b"pkg-guardrail-tamper", true, &[&sk1, &sk2], 10);
+        // Even a non-weakening post-signing mutation (e.g. raising proposed_min_quorum)
+        // must invalidate the signed update_hash.
+        tampered.guardrail_delta.proposed_min_quorum += 1;
+        assert_eq!(
+            gov.verify_model_update(&tampered),
+            VerificationOutcome::Fail
+        );
+    }
+
+    #[test]
+    fn tampered_envelope_after_signing_rejected() {
+        let sk1 = SigningKey::generate(&mut OsRng);
+        let sk2 = SigningKey::generate(&mut OsRng);
+        let gov = RsiMitigations::with_authorized_verifiers(
+            10,
+            2,
+            vec![sk1.verifying_key(), sk2.verifying_key()],
+        );
+        let mut tampered = make_package(b"pkg-envelope-tamper", true, &[&sk1, &sk2], 10);
+        // Even an in-bounds post-signing mutation to observed_weight_delta_bps
+        // must invalidate the signed update_hash.
+        tampered.envelope.observed_weight_delta_bps = 300;
+        assert_eq!(
+            gov.verify_model_update(&tampered),
+            VerificationOutcome::Fail
+        );
+    }
+
+    #[test]
     fn post_signing_mutation_of_guardrail_delta_or_envelope_fails_verification() {
         let sk1 = SigningKey::generate(&mut OsRng);
         let sk2 = SigningKey::generate(&mut OsRng);

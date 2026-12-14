@@ -12,6 +12,7 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "agi-core",
     "arkhe-attestation",
     "causal-topological-blockchain",
     "cross-verification",
@@ -34,6 +35,20 @@ sdist = { url = "https://files.pythonhosted.org/packages/d0/4f/d79676ab82f2e42fc
 wheels = [
     { url = "https://files.pythonhosted.org/packages/58/0a/a10b45aab35b175aded078a462dc8d0c698f5b13946e7cb0869097b78bb6/absl_py-2.5.0-py3-none-any.whl", hash = "sha256:0f17b89f2a4eaaedc4f28c622998aa690564b3012a396a4ffad0821007fe03ba", size = 137410, upload-time = "2026-07-03T10:57:46.735Z" },
 ]
+
+[[package]]
+name = "agi-core"
+version = "0.1.0"
+source = { editable = "packages/agi-core" }
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" }]
+provides-extras = ["dev"]
 
 [[package]]
 name = "arkhe-attestation"
