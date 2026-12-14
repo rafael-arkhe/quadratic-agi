@@ -1,0 +1,78 @@
+{
+  "schema_version": "arkhe-t3-v1",
+  "amendment": "T3",
+  "t3_date": "2026-12-13T17:22:35Z",
+  "predecessor": {
+    "manifest": "../arkhe-t2/T2.json",
+    "sha256": "f38cc61ea16ea461ef7fd5f9ecade5faad3d837434cbe217d384fd9dd9b7a7a5",
+    "git_commit": "993e82590d888fa184c12e5365f0297b7967f295",
+    "immutable": true
+  },
+  "supersedes_artifacts": [
+    {
+      "path": "../spec/mmr-profile-v1.md",
+      "predecessor_manifest": "../arkhe-t0/T0.json",
+      "predecessor_sha256": "726cbbc3fcc83f119e4da52510622ffa2d5511d232100c8db200eb37388f6f8a",
+      "new_sha256": "21511df9b3f1959b21dae0e5673dd2b99a1de3354626b4b226f9ff64480e30a3",
+      "reason": "Sela formalmente a tradução canônica pt-BR de spec/mmr-profile-v1.md conforme docs/i18n-manifest.json preservando o marco histórico T0 imutável no commit 9a951b9c732fc9b5054b894a1c2c121efbd6ec42."
+    }
+  ],
+  "scope": {
+    "normative": [
+      "../spec/mmr-profile-v1.md"
+    ],
+    "predecessor": [
+      "../arkhe-t2/T2.json"
+    ],
+    "descriptive": [
+      "README.md"
+    ]
+  },
+  "hash_algorithm": "sha256-hex-lowercase",
+  "artifacts": [
+    {
+      "path": "README.md",
+      "sha256": "c921ab432b99764d948feb9bf2a66cbd9778fbe46c878c59e5376d5e6c2c8b28",
+      "tau": "LEMMA",
+      "normative": false,
+      "note": "enquadramento público da emenda T3 em pt-BR"
+    },
+    {
+      "path": "../arkhe-t2/T2.json",
+      "sha256": "f38cc61ea16ea461ef7fd5f9ecade5faad3d837434cbe217d384fd9dd9b7a7a5",
+      "tau": "LEMMA",
+      "normative": false,
+      "note": "manifesto predecessor imutável T2 (encadeamento criptográfico)"
+    },
+    {
+      "path": "../spec/mmr-profile-v1.md",
+      "sha256": "21511df9b3f1959b21dae0e5673dd2b99a1de3354626b4b226f9ff64480e30a3",
+      "tau": "THEOREM",
+      "normative": true,
+      "note": "versão canônica em pt-BR do perfil normativo Arkhe MMR v1 (AKG-MMR-v1), substituindo o selo original de T0"
+    }
+  ],
+  "claims": [
+    {
+      "id": "T3-C-001",
+      "text": "A emenda T3 sela a versão canônica pt-BR de spec/mmr-profile-v1.md (SHA-256 21511df9b3f1959b21dae0e5673dd2b99a1de3354626b4b226f9ff64480e30a3) mantendo o marco T0 íntegro em seu commit histórico 9a951b9c732fc9b5054b894a1c2c121efbd6ec42 e a paridade bilíngue estrita em docs/i18n-manifest.json.",
+      "tau": "THEOREM",
+      "evidence": "spec/mmr-profile-v1.md; docs/i18n-manifest.json; arkhe-t0/verify_t0.sh --superseded-by ../arkhe-t3/T3.json",
+      "falsifier": "qualquer divergência de SHA-256 em spec/mmr-profile-v1.md ou assinatura inválida/ausente em T3.json deve falhar em modo fail-closed"
+    }
+  ],
+  "signatures": {
+    "git_commit": "3dfc5a7f16f08e2244e1e0ec6848dbe191f23ca7",
+    "git_allowed_signers": "allowed_signers",
+    "sigstore_bundle": "T3.json.bundle",
+    "cosign_public_key": "cosign.pub"
+  },
+  "amendment_policy": {
+    "t0_immutable": true,
+    "t1_immutable": true,
+    "t2_immutable": true,
+    "t3_immutable": true,
+    "new_amendment_requires": "T4 com novo T4.json e nova assinatura",
+    "old_manifests_stay_public": true
+  }
+}
