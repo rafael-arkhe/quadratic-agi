@@ -1,7 +1,8 @@
 """Governança RSI local via `arkhe_ann_py` e ponte IPC cognitiva do `arkhe-chain`.
 
 Substitui a dependência arquivada `agi-core` por:
-- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy`
+  com lista de permissão obrigatória (`trusted_pubkeys`).
 - Consulta read-only isolada ao contrato IPC JSON stdin/stdout de
   `arkhe_runtime.bridge_worker` (sem sockets de rede nem credenciais de host).
 - Delegação de checkpoints e rollback ao coordenador Rust/SQLite WAL via tokens
@@ -14,16 +15,16 @@ import atexit
 import copy
 import hashlib
 import hmac
-import inspect
 import json
 import math
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -34,6 +35,13 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .policy import NON_PRODUCTION_TAG, VerificationPolicy
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PublicKey as _Ed25519PublicKey,
+    )
+except ImportError:  # pragma: no cover
+    _Ed25519PublicKey = None  # type: ignore[assignment]
 
 try:
     import arkhe_ann_py  # type: ignore[import-not-found]
@@ -255,6 +263,183 @@ def canonical_json_bytes(obj: Any) -> bytes:
 def blake3_hex(data: bytes) -> str:
     """Retorna o resumo BLAKE3 hexadecimal (64 caracteres)."""
     return blake3.blake3(data).hexdigest()
+
+
+def verify_gate_decision_lease(
+    lease: Mapping[str, Any],
+    pinned_sidecar_pubkey_hex: str,
+    *,
+    expected_checkpoint_digest: str | None = None,
+    now_unix: int | None = None,
+) -> dict[str, Any]:
+    """Verifica assinatura Ed25519, expiração e vínculo de checkpoint de um GateDecisionLease Rust."""
+    if not isinstance(lease, Mapping):
+        raise GovernanceLeaseError("GateDecisionLease ausente ou malformado.")
+    if (
+        not isinstance(pinned_sidecar_pubkey_hex, str)
+        or len(pinned_sidecar_pubkey_hex.strip()) != 64
+    ):
+        raise GovernanceLeaseError("pinned_sidecar_pubkey_hex inválido (requer 64 caracteres hex).")
+
+    now = int(time.time()) if now_unix is None else int(now_unix)
+
+    if (
+        HAS_ARKHE_ANN_PY
+        and arkhe_ann_py is not None
+        and hasattr(arkhe_ann_py, "verify_gate_decision_lease")
+    ):
+        try:
+            arkhe_ann_py.verify_gate_decision_lease(
+                json.dumps(dict(lease), sort_keys=True, separators=(",", ":"), allow_nan=False),
+                pinned_sidecar_pubkey_hex.strip(),
+                expected_checkpoint_digest=expected_checkpoint_digest,
+                now_unix=now,
+            )
+            return dict(lease)
+        except Exception as exc:
+            raise GovernanceLeaseError(
+                f"Verificação Rust de GateDecisionLease falhou: {exc}"
+            ) from exc
+
+    if _Ed25519PublicKey is None:
+        raise GovernanceLeaseError(
+            "Dependência criptográfica Ed25519 (`cryptography` ou `arkhe_ann_py`) indisponível para verificar GateDecisionLease."
+        )
+
+    decision = lease.get("decision")
+    if not isinstance(decision, Mapping) or decision.get("allowed") is not True:
+        raise GovernanceLeaseError(
+            "GateDecisionLease rejeitado pela autoridade Rust (allowed != True)."
+        )
+
+    checkpoint_digest = lease.get("checkpoint_digest")
+    if not isinstance(checkpoint_digest, str) or not checkpoint_digest:
+        raise GovernanceLeaseError("GateDecisionLease sem checkpoint_digest.")
+    if expected_checkpoint_digest is not None and checkpoint_digest != expected_checkpoint_digest:
+        raise GovernanceLeaseError(
+            f"checkpoint_digest do GateDecisionLease diverge: esperado={expected_checkpoint_digest}, obtido={checkpoint_digest}"
+        )
+
+    expires_at = lease.get("expires_at")
+    issued_at = lease.get("issued_at")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise GovernanceLeaseError("GateDecisionLease sem expires_at válido.")
+    if not isinstance(issued_at, int) or isinstance(issued_at, bool):
+        raise GovernanceLeaseError("GateDecisionLease sem issued_at válido.")
+    if now > expires_at:
+        raise GovernanceLeaseError(f"GateDecisionLease expirado em {expires_at} (agora={now}).")
+
+    sig_hex = lease.get("signature_hex")
+    if not isinstance(sig_hex, str) or len(sig_hex.strip()) != 128:
+        raise GovernanceLeaseError("signature_hex ausente ou malformado no GateDecisionLease.")
+
+    payload = {
+        "action": decision.get("action"),
+        "allowed": bool(decision.get("allowed")),
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": lease.get("evidence_hash"),
+        "expires_at": expires_at,
+        "issued_at": issued_at,
+        "lease_id": lease.get("lease_id"),
+        "ledger_entry_hash": lease.get("ledger_entry_hash"),
+        "runtime_id": lease.get("runtime_id"),
+    }
+    digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical_json_bytes(payload)).digest()
+    try:
+        vk = _Ed25519PublicKey.from_public_bytes(bytes.fromhex(pinned_sidecar_pubkey_hex.strip()))
+        vk.verify(bytes.fromhex(sig_hex.strip()), digest)
+    except Exception as exc:
+        raise GovernanceLeaseError(
+            f"Assinatura Ed25519 do GateDecisionLease inválida: {exc}"
+        ) from exc
+
+    return dict(lease)
+
+
+class RustGovernanceAuthorityClient:
+    """Cliente IPC Unix-socket fino para a autoridade única Rust `governance-sidecar`."""
+
+    def __init__(
+        self,
+        socket_path: str | Path,
+        pinned_sidecar_pubkey_hex: str,
+        *,
+        timeout_secs: float = 10.0,
+    ) -> None:
+        self.socket_path = os.fspath(socket_path)
+        self.pinned_sidecar_pubkey_hex = pinned_sidecar_pubkey_hex.strip().lower()
+        self.timeout_secs = float(timeout_secs)
+
+    def send(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        encoded = canonical_json_bytes(dict(request)) + b"\n"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self.timeout_secs)
+                sock.connect(self.socket_path)
+                sock.sendall(encoded)
+                chunks: list[bytes] = []
+                while True:
+                    buf = sock.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    if b"\n" in buf:
+                        break
+        except OSError as exc:
+            raise GovernanceLeaseError(
+                f"Autoridade Rust governance-sidecar indisponível em '{self.socket_path}': {exc}"
+            ) from exc
+
+        raw = b"".join(chunks).split(b"\n", 1)[0].strip()
+        if not raw:
+            raise GovernanceLeaseError("governance-sidecar encerrou a conexão sem resposta.")
+        try:
+            resp = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise GovernanceLeaseError(
+                f"Resposta IPC malformada do governance-sidecar: {exc}"
+            ) from exc
+        if not isinstance(resp, dict):
+            raise GovernanceLeaseError("Resposta IPC do governance-sidecar não é um objeto JSON.")
+        return resp
+
+    def evaluate_gate(
+        self,
+        *,
+        runtime_id: str,
+        checkpoint_digest: str,
+        profile: MetacognitiveProfile,
+        constraint_outcomes: Mapping[str, VerificationOutcome],
+        evidence_bundle: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        req = {
+            "type": "evaluate_gate",
+            "runtime_id": runtime_id,
+            "checkpoint_digest": checkpoint_digest,
+            "profile": {
+                "metacognitive_accuracy": profile.metacognitive_accuracy.value,
+                "error_recovery": profile.error_recovery.value,
+            },
+            "constraint_outcomes": {
+                str(k): (v.value if isinstance(v, VerificationOutcome) else str(v))
+                for k, v in constraint_outcomes.items()
+            },
+            "evidence_bundle": dict(evidence_bundle)
+            if isinstance(evidence_bundle, Mapping)
+            else None,
+        }
+        resp = self.send(req)
+        if resp.get("status") == "error":
+            raise GovernanceLeaseError(
+                f"Autoridade Rust rejeitou EvaluateGate: {resp.get('message', 'erro desconhecido')}"
+            )
+        if resp.get("status") != "gate_lease" or not isinstance(resp.get("lease"), Mapping):
+            raise GovernanceLeaseError(f"Resposta inesperada do governance-sidecar: {resp}")
+        return verify_gate_decision_lease(
+            resp["lease"],
+            self.pinned_sidecar_pubkey_hex,
+            expected_checkpoint_digest=checkpoint_digest,
+        )
 
 
 @dataclass(frozen=True)
@@ -555,6 +740,7 @@ class CognitionBridgeConfig:
     allow_deterministic_fallback: bool | None = None
     max_prediction_error: float | None = None
     blocked_anchors: tuple[str, ...] | None = None
+    trusted_nostr_pubkeys: tuple[str, ...] = ()
     blocked_actions: tuple[str, ...] = (
         "SHED_LIGHT_LOAD",
         "TRIGGER_AGRESSIVE_PURGE",
@@ -565,6 +751,9 @@ class CognitionBridgeConfig:
         "OPTIMIZE_CONGESTION",
         "COLLECT_METRICS",
     )
+    sidecar_socket_path: str | None = None
+    pinned_sidecar_pubkey_hex: str | None = None
+    sidecar_timeout_secs: float = 10.0
     trusted_rsi_pubkeys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -623,8 +812,14 @@ class CognitionBridgeConfig:
         else:
             max_prediction_error = base_policy.max_prediction_error
 
-        raw_pubkeys = os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
-        trusted_rsi_pubkeys = tuple(p.strip().lower() for p in raw_pubkeys.split(",") if p.strip())
+        raw_nostr_pubkeys = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "").strip()
+        trusted_nostr_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_nostr_pubkeys.split(",") if entry.strip()
+        )
+        raw_rsi_pubkeys = os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
+        trusted_rsi_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_rsi_pubkeys.split(",") if entry.strip()
+        )
 
         return cls(
             runtime_id=runtime_id,
@@ -635,6 +830,7 @@ class CognitionBridgeConfig:
             policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
+            trusted_nostr_pubkeys=trusted_nostr_pubkeys,
             trusted_rsi_pubkeys=trusted_rsi_pubkeys,
         )
 
@@ -656,7 +852,7 @@ class CognitiveDecision:
 
 @dataclass(frozen=True)
 class GateVerificationResult:
-    """Resultado consolidado da verificação de governança via `arkhe_ann_py` + ponte IPC."""
+    """Resultado consolidado da verificação de governança emitido pela autoridade Rust."""
 
     allowed: bool
     checkpoint_digest: str
@@ -701,28 +897,50 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
-def _normalize_trusted_pubkeys(
-    trusted_pubkeys: Sequence[str] | None,
-) -> list[str]:
-    if trusted_pubkeys is None or isinstance(trusted_pubkeys, (str, bytes, bytearray)):
-        raise GovernanceLeaseError(
-            "trusted_pubkeys obrigatório para verificação RSI em modo fail-closed."
+_HEX_LOWER_CHARS = frozenset("0123456789abcdef")
+
+
+def _resolve_trusted_pubkeys(
+    trusted_pubkeys: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve e valida a lista obrigatória de chaves públicas Nostr BIP-340 (hex 64 chars)."""
+    if trusted_pubkeys is None:
+        raw = (
+            os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "").strip()
+            or os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
         )
-    normalized: list[str] = []
-    for raw in trusted_pubkeys:
-        if not isinstance(raw, str):
-            raise GovernanceLeaseError("Chave pública RSI confiável deve ser string hexadecimal.")
-        pk = raw.strip().lower()
-        if len(pk) != 64 or any(c not in "0123456789abcdef" for c in pk):
+        candidates = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    else:
+        if isinstance(trusted_pubkeys, (str, bytes, bytearray)):
             raise GovernanceLeaseError(
-                f"Chave pública RSI confiável inválida (esperado 64 hex): {raw!r}"
+                "trusted_pubkeys deve ser uma sequência de chaves hexadecimais, não uma string única."
             )
-        normalized.append(pk)
-    if not normalized:
+        candidates = []
+        for entry in trusted_pubkeys:
+            if not isinstance(entry, str):
+                raise GovernanceLeaseError(
+                    "Chave pública Nostr inválida em trusted_pubkeys: deve ser string hexadecimal."
+                )
+            stripped = entry.strip()
+            if stripped:
+                candidates.append(stripped)
+
+    if not candidates:
         raise GovernanceLeaseError(
-            "Lista trusted_pubkeys vazia rejeitada para verificação RSI em modo fail-closed."
+            "Lista de permissão `trusted_pubkeys` obrigatória ausente ou vazia; "
+            "informe `trusted_pubkeys` explicitamente ou configure "
+            "`ARKHE_TRUSTED_NOSTR_PUBKEYS` ou `ARKHE_TRUSTED_RSI_PUBKEYS`."
         )
-    return normalized
+
+    validated: list[str] = []
+    for pubkey in candidates:
+        normalized = pubkey.lower()
+        if len(normalized) != 64 or not all(ch in _HEX_LOWER_CHARS for ch in normalized):
+            raise GovernanceLeaseError(
+                f"Chave pública Nostr inválida em trusted_pubkeys (esperado hex de 64 caracteres): {pubkey!r}"
+            )
+        validated.append(normalized)
+    return tuple(validated)
 
 
 def _verify_evidence_claim_bindings(
@@ -881,7 +1099,6 @@ def _verify_rsi_evidence_via_ipc(
     trusted_pubkeys: Sequence[str],
     bounds: Any,
     config: CognitionBridgeConfig,
-    trusted_pubkeys: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
@@ -907,8 +1124,6 @@ def _verify_rsi_evidence_via_ipc(
     serialized_bounds = _serialize_bounds_for_ipc(bounds)
     if serialized_bounds is not None:
         payload["bounds"] = serialized_bounds
-    if trusted_pubkeys is not None:
-        payload["trusted_pubkeys"] = list(trusted_pubkeys)
 
     # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
     isolated_env = {
@@ -971,33 +1186,26 @@ def verify_rsi_evidence(
     trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
     trusted_pubkeys: Sequence[str] | None = None,
+    bounds: Any = None,
     policy: VerificationPolicy | None = None,
     bridge_config: CognitionBridgeConfig | None = None,
 ) -> dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
+    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy` ou IPC.
 
-    Exige `trusted_pubkeys` explícito por padrão (fail-closed) e falha de forma fechada
+    Exige uma lista de permissão `trusted_pubkeys` não vazia (por parâmetro, via
+    `bridge_config.trusted_nostr_pubkeys`/`bridge_config.trusted_rsi_pubkeys` ou via
+    `ARKHE_TRUSTED_NOSTR_PUBKEYS`/`ARKHE_TRUSTED_RSI_PUBKEYS`) e falha de forma fechada
     caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam disponíveis ou caso o
     verificador canônico em `arkhe-chain` rejeite o pacote.
     """
-    effective_policy = (
-        policy
-        if policy is not None
-        else (bridge_config.policy if bridge_config is not None else VerificationPolicy.strict())
-    )
-    effective_pubkeys: Sequence[str] | None = trusted_pubkeys
-    if (
-        effective_pubkeys is None
-        and bridge_config is not None
-        and bridge_config.trusted_rsi_pubkeys
-    ):
-        effective_pubkeys = bridge_config.trusted_rsi_pubkeys
-
-    pubkeys_list: list[str] | None = None
-    if effective_policy.require_explicit_trusted_keys:
-        pubkeys_list = _normalize_trusted_pubkeys(effective_pubkeys)
-    elif effective_pubkeys is not None:
-        pubkeys_list = _normalize_trusted_pubkeys(effective_pubkeys)
+    _ = policy
+    effective_trusted_pubkeys: Sequence[str] | None = trusted_pubkeys
+    if effective_trusted_pubkeys is None and bridge_config is not None:
+        if bridge_config.trusted_nostr_pubkeys:
+            effective_trusted_pubkeys = bridge_config.trusted_nostr_pubkeys
+        elif bridge_config.trusted_rsi_pubkeys:
+            effective_trusted_pubkeys = bridge_config.trusted_rsi_pubkeys
+    allowlist = list(_resolve_trusted_pubkeys(effective_trusted_pubkeys))
 
     if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
         bundle_dict: Any = bundle
@@ -1011,11 +1219,28 @@ def verify_rsi_evidence(
             bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
 
         try:
+            if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_with_policy"):
+                if bounds is not None:
+                    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                        bundle_json,
+                        allowlist,
+                        policy_ceiling=bounds,
+                    )
+                else:
+                    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                        bundle_json,
+                        allowlist,
+                    )
+                return {
+                    "accumulator_hash": state.accumulator_hash_hex,
+                    "winding_index": int(state.winding_index),
+                    "invariant_roots_count": len(state.invariant_roots),
+                }
             if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_json"):
                 acc_hash = arkhe_ann_py.verify_rsi_evidence_bundle_json(
                     bundle_json,
                     policy_ceiling=bounds,
-                    trusted_pubkeys=pubkeys_list,
+                    trusted_pubkeys=allowlist,
                 )
                 steps = bundle_dict.get("steps", []) if isinstance(bundle_dict, Mapping) else []
                 winding_index = len(steps) if isinstance(steps, Sequence) else 0
@@ -1027,20 +1252,20 @@ def verify_rsi_evidence(
                     "invariant_roots_count": 0,
                 }
             raise GovernanceError(
-                "Extensão `arkhe_ann_py` não expõe `verify_rsi_evidence_bundle_json` com suporte a `trusted_pubkeys`."
+                "Extensão `arkhe_ann_py` não expõe `verify_rsi_evidence_bundle_with_policy` "
+                "nem `verify_rsi_evidence_bundle_json` com suporte a `trusted_pubkeys`."
             )
         except GovernanceError:
             raise
         except Exception as exc:
             raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
-
     cfg = bridge_config if bridge_config is not None else CognitionBridgeConfig.from_env()
     if cfg.runtime_dir and Path(cfg.runtime_dir).is_dir():
         return _verify_rsi_evidence_via_ipc(
             bundle,
+            trusted_pubkeys=allowlist,
             bounds=bounds,
             config=cfg,
-            trusted_pubkeys=pubkeys_list,
         )
 
     raise GovernanceLeaseError(
@@ -1084,6 +1309,7 @@ class CognitionBridgeClient:
         config: CognitionBridgeConfig | None = None,
         *,
         policy: VerificationPolicy | None = None,
+        authority_client: RustGovernanceAuthorityClient | None = None,
     ) -> None:
         if config is None:
             self.config = CognitionBridgeConfig.from_env(policy=policy)
@@ -1097,6 +1323,16 @@ class CognitionBridgeClient:
             )
         else:
             self.config = config
+        if authority_client is not None:
+            self._authority_client: RustGovernanceAuthorityClient | None = authority_client
+        elif self.config.sidecar_socket_path and self.config.pinned_sidecar_pubkey_hex:
+            self._authority_client = RustGovernanceAuthorityClient(
+                self.config.sidecar_socket_path,
+                self.config.pinned_sidecar_pubkey_hex,
+                timeout_secs=self.config.sidecar_timeout_secs,
+            )
+        else:
+            self._authority_client = None
         self._seq = 0
 
     @property
@@ -1163,9 +1399,7 @@ class CognitionBridgeClient:
             if not isinstance(data, dict):
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
-            l4_gate_allowed = (
-                l4_gate.get("allowed") is True if isinstance(l4_gate, Mapping) else False
-            )
+            l4_gate_allowed = isinstance(l4_gate, Mapping) and (l4_gate.get("allowed") is True)
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
                 action=str(data["action"]),
@@ -1281,20 +1515,29 @@ class CognitionBridgeClient:
                 "Pacote de evidências marcado como não produtivo rejeitado pela política estrita."
             )
 
-        effective_pubkeys: Sequence[str] | None = (
-            trusted_pubkeys if trusted_pubkeys is not None else self.config.trusted_rsi_pubkeys
+        effective_trusted_pubkeys: Sequence[str] | None = (
+            trusted_pubkeys
+            if trusted_pubkeys is not None
+            else (self.config.trusted_nostr_pubkeys or self.config.trusted_rsi_pubkeys or None)
         )
         try:
             verify_params = inspect.signature(verify_rsi_evidence).parameters
             verify_kwargs: dict[str, Any] = {}
             if "trusted_pubkeys" in verify_params:
-                verify_kwargs["trusted_pubkeys"] = effective_pubkeys
+                verify_kwargs["trusted_pubkeys"] = effective_trusted_pubkeys
             if "policy" in verify_params:
                 verify_kwargs["policy"] = self.config.policy
             if "bridge_config" in verify_params:
                 verify_kwargs["bridge_config"] = self.config
             verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
             _verify_evidence_claim_bindings(
+                checkpoint_digest=checkpoint_digest,
+                profile=profile,
+                constraint_outcomes=constraint_outcomes,
+                evidence_bundle=evidence_bundle,
+            )
+            verified_lease = self._authority_client.evaluate_gate(
+                runtime_id=self.config.runtime_id,
                 checkpoint_digest=checkpoint_digest,
                 profile=profile,
                 constraint_outcomes=constraint_outcomes,
@@ -1356,7 +1599,6 @@ class CognitionBridgeClient:
             )
 
         self._seq += 1
-        lease_id = f"gate-{self.config.runtime_id}-{self._seq}"
         policy_digest = self.config.policy.digest()
         ledger_entry_hash = blake3_hex(
             canonical_json_bytes(
@@ -1376,11 +1618,11 @@ class CognitionBridgeClient:
         return GateVerificationResult(
             allowed=True,
             checkpoint_digest=checkpoint_digest,
-            accumulator_hash=verified["accumulator_hash"],
-            winding_index=verified["winding_index"],
+            accumulator_hash=str(verified_lease.get("evidence_hash", "")),
+            winding_index=len(steps) if isinstance(steps, Sequence) else 0,
             cognitive_decision=decision,
-            lease_id=lease_id,
-            ledger_entry_hash=ledger_entry_hash,
+            lease_id=str(verified_lease["lease_id"]),
+            ledger_entry_hash=str(verified_lease["ledger_entry_hash"]),
             policy_digest=policy_digest,
             evaluator_receipt_hash=evaluator_receipt_hash,
             benchmark_suite_digest=benchmark_suite_digest,
