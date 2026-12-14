@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_accept_allowed_when_policy_enabled_and_at_least_one_test_passes() {
+    fn auto_accept_allowed_when_policy_enabled_and_signed_bundle_passes() {
         let (key, keys) = verifier_keys();
         let record = sample_record();
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
@@ -344,25 +344,10 @@ mod tests {
     }
 
     #[test]
-    fn zero_tests_never_auto_accepts_even_when_policy_allows() {
-        let (key, keys) = verifier_keys();
-        let record = sample_record();
-        let bundle = signed_bundle(&record, vec![], true, &key, VERIFIER_ID);
-        let router = ReviewRouter::new(ReviewPolicy {
-            max_diff_digest_allowed_to_autaccept: true,
-            ..ReviewPolicy::default()
-        });
-        assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
-            ReviewDecision::ReviewRequired
-        );
-    }
-
-    #[test]
     fn rejects_missing_tampered_untrusted_or_diff_mismatched_bundle_even_if_worker_tests_exit_zero()
     {
         let (key, keys) = verifier_keys();
-        let record = sample_record();
+        let record = sample_record(); // worker-reported BashOutput has exit_code: 0
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
@@ -405,20 +390,14 @@ mod tests {
     }
 
     #[test]
-    fn failed_tests_within_threshold_requires_review() {
+    fn zero_executed_tests_never_auto_accepts_even_when_policy_allows() {
         let (key, keys) = verifier_keys();
         let record = sample_record();
-        let bundle = signed_bundle(
-            &record,
-            vec![passing_summary(), failing_summary()],
-            false,
-            &key,
-            VERIFIER_ID,
-        );
+        let bundle = signed_bundle(&record, vec![], true, &key, VERIFIER_ID);
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             max_failed_tests_for_review: 1,
-            reject_on_any_failure: true,
+            reject_on_any_failure: false,
             ..ReviewPolicy::default()
         });
         assert_eq!(
@@ -442,6 +421,29 @@ mod tests {
         assert_eq!(
             router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::AutoReject
+        );
+    }
+
+    #[test]
+    fn failed_tests_within_threshold_requires_review() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(
+            &record,
+            vec![passing_summary(), failing_summary()],
+            false,
+            &key,
+            VERIFIER_ID,
+        );
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            max_failed_tests_for_review: 1,
+            reject_on_any_failure: true,
+            ..ReviewPolicy::default()
+        });
+        assert_eq!(
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            ReviewDecision::ReviewRequired
         );
     }
 
