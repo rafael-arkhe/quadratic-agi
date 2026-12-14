@@ -599,7 +599,7 @@ pub enum ContainmentRejection {
         expected: ContentHash,
         found: ContentHash,
     },
-    #[error("trusted key registry has no pinned model_weights_hash — failing closed")]
+    #[error("pinned model_weights_hash is not configured in TrustedKeyRegistry — failing closed")]
     MissingPinnedModelWeightsHash,
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
@@ -984,10 +984,11 @@ impl ContainmentGate {
     }
 
     /// Phase 1: Pre-dispatch authorization.
-    /// Rejects any safety-plane override attempt, unconditionally enforces Ed25519-signed
-    /// `Evidence::SafetyClearance` with a pinned `model_weights_hash`, checks `JournalStore`
-    /// and `policy_digest`, enforces non-empty pre-dispatch evidence requirements, and
-    /// returns a sealed `DispatchPermit` on success.
+    /// Rejects any safety-plane override attempt, unconditionally requires an Ed25519-signed
+    /// `Evidence::SafetyClearance` verified against a registered `SignerRole::SafetyPlane` key
+    /// and a non-zero pinned model weights hash, checks `JournalStore` and `policy_digest`,
+    /// enforces non-empty pre-dispatch evidence requirements, and returns a sealed
+    /// `DispatchPermit` on success.
     pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
