@@ -11,10 +11,9 @@ Uso:
 """
 
 import argparse
-from dataclasses import asdict, replace
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from .core.quadratic_audit_v7 import HAS_BOOLCRYPT, audit, gillot_langevin_reference
 from .governance import (
@@ -65,7 +64,8 @@ def main(argv=None):
         help="Suprimir progresso",
     )
     p_audit.add_argument(
-        "--allow-indeterminate", action="store_true",
+        "--allow-indeterminate",
+        action="store_true",
         help="Permitir auditoria com equivalência AGL indeterminada para k >= 5 sem boolcrypt",
     )
 
@@ -74,74 +74,37 @@ def main(argv=None):
         help="Verifica pacote de evidências RSI via ponte de governança cognitiva",
     )
     p_gate.add_argument(
-        "--bundle", type=str, required=True,
-        help="Caminho para o arquivo JSON do pacote de evidências RSI",
-    )
-    p_gate.add_argument(
-        "--checkpoint-digest", type=str, required=True,
-        help="Resumo hexadecimal do checkpoint a validar",
-    )
-    p_gate.add_argument(
-        "--runtime-id", type=str, default="quadratic-agi",
-        help="Identificador do runtime para a ponte cognitiva (default: quadratic-agi)",
-    )
-    p_gate.add_argument(
-        "--external-goal", type=str, default=None,
-        help="Objetivo externo opcional enviado à ponte cognitiva",
-    )
-    p_gate.add_argument(
-        "--json", action="store_true", dest="json_output",
-        help="Imprimir veredito estruturado em JSON",
-    )
-
-    sub.add_parser("gl", help="Referência Gillot–Langevin 2023")
-
-    p_gate = sub.add_parser(
-        "gate",
-        help="Verifica pacote de evidências RSI e executa o portão de governança cognitiva",
-    )
-    p_gate.add_argument(
         "--bundle",
         type=str,
         required=True,
-        help="Caminho para o arquivo JSON do pacote de evidências RSI v2",
+        help="Caminho para o arquivo JSON do pacote de evidências RSI",
     )
     p_gate.add_argument(
         "--checkpoint-digest",
         type=str,
         required=True,
-        help="Resumo hexadecimal do checkpoint a ser validado pelo portão",
-    )
-    p_gate.add_argument(
-        "--policy",
-        choices=("strict", "lab"),
-        default="strict",
-        help="Perfil de política de verificação: strict (padrão) ou lab",
+        help="Resumo hexadecimal do checkpoint a validar",
     )
     p_gate.add_argument(
         "--runtime-id",
         type=str,
         default="quadratic-agi",
-        help="Identificador do runtime cognitivo (padrão: quadratic-agi)",
-    )
-    p_gate.add_argument(
-        "--runtime-dir",
-        type=str,
-        default=None,
-        help="Diretório opcional do arkhe-runtime (sobrescreve ARKHE_RUNTIME_DIR)",
+        help="Identificador do runtime para a ponte cognitiva (default: quadratic-agi)",
     )
     p_gate.add_argument(
         "--external-goal",
         type=str,
         default=None,
-        help="Meta externa opcional enviada ao worker cognitivo",
+        help="Objetivo externo opcional enviado à ponte cognitiva",
     )
     p_gate.add_argument(
         "--json",
-        type=str,
-        default=None,
-        help="Exportar resultado estruturado do portão para arquivo JSON",
+        action="store_true",
+        dest="json_output",
+        help="Imprimir veredito estruturado em JSON",
     )
+
+    sub.add_parser("gl", help="Referência Gillot–Langevin 2023")
 
     args = parser.parse_args(argv)
 
