@@ -52,6 +52,20 @@ fn current_os_thread_count() -> usize {
     0
 }
 
+fn count_sqlite_actor_threads() -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .map(|comm| comm.trim().starts_with("arkhe-jules-sql"))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
 struct MockKmsSigner {
     key: SigningKey,
 }
@@ -583,7 +597,11 @@ async fn bounded_queue_backpressure_and_fail_closed_channel_closure() {
 #[tokio::test]
 async fn dropping_async_sqlite_journal_leaks_zero_os_threads() {
     let _guard = serial_guard().lock().await;
-    let baseline = current_os_thread_count();
+    let baseline = count_sqlite_actor_threads();
+    assert_eq!(
+        baseline, 0,
+        "expected 0 sqlite actor threads before test, got {baseline}"
+    );
     let unique = format!(
         "arkhe-jules-thread-leak-{}-{}",
         std::process::id(),
@@ -595,6 +613,10 @@ async fn dropping_async_sqlite_journal_leaks_zero_os_threads() {
         {
             let journal = AsyncSqliteJournal::open(&db_path).unwrap();
             assert_eq!(journal.journal_mode().await.unwrap(), "wal");
+            assert!(
+                count_sqlite_actor_threads() >= 3,
+                "expected active writer + reader actor threads while AsyncSqliteJournal is open"
+            );
             // Drop joins writer + reader OS threads synchronously.
         }
         let _ = std::fs::remove_file(&db_path);
@@ -602,9 +624,9 @@ async fn dropping_async_sqlite_journal_leaks_zero_os_threads() {
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
-    let after = current_os_thread_count();
-    assert!(
-        after <= baseline + 1,
+    let after = count_sqlite_actor_threads();
+    assert_eq!(
+        after, 0,
         "OS threads leaked after dropping 10 AsyncSqliteJournal instances: baseline={baseline}, after={after}"
     );
 }
