@@ -11,6 +11,8 @@ use thiserror::Error;
 
 pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
+pub const MAX_JSON_TRAVERSAL_DEPTH: usize = 16;
+pub const MAX_JSON_TRAVERSAL_NODES: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -208,7 +208,7 @@ impl ReviewRouter {
         }
 
         if !bundle.passed {
-            return ReviewDecision::AutoReject;
+            return ReviewDecision::ReviewRequired;
         }
 
         if !self.policy.max_diff_digest_allowed_to_autaccept {
@@ -466,6 +466,21 @@ mod tests {
                 "diff --git a/other.rs b/other.rs\n"
             ),
             ReviewDecision::AutoReject
+        );
+    }
+
+    #[test]
+    fn bundle_passed_false_with_zero_failed_exit_codes_requires_review() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![passing_summary()], false, &key, VERIFIER_ID);
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+        assert_eq!(
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            ReviewDecision::ReviewRequired
         );
     }
 

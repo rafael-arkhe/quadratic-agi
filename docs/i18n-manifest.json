@@ -5,10 +5,6 @@
   "mode": "strict",
   "pairs": [
     {
-      "canonical": "spec/mmr-profile-v1.md",
-      "mirror": "docs/en/spec/mmr-profile-v1.md"
-    },
-    {
       "canonical": "spec/mmr-profile-v2.md",
       "mirror": "docs/en/spec/mmr-profile-v2.md"
     }
