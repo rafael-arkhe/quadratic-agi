@@ -80,4 +80,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
