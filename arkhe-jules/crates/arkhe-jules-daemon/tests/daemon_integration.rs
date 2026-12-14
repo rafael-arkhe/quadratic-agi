@@ -7,15 +7,16 @@ use arkhe_jules_core::{
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
     promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
-    serve_safety_plane_connection, write_frame, CreatedSession, DaemonInitError, DaemonService,
-    ExecutedSession, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
-    SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSocketSafetyPlane,
-    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    serve_safety_plane_connection, write_frame, AsyncSafetyPlane, AsyncSqliteJournal,
+    CreatedSession, DaemonInitError, DaemonService, ExecutedSession, JulesSessionExecutor,
+    PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
+    SocketCleanupGuard, UnixSafetyPlaneClient, CRASH_RECOVERY_QUARANTINE_REASON,
+    DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, verify_worker_record_offline, DispatchPermit, IndependentSafetyPlane,
-    SafetyRejectionReceipt, SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, verify_worker_record_offline, DispatchPermit, SafetyRejectionReceipt,
+    SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
 };
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
@@ -246,6 +247,7 @@ impl SessionExecutor for MockSessionExecutor {
     }
 }
 
+#[allow(dead_code)]
 fn spawn_safety_plane_server(
     socket_path: PathBuf,
     sidecar: Arc<SafetyPlaneSidecar>,
@@ -513,8 +515,8 @@ impl TestEnv {
         }
     }
 
-    fn default_safety_plane(&self) -> Arc<dyn IndependentSafetyPlane> {
-        Arc::new(UnixSocketSafetyPlane::new(
+    fn default_safety_plane(&self) -> Arc<dyn AsyncSafetyPlane> {
+        Arc::new(UnixSafetyPlaneClient::new(
             &self.safety_plane_socket_path,
             DEFAULT_SAFETY_PLANE_TIMEOUT,
         ))
@@ -523,10 +525,10 @@ impl TestEnv {
     async fn build_service_with_options(
         &self,
         executor: Arc<dyn SessionExecutor>,
-        safety_plane: Option<Arc<dyn IndependentSafetyPlane>>,
+        safety_plane: Option<Arc<dyn AsyncSafetyPlane>>,
         review_policy: ReviewPolicy,
     ) -> Result<Arc<DaemonService>, DaemonInitError> {
-        let journal = Arc::new(SqliteJournal::open(&self.journal_path).unwrap());
+        let journal = Arc::new(AsyncSqliteJournal::open(&self.journal_path).unwrap());
         let service = DaemonService::try_new(
             &self.manifest,
             &self.root_signing_key.verifying_key(),
@@ -1085,7 +1087,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
         true,
         Duration::ZERO,
     );
-    let veto_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+    let veto_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &veto_sock,
         DEFAULT_SAFETY_PLANE_TIMEOUT,
     ));
@@ -1130,7 +1132,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
         .safety_plane_socket_path
         .with_file_name(format!("missing-sp-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&missing_sock);
-    let disc_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+    let disc_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &missing_sock,
         Duration::from_millis(200),
     ));
@@ -1491,7 +1493,7 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
     assert_eq!(env.executor.dispatches(), 0);
     assert_eq!(service.journal_mode(), "wal");
     assert_eq!(service.startup_quarantined_count(), 2);
-    assert_eq!(service.pending_reconciliation_count().unwrap(), 3);
+    assert_eq!(service.pending_reconciliation_count().await.unwrap(), 3);
 
     // Inspect SQLite directly to verify states and crash-recovery reasons.
     let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
@@ -1843,7 +1845,7 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
 #[tokio::test]
 async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weights_hash() {
     let env = TestEnv::new("fail-closed-manifest");
-    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
 
     // 1. Signing a manifest with ContentHash::ZERO fails closed.
     assert_eq!(
@@ -2216,7 +2218,7 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
         max_diff_digest_allowed_to_autaccept: true,
         ..Default::default()
     };
-    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
     let service = DaemonService::try_new(
         &env.manifest,
         &env.root_signing_key.verifying_key(),
@@ -2284,7 +2286,7 @@ async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_sl
     // Also verify concurrency=0 clamps to 1 without deadlocking.
     let env_zero = TestEnv::new("reconcile-concurrency-zero");
     let exec_zero = Arc::new(DelayedPollExecutor::new());
-    let journal_zero = Arc::new(SqliteJournal::open(&env_zero.journal_path).unwrap());
+    let journal_zero = Arc::new(AsyncSqliteJournal::open(&env_zero.journal_path).unwrap());
     let service_zero = DaemonService::try_new(
         &env_zero.manifest,
         &env_zero.root_signing_key.verifying_key(),
@@ -2330,7 +2332,7 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
     // Baseline serial run (concurrency = 1)
     let serial_env = TestEnv::new("bench-reconcile-serial");
     let serial_exec = Arc::new(DelayedPollExecutor::new());
-    let serial_journal = Arc::new(SqliteJournal::open(&serial_env.journal_path).unwrap());
+    let serial_journal = Arc::new(AsyncSqliteJournal::open(&serial_env.journal_path).unwrap());
     let serial_service = DaemonService::try_new(
         &serial_env.manifest,
         &serial_env.root_signing_key.verifying_key(),
@@ -2364,7 +2366,7 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
     // Bounded-parallel run (DEFAULT_RECONCILE_CONCURRENCY = 8)
     let parallel_env = TestEnv::new("bench-reconcile-parallel");
     let parallel_exec = Arc::new(DelayedPollExecutor::new());
-    let parallel_journal = Arc::new(SqliteJournal::open(&parallel_env.journal_path).unwrap());
+    let parallel_journal = Arc::new(AsyncSqliteJournal::open(&parallel_env.journal_path).unwrap());
     let parallel_service = DaemonService::try_new(
         &parallel_env.manifest,
         &parallel_env.root_signing_key.verifying_key(),
@@ -2422,7 +2424,7 @@ async fn concurrent_reconcile_deduplicates_operations_and_enforces_shared_concur
         max_diff_digest_allowed_to_autaccept: true,
         ..Default::default()
     };
-    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
     let service = Arc::new(
         DaemonService::try_new(
             &env.manifest,
@@ -2488,7 +2490,7 @@ async fn concurrent_reconcile_deduplicates_operations_and_enforces_shared_concur
 #[tokio::test]
 async fn periodic_sweeper_expires_stranded_admitted_rows_with_audit_event() {
     let env = TestEnv::new("reconcile-periodic-admitted-sweep");
-    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
     let service = DaemonService::try_new(
         &env.manifest,
         &env.root_signing_key.verifying_key(),
@@ -2506,13 +2508,16 @@ async fn periodic_sweeper_expires_stranded_admitted_rows_with_audit_event() {
     // Simulate a pre-lease crash leaving a row stranded in Status::Admitted.
     let op_id = ContentHash::hash(b"stranded-admitted-op");
     let params = ContentHash::hash(b"stranded-admitted-params");
-    journal.admit_operation(op_id, params).unwrap();
-    assert_eq!(journal.get_status(&op_id).unwrap(), Some(Status::Admitted));
+    journal.admit_operation(op_id, params).await.unwrap();
+    assert_eq!(
+        journal.get_status(&op_id).await.unwrap(),
+        Some(Status::Admitted)
+    );
 
     // Wait for the periodic sweeper to transition the row without any Reconcile RPC.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if journal.get_status(&op_id).unwrap() == Some(Status::Failed) {
+        if journal.get_status(&op_id).await.unwrap() == Some(Status::Failed) {
             break;
         }
         assert!(
@@ -2522,7 +2527,11 @@ async fn periodic_sweeper_expires_stranded_admitted_rows_with_audit_event() {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
-    let events = journal.list_events(&op_id).unwrap();
+    let events = journal
+        .run_with_writer(move |j| j.list_events(&op_id))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         events
             .iter()
@@ -2557,18 +2566,19 @@ async fn startup_quarantine_handles_leaseless_inflight_rows() {
         }
     });
     std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
-    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
-    let report = journal.import_legacy_json_file(&legacy_path).unwrap();
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+    let report = journal.import_legacy_json_file(&legacy_path).await.unwrap();
     assert_eq!(report.imported, 1);
     if let Some(backup) = report.backup_path {
         let _ = std::fs::remove_file(backup);
     }
     assert_eq!(
-        journal.get_status(&op_leaseless).unwrap(),
+        journal.get_status(&op_leaseless).await.unwrap(),
         Some(Status::InFlight)
     );
     assert!(journal
         .get_entry(&op_leaseless)
+        .await
         .unwrap()
         .unwrap()
         .lease_id
@@ -2587,13 +2597,17 @@ async fn startup_quarantine_handles_leaseless_inflight_rows() {
     .unwrap();
 
     assert_eq!(service.startup_quarantined_count(), 1);
-    let entry = journal.get_entry(&op_leaseless).unwrap().unwrap();
+    let entry = journal.get_entry(&op_leaseless).await.unwrap().unwrap();
     assert_eq!(entry.status, Status::ManualReconciliationRequired);
     assert_eq!(
         entry.failure_reason.as_deref(),
         Some(CRASH_RECOVERY_QUARANTINE_REASON)
     );
-    let events = journal.list_events(&op_leaseless).unwrap();
+    let events = journal
+        .run_with_writer(move |j| j.list_events(&op_leaseless))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(events.iter().any(|e| {
         e.from_status == Some(Status::InFlight)
             && e.to_status == Status::ManualReconciliationRequired
@@ -2663,7 +2677,7 @@ async fn reconcile_and_promote_reject_stale_policy_digest_after_policy_rotation(
 
     // 2. Restart daemon with rotated policy_v2 != policy_v1.
     let policy_v2 = ContentHash::hash(b"arkhe-jules-policy-v2-rotated");
-    let journal_v2 = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let journal_v2 = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
     let service_v2 = DaemonService::try_new(
         &env.manifest,
         &env.root_signing_key.verifying_key(),
@@ -2699,7 +2713,10 @@ async fn reconcile_and_promote_reject_stale_policy_digest_after_policy_rotation(
     );
     assert_eq!(env.worker_kms.sign_calls(), 0);
     assert_eq!(
-        journal_v2.get_status(&intent_rec.operation_id()).unwrap(),
+        journal_v2
+            .get_status(&intent_rec.operation_id())
+            .await
+            .unwrap(),
         Some(Status::ManualReconciliationRequired)
     );
 
@@ -2726,6 +2743,7 @@ async fn reconcile_and_promote_reject_stale_policy_digest_after_policy_rotation(
     assert_eq!(
         journal_v2
             .get_status(&intent_review.operation_id())
+            .await
             .unwrap(),
         Some(Status::AwaitingReview)
     );
@@ -2782,7 +2800,7 @@ async fn graceful_shutdown_stops_sweeper_and_drains_active_reconciliation_withou
         poll_entered: poll_entered.clone(),
         poll_release: poll_release.clone(),
     });
-    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
     let service = Arc::new(
         DaemonService::try_new(
             &env.manifest,
@@ -2852,7 +2870,7 @@ async fn graceful_shutdown_stops_sweeper_and_drains_active_reconciliation_withou
             if matches!(outcomes.as_slice(), [ReconcileOutcome::Completed { .. }])
     ));
     assert_eq!(
-        journal.get_status(&intent.operation_id()).unwrap(),
+        journal.get_status(&intent.operation_id()).await.unwrap(),
         Some(Status::Completed)
     );
     assert_eq!(service.active_requests(), 0);
@@ -2861,10 +2879,11 @@ async fn graceful_shutdown_stops_sweeper_and_drains_active_reconciliation_withou
     let post_shutdown_op = ContentHash::hash(b"admitted-after-shutdown");
     journal
         .admit_operation(post_shutdown_op, ContentHash::hash(b"params-after"))
+        .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
-        journal.get_status(&post_shutdown_op).unwrap(),
+        journal.get_status(&post_shutdown_op).await.unwrap(),
         Some(Status::Admitted)
     );
 }

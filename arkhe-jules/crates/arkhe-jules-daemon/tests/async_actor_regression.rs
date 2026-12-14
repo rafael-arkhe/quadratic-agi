@@ -1,0 +1,632 @@
+use arkhe_jules_core::{
+    canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
+    DaemonResponse, Did, ExecutedTestSummary, PromoteRequest, RequestIdentity, RunSessionRequest,
+    Timestamp, VerificationBundle, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
+};
+use arkhe_jules_daemon::{
+    approval_evidence_hash, derive_request_identity, read_frame, write_frame, AsyncSafetyPlane,
+    AsyncSqliteJournal, CreatedSession, DaemonService, ExecutedSession, JournalActorConfig,
+    RemoteSessionStatus, SessionExecutionError, SessionExecutor, UnixSafetyPlaneClient,
+    DEFAULT_SAFETY_PLANE_TIMEOUT,
+};
+use arkhe_jules_kernel::{
+    approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
+};
+use arkhe_jules_router::ReviewPolicy;
+use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
+use arkhe_jules_safety_sidecar::{
+    default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalRequest,
+};
+use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
+use arkhe_jules_worker::{
+    JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
+};
+use async_trait::async_trait;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::net::UnixListener;
+
+fn serial_guard() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+const APPROVER_ID: &str = "approver-async-reg-1";
+const VERIFIER_ID: &str = "verifier-async-reg-1";
+const SAFETY_PLANE_ID: &str = "safety-plane-async-reg-1";
+const KMS_KEY_VERSION: &str =
+    "projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1";
+
+fn current_os_thread_count() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+fn count_sqlite_actor_threads() -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .map(|comm| comm.trim().starts_with("arkhe-jules-sql"))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+struct MockKmsSigner {
+    key: SigningKey,
+}
+
+#[async_trait]
+impl WorkerSigner for MockKmsSigner {
+    fn key_version(&self) -> &str {
+        KMS_KEY_VERSION
+    }
+
+    async fn verifying_key(&self) -> Result<VerifyingKey, WorkerSignerError> {
+        Ok(self.key.verifying_key())
+    }
+
+    async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
+        let sig = self.key.sign(digest);
+        Ok(SignedDigest {
+            signature: sig.to_bytes().to_vec(),
+            key_version: KMS_KEY_VERSION.to_string(),
+        })
+    }
+}
+
+struct FastMockVerifier {
+    verifier_key: SigningKey,
+}
+
+#[async_trait]
+impl DiffVerifier for FastMockVerifier {
+    async fn verify_diff(
+        &self,
+        req: &VerificationRequest,
+    ) -> Result<VerificationBundle, VerifierError> {
+        let mut bundle = VerificationBundle {
+            operation_id: req.operation_id,
+            session_id: req.session_id.clone(),
+            diff_digest: ContentHash::hash(req.diff.as_bytes()),
+            modified_paths: vec!["src/lib.rs".into()],
+            disallowed_paths: vec![],
+            executed_tests: vec![ExecutedTestSummary {
+                command: "cargo test".into(),
+                exit_code: 0,
+                stdout_digest: ContentHash::hash(b"ok"),
+                stderr_digest: ContentHash::hash(b""),
+            }],
+            passed: true,
+            verified_at: Timestamp::now(),
+            signer_key_id: VERIFIER_ID.into(),
+            signature: vec![],
+        };
+        let payload = bundle.signing_payload().unwrap();
+        bundle.signature = self
+            .verifier_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        Ok(bundle)
+    }
+}
+
+struct FastMockExecutor {
+    counter: AtomicUsize,
+}
+
+#[async_trait]
+impl SessionExecutor for FastMockExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        let n = self.counter.fetch_add(1, Ordering::SeqCst);
+        Ok(CreatedSession {
+            session_name: format!("sessions/async-reg-{n}"),
+            session_url: Some(format!("https://jules.example/sessions/async-reg-{n}")),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        Ok(ExecutedSession {
+            session_name: session_name.to_string(),
+            plan: serde_json::json!({"plan": "ok"}),
+            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n".into(),
+            diff_source: "mock".into(),
+            tests: vec![JulesTestResult {
+                command: "cargo test".into(),
+                stdout: "ok".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            }],
+            vm_attestation: Some("mock".into()),
+            completed_at: Timestamp::now(),
+        })
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        Ok(RemoteSessionStatus::Completed(
+            self.wait_for_completion(session_name).await?,
+        ))
+    }
+}
+
+struct AsyncTestHarness {
+    journal_path: PathBuf,
+    safety_plane_socket_path: PathBuf,
+    approver_key: SigningKey,
+    policy_digest: ContentHash,
+    journal: Arc<AsyncSqliteJournal>,
+    service: Arc<DaemonService>,
+    sidecar_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    sidecar_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncTestHarness {
+    async fn new(tag: &str, safety_plane_delay: Duration, config: JournalActorConfig) -> Self {
+        let unique = format!(
+            "arkhe-jules-async-reg-{tag}-{}-{}",
+            std::process::id(),
+            Timestamp::now().0
+        );
+        let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
+        let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-sp.sock"));
+        let _ = std::fs::remove_file(&safety_plane_socket_path);
+
+        let root_key = SigningKey::from_bytes(&[11u8; 32]);
+        let approver_key = SigningKey::from_bytes(&[22u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[33u8; 32]);
+        let verifier_key = SigningKey::from_bytes(&[44u8; 32]);
+        let safety_plane_key = SigningKey::from_bytes(&[55u8; 32]);
+        let policy_digest = ContentHash::hash(b"v1");
+
+        let sidecar = Arc::new(SafetyPlaneSidecar::new(
+            SAFETY_PLANE_ID,
+            safety_plane_key.clone(),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+        ));
+
+        let sidecar_clone = sidecar.clone();
+        let sock_for_sidecar = safety_plane_socket_path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let sidecar_thread = std::thread::Builder::new()
+            .name("mock-safety-sidecar".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = UnixListener::bind(&sock_for_sidecar).unwrap();
+                    let _ = ready_tx.send(());
+                    tokio::pin!(shutdown_rx);
+                    loop {
+                        tokio::select! {
+                            _ = &mut shutdown_rx => break,
+                            accepted = listener.accept() => {
+                                let Ok((mut stream, _)) = accepted else { break };
+                                let sc = sidecar_clone.clone();
+                                tokio::spawn(async move {
+                                    let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                                        return;
+                                    };
+                                    let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
+                                        return;
+                                    };
+                                    if !safety_plane_delay.is_zero() {
+                                        tokio::time::sleep(safety_plane_delay).await;
+                                    }
+                                    let resp = sc.evaluate(&req.intent, &req.policy_digest);
+                                    if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+                                        let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+            })
+            .unwrap();
+        ready_rx.recv().unwrap();
+
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+            &safety_plane_socket_path,
+            DEFAULT_SAFETY_PLANE_TIMEOUT,
+        ));
+
+        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            vec![
+                TrustRootKeyEntry {
+                    key_id: APPROVER_ID.into(),
+                    role: SignerRole::Approver,
+                    verifying_key_hex: hex::encode(approver_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
+                    key_id: VERIFIER_ID.into(),
+                    role: SignerRole::Verifier,
+                    verifying_key_hex: hex::encode(verifier_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
+                    key_id: SAFETY_PLANE_ID.into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_plane_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+                TrustRootKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: SignerRole::Worker,
+                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                    kms_key_version: Some(KMS_KEY_VERSION.into()),
+                },
+            ],
+            default_model_weights_hash(),
+            &root_key,
+        )
+        .unwrap();
+
+        let journal =
+            Arc::new(AsyncSqliteJournal::open_with_config(&journal_path, config).unwrap());
+        let service = Arc::new(
+            DaemonService::try_new(
+                &manifest,
+                &root_key.verifying_key(),
+                policy_digest,
+                journal.clone(),
+                Arc::new(MockKmsSigner { key: worker_key }),
+                Arc::new(FastMockExecutor {
+                    counter: AtomicUsize::new(0),
+                }),
+                Some(safety_plane),
+            )
+            .await
+            .unwrap()
+            .with_diff_verifier(Arc::new(FastMockVerifier { verifier_key }))
+            .with_review_policy(ReviewPolicy {
+                max_diff_digest_allowed_to_autaccept: true,
+                ..Default::default()
+            }),
+        );
+
+        Self {
+            journal_path,
+            safety_plane_socket_path,
+            approver_key,
+            policy_digest,
+            journal,
+            service,
+            sidecar_shutdown: Some(shutdown_tx),
+            sidecar_thread: Some(sidecar_thread),
+        }
+    }
+
+    fn build_request(&self, repo: &str, branch: &str, prompt: &str) -> RunSessionRequest {
+        let envelope = wrap_untrusted_prompt(prompt);
+        let parameters = canonical_framed_session_parameters(
+            repo,
+            branch,
+            &envelope.framed_prompt,
+            &envelope.envelope_hash,
+        );
+        let request_identity = derive_request_identity(None, &parameters);
+        let intent = WorkIntent {
+            requested_by: Did("did:arkhe:user".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(repo.as_bytes()),
+            parameters,
+            context: vec![],
+            request_identity: RequestIdentity(request_identity),
+            created_at: Timestamp::from_secs(1_700_000_000),
+        };
+        let op_id = intent.operation_id();
+        let approval_hash =
+            approval_evidence_hash(&op_id, &intent.parameters_digest(), &self.policy_digest);
+        let payload = approval_signing_payload(&approval_hash, &op_id);
+        let sig = self.approver_key.sign(payload.as_bytes());
+        RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![ApprovalSubmission {
+                key_id: APPROVER_ID.into(),
+                signature_hex: hex::encode(sig.to_bytes()),
+            }],
+        }
+    }
+}
+
+impl Drop for AsyncTestHarness {
+    fn drop(&mut self) {
+        if let Some(tx) = self.sidecar_shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.sidecar_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.safety_plane_socket_path);
+        let _ = std::fs::remove_file(&self.journal_path);
+        let _ = std::fs::remove_file(format!("{}-wal", self.journal_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.journal_path.display()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn concurrent_burst_does_not_stall_single_worker_or_explode_threads() {
+    let _guard = serial_guard().lock().await;
+    let harness = AsyncTestHarness::new(
+        "burst",
+        Duration::from_millis(15),
+        JournalActorConfig::default(),
+    )
+    .await;
+
+    assert_eq!(harness.service.journal_mode(), "wal");
+
+    let n_sessions = 100usize;
+    let n_health = 100usize;
+    let requests: Vec<RunSessionRequest> = (0..n_sessions)
+        .map(|i| harness.build_request("owner/repo", "main", &format!("implement feature {i}")))
+        .collect();
+
+    let threads_before = current_os_thread_count();
+    let peak_threads = Arc::new(AtomicUsize::new(threads_before));
+    let done_flag = Arc::new(AtomicBool::new(false));
+
+    // Periodic heartbeat ticker on the single Tokio worker thread to detect stalls.
+    let done_hb = done_flag.clone();
+    let peak_hb = peak_threads.clone();
+    let heartbeat = tokio::spawn(async move {
+        let mut last = Instant::now();
+        let mut max_gap = Duration::ZERO;
+        while !done_hb.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = Instant::now();
+            let gap = now.duration_since(last);
+            if gap > max_gap {
+                max_gap = gap;
+            }
+            last = now;
+            peak_hb.fetch_max(current_os_thread_count(), Ordering::Relaxed);
+        }
+        max_gap
+    });
+
+    let start = Instant::now();
+    let mut session_handles = Vec::with_capacity(n_sessions);
+    for req in requests {
+        let svc = harness.service.clone();
+        let peak = peak_threads.clone();
+        session_handles.push(tokio::spawn(async move {
+            peak.fetch_max(current_os_thread_count(), Ordering::Relaxed);
+            svc.handle_run_session(req).await
+        }));
+    }
+
+    let mut health_handles = Vec::with_capacity(n_health);
+    for _ in 0..n_health {
+        let svc = harness.service.clone();
+        health_handles.push(tokio::spawn(async move {
+            let t0 = Instant::now();
+            let resp = svc.handle_health().await;
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(resp, DaemonResponse::Health(_)),
+                "expected Health response, got {resp:?}"
+            );
+            elapsed
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    for h in session_handles {
+        let resp = h.await.unwrap();
+        assert!(
+            matches!(resp, DaemonResponse::Ok(_)),
+            "expected Ok response, got {resp:?}"
+        );
+        ok_count += 1;
+    }
+
+    let mut health_latencies = Vec::with_capacity(n_health);
+    for h in health_handles {
+        health_latencies.push(h.await.unwrap());
+    }
+    let total_elapsed = start.elapsed();
+
+    done_flag.store(true, Ordering::Relaxed);
+    let max_heartbeat_gap = heartbeat.await.unwrap();
+    let peak = peak_threads.load(Ordering::Relaxed);
+
+    health_latencies.sort();
+    let p50 = health_latencies[health_latencies.len() / 2];
+    let p95 = health_latencies[(health_latencies.len() * 95) / 100];
+    let p99 = health_latencies[(health_latencies.len() * 99) / 100];
+    let max_health = *health_latencies.last().unwrap();
+    let throughput = (ok_count as f64) / total_elapsed.as_secs_f64();
+
+    eprintln!(
+        "ASYNC_ACTOR: ok={ok_count}/{n_sessions} elapsed={:.1}ms throughput={:.1} req/s \
+         health_p50={:.2}ms health_p95={:.2}ms health_p99={:.2}ms health_max={:.2}ms \
+         heartbeat_max_gap={:.2}ms threads_before={threads_before} peak_threads={peak}",
+        total_elapsed.as_secs_f64() * 1000.0,
+        throughput,
+        p50.as_secs_f64() * 1000.0,
+        p95.as_secs_f64() * 1000.0,
+        p99.as_secs_f64() * 1000.0,
+        max_health.as_secs_f64() * 1000.0,
+        max_heartbeat_gap.as_secs_f64() * 1000.0,
+    );
+
+    assert_eq!(ok_count, n_sessions);
+    assert!(
+        max_heartbeat_gap < Duration::from_millis(1500),
+        "single Tokio worker stalled: heartbeat max gap was {max_heartbeat_gap:?}"
+    );
+    assert!(
+        p99 < Duration::from_millis(250),
+        "Health p99 latency should stay low under write burst, got {p99:?}"
+    );
+    assert!(
+        peak <= threads_before + 4,
+        "OS thread count must stay bounded without blocking-pool explosion (before={threads_before}, peak={peak})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_queue_backpressure_and_fail_closed_channel_closure() {
+    let _guard = serial_guard().lock().await;
+    let small_config = JournalActorConfig {
+        write_queue_capacity: 4,
+        read_queue_capacity: 4,
+        reader_threads: 2,
+        ..JournalActorConfig::default()
+    };
+    let harness = AsyncTestHarness::new("backpressure", Duration::ZERO, small_config).await;
+
+    // 1. Apply 6x queue-capacity burst to verify bounded channel backpressure completes cleanly.
+    let mut session_handles = Vec::with_capacity(24);
+    for i in 0..24 {
+        let req = harness.build_request("owner/repo", "main", &format!("backpressure task {i}"));
+        let svc = harness.service.clone();
+        session_handles.push(tokio::spawn(
+            async move { svc.handle_run_session(req).await },
+        ));
+    }
+    let mut health_handles = Vec::with_capacity(24);
+    for _ in 0..24 {
+        let svc = harness.service.clone();
+        health_handles.push(tokio::spawn(async move { svc.handle_health().await }));
+    }
+
+    for h in session_handles {
+        let resp = h.await.unwrap();
+        assert!(
+            matches!(resp, DaemonResponse::Ok(_)),
+            "backpressure request should succeed, got {resp:?}"
+        );
+    }
+    for h in health_handles {
+        let resp = h.await.unwrap();
+        assert!(
+            matches!(resp, DaemonResponse::Health(_)),
+            "backpressure health should succeed, got {resp:?}"
+        );
+    }
+
+    // 2. Close actor channels and verify every handler fails closed with code "journal_error".
+    harness.journal.close();
+
+    let health_resp = harness.service.handle_health().await;
+    assert!(
+        matches!(
+            health_resp,
+            DaemonResponse::Error { ref code, .. } if code == "journal_error"
+        ),
+        "expected journal_error on closed health channel, got {health_resp:?}"
+    );
+
+    let run_req = harness.build_request("owner/repo", "main", "after actor close");
+    let run_resp = harness.service.handle_run_session(run_req).await;
+    assert!(
+        matches!(
+            run_resp,
+            DaemonResponse::Error { ref code, .. } if code == "journal_error"
+        ),
+        "expected journal_error on closed run_session channel, got {run_resp:?}"
+    );
+
+    let reconcile_resp = harness.service.handle_reconcile().await;
+    assert!(
+        matches!(
+            reconcile_resp,
+            DaemonResponse::Error { ref code, .. } if code == "journal_error"
+        ),
+        "expected journal_error on closed reconcile channel, got {reconcile_resp:?}"
+    );
+
+    let promote_resp = harness
+        .service
+        .handle_promote(PromoteRequest {
+            operation_id: ContentHash::hash(b"closed-op").to_hex(),
+            approval: ApprovalSubmission {
+                key_id: APPROVER_ID.into(),
+                signature_hex: "00".repeat(64),
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            promote_resp,
+            DaemonResponse::Error { ref code, .. } if code == "journal_error"
+        ),
+        "expected journal_error on closed promote channel, got {promote_resp:?}"
+    );
+}
+
+#[tokio::test]
+async fn dropping_async_sqlite_journal_leaks_zero_os_threads() {
+    let _guard = serial_guard().lock().await;
+    let baseline = count_sqlite_actor_threads();
+    assert_eq!(
+        baseline, 0,
+        "expected 0 sqlite actor threads before test, got {baseline}"
+    );
+    let unique = format!(
+        "arkhe-jules-thread-leak-{}-{}",
+        std::process::id(),
+        Timestamp::now().0
+    );
+
+    for i in 0..10 {
+        let db_path = std::env::temp_dir().join(format!("{unique}-{i}.db"));
+        {
+            let journal = AsyncSqliteJournal::open(&db_path).unwrap();
+            assert_eq!(journal.journal_mode().await.unwrap(), "wal");
+            assert!(
+                count_sqlite_actor_threads() >= 3,
+                "expected active writer + reader actor threads while AsyncSqliteJournal is open"
+            );
+            // Drop joins writer + reader OS threads synchronously.
+        }
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    let after = count_sqlite_actor_threads();
+    assert_eq!(
+        after, 0,
+        "OS threads leaked after dropping 10 AsyncSqliteJournal instances: baseline={baseline}, after={after}"
+    );
+}
