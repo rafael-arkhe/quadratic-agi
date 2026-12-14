@@ -11,6 +11,7 @@ members = [
     "packages/q-agi",
     "packages/quadratic-agi",
     "tools/cross_verification",
+    "tools/agievm_verifier",
     "causal-topological-blockchain",
 ]
 

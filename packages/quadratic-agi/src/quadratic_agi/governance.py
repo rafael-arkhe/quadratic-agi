@@ -1,7 +1,8 @@
 """Governança RSI local via `arkhe_ann_py` e ponte IPC cognitiva do `arkhe-chain`.
 
 Substitui a dependência arquivada `agi-core` por:
-- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy`
+  com lista de permissão obrigatória (`trusted_pubkeys`).
 - Consulta read-only isolada ao contrato IPC JSON stdin/stdout de
   `arkhe_runtime.bridge_worker` (sem sockets de rede nem credenciais de host).
 - Delegação de checkpoints e rollback ao coordenador Rust/SQLite WAL via tokens
@@ -555,6 +556,7 @@ class CognitionBridgeConfig:
     allow_deterministic_fallback: bool | None = None
     max_prediction_error: float | None = None
     blocked_anchors: tuple[str, ...] | None = None
+    trusted_nostr_pubkeys: tuple[str, ...] = ()
     blocked_actions: tuple[str, ...] = (
         "SHED_LIGHT_LOAD",
         "TRIGGER_AGRESSIVE_PURGE",
@@ -623,8 +625,14 @@ class CognitionBridgeConfig:
         else:
             max_prediction_error = base_policy.max_prediction_error
 
-        raw_pubkeys = os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
-        trusted_rsi_pubkeys = tuple(p.strip().lower() for p in raw_pubkeys.split(",") if p.strip())
+        raw_nostr_pubkeys = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "").strip()
+        trusted_nostr_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_nostr_pubkeys.split(",") if entry.strip()
+        )
+        raw_rsi_pubkeys = os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
+        trusted_rsi_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_rsi_pubkeys.split(",") if entry.strip()
+        )
 
         return cls(
             runtime_id=runtime_id,
@@ -635,6 +643,7 @@ class CognitionBridgeConfig:
             policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
+            trusted_nostr_pubkeys=trusted_nostr_pubkeys,
             trusted_rsi_pubkeys=trusted_rsi_pubkeys,
         )
 
@@ -701,28 +710,50 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
-def _normalize_trusted_pubkeys(
-    trusted_pubkeys: Sequence[str] | None,
-) -> list[str]:
-    if trusted_pubkeys is None or isinstance(trusted_pubkeys, (str, bytes, bytearray)):
-        raise GovernanceLeaseError(
-            "trusted_pubkeys obrigatório para verificação RSI em modo fail-closed."
+_HEX_LOWER_CHARS = frozenset("0123456789abcdef")
+
+
+def _resolve_trusted_pubkeys(
+    trusted_pubkeys: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve e valida a lista obrigatória de chaves públicas Nostr BIP-340 (hex 64 chars)."""
+    if trusted_pubkeys is None:
+        raw = (
+            os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "").strip()
+            or os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
         )
-    normalized: list[str] = []
-    for raw in trusted_pubkeys:
-        if not isinstance(raw, str):
-            raise GovernanceLeaseError("Chave pública RSI confiável deve ser string hexadecimal.")
-        pk = raw.strip().lower()
-        if len(pk) != 64 or any(c not in "0123456789abcdef" for c in pk):
+        candidates = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    else:
+        if isinstance(trusted_pubkeys, (str, bytes, bytearray)):
             raise GovernanceLeaseError(
-                f"Chave pública RSI confiável inválida (esperado 64 hex): {raw!r}"
+                "trusted_pubkeys deve ser uma sequência de chaves hexadecimais, não uma string única."
             )
-        normalized.append(pk)
-    if not normalized:
+        candidates = []
+        for entry in trusted_pubkeys:
+            if not isinstance(entry, str):
+                raise GovernanceLeaseError(
+                    "Chave pública Nostr inválida em trusted_pubkeys: deve ser string hexadecimal."
+                )
+            stripped = entry.strip()
+            if stripped:
+                candidates.append(stripped)
+
+    if not candidates:
         raise GovernanceLeaseError(
-            "Lista trusted_pubkeys vazia rejeitada para verificação RSI em modo fail-closed."
+            "Lista de permissão `trusted_pubkeys` obrigatória ausente ou vazia; "
+            "informe `trusted_pubkeys` explicitamente ou configure "
+            "`ARKHE_TRUSTED_NOSTR_PUBKEYS` ou `ARKHE_TRUSTED_RSI_PUBKEYS`."
         )
-    return normalized
+
+    validated: list[str] = []
+    for pubkey in candidates:
+        normalized = pubkey.lower()
+        if len(normalized) != 64 or not all(ch in _HEX_LOWER_CHARS for ch in normalized):
+            raise GovernanceLeaseError(
+                f"Chave pública Nostr inválida em trusted_pubkeys (esperado hex de 64 caracteres): {pubkey!r}"
+            )
+        validated.append(normalized)
+    return tuple(validated)
 
 
 def _verify_evidence_claim_bindings(
@@ -878,9 +909,9 @@ def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
 def _verify_rsi_evidence_via_ipc(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str],
     bounds: Any,
     config: CognitionBridgeConfig,
-    trusted_pubkeys: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
@@ -901,12 +932,11 @@ def _verify_rsi_evidence_via_ipc(
     payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
         "bundle": bundle_payload,
+        "trusted_pubkeys": list(trusted_pubkeys),
     }
     serialized_bounds = _serialize_bounds_for_ipc(bounds)
     if serialized_bounds is not None:
         payload["bounds"] = serialized_bounds
-    if trusted_pubkeys is not None:
-        payload["trusted_pubkeys"] = list(trusted_pubkeys)
 
     # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
     isolated_env = {
@@ -966,35 +996,29 @@ def _verify_rsi_evidence_via_ipc(
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
     trusted_pubkeys: Sequence[str] | None = None,
+    bounds: Any = None,
     policy: VerificationPolicy | None = None,
     bridge_config: CognitionBridgeConfig | None = None,
 ) -> dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
+    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy` ou IPC.
 
-    Exige `trusted_pubkeys` explícito por padrão (fail-closed) e falha de forma fechada
+    Exige uma lista de permissão `trusted_pubkeys` não vazia (por parâmetro, via
+    `bridge_config.trusted_nostr_pubkeys`/`bridge_config.trusted_rsi_pubkeys` ou via
+    `ARKHE_TRUSTED_NOSTR_PUBKEYS`/`ARKHE_TRUSTED_RSI_PUBKEYS`) e falha de forma fechada
     caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam disponíveis ou caso o
     verificador canônico em `arkhe-chain` rejeite o pacote.
     """
-    effective_policy = (
-        policy
-        if policy is not None
-        else (bridge_config.policy if bridge_config is not None else VerificationPolicy.strict())
-    )
-    effective_pubkeys: Sequence[str] | None = trusted_pubkeys
-    if (
-        effective_pubkeys is None
-        and bridge_config is not None
-        and bridge_config.trusted_rsi_pubkeys
-    ):
-        effective_pubkeys = bridge_config.trusted_rsi_pubkeys
-
-    pubkeys_list: list[str] | None = None
-    if effective_policy.require_explicit_trusted_keys:
-        pubkeys_list = _normalize_trusted_pubkeys(effective_pubkeys)
-    elif effective_pubkeys is not None:
-        pubkeys_list = _normalize_trusted_pubkeys(effective_pubkeys)
+    _ = policy
+    effective_trusted_pubkeys: Sequence[str] | None = trusted_pubkeys
+    if effective_trusted_pubkeys is None and bridge_config is not None:
+        if bridge_config.trusted_nostr_pubkeys:
+            effective_trusted_pubkeys = bridge_config.trusted_nostr_pubkeys
+        elif bridge_config.trusted_rsi_pubkeys:
+            effective_trusted_pubkeys = bridge_config.trusted_rsi_pubkeys
+    allowlist = list(_resolve_trusted_pubkeys(effective_trusted_pubkeys))
 
     if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
         bundle_dict: Any = bundle
@@ -1008,11 +1032,28 @@ def verify_rsi_evidence(
             bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
 
         try:
+            if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_with_policy"):
+                if bounds is not None:
+                    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                        bundle_json,
+                        allowlist,
+                        policy_ceiling=bounds,
+                    )
+                else:
+                    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                        bundle_json,
+                        allowlist,
+                    )
+                return {
+                    "accumulator_hash": state.accumulator_hash_hex,
+                    "winding_index": int(state.winding_index),
+                    "invariant_roots_count": len(state.invariant_roots),
+                }
             if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_json"):
                 acc_hash = arkhe_ann_py.verify_rsi_evidence_bundle_json(
                     bundle_json,
                     policy_ceiling=bounds,
-                    trusted_pubkeys=pubkeys_list,
+                    trusted_pubkeys=allowlist,
                 )
                 steps = bundle_dict.get("steps", []) if isinstance(bundle_dict, Mapping) else []
                 winding_index = len(steps) if isinstance(steps, Sequence) else 0
@@ -1024,7 +1065,8 @@ def verify_rsi_evidence(
                     "invariant_roots_count": 0,
                 }
             raise GovernanceError(
-                "Extensão `arkhe_ann_py` não expõe `verify_rsi_evidence_bundle_json` com suporte a `trusted_pubkeys`."
+                "Extensão `arkhe_ann_py` não expõe `verify_rsi_evidence_bundle_with_policy` "
+                "nem `verify_rsi_evidence_bundle_json` com suporte a `trusted_pubkeys`."
             )
         except GovernanceError:
             raise
@@ -1035,9 +1077,9 @@ def verify_rsi_evidence(
     if cfg.runtime_dir and Path(cfg.runtime_dir).is_dir():
         return _verify_rsi_evidence_via_ipc(
             bundle,
+            trusted_pubkeys=allowlist,
             bounds=bounds,
             config=cfg,
-            trusted_pubkeys=pubkeys_list,
         )
 
     raise GovernanceLeaseError(
@@ -1278,14 +1320,16 @@ class CognitionBridgeClient:
                 "Pacote de evidências marcado como não produtivo rejeitado pela política estrita."
             )
 
-        effective_pubkeys: Sequence[str] | None = (
-            trusted_pubkeys if trusted_pubkeys is not None else self.config.trusted_rsi_pubkeys
+        effective_trusted_pubkeys: Sequence[str] | None = (
+            trusted_pubkeys
+            if trusted_pubkeys is not None
+            else (self.config.trusted_nostr_pubkeys or self.config.trusted_rsi_pubkeys or None)
         )
         try:
             verify_params = inspect.signature(verify_rsi_evidence).parameters
             verify_kwargs: dict[str, Any] = {}
             if "trusted_pubkeys" in verify_params:
-                verify_kwargs["trusted_pubkeys"] = effective_pubkeys
+                verify_kwargs["trusted_pubkeys"] = effective_trusted_pubkeys
             if "policy" in verify_params:
                 verify_kwargs["policy"] = self.config.policy
             if "bridge_config" in verify_params:
