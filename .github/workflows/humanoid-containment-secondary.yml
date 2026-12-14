@@ -5,6 +5,8 @@ on:
     paths:
       - "scripts/generate_containment_secondary_audit.py"
       - "tests/test_containment_secondary_audit.py"
+      - "arkhe-jules/crates/arkhe-jules-core/**"
+      - "arkhe-jules/crates/arkhe-jules-journal/**"
       - "arkhe-jules/crates/arkhe-jules-kernel/**"
       - ".github/workflows/humanoid-containment-secondary.yml"
   push:

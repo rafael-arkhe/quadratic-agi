@@ -55,9 +55,7 @@ def collect_runner_environment() -> dict[str, Any]:
         "runner_arch": os.environ.get("RUNNER_ARCH", platform.machine()),
         "hardware_profile": os.environ.get(
             "ARKHE_HARDWARE_PROFILE",
-            "github-hosted-ubuntu"
-            if os.environ.get("GITHUB_ACTIONS") == "true"
-            else "local-dev",
+            "github-hosted-ubuntu" if os.environ.get("GITHUB_ACTIONS") == "true" else "local-dev",
         ),
         "hil_verified": False,
         "workflow": os.environ.get("GITHUB_WORKFLOW", "local"),

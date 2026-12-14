@@ -1,20 +1,28 @@
-//! Adaptador transitório de aplicação constitucional fail-closed dos 18 invariantes
+//! Adaptador transitório depreciado de aplicação constitucional fail-closed dos 18 invariantes
 //! (`INV-ARKHE-01` a `INV-ARKHE-18`) para o workspace `quadratic-agi/arkhe`.
 //!
 //! # Escopo e Plano de Depreciação
 //!
-//! Este crate é uma **mitigação transitória** introduzida após o commit `29c7800` enquanto
-//! `quadratic-agi/arkhe/Cargo.toml` fixa `arkhe-core` na revisão `df9ca646` de
-//! `rafael-arkhe/arkhe-chain` (sem `invariants.rs` nem `enforcement.rs`).
+//! Este crate é uma **fachada adaptadora transitória e depreciada** registrada em
+//! `architecture-registry.toml` sob `[domain_crates.arkhe-constitutional-enforcement]`
+//! (`sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"`).
 //!
-//! **Plano explícito de depreciação vinculado a `arkhe-chain/kernel/arkhe-core/src/invariants.rs:L93-L255`:**
-//! 1. Corrigir a deriva semântica em `arkhe-chain/kernel/arkhe-core/src/invariants.rs:L93-L255`
-//!    e expor `VerificationOutcome` discreto (`Pass`, `Fail`, `Inconclusive`) em `arkhe-chain`.
-//! 2. Consolidar a aplicação em tempo de execução no `ContainmentGate` canônico em
-//!    `arkhe-chain/kernel/arkhe-kernel`.
-//! 3. Atualizar a revisão fixada de `arkhe-core`/`arkhe-governance` em `quadratic-agi/arkhe/Cargo.toml`
-//!    e migrar `integration-tests/tests/security_properties.rs` para o motor canônico.
-//! 4. Depreciar e remover `arkhe-constitutional-enforcement` de `quadratic-agi/arkhe`.
+//! - Os tipos normativos `ArkheInvariant`, `VerificationOutcome`, `InvariantDomain`,
+//!   `EnforcementLayer` e `InvariantMetadata` são re-exportados diretamente de
+//!   `arkhe_core::invariants` (sem cópias locais).
+//! - O mapeamento `applicable_invariants` delega diretamente a
+//!   `arkhe_core::enforcement::applicable_invariants`.
+//! - Novas regras constitucionais NÃO devem ser adicionadas aqui; toda nova lógica de
+//!   invariantes deve ser roteada para `arkhe-chain/kernel/arkhe-core` e
+//!   `arkhe-chain/kernel/arkhe-kernel`.
+//! - A remoção completa deste adaptador e a migração da suíte
+//!   `integration-tests/tests/security_properties.rs` para `arkhe-kernel` estão
+//!   rastreadas para o marco `milestone-remove-quadratic-agi-enforcement-adapter`.
+
+#![deprecated(
+    note = "Temporary domain adapter delegating constitutional invariants to canonical arkhe-core. Tracked for removal in milestone-remove-quadratic-agi-enforcement-adapter; route all new invariant logic to arkhe-chain/kernel/arkhe-core and arkhe-chain/kernel/arkhe-kernel."
+)]
+#![allow(deprecated)]
 
 pub mod autonomy;
 pub mod canonical;
@@ -50,7 +58,8 @@ pub use governance::{
     RsiUpdatePackage, RsiValidationEvidence,
 };
 pub use registry::{
-    ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
+    ArkheInvariant, ArkheInvariantL10nExt, EnforcementLayer, InvariantDomain, InvariantMetadata,
+    VerificationOutcome,
 };
 pub use rsi::{
     RsiMitigations, Update, ValidationEvidence, MAX_EPOCH_WINDOW, MIN_CONSTITUTIONAL_QUORUM,
