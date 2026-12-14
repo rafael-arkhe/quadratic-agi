@@ -58,6 +58,12 @@ jobs:
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
       - name: Check unified domain vectors and index for drift
         run: uv run --offline --no-sync python scripts/sync_vectors.py --check
 
@@ -83,26 +89,13 @@ jobs:
           /tmp/actionlint .github/workflows/ci.yml
 
   build_and_test:
-    name: Build and Test Rust Workspace (${{ matrix.workspace }})
+    name: Build and Test Unified Root Rust Workspace
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - workspace: arkhe
-            run_golden_vectors: true
-          - workspace: arkhe-jules
-            run_golden_vectors: false
-          - workspace: arkhe-linux/verify/arkhe-verify-host
-            run_golden_vectors: false
-
-    defaults:
-      run:
-        working-directory: ${{ matrix.workspace }}
-
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -111,11 +104,9 @@ jobs:
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: ${{ matrix.workspace }}
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Check all targets
         run: cargo check --workspace --all-targets
@@ -127,7 +118,6 @@ jobs:
         run: cargo build --locked --workspace
 
       - name: Run unified vector verification suite
-        if: ${{ matrix.run_golden_vectors }}
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-crypto --test unified_golden_vectors
@@ -146,6 +136,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -155,13 +147,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache arkhe-jules dependencies
+      - name: Cache root workspace dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: arkhe-jules
 
       - name: Verify arkhe-jules MATURITY.md claims
-        run: python3 scripts/verify_maturity.py
+        run: python3 scripts/verify_maturity.py --workspace-dir .
 
   pre-commit-validate:
     name: Validate .pre-commit-config.yaml & SHA pinning
