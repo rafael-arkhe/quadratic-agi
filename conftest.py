@@ -1,8 +1,10 @@
 import pytest
 
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "slow: mark test as slow")
     config.addinivalue_line("markers", "very_slow: mark test as very slow")
+
 
 def pytest_addoption(parser):
     parser.addoption(
@@ -11,6 +13,7 @@ def pytest_addoption(parser):
         default=False,
         help="Run very slow tests",
     )
+
 
 def pytest_collection_modifyitems(config, items):
     if config.getoption("--run-very-slow"):
