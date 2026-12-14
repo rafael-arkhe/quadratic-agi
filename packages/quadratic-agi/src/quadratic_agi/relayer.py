@@ -20,12 +20,8 @@ REPORT_DATA_DOMAIN = b"ARKHE-TEE"
 REPORT_DATA_LEN = 64
 REPORT_DATA_DIGEST_LEN = 32
 
-BN254_PRIME_Q = (
-    21888242871839275222246405745257275088696311157297823662689037894645226208583
-)
-BN254_SCALAR_FIELD = (
-    21888242871839275222246405745257275088548364400416034343698204186575808495617
-)
+BN254_PRIME_Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583
+BN254_SCALAR_FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617
 
 PROOF_SCHEME_BN254_GROTH16_TEE_V1 = "PROOF_SCHEME_BN254_GROTH16_TEE_V1"
 DEFAULT_MAX_JUNO_BN254_GAS = 187_000
@@ -163,9 +159,7 @@ class RelayerPolicy:
     max_collateral_age_secs: int = 3600
     allowed_tcb_statuses: set[str] = field(default_factory=lambda: {"UpToDate"})
     scheme_statuses: dict[str, ProofSchemeStatus] = field(
-        default_factory=lambda: {
-            PROOF_SCHEME_BN254_GROTH16_TEE_V1: ProofSchemeStatus.ACTIVE
-        }
+        default_factory=lambda: {PROOF_SCHEME_BN254_GROTH16_TEE_V1: ProofSchemeStatus.ACTIVE}
     )
     max_juno_bn254_gas: int = DEFAULT_MAX_JUNO_BN254_GAS
 
@@ -207,9 +201,7 @@ class DualFactorRelayer:
         """Registra um novo esquema de prova como `ACTIVE`."""
         self.policy.scheme_statuses[scheme_id] = ProofSchemeStatus.ACTIVE
 
-    def validate_bundle(
-        self, bundle: DualFactorBundle, now_unix_secs: int
-    ) -> tuple[bool, str]:
+    def validate_bundle(self, bundle: DualFactorBundle, now_unix_secs: int) -> tuple[bool, str]:
         """Executa validação estrita fail-closed antes de qualquer envio on-chain."""
         # 1. Ciclo de vida do esquema de prova.
         status = self.policy.scheme_statuses.get(bundle.proof_scheme_id)
@@ -249,8 +241,7 @@ class DualFactorRelayer:
         if (
             att.collateral_fetched_at <= 0
             or att.collateral_fetched_at > now_unix_secs
-            or (now_unix_secs - att.collateral_fetched_at)
-            > self.policy.max_collateral_age_secs
+            or (now_unix_secs - att.collateral_fetched_at) > self.policy.max_collateral_age_secs
         ):
             return False, REJECTED_INVALID_TEE_ATTESTATION
 
@@ -275,9 +266,7 @@ class DualFactorRelayer:
 
         return True, APPROVED
 
-    def build_juno_cosmwasm_execute_msg(
-        self, bundle: DualFactorBundle
-    ) -> dict[str, Any]:
+    def build_juno_cosmwasm_execute_msg(self, bundle: DualFactorBundle) -> dict[str, Any]:
         """Constrói a mensagem `ExecuteMsg::VerifyDualFactor` para o contrato Juno CosmWasm."""
         assert bundle.zk_proof is not None and bundle.tee_attestation is not None
         att = bundle.tee_attestation

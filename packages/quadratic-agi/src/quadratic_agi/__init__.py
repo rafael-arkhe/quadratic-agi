@@ -1,9 +1,7 @@
 from .policy import (
     EnvKeyProvider,
-    EphemeralLabKeyProvider,
     KeyProvider,
     KeyProviderError,
-    StaticKeyProvider,
     VerificationPolicy,
 )
 from .relayer import (
@@ -38,12 +36,10 @@ __all__ = [
     "DualFactorBundle",
     "DualFactorRelayer",
     "EnvKeyProvider",
-    "EphemeralLabKeyProvider",
     "KeyProvider",
     "KeyProviderError",
     "ProofSchemeStatus",
     "RelayerPolicy",
-    "StaticKeyProvider",
     "SubmissionReceipt",
     "VerificationPolicy",
     "WavsSgxSignature",

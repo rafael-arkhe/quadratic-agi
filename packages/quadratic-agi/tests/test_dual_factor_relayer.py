@@ -154,9 +154,7 @@ class DualFactorRelayerTest(unittest.TestCase):
         self.assertEqual(res.reason_code, REJECTED_INVALID_TEE_ATTESTATION)
 
     def test_rejects_unpinned_enclave_measurement(self) -> None:
-        unpinned_tee = replace(
-            self.valid_tee, enclave_measurement_hex=self.unpinned_measurement
-        )
+        unpinned_tee = replace(self.valid_tee, enclave_measurement_hex=self.unpinned_measurement)
         res = self.relayer.submit(
             replace(self.valid_bundle, tee_attestation=unpinned_tee),
             self.transport,

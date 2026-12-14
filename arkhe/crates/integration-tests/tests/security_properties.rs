@@ -2,6 +2,8 @@
 //! constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) reconectados ao crate adaptador
 //! `arkhe-constitutional-enforcement`.
 
+#![allow(deprecated)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,14 +28,16 @@ use arkhe_constitutional_enforcement::governance::{
     AuthorityOrigin, ConstitutionalEnvelope, GuardrailPolicyDelta, RsiUpdatePackage,
     RsiValidationEvidence,
 };
-use arkhe_constitutional_enforcement::registry::{ArkheInvariant, VerificationOutcome};
+use arkhe_constitutional_enforcement::registry::{
+    ArkheInvariant, ArkheInvariantL10nExt, VerificationOutcome,
+};
 use arkhe_constitutional_enforcement::rsi::{
     RsiMitigations, Update, ValidationEvidence, MIN_CONSTITUTIONAL_QUORUM,
 };
 use arkhe_constitutional_enforcement::ConstitutionalKernel;
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
-use arkhe_crypto::nonce_store::InMemoryNonceStore;
+use arkhe_crypto::nonce_store::FileNonceStore;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
@@ -441,7 +445,9 @@ fn kernel_authorized_action_executes_effect() {
 fn key_release_rejects_unissued_challenge() {
     let sk = SigningKey::generate(&mut OsRng);
     let trusted = vec![sk.verifying_key()];
-    let mut gate = KeyReleaseGate::new(vec![1, 2, 3], [2u8; 32], InMemoryNonceStore::new());
+    let dir = tempfile::tempdir().expect("criar diretório temporário");
+    let store = FileNonceStore::new(dir.path().join("nonces.txt")).expect("abrir FileNonceStore");
+    let mut gate = KeyReleaseGate::new(vec![1, 2, 3], [2u8; 32], store);
     let att = RemoteAttestation {
         nonce: [7u8; 32],
         measurement: [2u8; 32],
