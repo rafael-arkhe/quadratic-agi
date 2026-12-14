@@ -9,17 +9,11 @@ Todo novo texto de interface, documentação (`README.md`, `docs/**`), comentár
 - Documentos `.html` devem declarar `<html lang="pt-BR">`.
 - Termos e arquivos em português europeu (`pt-PT`, como `ficheiro`, `registo`, `artefacto`, `controlo`, `utilizador`) são bloqueados fora do baseline de dívida conhecida.
 - Termos técnicos preservados em inglês (`SHA-256`, `WASM`, `MMR`, `trust root`, nomes de crates Rust, comandos CLI e identificadores de API) são mantidos no original conforme o glossário canônico.
-- A dívida histórica conhecida é registrada em `.github/ptbr-hygiene-expected.txt`. Ao corrigir um arquivo listado, remova a linha correspondente do baseline.
+- A dívida histórica conhecida é registrada em `.github/ptbr-baseline.json`. Ao corrigir um arquivo listado, remova a linha correspondente do baseline.
 
-## Verificação Local de Higiene `pt-BR`
+## Verificação Local de Governança `pt-BR`
 
-Antes de abrir um pull request, execute na raiz do repositório:
-
-```bash
-python3 tools/scripts/check_ptbr_hygiene.py
-```
-
-Workflow de CI: jobs `ptbr-hygiene` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
+Workflows de CI: job `ptbr-guard` em `.github/workflows/ptbr-governance.yml` (fixado em `ptbr-guard-v1.3.0`) e jobs `telemetry-deps` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
 
 ## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**` e `.github/actions/**`)
 
@@ -34,15 +28,16 @@ python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
 
-## Validação Local de Workflows (`.github/workflows/**`)
+## Validação Local de Workflows e Filtros de Caminhos Cargo (`.github/workflows/**`)
 
-Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+Workflow de CI: `.github/workflows/workflow-lint.yml` (job `workflow-lint`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
 
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**` ou `**/Cargo.toml`:
 
 ```bash
 python3 ../arkhe/tools/scripts/validate_workflows.py \
   --repo-root . \
+  --baseline .github/workflow-lint-baseline.json \
   --require-actionlint \
   --strict-files .github/workflows/<arquivo-modificado>.yml
 ```

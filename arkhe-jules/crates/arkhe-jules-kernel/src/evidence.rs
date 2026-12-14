@@ -240,6 +240,10 @@ impl TrustedKeyRegistry {
         self.keys.is_empty()
     }
 
+    pub fn has_role(&self, role: SignerRole) -> bool {
+        self.keys.values().any(|k| k.role == role)
+    }
+
     pub fn verify_strict(
         &self,
         key_id: &str,

@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   i18n-parity:
-    name: Check pt-BR canonical / docs/en mirror parity (non-blocking)
+    name: Check pt-BR canonical / docs/en mirror parity (strict)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -34,4 +34,4 @@ jobs:
         with:
           fetch-depth: 0
       - name: Run bilingual documentation parity check
-        run: python3 scripts/check_docs_i18n_parity.py --mode warn
+        run: python3 scripts/check_docs_i18n_parity.py --mode strict
