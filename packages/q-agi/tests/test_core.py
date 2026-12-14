@@ -463,8 +463,22 @@ def test_cli_gate_rejects_malformed_json(tmp_path, capsys):
 
 
 def test_cli_gate_rejects_missing_fields(tmp_path, capsys):
+    _, signing_file, _ = _write_key_files(tmp_path)
     att_file = tmp_path / "missing.json"
-    assert cli_main(["verify", "--model", "threat", "--attestation-out", str(att_file)]) == 0
+    assert (
+        cli_main(
+            [
+                "verify",
+                "--model",
+                "threat",
+                "--signing-keys-file",
+                str(signing_file),
+                "--attestation-out",
+                str(att_file),
+            ]
+        )
+        == 0
+    )
     capsys.readouterr()
 
     payload = json.loads(att_file.read_text(encoding="utf-8"))
@@ -478,8 +492,22 @@ def test_cli_gate_rejects_missing_fields(tmp_path, capsys):
 
 
 def test_cli_gate_rejects_boolean_count(tmp_path, capsys):
+    _, signing_file, _ = _write_key_files(tmp_path)
     att_file = tmp_path / "bool.json"
-    assert cli_main(["verify", "--model", "threat", "--attestation-out", str(att_file)]) == 0
+    assert (
+        cli_main(
+            [
+                "verify",
+                "--model",
+                "threat",
+                "--signing-keys-file",
+                str(signing_file),
+                "--attestation-out",
+                str(att_file),
+            ]
+        )
+        == 0
+    )
     capsys.readouterr()
 
     payload = json.loads(att_file.read_text(encoding="utf-8"))
@@ -490,6 +518,98 @@ def test_cli_gate_rejects_boolean_count(tmp_path, capsys):
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is False
+
+
+def test_cli_verify_attestation_out_rejects_missing_signing_keys(tmp_path, capsys):
+    att_file = tmp_path / "missing_keys.json"
+    rc = cli_main(["verify", "--model", "threat", "--attestation-out", str(att_file)])
+    assert rc == 1
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert "error" in out
+    assert not att_file.exists()
+
+
+def test_cli_verify_attestation_out_allows_ephemeral_keys_with_warning(tmp_path, capsys):
+    att_file = tmp_path / "ephemeral.json"
+    rc = cli_main(
+        [
+            "verify",
+            "--model",
+            "threat",
+            "--attestation-out",
+            str(att_file),
+            "--allow-ephemeral-keys",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "efêmeras" in captured.err
+    assert att_file.exists()
+    report = json.loads(captured.out)
+    assert report["logical_qubits"]["status"] == "partial"
+
+
+def test_cli_verify_exits_nonzero_on_falsified_assumptions(tmp_path, capsys):
+    _, signing_file, _ = _write_key_files(tmp_path)
+    bad_fixtures = {
+        "bip322": {
+            "test_vectors": [
+                {
+                    "message": "Hello World",
+                    "expected_tagged_hash": "00" * 32,
+                }
+            ]
+        }
+    }
+    fixtures_file = tmp_path / "bad_fixtures.json"
+    fixtures_file.write_text(json.dumps(bad_fixtures), encoding="utf-8")
+
+    # 1. Plain verify without --attestation-out
+    rc_plain = cli_main(
+        ["verify", "--model", "mitigations", "--fixtures-dir", str(fixtures_file)]
+    )
+    assert rc_plain == 1
+    report_plain = json.loads(capsys.readouterr().out)
+    assert report_plain["pacts.bip322_signing"]["status"] == "falsified"
+
+    # 2. Verify with --attestation-out <file> still writes attestation and prints report
+    att_file = tmp_path / "falsified_att.json"
+    rc_file = cli_main(
+        [
+            "verify",
+            "--model",
+            "mitigations",
+            "--fixtures-dir",
+            str(fixtures_file),
+            "--signing-keys-file",
+            str(signing_file),
+            "--attestation-out",
+            str(att_file),
+        ]
+    )
+    assert rc_file == 1
+    assert att_file.exists()
+    report_file = json.loads(capsys.readouterr().out)
+    assert report_file["pacts.bip322_signing"]["status"] == "falsified"
+
+    # 3. Verify with --attestation-out - prints attestation to stdout and exits 1
+    rc_stdout = cli_main(
+        [
+            "verify",
+            "--model",
+            "mitigations",
+            "--fixtures-dir",
+            str(fixtures_file),
+            "--signing-keys-file",
+            str(signing_file),
+            "--attestation-out",
+            "-",
+        ]
+    )
+    assert rc_stdout == 1
+    att_stdout = json.loads(capsys.readouterr().out)
+    assert att_stdout["status"] == "falsified"
 
 
 def test_build_attestation_from_verification_uses_blake3_digest():
