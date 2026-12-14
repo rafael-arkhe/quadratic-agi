@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import pytest
-
 from quadratic_agi.juno_skill_mcp import (
     JUNO_MAINNET_CHAIN_ID,
     JUNO_SKILL_REGISTRY_CODE_ID,
@@ -160,7 +160,9 @@ def test_load_pinned_skill_registry_abi_validates_integrity_and_real_export(tmp_
         assert real_loaded.verify_skill_selector == "0x373d8e40"
 
 
-def test_mcp_client_discovers_juno1_code5145_and_verifies_pinned_unpinned_revoked_and_mismatched() -> None:
+def test_mcp_client_discovers_juno1_code5145_and_verifies_pinned_unpinned_revoked_and_mismatched() -> (
+    None
+):
     """Valida descoberta em `juno-1` (`codeId 5145`), cálculo de hash e sinalização de pins on-chain."""
     payload_swap = {"name": "juno.swap.v1", "entrypoint": "execute_swap", "version": 1}
     payload_unpinned = {"name": "juno.oracle.v1", "entrypoint": "query_price", "version": 1}
@@ -172,7 +174,9 @@ def test_mcp_client_discovers_juno1_code5145_and_verifies_pinned_unpinned_revoke
     swap_hash = compute_skill_hash(payload_swap)
     revoked_id = compute_skill_id("juno.legacy.v1")
     mismatch_id = compute_skill_id("juno.lending.v1")
-    pinned_old_hash = compute_skill_hash({"name": "juno.lending.v1", "entrypoint": "borrow_v1", "version": 1})
+    pinned_old_hash = compute_skill_hash(
+        {"name": "juno.lending.v1", "entrypoint": "borrow_v1", "version": 1}
+    )
 
     mcp_transport = FakeMcpTransport(
         {

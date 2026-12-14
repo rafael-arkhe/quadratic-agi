@@ -10,13 +10,14 @@ Este módulo implementa a fronteira off-chain do Pilar 1 da integração Arkhe�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 import urllib.error
 import urllib.request
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 JUNO_MAINNET_CHAIN_ID = "juno-1"
 JUNO_SKILL_REGISTRY_CODE_ID = 5145
@@ -90,7 +91,9 @@ def _keccak_f1600(state: list[int]) -> None:
         for x in range(5):
             for y in range(5):
                 idx = x + 5 * y
-                state[idx] = b[idx] ^ ((~b[((x + 1) % 5) + 5 * y] & _MASK64) & b[((x + 2) % 5) + 5 * y])
+                state[idx] = b[idx] ^ (
+                    (~b[((x + 1) % 5) + 5 * y] & _MASK64) & b[((x + 2) % 5) + 5 * y]
+                )
 
         state[0] ^= rc
 
@@ -147,12 +150,16 @@ class JunoSkillMcpError(RuntimeError):
 def normalize_bytes32(value: str) -> str:
     """Normaliza uma string hexadecimal `bytes32` para o formato canônico `0x` + 64 dígitos minúsculos."""
     if not isinstance(value, str):
-        raise JunoSkillMcpError(f"Valor bytes32 inválido: esperado str, recebido {type(value).__name__}.")
+        raise JunoSkillMcpError(
+            f"Valor bytes32 inválido: esperado str, recebido {type(value).__name__}."
+        )
     raw = value.strip().lower()
     if raw.startswith("0x"):
         raw = raw[2:]
     if len(raw) != 64:
-        raise JunoSkillMcpError(f"Valor bytes32 deve possuir exatamente 64 dígitos hexadecimais: {value!r}")
+        raise JunoSkillMcpError(
+            f"Valor bytes32 deve possuir exatamente 64 dígitos hexadecimais: {value!r}"
+        )
     try:
         bytes.fromhex(raw)
     except ValueError as exc:
@@ -360,11 +367,19 @@ def load_pinned_skill_registry_abi(
 
     verify_fn = None
     for entry in abi_entries:
-        if isinstance(entry, Mapping) and entry.get("type") == "function" and entry.get("name") == "verifySkill":
+        if (
+            isinstance(entry, Mapping)
+            and entry.get("type") == "function"
+            and entry.get("name") == "verifySkill"
+        ):
             inputs = entry.get("inputs", [])
             outputs = entry.get("outputs", [])
-            input_types = [str(item.get("type", "")) for item in inputs if isinstance(item, Mapping)]
-            output_types = [str(item.get("type", "")) for item in outputs if isinstance(item, Mapping)]
+            input_types = [
+                str(item.get("type", "")) for item in inputs if isinstance(item, Mapping)
+            ]
+            output_types = [
+                str(item.get("type", "")) for item in outputs if isinstance(item, Mapping)
+            ]
             if input_types == ["bytes32", "bytes32"] and output_types == ["bool", "bytes32"]:
                 verify_fn = entry
                 break
@@ -433,7 +448,9 @@ class HttpMcpTransport:
             with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
                 raw = resp.read().decode("utf-8")
         except (urllib.error.URLError, OSError) as exc:
-            raise JunoSkillMcpError(f"Falha ao consultar servidor MCP em {self.endpoint_url}: {exc}") from exc
+            raise JunoSkillMcpError(
+                f"Falha ao consultar servidor MCP em {self.endpoint_url}: {exc}"
+            ) from exc
 
         try:
             parsed = json.loads(raw)
@@ -518,16 +535,20 @@ class JunoSkillMcpClient:
             raise JunoSkillMcpError(
                 f"codeId do skill-registry incompatível: esperado {JUNO_SKILL_REGISTRY_CODE_ID}, recebido {code_id}."
             )
-        if not isinstance(registry_address, str) or not registry_address.startswith("0x") or len(registry_address) != 42:
-            raise JunoSkillMcpError(f"Endereço de PinnedSkillRegistry inválido: {registry_address!r}")
+        if (
+            not isinstance(registry_address, str)
+            or not registry_address.startswith("0x")
+            or len(registry_address) != 42
+        ):
+            raise JunoSkillMcpError(
+                f"Endereço de PinnedSkillRegistry inválido: {registry_address!r}"
+            )
 
         self.mcp_transport = mcp_transport
         self.evm_transport = evm_transport
         self.registry_address = registry_address
         self.abi = (
-            abi
-            if isinstance(abi, PinnedSkillRegistryAbi)
-            else load_pinned_skill_registry_abi(abi)
+            abi if isinstance(abi, PinnedSkillRegistryAbi) else load_pinned_skill_registry_abi(abi)
         )
         self.chain_id = chain_id
         self.code_id = int(code_id)
@@ -589,7 +610,9 @@ class JunoSkillMcpClient:
             if payload is None:
                 payload = item.get("content")
             if payload is None:
-                raise JunoSkillMcpError(f"Registro de skill {skill_name!r} sem `payload` ou `content`.")
+                raise JunoSkillMcpError(
+                    f"Registro de skill {skill_name!r} sem `payload` ou `content`."
+                )
 
             computed_hash = compute_skill_hash(payload)
 
