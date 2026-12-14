@@ -9,9 +9,8 @@ import argparse
 import re
 import subprocess
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*([A-Z/]+)\s*\|")
 
@@ -42,14 +41,12 @@ def load_workspace_crates(workspace_dir: Path) -> set[str]:
 
 
 def ci_covers_arkhe_jules(ci_workflow: Path) -> tuple[bool, list[str]]:
-    """Check that .github/workflows/ci.yml runs fmt, clippy, build, and tests for arkhe-jules."""
+    """Check that .github/workflows/ci.yml runs fmt, clippy, build, and tests for the unified workspace."""
     if not ci_workflow.is_file():
         return False, [f"CI workflow not found: {ci_workflow}"]
 
     text = ci_workflow.read_text(encoding="utf-8")
     missing: list[str] = []
-    if "arkhe-jules" not in text:
-        missing.append("workspace 'arkhe-jules' is not listed in CI workflow")
     if "cargo clippy" not in text or "-D warnings" not in text:
         missing.append("CI workflow does not run 'cargo clippy ... -D warnings'")
     if "cargo build --locked" not in text:
