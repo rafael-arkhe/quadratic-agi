@@ -43,6 +43,19 @@ pub const LEGACY_FIPS204_CONTEXT_SUNSET_DATE: &str = "2027-06-30";
 /// Tracking ticket for removing `legacy-fips204-context-audit`.
 pub const LEGACY_FIPS204_CONTEXT_REMOVAL_TICKET: &str = "ARKHE-FIPS204-LEGACY-SUNSET";
 
+/// Sunset deadline (UTC) for removing the optional `legacy-empty-ctx-verify` dual-verification window.
+pub const LEGACY_EMPTY_CTX_SUNSET_UTC: &str = "2027-06-30T00:00:00Z";
+
+#[cfg(feature = "legacy-empty-ctx-verify")]
+static LEGACY_EMPTY_CTX_VERIFY_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the number of legacy empty-context (`&[]`) RFC-0002 verifications accepted by this process.
+#[cfg(feature = "legacy-empty-ctx-verify")]
+pub fn legacy_empty_ctx_verify_count() -> u64 {
+    LEGACY_EMPTY_CTX_VERIFY_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// FIPS 204 context verification policy.
 ///
 /// Defaults to [`ContextPolicy::Strict`], which requires `FIPS204_CTX_RFC0002_V1`
@@ -249,8 +262,8 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
-/// Signs `message` with a 4032-byte FIPS 204 ML-DSA-65 secret key using the registered
-/// `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`) context.
+/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
+/// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 ///
 /// Active signers always emit the registered non-empty context (never `&[]`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, EvidenceError> {
@@ -269,23 +282,63 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
     Ok(sig.to_vec())
 }
 
-/// Strictly verifies a FIPS 204 ML-DSA-65 signature (1952-byte pubkey, 3309-byte signature)
-/// under `FIPS204_CTX_RFC0002_V1`.
-/// `trusted_keys` MUST be non-empty and contain `public_key` (fail-closed).
+/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes,
+/// assinatura de 3309 bytes) sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
+/// `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
 pub fn verify_mldsa65(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
     trusted_keys: &[Vec<u8>],
 ) -> bool {
-    verify_mldsa65_with_policy(
+    let strict_verified = verify_mldsa65_with_policy(
         public_key,
         message,
         signature,
         trusted_keys,
         ContextPolicy::Strict,
     )
-    .verified
+    .verified;
+
+    #[cfg(not(feature = "legacy-empty-ctx-verify"))]
+    {
+        strict_verified
+    }
+
+    #[cfg(feature = "legacy-empty-ctx-verify")]
+    {
+        if strict_verified {
+            return true;
+        }
+        if public_key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
+            return false;
+        }
+        if trusted_keys.is_empty()
+            || !trusted_keys
+                .iter()
+                .any(|k| constant_time_eq(k.as_slice(), public_key))
+        {
+            return false;
+        }
+        let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; MLDSA65_SIGNATURE_LEN], _> = signature.try_into() else {
+            return false;
+        };
+        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
+            return false;
+        };
+        if pk.verify(message, &sig_arr, &[]) {
+            let hits =
+                LEGACY_EMPTY_CTX_VERIFY_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!(
+                "[DEPRECATION] arkhe-rfc0002-attestation: legacy empty FIPS 204 context accepted (hits={hits}, sunset={LEGACY_EMPTY_CTX_SUNSET_UTC})"
+            );
+            return true;
+        }
+        false
+    }
 }
 
 /// Verifies a FIPS 204 ML-DSA-65 signature under an explicit [`ContextPolicy`].
@@ -1480,6 +1533,7 @@ mod tests {
 
         // Pre-cutover empty-context signature MUST be rejected in strict mode.
         let legacy_empty_sig = sk.try_sign(msg, &[]).unwrap();
+        #[cfg(not(feature = "legacy-empty-ctx-verify"))]
         assert!(!verify_mldsa65(
             &pq_pk,
             msg,
@@ -1558,6 +1612,38 @@ mod tests {
                     "arkhe-rfc0002-attestation default feature must never enable legacy-fips204-context-audit"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mldsa65_uses_named_rfc0002_context_and_gates_legacy_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().expect("keygen");
+        let trusted = vec![pk.clone()];
+        let msg = b"arkhe-rfc0002-named-context-test";
+
+        let named_sig = sign_mldsa65(&sk, msg).expect("sign");
+        assert!(verify_mldsa65(&pk, msg, &named_sig, &trusted));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let legacy_sig = raw_sk.try_sign(msg, &[]).unwrap();
+
+        #[cfg(not(feature = "legacy-empty-ctx-verify"))]
+        {
+            assert!(
+                !verify_mldsa65(&pk, msg, &legacy_sig, &trusted),
+                "legacy empty-context signature must be rejected by default"
+            );
+        }
+
+        #[cfg(feature = "legacy-empty-ctx-verify")]
+        {
+            let before = legacy_empty_ctx_verify_count();
+            assert!(
+                verify_mldsa65(&pk, msg, &legacy_sig, &trusted),
+                "legacy empty-context signature must be accepted under legacy-empty-ctx-verify"
+            );
+            assert_eq!(legacy_empty_ctx_verify_count(), before + 1);
         }
     }
 }

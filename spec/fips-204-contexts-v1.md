@@ -23,6 +23,8 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 | `rbb-attest-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"ARKHE_RBB_ATTEST_V1"`) | `"ARKHE_RBB_ATTEST_V1"` | `"41524b48455f5242425f4154544553545f5631"` | `19` |
 | `chain-mldsa65-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"AKG:CHAIN:MLDSA65:v1"`) | `"AKG:CHAIN:MLDSA65:v1"` | `"414b473a434841494e3a4d4c44534136353a7631"` | `20` |
 | `receipt-envelope-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-receipt-envelope-v1"`) | `"arkhe-receipt-envelope-v1"` | `"61726b68652d726563656970742d656e76656c6f70652d7631"` | `25` |
+| `arkhe-pqc-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-pqc-v1"`) | `"arkhe-pqc-v1"` | `"61726b68652d7071632d7631"` | `12` |
+| `arkhe-identity-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-identity-v1"`) | `"arkhe-identity-v1"` | `"61726b68652d6964656e746974792d7631"` | `17` |
 
 ## Notas de Implementação
 
@@ -32,7 +34,7 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 
 ## Contexto ML-DSA-87 (`pqc-mldsa87-v1`) e Política de Auditoria Legada
 
-Além dos 11 contextos ML-DSA-65 acima, o registro canônico em `arkhe-verify-primitives` (`rafael-arkhe/arkhe`) inclui o contexto dedicado para assinaturas **ML-DSA-87** do pacote `arkhe-pqc`:
+Além dos 13 contextos ML-DSA-65 acima, o registro canônico em `arkhe-verify-primitives` (`rafael-arkhe/arkhe`) inclui o contexto dedicado para assinaturas **ML-DSA-87** do pacote `arkhe-pqc`:
 
 - **Identificador**: `pqc-mldsa87-v1`
 - **Constante canônica**: `FIPS204_CTX_PQC_MLDSA87_V1` (`Fips204Context::PqcMldsa87V1`)
