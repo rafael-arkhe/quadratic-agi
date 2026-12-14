@@ -13,7 +13,7 @@ from arkhe_attestation import (
     evaluate,
 )
 
-from ..policy import KeyProvider, VerificationPolicy
+from ..policy import EnvKeyProvider, KeyProvider, VerificationPolicy
 
 
 @dataclass(frozen=True)
@@ -233,8 +233,13 @@ def attest_evaluation_summary(
     resolved_keys: list[bytes] = []
     if trusted_keys is not None:
         resolved_keys.extend(trusted_keys)
-    if key_provider is not None:
-        resolved_keys.extend(key_provider.get_trusted_mldsa65_keys())
+    effective_provider = (
+        key_provider
+        if key_provider is not None
+        else (EnvKeyProvider() if trusted_keys is None else None)
+    )
+    if effective_provider is not None:
+        resolved_keys.extend(effective_provider.get_trusted_mldsa65_keys())
 
     if episodes <= 0:
         return signed, GateDecision(False, f"episódios inválidos: episodes={episodes}")
