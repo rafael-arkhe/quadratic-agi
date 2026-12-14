@@ -9,23 +9,17 @@ Todo novo texto de interface, documentação (`README.md`, `docs/**`), comentár
 - Documentos `.html` devem declarar `<html lang="pt-BR">`.
 - Termos e arquivos em português europeu (`pt-PT`, como `ficheiro`, `registo`, `artefacto`, `controlo`, `utilizador`) são bloqueados fora do baseline de dívida conhecida.
 - Termos técnicos preservados em inglês (`SHA-256`, `WASM`, `MMR`, `trust root`, nomes de crates Rust, comandos CLI e identificadores de API) são mantidos no original conforme o glossário canônico.
-- A dívida histórica conhecida é registrada em `.github/ptbr-hygiene-expected.txt`. Ao corrigir um arquivo listado, remova a linha correspondente do baseline.
+- A dívida histórica conhecida é registrada em `.github/ptbr-baseline.json`. Ao corrigir um arquivo listado, remova a linha correspondente do baseline.
 
-## Verificação Local de Higiene `pt-BR`
+## Verificação Local de Governança `pt-BR`
 
-Antes de abrir um pull request, execute na raiz do repositório:
+Workflows de CI: job `ptbr-guard` em `.github/workflows/ptbr-governance.yml` (fixado em `ptbr-guard-v1.3.0`) e jobs `telemetry-deps` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
 
-```bash
-python3 tools/scripts/check_ptbr_hygiene.py
-```
+## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**` e `.github/actions/**`)
 
-Workflow de CI: jobs `ptbr-hygiene` e `verify_golden_vectors` em `.github/workflows/ci.yml`.
+Todas as referências externas `uses:` em `.github/workflows/**` e `.github/actions/**` devem estar fixadas em SHAs de commit de 40 caracteres hexadecimais, sem pipes remotos não verificados (`curl | sh`) nem `git clone` não fixado em etapas shell.
 
-## Auditoria de Cadeia de Suprimentos de CI (`.github/workflows/**`)
-
-Todas as referências externas `uses:` em `.github/workflows/**` devem estar fixadas em SHAs de commit de 40 caracteres hexadecimais, sem pipes remotos não verificados (`curl | sh`) nem `git clone` não fixado em etapas shell.
-
-Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
+Workflow de CI: `.github/workflows/ci-supply-chain-guard.yml` (job `CI Supply Chain Audit`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml`).
 
 Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute na raiz do repositório:
 
@@ -34,15 +28,16 @@ python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
 
-## Validação Local de Workflows (`.github/workflows/**`)
+## Validação Local de Workflows e Filtros de Caminhos Cargo (`.github/workflows/**`)
 
-Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+Workflow de CI: `.github/workflows/workflow-lint.yml` (job `workflow-lint`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
 
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**` ou `**/Cargo.toml`:
 
 ```bash
 python3 ../arkhe/tools/scripts/validate_workflows.py \
   --repo-root . \
+  --baseline .github/workflow-lint-baseline.json \
   --require-actionlint \
   --strict-files .github/workflows/<arquivo-modificado>.yml
 ```
@@ -59,29 +54,9 @@ python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 
 Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
-## Verificação em Camadas (`p2p-ci`)
+## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)
 
-Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
-
-### Portão Rápido de Pull Request (`rust-check` e `ts-check`, bloqueantes)
-
-Antes de abrir um pull request que altere `arkhe-agi-p2p/**` ou `crates/arkhe-mmr/**`, execute localmente as verificações determinísticas de Rust e TypeScript:
-
-```bash
-cd arkhe-agi-p2p
-
-# Verificações Rust (formatação, clippy, compilação e testes)
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo check --workspace
-cargo test --workspace
-
-# Verificações TypeScript (Turbo lint, build e test)
-pnpm install --no-frozen-lockfile
-pnpm run lint
-pnpm run build
-pnpm run test
-```
+Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Os artefatos históricos restantes permanecem somente para consulta em `archive/arkhe-agi-p2p/`, sem manifesto `Cargo.toml` raiz e sem workflows ativos de Cargo ou `maturin` neste repositório.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
@@ -91,3 +66,22 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Verificação de integridade SHA-256 para instaladores e binários:** Não execute scripts remotos via pipe não verificado (`curl ... | sh`) nem compile dependências a partir de `git clone` sem commit SHA fixado. Todo artefato baixado em etapas de shell deve apontar para uma versão ou commit fixado e ter seu resumo `SHA-256` validado com `sha256sum -c -` antes da execução.
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.
+
+## Detecção Dinâmica de Crates Cargo Afetados (`cargo-affected-changes`)
+
+O workflow `.github/workflows/integration.yml` (jobs `changes` e `integration-gate`) utiliza a ação composta compartilhada `rafael-arkhe/arkhe/.github/actions/cargo-affected-changes` fixada por SHA de commit de 40 caracteres para resolver automaticamente dependências locais de `packages/arkhe-attestation/Cargo.toml` juntamente com os pacotes Python e testes de verificação cruzada.
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de enviar alterações:
+
+```bash
+python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
+  --manifest packages/arkhe-attestation/Cargo.toml \
+  --extra-path 'packages/quadratic-agi/**' \
+  --extra-path 'packages/q-agi/**' \
+  --extra-path 'packages/arkhe-attestation/**' \
+  --extra-path 'tools/cross_verification/**' \
+  --extra-path 'uv.lock' \
+  --extra-path '.github/workflows/integration.yml' \
+  --base-ref origin/HEAD \
+  --head-ref HEAD
+```

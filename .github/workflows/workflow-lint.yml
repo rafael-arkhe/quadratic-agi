@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/**"
       - ".github/workflow-lint-baseline.json"
+      - "**/Cargo.toml"
   push:
     branches:
       - main
@@ -12,6 +13,7 @@ on:
     paths:
       - ".github/workflows/**"
       - ".github/workflow-lint-baseline.json"
+      - "**/Cargo.toml"
   workflow_dispatch:
 
 concurrency:
@@ -24,8 +26,8 @@ permissions:
 jobs:
   workflow-lint:
     name: Validate GitHub Actions Workflows
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml@29817cd3688f3eef9da9d80f0a6ee8a71ca75b2c
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml@edb3a42ca3c07d9af9861c8addbfe69b46359e31
     with:
-      tools_ref: 29817cd3688f3eef9da9d80f0a6ee8a71ca75b2c
+      tools_ref: edb3a42ca3c07d9af9861c8addbfe69b46359e31
       baseline_path: .github/workflow-lint-baseline.json
       artifact_name: workflow-lint-report-quadratic-agi
