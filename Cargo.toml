@@ -11,6 +11,7 @@ members = [
     "arkhe/crates/arkhe-crypto",
     "arkhe/crates/arkhe-boot",
     "arkhe/crates/arkhe-constitutional-enforcement",
+    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/integration-tests",
 
     # Crates de runtime de agentes (antes em arkhe-jules/)
@@ -29,6 +30,10 @@ members = [
 
     # Verificador host Linux
     "arkhe-linux/verify/arkhe-verify-host",
+]
+exclude = [
+    "arkhe/crates/arkhe-rfc0002-attestation",
+    "packages/arkhe-attestation",
 ]
 
 [workspace.package]
@@ -57,6 +62,7 @@ arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", r
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 
 # Dependências externas unificadas
 anyhow = "1"
@@ -80,4 +86,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
