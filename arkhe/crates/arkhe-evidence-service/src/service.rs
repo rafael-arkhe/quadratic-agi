@@ -163,23 +163,6 @@ impl TeeEvidentialService {
                     }
                 };
 
-                // Persiste e sincroniza o WAL ANTES de contatar o quórum de testemunhas,
-                // guardando o tamanho anterior para rollback atômico se o quórum falhar.
-                let pre_wal_len = match append_wal_line(&state.wal_path, &line) {
-                    Ok(len) => len,
-                    Err(e) => return RpcResponse::Err(format!("wal write failed: {e}")),
-                };
-
-                // Obtém coassinaturas do quórum remoto antes de confirmar em memória ou emitir recibo.
-                // Em caso de falha no quórum, trunca o WAL de volta ao tamanho anterior (fail-closed).
-                let cosigned_checkpoint = match self.quorum.anchor_and_cosign(unsigned_witness_cp) {
-                    Ok(cp) => cp,
-                    Err(e) => {
-                        let _ = rollback_wal(&state.wal_path, pre_wal_len);
-                        return RpcResponse::Err(format!("witness quorum failed: {e}"));
-                    }
-                };
-
                 state.mmr = next_mmr;
                 state.records.push(record.clone());
                 state.latest_checkpoint = Some(cosigned_checkpoint.clone());

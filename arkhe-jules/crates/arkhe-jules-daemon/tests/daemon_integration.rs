@@ -8,9 +8,9 @@ use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
     promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
     serve_safety_plane_connection, write_frame, CreatedSession, DaemonInitError, DaemonService,
-    ExecutedSession, PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    SocketCleanupGuard, UnixSocketSafetyPlane, CRASH_RECOVERY_QUARANTINE_REASON,
-    DEFAULT_SAFETY_PLANE_TIMEOUT,
+    ExecutedSession, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSocketSafetyPlane,
+    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
@@ -2043,4 +2043,474 @@ fn bench_concurrent_health_latency_and_run_session_throughput() {
 
         let _ = std::fs::remove_file(&delayed_socket);
     });
+}
+
+#[tokio::test]
+async fn fetch_completed_artifacts_issues_single_activities_request_when_outputs_omit_changeset() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let activities_requests = Arc::new(AtomicUsize::new(0));
+    let activities_requests_server = Arc::clone(&activities_requests);
+
+    let server = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while handled < 2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+            let (status, body) = if path == "/sessions/single-fetch-1" {
+                (
+                    "200 OK",
+                    r#"{"name":"sessions/single-fetch-1","state":"COMPLETED","vmAttestation":"tee-quote-v1:single","updateTime":"2026-12-13T10:00:00Z"}"#.to_string(),
+                )
+            } else if path == "/sessions/single-fetch-1/activities" {
+                let count = activities_requests_server.fetch_add(1, Ordering::SeqCst) + 1;
+                if count > 1 {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":"duplicate activities request"}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "activities": [
+                                {
+                                    "name": "sessions/single-fetch-1/activities/1",
+                                    "artifacts": [
+                                        {
+                                            "planGenerated": {
+                                                "steps": ["patch", "test"]
+                                            }
+                                        },
+                                        {
+                                            "changeSet": {
+                                                "source": "sources/github/owner/repo",
+                                                "gitPatch": {
+                                                    "unidiffPatch": "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n"
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "bashOutput": {
+                                                "command": "cargo test",
+                                                "stdout": "test result: ok",
+                                                "stderr": "",
+                                                "exitCode": 0
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                (
+                    "404 Not Found",
+                    r#"{"error":"unexpected path"}"#.to_string(),
+                )
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            handled += 1;
+        }
+    });
+
+    let executor = JulesSessionExecutor::with_base_url("test-key".into(), format!("http://{addr}"));
+    let polled = executor
+        .poll_session("sessions/single-fetch-1")
+        .await
+        .expect("single-fetch completed session poll must succeed");
+    server.await.unwrap();
+
+    assert_eq!(
+        activities_requests.load(Ordering::SeqCst),
+        1,
+        "fetch_completed_artifacts must send exactly one GET /activities request"
+    );
+
+    match polled {
+        RemoteSessionStatus::Completed(executed) => {
+            assert_eq!(executed.session_name, "sessions/single-fetch-1");
+            assert_eq!(executed.diff_source, "activities.artifacts");
+            assert_eq!(
+                executed.diff,
+                "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n"
+            );
+            assert_eq!(
+                executed.plan,
+                serde_json::json!({ "steps": ["patch", "test"] })
+            );
+            assert_eq!(
+                executed.vm_attestation.as_deref(),
+                Some("tee-quote-v1:single")
+            );
+            assert_eq!(executed.tests.len(), 1);
+            assert_eq!(executed.tests[0].command, "cargo test");
+            assert_eq!(executed.tests[0].exit_code, 0);
+        }
+        other => panic!("expected RemoteSessionStatus::Completed, got {other:?}"),
+    }
+}
+
+struct DelayedPollExecutor {
+    next_session_idx: AtomicUsize,
+    delays: Mutex<HashMap<String, Duration>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl DelayedPollExecutor {
+    fn new() -> Self {
+        Self {
+            next_session_idx: AtomicUsize::new(0),
+            delays: Mutex::new(HashMap::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_delay(&self, session_name: &str, delay: Duration) {
+        self.delays
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), delay);
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn reset_concurrency_metrics(&self) {
+        self.in_flight.store(0, Ordering::SeqCst);
+        self.max_in_flight.store(0, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl SessionExecutor for DelayedPollExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        let idx = self.next_session_idx.fetch_add(1, Ordering::SeqCst);
+        let name = format!("sessions/delayed-{idx}");
+        Ok(CreatedSession {
+            session_url: Some(format!("https://jules.example/{name}")),
+            session_name: name,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        _session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        Err(SessionExecutionError::PostDispatchFailed(
+            "simulated crash before completion".into(),
+        ))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
+        while active > prev_max {
+            match self.max_in_flight.compare_exchange(
+                prev_max,
+                active,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev_max = actual,
+            }
+        }
+
+        let delay = self
+            .delays
+            .lock()
+            .unwrap()
+            .get(session_name)
+            .copied()
+            .unwrap_or(Duration::ZERO);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(RemoteSessionStatus::Completed(mock_executed_session(
+            session_name,
+        )))
+    }
+}
+
+async fn seed_manual_reconciliation_rows(
+    env: &TestEnv,
+    service: &DaemonService,
+    count: usize,
+) -> Vec<(ContentHash, String)> {
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let mut seeded = Vec::with_capacity(count);
+    for idx in 0..count {
+        let prompt = format!("reconcile parallel row {idx}");
+        let intent = TestEnv::build_intent("owner/repo", "main", &prompt, None);
+        let approval = env.sign_approval(
+            "owner/repo",
+            "main",
+            &prompt,
+            APPROVER_ID,
+            &env.approver_key,
+        );
+        let resp = service
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt,
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await;
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+        ));
+        let entry = sqlite
+            .get_entry(&intent.operation_id())
+            .unwrap()
+            .expect("seeded row must exist");
+        assert_eq!(entry.status, Status::ManualReconciliationRequired);
+        let session_name = entry
+            .session_name
+            .expect("seeded row must persist session_name");
+        seeded.push((intent.operation_id(), session_name));
+    }
+    seeded
+}
+
+#[tokio::test]
+async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_slow_session_and_preserves_order(
+) {
+    let env = TestEnv::new("reconcile-parallel-order");
+    let executor = Arc::new(DelayedPollExecutor::new());
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal,
+        env.worker_kms.clone(),
+        executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(policy.clone())
+    .with_reconcile_concurrency(4);
+
+    let seeded = seed_manual_reconciliation_rows(&env, &service, 6).await;
+    // Row 0 is deliberately much slower than rows 1..=5, yet must remain first in outcomes.
+    executor.set_delay(&seeded[0].1, Duration::from_millis(350));
+    for (_, session_name) in &seeded[1..] {
+        executor.set_delay(session_name, Duration::from_millis(90));
+    }
+
+    let expected_order: Vec<String> = SqliteJournal::open(&env.journal_path)
+        .unwrap()
+        .list_reconcilable()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.operation_id.to_hex())
+        .collect();
+    assert_eq!(expected_order.len(), 6);
+
+    let started = std::time::Instant::now();
+    let resp = service.handle_reconcile().await;
+    let elapsed = started.elapsed();
+
+    let outcomes = match resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected DaemonResponse::Reconciled, got {other:?}"),
+    };
+    assert_eq!(outcomes.len(), 6);
+
+    let actual_order: Vec<String> = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            ReconcileOutcome::Completed { operation_id, .. } => operation_id.clone(),
+            other => panic!("expected Completed outcome, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        actual_order, expected_order,
+        "reconcile outcomes must preserve exact created_at ASC order"
+    );
+
+    let peak = executor.max_in_flight();
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded concurrency in 2..=4, observed peak={peak}"
+    );
+    // Serial sum would be 350 + 5*90 = 800ms; bounded parallel should finish near 350ms.
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "expected bounded-parallel pass to stay near slowest row (~350ms), took {elapsed:?}"
+    );
+
+    // Also verify concurrency=0 clamps to 1 without deadlocking.
+    let env_zero = TestEnv::new("reconcile-concurrency-zero");
+    let exec_zero = Arc::new(DelayedPollExecutor::new());
+    let journal_zero = Arc::new(SqliteJournal::open(&env_zero.journal_path).unwrap());
+    let service_zero = DaemonService::try_new(
+        &env_zero.manifest,
+        &env_zero.root_signing_key.verifying_key(),
+        env_zero.policy_digest,
+        journal_zero,
+        env_zero.worker_kms.clone(),
+        exec_zero.clone(),
+        Some(env_zero.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env_zero.diff_verifier.clone())
+    .with_review_policy(policy)
+    .with_reconcile_concurrency(0);
+
+    let seeded_zero = seed_manual_reconciliation_rows(&env_zero, &service_zero, 2).await;
+    for (_, session_name) in &seeded_zero {
+        exec_zero.set_delay(session_name, Duration::from_millis(30));
+    }
+    let resp_zero = tokio::time::timeout(Duration::from_secs(3), service_zero.handle_reconcile())
+        .await
+        .expect("concurrency=0 must clamp to 1 and never deadlock");
+    match resp_zero {
+        DaemonResponse::Reconciled { outcomes } => assert_eq!(outcomes.len(), 2),
+        other => panic!("expected Reconciled, got {other:?}"),
+    }
+    assert_eq!(
+        exec_zero.max_in_flight(),
+        1,
+        "clamped concurrency=0 must execute at most 1 row at a time"
+    );
+}
+
+#[tokio::test]
+async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
+    const SESSION_COUNT: usize = 8;
+    const PER_SESSION_DELAY: Duration = Duration::from_millis(80);
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+
+    // Baseline serial run (concurrency = 1)
+    let serial_env = TestEnv::new("bench-reconcile-serial");
+    let serial_exec = Arc::new(DelayedPollExecutor::new());
+    let serial_journal = Arc::new(SqliteJournal::open(&serial_env.journal_path).unwrap());
+    let serial_service = DaemonService::try_new(
+        &serial_env.manifest,
+        &serial_env.root_signing_key.verifying_key(),
+        serial_env.policy_digest,
+        serial_journal,
+        serial_env.worker_kms.clone(),
+        serial_exec.clone(),
+        Some(serial_env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(serial_env.diff_verifier.clone())
+    .with_review_policy(policy.clone())
+    .with_reconcile_concurrency(1);
+
+    let serial_rows =
+        seed_manual_reconciliation_rows(&serial_env, &serial_service, SESSION_COUNT).await;
+    for (_, session_name) in &serial_rows {
+        serial_exec.set_delay(session_name, PER_SESSION_DELAY);
+    }
+    serial_exec.reset_concurrency_metrics();
+    let serial_start = std::time::Instant::now();
+    let serial_resp = serial_service.handle_reconcile().await;
+    let serial_elapsed = serial_start.elapsed();
+    assert!(matches!(
+        serial_resp,
+        DaemonResponse::Reconciled { ref outcomes } if outcomes.len() == SESSION_COUNT
+    ));
+    assert_eq!(serial_exec.max_in_flight(), 1);
+
+    // Bounded-parallel run (DEFAULT_RECONCILE_CONCURRENCY = 8)
+    let parallel_env = TestEnv::new("bench-reconcile-parallel");
+    let parallel_exec = Arc::new(DelayedPollExecutor::new());
+    let parallel_journal = Arc::new(SqliteJournal::open(&parallel_env.journal_path).unwrap());
+    let parallel_service = DaemonService::try_new(
+        &parallel_env.manifest,
+        &parallel_env.root_signing_key.verifying_key(),
+        parallel_env.policy_digest,
+        parallel_journal,
+        parallel_env.worker_kms.clone(),
+        parallel_exec.clone(),
+        Some(parallel_env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(parallel_env.diff_verifier.clone())
+    .with_review_policy(policy)
+    .with_reconcile_concurrency(DEFAULT_RECONCILE_CONCURRENCY);
+
+    let parallel_rows =
+        seed_manual_reconciliation_rows(&parallel_env, &parallel_service, SESSION_COUNT).await;
+    for (_, session_name) in &parallel_rows {
+        parallel_exec.set_delay(session_name, PER_SESSION_DELAY);
+    }
+    parallel_exec.reset_concurrency_metrics();
+    let parallel_start = std::time::Instant::now();
+    let parallel_resp = parallel_service.handle_reconcile().await;
+    let parallel_elapsed = parallel_start.elapsed();
+    assert!(matches!(
+        parallel_resp,
+        DaemonResponse::Reconciled { ref outcomes } if outcomes.len() == SESSION_COUNT
+    ));
+
+    let speedup = serial_elapsed.as_secs_f64() / parallel_elapsed.as_secs_f64();
+    eprintln!(
+        "[reconcile benchmark] N={SESSION_COUNT}, delay={}ms | serial={}ms (max_in_flight={}) | bounded_parallel(K={DEFAULT_RECONCILE_CONCURRENCY})={}ms (max_in_flight={}) | speedup={speedup:.2}x",
+        PER_SESSION_DELAY.as_millis(),
+        serial_elapsed.as_millis(),
+        serial_exec.max_in_flight(),
+        parallel_elapsed.as_millis(),
+        parallel_exec.max_in_flight(),
+    );
+
+    assert!(
+        parallel_exec.max_in_flight() >= 2,
+        "bounded-parallel pass must execute sessions concurrently"
+    );
+    assert!(
+        parallel_elapsed * 2 < serial_elapsed,
+        "expected >2x wall-clock speedup: serial={serial_elapsed:?}, parallel={parallel_elapsed:?}"
+    );
 }
