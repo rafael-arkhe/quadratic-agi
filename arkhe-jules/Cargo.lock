@@ -197,6 +197,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -251,6 +252,7 @@ dependencies = [
  "arkhe-jules-core",
  "async-trait",
  "ed25519-dalek",
+ "libc",
  "serde",
  "thiserror",
  "tokio",

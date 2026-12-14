@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_accept_allowed_when_policy_enabled_and_at_least_one_test_passes() {
+    fn auto_accept_allowed_when_policy_enabled_and_signed_bundle_passes() {
         let (key, keys) = verifier_keys();
         let record = sample_record();
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
@@ -356,6 +356,7 @@ mod tests {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
+
         assert_eq!(
             router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::ReviewRequired
