@@ -28,15 +28,16 @@ python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
 
-## Validação Local de Workflows (`.github/workflows/**`)
+## Validação Local de Workflows e Filtros de Caminhos Cargo (`.github/workflows/**`)
 
-Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+Workflow de CI: `.github/workflows/workflow-lint.yml` (job `workflow-lint`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
 
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**` ou `**/Cargo.toml`:
 
 ```bash
 python3 ../arkhe/tools/scripts/validate_workflows.py \
   --repo-root . \
+  --baseline .github/workflow-lint-baseline.json \
   --require-actionlint \
   --strict-files .github/workflows/<arquivo-modificado>.yml
 ```
@@ -53,6 +54,16 @@ python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 
 Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
+## Guardrails de Python (Ruff em toda a árvore)
+
+Workflow de CI: jobs `lint` e `test` em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]` e `[tool.ruff.lint]`, mirando Python 3.10).
+
+```bash
+pip install ruff==0.17.6
+ruff check .
+ruff format --check .
+```
+
 ## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)
 
 Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Os artefatos históricos restantes permanecem somente para consulta em `archive/arkhe-agi-p2p/`, sem manifesto `Cargo.toml` raiz e sem workflows ativos de Cargo ou `maturin` neste repositório.
@@ -65,3 +76,22 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Verificação de integridade SHA-256 para instaladores e binários:** Não execute scripts remotos via pipe não verificado (`curl ... | sh`) nem compile dependências a partir de `git clone` sem commit SHA fixado. Todo artefato baixado em etapas de shell deve apontar para uma versão ou commit fixado e ter seu resumo `SHA-256` validado com `sha256sum -c -` antes da execução.
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.
+
+## Detecção Dinâmica de Crates Cargo Afetados (`cargo-affected-changes`)
+
+O workflow `.github/workflows/integration.yml` (jobs `changes` e `integration-gate`) utiliza a ação composta compartilhada `rafael-arkhe/arkhe/.github/actions/cargo-affected-changes` fixada por SHA de commit de 40 caracteres para resolver automaticamente dependências locais de `packages/arkhe-attestation/Cargo.toml` juntamente com os pacotes Python e testes de verificação cruzada.
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de enviar alterações:
+
+```bash
+python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
+  --manifest packages/arkhe-attestation/Cargo.toml \
+  --extra-path 'packages/quadratic-agi/**' \
+  --extra-path 'packages/q-agi/**' \
+  --extra-path 'packages/arkhe-attestation/**' \
+  --extra-path 'tools/cross_verification/**' \
+  --extra-path 'uv.lock' \
+  --extra-path '.github/workflows/integration.yml' \
+  --base-ref origin/HEAD \
+  --head-ref HEAD
+```

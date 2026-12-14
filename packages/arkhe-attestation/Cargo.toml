@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
 hex = "0.4"
 pyo3 = { version = "0.23", features = ["extension-module"] }
 serde = { version = "1.0", features = ["derive"] }

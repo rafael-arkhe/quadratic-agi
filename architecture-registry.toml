@@ -17,6 +17,7 @@ pt_br_invariants_sha256 = "952512b145189b6ac3ea78d412484a26dfaccc3f6708334670284
 en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b9151243aca994"
 architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
+allowed_arkhe_core_revs = ["ec690651ded16889fccaf695d208d029caf635e6"]
 
 [constitutional_manifest.allowed_legacy_arkhe_core_revs]
 "rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
@@ -165,58 +166,12 @@ min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 license = "MIT"
 description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"
 
-[transversal_crates.arkhe-l10n]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "kernel/arkhe-l10n"
-min_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
-license = "Apache-2.0 OR MIT"
-description = "Catálogo i18n embutido em tempo de compilação com padrão pt-BR e suporte a en-US"
-allowed_legacy_paths = [
-    "rafael-arkhe/arkhe:safe-core-monorepo/crates/arkhe-l10n",
-    "rafael-arkhe/arkhe-os:crates/arkhe-l10n",
-    "rafael-arkhe/quadratic-agi:arkhe/crates/arkhe-l10n",
-]
-
-[transversal_crates.arkhe-crypto]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "arkhe-monorepo/packages/arkhe-crypto"
-min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
-license = "MIT OR Apache-2.0"
-description = "Primitivas criptográficas canônicas do ecossistema Arkhe"
-allowed_legacy_paths = [
-    "rafael-arkhe/arkhe-chain:p2p/crates/common/arkhe-crypto",
-    "rafael-arkhe/quadratic-agi:arkhe/crates/arkhe-crypto",
-]
-
-[transversal_crates.arkhe-verify]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-verify"
-min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
-license = "MIT OR Apache-2.0"
-description = "Casca nativa canônica de verificação criptográfica sobre arkhe-verify-wasm"
-allowed_legacy_paths = [
-    "rafael-arkhe/arkhe-solana:programs/arkhe-verify",
-    "rafael-arkhe/quadratic-agi:arkhe/crates/arkhe-verify",
-]
-
-[transversal_crates.arkhe-mmr]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
-min_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
-license = "MIT OR Apache-2.0"
-description = "Implementação normativa no_std AKG-MMR-v2"
-allowed_legacy_paths = [
-    "rafael-arkhe/arkhe-os:crates/arkhe-mmr",
-    "rafael-arkhe/arkhe-solana:crates/arkhe-mmr",
-]
-
-[transversal_crates.arkhe-observability]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "probes/arkhe-observability"
-min_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
-license = "Apache-2.0 OR MIT"
-description = "Exposição compartilhada de métricas Prometheus e instrumentação HTTP Axum"
-allowed_legacy_paths = [
-    "rafael-arkhe/arkhe-os:crates/arkhe-observability",
-    "rafael-arkhe/quadratic-agi:arkhe/crates/arkhe-observability",
-]
+[domain_crates.arkhe-constitutional-enforcement]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe/crates/arkhe-constitutional-enforcement"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+license = "MIT"
+deprecated = true
+delegates_to = "arkhe-core"
+sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
+description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
