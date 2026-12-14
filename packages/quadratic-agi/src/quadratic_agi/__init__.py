@@ -14,10 +14,8 @@ from .juno_uni7 import (
 )
 from .policy import (
     EnvKeyProvider,
-    EphemeralLabKeyProvider,
     KeyProvider,
     KeyProviderError,
-    StaticKeyProvider,
     VerificationPolicy,
 )
 
@@ -27,7 +25,6 @@ __all__ = [
     "__version__",
     "AgentTrustRecord",
     "EnvKeyProvider",
-    "EphemeralLabKeyProvider",
     "EscrowRecord",
     "EXPECTED_AGENT_REGISTRY_CODE_ID",
     "EXPECTED_CHAIN_ID",
@@ -40,7 +37,6 @@ __all__ = [
     "JunoUni7Reader",
     "KeyProvider",
     "KeyProviderError",
-    "StaticKeyProvider",
     "TaskLedgerRecord",
     "VerificationPolicy",
 ]
