@@ -89,6 +89,14 @@ pub enum JournalError {
         expected: ContentHash,
         found: ContentHash,
     },
+    #[error(
+        "pre-dispatch evidence digest mismatch for operation {operation_id}: expected {expected}, found {found}"
+    )]
+    PreDispatchEvidenceDigestMismatch {
+        operation_id: ContentHash,
+        expected: ContentHash,
+        found: ContentHash,
+    },
     #[error("operation {operation_id} has no recorded session_name for reconciliation")]
     MissingSessionName { operation_id: ContentHash },
     #[error(
@@ -198,6 +206,8 @@ pub struct JournalEntry {
     #[serde(default)]
     pub safety_clearance_hash: Option<ContentHash>,
     #[serde(default)]
+    pub pre_dispatch_evidence_digest: Option<ContentHash>,
+    #[serde(default)]
     pub session_name: Option<String>,
     #[serde(default)]
     pub session_url: Option<String>,
@@ -243,6 +253,8 @@ struct Entry {
     #[serde(default)]
     safety_clearance_hash: Option<ContentHash>,
     #[serde(default)]
+    pre_dispatch_evidence_digest: Option<ContentHash>,
+    #[serde(default)]
     session_name: Option<String>,
     #[serde(default)]
     session_url: Option<String>,
@@ -263,6 +275,7 @@ impl Entry {
             lease_expires_at: self.lease_expires_at,
             policy_digest: self.policy_digest,
             safety_clearance_hash: self.safety_clearance_hash,
+            pre_dispatch_evidence_digest: self.pre_dispatch_evidence_digest,
             session_name: self.session_name.as_deref(),
         }
     }
@@ -286,6 +299,7 @@ fn admit_in_map(
                     lease_expires_at: None,
                     policy_digest: None,
                     safety_clearance_hash: None,
+                    pre_dispatch_evidence_digest: None,
                     session_name: None,
                     session_url: None,
                     failure_reason: None,
@@ -368,6 +382,7 @@ fn set_request_payload_in_map(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acquire_lease_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
@@ -375,6 +390,7 @@ fn acquire_lease_in_map(
     lease: &LeaseToken,
     policy_digest: ContentHash,
     safety_clearance_hash: ContentHash,
+    pre_dispatch_evidence_digest: ContentHash,
     lease_expires_at: i64,
 ) -> Result<(), JournalError> {
     let entry = map
@@ -395,9 +411,11 @@ fn acquire_lease_in_map(
     entry.lease_expires_at = Some(lease_expires_at);
     entry.policy_digest = Some(policy_digest);
     entry.safety_clearance_hash = Some(safety_clearance_hash);
+    entry.pre_dispatch_evidence_digest = Some(pre_dispatch_evidence_digest);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resume_for_reconciliation_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
@@ -405,6 +423,7 @@ fn resume_for_reconciliation_in_map(
     lease: &LeaseToken,
     policy_digest: ContentHash,
     safety_clearance_hash: ContentHash,
+    pre_dispatch_evidence_digest: ContentHash,
 ) -> Result<(), JournalError> {
     let entry = map
         .get_mut(&operation_id)
@@ -415,6 +434,7 @@ fn resume_for_reconciliation_in_map(
         lease,
         policy_digest,
         safety_clearance_hash,
+        pre_dispatch_evidence_digest,
     )?;
     entry.status = mutation.to_status;
     entry.lease_expires_at = mutation.lease_expires_at;
@@ -516,6 +536,7 @@ fn get_entry_in_map(
         lease_expires_at: e.lease_expires_at,
         policy_digest: e.policy_digest,
         safety_clearance_hash: e.safety_clearance_hash,
+        pre_dispatch_evidence_digest: e.pre_dispatch_evidence_digest,
         session_name: e.session_name.clone(),
         session_url: e.session_url.clone(),
         failure_reason: e.failure_reason.clone(),
@@ -717,6 +738,7 @@ impl InMemoryJournal {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
@@ -724,6 +746,7 @@ impl InMemoryJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
@@ -734,6 +757,7 @@ impl InMemoryJournal {
             lease,
             policy_digest,
             safety_clearance_hash,
+            pre_dispatch_evidence_digest,
             lease_expires_at,
         )
     }
@@ -745,6 +769,7 @@ impl InMemoryJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         resume_for_reconciliation_in_map(
@@ -754,6 +779,7 @@ impl InMemoryJournal {
             lease,
             policy_digest,
             safety_clearance_hash,
+            pre_dispatch_evidence_digest,
         )
     }
 
@@ -1180,6 +1206,7 @@ impl FileJournal {
                     lease_expires_at: e.lease_expires_at,
                     policy_digest: e.policy_digest,
                     safety_clearance_hash: e.safety_clearance_hash,
+                    pre_dispatch_evidence_digest: e.pre_dispatch_evidence_digest,
                     session_name: e.session_name.clone(),
                     session_url: e.session_url.clone(),
                     failure_reason: e.failure_reason.clone(),
@@ -1191,6 +1218,7 @@ impl FileJournal {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
@@ -1198,6 +1226,7 @@ impl FileJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
@@ -1208,6 +1237,7 @@ impl FileJournal {
                 lease,
                 policy_digest,
                 safety_clearance_hash,
+                pre_dispatch_evidence_digest,
                 lease_expires_at,
             )?;
             Ok(((), true))
@@ -1221,6 +1251,7 @@ impl FileJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
             resume_for_reconciliation_in_map(
@@ -1230,6 +1261,7 @@ impl FileJournal {
                 lease,
                 policy_digest,
                 safety_clearance_hash,
+                pre_dispatch_evidence_digest,
             )?;
             Ok(((), true))
         })
@@ -1276,6 +1308,10 @@ mod tests {
         ContentHash::hash(b"clearance-v1")
     }
 
+    fn test_evidence_digest() -> ContentHash {
+        ContentHash::hash(b"pre-dispatch-evidence-v1")
+    }
+
     fn future_expiry() -> i64 {
         Utc::now().timestamp() + 300
     }
@@ -1314,6 +1350,7 @@ mod tests {
                 &lease_done,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1346,6 +1383,7 @@ mod tests {
                 &lease_failed,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1372,6 +1410,7 @@ mod tests {
                 &lease_manual,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1453,6 +1492,7 @@ mod tests {
                 &lease_done,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1498,6 +1538,7 @@ mod tests {
                 &lease_fail,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1522,6 +1563,7 @@ mod tests {
                 &lease_manual,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1618,6 +1660,7 @@ mod tests {
                     &l1,
                     test_policy(),
                     test_clearance(),
+                    test_evidence_digest(),
                     future_expiry(),
                 )
                 .unwrap();
@@ -1640,6 +1683,7 @@ mod tests {
                     &l2,
                     test_policy(),
                     test_clearance(),
+                    test_evidence_digest(),
                     future_expiry(),
                 )
                 .unwrap();
@@ -1657,6 +1701,7 @@ mod tests {
                     &l3,
                     test_policy(),
                     test_clearance(),
+                    test_evidence_digest(),
                     future_expiry(),
                 )
                 .unwrap();
@@ -1812,6 +1857,7 @@ mod tests {
             &lease_review,
             test_policy(),
             test_clearance(),
+            test_evidence_digest(),
             future_expiry(),
         )
         .unwrap();
@@ -1855,6 +1901,7 @@ mod tests {
             &lease_reconcile,
             test_policy(),
             test_clearance(),
+            test_evidence_digest(),
             future_expiry(),
         )
         .unwrap();
@@ -1938,14 +1985,17 @@ mod tests {
         let params = ContentHash::hash(b"params-expiry");
         let policy = test_policy();
         let clearance = test_clearance();
+        let evidence = ContentHash::hash(b"evidence-expiry");
 
         // 1. InMemoryJournal: expired (== now and < now) and missing lease_expires_at reject with LeaseExpired.
         let mem = InMemoryJournal::new();
         let op_exp = ContentHash::hash(b"mem-op-exp");
         let lease_exp = test_lease("mem-lease-exp");
         mem.admit_operation(op_exp, params).unwrap();
-        mem.acquire_lease(op_exp, params, &lease_exp, policy, clearance, 1_000)
-            .unwrap();
+        mem.acquire_lease(
+            op_exp, params, &lease_exp, policy, clearance, evidence, 1_000,
+        )
+        .unwrap();
         assert!(matches!(
             mem.record_session_at(op_exp, &lease_exp, "sessions/exp", None, 1_000),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
@@ -1968,8 +2018,16 @@ mod tests {
         let op_none = ContentHash::hash(b"mem-op-none-exp");
         let lease_none = test_lease("mem-lease-none-exp");
         mem.admit_operation(op_none, params).unwrap();
-        mem.acquire_lease(op_none, params, &lease_none, policy, clearance, 1_000)
-            .unwrap();
+        mem.acquire_lease(
+            op_none,
+            params,
+            &lease_none,
+            policy,
+            clearance,
+            evidence,
+            1_000,
+        )
+        .unwrap();
         {
             let mut g = mem.inner.lock().unwrap();
             g.get_mut(&op_none).unwrap().lease_expires_at = None;
@@ -1983,8 +2041,16 @@ mod tests {
         let op_fail = ContentHash::hash(b"mem-op-fail-leased");
         let lease_fail = test_lease("mem-lease-fail");
         mem.admit_operation(op_fail, params).unwrap();
-        mem.acquire_lease(op_fail, params, &lease_fail, policy, clearance, 5_000)
-            .unwrap();
+        mem.acquire_lease(
+            op_fail,
+            params,
+            &lease_fail,
+            policy,
+            clearance,
+            evidence,
+            5_000,
+        )
+        .unwrap();
         mem.mark_failed(op_fail, &lease_fail).unwrap();
         assert_eq!(
             mem.get_entry(&op_fail).unwrap().unwrap().lease_expires_at,
@@ -2007,6 +2073,7 @@ mod tests {
                     lease_expires_at: None,
                     policy_digest: None,
                     safety_clearance_hash: None,
+                    pre_dispatch_evidence_digest: Some(evidence),
                     session_name: Some("sessions/mem-legacy".into()),
                     session_url: None,
                     failure_reason: None,
@@ -2015,7 +2082,14 @@ mod tests {
             );
         }
         assert!(matches!(
-            mem.resume_for_reconciliation(op_mem_legacy, params, &lease_mem_legacy, policy, clearance),
+            mem.resume_for_reconciliation(
+                op_mem_legacy,
+                params,
+                &lease_mem_legacy,
+                policy,
+                clearance,
+                evidence
+            ),
             Err(JournalError::PolicyDigestMismatch {
                 operation_id,
                 expected,
@@ -2038,7 +2112,7 @@ mod tests {
         let op_fj = ContentHash::hash(b"fj-op-exp");
         let lease_fj = test_lease("fj-lease-exp");
         fj.admit_operation(op_fj, params).unwrap();
-        fj.acquire_lease(op_fj, params, &lease_fj, policy, clearance, 2_000)
+        fj.acquire_lease(op_fj, params, &lease_fj, policy, clearance, evidence, 2_000)
             .unwrap();
         assert!(matches!(
             fj.record_session_at(op_fj, &lease_fj, "sessions/fj-exp", None, 2_000),
@@ -2066,6 +2140,7 @@ mod tests {
                 lease_expires_at: None,
                 policy_digest: None,
                 safety_clearance_hash: None,
+                pre_dispatch_evidence_digest: Some(evidence),
                 session_name: Some("sessions/legacy-no-policy".into()),
                 session_url: None,
                 failure_reason: Some("legacy crash".into()),
@@ -2075,7 +2150,14 @@ mod tests {
         fs::write(&path, serde_json::to_vec_pretty(&raw_map).unwrap()).unwrap();
 
         assert!(matches!(
-            fj.resume_for_reconciliation(op_legacy, params, &lease_legacy, policy, clearance),
+            fj.resume_for_reconciliation(
+                op_legacy,
+                params,
+                &lease_legacy,
+                policy,
+                clearance,
+                evidence
+            ),
             Err(JournalError::PolicyDigestMismatch {
                 operation_id,
                 expected,

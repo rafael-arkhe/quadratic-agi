@@ -13,6 +13,7 @@ pub struct EntrySnapshot<'a> {
     pub lease_expires_at: Option<i64>,
     pub policy_digest: Option<ContentHash>,
     pub safety_clearance_hash: Option<ContentHash>,
+    pub pre_dispatch_evidence_digest: Option<ContentHash>,
     pub session_name: Option<&'a str>,
 }
 
@@ -27,6 +28,7 @@ impl<'a> From<&'a JournalEntry> for EntrySnapshot<'a> {
             lease_expires_at: entry.lease_expires_at,
             policy_digest: entry.policy_digest,
             safety_clearance_hash: entry.safety_clearance_hash,
+            pre_dispatch_evidence_digest: entry.pre_dispatch_evidence_digest,
             session_name: entry.session_name.as_deref(),
         }
     }
@@ -58,6 +60,7 @@ pub struct ResumeReconciliationMutation {
     pub lease_expires_at: Option<i64>,
     pub policy_digest: ContentHash,
     pub safety_clearance_hash: ContentHash,
+    pub pre_dispatch_evidence_digest: ContentHash,
 }
 
 /// Validated post-state mutation for `reconcile_transition`.
@@ -191,7 +194,9 @@ pub fn validate_transition(
 /// - `session_name` is missing,
 /// - `lease` does not match the persisted `lease_id`,
 /// - persisted `policy_digest` is `None` (reporting `ContentHash::ZERO` as `found`) or differs
-///   from `policy_digest`, or
+///   from `policy_digest`,
+/// - persisted `pre_dispatch_evidence_digest` is `None` (reporting `ContentHash::ZERO` as
+///   `expected`) or differs from `pre_dispatch_evidence_digest`, or
 /// - `status` is neither `InFlight` nor `ManualReconciliationRequired`.
 pub fn validate_resume_for_reconciliation(
     entry: EntrySnapshot<'_>,
@@ -199,6 +204,7 @@ pub fn validate_resume_for_reconciliation(
     lease: &LeaseToken,
     policy_digest: ContentHash,
     safety_clearance_hash: ContentHash,
+    pre_dispatch_evidence_digest: ContentHash,
 ) -> Result<ResumeReconciliationMutation, JournalError> {
     if entry.conflicted || entry.parameters_digest != parameters_digest {
         return Err(JournalError::Conflict {
@@ -232,6 +238,23 @@ pub fn validate_resume_for_reconciliation(
             });
         }
     }
+    match entry.pre_dispatch_evidence_digest {
+        Some(persisted) if persisted == pre_dispatch_evidence_digest => {}
+        Some(persisted) => {
+            return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                operation_id: entry.operation_id,
+                expected: persisted,
+                found: pre_dispatch_evidence_digest,
+            });
+        }
+        None => {
+            return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                operation_id: entry.operation_id,
+                expected: ContentHash::ZERO,
+                found: pre_dispatch_evidence_digest,
+            });
+        }
+    }
     match entry.status {
         Status::InFlight | Status::ManualReconciliationRequired => {
             Ok(ResumeReconciliationMutation {
@@ -240,6 +263,7 @@ pub fn validate_resume_for_reconciliation(
                 lease_expires_at: None,
                 policy_digest,
                 safety_clearance_hash,
+                pre_dispatch_evidence_digest,
             })
         }
         other => Err(JournalError::InvalidTransition {
@@ -323,6 +347,10 @@ mod tests {
         ContentHash::hash(b"sm-clearance")
     }
 
+    fn evidence_digest() -> ContentHash {
+        ContentHash::hash(b"sm-evidence")
+    }
+
     fn lease_ok() -> LeaseToken {
         LeaseToken::from_persisted("lease-ok").unwrap()
     }
@@ -337,6 +365,7 @@ mod tests {
             lease_expires_at: Some(2_000),
             policy_digest: Some(policy_digest()),
             safety_clearance_hash: Some(clearance_hash()),
+            pre_dispatch_evidence_digest: Some(evidence_digest()),
             session_name: None,
         }
     }
@@ -381,6 +410,7 @@ mod tests {
             lease_expires_at: None,
             policy_digest: None,
             safety_clearance_hash: Some(clearance_hash()),
+            pre_dispatch_evidence_digest: Some(evidence_digest()),
             session_name: Some("sessions/legacy"),
         };
 
@@ -390,6 +420,7 @@ mod tests {
             &lease_ok(),
             policy_digest(),
             clearance_hash(),
+            evidence_digest(),
         )
         .unwrap_err();
         assert!(matches!(
@@ -399,6 +430,63 @@ mod tests {
                 found,
                 ..
             } if expected == policy_digest() && found == ContentHash::ZERO
+        ));
+    }
+
+    #[test]
+    fn resume_for_reconciliation_rejects_none_or_mismatched_evidence_digest_fail_closed() {
+        let snap_none = EntrySnapshot {
+            operation_id: op_id(),
+            parameters_digest: params_digest(),
+            status: Status::ManualReconciliationRequired,
+            conflicted: false,
+            lease_id: Some("lease-ok"),
+            lease_expires_at: None,
+            policy_digest: Some(policy_digest()),
+            safety_clearance_hash: Some(clearance_hash()),
+            pre_dispatch_evidence_digest: None,
+            session_name: Some("sessions/legacy-v2"),
+        };
+
+        let err = validate_resume_for_reconciliation(
+            snap_none,
+            params_digest(),
+            &lease_ok(),
+            policy_digest(),
+            clearance_hash(),
+            evidence_digest(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            JournalError::PreDispatchEvidenceDigestMismatch {
+                expected,
+                found,
+                ..
+            } if expected == ContentHash::ZERO && found == evidence_digest()
+        ));
+
+        let other_evidence = ContentHash::hash(b"sm-other-evidence");
+        let snap_mismatch = EntrySnapshot {
+            pre_dispatch_evidence_digest: Some(evidence_digest()),
+            ..snap_none
+        };
+        let err = validate_resume_for_reconciliation(
+            snap_mismatch,
+            params_digest(),
+            &lease_ok(),
+            policy_digest(),
+            clearance_hash(),
+            other_evidence,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            JournalError::PreDispatchEvidenceDigestMismatch {
+                expected,
+                found,
+                ..
+            } if expected == evidence_digest() && found == other_evidence
         ));
     }
 
@@ -413,6 +501,7 @@ mod tests {
             lease_expires_at: None,
             policy_digest: Some(policy_digest()),
             safety_clearance_hash: Some(clearance_hash()),
+            pre_dispatch_evidence_digest: Some(evidence_digest()),
             session_name: Some("sessions/1"),
         };
         assert!(matches!(

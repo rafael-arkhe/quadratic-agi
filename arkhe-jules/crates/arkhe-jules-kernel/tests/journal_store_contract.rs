@@ -191,6 +191,8 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
     let clearance_1 = ContentHash::hash(b"contract-clearance-1");
     let clearance_2 = ContentHash::hash(b"contract-clearance-2");
     let clearance_3 = ContentHash::hash(b"contract-clearance-3");
+    let evidence_digest = ContentHash::hash(b"contract-pre-dispatch-evidence-v1");
+    let wrong_evidence_digest = ContentHash::hash(b"contract-pre-dispatch-evidence-wrong");
 
     // 1. Missing operation behavior across all JournalStore methods.
     let missing_op = ContentHash::hash(b"contract-missing-op");
@@ -204,6 +206,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_missing,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         ),
         Err(ContainmentRejection::JournalOperationMissing)
@@ -215,6 +218,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_missing,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalOperationMissing)
     );
@@ -225,6 +229,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_missing,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalOperationMissing)
     );
@@ -247,7 +252,14 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
 
     // Cannot verify a lease before acquiring one.
     assert_eq!(
-        journal.verify_dispatch_lease(&op_happy, &params, &lease_1, &policy_digest, &clearance_1),
+        journal.verify_dispatch_lease(
+            &op_happy,
+            &params,
+            &lease_1,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        ),
         Err(ContainmentRejection::PolicyDigestMismatch {
             expected: policy_digest,
             found: ContentHash::ZERO,
@@ -262,6 +274,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_1,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         ),
         Err(ContainmentRejection::JournalConflict)
@@ -275,6 +288,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_1,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         )
         .unwrap();
@@ -295,6 +309,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &wrong_lease,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         ),
         Err(ContainmentRejection::JournalInFlight)
@@ -302,7 +317,14 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
 
     // verify_dispatch_lease succeeds for matching tuple and fails for any mismatch.
     journal
-        .verify_dispatch_lease(&op_happy, &params, &lease_1, &policy_digest, &clearance_1)
+        .verify_dispatch_lease(
+            &op_happy,
+            &params,
+            &lease_1,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        )
         .unwrap();
     assert_eq!(
         journal.verify_dispatch_lease(
@@ -311,6 +333,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_1,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalParametersMismatch)
     );
@@ -321,20 +344,49 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &wrong_lease,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::LeaseMismatch)
     );
     assert_eq!(
-        journal.verify_dispatch_lease(&op_happy, &params, &lease_1, &wrong_policy, &clearance_1,),
+        journal.verify_dispatch_lease(
+            &op_happy,
+            &params,
+            &lease_1,
+            &wrong_policy,
+            &clearance_1,
+            &evidence_digest,
+        ),
         Err(ContainmentRejection::PolicyDigestMismatch {
             expected: wrong_policy,
             found: policy_digest,
         })
     );
     assert_eq!(
-        journal.verify_dispatch_lease(&op_happy, &params, &lease_1, &policy_digest, &clearance_2),
+        journal.verify_dispatch_lease(
+            &op_happy,
+            &params,
+            &lease_1,
+            &policy_digest,
+            &clearance_2,
+            &evidence_digest,
+        ),
         Err(ContainmentRejection::SafetyClearanceMismatch {
             field: "safety_clearance_hash".into(),
+        })
+    );
+    assert_eq!(
+        journal.verify_dispatch_lease(
+            &op_happy,
+            &params,
+            &lease_1,
+            &policy_digest,
+            &clearance_1,
+            &wrong_evidence_digest,
+        ),
+        Err(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
+            expected: wrong_evidence_digest,
+            found: evidence_digest,
         })
     );
 
@@ -346,6 +398,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_1,
             &policy_digest,
             &clearance_2,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalManualReconciliationRequired)
     );
@@ -365,7 +418,14 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         }
     );
     journal
-        .verify_dispatch_lease(&op_happy, &params, &lease_1, &policy_digest, &clearance_1)
+        .verify_dispatch_lease(
+            &op_happy,
+            &params,
+            &lease_1,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        )
         .unwrap();
     assert_eq!(
         journal.verify_dispatch_lease(
@@ -374,6 +434,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &wrong_lease,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::LeaseMismatch)
     );
@@ -395,12 +456,20 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &wrong_lease,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         ),
         Err(ContainmentRejection::JournalAlreadyCompleted)
     );
     assert_eq!(
-        journal.verify_dispatch_lease(&op_happy, &params, &lease_1, &policy_digest, &clearance_1),
+        journal.verify_dispatch_lease(
+            &op_happy,
+            &params,
+            &lease_1,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        ),
         Err(ContainmentRejection::JournalAlreadyCompleted)
     );
 
@@ -415,6 +484,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_expired,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             past_expiry(),
         )
         .unwrap();
@@ -437,6 +507,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_expired,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::LeaseExpired)
     );
@@ -452,6 +523,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_rec,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         )
         .unwrap();
@@ -466,7 +538,14 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         }
     );
     assert_eq!(
-        journal.verify_dispatch_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_1),
+        journal.verify_dispatch_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        ),
         Err(ContainmentRejection::JournalManualReconciliationRequired)
     );
     assert_eq!(
@@ -476,6 +555,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_rec,
             &policy_digest,
             &clearance_2,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalConflict)
     );
@@ -486,6 +566,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &wrong_lease,
             &policy_digest,
             &clearance_2,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::LeaseMismatch)
     );
@@ -496,16 +577,38 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_rec,
             &wrong_policy,
             &clearance_2,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::PolicyDigestMismatch {
             expected: policy_digest,
             found: wrong_policy,
         })
     );
+    assert_eq!(
+        journal.resume_reconciliation_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_2,
+            &wrong_evidence_digest,
+        ),
+        Err(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
+            expected: evidence_digest,
+            found: wrong_evidence_digest,
+        })
+    );
 
     // Valid resume transitions ManualReconciliationRequired -> InFlight with new clearance hash.
     journal
-        .resume_reconciliation_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_2)
+        .resume_reconciliation_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_2,
+            &evidence_digest,
+        )
         .unwrap();
     assert_eq!(
         journal.lookup(&op_rec),
@@ -516,10 +619,24 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         }
     );
     journal
-        .verify_dispatch_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_2)
+        .verify_dispatch_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_2,
+            &evidence_digest,
+        )
         .unwrap();
     assert_eq!(
-        journal.verify_dispatch_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_1),
+        journal.verify_dispatch_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        ),
         Err(ContainmentRejection::SafetyClearanceMismatch {
             field: "safety_clearance_hash".into(),
         })
@@ -527,10 +644,24 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
 
     // Valid resume while already InFlight refreshes safety_clearance_hash.
     journal
-        .resume_reconciliation_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_3)
+        .resume_reconciliation_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_3,
+            &evidence_digest,
+        )
         .unwrap();
     journal
-        .verify_dispatch_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_3)
+        .verify_dispatch_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_3,
+            &evidence_digest,
+        )
         .unwrap();
 
     // 5. AwaitingReview and Failed states.
@@ -544,6 +675,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_review,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         )
         .unwrap();
@@ -564,6 +696,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_review,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalAwaitingReview)
     );
@@ -578,6 +711,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_failed,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         )
         .unwrap();
@@ -601,6 +735,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &lease_failed,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalPriorFailure)
     );
@@ -617,6 +752,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &LeaseToken::generate(),
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         ),
         Err(ContainmentRejection::JournalConflict)
@@ -628,6 +764,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &LeaseToken::generate(),
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
         ),
         Err(ContainmentRejection::JournalConflict)
     );
@@ -651,6 +788,8 @@ fn contract_sqlite() {
     let policy_digest = ContentHash::hash(b"contract-sqlite-persist-policy");
     let clearance_1 = ContentHash::hash(b"contract-sqlite-persist-clearance-1");
     let clearance_2 = ContentHash::hash(b"contract-sqlite-persist-clearance-2");
+    let evidence_digest = ContentHash::hash(b"contract-sqlite-persist-evidence-1");
+    let wrong_evidence_digest = ContentHash::hash(b"contract-sqlite-persist-evidence-wrong");
     let lease = LeaseToken::generate();
 
     journal.admit_operation(op_persist, params).unwrap();
@@ -661,6 +800,7 @@ fn contract_sqlite() {
             &lease,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         )
         .unwrap();
@@ -676,8 +816,29 @@ fn contract_sqlite() {
         }
     );
     reopened
-        .verify_dispatch_lease(&op_persist, &params, &lease, &policy_digest, &clearance_1)
+        .verify_dispatch_lease(
+            &op_persist,
+            &params,
+            &lease,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        )
         .unwrap();
+    assert_eq!(
+        reopened.verify_dispatch_lease(
+            &op_persist,
+            &params,
+            &lease,
+            &policy_digest,
+            &clearance_1,
+            &wrong_evidence_digest,
+        ),
+        Err(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
+            expected: wrong_evidence_digest,
+            found: evidence_digest,
+        })
+    );
     assert_eq!(
         reopened.acquire_dispatch_lease(
             &op_persist,
@@ -685,6 +846,7 @@ fn contract_sqlite() {
             &LeaseToken::generate(),
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         ),
         Err(ContainmentRejection::JournalInFlight)
@@ -707,11 +869,39 @@ fn contract_sqlite() {
             status: JournalStatus::ManualReconciliationRequired,
         }
     );
+    assert_eq!(
+        reopened_again.resume_reconciliation_lease(
+            &op_persist,
+            &params,
+            &lease,
+            &policy_digest,
+            &clearance_2,
+            &wrong_evidence_digest,
+        ),
+        Err(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
+            expected: evidence_digest,
+            found: wrong_evidence_digest,
+        })
+    );
     reopened_again
-        .resume_reconciliation_lease(&op_persist, &params, &lease, &policy_digest, &clearance_2)
+        .resume_reconciliation_lease(
+            &op_persist,
+            &params,
+            &lease,
+            &policy_digest,
+            &clearance_2,
+            &evidence_digest,
+        )
         .unwrap();
     reopened_again
-        .verify_dispatch_lease(&op_persist, &params, &lease, &policy_digest, &clearance_2)
+        .verify_dispatch_lease(
+            &op_persist,
+            &params,
+            &lease,
+            &policy_digest,
+            &clearance_2,
+            &evidence_digest,
+        )
         .unwrap();
 }
 
@@ -726,6 +916,8 @@ fn contract_file() {
     let params = ContentHash::hash(b"contract-file-persist-params");
     let policy_digest = ContentHash::hash(b"contract-file-persist-policy");
     let clearance_1 = ContentHash::hash(b"contract-file-persist-clearance-1");
+    let evidence_digest = ContentHash::hash(b"contract-file-persist-evidence-1");
+    let wrong_evidence_digest = ContentHash::hash(b"contract-file-persist-evidence-wrong");
     let lease = LeaseToken::generate();
 
     journal.admit_operation(op_persist, params).unwrap();
@@ -736,6 +928,7 @@ fn contract_file() {
             &lease,
             &policy_digest,
             &clearance_1,
+            &evidence_digest,
             future_expiry(),
         )
         .unwrap();
@@ -751,6 +944,27 @@ fn contract_file() {
         }
     );
     reopened
-        .verify_dispatch_lease(&op_persist, &params, &lease, &policy_digest, &clearance_1)
+        .verify_dispatch_lease(
+            &op_persist,
+            &params,
+            &lease,
+            &policy_digest,
+            &clearance_1,
+            &evidence_digest,
+        )
         .unwrap();
+    assert_eq!(
+        reopened.verify_dispatch_lease(
+            &op_persist,
+            &params,
+            &lease,
+            &policy_digest,
+            &clearance_1,
+            &wrong_evidence_digest,
+        ),
+        Err(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
+            expected: wrong_evidence_digest,
+            found: evidence_digest,
+        })
+    );
 }
