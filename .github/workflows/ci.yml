@@ -214,6 +214,7 @@ jobs:
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-crypto --test unified_golden_vectors
+          cargo test --locked -p integration-tests --test golden_vectors
 
       - name: Run tests
         run: cargo test --locked --workspace
