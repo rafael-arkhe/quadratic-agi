@@ -1,3 +1,4 @@
+from . import mmr
 from .contract import (
     SIG_ALG_ED25519,
     SIG_ALG_MLDSA65,
@@ -15,8 +16,31 @@ from .contract import (
     generate_mldsa65_keypair,
 )
 from .evaluator import evaluate, evaluate_signed
+from .mmr import (
+    AKG_MMR_V2_PROFILE,
+    ARKHE_MMR_V1_PROFILE,
+    blake3_digest,
+    blake3_hex,
+    mmr_v1_build_root_and_proof,
+    mmr_v1_size,
+    mmr_v1_verify_proof,
+    mmr_v1_verify_proof_at,
+    mmr_v2_bag_hash,
+    mmr_v2_bag_peaks,
+    mmr_v2_consistency_proof,
+    mmr_v2_empty_root,
+    mmr_v2_inclusion_proof,
+    mmr_v2_leaf_hash,
+    mmr_v2_node_hash,
+    mmr_v2_peaks,
+    mmr_v2_root,
+    mmr_v2_verify_consistency_proof,
+    mmr_v2_verify_inclusion_proof,
+)
 
 __all__ = [
+    "AKG_MMR_V2_PROFILE",
+    "ARKHE_MMR_V1_PROFILE",
     "Attestation",
     "GateDecision",
     "SIG_ALG_ED25519",
@@ -26,6 +50,8 @@ __all__ = [
     "SIGNED_ATTESTATION_SCHEMA",
     "SUPPORTED_SIGNATURE_ALGORITHMS",
     "SignedAttestation",
+    "blake3_digest",
+    "blake3_hex",
     "canonicalize_rfc0002_object",
     "derive_ed25519_public_key",
     "evaluate",
@@ -33,4 +59,20 @@ __all__ = [
     "evaluate_signed",
     "generate_ed25519_keypair",
     "generate_mldsa65_keypair",
+    "mmr",
+    "mmr_v1_build_root_and_proof",
+    "mmr_v1_size",
+    "mmr_v1_verify_proof",
+    "mmr_v1_verify_proof_at",
+    "mmr_v2_bag_hash",
+    "mmr_v2_bag_peaks",
+    "mmr_v2_consistency_proof",
+    "mmr_v2_empty_root",
+    "mmr_v2_inclusion_proof",
+    "mmr_v2_leaf_hash",
+    "mmr_v2_node_hash",
+    "mmr_v2_peaks",
+    "mmr_v2_root",
+    "mmr_v2_verify_consistency_proof",
+    "mmr_v2_verify_inclusion_proof",
 ]
