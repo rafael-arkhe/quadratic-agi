@@ -16,6 +16,8 @@ pub use safety_plane::{
     serve_safety_plane_connection, UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 pub use service::{
-    CreatedSession, DaemonInitError, DaemonService, ExecutedSession, JulesSessionExecutor,
-    RemoteSessionStatus, SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON,
+    derive_request_identity, CreatedSession, DaemonInitError, DaemonService, ExecutedSession,
+    JulesSessionExecutor, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
+    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_RECONCILE_POLL_TIMEOUT,
 };
