@@ -131,9 +131,7 @@ def normalize_low_s(sig_bytes: bytes, *, normalize: bool = True) -> bytes:
         )
     s = int.from_bytes(raw[32:], "big")
     if s == 0 or s >= SECP256K1_N:
-        raise ValueError(
-            "Componente s da assinatura secp256k1 fora do intervalo [1, N-1]."
-        )
+        raise ValueError("Componente s da assinatura secp256k1 fora do intervalo [1, N-1].")
     if s > SECP256K1_N_DIV_2:
         if not normalize:
             raise ValueError(
@@ -144,9 +142,7 @@ def normalize_low_s(sig_bytes: bytes, *, normalize: bool = True) -> bytes:
     return raw
 
 
-def _prepare_signature_b64(
-    signature: str, *, normalize: bool = True
-) -> tuple[str, bool]:
+def _prepare_signature_b64(signature: str, *, normalize: bool = True) -> tuple[str, bool]:
     """Decodifica base64, valida 64 bytes e aplica normalização/validação low-`s`.
 
     Retorna `(signature_base64_normalizada, foi_normalizada)`.
@@ -184,10 +180,7 @@ class AnchorReceiptPayload:
             or self.timestamp < 0
         ):
             raise ValueError("timestamp deve ser um inteiro não negativo.")
-        if (
-            not isinstance(self.emitter_address, str)
-            or not self.emitter_address.strip()
-        ):
+        if not isinstance(self.emitter_address, str) or not self.emitter_address.strip():
             raise ValueError("emitter_address deve ser uma string não vazia.")
         if not isinstance(self.signature, str) or not self.signature.strip():
             raise ValueError("signature deve ser uma string não vazia.")
@@ -223,10 +216,7 @@ class JunoRelayerConfig:
     normalize_signature: bool = True
 
     def __post_init__(self) -> None:
-        if (
-            not isinstance(self.contract_address, str)
-            or not self.contract_address.strip()
-        ):
+        if not isinstance(self.contract_address, str) or not self.contract_address.strip():
             raise ValueError("contract_address deve ser uma string não vazia.")
         if not isinstance(self.from_key, str) or not self.from_key.strip():
             raise ValueError("from_key deve ser uma string não vazia.")
@@ -354,9 +344,7 @@ def _parse_json_object(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _default_runner(
-    cmd: Sequence[str], timeout_seconds: float
-) -> subprocess.CompletedProcess[str]:
+def _default_runner(cmd: Sequence[str], timeout_seconds: float) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
         capture_output=True,
@@ -554,9 +542,7 @@ class JunoAnchorRelayer:
             error_msg = str(parsed.get("error", "") or "")
             code = parsed.get("code")
             tx_failed = (code not in (None, 0, "0")) or bool(error_msg)
-            diagnostic = "\n".join(
-                part for part in (raw_log, error_msg, combined) if part
-            ).strip()
+            diagnostic = "\n".join(part for part in (raw_log, error_msg, combined) if part).strip()
 
             rejection = classify_fail_closed_rejection(diagnostic)
             if rejection is not None:
@@ -725,9 +711,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do relayer de ancoragem Arkhe–Juno (v1.3)."""
-    logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
-    )
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     args = _build_arg_parser().parse_args(list(argv) if argv is not None else None)
     ok = anchor_receipt(
         contract_address=args.contract,

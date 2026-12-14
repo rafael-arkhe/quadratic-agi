@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-from agievm.anchor_relayer import (
+from agievm.anchor_relayer import (  # noqa: E402
     FEEPAY_ZERO_FEE,
     REJECTED_HIGH_S_SIGNATURE,
     REJECTED_INVALID_SIGNATURE,
@@ -49,9 +49,7 @@ def _make_sig_bytes(r: int, s: int) -> bytes:
     return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
-def _make_config(
-    *, max_retries: int = 3, normalize_signature: bool = True
-) -> JunoRelayerConfig:
+def _make_config(*, max_retries: int = 3, normalize_signature: bool = True) -> JunoRelayerConfig:
     return JunoRelayerConfig(
         contract_address="juno1receiptanchorcontract0000000000000000000000000",
         from_key="arkhe-relayer",
@@ -77,9 +75,7 @@ def _completed(
     )
 
 
-def test_build_anchor_receipt_msg_and_command_use_v12_schema_and_zero_ujuno_feepay() -> (
-    None
-):
+def test_build_anchor_receipt_msg_and_command_use_v12_schema_and_zero_ujuno_feepay() -> None:
     cfg = _make_config()
     msg = build_anchor_receipt_msg(
         source_chain="arkhe-mainnet",
@@ -110,9 +106,7 @@ def test_build_anchor_receipt_msg_and_command_use_v12_schema_and_zero_ujuno_feep
     fees_idx = cmd.index("--fees")
     assert cmd[fees_idx + 1] == FEEPAY_ZERO_FEE == "0ujuno"
 
-    expected_digest = hashlib.sha256(
-        b"arkhe-mainnet:0xabc123def456:1735689600"
-    ).digest()
+    expected_digest = hashlib.sha256(b"arkhe-mainnet:0xabc123def456:1735689600").digest()
     assert (
         compute_anchor_receipt_digest(
             source_chain="arkhe-mainnet",
@@ -123,9 +117,7 @@ def test_build_anchor_receipt_msg_and_command_use_v12_schema_and_zero_ujuno_feep
     )
 
 
-def test_anchor_receipt_success_returns_true_with_v12_payload_and_zero_ujuno_fee() -> (
-    None
-):
+def test_anchor_receipt_success_returns_true_with_v12_payload_and_zero_ujuno_fee() -> None:
     cfg = _make_config()
     runner = MagicMock(
         return_value=_completed(
@@ -167,9 +159,7 @@ def test_transient_rpc_error_retries_and_succeeds() -> None:
     cfg = _make_config(max_retries=3)
     runner = MagicMock(
         side_effect=[
-            _completed(
-                returncode=1, stderr="Post https://rpc.uni.junonetwork.io:443: EOF"
-            ),
+            _completed(returncode=1, stderr="Post https://rpc.uni.junonetwork.io:443: EOF"),
             subprocess.TimeoutExpired(cmd=["junod"], timeout=10.0),
             _completed(
                 returncode=0,
@@ -266,11 +256,7 @@ def test_missing_or_empty_emitter_or_signature_fails_closed_before_broadcast(
         (
             "stderr_sponsor_exhausted_mixed_case",
             REJECTED_SPONSOR_EXHAUSTED,
-            [
-                _completed(
-                    returncode=1, stderr="RPC error: Sponsor Exhausted for contract"
-                )
-            ],
+            [_completed(returncode=1, stderr="RPC error: Sponsor Exhausted for contract")],
         ),
         (
             "json_raw_log_sponsor_exhausted",
@@ -295,11 +281,7 @@ def test_missing_or_empty_emitter_or_signature_fails_closed_before_broadcast(
         (
             "stderr_out_of_gas_mixed_case",
             REJECTED_SPONSOR_EXHAUSTED,
-            [
-                _completed(
-                    returncode=1, stderr="Error: Out Of Gas in location: WriteFlat"
-                )
-            ],
+            [_completed(returncode=1, stderr="Error: Out Of Gas in location: WriteFlat")],
         ),
         (
             "json_raw_log_out_of_gas",
@@ -508,9 +490,7 @@ def test_default_subprocess_runner_and_cli_main_integration() -> None:
         returncode=0,
         stdout=json.dumps({"code": 0, "txhash": "CLI_TX_HASH"}),
     )
-    with patch(
-        "agievm.anchor_relayer.subprocess.run", return_value=mock_proc
-    ) as run_mock:
+    with patch("agievm.anchor_relayer.subprocess.run", return_value=mock_proc) as run_mock:
         exit_code = main(
             [
                 "--contract",
@@ -596,29 +576,21 @@ def test_high_level_anchor_receipt_helper_and_validation() -> None:
     assert is_sponsor_exhausted("Sponsor Exhausted") is True
     assert is_sponsor_exhausted("OUT OF GAS") is True
     assert is_sponsor_exhausted("connection timed out") is False
+    assert classify_fail_closed_rejection("REJECTED_UNKNOWN_EMITTER") == REJECTED_UNKNOWN_EMITTER
     assert (
-        classify_fail_closed_rejection("REJECTED_UNKNOWN_EMITTER")
-        == REJECTED_UNKNOWN_EMITTER
-    )
-    assert (
-        classify_fail_closed_rejection("REJECTED_INVALID_SIGNATURE")
-        == REJECTED_INVALID_SIGNATURE
+        classify_fail_closed_rejection("REJECTED_INVALID_SIGNATURE") == REJECTED_INVALID_SIGNATURE
     )
     assert (
         classify_fail_closed_rejection("REJECTED_UNAUTHORIZED_RELAYER")
         == REJECTED_UNAUTHORIZED_RELAYER
     )
-    assert (
-        classify_fail_closed_rejection("REJECTED_HIGH_S_SIGNATURE")
-        == REJECTED_HIGH_S_SIGNATURE
-    )
+    assert classify_fail_closed_rejection("REJECTED_HIGH_S_SIGNATURE") == REJECTED_HIGH_S_SIGNATURE
     assert (
         classify_fail_closed_rejection("REJECTED_RATE_LIMIT_EXCEEDED")
         == REJECTED_RATE_LIMIT_EXCEEDED
     )
     assert (
-        classify_fail_closed_rejection("x/feepay: sponsor exhausted")
-        == REJECTED_SPONSOR_EXHAUSTED
+        classify_fail_closed_rejection("x/feepay: sponsor exhausted") == REJECTED_SPONSOR_EXHAUSTED
     )
     assert classify_fail_closed_rejection("connection timed out") is None
 
@@ -675,14 +647,8 @@ def test_high_level_anchor_receipt_helper_and_validation() -> None:
 
 
 def test_is_low_s_and_normalize_low_s_helpers() -> None:
-    assert (
-        SECP256K1_N
-        == 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-    )
-    assert (
-        SECP256K1_N_DIV_2
-        == 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
-    )
+    assert SECP256K1_N == 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    assert SECP256K1_N_DIV_2 == 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
     assert SECP256K1_N_DIV_2 == SECP256K1_N // 2
 
     r_val = 0x123456789ABCDEF0
@@ -729,9 +695,7 @@ def test_high_s_signature_is_normalized_to_low_s_before_broadcast(
     high_s = SECP256K1_N_DIV_2 + 42
     expected_low_s = SECP256K1_N - high_s
     high_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, high_s)).decode("ascii")
-    expected_low_sig_b64 = base64.b64encode(
-        _make_sig_bytes(r_val, expected_low_s)
-    ).decode("ascii")
+    expected_low_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, expected_low_s)).decode("ascii")
 
     cfg = _make_config()
     runner = MagicMock(
@@ -767,9 +731,7 @@ def test_high_s_signature_fails_closed_before_rpc_when_normalization_disabled(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     r_val = int.from_bytes(b"\xcd" * 32, "big")
-    high_sig_b64 = base64.b64encode(
-        _make_sig_bytes(r_val, SECP256K1_N_DIV_2 + 1)
-    ).decode("ascii")
+    high_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, SECP256K1_N_DIV_2 + 1)).decode("ascii")
 
     cfg = _make_config(normalize_signature=False)
     runner = MagicMock()
@@ -789,8 +751,7 @@ def test_high_s_signature_fails_closed_before_rpc_when_normalization_disabled(
     assert runner.call_count == 0
     sleep_mock.assert_not_called()
     assert any(
-        record.levelno >= logging.ERROR
-        and REJECTED_HIGH_S_SIGNATURE in record.getMessage()
+        record.levelno >= logging.ERROR and REJECTED_HIGH_S_SIGNATURE in record.getMessage()
         for record in caplog.records
     )
 
@@ -837,9 +798,7 @@ def test_malformed_signature_fails_closed_before_rpc(
 
 def test_cli_main_strict_low_s_rejects_high_s_before_subprocess() -> None:
     r_val = int.from_bytes(b"\xef" * 32, "big")
-    high_sig_b64 = base64.b64encode(
-        _make_sig_bytes(r_val, SECP256K1_N_DIV_2 + 5)
-    ).decode("ascii")
+    high_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, SECP256K1_N_DIV_2 + 5)).decode("ascii")
 
     with patch("agievm.anchor_relayer.subprocess.run") as run_mock:
         exit_code = main(
