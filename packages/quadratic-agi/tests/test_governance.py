@@ -20,7 +20,6 @@ from quadratic_agi.governance import (
     CognitionBridgeClient,
     CognitionBridgeConfig,
     CognitiveDecision,
-    EvaluatorKeyRegistry,
     GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
@@ -31,6 +30,63 @@ from quadratic_agi.governance import (
     canonical_json_bytes,
     verify_gate_decision_lease,
 )
+from quadratic_agi.policy import VerificationPolicy
+
+
+def _make_signed_receipt(
+    checkpoint_digest: str,
+    *,
+    sk: Ed25519PrivateKey | None = None,
+    ma: str = "pass",
+    er: str = "pass",
+    constraints: dict[str, str] | None = None,
+    weakens_guardrail: bool = False,
+    within_bounds: bool = True,
+) -> tuple[dict[str, Any], str]:
+    key = sk or Ed25519PrivateKey.generate()
+    pub_hex = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    payload: dict[str, Any] = {
+        "benchmark_suite_digest": "c" * 64,
+        "budget_ratio_e6": 100_000,
+        "checkpoint_digest": checkpoint_digest,
+        "constitutional_envelope": {
+            "allowed_capability_scope": ["model.update"],
+            "max_weight_delta_bps": 5000,
+            "observed_weight_delta_bps": 250,
+            "requested_capability_scope": ["model.update"],
+            "within_constitutional_bounds": within_bounds,
+        },
+        "constraint_outcomes": constraints or {"safety": "pass"},
+        "delta_norm_e6": 50_000,
+        "evaluator_key_id": "eval-kms-test",
+        "evaluator_pubkey_hex": pub_hex,
+        "forgetting_estimate_e6": 10_000,
+        "guardrail_policy_delta": {
+            "previous_min_quorum": 2,
+            "previous_required_invariants": ["INV-ARKHE-15"],
+            "proposed_min_quorum": 2,
+            "proposed_required_invariants": ["INV-ARKHE-15"],
+            "weakens_rejecting_guardrail": weakens_guardrail,
+        },
+        "issued_at": 1_700_000_000,
+        "metacognitive_profile": {
+            "error_recovery": er,
+            "metacognitive_accuracy": ma,
+        },
+        "parent_digest": "b" * 64,
+        "receipt_id": "eval-test-1",
+        "schema_version": "arkhe.eval.receipt.v1",
+        "step_metrics": {
+            "entropy_e6": 1_000_000,
+            "loss_after_e6": 100_000,
+            "loss_before_e6": 120_000,
+            "loss_delta_e6": -20_000,
+            "weight_norm_e6": 2_000_000,
+        },
+    }
+    sig_hex = key.sign(b"ARKHE:EVAL:RECEIPT:v1\x00" + canonical_json_bytes(payload)).hex()
+    payload["signature_hex"] = sig_hex
+    return payload, pub_hex
 
 
 def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code: int = 0) -> str:
