@@ -72,7 +72,7 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe.git?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
  "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "blake3",
  "ed25519-dalek",
@@ -88,7 +88,7 @@ dependencies = [
 name = "arkhe-evidence-client"
 version = "0.1.0"
 dependencies = [
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe.git?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
  "blake3",
  "ed25519-dalek",
  "fips204",
@@ -152,7 +152,7 @@ version = "0.1.0"
 [[package]]
 name = "arkhe-mmr"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
+source = "git+https://github.com/rafael-arkhe/arkhe.git?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392#04dacb30b9c805eff2fb01d84e96df1aac0ff392"
 dependencies = [
  "blake3",
  "hex",
@@ -1575,7 +1575,7 @@ dependencies = [
  "arkhe-evidence-client",
  "arkhe-evidence-service",
  "arkhe-governance",
- "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe.git?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
  "arkhe-verify",
  "arkhe-verify-core",
  "arkhe-wormgraph",

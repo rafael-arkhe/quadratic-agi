@@ -350,7 +350,76 @@ def validate_repository(
             )
 
     errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override))
-    errors.extend(validate_local_path_dependencies(repo_root))
+    errors.extend(validate_deprecated_adapters(repo_root, repo_name, registry))
+
+    return errors
+
+
+def validate_deprecated_adapters(repo_root: Path, repo_name: str, registry: dict) -> list[str]:
+    """Valida que adaptadores de domínio depreciados delegam ao crate canônico registrado."""
+    errors: list[str] = []
+    domain_crates = registry.get("domain_crates", {})
+    if not isinstance(domain_crates, dict):
+        return errors
+
+    for crate_name, spec in domain_crates.items():
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("owner_repo") != repo_name or not spec.get("deprecated"):
+            continue
+        sunset = spec.get("sunset_milestone")
+        if not isinstance(sunset, str) or not sunset.strip():
+            errors.append(
+                f"Adaptador depreciado {crate_name!r} em architecture-registry.toml "
+                "deve declarar 'sunset_milestone'"
+            )
+        delegates_to = spec.get("delegates_to")
+        canonical_path = spec.get("canonical_path", "")
+        crate_dir = repo_root / canonical_path
+        if delegates_to == "arkhe-core" and crate_dir.is_dir():
+            cargo_path = crate_dir / "Cargo.toml"
+            if not cargo_path.is_file():
+                errors.append(
+                    f"Adaptador depreciado {crate_name!r} ausente em {canonical_path}/Cargo.toml"
+                )
+                continue
+            try:
+                manifest = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"Cargo.toml inválido em {canonical_path}: {exc}")
+                continue
+            deps = manifest.get("dependencies", {})
+            if not isinstance(deps, dict) or "arkhe-core" not in deps:
+                errors.append(
+                    f"Adaptador depreciado {crate_name!r} ({canonical_path}/Cargo.toml) "
+                    "deve depender de 'arkhe-core'"
+                )
+            registry_rs = crate_dir / "src/registry.rs"
+            if registry_rs.is_file():
+                src = registry_rs.read_text(encoding="utf-8")
+                if "arkhe_core::invariants" not in src:
+                    errors.append(
+                        f"Adaptador depreciado {crate_name!r} ({canonical_path}/src/registry.rs) "
+                        "deve re-exportar tipos de arkhe_core::invariants"
+                    )
+                if re.search(r"\benum\s+ArkheInvariant\b", src):
+                    errors.append(
+                        f"Adaptador depreciado {crate_name!r} ({canonical_path}/src/registry.rs) "
+                        "não pode definir cópia local de 'enum ArkheInvariant'"
+                    )
+                if re.search(r"\benum\s+VerificationOutcome\b", src):
+                    errors.append(
+                        f"Adaptador depreciado {crate_name!r} ({canonical_path}/src/registry.rs) "
+                        "não pode definir cópia local de 'enum VerificationOutcome'"
+                    )
+            enforcement_rs = crate_dir / "src/enforcement.rs"
+            if enforcement_rs.is_file():
+                src = enforcement_rs.read_text(encoding="utf-8")
+                if "arkhe_core::enforcement::applicable_invariants" not in src:
+                    errors.append(
+                        f"Adaptador depreciado {crate_name!r} ({canonical_path}/src/enforcement.rs) "
+                        "deve delegar applicable_invariants para arkhe_core::enforcement::applicable_invariants"
+                    )
 
     return errors
 
