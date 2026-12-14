@@ -1,13 +1,14 @@
-# `agi-core` — Orquestrador Adaptativo e Conformidade M6 da AGI-N1
+# `agi-core` (Escopo Restrito ao Copiloto AGI-N1)
 
-Este pacote implementa a camada off-chain da **AGI-N1 (Estágios 1–3 + Conformidade M6)** em `rafael-arkhe/quadratic-agi`, enquanto os contratos Solidity canônicos permanecem centralizados em `rafael-arkhe/arkhe-chain/contracts/agi-n1/` (sem duplicação) e o runtime cognitivo HTN permanece em `rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`.
+Os módulos cognitivos legados deste pacote foram consolidados e migrados para o runtime cognitivo canônico em **`rafael-arkhe/arkhe-chain`** e **não devem ser restaurados aqui**:
 
 ## Módulos
 
-- **`agi_core.schema`**: Schema único de recibo N1 (`N1Receipt`), `ConsentScopeRecord`, `Decree13135ComplianceTrail` (LGPD + Decreto 13.135/2026), `WormGraphAnchorProof` e `HumanDecisionRecord`.
-- **`agi_core.pii_guard`**: Detector e sanitizador de PII em modo *fail-closed* com validação estrita de `consent_scope` e emissão de `REJECTED_SAFETY_VETO` (`SAFETY_VETO`) antes de atingir o atendente humano. A flag `lgpd_anonymization_opinion` nunca constitui aprovação legal automática.
-- **`agi_core.copilot`**: Orquestrador dos **4 modos adaptativos** (`OBSERVE_ONLY`, `DRAFT_ASSIST`, `GUIDED_WORKFLOW`, `ESCALATE_HUMAN`), ciclo de governança `pin`/`promote`/`resolve`, ancoragem WormGraph N1 e registro de `HumanDecision` sob autoridade exclusiva do atendente humano (copiloto sem autoridade sobre o efeito final).
+## Escopo Restaurado (`agi_core.copilot`)
 
-## Isolamento do Verificador Externo
+Este pacote foi reintegrado ao workspace `uv` de `quadratic-agi` **exclusivamente** para o submódulo `agi_core.copilot` do Estágio 0 da AGI-N1 (marcos M2, M3 e M5), mantendo separação estrita entre proposta e verificação:
 
-O módulo `agi_core/__init__.py` não importa `agi_core.copilot`. O verificador independente em `scripts/verify_agi_n1_compliance.py` valida assinaturas, `consent_scope`, versão fixada, ancoragem WormGraph e decisões humanas em pipeline único garantindo `assert 'agi_core.copilot' not in sys.modules`.
+- `agi_core.copilot.schemas`: esquemas tipados para proposta N1 (`N1Proposal`), decisão de segurança (`SafetyDecision`), recibo on-chain (`OnChainReceipt`) e decisão humana (`HumanDecision`), com salvaguardas LGPD e Decreto 13.135/2026.
+- `agi_core.copilot.mock_backend`: gerador determinístico de propostas N1 para cenários aprovados, rejeitados e indeterminados.
+- `agi_core.copilot.propose`: cliente JSON-RPC para `ActionGate` em Anvil consumindo exclusivamente o ABI JSON determinístico (`abi/ActionGate.json`), sem cópias locais de contratos Solidity (`.sol`), com bloqueio fail-closed antes da entrega ao atendente.
+- Verificação independente: realizada externamente por `scripts/verify_proposal_receipt.py` sem importar `agi_core.copilot`.

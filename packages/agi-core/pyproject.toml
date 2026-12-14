@@ -4,16 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agi-core"
-version = "0.2.0"
-description = "Orquestrador adaptativo de 4 modos, schema único de recibo N1 e guarda de PII fail-closed (LGPD + Decreto 13.135/2026)"
+version = "0.1.0"
+description = "Copiloto AGI-N1 (Estágio 0) restrito ao submódulo agi_core.copilot"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-    "cryptography>=42.0",
-]
+dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["agi_core", "agi_core.copilot", "agi_core.copilot.*"]
+
+[tool.setuptools.package-data]
+"agi_core.copilot" = ["abi/*.json"]
