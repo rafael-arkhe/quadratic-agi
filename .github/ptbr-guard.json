@@ -7,7 +7,6 @@
     "docs/en/**"
   ],
   "governedDocGlobs": [
-    "archive/arkhe-agi-p2p/docs/**",
     "arkhe/docs/**",
     "arkhe-git/rfcs/**",
     "arkhe-jules/docs/**"
