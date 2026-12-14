@@ -687,6 +687,62 @@ impl SqliteJournal {
         Ok(())
     }
 
+    /// Atomically transitions `Admitted -> Leased` with a unique lease token and explicit TTL
+    /// inside `BEGIN IMMEDIATE`.
+    pub fn acquire_lease_with_ttl(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+        ttl_secs: i64,
+    ) -> Result<(), JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+        let now = now_unix_secs();
+        let lease_expires_at = now.saturating_add(ttl_secs.max(1));
+
+        let row =
+            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
+        if row.entry.conflicted || row.entry.parameters_digest != parameters_digest {
+            return Err(JournalError::Conflict { operation_id });
+        }
+        if row.entry.status != Status::Admitted {
+            return Err(JournalError::InvalidTransition {
+                operation_id,
+                from: row.entry.status,
+                to: Status::Leased,
+            });
+        }
+
+        tx.execute(
+            "UPDATE operations \
+             SET status = ?2, lease_id = ?3, lease_expires_at = ?4, updated_at = ?5 \
+             WHERE operation_id = ?1 AND status = ?6 AND conflicted = 0",
+            params![
+                op_hex,
+                status_to_str(Status::Leased),
+                lease_id,
+                lease_expires_at,
+                now,
+                status_to_str(Status::Admitted)
+            ],
+        )?;
+        record_event(
+            &tx,
+            &op_hex,
+            Some(Status::Admitted),
+            Status::Leased,
+            Some(lease_id),
+            None,
+            None,
+            Some("lease_acquired"),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Transactionally promotes `Leased -> InFlight` and persists `session_name` and optional
     /// `session_url` for an operation whose lease token matches `lease`.
     pub fn record_session(
