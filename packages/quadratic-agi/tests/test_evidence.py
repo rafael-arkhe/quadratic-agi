@@ -88,7 +88,10 @@ def _verify_bip340(msg32: bytes, pubkey_hex: str, sig_hex: str) -> bool:
     return True
 
 
-def test_build_rsi_evidence_bundle_strict_rejects_missing_or_invalid_key() -> None:
+def test_build_rsi_evidence_bundle_strict_rejects_missing_or_invalid_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ARKHE_BIP340_SIGNING_KEY_HEX", raising=False)
     with pytest.raises(KeyProviderError):
         build_rsi_evidence_bundle(SAMPLE_TRAJECTORIES, seed=42, mode="rlvr")
 
@@ -186,7 +189,10 @@ def test_build_rsi_evidence_bundle_with_static_and_env_key_providers(
     )
 
 
-def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mode() -> None:
+def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ARKHE_BIP340_SIGNING_KEY_HEX", raising=False)
     lab_policy = VerificationPolicy.lab()
     bundle_1 = build_rsi_evidence_bundle(
         SAMPLE_TRAJECTORIES,
@@ -223,8 +229,11 @@ def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mo
     )
 
 
-def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab() -> None:
-    empty_provider = StaticKeyProvider()
+def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ARKHE_BIP340_SIGNING_KEY_HEX", raising=False)
+    empty_provider = EnvKeyProvider()
 
     # Sob política estrita, KeyProvider sem chave BIP-340 deve falhar fechado
     with pytest.raises(KeyProviderError):
@@ -259,3 +268,22 @@ def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab() -> None:
         bundle_2["nostr_event"]["pubkey"],
         bundle_2["nostr_event"]["sig"],
     )
+
+
+def test_evidence_bip340_sign_references_canonical_implementation() -> None:
+    from quadratic_agi import _bip340
+    from quadratic_agi.train import evidence
+
+    assert evidence._bip340_sign is _bip340._bip340_sign
+    assert evidence._point_mul is _bip340._point_mul
+    assert evidence._tagged_hash is _bip340._tagged_hash
+    assert evidence._SECP256K1_G is _bip340._SECP256K1_G
+    assert evidence._SECP256K1_N is _bip340._SECP256K1_N
+    assert evidence._SECP256K1_P is _bip340._SECP256K1_P
+
+    msg32 = hashlib.sha256(b"arkhe-bip340-canonical-regression").digest()
+    secret_key = bytes.fromhex("42" * 32)
+    aux_rand = bytes.fromhex("11" * 32)
+    pubkey_hex, sig_hex = evidence._bip340_sign(msg32, secret_key, aux_rand)
+    assert _bip340._bip340_verify(msg32, pubkey_hex, sig_hex)
+    assert _verify_bip340(msg32, pubkey_hex, sig_hex)
