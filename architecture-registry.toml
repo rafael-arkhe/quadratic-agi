@@ -19,6 +19,10 @@ architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca59
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
 allowed_arkhe_core_revs = ["ec690651ded16889fccaf695d208d029caf635e6"]
 
+[constitutional_manifest.allowed_legacy_arkhe_core_revs]
+"rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
+"rafael-arkhe/arkhe-os" = ["df9ca646c9c6cdf0c76fc503962cade19ad17711"]
+
 [toolchain]
 rust_edition = "2021"
 baremetal_edition = "2024"
