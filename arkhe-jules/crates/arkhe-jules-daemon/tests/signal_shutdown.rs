@@ -5,11 +5,10 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity, read_frame,
-    run_unix_server, write_frame, AsyncSafetyPlane, CreatedSession, DaemonService, ExecutedSession,
-    PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    run_unix_server, write_frame, AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession,
+    DaemonService, ExecutedSession, PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError,
+    SessionExecutor, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
-use arkhe_jules_journal::SqliteJournal;
 use arkhe_jules_kernel::{
     approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
 };
@@ -215,7 +214,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
                 kms_key_version: Some(KMS_KEY_VERSION.into()),
             },
         ],
-        Some(default_model_weights_hash()),
+        default_model_weights_hash(),
         &root_key,
     )
     .unwrap();
@@ -227,7 +226,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         release: release.clone(),
     });
     let diff_verifier = Arc::new(MockDiffVerifier { verifier_key });
-    let journal = Arc::new(SqliteJournal::open(&journal_path).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(&journal_path).unwrap());
     let service = Arc::new(
         DaemonService::try_new(
             &manifest,

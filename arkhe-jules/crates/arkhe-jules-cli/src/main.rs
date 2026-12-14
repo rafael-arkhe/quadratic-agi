@@ -200,6 +200,21 @@ async fn execute_reconcile_via_daemon(socket_path: &Path) -> Result<Vec<Reconcil
     }
 }
 
+async fn execute_promote_via_daemon(
+    socket_path: &Path,
+    request: &DaemonRequest,
+) -> Result<RunSessionResult> {
+    match send_daemon_request(socket_path, request).await? {
+        DaemonResponse::Ok(result) => Ok(*result),
+        DaemonResponse::Error { code, message } => {
+            anyhow::bail!("arkhe-jules-daemon rejeitou a promoção [{code}]: {message}");
+        }
+        other => {
+            anyhow::bail!("resposta inesperada do arkhe-jules-daemon: {other:?}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -307,7 +322,7 @@ mod tests {
             other => panic!("expected RunSession, got {other:?}"),
         }
 
-        assert!(build_run_request(
+        let missing_sig = build_run_request(
             "owner/repo".into(),
             "main".into(),
             "fix bug".into(),
@@ -315,7 +330,19 @@ mod tests {
             Some("approver-1".into()),
             None,
         )
-        .is_err());
+        .unwrap_err();
+        assert!(missing_sig.to_string().contains("--approval-signer"));
+
+        let missing_signer = build_run_request(
+            "owner/repo".into(),
+            "main".into(),
+            "fix bug".into(),
+            None,
+            None,
+            Some(sig_hex),
+        )
+        .unwrap_err();
+        assert!(missing_signer.to_string().contains("--approval-signer"));
     }
 
     #[tokio::test]

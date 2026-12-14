@@ -1,8 +1,0 @@
-# Manifesto canônico SHA-256 de paridade EVM + payment.rs (fonte canônica: arkhe-chain/p2p)
-df2c26d989098df3160f395df6f9b2c3b353dcdf43144814d1cf5dc16290ea7f  contracts/Governance.sol
-e916cf4e05ff1be0c4896298fb1860cb56197c43241b86893d1b4df87ab37ad3  contracts/PaymentChannel.sol
-49e2c9813cc1e08edbb5800646bf255fb7f699e608e4dc77786a3746e8c716b9  contracts/InferenceAttestation.sol
-bb3aaefd7f431b052377eb67baabd25169f09ec67f6c4e12a5c6a481caf51fbc  contracts/test/Governance.t.sol
-c8ad97122b5847bafcc96781656fba4f3e81b8ab486cba4d6831ad51d2b5d24b  contracts/test/PaymentChannel.t.sol
-9c59ac365b4b3536e78ccae63202113bdd9bf5392e3c2263ae5527622cd69081  contracts/test/InferenceAttestation.t.sol
-5970059d7f6ad395b6c6e18ed4322901249ae0076bd833027d3ef740399c4e94  crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs
