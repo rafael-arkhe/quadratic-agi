@@ -138,16 +138,17 @@ fn build_gate(
     journal: Arc<SqliteJournal>,
     keys: TrustedKeyRegistry,
 ) -> ContainmentGate {
-    ContainmentGate {
+    ContainmentGate::try_new(
         policy_digest,
-        policy: Box::new(SeamPolicy {
+        Box::new(SeamPolicy {
             digest: policy_digest,
             approval_hash,
         }),
         evidence,
         journal,
         keys,
-    }
+    )
+    .expect("valid seam containment gate")
 }
 
 #[test]
@@ -172,7 +173,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
     let worker_key = SigningKey::from_bytes(&[32u8; 32]);
     let safety_key = SigningKey::from_bytes(&[33u8; 32]);
 
-    let mut keys = TrustedKeyRegistry::new();
+    let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
     keys.register(
         APPROVER_ID,
         SignerRole::Approver,
@@ -188,7 +189,6 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
         SignerRole::SafetyPlane,
         safety_key.verifying_key(),
     );
-    keys.set_pinned_model_weights_hash(Some(weights_hash));
 
     let store = Arc::new(InMemoryEvidenceStore::new());
     let approval_sig =
@@ -207,7 +207,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
     let initial_clearance = sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
     store.insert(
         safety_clearance_evidence_hash(&op_id, &params_digest, &policy_digest),
-        Evidence::SafetyClearance(initial_clearance),
+        Evidence::SafetyClearance(initial_clearance.clone()),
     );
     let wer = make_signed_wer(&intent, &worker_key);
     store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
@@ -224,14 +224,14 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             keys.clone(),
         );
 
-        let permit = match gate.authorize_dispatch(&intent) {
+        let permit = match gate.authorize_dispatch_with_clearance(&intent, &initial_clearance) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit, got {other:?}"),
         };
 
         // Immediate double-dispatch must fail closed.
         assert_eq!(
-            gate.authorize_dispatch(&intent),
+            gate.authorize_dispatch_with_clearance(&intent, &initial_clearance),
             GateDecision::Reject(ContainmentRejection::JournalInFlight)
         );
         permit
@@ -250,7 +250,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
 
         // Lease survived restart: double-dispatch is still rejected.
         assert_eq!(
-            restarted_gate.authorize_dispatch(&intent),
+            restarted_gate.authorize_dispatch_with_clearance(&intent, &initial_clearance),
             GateDecision::Reject(ContainmentRejection::JournalInFlight)
         );
 
@@ -310,7 +310,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
         let rec_permit = match reconciled_gate.authorize_reconciliation(
             &intent,
             permit.lease_token(),
-            Some(&fresh_clearance),
+            &fresh_clearance,
         ) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit on reconciliation, got {other:?}"),
@@ -336,7 +336,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
         let final_gate = build_gate(policy_digest, approval_hash, store.clone(), reopened, keys);
 
         assert_eq!(
-            final_gate.authorize_dispatch(&intent),
+            final_gate.authorize_dispatch_with_clearance(&intent, &initial_clearance),
             GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
         );
         assert_eq!(
