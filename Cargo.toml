@@ -1,17 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    # Arkhe core verification & evidence crates
+    # Crates de verificação, criptografia e observabilidade (antes em arkhe/)
     "arkhe/crates/arkhe-l10n",
     "arkhe/crates/arkhe-observability",
     "arkhe/crates/arkhe-evidence-client",
     "arkhe/crates/arkhe-evidence-service",
+    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/arkhe-verify",
     "arkhe/crates/arkhe-crypto",
     "arkhe/crates/arkhe-boot",
     "arkhe/crates/arkhe-constitutional-enforcement",
     "arkhe/crates/integration-tests",
-    # Arkhe-Jules agent runtime & verifier crates
+
+    # Crates de runtime de agentes (antes em arkhe-jules/)
     "arkhe-jules/crates/arkhe-jules-core",
     "arkhe-jules/crates/arkhe-jules-client",
     "arkhe-jules/crates/arkhe-jules-worker",
@@ -24,7 +26,8 @@ members = [
     "arkhe-jules/crates/arkhe-jules-cli",
     "arkhe-jules/crates/arkhe-jules-safety-sidecar",
     "arkhe-jules/crates/arkhe-jules-verifier",
-    # Linux host verifier
+
+    # Verificador host Linux
     "arkhe-linux/verify/arkhe-verify-host",
 ]
 exclude = [
@@ -37,7 +40,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-# Internal workspace crates
+# Crates internos
 arkhe-jules-core = { path = "arkhe-jules/crates/arkhe-jules-core" }
 arkhe-jules-client = { path = "arkhe-jules/crates/arkhe-jules-client" }
 arkhe-jules-worker = { path = "arkhe-jules/crates/arkhe-jules-worker" }
@@ -48,9 +51,10 @@ arkhe-jules-wormgraph = { path = "arkhe-jules/crates/arkhe-jules-wormgraph" }
 arkhe-jules-safety-sidecar = { path = "arkhe-jules/crates/arkhe-jules-safety-sidecar" }
 arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
 
-# Canonical cross-repo Arkhe crates
+# Dependências git canônicas fixadas
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
@@ -58,7 +62,7 @@ arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", r
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 
-# Unified external dependencies (ed25519-dalek aligned to 2.2)
+# Dependências externas unificadas
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1.5"
@@ -80,4 +84,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
