@@ -6,15 +6,11 @@ import copy
 import json
 from pathlib import Path
 
+import arkhe_ann_py
 import pytest
 
-import arkhe_ann_py
-
 FIXTURE_PATH = (
-    Path(__file__).resolve().parents[4]
-    / "tests"
-    / "fixtures"
-    / "rsi_step_delta_v3_3_sharp.json"
+    Path(__file__).resolve().parents[4] / "tests" / "fixtures" / "rsi_step_delta_v3_3_sharp.json"
 )
 
 

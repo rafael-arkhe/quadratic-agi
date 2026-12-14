@@ -22,8 +22,7 @@ FORBIDDEN_PT_PT: tuple[tuple[str, str], ...] = (
 )
 
 COMPILED_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
-    (re.compile(pattern, re.IGNORECASE), replacement)
-    for pattern, replacement in FORBIDDEN_PT_PT
+    (re.compile(pattern, re.IGNORECASE), replacement) for pattern, replacement in FORBIDDEN_PT_PT
 )
 
 STRING_LITERAL_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
