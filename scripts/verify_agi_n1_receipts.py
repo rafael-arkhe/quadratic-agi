@@ -18,7 +18,7 @@ AGI_CORE_PATH = REPO_ROOT / "packages" / "agi-core"
 if str(AGI_CORE_PATH) not in sys.path:
     sys.path.insert(0, str(AGI_CORE_PATH))
 
-from agi_core.verifier import assert_copilot_not_loaded, verify_all_stages
+from agi_core.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
 
 
 def _h(seed: str) -> str:

@@ -14,13 +14,14 @@ AGI_CORE_PATH = REPO_ROOT / "packages" / "agi-core"
 if str(AGI_CORE_PATH) not in sys.path:
     sys.path.insert(0, str(AGI_CORE_PATH))
 
-from agi_core.compliance import export_independent_audit_trail, validate_m6_compliance
+from agi_core.compliance import (  # noqa: E402
+    export_independent_audit_trail,
+    validate_m6_compliance,
+)
 
 
 def _default_stage0_receipt() -> dict[str, object]:
-    receipt_hash = (
-        "0x" + hashlib.sha256(b"agi-n1-stage0-canonical-receipt-m6").hexdigest()
-    )
+    receipt_hash = "0x" + hashlib.sha256(b"agi-n1-stage0-canonical-receipt-m6").hexdigest()
     return {
         "model_name": "arkhe-agi-n1",
         "model_version": "1.0.0",

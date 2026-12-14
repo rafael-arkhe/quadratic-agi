@@ -15,16 +15,19 @@ AGI_CORE_PATH = REPO_ROOT / "packages" / "agi-core"
 if str(AGI_CORE_PATH) not in sys.path:
     sys.path.insert(0, str(AGI_CORE_PATH))
 
-from agi_core.abi_client import AgiN1ABIRegistry
-from agi_core.compliance import export_independent_audit_trail, validate_m6_compliance
-from agi_core.episodic import (
+from agi_core.abi_client import AgiN1ABIRegistry  # noqa: E402
+from agi_core.compliance import (  # noqa: E402
+    export_independent_audit_trail,
+    validate_m6_compliance,
+)
+from agi_core.episodic import (  # noqa: E402
     REASON_REJECTED_INDETERMINATE,
     HumanDecision,
     InMemoryN1EpisodicReader,
     N1Episode,
 )
-from agi_core.model_registry import ModelVersionRegistryClient
-from agi_core.safety import (
+from agi_core.model_registry import ModelVersionRegistryClient  # noqa: E402
+from agi_core.safety import (  # noqa: E402
     REASON_APPROVED,
     REASON_SAFETY_VETO,
     VETO_CONSENT_SCOPE_EXPIRED,
@@ -45,9 +48,7 @@ def _h(seed: str) -> str:
 class AgiN1StagesAndM6Test(unittest.TestCase):
     def test_no_solidity_duplication_and_published_abis_verified(self) -> None:
         sol_files = list((REPO_ROOT / "packages" / "agi-core").rglob("*.sol"))
-        self.assertEqual(
-            sol_files, [], "quadratic-agi não deve duplicar contratos Solidity"
-        )
+        self.assertEqual(sol_files, [], "quadratic-agi não deve duplicar contratos Solidity")
 
         registry = AgiN1ABIRegistry()
         hashes = registry.verify_stage_contracts()
@@ -83,9 +84,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             )
             self.assertTrue(out_file.is_file())
             self.assertFalse(trail["raw_pii_onchain"])
-            self.assertEqual(
-                trail["stage0_receipt_hashes"], [stage0_receipt["receipt_hash"]]
-            )
+            self.assertEqual(trail["stage0_receipt_hashes"], [stage0_receipt["receipt_hash"]])
             self.assertEqual(len(trail["audit_trail_sha256"]), 64)
 
     def test_stage1_episodic_reader_finality_and_fail_closed(self) -> None:
@@ -294,9 +293,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
         self.assertEqual(reg.pinned_version_of("arkhe-agi-n1"), "1.1.0")
         self.assertEqual(reg.active_version_of("arkhe-agi-n1"), "2.0.0")
-        self.assertEqual(
-            reg.version_history("arkhe-agi-n1"), ("1.0.0", "1.1.0", "2.0.0")
-        )
+        self.assertEqual(reg.version_history("arkhe-agi-n1"), ("1.0.0", "1.1.0", "2.0.0"))
 
         # Replay histórico preservado para todas as versões.
         self.assertEqual(reg.resolve("arkhe-agi-n1", "1.0.0").model_address, addr_v1)  # type: ignore[union-attr]
@@ -315,9 +312,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
             text=True,
             check=False,
         )
-        self.assertEqual(
-            proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}"
-        )
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["status"], "OK")
         self.assertTrue(payload["copilot_isolated"])

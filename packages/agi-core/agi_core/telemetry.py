@@ -57,17 +57,13 @@ def compute_stage2_telemetry(
 
     avg_baseline = round(total_baseline / total, 2)
     avg_assisted = round(total_assisted / total, 2)
-    aht_reduction_pct = round(
-        ((total_baseline - total_assisted) / total_baseline) * 100.0, 2
-    )
+    aht_reduction_pct = round(((total_baseline - total_assisted) / total_baseline) * 100.0, 2)
 
     mode_counts: dict[str, int] = {}
     for rec in records:
         mode_counts[rec.mode] = mode_counts.get(rec.mode, 0) + 1
 
-    escalation_ok = (
-        MIN_ESCALATION_RATE_PCT <= escalation_rate_pct <= MAX_ESCALATION_RATE_PCT
-    )
+    escalation_ok = MIN_ESCALATION_RATE_PCT <= escalation_rate_pct <= MAX_ESCALATION_RATE_PCT
     aht_ok = aht_reduction_pct >= MIN_AHT_REDUCTION_PCT
 
     digest_payload = {
@@ -81,9 +77,7 @@ def compute_stage2_telemetry(
         "ticket_hashes": [r.receipt_hash for r in records],
     }
     summary_sha256 = hashlib.sha256(
-        json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
     return Stage2TelemetrySummary(

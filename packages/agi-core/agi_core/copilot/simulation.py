@@ -32,9 +32,7 @@ def _hash_hex(seed: str) -> str:
 def run_stage2_simulation(num_tickets: int = 100) -> Stage2SimulationResult:
     """Executa uma carga determinística de atendimentos N1 cobrindo todos os 4 modos adaptativos."""
     if num_tickets < 20:
-        raise ValueError(
-            "num_tickets deve ser >= 20 para exercitar todos os 4 modos adaptativos"
-        )
+        raise ValueError("num_tickets deve ser >= 20 para exercitar todos os 4 modos adaptativos")
 
     now_ts = 1_760_000_000
     consent_scope = "consent-n1-atendimento-v1"
@@ -123,11 +121,7 @@ def run_stage2_simulation(num_tickets: int = 100) -> Stage2SimulationResult:
             pii = True
             action = "N1_TICKET_SUGGESTION"
         else:  # 20%
-            cat = (
-                "contestacao_fraude_complexa"
-                if bucket % 2 == 0
-                else "atualizacao_cadastral"
-            )
+            cat = "contestacao_fraude_complexa" if bucket % 2 == 0 else "atualizacao_cadastral"
             risk = 5800
             cov = 7000
             pii = False

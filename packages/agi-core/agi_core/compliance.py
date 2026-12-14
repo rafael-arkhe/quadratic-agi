@@ -8,9 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-DEFAULT_COMPLIANCE_DIR = (
-    Path(__file__).resolve().parents[3] / "docs" / "compliance" / "m6"
-)
+DEFAULT_COMPLIANCE_DIR = Path(__file__).resolve().parents[3] / "docs" / "compliance" / "m6"
 
 REQUIRED_FRAMEWORKS: frozenset[str] = frozenset({"LGPD", "Decreto 13.135/2026"})
 REQUIRED_STAGE0_RECEIPT_FIELDS: tuple[str, ...] = (
@@ -42,9 +40,9 @@ class M6ComplianceReport:
 
 
 def _canonical_sha256(payload: Any) -> str:
-    encoded = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -77,13 +75,9 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
     # Valida vínculo obrigatório aos recibos do Estágio 0.
     binding = matrix.get("stage0_receipt_binding", {})
     bound_fields = set(binding.get("required_fields", ()))
-    missing_fields = [
-        f for f in REQUIRED_STAGE0_RECEIPT_FIELDS if f not in bound_fields
-    ]
+    missing_fields = [f for f in REQUIRED_STAGE0_RECEIPT_FIELDS if f not in bound_fields]
     if missing_fields:
-        errors.append(
-            f"Campos de SealedReceipt ausentes no vínculo Estágio 0: {missing_fields}"
-        )
+        errors.append(f"Campos de SealedReceipt ausentes no vínculo Estágio 0: {missing_fields}")
 
     # Valida minimização on-chain (zero PII bruto on-chain).
     minimization = registry.get("onchain_data_minimization", {})
@@ -94,9 +88,7 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
 
     activities = registry.get("processing_activities", [])
     if not isinstance(activities, list) or not activities:
-        errors.append(
-            "registro-base-legal-finalidade.json deve declarar ao menos uma atividade"
-        )
+        errors.append("registro-base-legal-finalidade.json deve declarar ao menos uma atividade")
     else:
         for act in activities:
             for field in (
@@ -106,9 +98,7 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
                 "consent_scope_id",
             ):
                 if not act.get(field):
-                    errors.append(
-                        f"Atividade de tratamento sem campo obrigatório {field!r}"
-                    )
+                    errors.append(f"Atividade de tratamento sem campo obrigatório {field!r}")
             if act.get("human_oversight_mandatory") is not True:
                 errors.append(
                     f"Atividade {act.get('activity_id')!r} deve exigir supervisão humana obrigatória"
@@ -151,9 +141,7 @@ def validate_m6_compliance(compliance_dir: Path | None = None) -> M6ComplianceRe
         if ctrl.get("status") == "implemented":
             implemented += 1
         else:
-            errors.append(
-                f"Controle {cid} não está implementado (status={ctrl.get('status')!r})"
-            )
+            errors.append(f"Controle {cid} não está implementado (status={ctrl.get('status')!r})")
 
     if lgpd_count == 0:
         errors.append("Nenhum controle LGPD mapeado na matriz M6")
@@ -195,9 +183,7 @@ def export_independent_audit_trail(
     for idx, receipt in enumerate(stage0_receipts):
         missing = [f for f in REQUIRED_STAGE0_RECEIPT_FIELDS if f not in receipt]
         if missing:
-            raise ValueError(
-                f"Recibo Estágio 0 #{idx} sem campos obrigatórios: {missing}"
-            )
+            raise ValueError(f"Recibo Estágio 0 #{idx} sem campos obrigatórios: {missing}")
 
     receipt_hashes = [str(r["receipt_hash"]) for r in stage0_receipts]
     payload: dict[str, Any] = {

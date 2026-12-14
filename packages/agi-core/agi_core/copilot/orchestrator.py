@@ -97,11 +97,7 @@ class N1AdaptiveOrchestrator:
         pii_exposed: bool,
     ) -> AdaptiveMode:
         """Seleciona determinísticamente um dos 4 modos adaptativos do Estágio 2."""
-        if (
-            risk_score_bps >= 5000
-            or evidence_coverage_bps < 7500
-            or finalized_episode_count == 0
-        ):
+        if risk_score_bps >= 5000 or evidence_coverage_bps < 7500 or finalized_episode_count == 0:
             return AdaptiveMode.HUMAN_ESCALATION
         if pii_exposed or risk_score_bps >= 3200:
             return AdaptiveMode.VERIFICATION_REQUIRED
@@ -128,9 +124,7 @@ class N1AdaptiveOrchestrator:
         """Gera proposta N1 auditável para revisão humana sem nunca executar o efeito final."""
         active_version = self.model_registry.active_version_of(self.model_name)
         resolved = (
-            self.model_registry.resolve(self.model_name, active_version)
-            if active_version
-            else None
+            self.model_registry.resolve(self.model_name, active_version) if active_version else None
         )
         if resolved is None:
             return self._build_rejected_proposal(
@@ -274,7 +268,7 @@ class N1AdaptiveOrchestrator:
 
     @staticmethod
     def _compute_hash(domain: str, body: dict[str, object]) -> str:
-        raw = json.dumps(
-            {"domain": domain, **body}, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
+        raw = json.dumps({"domain": domain, **body}, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
         return "0x" + hashlib.sha256(raw).hexdigest()

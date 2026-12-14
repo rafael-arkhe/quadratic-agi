@@ -53,9 +53,7 @@ class ModelVersionRegistryClient:
 
     @staticmethod
     def compute_model_id(model_name: str, model_version: str) -> str:
-        return (
-            "0x" + hashlib.sha256(f"{model_name}:{model_version}".encode()).hexdigest()
-        )
+        return "0x" + hashlib.sha256(f"{model_name}:{model_version}".encode()).hexdigest()
 
     def register_model(
         self, model_name: str, model_version: str, model_address: str
@@ -63,21 +61,13 @@ class ModelVersionRegistryClient:
         if not model_name:
             raise ValueError("model_name não pode ser vazio")
         if is_mutable_alias(model_version):
-            raise ValueError(
-                f"Alias mutável proibido em model_version: {model_version!r}"
-            )
-        if (
-            not model_address
-            or not model_address.startswith("0x")
-            or len(model_address) != 42
-        ):
+            raise ValueError(f"Alias mutável proibido em model_version: {model_version!r}")
+        if not model_address or not model_address.startswith("0x") or len(model_address) != 42:
             raise ValueError(f"Endereço EVM inválido: {model_address!r}")
 
         key = (model_name, model_version)
         if key in self._records:
-            raise ValueError(
-                f"Versão já registrada (append-only): {model_name}@{model_version}"
-            )
+            raise ValueError(f"Versão já registrada (append-only): {model_name}@{model_version}")
 
         record = ModelVersionRecord(
             model_id=self.compute_model_id(model_name, model_version),
@@ -97,9 +87,7 @@ class ModelVersionRegistryClient:
         key = (model_name, model_version)
         existing = self._records.get(key)
         if existing is None:
-            raise KeyError(
-                f"Versão não registrada para pin(): {model_name}@{model_version}"
-            )
+            raise KeyError(f"Versão não registrada para pin(): {model_name}@{model_version}")
 
         updated = ModelVersionRecord(
             model_id=existing.model_id,
@@ -119,9 +107,7 @@ class ModelVersionRegistryClient:
         key = (model_name, model_version)
         existing = self._records.get(key)
         if existing is None:
-            raise KeyError(
-                f"Versão não registrada para promote(): {model_name}@{model_version}"
-            )
+            raise KeyError(f"Versão não registrada para promote(): {model_name}@{model_version}")
 
         updated = ModelVersionRecord(
             model_id=existing.model_id,

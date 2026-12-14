@@ -124,15 +124,11 @@ def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
         if not (mmr.startswith("0x") and len(mmr) == 66):
             errors.append(f"Estágio 1: episódio #{idx} com mmr_root inválido")
         if ep.get("parent_hash") != prev_receipt:
-            errors.append(
-                f"Estágio 1: episódio #{idx} quebrou encadeamento parent_hash"
-            )
+            errors.append(f"Estágio 1: episódio #{idx} quebrou encadeamento parent_hash")
 
         hd = ep.get("human_decision")
         if not isinstance(hd, dict) or not hd.get("signature_verified"):
-            errors.append(
-                f"Estágio 1: episódio #{idx} sem HumanDecision assinada/verificada"
-            )
+            errors.append(f"Estágio 1: episódio #{idx} sem HumanDecision assinada/verificada")
         elif hd.get("proposal_hash") != ep.get("proposal_hash"):
             errors.append(
                 f"Estágio 1: episódio #{idx} com proposal_hash divergente em HumanDecision"
@@ -175,9 +171,7 @@ def _verify_stage2_bundle(stage2_bundle: dict[str, Any]) -> list[str]:
 
     esc_pct = round((escalated / len(records)) * 100.0, 2)
     if not (MIN_ESCALATION_RATE_PCT <= esc_pct <= MAX_ESCALATION_RATE_PCT):
-        errors.append(
-            f"Estágio 2: taxa de escalonamento fora da faixa 15%-30%: {esc_pct}%"
-        )
+        errors.append(f"Estágio 2: taxa de escalonamento fora da faixa 15%-30%: {esc_pct}%")
 
     if total_baseline <= 0:
         errors.append("Estágio 2: baseline AHT inválido")
@@ -213,9 +207,7 @@ def _verify_stage3_bundle(stage3_bundle: dict[str, Any]) -> list[str]:
                 "REJECTED_SAFETY_VETO",
                 "REJECTED_INDETERMINATE",
             }:
-                errors.append(
-                    f"Estágio 3: caso #{idx} bloqueado sem código fail-closed válido"
-                )
+                errors.append(f"Estágio 3: caso #{idx} bloqueado sem código fail-closed válido")
 
     registry = stage3_bundle.get("model_registry", {})
     pinned = str(registry.get("pinned_version", ""))
@@ -229,14 +221,10 @@ def _verify_stage3_bundle(stage3_bundle: dict[str, Any]) -> list[str]:
         errors.append("Estágio 3: histórico append-only de replay insuficiente")
     else:
         if pinned not in resolved or active not in resolved:
-            errors.append(
-                "Estágio 3: versão pinned ou promovida ausente do histórico resolvível"
-            )
+            errors.append("Estágio 3: versão pinned ou promovida ausente do histórico resolvível")
         for ver, addr in resolved.items():
             if ver in FORBIDDEN_MODEL_ALIASES or not str(addr).startswith("0x"):
-                errors.append(
-                    f"Estágio 3: entrada histórica inválida {ver!r} -> {addr!r}"
-                )
+                errors.append(f"Estágio 3: entrada histórica inválida {ver!r} -> {addr!r}")
 
     return errors
 
@@ -306,7 +294,7 @@ def verify_all_stages(
 
 def compute_bundle_digest(bundle: dict[str, Any]) -> str:
     return hashlib.sha256(
-        json.dumps(
-            bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
+        json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
     ).hexdigest()

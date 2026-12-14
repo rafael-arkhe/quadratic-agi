@@ -43,17 +43,13 @@ class PublishedContractABI:
     @property
     def event_names(self) -> frozenset[str]:
         return frozenset(
-            str(item["name"])
-            for item in self.abi
-            if item.get("type") == "event" and "name" in item
+            str(item["name"]) for item in self.abi if item.get("type") == "event" and "name" in item
         )
 
     def require_functions(self, *names: str) -> None:
         missing = [name for name in names if name not in self.function_names]
         if missing:
-            raise ValueError(
-                f"ABI '{self.name}' não expõe funções obrigatórias: {missing}"
-            )
+            raise ValueError(f"ABI '{self.name}' não expõe funções obrigatórias: {missing}")
 
 
 class AgiN1ABIRegistry:
@@ -72,9 +68,7 @@ class AgiN1ABIRegistry:
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("source_repo") != "rafael-arkhe/arkhe-chain":
-            raise ValueError(
-                "Manifesto de ABI deve referenciar rafael-arkhe/arkhe-chain"
-            )
+            raise ValueError("Manifesto de ABI deve referenciar rafael-arkhe/arkhe-chain")
 
         contracts_meta = manifest.get("contracts")
         if not isinstance(contracts_meta, dict):
@@ -82,9 +76,7 @@ class AgiN1ABIRegistry:
 
         for name in REQUIRED_CONTRACTS:
             if name not in contracts_meta:
-                raise ValueError(
-                    f"Contrato obrigatório ausente no manifesto de ABI: {name}"
-                )
+                raise ValueError(f"Contrato obrigatório ausente no manifesto de ABI: {name}")
 
         for name, meta in contracts_meta.items():
             abi_file = self.abi_dir / str(meta["abi_file"])
@@ -118,9 +110,7 @@ class AgiN1ABIRegistry:
 
     def verify_stage_contracts(self) -> dict[str, str]:
         """Valida que todos os ABIs exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
-        self.get("AgiN1ActionGate").require_functions(
-            "evaluate", "computeSigningDigest"
-        )
+        self.get("AgiN1ActionGate").require_functions("evaluate", "computeSigningDigest")
         self.get("AgiN1Stage3SafetyPlane").require_functions(
             "evaluate",
             "registerConsentScope",
@@ -143,6 +133,4 @@ class AgiN1ABIRegistry:
             "getFinalizedEpisode",
             "getFinalizedEpisodeByReceipt",
         )
-        return {
-            name: contract.sha256 for name, contract in sorted(self._contracts.items())
-        }
+        return {name: contract.sha256 for name, contract in sorted(self._contracts.items())}

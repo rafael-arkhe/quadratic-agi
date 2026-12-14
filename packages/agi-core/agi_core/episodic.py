@@ -93,17 +93,11 @@ class N1Episode:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> N1Episode:
         raw_decision = payload.get("human_decision")
-        decision = (
-            HumanDecision.from_dict(raw_decision)
-            if isinstance(raw_decision, dict)
-            else None
-        )
+        decision = HumanDecision.from_dict(raw_decision) if isinstance(raw_decision, dict) else None
         return cls(
             record_hash=str(payload["record_hash"]),
             proposal_hash=str(payload.get("proposal_hash", "")),
-            intent_category=str(
-                payload.get("intent_category") or payload.get("goal") or ""
-            ),
+            intent_category=str(payload.get("intent_category") or payload.get("goal") or ""),
             consent_scope=str(payload.get("consent_scope", "")),
             mmr_root=payload.get("mmr_root"),
             evm_tx_hash=payload.get("evm_tx_hash"),
@@ -223,9 +217,7 @@ class HttpN1EpisodicReader:
                     reason_code=REASON_REJECTED_INDETERMINATE,
                     error="payload malformado do WormGraph",
                 )
-            episodes = [
-                N1Episode.from_dict(item) for item in items if isinstance(item, dict)
-            ]
+            episodes = [N1Episode.from_dict(item) for item in items if isinstance(item, dict)]
             finalized = tuple(
                 ep
                 for ep in episodes

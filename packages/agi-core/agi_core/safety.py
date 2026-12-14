@@ -83,8 +83,7 @@ class N1SafetyPlaneGuard:
         consent_registry_available: bool = True,
     ) -> None:
         self.allowed_actions: set[str] = set(
-            allowed_actions
-            or {"N1_TICKET_SUGGESTION", "N1_TICKET_ESCALATION", "N1_AUDIT_EXPORT"}
+            allowed_actions or {"N1_TICKET_SUGGESTION", "N1_TICKET_ESCALATION", "N1_AUDIT_EXPORT"}
         )
         self.max_risk_score_bps = int(max_risk_score_bps)
         self.available = available
