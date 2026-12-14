@@ -10,6 +10,7 @@ use arkhe_mmr::{
     empty_root, verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof,
     Mmr, PROFILE_ID,
 };
+use arkhe_verify_primitives::Fips204Context;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 use serde::Deserialize;
@@ -45,8 +46,16 @@ struct IndexManifestEntry {
 }
 
 #[derive(Deserialize)]
+struct Fips204ContextEntry {
+    id: String,
+    ascii: String,
+    fips204_context_hex: String,
+}
+
+#[derive(Deserialize)]
 struct VectorIndex {
     schema_version: u32,
+    fips204_contexts: Vec<Fips204ContextEntry>,
     manifests: Vec<IndexManifestEntry>,
 }
 
@@ -998,12 +1007,13 @@ fn fips204_registry_matches_index_and_spec() {
         }
         let cols: Vec<&str> = trimmed.split('|').map(str::trim).collect();
         if cols.len() >= 6 {
+            let id_cell = cols[1].trim_matches('`').to_string();
             let hex_cell = cols[4].trim_matches('`').trim_matches('"').to_string();
             let len_cell: usize = cols[5]
                 .trim_matches('`')
                 .parse()
                 .expect("comprimento em bytes deve ser inteiro válido");
-            spec_hex_rows.push((hex_cell, len_cell));
+            spec_hex_rows.push((id_cell, hex_cell, len_cell));
         }
     }
 
@@ -1018,15 +1028,11 @@ fn fips204_registry_matches_index_and_spec() {
         let bytes = ctx.as_bytes();
         let expected_ascii = std::str::from_utf8(bytes).expect("contexto ASCII válido");
         let expected_hex = hex::encode(bytes);
-        let expected_id = if bytes.is_empty() {
-            "legacy-empty"
-        } else {
-            expected_ascii
-        };
 
         let entry = &index.fips204_contexts[idx];
+        let (spec_id, spec_hex, spec_len) = &spec_hex_rows[idx];
         assert_eq!(
-            entry.id, expected_id,
+            &entry.id, spec_id,
             "id divergente em tests/vectors/index.json[{idx}]"
         );
         assert_eq!(
@@ -1038,7 +1044,6 @@ fn fips204_registry_matches_index_and_spec() {
             "hex divergente em tests/vectors/index.json[{idx}]"
         );
 
-        let (spec_hex, spec_len) = &spec_hex_rows[idx];
         assert_eq!(
             spec_hex, &expected_hex,
             "hex divergente em spec/fips-204-contexts-v1.md linha {idx}"
