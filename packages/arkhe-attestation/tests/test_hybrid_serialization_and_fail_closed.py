@@ -28,7 +28,7 @@ def _sample_base_attestation() -> Attestation:
     return replace(base, record_hash=base.compute_digest())
 
 
-def test_native_exports_exact_13_functions():
+def test_native_exports_exact_functions():
     expected = {
         "encode_attestation_cbor",
         "decode_attestation_cbor",
@@ -43,6 +43,23 @@ def test_native_exports_exact_13_functions():
         "verify_mldsa65",
         "canonicalize_rfc0002_object",
         "evaluate_rfc0002_conformance",
+        "blake3_digest",
+        "blake3_hex",
+        "mmr_v2_empty_root",
+        "mmr_v2_leaf_hash",
+        "mmr_v2_node_hash",
+        "mmr_v2_bag_hash",
+        "mmr_v2_bag_peaks",
+        "mmr_v2_peaks",
+        "mmr_v2_root",
+        "mmr_v2_inclusion_proof",
+        "mmr_v2_verify_inclusion_proof",
+        "mmr_v2_consistency_proof",
+        "mmr_v2_verify_consistency_proof",
+        "mmr_v1_size",
+        "mmr_v1_build_root_and_proof",
+        "mmr_v1_verify_proof",
+        "mmr_v1_verify_proof_at",
     }
     exported = {
         name
