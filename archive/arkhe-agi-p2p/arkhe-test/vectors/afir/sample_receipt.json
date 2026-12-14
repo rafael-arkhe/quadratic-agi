@@ -1,9 +1,0 @@
-{
-  "version": 1,
-  "session_id": "vector-session-f3-001",
-  "sequence_number": 1,
-  "model_weights_cid": "bafk2-blake3-llama3-chunk-0",
-  "input_digest": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-  "output_digest": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
-  "inference_root": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
-}
