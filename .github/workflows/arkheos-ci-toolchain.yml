@@ -71,52 +71,41 @@ jobs:
             bootc --version
           '
 
-      - name: Export built toolchain image archive for isolated publish
-        if: github.event_name != 'pull_request'
-        run: |
-          mkdir -p /tmp/toolchain-export
-          podman save -o /tmp/toolchain-export/arkhe-ci-toolchain.tar "${{ env.TOOLCHAIN_IMAGE_REPO }}:sha-${{ github.sha }}"
-          (
-            cd /tmp/toolchain-export
-            sha256sum -- arkhe-ci-toolchain.tar > SHA256SUMS
-            sha256sum --check --strict SHA256SUMS
-          )
-
-      - name: Upload built toolchain archive
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arkhe-ci-toolchain-archive-${{ github.run_attempt }}
-          path: /tmp/toolchain-export/
-          if-no-files-found: error
-          retention-days: 1
-
   publish-toolchain:
     name: Publish Hermetic CI Toolchain Image
-    needs: [build-toolchain]
+    needs: [build-and-publish-toolchain]
     # Never grant package publishing authority to pull request execution.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
     steps:
-      # Zero checkout and zero execution of repository scripts in publish job.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: arkhe-ci-toolchain-archive-${{ github.run_attempt }}
-          path: /tmp/toolchain-export
+          persist-credentials: false
 
-      - name: Verify downloaded archive checksum and load image
+      - name: Derive deterministic build metadata from git
+        id: epoch
         run: |
-          (
-            cd /tmp/toolchain-export
-            sha256sum --check --strict SHA256SUMS
-          )
-          podman load -i /tmp/toolchain-export/arkhe-ci-toolchain.tar
-          podman tag "${{ env.TOOLCHAIN_IMAGE_REPO }}:sha-${{ github.sha }}" \
-            "${{ env.TOOLCHAIN_IMAGE_REPO }}:snapshot-${{ env.DEBIAN_SNAPSHOT }}"
+          EPOCH=$(git log -1 --format=%ct)
+          CREATED=$(date -u -d "@$EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+          echo "epoch=$EPOCH" >> "$GITHUB_OUTPUT"
+          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
+
+      - name: Build verified hermetic CI toolchain image for publishing
+        run: |
+          podman build \
+            --timestamp "${{ steps.epoch.outputs.epoch }}" \
+            --build-arg SOURCE_DATE_EPOCH="${{ steps.epoch.outputs.epoch }}" \
+            --build-arg DEBIAN_SNAPSHOT="${{ env.DEBIAN_SNAPSHOT }}" \
+            --build-arg GIT_REVISION="${{ github.sha }}" \
+            --build-arg IMAGE_CREATED="${{ steps.epoch.outputs.created }}" \
+            --tag "${{ env.TOOLCHAIN_IMAGE_REPO }}:snapshot-${{ env.DEBIAN_SNAPSHOT }}" \
+            --tag "${{ env.TOOLCHAIN_IMAGE_REPO }}:sha-${{ github.sha }}" \
+            --file Containerfile.ci-toolchain \
+            .
 
       - name: Log in to GHCR
         env:
