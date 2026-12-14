@@ -1981,3 +1981,185 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         })
     );
 }
+
+#[test]
+fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenance() {
+    use arkhe_jules_journal::Status as JournalEntryStatus;
+
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+
+    let gate = fx.standard_gate();
+    let permit = fx.issue_permit(&gate);
+    fx.journal
+        .record_session(
+            fx.intent.operation_id(),
+            permit.lease_token(),
+            "sessions/rec-evidence",
+            None,
+        )
+        .unwrap();
+    fx.journal
+        .mark_manual_reconciliation(fx.intent.operation_id(), permit.lease_token())
+        .unwrap();
+
+    let fresh_clearance = fx.sign_safety_clearance(&fx.intent);
+    let op_id = fx.intent.operation_id();
+
+    let make_reconcile_gate =
+        |evidence: Arc<InMemoryEvidenceStore>, min_signers: usize| ContainmentGate {
+            policy_digest: fx.policy_digest,
+            policy: Box::new(TestPolicy {
+                digest: fx.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers },
+                    evidence_hash: Some(fx.approval_hash),
+                }],
+                post_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                        allowed_modules: vec![WORKER_MODULE.into()],
+                        allowed_operations: vec![CognitiveOperation::Decide],
+                        binding: Binding::OperationId,
+                    },
+                    evidence_hash: None,
+                }],
+            }),
+            evidence,
+            journal: fx.journal.clone(),
+            keys: fx.keys.clone(),
+        };
+
+    // 1. Missing pre-dispatch approval evidence -> rejected with MissingEvidence, journal unchanged.
+    let empty_store = Arc::new(InMemoryEvidenceStore::new());
+    let missing_gate = make_reconcile_gate(empty_store, 1);
+    assert_eq!(
+        missing_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            Some(&fresh_clearance),
+        ),
+        GateDecision::Reject(ContainmentRejection::MissingEvidence {
+            hash: fx.approval_hash,
+        })
+    );
+    assert_eq!(
+        fx.journal.get_entry(&op_id).unwrap().unwrap().status,
+        JournalEntryStatus::ManualReconciliationRequired
+    );
+
+    // 2. Tampered/invalid approval signature -> same rejection as authorize_dispatch_with_clearance, journal unchanged.
+    let tampered_store = Arc::new(InMemoryEvidenceStore::new());
+    tampered_store.insert(
+        fx.approval_hash,
+        Evidence::Approval {
+            record_hash: fx.approval_hash,
+            operation_id: op_id,
+            approvals: vec![SignerAttestation {
+                key_id: APPROVER_1.into(),
+                signature: vec![0u8; 64],
+            }],
+        },
+    );
+    let tampered_gate = make_reconcile_gate(tampered_store.clone(), 1);
+    let expected_sig_rejection = {
+        let dispatch_fx = Fixture::new();
+        let dispatch_gate = ContainmentGate {
+            policy_digest: dispatch_fx.policy_digest,
+            policy: Box::new(TestPolicy {
+                digest: dispatch_fx.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                    evidence_hash: Some(fx.approval_hash),
+                }],
+                post_reqs: vec![],
+            }),
+            evidence: tampered_store,
+            journal: dispatch_fx.journal.clone(),
+            keys: dispatch_fx.keys.clone(),
+        };
+        let clearance = dispatch_fx.sign_safety_clearance(&dispatch_fx.intent);
+        dispatch_gate.authorize_dispatch_with_clearance(&dispatch_fx.intent, Some(&clearance))
+    };
+    assert_eq!(
+        expected_sig_rejection,
+        GateDecision::Reject(ContainmentRejection::InvalidSignature {
+            key_id: APPROVER_1.into(),
+        })
+    );
+    assert_eq!(
+        tampered_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            Some(&fresh_clearance),
+        ),
+        expected_sig_rejection
+    );
+    assert_eq!(
+        fx.journal.get_entry(&op_id).unwrap().unwrap().status,
+        JournalEntryStatus::ManualReconciliationRequired
+    );
+
+    // 3. Insufficient approval quorum (min_signers = 2, only 1 valid approver) -> same rejection as authorize_dispatch_with_clearance, journal unchanged.
+    let under_quorum_gate = make_reconcile_gate(fx.store.clone(), 2);
+    let expected_quorum_rejection = {
+        let dispatch_fx = Fixture::new();
+        dispatch_fx.insert_valid_approval();
+        let dispatch_gate = ContainmentGate {
+            policy_digest: dispatch_fx.policy_digest,
+            policy: Box::new(TestPolicy {
+                digest: dispatch_fx.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers: 2 },
+                    evidence_hash: Some(dispatch_fx.approval_hash),
+                }],
+                post_reqs: vec![],
+            }),
+            evidence: dispatch_fx.store.clone(),
+            journal: dispatch_fx.journal.clone(),
+            keys: dispatch_fx.keys.clone(),
+        };
+        let clearance = dispatch_fx.sign_safety_clearance(&dispatch_fx.intent);
+        dispatch_gate.authorize_dispatch_with_clearance(&dispatch_fx.intent, Some(&clearance))
+    };
+    assert_eq!(
+        expected_quorum_rejection,
+        GateDecision::Reject(ContainmentRejection::InsufficientApprovals {
+            required: 2,
+            found: 1,
+        })
+    );
+    assert_eq!(
+        under_quorum_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            Some(&fresh_clearance),
+        ),
+        expected_quorum_rejection
+    );
+    assert_eq!(
+        fx.journal.get_entry(&op_id).unwrap().unwrap().status,
+        JournalEntryStatus::ManualReconciliationRequired
+    );
+
+    // 4. Valid pre-dispatch approval succeeds, preserves approval hash, and verify_execution emits both pre-dispatch and post-execution hashes.
+    let recovered = match gate.authorize_reconciliation(
+        &fx.intent,
+        permit.lease_token(),
+        Some(&fresh_clearance),
+    ) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected recovered Permit, got {other:?}"),
+    };
+    assert_eq!(recovered.evidence_refs(), &[fx.approval_hash]);
+
+    let wer = fx.make_signed_wer();
+    fx.store
+        .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+    assert_eq!(
+        gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
+        GateDecision::Allow {
+            evidence_refs: vec![fx.approval_hash, wer.record_hash],
+            policy_digest: fx.policy_digest,
+        }
+    );
+}
