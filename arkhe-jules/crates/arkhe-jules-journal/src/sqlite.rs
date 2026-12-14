@@ -189,7 +189,8 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
     let mut stmt = tx.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
-                session_name, session_url, failure_reason, request_payload, response_payload \
+                session_name, session_url, failure_reason, request_payload, response_payload, \
+                updated_at \
          FROM operations WHERE operation_id = ?1",
     )?;
     let row_opt = stmt
@@ -208,6 +209,7 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, Option<Vec<u8>>>(11)?,
                 row.get::<_, Option<Vec<u8>>>(12)?,
+                row.get::<_, i64>(13)?,
             ))
         })
         .optional()?;
@@ -507,23 +509,6 @@ impl SqliteJournal {
         safety_clearance_hash: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
-        self.acquire_lease_with_ttl(
-            operation_id,
-            parameters_digest,
-            lease_id,
-            DEFAULT_LEASE_TTL_SECS,
-        )
-    }
-
-    /// Atomically transitions `Admitted -> InFlight` with a unique lease token and explicit TTL
-    /// inside `BEGIN IMMEDIATE`.
-    pub fn acquire_lease_with_ttl(
-        &self,
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-        lease_id: &str,
-        ttl_secs: i64,
-    ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let op_hex = operation_id.to_hex();
@@ -569,6 +554,62 @@ impl SqliteJournal {
             Some(lease.as_str()),
             Some(&policy_digest),
             Some(&safety_clearance_hash),
+            Some("lease_acquired"),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically transitions `Admitted -> Leased` with a unique lease token and explicit TTL
+    /// inside `BEGIN IMMEDIATE`.
+    pub fn acquire_lease_with_ttl(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+        ttl_secs: i64,
+    ) -> Result<(), JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+        let now = now_unix_secs();
+        let lease_expires_at = now.saturating_add(ttl_secs.max(1));
+
+        let row =
+            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
+        if row.entry.conflicted || row.entry.parameters_digest != parameters_digest {
+            return Err(JournalError::Conflict { operation_id });
+        }
+        if row.entry.status != Status::Admitted {
+            return Err(JournalError::InvalidTransition {
+                operation_id,
+                from: row.entry.status,
+                to: Status::Leased,
+            });
+        }
+
+        tx.execute(
+            "UPDATE operations \
+             SET status = ?2, lease_id = ?3, lease_expires_at = ?4, updated_at = ?5 \
+             WHERE operation_id = ?1 AND status = ?6 AND conflicted = 0",
+            params![
+                op_hex,
+                status_to_str(Status::Leased),
+                lease_id,
+                lease_expires_at,
+                now,
+                status_to_str(Status::Admitted)
+            ],
+        )?;
+        record_event(
+            &tx,
+            &op_hex,
+            Some(Status::Admitted),
+            Status::Leased,
+            Some(lease_id),
+            None,
+            None,
             Some("lease_acquired"),
             now,
         )?;
@@ -1053,9 +1094,6 @@ impl SqliteJournal {
                 from: row.entry.status,
                 to: target,
             });
-        }
-        if row.entry.lease_id.as_deref() != Some(lease_id) {
-            return Err(JournalError::LeaseMismatch { operation_id });
         }
         if row.entry.session_name.is_none() {
             return Err(JournalError::MissingSessionName { operation_id });

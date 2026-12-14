@@ -10,9 +10,18 @@ use std::time::Duration;
 
 pub const DEFAULT_SAFETY_PLANE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Fail-closed Unix-socket IPC client for an out-of-process `IndependentSafetyPlane`.
-/// Speaks the length-prefixed `SidecarEvalRequest` / `SidecarEvalResponse` protocol
-/// with strict read/write timeouts and `MAX_IPC_FRAME_BYTES` bounds.
+/// Variável de ambiente que aponta para o socket Unix do `arkhe-safety-gateway`
+/// federado, responsável por validar o estado nominal ao vivo do
+/// `arkhe-safety-daemon` antes de encaminhar requisições ao `SafetyPlaneSidecar`.
+pub const SAFETY_GATEWAY_SOCKET_ENV: &str = "ARKHE_SAFETY_GATEWAY_SOCKET";
+
+/// Timeout em milissegundos para chamadas ao `arkhe-safety-gateway`.
+pub const SAFETY_GATEWAY_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_GATEWAY_TIMEOUT_MS";
+
+/// Cliente IPC Unix-socket fail-closed para um `IndependentSafetyPlane` fora de processo
+/// (seja o `arkhe-safety-gateway` federado ou diretamente o `arkhe-jules-safety-sidecar`).
+/// Fala o protocolo com prefixo de 4 bytes big-endian (`SidecarEvalRequest` / `SidecarEvalResponse`)
+/// com timeouts estritos de leitura/escrita e limite `MAX_IPC_FRAME_BYTES`.
 #[derive(Debug, Clone)]
 pub struct UnixSocketSafetyPlane {
     socket_path: PathBuf,
@@ -27,8 +36,39 @@ impl UnixSocketSafetyPlane {
         }
     }
 
+    /// Constrói o cliente a partir da variável `ARKHE_SAFETY_GATEWAY_SOCKET`
+    /// (e opcionalmente `ARKHE_SAFETY_GATEWAY_TIMEOUT_MS`). Falha fechado se
+    /// a variável estiver ausente ou vazia.
+    pub fn from_gateway_env() -> Result<Self, String> {
+        let raw_path = std::env::var(SAFETY_GATEWAY_SOCKET_ENV).map_err(|_| {
+            format!("FAIL_CLOSED: variável de ambiente {SAFETY_GATEWAY_SOCKET_ENV} não configurada")
+        })?;
+        if raw_path.trim().is_empty() {
+            return Err(format!(
+                "FAIL_CLOSED: variável de ambiente {SAFETY_GATEWAY_SOCKET_ENV} está vazia"
+            ));
+        }
+        let timeout = std::env::var(SAFETY_GATEWAY_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_SAFETY_PLANE_TIMEOUT);
+        Ok(Self::new(raw_path, timeout))
+    }
+
+    /// Constrói o cliente preferindo `ARKHE_SAFETY_GATEWAY_SOCKET` quando definida
+    /// e não vazia, ou usando `fallback_socket` caso contrário.
+    pub fn from_gateway_env_or(fallback_socket: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self::from_gateway_env().unwrap_or_else(|_| Self::new(fallback_socket, timeout))
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 }
 
