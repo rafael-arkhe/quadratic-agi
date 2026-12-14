@@ -165,13 +165,3 @@ canonical_path = "arkhe/crates/arkhe-rfc0002-attestation"
 min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 license = "MIT"
 description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"
-
-[domain_crates.arkhe-constitutional-enforcement]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe/crates/arkhe-constitutional-enforcement"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
-license = "MIT"
-deprecated = true
-delegates_to = "arkhe-core"
-sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
-description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
