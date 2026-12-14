@@ -86,6 +86,7 @@ jobs:
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-crypto --test unified_golden_vectors
+          cargo test --locked -p integration-tests --test golden_vectors
 
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance

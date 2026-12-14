@@ -51,10 +51,10 @@ arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
 # Canonical cross-repo Arkhe crates
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "da33b924d68eb382ba206ccdadb6f5ad5ca654cf" }
-arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "da33b924d68eb382ba206ccdadb6f5ad5ca654cf" }
-arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "da33b924d68eb382ba206ccdadb6f5ad5ca654cf" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "da33b924d68eb382ba206ccdadb6f5ad5ca654cf" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -38,9 +39,10 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             self._clone_minimal_repo(tmp_root)
             cargo_path = tmp_root / "Cargo.toml"
             cargo_path.write_text(
-                cargo_path.read_text(encoding="utf-8").replace(
-                    "da33b924d68eb382ba206ccdadb6f5ad5ca654cf",
-                    "df9ca646c9c6cdf0c76fc503962cade19ad17711",
+                re.sub(
+                    r'(arkhe-core\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
+                    r"\g<1>df9ca646c9c6cdf0c76fc503962cade19ad17711\g<2>",
+                    cargo_path.read_text(encoding="utf-8"),
                 ),
                 encoding="utf-8",
             )
