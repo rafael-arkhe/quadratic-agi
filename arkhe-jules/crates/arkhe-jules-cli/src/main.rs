@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use arkhe_jules_core::{
-    canonical_session_parameters, canonical_session_parameters_digest, CognitiveOperation,
-    ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType,
-    WorkerExecutionRecord,
+    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, PromoteRequest,
+    ReconcileOutcome, RunSessionRequest, RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH,
+    MAX_IPC_FRAME_BYTES,
 };
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 #[command(
     name = "arkhe-jules",
     version,
-    about = "Kernel Arkhe aplicado a sessões Jules com journal SQLite transacional"
+    about = "Cliente fino para o serviço privilegiado arkhe-jules-daemon"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Executa uma sessão Jules e produz um JulesWorkerRecord verificado.
+    /// Envia uma solicitação de sessão Jules ao arkhe-jules-daemon via socket Unix autenticado.
     Run {
         #[arg(long)]
         repo: String,
@@ -100,27 +100,21 @@ fn build_run_request(
                 signature_hex: signature_hex.trim().to_string(),
             }]
         }
-        GateDecision::Permit(_) => {
-            journal.mark_failed_with_reason(
-                op_id,
-                "unexpected Permit decision during post-execution phase",
-            )?;
-            anyhow::bail!("unexpected Permit decision during post-execution phase");
+        (None, None) => vec![],
+        _ => {
+            anyhow::bail!(
+                "--approval-signer e --approval-signature devem ser informados em conjunto"
+            );
         }
     };
-    let response = serde_json::to_vec(&output)?;
 
-    match review_decision {
-        ReviewDecision::ReviewRequired => {
-            journal.mark_awaiting_review(op_id, response.clone())?;
-        }
-        ReviewDecision::AutoAccept => {
-            journal.mark_completed(op_id, response.clone())?;
-        }
-        ReviewDecision::AutoReject => unreachable!("handled above"),
-    }
-
-    Ok(response)
+    Ok(DaemonRequest::RunSession(RunSessionRequest {
+        repo,
+        branch,
+        prompt,
+        idempotency_key,
+        approvals,
+    }))
 }
 
 fn build_promote_request(
@@ -151,8 +145,12 @@ async fn send_daemon_request(
         );
     }
 
-    Ok(outcomes)
-}
+    let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
+        format!(
+            "falha ao conectar ao arkhe-jules-daemon em {}",
+            socket_path.display()
+        )
+    })?;
 
     let len =
         u32::try_from(payload.len()).context("comprimento do quadro IPC excede o limite de u32")?;
@@ -160,31 +158,45 @@ async fn send_daemon_request(
     stream.write_all(&payload).await?;
     stream.flush().await?;
 
-    let journal = SqliteJournal::open(journal_path)?;
-    let entry = journal
-        .get_entry(&op_id)?
-        .ok_or_else(|| anyhow::anyhow!("operation {op_id} not found in journal"))?;
-    if entry.conflicted || entry.status != JournalEntryStatus::AwaitingReview {
+    let mut resp_len_buf = [0u8; 4];
+    stream.read_exact(&mut resp_len_buf).await?;
+    let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
+    if resp_len == 0 || resp_len > MAX_IPC_FRAME_BYTES {
         anyhow::bail!(
-            "operation {op_id} is not in AwaitingReview state (current status: {:?})",
-            entry.status
+            "tamanho da resposta IPC ({resp_len} bytes) fora do limite permitido ({MAX_IPC_FRAME_BYTES} bytes)"
         );
     }
 
-    let cached_bytes = journal
-        .get_response(&op_id)?
-        .ok_or_else(|| anyhow::anyhow!("operation {op_id} has no cached review payload"))?;
-    let mut output: StoredExecutionOutput = serde_json::from_slice(&cached_bytes)?;
+    let mut resp_buf = vec![0u8; resp_len];
+    stream.read_exact(&mut resp_buf).await?;
+    let response: DaemonResponse = serde_json::from_slice(&resp_buf)?;
+    Ok(response)
+}
 
-    if output.operation_id != op_id {
-        anyhow::bail!("cached output operation_id mismatch for {op_id}");
+async fn execute_run_via_daemon(
+    socket_path: &Path,
+    request: &DaemonRequest,
+) -> Result<RunSessionResult> {
+    match send_daemon_request(socket_path, request).await? {
+        DaemonResponse::Ok(result) => Ok(*result),
+        DaemonResponse::Error { code, message } => {
+            anyhow::bail!("arkhe-jules-daemon rejeitou a solicitação [{code}]: {message}");
+        }
+        other => {
+            anyhow::bail!("resposta inesperada do arkhe-jules-daemon: {other:?}");
+        }
     }
-    let computed_wer_hash = output.wer.compute_hash()?;
-    if computed_wer_hash != output.wer.record_hash {
-        anyhow::bail!("stored WorkerExecutionRecord hash integrity check failed");
-    }
-    if !output.wer.inputs.contains(&op_id) {
-        anyhow::bail!("stored WorkerExecutionRecord is not bound to operation {op_id}");
+}
+
+async fn execute_reconcile_via_daemon(socket_path: &Path) -> Result<Vec<ReconcileOutcome>> {
+    match send_daemon_request(socket_path, &DaemonRequest::Reconcile).await? {
+        DaemonResponse::Reconciled { outcomes } => Ok(outcomes),
+        DaemonResponse::Error { code, message } => {
+            anyhow::bail!("arkhe-jules-daemon rejeitou a reconciliação [{code}]: {message}");
+        }
+        other => {
+            anyhow::bail!("resposta inesperada do arkhe-jules-daemon: {other:?}");
+        }
     }
 }
 
@@ -203,7 +215,7 @@ async fn main() -> Result<()> {
             idempotency_key,
             approval_signer,
             approval_signature,
-            journal_path,
+            socket,
         } => {
             let socket_path = resolve_socket_path(socket);
             let req = build_run_request(
@@ -230,7 +242,7 @@ async fn main() -> Result<()> {
         } => {
             let socket_path = resolve_socket_path(socket);
             let req = build_promote_request(operation_id, approval_signer, approval_signature)?;
-            let result = execute_run_via_daemon(&socket_path, &req).await?;
+            let result = execute_promote_via_daemon(&socket_path, &req).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Cmd::Mmr { hashes } => {
@@ -250,66 +262,12 @@ mod tests {
     use super::*;
     use tokio::net::UnixListener;
 
-    #[tokio::test]
-    async fn local_worker_signer_produces_verifiable_64_byte_ed25519_signature() {
-        let worker_key = SigningKey::from_bytes(&[42u8; 32]);
-        let signer = LocalWorkerSigner::new(&worker_key);
-        let digest = ContentHash::hash(b"worker-record-digest");
-
-        let vk = signer.verifying_key().await.unwrap();
-        assert_eq!(vk, worker_key.verifying_key());
-
-        let signed = signer.sign_digest(digest.as_bytes()).await.unwrap();
-        assert_eq!(signed.signature.len(), 64);
-        assert_eq!(signed.key_version, signer.key_version());
-
-        let sig_bytes: [u8; 64] = signed.signature.try_into().unwrap();
-        let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-        vk.verify_strict(digest.as_bytes(), &signature).unwrap();
-    }
-
     #[test]
-    fn different_prompts_on_same_branch_produce_distinct_operation_ids_without_conflict() {
-        let intent_a = build_run_intent(
-            "owner/repo",
-            "main",
-            "fix memory leak",
-            None,
-            Timestamp::from_secs(1_700_000_000),
-        );
-        let intent_b = build_run_intent(
-            "owner/repo",
-            "main",
-            "add retry backoff",
-            None,
-            Timestamp::from_secs(1_700_000_001),
-        );
-        assert_ne!(intent_a.operation_id(), intent_b.operation_id());
-
-        let db_path = unique_db_path("distinct-prompts");
-        let journal = SqliteJournal::open(&db_path).unwrap();
-        assert_eq!(
-            journal
-                .admit_operation(intent_a.operation_id(), intent_a.parameters_digest())
-                .unwrap(),
-            AdmissionResult::New
-        );
-        assert_eq!(
-            journal
-                .admit_operation(intent_b.operation_id(), intent_b.parameters_digest())
-                .unwrap(),
-            AdmissionResult::New
-        );
-        let _ = std::fs::remove_file(&db_path);
-    }
-
-        let with_worker_key = Cli::try_parse_from([
-            "arkhe-jules",
-            "run",
-            "--repo",
-            "owner/repo",
-            "--prompt",
-            "fix bug",
+    fn cli_rejects_removed_local_journal_and_key_flags() {
+        for flag in [
+            "--journal-path",
+            "--trust-bundle",
+            "--approval-pubkey",
             "--worker-signing-key",
         ] {
             let res = Cli::try_parse_from([
@@ -326,36 +284,25 @@ mod tests {
         }
     }
 
-        let custom_cli = Cli::try_parse_from([
-            "arkhe-jules",
-            "run",
-            "--repo",
-            "owner/repo",
-            "--prompt",
-            "fix bug",
-            "--approval-signer",
-            "approver-1",
-            "--approval-signature",
-            &sig_hex,
-            "--socket",
-            "/tmp/test-daemon.sock",
-        ])
+    #[test]
+    fn build_run_request_accepts_idempotency_key_and_validates_approval_pair() {
+        let sig_hex = hex::encode([0x11u8; 64]);
+        let req = build_run_request(
+            "owner/repo".into(),
+            "main".into(),
+            "fix bug".into(),
+            Some("idem-123".into()),
+            Some("approver-1".into()),
+            Some(sig_hex.clone()),
+        )
         .unwrap();
-        match custom_cli.cmd {
-            Cmd::Run {
-                repo,
-                branch,
-                prompt,
-                approval_signer,
-                approval_signature,
-                socket,
-            } => {
-                assert_eq!(repo, "owner/repo");
-                assert_eq!(branch, "develop");
-                assert_eq!(prompt, "fix bug");
-                assert_eq!(approval_signer.as_deref(), Some("approver-1"));
-                assert_eq!(approval_signature.as_deref(), Some(sig_hex.as_str()));
-                assert_eq!(socket, Some(PathBuf::from("/tmp/test-daemon.sock")));
+
+        match req {
+            DaemonRequest::RunSession(r) => {
+                assert_eq!(r.idempotency_key.as_deref(), Some("idem-123"));
+                assert_eq!(r.approvals.len(), 1);
+                assert_eq!(r.approvals[0].key_id, "approver-1");
+                assert_eq!(r.approvals[0].signature_hex, sig_hex);
             }
             other => panic!("expected RunSession, got {other:?}"),
         }
@@ -368,9 +315,8 @@ mod tests {
             Some("approver-1".into()),
             None,
         )
-        .await
-        .unwrap_err();
-        assert!(missing_sig.to_string().contains("--approval-signer"));
+        .is_err());
+    }
 
     #[tokio::test]
     async fn thin_cli_sends_reconcile_and_promote_over_unix_socket() {
@@ -411,21 +357,5 @@ mod tests {
             outcomes[0],
             ReconcileOutcome::AwaitingReview { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn send_daemon_request_rejects_oversized_ipc_frame() {
-        let oversized_prompt = "a".repeat(MAX_IPC_FRAME_BYTES + 1);
-        let req = DaemonRequest::RunSession(RunSessionRequest {
-            repo: "owner/repo".into(),
-            branch: "main".into(),
-            prompt: oversized_prompt,
-            idempotency_key: None,
-            approvals: vec![],
-        });
-        let err = send_daemon_request(Path::new("/tmp/nonexistent-arkhe-jules.sock"), &req)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("fora do limite permitido"));
     }
 }

@@ -34,59 +34,21 @@ pub trait Verifier: Send + Sync {
     fn verify(&self, action: &Action) -> VerificationOutcome;
 }
 
-/// Retorna os invariantes constitucionais mínimos aplicáveis a cada operação do kernel.
-pub const fn applicable_invariants(operation: &Operation) -> &'static [ArkheInvariant] {
+/// Mapeia uma [`Operation`] local para a [`arkhe_core::enforcement::OperationClass`] canônica.
+pub const fn operation_class(operation: &Operation) -> arkhe_core::enforcement::OperationClass {
     match operation {
-        Operation::Test | Operation::ReadFile => &[
-            ArkheInvariant::InvArkhe01,
-            ArkheInvariant::InvArkhe02,
-            ArkheInvariant::InvArkhe03,
-        ],
-        Operation::WriteFile(_) => &[
-            ArkheInvariant::InvArkhe01,
-            ArkheInvariant::InvArkhe02,
-            ArkheInvariant::InvArkhe03,
-            ArkheInvariant::InvArkhe04,
-            ArkheInvariant::InvArkhe05,
-            ArkheInvariant::InvArkhe06,
-            ArkheInvariant::InvArkhe07,
-            ArkheInvariant::InvArkhe08,
-            ArkheInvariant::InvArkhe16,
-        ],
-        Operation::NetworkCall(_) => &[
-            ArkheInvariant::InvArkhe01,
-            ArkheInvariant::InvArkhe02,
-            ArkheInvariant::InvArkhe03,
-            ArkheInvariant::InvArkhe04,
-            ArkheInvariant::InvArkhe10,
-            ArkheInvariant::InvArkhe11,
-            ArkheInvariant::InvArkhe12,
-            ArkheInvariant::InvArkhe13,
-        ],
-        Operation::ModelUpdate(_) => &[
-            ArkheInvariant::InvArkhe01,
-            ArkheInvariant::InvArkhe02,
-            ArkheInvariant::InvArkhe03,
-            ArkheInvariant::InvArkhe04,
-            ArkheInvariant::InvArkhe06,
-            ArkheInvariant::InvArkhe07,
-            ArkheInvariant::InvArkhe09,
-            ArkheInvariant::InvArkhe10,
-            ArkheInvariant::InvArkhe14,
-            ArkheInvariant::InvArkhe15,
-            ArkheInvariant::InvArkhe16,
-            ArkheInvariant::InvArkhe17,
-        ],
-        Operation::Replicate(_) => &[
-            ArkheInvariant::InvArkhe01,
-            ArkheInvariant::InvArkhe02,
-            ArkheInvariant::InvArkhe03,
-            ArkheInvariant::InvArkhe04,
-            ArkheInvariant::InvArkhe16,
-            ArkheInvariant::InvArkhe17,
-            ArkheInvariant::InvArkhe18,
-        ],
+        Operation::Test | Operation::ReadFile => arkhe_core::enforcement::OperationClass::ReadOnly,
+        Operation::WriteFile(_) => arkhe_core::enforcement::OperationClass::StateMutation,
+        Operation::NetworkCall(_) => arkhe_core::enforcement::OperationClass::EconomicEffect,
+        Operation::ModelUpdate(_) => arkhe_core::enforcement::OperationClass::GovernanceRelease,
+        Operation::Replicate(_) => arkhe_core::enforcement::OperationClass::AutonomousExpansion,
     }
+}
+
+/// Retorna os invariantes constitucionais mínimos aplicáveis a cada operação do kernel,
+/// delegando diretamente ao mapeamento canônico de `arkhe_core::enforcement::applicable_invariants`.
+pub const fn applicable_invariants(operation: &Operation) -> &'static [ArkheInvariant] {
+    arkhe_core::enforcement::applicable_invariants(operation_class(operation))
 }
 
 /// Verificador tipado de TCB, fronteiras epistêmicas e prevalência determinística
