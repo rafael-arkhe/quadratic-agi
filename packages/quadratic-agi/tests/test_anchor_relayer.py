@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import sys
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
-
-import importlib.util
+from typing import Any
 
 # Garante importação direta tanto via pytest/uv quanto via python3 -m unittest sem exigir blake3.
 _RELAYER_PATH = Path(__file__).resolve().parents[1] / "src" / "quadratic_agi" / "anchor_relayer.py"
@@ -242,12 +242,7 @@ class TestAnchorRelayer(unittest.TestCase):
         model_id = "0x" + ("aa" * 32)
         chat_seed = "0x" + ("bb" * 32)
         mmr_root = receipt_hash
-        data_hex = (
-            "0x"
-            + ("bb" * 32)
-            + (1).to_bytes(32, "big").hex()
-            + ("11" * 32)
-        )
+        data_hex = "0x" + ("bb" * 32) + (1).to_bytes(32, "big").hex() + ("11" * 32)
         fake_log = {
             "address": "0x1234567890abcdef1234567890abcdef12345678",
             "topics": [RECEIPT_ANCHORED_TOPIC0, receipt_hash, parent_hash, model_id],
@@ -257,7 +252,9 @@ class TestAnchorRelayer(unittest.TestCase):
             "timestamp": 1_765_000_123,
         }
 
-        decoded = decode_receipt_anchored_log(fake_log, source_chain="arbitrum", timestamp=1_765_000_123)
+        decoded = decode_receipt_anchored_log(
+            fake_log, source_chain="arbitrum", timestamp=1_765_000_123
+        )
         self.assertEqual(decoded.receipt_hash, receipt_hash)
         self.assertEqual(decoded.chat_seed, chat_seed)
         self.assertEqual(decoded.evm_sequence, 1)
@@ -315,7 +312,9 @@ class TestAnchorRelayer(unittest.TestCase):
             pub_hex, low_sig = sign_receipt_low_s(7, "arbitrum", r_hash, event.timestamp)
             # Envia a primeira assinatura em high-s para exercitar normalização automática.
             sig_to_send = to_high_s(low_sig) if i == 1 else low_sig
-            res = relayer.relay_event(event=event, emitter_pubkey_hex=pub_hex, signature=sig_to_send)
+            res = relayer.relay_event(
+                event=event, emitter_pubkey_hex=pub_hex, signature=sig_to_send
+            )
             self.assertEqual(res.status, "ANCHORED")
             self.assertEqual(res.fee_paid, DEFAULT_FEEPAY_ZERO_FEE)
             self.assertEqual(res.juno_sequence, i)
@@ -340,7 +339,9 @@ class TestAnchorRelayer(unittest.TestCase):
             timestamp=1_765_000_101,
         )
         pub_hex, sig_101 = sign_receipt_low_s(7, "arbitrum", r_hash_101, event_101.timestamp)
-        res_101 = relayer.relay_event(event=event_101, emitter_pubkey_hex=pub_hex, signature=sig_101)
+        res_101 = relayer.relay_event(
+            event=event_101, emitter_pubkey_hex=pub_hex, signature=sig_101
+        )
         self.assertEqual(res_101.status, "PENDING_SPONSOR")
         self.assertEqual(res_101.reason_code, REJECTED_SPONSOR_EXHAUSTED)
         self.assertEqual(len(relayer.pending_queue), 1)
@@ -382,7 +383,9 @@ class TestAnchorRelayer(unittest.TestCase):
             tx_hash="0x" + ("11" * 32),
             timestamp=1_765_000_001,
         )
-        pub_hex, sig = sign_receipt_low_s(9, "evil-chain", spoof_event.receipt_hash, spoof_event.timestamp)
+        pub_hex, sig = sign_receipt_low_s(
+            9, "evil-chain", spoof_event.receipt_hash, spoof_event.timestamp
+        )
         r_spoof = relayer.relay_event(event=spoof_event, emitter_pubkey_hex=pub_hex, signature=sig)
         self.assertEqual(r_spoof.reason_code, REJECTED_UNAUTHORIZED_AXELAR_SOURCE)
 
@@ -400,7 +403,9 @@ class TestAnchorRelayer(unittest.TestCase):
             tx_hash="0x" + ("22" * 32),
             timestamp=1_765_000_002,
         )
-        pub_hex, valid_sig = sign_receipt_low_s(9, "arbitrum", valid_event.receipt_hash, valid_event.timestamp)
+        pub_hex, valid_sig = sign_receipt_low_s(
+            9, "arbitrum", valid_event.receipt_hash, valid_event.timestamp
+        )
         r_high_s = relayer.relay_event(
             event=valid_event,
             emitter_pubkey_hex=pub_hex,
@@ -410,7 +415,9 @@ class TestAnchorRelayer(unittest.TestCase):
         self.assertEqual(juno.sequence, 0)
 
         # 3. Envio válido -> sucesso (sequence = 1); segundo recibo excede rate limit -> REJECTED_RATE_LIMIT_EXCEEDED.
-        r_ok = relayer.relay_event(event=valid_event, emitter_pubkey_hex=pub_hex, signature=valid_sig)
+        r_ok = relayer.relay_event(
+            event=valid_event, emitter_pubkey_hex=pub_hex, signature=valid_sig
+        )
         self.assertEqual(r_ok.status, "ANCHORED")
         self.assertEqual(juno.sequence, 1)
 

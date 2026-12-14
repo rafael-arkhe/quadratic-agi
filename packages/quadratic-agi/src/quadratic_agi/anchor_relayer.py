@@ -19,8 +19,9 @@ import json
 import time
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 # Parâmetros canônicos da curva secp256k1.
 SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -104,7 +105,10 @@ def _rotl64(val: int, shift: int) -> int:
 
 def _keccak_f1600(state: list[int]) -> None:
     for rc in _KECCAK_RC:
-        c = [state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20] for x in range(5)]
+        c = [
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            for x in range(5)
+        ]
         d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
         for x in range(5):
             for y in range(5):
@@ -115,7 +119,9 @@ def _keccak_f1600(state: list[int]) -> None:
                 b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
         for x in range(5):
             for y in range(5):
-                state[x + 5 * y] = b[x + 5 * y] ^ ((~b[((x + 1) % 5) + 5 * y] & _MASK64) & b[((x + 2) % 5) + 5 * y])
+                state[x + 5 * y] = b[x + 5 * y] ^ (
+                    (~b[((x + 1) % 5) + 5 * y] & _MASK64) & b[((x + 2) % 5) + 5 * y]
+                )
         state[0] ^= rc
 
 
@@ -245,7 +251,7 @@ def to_high_s(signature: bytes) -> bytes:
 
 def canonical_receipt_digest(source_chain: str, receipt_hash: str, timestamp: int) -> bytes:
     """Calcula `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` igual ao contrato CosmWasm."""
-    payload = f"{source_chain}:{receipt_hash}:{timestamp}".encode("utf-8")
+    payload = f"{source_chain}:{receipt_hash}:{timestamp}".encode()
     return hashlib.sha256(payload).digest()
 
 
@@ -512,7 +518,9 @@ def decode_receipt_anchored_log(
     data_hex = raw_data[2:] if raw_data.startswith("0x") else raw_data
     data_bytes = bytes.fromhex(data_hex)
     if len(data_bytes) != 96:
-        raise ValueError(f"dados do log ReceiptAnchored devem ter 96 bytes; obtidos {len(data_bytes)}")
+        raise ValueError(
+            f"dados do log ReceiptAnchored devem ter 96 bytes; obtidos {len(data_bytes)}"
+        )
 
     chat_seed = "0x" + data_bytes[0:32].hex()
     evm_sequence = int.from_bytes(data_bytes[32:64], "big")
@@ -572,7 +580,9 @@ class ActionGateEventWatcher:
             raise RuntimeError(f"erro JSON-RPC {method}: {body['error']}")
         return body.get("result")
 
-    def poll_new_events(self, *, to_block: int | str = "latest", default_timestamp: int | None = None) -> list[EvmReceiptEvent]:
+    def poll_new_events(
+        self, *, to_block: int | str = "latest", default_timestamp: int | None = None
+    ) -> list[EvmReceiptEvent]:
         """Consulta `eth_getLogs` e retorna novos eventos `ReceiptAnchored` ainda não vistos."""
         from_hex = hex(self.last_processed_block)
         to_param = hex(to_block) if isinstance(to_block, int) else to_block
@@ -729,7 +739,10 @@ class AnchorRelayer:
             signature = signature[:64]
 
         # 2. Proteção local contra esgotamento de `wallet_limit` do `x/feepay` (fail-closed, sem fallback silencioso).
-        if self.config.require_zero_fee_feepay and self.feepay_tx_count >= self.config.feepay_wallet_limit:
+        if (
+            self.config.require_zero_fee_feepay
+            and self.feepay_tx_count >= self.config.feepay_wallet_limit
+        ):
             details = (
                 f"limite x/feepay atingido ({self.feepay_tx_count}/{self.config.feepay_wallet_limit}); "
                 "recibo preservado na fila pendente em modo fail-closed"
