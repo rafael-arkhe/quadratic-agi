@@ -105,6 +105,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-jules-core",
+ "arkhe-jules-journal",
+ "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
  "clap",
  "hex",
@@ -191,6 +193,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -245,6 +248,7 @@ dependencies = [
  "arkhe-jules-core",
  "async-trait",
  "ed25519-dalek",
+ "libc",
  "serde",
  "thiserror",
  "tokio",
