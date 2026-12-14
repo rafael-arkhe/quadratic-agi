@@ -143,12 +143,6 @@ def build_index() -> dict:
                 "ascii": "arkhe-receipt-envelope-v1",
                 "fips204_context_hex": "61726b68652d726563656970742d656e76656c6f70652d7631",
             },
-            {
-                "id": "arkhe-hybrid-pqc-v1",
-                "source": "arkhe-verify-primitives/src/signature.rs::FIPS204_CTX_HYBRID_PQC_V1",
-                "ascii": "arkhe-hybrid-pqc-v1",
-                "fips204_context_hex": "61726b68652d6879627269642d7071632d7631",
-            },
         ],
         "manifests": manifests,
     }
@@ -163,9 +157,7 @@ def main() -> int:
         description="Gera ou valida o índice único de vetores federados."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--write", action="store_true", help="Gera/atualiza o índice em disco."
-    )
+    mode.add_argument("--write", action="store_true", help="Gera/atualiza o índice em disco.")
     mode.add_argument(
         "--check",
         action="store_true",

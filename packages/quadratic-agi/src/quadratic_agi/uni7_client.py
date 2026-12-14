@@ -8,10 +8,11 @@ de forma fechada em `juno-1` ou em qualquer `codeId` não verificado.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
 import json
 import time
-from typing import Any, Callable, Mapping, Optional
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -90,7 +91,7 @@ class Uni7ClientConfig:
     task_ledger_escrow_address: str
     chain_id: str = PINNED_JUNO_CHAIN_ID
     agent_registry_code_id: int = PINNED_AGENT_REGISTRY_CODE_ID
-    metacognitive_gate_address: Optional[str] = None
+    metacognitive_gate_address: str | None = None
     rest_endpoint: str = "https://lcd.uni.junonetwork.io"
     timeout_secs: float = 5.0
 
@@ -126,10 +127,12 @@ class Uni7AgentTrustRecord:
     chain_id: str = PINNED_JUNO_CHAIN_ID
     code_id: int = PINNED_AGENT_REGISTRY_CODE_ID
 
-    def effective_trust(self, lambda_per_day: int, now_secs: Optional[int] = None) -> int:
+    def effective_trust(self, lambda_per_day: int, now_secs: int | None = None) -> int:
         """Calcula a confiança efetiva decaída em ponto fixo `1e6` até `now_secs`."""
         now = int(time.time()) if now_secs is None else int(now_secs)
-        elapsed_days = (now - self.last_updated_at) // SECONDS_PER_DAY if now > self.last_updated_at else 0
+        elapsed_days = (
+            (now - self.last_updated_at) // SECONDS_PER_DAY if now > self.last_updated_at else 0
+        )
         return compute_effective_trust_fp(self.trust_score, lambda_per_day, elapsed_days)
 
 
@@ -183,16 +186,18 @@ class Uni7ReadOnlyClient:
         self,
         config: Uni7ClientConfig,
         *,
-        transport: Optional[HttpGetJson] = None,
+        transport: HttpGetJson | None = None,
     ) -> None:
         self.config = config
         self._transport: HttpGetJson = transport or _default_http_get_json
-        self._verified_code_id: Optional[int] = None
+        self._verified_code_id: int | None = None
 
     def _base_url(self) -> str:
         return self.config.rest_endpoint.rstrip("/")
 
-    def _query_smart(self, contract_addr: str, query_payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _query_smart(
+        self, contract_addr: str, query_payload: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
         encoded = base64.urlsafe_b64encode(
             json.dumps(query_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
@@ -282,7 +287,9 @@ class Uni7ReadOnlyClient:
             returned_agent = str(data["agent_id"])
             returned_proposal = str(data["proposal_id"])
         except (KeyError, TypeError, ValueError) as exc:
-            raise Uni7QueryError(f"Registro de task-ledger/escrow malformado na uni-7: {exc}") from exc
+            raise Uni7QueryError(
+                f"Registro de task-ledger/escrow malformado na uni-7: {exc}"
+            ) from exc
 
         if returned_agent != agent_id or returned_proposal != proposal_id:
             raise Uni7QueryError("Inconsistência de chaves no registro de task-ledger/escrow.")
@@ -304,7 +311,7 @@ class Uni7ReadOnlyClient:
         proposal_id: str,
         *,
         lambda_per_day: int = 50_000,
-        now_secs: Optional[int] = None,
+        now_secs: int | None = None,
     ) -> Uni7AgentTelemetry:
         """Retorna telemetria consolidada de confiança (com decay) e escrow na Juno `uni-7`."""
         observed_at = int(time.time()) if now_secs is None else int(now_secs)

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import pytest
-
 from quadratic_agi.uni7_client import (
     PINNED_AGENT_REGISTRY_CODE_ID,
     PINNED_JUNO_CHAIN_ID,
