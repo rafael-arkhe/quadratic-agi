@@ -1,14 +1,13 @@
 import pytest
-
 from arkhe_attestation import GateDecision, generate_mldsa65_keypair
 from quadratic_agi.env.environment import QuadraticEnv
 from quadratic_agi.env.tasks import TaskGenerator
+from quadratic_agi.train import policy as policy_mod
 from quadratic_agi.train.attestation import (
     attest_checkpoint_evaluation,
     evaluate_verifier,
     verify_checkpoint_attestation,
 )
-from quadratic_agi.train import policy as policy_mod
 from quadratic_agi.train.policy import HAS_TORCH, encode_observation
 from quadratic_agi.train.rlvr import (
     GRPOConfig,
@@ -42,9 +41,7 @@ def test_grpo_cpu_smoke_gradients_weights_and_loss_decrease():
     fixed_tasks = [gen.generate("agl_equiv", k=3) for _ in range(4)]
 
     policy = NeuralPolicy(hidden_dim=32, lr=1e-2, seed=42)
-    initial_weights = {
-        k: v.detach().clone() for k, v in policy.model.state_dict().items()
-    }
+    initial_weights = {k: v.detach().clone() for k, v in policy.model.state_dict().items()}
 
     traces = train_rlvr(
         policy=policy,

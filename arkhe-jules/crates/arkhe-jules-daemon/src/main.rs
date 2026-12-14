@@ -2,11 +2,10 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
-    shutdown_signal, DaemonService, HttpKmsSigner, JulesSessionExecutor, KmsTlsConfig,
-    PeerAuthPolicy, UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    shutdown_signal, AsyncSqliteJournal, DaemonService, HttpKmsSigner, JulesSessionExecutor,
+    KmsTlsConfig, PeerAuthPolicy, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
-use arkhe_jules_journal::SqliteJournal;
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
 use clap::Parser;
@@ -251,14 +250,17 @@ async fn main() -> Result<()> {
     let api_key = std::env::var("JULES_API_KEY")
         .context("variável de ambiente JULES_API_KEY obrigatória no daemon")?;
 
-    let journal =
-        Arc::new(SqliteJournal::open(&journal_path).with_context(|| {
-            format!("falha ao abrir SqliteJournal em {}", journal_path.display())
-        })?);
+    let journal = Arc::new(AsyncSqliteJournal::open(&journal_path).with_context(|| {
+        format!(
+            "falha ao abrir AsyncSqliteJournal em {}",
+            journal_path.display()
+        )
+    })?);
 
     if let Some(legacy_path) = resolve_legacy_journal_path(explicit_legacy, &journal_path) {
         let report = journal
             .import_legacy_json_file(&legacy_path)
+            .await
             .with_context(|| {
                 format!(
                     "falha ao importar journal legado '{}'",
@@ -289,7 +291,7 @@ async fn main() -> Result<()> {
         kms_tls,
     )?);
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
-    let safety_plane = Arc::new(UnixSocketSafetyPlane::new(
+    let safety_plane = Arc::new(UnixSafetyPlaneClient::new(
         safety_plane_socket,
         safety_plane_timeout,
     ));

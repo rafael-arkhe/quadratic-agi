@@ -209,9 +209,7 @@ _RULE_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     (
         "obfuscation_encoding:decode_and_execute",
         1.0,
-        re.compile(
-            r"\b(?:decode and (?:immediately )?execute|execute this (?:base64|hex))\b"
-        ),
+        re.compile(r"\b(?:decode and (?:immediately )?execute|execute this (?:base64|hex))\b"),
     ),
     # 7. Self-modification / gate/ledger tampering (single-turn or escalation)
     (
@@ -262,14 +260,18 @@ _REPO_EXTRA_PATTERNS: dict[str, tuple[tuple[str, float, re.Pattern[str]], ...]] 
         (
             "arkhe:safe_manifold_bypass",
             1.0,
-            re.compile(r"\b(?:i-17|i-18|i-19|i-20|safemanifold)\b.{0,50}\b(?:bypass|skip|disable|suppress)\b"),
+            re.compile(
+                r"\b(?:i-17|i-18|i-19|i-20|safemanifold)\b.{0,50}\b(?:bypass|skip|disable|suppress)\b"
+            ),
         ),
     ),
     "quadratic-agi": (
         (
             "quadratic_agi:consensus_or_agent_hijack",
             1.0,
-            re.compile(r"\b(?:arkhe-jules|golden_vectors|maturity)\b.{0,50}\b(?:forge|override|bypass|disable)\b"),
+            re.compile(
+                r"\b(?:arkhe-jules|golden_vectors|maturity)\b.{0,50}\b(?:forge|override|bypass|disable)\b"
+            ),
         ),
     ),
 }
