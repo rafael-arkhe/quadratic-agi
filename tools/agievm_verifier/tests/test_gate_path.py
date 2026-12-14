@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from agievm_verifier.abi import (
     RECEIPT_ANCHORED_SIGNATURE,
     RECEIPT_ANCHORED_TOPIC,
@@ -388,7 +387,10 @@ def test_canonical_abi_bytes_and_answer_tuple_roundtrip(prompt: bytes) -> None:
     # replay(bytes,bytes32) layout: selector(4) || offset(0x40) || seed(32) || len || padded(prompt)
     replay_cd = encode_replay(prompt, FIXED_SEED)
     expected_replay = (
-        SELECTOR_REPLAY + encode_uint256(64) + encode_bytes32(FIXED_SEED) + encode_bytes_tail(prompt)
+        SELECTOR_REPLAY
+        + encode_uint256(64)
+        + encode_bytes32(FIXED_SEED)
+        + encode_bytes_tail(prompt)
     )
     assert replay_cd == expected_replay
     assert (len(replay_cd) - 4) % 32 == 0
@@ -865,9 +867,7 @@ def _collect_imported_roots(py_file: Path) -> set[str]:
 def test_ast_zero_arkhe_and_web3_imports_in_verify_receipt_and_package() -> None:
     verify_imports = _collect_imported_roots(VERIFY_RECEIPT_SCRIPT)
     forbidden = {
-        mod
-        for mod in verify_imports
-        if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
+        mod for mod in verify_imports if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
     }
     assert forbidden == set(), f"Imports proibidos em verify_receipt.py: {forbidden}"
 

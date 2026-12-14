@@ -26,9 +26,7 @@ SELECTOR_REPLAY: bytes = bytes(keccak(b"replay(bytes,bytes32)"))[:4]
 SELECTOR_RESOLVE: bytes = bytes(keccak(b"resolve(bytes32)"))[:4]
 SELECTOR_MODEL_REGISTRY: bytes = bytes(keccak(b"modelRegistry()"))[:4]
 RECEIPT_ANCHORED_TOPIC: bytes = bytes(
-    keccak(
-        b"ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
-    )
+    keccak(b"ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)")
 )
 
 
@@ -259,7 +257,9 @@ def verify_receipt(
         registry_addr = model_registry
         if registry_addr is None:
             if not resolved_gate:
-                raise VerificationError("Endereço do ActionGate ausente para resolver ModelRegistry")
+                raise VerificationError(
+                    "Endereço do ActionGate ausente para resolver ModelRegistry"
+                )
             raw_registry = _eth_call(
                 rpc_url, resolved_gate, SELECTOR_MODEL_REGISTRY, call_block, timeout=timeout
             )
@@ -346,7 +346,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-registry", default=None, help="Endereço opcional do ModelRegistry")
     parser.add_argument("--model-address", default=None, help="Endereço opcional do IChatModel")
     parser.add_argument("--nonce", type=int, default=None, help="Nonce para rederivar receiptHash")
-    parser.add_argument("--block", default=None, help="Bloco alvo para eth_call (padrão: bloco do recibo)")
+    parser.add_argument(
+        "--block", default=None, help="Bloco alvo para eth_call (padrão: bloco do recibo)"
+    )
     parser.add_argument("--timeout", type=float, default=15.0, help="Timeout HTTP em segundos")
 
     args = parser.parse_args(argv)
@@ -373,7 +375,8 @@ def main(argv: list[str] | None = None) -> int:
             model_registry=args.model_registry or receipt_data.get("model_registry"),
             model_address=args.model_address or receipt_data.get("model_address"),
             nonce=int(nonce) if nonce is not None else None,
-            expected_chat_seed=receipt_data.get("chat_seed") or receipt_data.get("expected_chat_seed"),
+            expected_chat_seed=receipt_data.get("chat_seed")
+            or receipt_data.get("expected_chat_seed"),
             expected_model_id=receipt_data.get("model_id") or receipt_data.get("expected_model_id"),
             expected_receipt_hash=(
                 receipt_data.get("receipt_hash") or receipt_data.get("expected_receipt_hash")
@@ -382,7 +385,9 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
         )
     except VerificationError as exc:
-        print(json.dumps({"verified": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(
+            json.dumps({"verified": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr
+        )
         return 1
 
     print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -8,23 +8,24 @@ Referências:
 - Ladelsky & Friedman (2026). FinWhale: An Optimally Resilient
   Two-Round Terminating DAG Protocol. arXiv:2606.26292.
 """
+
 import hashlib
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
 
 
 @dataclass
 class Block:
     """Bloco do DAG."""
+
     block_id: bytes
     round: int
     author: bytes
     peer: bytes  # destinatário da autenticação
-    parents: List[bytes] = field(default_factory=list)
-    transactions: List[bytes] = field(default_factory=list)
-    mac: Optional[bytes] = None
-    mac_key_idx: Optional[int] = None
+    parents: list[bytes] = field(default_factory=list)
+    transactions: list[bytes] = field(default_factory=list)
+    mac: bytes | None = None
+    mac_key_idx: int | None = None
     timestamp: float = field(default_factory=time.time)
 
 
@@ -39,27 +40,33 @@ class MysticetiDAG:
     propor um bloco em uma rodada que exceda current_round + max_round_jump.
     """
 
-    def __init__(self, n_validators: int = 4, f_byzantine: int = 1,
-                 max_round_jump: int = 2):
+    def __init__(self, n_validators: int = 4, f_byzantine: int = 1, max_round_jump: int = 2):
         self.n_validators = n_validators
         self.f_byzantine = f_byzantine
         self.max_round_jump = max_round_jump
-        self.blocks: Dict[bytes, Block] = {}
-        self.rounds: Dict[int, List[bytes]] = {}
+        self.blocks: dict[bytes, Block] = {}
+        self.rounds: dict[int, list[bytes]] = {}
         self.current_round = 0
-        self.committed_blocks: List[bytes] = []
+        self.committed_blocks: list[bytes] = []
 
-    def _block_id(self, r: int, author: bytes, peer: bytes,
-                  parents: List[bytes], txs: List[bytes]) -> bytes:
-        data = (f"{r}:{author.hex()}:{peer.hex()}:"
-                f"{':'.join(p.hex() for p in parents)}:"
-                f"{':'.join(t.hex() for t in txs)}")
+    def _block_id(
+        self, r: int, author: bytes, peer: bytes, parents: list[bytes], txs: list[bytes]
+    ) -> bytes:
+        data = (
+            f"{r}:{author.hex()}:{peer.hex()}:"
+            f"{':'.join(p.hex() for p in parents)}:"
+            f"{':'.join(t.hex() for t in txs)}"
+        )
         return hashlib.sha256(data.encode()).digest()
 
-    def propose_block(self, author: bytes, peer: bytes,
-                      transactions: List[bytes],
-                      target_round: Optional[int] = None,
-                      parents: Optional[List[bytes]] = None) -> Block:
+    def propose_block(
+        self,
+        author: bytes,
+        peer: bytes,
+        transactions: list[bytes],
+        target_round: int | None = None,
+        parents: list[bytes] | None = None,
+    ) -> Block:
         """Propõe bloco com restrição de salto absoluto."""
         if target_round is None:
             target_round = self.current_round + 1
@@ -75,16 +82,14 @@ class MysticetiDAG:
         if parents is None:
             parents = list(self.rounds.get(self.current_round, []))
 
-        bid = self._block_id(target_round, author, peer,
-                             parents, transactions)
-        block = Block(bid, target_round, author, peer,
-                      parents, transactions)
+        bid = self._block_id(target_round, author, peer, parents, transactions)
+        block = Block(bid, target_round, author, peer, parents, transactions)
         self.blocks[bid] = block
         self.rounds.setdefault(target_round, []).append(bid)
         self.current_round = max(self.current_round, target_round)
         return block
 
-    def commit_blocks(self) -> List[bytes]:
+    def commit_blocks(self) -> list[bytes]:
         """
         Commit de blocos com supermaioria de validadores distintos.
 
@@ -104,7 +109,7 @@ class MysticetiDAG:
                 committed.append(bid)
         return committed
 
-    def topological_order(self) -> List[bytes]:
+    def topological_order(self) -> list[bytes]:
         """Ordenação topológica real (Kahn's algorithm)."""
         committed_set = set(self.committed_blocks)
         in_degree = {b: 0 for b in committed_set}
@@ -116,8 +121,7 @@ class MysticetiDAG:
                     in_degree[b] += 1
                     dependents[parent].append(b)
 
-        queue = sorted([b for b in committed_set
-                        if in_degree[b] == 0])
+        queue = sorted([b for b in committed_set if in_degree[b] == 0])
         order = []
         while queue:
             node = queue.pop(0)

@@ -1,21 +1,7 @@
 name: Integration
 on:
   pull_request:
-    paths:
-      - "packages/quadratic-agi/**"
-      - "packages/q-agi/**"
-      - "packages/arkhe-attestation/**"
-      - "tools/cross_verification/**"
-      - "uv.lock"
-      - ".github/workflows/integration.yml"
   push:
-    paths:
-      - "packages/quadratic-agi/**"
-      - "packages/q-agi/**"
-      - "packages/arkhe-attestation/**"
-      - "tools/cross_verification/**"
-      - "uv.lock"
-      - ".github/workflows/integration.yml"
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 0"               # semanal, domingo 4h
@@ -24,11 +10,40 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@dc10324fbeb7fcc6131973b9f3dc58ff63140947
+        with:
+          manifests: |
+            packages/arkhe-attestation/Cargo.toml
+          extra-paths: |
+            packages/quadratic-agi/**
+            packages/q-agi/**
+            packages/arkhe-attestation/**
+            tools/cross_verification/**
+            uv.lock
+            .github/workflows/integration.yml
+
   cross:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust CI (toolchain + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
@@ -41,3 +56,27 @@ jobs:
           use-uv: "true"
           cache-dependency-path: uv.lock
       - run: uv run --frozen pytest tools/cross_verification/tests/ -v
+
+  integration-gate:
+    name: Integration Gate
+    needs:
+      - changes
+      - cross
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RES_CHANGES: ${{ needs.changes.result }}
+      RES_CROSS: ${{ needs.cross.result }}
+    steps:
+      - name: Evaluate integration gate
+        run: |
+          set -euo pipefail
+          if [[ "$RES_CHANGES" != "success" ]]; then
+            echo "::error::Required job 'changes' did not succeed (result=${RES_CHANGES})."
+            exit 1
+          fi
+          if [[ "$RES_CROSS" != "success" && "$RES_CROSS" != "skipped" ]]; then
+            echo "::error::Job 'cross' failed or was cancelled (result=${RES_CROSS})."
+            exit 1
+          fi

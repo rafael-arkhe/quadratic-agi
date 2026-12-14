@@ -6,9 +6,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
+
+import tomllib
 
 REQUIRED_FIELDS = ("name", "reason", "deadline", "issue", "owner")
 
@@ -97,9 +98,7 @@ def load_and_validate_allowlist(
 
         pkg_dir = packages_dir / name
         if not pkg_dir.is_dir():
-            errors.append(
-                f"{prefix} ({name}): package directory '{pkg_dir}' does not exist"
-            )
+            errors.append(f"{prefix} ({name}): package directory '{pkg_dir}' does not exist")
             continue
 
         if not (pkg_dir / "debian" / "control").is_file():
@@ -182,9 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: invalid --today date: {exc}", file=sys.stderr)
         return 2
 
-    entries, errors = load_and_validate_allowlist(
-        args.allowlist, args.packages_dir, today
-    )
+    entries, errors = load_and_validate_allowlist(args.allowlist, args.packages_dir, today)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
