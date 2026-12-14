@@ -297,6 +297,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
                 &intent,
                 permit.lease_token(),
                 Some(&fresh_clearance),
+                0,
             ),
             GateDecision::Reject(ContainmentRejection::MissingEvidence {
                 hash: approval_hash,
@@ -311,11 +312,27 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             &intent,
             permit.lease_token(),
             Some(&fresh_clearance),
+            0,
         ) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit on reconciliation, got {other:?}"),
         };
+        assert_eq!(rec_permit.fencing_epoch(), 1);
         assert_eq!(rec_permit.evidence_refs(), &[approval_hash]);
+
+        // Replaying reconciliation with stale epoch 0 must fail closed.
+        assert_eq!(
+            reconciled_gate.authorize_reconciliation(
+                &intent,
+                permit.lease_token(),
+                Some(&fresh_clearance),
+                0,
+            ),
+            GateDecision::Reject(ContainmentRejection::FencingEpochMismatch {
+                expected: 1,
+                found: 0,
+            })
+        );
 
         assert_eq!(
             reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer)),
@@ -323,6 +340,15 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
                 evidence_refs: vec![approval_hash, wer.record_hash],
                 policy_digest,
             }
+        );
+
+        // Stale permit from initial dispatch (epoch 0) fails verify_execution after reconciliation bumped epoch to 1.
+        assert_eq!(
+            reconciled_gate.verify_execution(&intent, &permit, Some(&wer)),
+            GateDecision::Reject(ContainmentRejection::FencingEpochMismatch {
+                expected: 1,
+                found: 0,
+            })
         );
 
         reopened

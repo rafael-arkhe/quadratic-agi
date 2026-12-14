@@ -121,6 +121,7 @@ impl JournalStore for StaticJournalStore {
         _lease: &LeaseToken,
         _policy_digest: &ContentHash,
         _safety_clearance_hash: &ContentHash,
+        _expected_fencing_epoch: u64,
     ) -> Result<(), ContainmentRejection> {
         Ok(())
     }
@@ -1739,14 +1740,14 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
 
     // Missing clearance fails closed.
     assert_eq!(
-        gate.authorize_reconciliation(&fx.intent, permit.lease_token(), None),
+        gate.authorize_reconciliation(&fx.intent, permit.lease_token(), None, 0),
         GateDecision::Reject(ContainmentRejection::MissingSafetyClearance)
     );
 
     // Wrong lease token fails closed with LeaseMismatch.
     let wrong_lease = LeaseToken::from_persisted("wrong-lease-id").unwrap();
     assert_eq!(
-        gate.authorize_reconciliation(&fx.intent, &wrong_lease, Some(&fresh_clearance)),
+        gate.authorize_reconciliation(&fx.intent, &wrong_lease, Some(&fresh_clearance), 0),
         GateDecision::Reject(ContainmentRejection::LeaseMismatch)
     );
 
@@ -1755,10 +1756,12 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
         &fx.intent,
         permit.lease_token(),
         Some(&fresh_clearance),
+        0,
     ) {
         GateDecision::Permit(p) => p,
         other => panic!("expected recovered Permit, got {other:?}"),
     };
+    assert_eq!(recovered.fencing_epoch(), 1);
     assert_eq!(recovered.evidence_refs(), &[fx.approval_hash]);
     assert!(matches!(
         gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
@@ -1931,6 +1934,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
             &fx.intent,
             permit.lease_token(),
             Some(&fresh_clearance),
+            0,
         ),
         GateDecision::Reject(ContainmentRejection::MissingPinnedModelWeightsHash)
     );
@@ -1974,6 +1978,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
             &fx.intent,
             permit.lease_token(),
             Some(&new_policy_clearance),
+            0,
         ),
         GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
             expected: fx.policy_digest,
@@ -2037,6 +2042,7 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
             &fx.intent,
             permit.lease_token(),
             Some(&fresh_clearance),
+            0,
         ),
         GateDecision::Reject(ContainmentRejection::MissingEvidence {
             hash: fx.approval_hash,
@@ -2091,6 +2097,7 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
             &fx.intent,
             permit.lease_token(),
             Some(&fresh_clearance),
+            0,
         ),
         expected_sig_rejection
     );
@@ -2133,6 +2140,7 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
             &fx.intent,
             permit.lease_token(),
             Some(&fresh_clearance),
+            0,
         ),
         expected_quorum_rejection
     );
@@ -2146,6 +2154,7 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
         &fx.intent,
         permit.lease_token(),
         Some(&fresh_clearance),
+        0,
     ) {
         GateDecision::Permit(p) => p,
         other => panic!("expected recovered Permit, got {other:?}"),

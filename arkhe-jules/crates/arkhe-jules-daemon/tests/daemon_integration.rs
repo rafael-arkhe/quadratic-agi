@@ -404,7 +404,7 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ = spawn_mock_safety_plane_server(
+        let _ = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
             false,
@@ -1065,7 +1065,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("veto-{}.sock", std::process::id()));
-    let _ = spawn_mock_safety_plane_server(
+    let _ = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -1329,6 +1329,16 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
+        Ok(CreatedSession {
+            session_name: "sessions/blocking-session".into(),
+            session_url: Some("https://jules.google.com/session/blocking-session".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
         Ok(mock_executed_session(session_name))
     }
 
@@ -2284,4 +2294,243 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
         parallel_elapsed * 2 < serial_elapsed,
         "expected >2x wall-clock speedup: serial={serial_elapsed:?}, parallel={parallel_elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn concurrent_reconcile_calls_claim_exclusive_sqlite_owner_without_duplicate_polling() {
+    let env = TestEnv::new("sqlite-fencing-concurrent-reconcile");
+    let exec = Arc::new(DelayedPollExecutor::new());
+    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+
+    let service = Arc::new(
+        DaemonService::try_new(
+            &env.manifest,
+            &env.root_signing_key.verifying_key(),
+            env.policy_digest,
+            journal.clone(),
+            env.worker_kms.clone(),
+            exec.clone(),
+            Some(env.default_safety_plane()),
+        )
+        .await
+        .unwrap()
+        .with_diff_verifier(env.diff_verifier.clone())
+        .with_review_policy(policy),
+    );
+
+    let seeded = seed_manual_reconciliation_rows(&env, &service, 1).await;
+    let (op_id, session_name) = &seeded[0];
+    exec.set_delay(session_name, Duration::from_millis(150));
+    exec.reset_concurrency_metrics();
+
+    // Two concurrent handle_reconcile calls contend on the same SQLite row:
+    // exactly one claims ownership and polls, while the other sees ACTIVE_IN_DAEMON.
+    let (resp_a, resp_b) = tokio::join!(service.handle_reconcile(), service.handle_reconcile());
+
+    let mut completed_count = 0usize;
+    let mut active_in_daemon_count = 0usize;
+    for resp in [resp_a, resp_b] {
+        match resp {
+            DaemonResponse::Reconciled { outcomes } => {
+                for outcome in outcomes {
+                    match outcome {
+                        ReconcileOutcome::Completed { .. }
+                        | ReconcileOutcome::AwaitingReview { .. } => completed_count += 1,
+                        ReconcileOutcome::StillRunning { state, .. }
+                            if state == "ACTIVE_IN_DAEMON" =>
+                        {
+                            active_in_daemon_count += 1;
+                        }
+                        other => panic!("unexpected reconcile outcome: {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected Reconciled, got {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        completed_count, 1,
+        "exactly one caller must reconcile the row"
+    );
+    assert_eq!(
+        active_in_daemon_count, 1,
+        "second concurrent caller must be fenced out by SQLite owner claim"
+    );
+    assert_eq!(
+        exec.max_in_flight(),
+        1,
+        "remote session must never be polled concurrently by two reconcilers"
+    );
+    let entry = journal.get_entry(op_id).unwrap().unwrap();
+    assert_eq!(entry.fencing_epoch, 2);
+    assert!(entry.reconcile_owner_id.is_none());
+}
+
+#[tokio::test]
+async fn policy_rotation_rejects_reconcile_and_promote_under_new_policy_digest() {
+    let env = TestEnv::new("policy-rotation-reject");
+    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+
+    // 1. Run a session under policy v1 that lands in AwaitingReview.
+    let service_v1 = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal.clone(),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default());
+
+    let approval = env.sign_approval(
+        "owner/repo",
+        "main",
+        "needs review",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let run_resp = service_v1
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "needs review".into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    let awaiting_result = match run_resp {
+        DaemonResponse::Ok(res) => *res,
+        other => panic!("expected Ok awaiting_review, got {other:?}"),
+    };
+    let awaiting_op_id = awaiting_result.operation_id.unwrap();
+    assert_eq!(
+        journal.get_status(&awaiting_op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 2. Also seed a ManualReconciliationRequired row under policy v1 using DelayedPollExecutor.
+    let delayed_exec = Arc::new(DelayedPollExecutor::new());
+    let service_v1_seed = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal.clone(),
+        env.worker_kms.clone(),
+        delayed_exec.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+    let seeded = seed_manual_reconciliation_rows(&env, &service_v1_seed, 1).await;
+    let (reconcile_op_id, _) = &seeded[0];
+
+    // 3. Restart daemon with rotated policy v2.
+    let rotated_policy = ContentHash::hash(b"v2-rotated-policy");
+    let service_v2 = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        rotated_policy,
+        journal.clone(),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default());
+
+    // Reconcile under rotated policy must fail closed without committing.
+    match service_v2.handle_reconcile().await {
+        DaemonResponse::Reconciled { outcomes } => {
+            assert_eq!(outcomes.len(), 1);
+            assert!(
+                matches!(
+                    &outcomes[0],
+                    ReconcileOutcome::RequiresOperatorResolution { reason, .. }
+                        if reason.contains("policy_digest")
+                ),
+                "expected policy_digest rejection, got {:?}",
+                outcomes[0]
+            );
+        }
+        other => panic!("expected Reconciled, got {other:?}"),
+    }
+    assert_eq!(
+        journal.get_status(reconcile_op_id).unwrap(),
+        Some(Status::ManualReconciliationRequired)
+    );
+
+    // Promote under rotated policy must fail closed with policy_mismatch.
+    let promo_approval = env.sign_promotion(
+        &awaiting_op_id,
+        &awaiting_result.wer.record_hash,
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    match service_v2
+        .handle_promote(PromoteRequest {
+            operation_id: awaiting_op_id.to_hex(),
+            approval: promo_approval,
+        })
+        .await
+    {
+        DaemonResponse::Error { code, .. } => assert_eq!(code, "policy_mismatch"),
+        other => panic!("expected policy_mismatch error, got {other:?}"),
+    }
+    assert_eq!(
+        journal.get_status(&awaiting_op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+}
+
+#[tokio::test]
+async fn stranded_admitted_row_expires_via_handle_reconcile() {
+    let env = TestEnv::new("stranded-admitted-expiry");
+    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+
+    let op = ContentHash::hash(b"op-stranded-admitted");
+    let params = ContentHash::hash(b"params-stranded-admitted");
+    let expired_at = Timestamp::now().0 - 30;
+    journal
+        .admit_operation_with_payload(
+            op,
+            params,
+            b"{\"repo\":\"o/r\"}".to_vec(),
+            expired_at,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Admitted));
+
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal.clone(),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+
+    // DaemonService::try_new already invokes expire_stale_leases_now(), transitioning the
+    // expired Admitted row to Failed and appending an audit record.
+    assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Failed));
+    let events = journal.list_events(&op).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.from_status == Some(Status::Admitted) && e.to_status == Status::Failed));
+    assert_eq!(service.startup_quarantined_count(), 0);
 }

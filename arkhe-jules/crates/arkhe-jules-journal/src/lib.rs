@@ -19,6 +19,8 @@ static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
+pub const DEFAULT_ADMITTED_TTL_SECS: i64 = 300;
+pub const DEFAULT_RECONCILE_LEASE_TTL_SECS: i64 = 120;
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Typed capability token proving exclusive ownership of an active journal dispatch lease.
@@ -78,6 +80,14 @@ pub enum JournalError {
     LeaseMismatch { operation_id: ContentHash },
     #[error("lease expired for operation {operation_id}")]
     LeaseExpired { operation_id: ContentHash },
+    #[error(
+        "fencing epoch mismatch for operation {operation_id}: expected {expected}, found {found}"
+    )]
+    FencingEpochMismatch {
+        operation_id: ContentHash,
+        expected: u64,
+        found: u64,
+    },
     #[error("request_payload is immutable after admission for operation {operation_id}")]
     RequestPayloadImmutable { operation_id: ContentHash },
     #[error(
@@ -204,6 +214,14 @@ pub struct JournalEntry {
     pub failure_reason: Option<String>,
     #[serde(default)]
     pub request_payload: Option<Vec<u8>>,
+    #[serde(default)]
+    pub admitted_expires_at: Option<i64>,
+    #[serde(default)]
+    pub reconcile_owner_id: Option<String>,
+    #[serde(default)]
+    pub reconcile_lease_expires_at: Option<i64>,
+    #[serde(default)]
+    pub fencing_epoch: u64,
 }
 
 impl JournalEntry {
@@ -249,6 +267,14 @@ struct Entry {
     failure_reason: Option<String>,
     #[serde(default)]
     request_payload: Option<Vec<u8>>,
+    #[serde(default)]
+    admitted_expires_at: Option<i64>,
+    #[serde(default)]
+    reconcile_owner_id: Option<String>,
+    #[serde(default)]
+    reconcile_lease_expires_at: Option<i64>,
+    #[serde(default)]
+    fencing_epoch: u64,
 }
 
 fn admit_in_map(
@@ -258,6 +284,7 @@ fn admit_in_map(
 ) -> (AdmissionResult, bool) {
     match map.get_mut(&operation_id) {
         None => {
+            let now = Utc::now().timestamp();
             map.insert(
                 operation_id,
                 Entry {
@@ -273,6 +300,10 @@ fn admit_in_map(
                     session_url: None,
                     failure_reason: None,
                     request_payload: None,
+                    admitted_expires_at: Some(now.saturating_add(DEFAULT_ADMITTED_TTL_SECS)),
+                    reconcile_owner_id: None,
+                    reconcile_lease_expires_at: None,
+                    fencing_epoch: 0,
                 },
             );
             (AdmissionResult::New, true)
@@ -392,6 +423,7 @@ fn acquire_lease_in_map(
     entry.status = Status::Leased;
     entry.lease_id = Some(lease.as_str().to_owned());
     entry.lease_expires_at = Some(lease_expires_at);
+    entry.admitted_expires_at = None;
     entry.policy_digest = Some(policy_digest);
     entry.safety_clearance_hash = Some(safety_clearance_hash);
     Ok(())
@@ -404,7 +436,8 @@ fn resume_for_reconciliation_in_map(
     lease: &LeaseToken,
     policy_digest: ContentHash,
     safety_clearance_hash: ContentHash,
-) -> Result<(), JournalError> {
+    expected_fencing_epoch: u64,
+) -> Result<u64, JournalError> {
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
@@ -417,26 +450,44 @@ fn resume_for_reconciliation_in_map(
     if entry.lease_id.as_deref() != Some(lease.as_str()) {
         return Err(JournalError::LeaseMismatch { operation_id });
     }
-    if let Some(persisted_policy) = entry.policy_digest {
-        if persisted_policy != policy_digest {
+    match entry.policy_digest {
+        Some(persisted_policy) if persisted_policy == policy_digest => {}
+        Some(persisted_policy) => {
             return Err(JournalError::PolicyDigestMismatch {
                 operation_id,
                 expected: persisted_policy,
                 found: policy_digest,
             });
         }
+        None => {
+            return Err(JournalError::PolicyDigestMismatch {
+                operation_id,
+                expected: ContentHash::ZERO,
+                found: policy_digest,
+            });
+        }
     }
+    if entry.fencing_epoch != expected_fencing_epoch {
+        return Err(JournalError::FencingEpochMismatch {
+            operation_id,
+            expected: entry.fencing_epoch,
+            found: expected_fencing_epoch,
+        });
+    }
+    let next_epoch = entry.fencing_epoch.saturating_add(1);
     match entry.status {
         Status::InFlight => {
             entry.policy_digest = Some(policy_digest);
             entry.safety_clearance_hash = Some(safety_clearance_hash);
-            Ok(())
+            entry.fencing_epoch = next_epoch;
+            Ok(next_epoch)
         }
         Status::ManualReconciliationRequired => {
             entry.status = Status::InFlight;
             entry.policy_digest = Some(policy_digest);
             entry.safety_clearance_hash = Some(safety_clearance_hash);
-            Ok(())
+            entry.fencing_epoch = next_epoch;
+            Ok(next_epoch)
         }
         other => Err(JournalError::InvalidTransition {
             operation_id,
@@ -540,15 +591,39 @@ fn expire_stale_leases_in_map(
 ) -> Vec<ContentHash> {
     let mut expired = Vec::new();
     for (&op_id, entry) in map.iter_mut() {
-        if !entry.conflicted
-            && entry.status == Status::Leased
+        if entry.conflicted {
+            continue;
+        }
+        if entry.status == Status::Leased
             && entry
                 .lease_expires_at
                 .is_some_and(|exp| exp <= now_unix_secs)
         {
             entry.status = Status::Failed;
+            entry.reconcile_owner_id = None;
+            entry.reconcile_lease_expires_at = None;
             entry.failure_reason = Some("pre-session lease expired before session creation".into());
             expired.push(op_id);
+        } else if entry.status == Status::Admitted
+            && entry
+                .admitted_expires_at
+                .is_some_and(|exp| exp <= now_unix_secs)
+        {
+            entry.status = Status::Failed;
+            entry.admitted_expires_at = None;
+            entry.reconcile_owner_id = None;
+            entry.reconcile_lease_expires_at = None;
+            entry.failure_reason =
+                Some("admitted operation expired before lease acquisition".into());
+            expired.push(op_id);
+        } else if entry.reconcile_owner_id.is_some()
+            && entry
+                .reconcile_lease_expires_at
+                .is_some_and(|exp| exp <= now_unix_secs)
+        {
+            entry.reconcile_owner_id = None;
+            entry.reconcile_lease_expires_at = None;
+            entry.fencing_epoch = entry.fencing_epoch.saturating_add(1);
         }
     }
     expired.sort_by_key(|id| id.to_hex());
@@ -572,6 +647,10 @@ fn get_entry_in_map(
         session_url: e.session_url.clone(),
         failure_reason: e.failure_reason.clone(),
         request_payload: e.request_payload.clone(),
+        admitted_expires_at: e.admitted_expires_at,
+        reconcile_owner_id: e.reconcile_owner_id.clone(),
+        reconcile_lease_expires_at: e.reconcile_lease_expires_at,
+        fencing_epoch: e.fencing_epoch,
     })
 }
 
@@ -779,7 +858,8 @@ impl InMemoryJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
-    ) -> Result<(), JournalError> {
+        expected_fencing_epoch: u64,
+    ) -> Result<u64, JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         resume_for_reconciliation_in_map(
             &mut g,
@@ -788,6 +868,7 @@ impl InMemoryJournal {
             lease,
             policy_digest,
             safety_clearance_hash,
+            expected_fencing_epoch,
         )
     }
 
@@ -1200,6 +1281,10 @@ impl FileJournal {
                     session_url: e.session_url.clone(),
                     failure_reason: e.failure_reason.clone(),
                     request_payload: e.request_payload.clone(),
+                    admitted_expires_at: e.admitted_expires_at,
+                    reconcile_owner_id: e.reconcile_owner_id.clone(),
+                    reconcile_lease_expires_at: e.reconcile_lease_expires_at,
+                    fencing_epoch: e.fencing_epoch,
                 })
                 .collect();
             entries.sort_by_key(|e| e.operation_id.to_hex());
@@ -1237,17 +1322,19 @@ impl FileJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
-    ) -> Result<(), JournalError> {
+        expected_fencing_epoch: u64,
+    ) -> Result<u64, JournalError> {
         self.with_locked_write(|map| {
-            resume_for_reconciliation_in_map(
+            let next_epoch = resume_for_reconciliation_in_map(
                 map,
                 operation_id,
                 parameters_digest,
                 lease,
                 policy_digest,
                 safety_clearance_hash,
+                expected_fencing_epoch,
             )?;
-            Ok(((), true))
+            Ok((next_epoch, true))
         })
     }
 
