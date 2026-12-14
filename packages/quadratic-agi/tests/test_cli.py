@@ -103,6 +103,10 @@ def test_cli_gate_approves_and_denies(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+    monkeypatch.setenv(
+        "ARKHE_TRUSTED_RSI_PUBKEYS",
+        "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    )
 
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")
@@ -163,6 +167,10 @@ def test_cli_parser_and_subcommand_dispatch_smoke(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+    monkeypatch.setenv(
+        "ARKHE_TRUSTED_RSI_PUBKEYS",
+        "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    )
     ok_dir = _write_dual_op_worker(tmp_path / "worker_smoke", l4_allowed=True, verify_ok=True)
     monkeypatch.setenv("ARKHE_RUNTIME_DIR", ok_dir)
 
