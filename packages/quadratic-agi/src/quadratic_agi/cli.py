@@ -7,12 +7,13 @@ Uso:
     quadratic-agi audit --k 4 --json results.json
     quadratic-agi gate --bundle evidence.json --checkpoint-digest <hex>
     quadratic-agi gl
+    quadratic-agi gate --bundle evidence.json --checkpoint-digest <hex> [--policy strict|lab]
 """
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from .core.quadratic_audit_v7 import HAS_BOOLCRYPT, audit, gillot_langevin_reference
 from .governance import (
@@ -63,7 +64,8 @@ def main(argv=None):
         help="Suprimir progresso",
     )
     p_audit.add_argument(
-        "--allow-indeterminate", action="store_true",
+        "--allow-indeterminate",
+        action="store_true",
         help="Permitir auditoria com equivalência AGL indeterminada para k >= 5 sem boolcrypt",
     )
 
@@ -72,23 +74,33 @@ def main(argv=None):
         help="Verifica pacote de evidências RSI via ponte de governança cognitiva",
     )
     p_gate.add_argument(
-        "--bundle", type=str, required=True,
+        "--bundle",
+        type=str,
+        required=True,
         help="Caminho para o arquivo JSON do pacote de evidências RSI",
     )
     p_gate.add_argument(
-        "--checkpoint-digest", type=str, required=True,
+        "--checkpoint-digest",
+        type=str,
+        required=True,
         help="Resumo hexadecimal do checkpoint a validar",
     )
     p_gate.add_argument(
-        "--runtime-id", type=str, default="quadratic-agi",
+        "--runtime-id",
+        type=str,
+        default="quadratic-agi",
         help="Identificador do runtime para a ponte cognitiva (default: quadratic-agi)",
     )
     p_gate.add_argument(
-        "--external-goal", type=str, default=None,
+        "--external-goal",
+        type=str,
+        default=None,
         help="Objetivo externo opcional enviado à ponte cognitiva",
     )
     p_gate.add_argument(
-        "--json", action="store_true", dest="json_output",
+        "--json",
+        action="store_true",
+        dest="json_output",
         help="Imprimir veredito estruturado em JSON",
     )
 

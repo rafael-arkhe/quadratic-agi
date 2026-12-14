@@ -9,10 +9,22 @@ repos:
 
   - repo: local
     hooks:
+      - id: cargo-manifests
+        name: Verificador de caminhos em manifestos Cargo.toml
+        entry: python3 scripts/check_cargo_manifests.py
+        language: system
+        files: '(^|/)Cargo\.toml$'
+        pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
         language: system
+        pass_filenames: false
+      - id: uv-lock-check
+        name: Verificar consistência de uv.lock
+        entry: uv lock --check
+        language: system
+        files: '(^|/)pyproject\.toml$|^uv\.lock$'
         pass_filenames: false
       - id: rustfmt-arkhe
         name: rustfmt (arkhe)

@@ -88,7 +88,10 @@ def _verify_bip340(msg32: bytes, pubkey_hex: str, sig_hex: str) -> bool:
     return True
 
 
-def test_build_rsi_evidence_bundle_strict_rejects_missing_or_invalid_key() -> None:
+def test_build_rsi_evidence_bundle_strict_rejects_missing_or_invalid_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ARKHE_BIP340_SIGNING_KEY_HEX", raising=False)
     with pytest.raises(KeyProviderError):
         build_rsi_evidence_bundle(SAMPLE_TRAJECTORIES, seed=42, mode="rlvr")
 
@@ -186,7 +189,10 @@ def test_build_rsi_evidence_bundle_with_static_and_env_key_providers(
     )
 
 
-def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mode() -> None:
+def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ARKHE_BIP340_SIGNING_KEY_HEX", raising=False)
     lab_policy = VerificationPolicy.lab()
     bundle_1 = build_rsi_evidence_bundle(
         SAMPLE_TRAJECTORIES,
@@ -223,8 +229,11 @@ def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mo
     )
 
 
-def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab() -> None:
-    empty_provider = StaticKeyProvider()
+def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ARKHE_BIP340_SIGNING_KEY_HEX", raising=False)
+    empty_provider = EnvKeyProvider()
 
     # Sob política estrita, KeyProvider sem chave BIP-340 deve falhar fechado
     with pytest.raises(KeyProviderError):
