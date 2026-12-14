@@ -1,5 +1,4 @@
 import pytest
-
 from arkhe_attestation import GateDecision, generate_mldsa65_keypair
 from quadratic_agi.env.environment import QuadraticEnv
 from quadratic_agi.env.tasks import TaskGenerator
@@ -74,15 +73,10 @@ def test_quadratic_env_terminates_at_max_steps(shared_task_generator):
 def test_task_generator_curriculum_and_k5_gating(monkeypatch, shared_task_generator):
     from quadratic_agi.env import tasks as tasks_mod
 
-    ks = [
-        shared_task_generator.curriculum_k(i, 9, k_schedule=(2, 3, 4))
-        for i in range(9)
-    ]
+    ks = [shared_task_generator.curriculum_k(i, 9, k_schedule=(2, 3, 4)) for i in range(9)]
     assert ks == [2, 2, 2, 3, 3, 3, 4, 4, 4]
 
-    task = shared_task_generator.sample_curriculum(
-        step=0, total_steps=6, k_schedule=(2, 3)
-    )
+    task = shared_task_generator.sample_curriculum(step=0, total_steps=6, k_schedule=(2, 3))
     assert task.payload["k"] == 2
     assert task.metadata["curriculum_k"] == 2
 
@@ -181,9 +175,7 @@ def test_interactive_self_play_proposer_solver(shared_task_generator):
     assert solver.update_steps == 10
     assert metrics["mean_steps"] > 1.0
     assert len(metrics["trajectories"]) == 120
-    assert all(
-        stat["count"] >= 1.0 for stat in metrics["proposer_stats"].values()
-    )
+    assert all(stat["count"] >= 1.0 for stat in metrics["proposer_stats"].values())
 
 
 def test_training_emits_verified_mldsa65_attestation(shared_task_generator):
@@ -205,9 +197,7 @@ def test_training_emits_verified_mldsa65_attestation(shared_task_generator):
     assert "attestation" in trajectories[-1]
     assert trajectories[-1]["attestation_decision"] == GateDecision(True, "ok")
 
-    eval_summary = evaluate_policy(
-        policy, env, episodes=30, k_values=(2, 3), seed=123, greedy=True
-    )
+    eval_summary = evaluate_policy(policy, env, episodes=30, k_values=(2, 3), seed=123, greedy=True)
     signed, decision = attest_evaluation_summary(
         eval_summary,
         secret_key=sk,

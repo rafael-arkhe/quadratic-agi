@@ -1,11 +1,12 @@
 """Políticas tabulares e aleatórias para o ambiente `QuadraticEnv`."""
 
-from abc import ABC, abstractmethod
 import hashlib
 import json
 import math
 import random
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from typing import Any
 
 try:
     import torch  # noqa: F401
@@ -16,21 +17,21 @@ except ImportError:  # pragma: no cover - exercitado sem extra [train]
     HAS_TORCH = False
 
 
-TASK_KINDS: Tuple[str, ...] = ("classify_graph", "compute_arf", "agl_equiv")
-INTERMEDIATE_TOOLS: Tuple[str, ...] = (
+TASK_KINDS: tuple[str, ...] = ("classify_graph", "compute_arf", "agl_equiv")
+INTERMEDIATE_TOOLS: tuple[str, ...] = (
     "inspect_polynomial",
     "compute_edges",
     "compute_binary_form",
     "eval_h_to_g",
 )
 
-PRIMARY_TOOL_BY_KIND: Dict[str, str] = {
+PRIMARY_TOOL_BY_KIND: dict[str, str] = {
     "classify_graph": "graph_stats",
     "compute_arf": "arf_features",
     "agl_equiv": "agl_features",
 }
 
-CLASSIFY_CANDIDATES: Tuple[Tuple[str, List[int]], ...] = (
+CLASSIFY_CANDIDATES: tuple[tuple[str, list[int]], ...] = (
     ("empty", []),
     ("edge", []),
     ("edges_2", []),
@@ -43,7 +44,7 @@ CLASSIFY_CANDIDATES: Tuple[Tuple[str, List[int]], ...] = (
     ("multi_cycle_2", [3, 3]),
 )
 
-ARF_CANDIDATES: Tuple[Tuple[int, Optional[int]], ...] = (
+ARF_CANDIDATES: tuple[tuple[int, int | None], ...] = (
     (0, None),
     (1, None),
     (2, 0),
@@ -55,7 +56,7 @@ ARF_CANDIDATES: Tuple[Tuple[int, Optional[int]], ...] = (
     (4, None),
 )
 
-AGL_CANDIDATES: Tuple[bool, ...] = (True, False)
+AGL_CANDIDATES: tuple[bool, ...] = (True, False)
 
 
 def candidate_answers_for_kind(kind: str) -> Sequence[Any]:
@@ -69,8 +70,8 @@ def candidate_answers_for_kind(kind: str) -> Sequence[Any]:
     return (None,)
 
 
-def _build_action_catalog() -> List[Dict[str, Any]]:
-    catalog: List[Dict[str, Any]] = []
+def _build_action_catalog() -> list[dict[str, Any]]:
+    catalog: list[dict[str, Any]] = []
     for tool in INTERMEDIATE_TOOLS:
         catalog.append({"kind": "tool", "tool": tool})
     catalog.append({"kind": "submit_tool_graph", "task_kind": "classify_graph"})
@@ -84,16 +85,16 @@ def _build_action_catalog() -> List[Dict[str, Any]]:
     return catalog
 
 
-ACTION_CATALOG: List[Dict[str, Any]] = _build_action_catalog()
+ACTION_CATALOG: list[dict[str, Any]] = _build_action_catalog()
 NUM_ACTIONS: int = len(ACTION_CATALOG)
 DEFAULT_MAX_K: int = 8
 FEATURE_DIM: int = 3 + 3 + 1 + DEFAULT_MAX_K + 8 + 4 + len(INTERMEDIATE_TOOLS) + 4
 
 
 def encode_observation(
-    observation: Dict[str, Any],
+    observation: dict[str, Any],
     max_k: int = DEFAULT_MAX_K,
-) -> List[float]:
+) -> list[float]:
     """Codifica observação estruturada (polinômio quadrático + histórico) em vetor fixo."""
     kind = str(observation.get("kind", ""))
     kind_vec = [1.0 if kind == tk else 0.0 for tk in TASK_KINDS]
@@ -185,10 +186,12 @@ def encode_observation(
             hist_xor_or_coset = 0.5 if out["same_span_size"] else -0.5
 
     hist_summary = [hist_edge_count, hist_rank, hist_arf, hist_xor_or_coset]
-    return kind_vec + meta_vec + [a0_val] + a_vec + poly_stats + agl_stats + tool_flags + hist_summary
+    return (
+        kind_vec + meta_vec + [a0_val] + a_vec + poly_stats + agl_stats + tool_flags + hist_summary
+    )
 
 
-def _serialize_rng_state(state: tuple) -> Dict[str, Any]:
+def _serialize_rng_state(state: tuple) -> dict[str, Any]:
     version, internal_state, gauss_next = state
     return {
         "version": int(version),
@@ -197,7 +200,7 @@ def _serialize_rng_state(state: tuple) -> Dict[str, Any]:
     }
 
 
-def _deserialize_rng_state(data: Dict[str, Any]) -> tuple:
+def _deserialize_rng_state(data: dict[str, Any]) -> tuple:
     return (
         int(data["version"]),
         tuple(int(x) for x in data["internal_state"]),
@@ -205,7 +208,7 @@ def _deserialize_rng_state(data: Dict[str, Any]) -> tuple:
     )
 
 
-def _softmax(logits: Sequence[float]) -> List[float]:
+def _softmax(logits: Sequence[float]) -> list[float]:
     if not logits:
         return []
     m = max(logits)
@@ -237,14 +240,13 @@ class Policy(ABC):
         return self.snapshot_state()
 
     @abstractmethod
-    def act(self, observation: Dict[str, Any]) -> Any:
-        ...
+    def act(self, observation: dict[str, Any]) -> Any: ...
 
     def update(self, trajectories: list) -> Any:
         self.update_count = getattr(self, "update_count", 0) + 1
         return {"update_count": float(self.update_count)}
 
-    def snapshot_state(self) -> Dict[str, Any]:
+    def snapshot_state(self) -> dict[str, Any]:
         """Retorna um snapshot determinístico serializável em JSON do estado da política."""
         return {
             "update_count": int(getattr(self, "update_count", 0)),
@@ -266,23 +268,19 @@ class RandomPolicy(Policy):
         self.inspect_prob = float(inspect_prob)
         self.updates = 0
 
-    def act(self, observation: Dict[str, Any]) -> Any:
+    def act(self, observation: dict[str, Any]) -> Any:
         kind = str(observation.get("kind", ""))
         tool_feedback = observation.get("tool_feedback") or {}
         remaining_budget = int(observation.get("remaining_budget", 1))
         primary_tool = PRIMARY_TOOL_BY_KIND.get(kind, "summary")
 
-        if (
-            not tool_feedback
-            and remaining_budget > 1
-            and self.rng.random() < self.inspect_prob
-        ):
+        if not tool_feedback and remaining_budget > 1 and self.rng.random() < self.inspect_prob:
             return {"type": "inspect", "tool": primary_tool}
 
         candidates = candidate_answers_for_kind(kind)
         return {"type": "submit", "answer": self.rng.choice(candidates)}
 
-    def update(self, trajectories: List[Dict[str, Any]]) -> Dict[str, float]:
+    def update(self, trajectories: list[dict[str, Any]]) -> dict[str, float]:
         super().update(trajectories)
         self.updates += 1
         rewards = [float(t.get("reward", 0.0)) for t in trajectories]
@@ -292,7 +290,7 @@ class RandomPolicy(Policy):
             "mean_reward": mean_reward,
         }
 
-    def snapshot_state(self) -> Dict[str, Any]:
+    def snapshot_state(self) -> dict[str, Any]:
         state = super().snapshot_state()
         state["updates"] = self.updates
         state["rng_state"] = _serialize_rng_state(self.rng.getstate())
@@ -325,11 +323,11 @@ class TabularReinforcePolicy(Policy):
         self.inspect_init_logit = float(inspect_init_logit)
         self.rng = random.Random(seed)
         self.greedy = bool(greedy)
-        self.logits: Dict[Tuple[Any, ...], List[float]] = {}
-        self.baselines: Dict[str, float] = {}
+        self.logits: dict[tuple[Any, ...], list[float]] = {}
+        self.baselines: dict[str, float] = {}
         self.update_steps = 0
 
-    def _extract_feedback(self, observation: Dict[str, Any]) -> Dict[str, Any]:
+    def _extract_feedback(self, observation: dict[str, Any]) -> dict[str, Any]:
         tool_feedback = observation.get("tool_feedback") or {}
         kind = str(observation.get("kind", ""))
         primary_tool = PRIMARY_TOOL_BY_KIND.get(kind, "summary")
@@ -342,7 +340,7 @@ class TabularReinforcePolicy(Policy):
                 return val
         return {}
 
-    def _state_key(self, observation: Dict[str, Any]) -> Tuple[Any, ...]:
+    def _state_key(self, observation: dict[str, Any]) -> tuple[Any, ...]:
         kind = str(observation.get("kind", ""))
         k = int(observation.get("k", 4))
         remaining_budget = int(observation.get("remaining_budget", 1))
@@ -352,7 +350,12 @@ class TabularReinforcePolicy(Policy):
             return (kind, "initial", k, remaining_budget > 1)
 
         if kind == "classify_graph":
-            return (kind, "feedback", str(fb.get("graph_class", "empty")), tuple(fb.get("cycles", [])))
+            return (
+                kind,
+                "feedback",
+                str(fb.get("graph_class", "empty")),
+                tuple(fb.get("cycles", [])),
+            )
         if kind == "compute_arf":
             return (kind, "feedback", fb.get("rank", 0), fb.get("arf", None))
         if kind == "agl_equiv":
@@ -365,11 +368,11 @@ class TabularReinforcePolicy(Policy):
             )
         return (kind, "feedback", k)
 
-    def _available_actions(self, observation: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _available_actions(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
         kind = str(observation.get("kind", ""))
         remaining_budget = int(observation.get("remaining_budget", 1))
         fb = self._extract_feedback(observation)
-        actions: List[Dict[str, Any]] = []
+        actions: list[dict[str, Any]] = []
 
         if not fb and remaining_budget > 1:
             primary_tool = PRIMARY_TOOL_BY_KIND.get(kind, "summary")
@@ -392,7 +395,7 @@ class TabularReinforcePolicy(Policy):
                 )
 
         seen = set()
-        deduped: List[Dict[str, Any]] = []
+        deduped: list[dict[str, Any]] = []
         for a in actions:
             key = json.dumps(a, sort_keys=True, default=str)
             if key not in seen:
@@ -409,9 +412,9 @@ class TabularReinforcePolicy(Policy):
 
     def _get_or_init_logits(
         self,
-        state_key: Tuple[Any, ...],
-        actions: Sequence[Dict[str, Any]],
-    ) -> List[float]:
+        state_key: tuple[Any, ...],
+        actions: Sequence[dict[str, Any]],
+    ) -> list[float]:
         vec = self.logits.get(state_key)
         if vec is None or len(vec) != len(actions):
             vec = [0.0] * len(actions)
@@ -420,7 +423,7 @@ class TabularReinforcePolicy(Policy):
             self.logits[state_key] = vec
         return vec
 
-    def act(self, observation: Dict[str, Any], *, greedy: Optional[bool] = None) -> Dict[str, Any]:
+    def act(self, observation: dict[str, Any], *, greedy: bool | None = None) -> dict[str, Any]:
         state_key = self._state_key(observation)
         actions = self._available_actions(observation)
         logits = self._get_or_init_logits(state_key, actions)
@@ -439,7 +442,7 @@ class TabularReinforcePolicy(Policy):
                 return actions[idx]
         return actions[-1]
 
-    def update(self, trajectories: List[Dict[str, Any]]) -> Dict[str, float]:
+    def update(self, trajectories: list[dict[str, Any]]) -> dict[str, float]:
         super().update(trajectories)
         self.update_steps += 1
         if not trajectories:
@@ -451,7 +454,9 @@ class TabularReinforcePolicy(Policy):
             reward = float(traj.get("reward", 0.0))
             baseline = self.baselines.get(kind, 0.5)
             advantage = reward - baseline
-            self.baselines[kind] = self.baseline_decay * baseline + (1.0 - self.baseline_decay) * reward
+            self.baselines[kind] = (
+                self.baseline_decay * baseline + (1.0 - self.baseline_decay) * reward
+            )
 
             transitions = traj.get("transitions")
             if not transitions:
@@ -497,16 +502,14 @@ class TabularReinforcePolicy(Policy):
                 repr(k): [round(v, 8) for v in vals]
                 for k, vals in sorted(self.logits.items(), key=lambda kv: repr(kv[0]))
             },
-            "baselines": {
-                k: round(v, 8) for k, v in sorted(self.baselines.items())
-            },
+            "baselines": {k: round(v, 8) for k, v in sorted(self.baselines.items())},
             "update_steps": self.update_steps,
         }
         return hashlib.sha256(
             json.dumps(serialized, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
 
-    def snapshot_state(self) -> Dict[str, Any]:
+    def snapshot_state(self) -> dict[str, Any]:
         state = super().snapshot_state()
         state["update_steps"] = self.update_steps
         state["baselines"] = dict(self.baselines)
