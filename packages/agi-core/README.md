@@ -1,14 +1,14 @@
-# `agi-core` — Cliente e Copiloto AGI-N1 (Estágios 1 a 3 e Marco M6)
+# `agi-core` (Escopo Restrito ao Copiloto AGI-N1)
 
-Os módulos HTN robóticos originais permanecem consolidados no runtime cognitivo canônico em `rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/arkhe_runtime/`.
+Os módulos cognitivos legados deste pacote foram consolidados e migrados para o runtime cognitivo canônico em **`rafael-arkhe/arkhe-chain`** e **não devem ser restaurados aqui**:
 
-Este pacote (`packages/agi-core/agi_core/`) implementa exclusivamente a camada do copiloto **AGI-N1** (Estágios 1 a 3), conformidade **M6** (LGPD + Decreto nº 13.135/2026) e verificação independente, consumindo **apenas ABIs publicados** de `rafael-arkhe/arkhe-chain/contracts/agi-n1/` (sem duplicação de contratos Solidity):
+## Módulos
 
-- `agi_core.abi_client`: carregamento e validação de integridade SHA-256 dos ABIs publicados do `arkhe-chain`.
-- `agi_core.episodic`: leitor episódico N1 compatível com `arkhe_runtime.wormgraph_client` (finalização on-chain obrigatória e falha fechada `REJECTED_INDETERMINATE`).
-- `agi_core.safety`: guarda de PII bruto e validação obrigatória de `consent_scope` (ausente, expirado, revogado ou incompatível) em modo fail-closed (`SAFETY_VETO` / `REJECTED_INDETERMINATE`).
-- `agi_core.model_registry`: cliente compatível com `ModelVersionRegistry` suportando `register_model`, `pin`, `promote` e `resolve` com integridade de replay histórico.
-- `agi_core.compliance`: verificação 100% da matriz M6 (LGPD + Decreto 13.135/2026) e exportação de trilha de auditoria independente vinculada aos recibos do Estágio 0.
-- `agi_core.telemetry`: telemetria verificável de taxa de escalonamento (15%–30%) e redução de AHT (>= 30%).
-- `agi_core.copilot`: orquestração adaptativa N1 com 4 modos operacionais (sem autoridade sobre o efeito final da ação) e simulador do Estágio 2.
-- `agi_core.verifier`: verificador externo independente que re-deriva decisões dos Estágios 0 a 3 garantindo `assert "agi_core.copilot" not in sys.modules`.
+## Escopo Restaurado (`agi_core.copilot`)
+
+Este pacote foi reintegrado ao workspace `uv` de `quadratic-agi` **exclusivamente** para o submódulo `agi_core.copilot` do Estágio 0 da AGI-N1 (marcos M2, M3 e M5), mantendo separação estrita entre proposta e verificação:
+
+- `agi_core.copilot.schemas`: esquemas tipados para proposta N1 (`N1Proposal`), decisão de segurança (`SafetyDecision`), recibo on-chain (`OnChainReceipt`) e decisão humana (`HumanDecision`), com salvaguardas LGPD e Decreto 13.135/2026.
+- `agi_core.copilot.mock_backend`: gerador determinístico de propostas N1 para cenários aprovados, rejeitados e indeterminados.
+- `agi_core.copilot.propose`: cliente JSON-RPC para `ActionGate` em Anvil consumindo exclusivamente o ABI JSON determinístico (`abi/ActionGate.json`), sem cópias locais de contratos Solidity (`.sol`), com bloqueio fail-closed antes da entrega ao atendente.
+- Verificação independente: realizada externamente por `scripts/verify_proposal_receipt.py` sem importar `agi_core.copilot`.

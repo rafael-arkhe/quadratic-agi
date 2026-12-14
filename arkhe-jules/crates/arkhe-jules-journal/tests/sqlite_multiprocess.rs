@@ -319,6 +319,9 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         journal.set_request_payload(op_lease, b"late-payload".to_vec()),
         Err(JournalError::RequestPayloadImmutable { .. })
     ));
+    journal
+        .record_session(op_lease, &lease_ok, "sessions/s1", None)
+        .unwrap();
     assert!(matches!(
         journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
         Err(JournalError::InvalidTransition { .. })

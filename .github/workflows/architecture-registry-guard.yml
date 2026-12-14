@@ -23,5 +23,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verificar paridade SHA-256 com o registro canônico (rafael-arkhe/arkhe-chain)
+        run: |
+          set -euo pipefail
+          sha256sum -c - <<'EOF'
+          b6e6774e931b50371bc77b04950c61e917cc0e40a6de539f8de1693e8b9d103a  architecture-registry.toml
+          8bc598ca4135c6935efe5ab6fab5b63301b3313188be5d9bc6edd244f8b705a3  scripts/check_architecture_registry.py
+          EOF
+
       - name: Verificar registro arquitetural canônico e manifesto constitucional
         run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
