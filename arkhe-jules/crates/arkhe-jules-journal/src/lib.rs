@@ -1,4 +1,5 @@
 pub mod sqlite;
+pub mod state_machine;
 
 pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal};
 
@@ -251,6 +252,22 @@ struct Entry {
     request_payload: Option<Vec<u8>>,
 }
 
+impl Entry {
+    fn as_snapshot(&self, operation_id: ContentHash) -> state_machine::EntrySnapshot<'_> {
+        state_machine::EntrySnapshot {
+            operation_id,
+            parameters_digest: self.parameters_digest,
+            status: self.status,
+            conflicted: self.conflicted,
+            lease_id: self.lease_id.as_deref(),
+            lease_expires_at: self.lease_expires_at,
+            policy_digest: self.policy_digest,
+            safety_clearance_hash: self.safety_clearance_hash,
+            session_name: self.session_name.as_deref(),
+        }
+    }
+}
+
 fn admit_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
@@ -312,22 +329,6 @@ fn admit_in_map(
             (result, false)
         }
     }
-}
-
-fn is_valid_transition(from: Status, to: Status) -> bool {
-    matches!(
-        (from, to),
-        (
-            Status::Leased,
-            Status::InFlight | Status::Failed | Status::ManualReconciliationRequired,
-        ) | (
-            Status::InFlight,
-            Status::AwaitingReview
-                | Status::Completed
-                | Status::Failed
-                | Status::ManualReconciliationRequired,
-        )
-    )
 }
 
 fn fail_admitted_in_map(
@@ -408,42 +409,18 @@ fn resume_for_reconciliation_in_map(
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    if entry.conflicted || entry.parameters_digest != parameters_digest {
-        return Err(JournalError::Conflict { operation_id });
-    }
-    if entry.session_name.is_none() {
-        return Err(JournalError::MissingSessionName { operation_id });
-    }
-    if entry.lease_id.as_deref() != Some(lease.as_str()) {
-        return Err(JournalError::LeaseMismatch { operation_id });
-    }
-    if let Some(persisted_policy) = entry.policy_digest {
-        if persisted_policy != policy_digest {
-            return Err(JournalError::PolicyDigestMismatch {
-                operation_id,
-                expected: persisted_policy,
-                found: policy_digest,
-            });
-        }
-    }
-    match entry.status {
-        Status::InFlight => {
-            entry.policy_digest = Some(policy_digest);
-            entry.safety_clearance_hash = Some(safety_clearance_hash);
-            Ok(())
-        }
-        Status::ManualReconciliationRequired => {
-            entry.status = Status::InFlight;
-            entry.policy_digest = Some(policy_digest);
-            entry.safety_clearance_hash = Some(safety_clearance_hash);
-            Ok(())
-        }
-        other => Err(JournalError::InvalidTransition {
-            operation_id,
-            from: other,
-            to: Status::InFlight,
-        }),
-    }
+    let mutation = state_machine::validate_resume_for_reconciliation(
+        entry.as_snapshot(operation_id),
+        parameters_digest,
+        lease,
+        policy_digest,
+        safety_clearance_hash,
+    )?;
+    entry.status = mutation.to_status;
+    entry.lease_expires_at = mutation.lease_expires_at;
+    entry.policy_digest = Some(mutation.policy_digest);
+    entry.safety_clearance_hash = Some(mutation.safety_clearance_hash);
+    Ok(())
 }
 
 fn transition_in_map(
@@ -457,28 +434,10 @@ fn transition_in_map(
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    if entry.conflicted {
-        return Err(JournalError::InvalidTransition {
-            operation_id,
-            from: entry.status,
-            to: target,
-        });
-    }
-    if entry.status == Status::Admitted {
-        return Err(JournalError::LeaseMismatch { operation_id });
-    }
-    if !is_valid_transition(entry.status, target) {
-        return Err(JournalError::InvalidTransition {
-            operation_id,
-            from: entry.status,
-            to: target,
-        });
-    }
-    if entry.lease_id.as_deref() != Some(lease.as_str()) {
-        return Err(JournalError::LeaseMismatch { operation_id });
-    }
-    entry.status = target;
-    entry.lease_expires_at = None;
+    let mutation =
+        state_machine::validate_transition(entry.as_snapshot(operation_id), lease, target)?;
+    entry.status = mutation.to_status;
+    entry.lease_expires_at = mutation.lease_expires_at;
     if let Some(resp) = response {
         entry.response = Some(resp);
     }
@@ -502,33 +461,22 @@ fn record_session_in_map(
     lease: &LeaseToken,
     session_name: String,
     session_url: Option<String>,
+    now_unix_secs: i64,
 ) -> Result<(), JournalError> {
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    if entry.conflicted {
-        return Err(JournalError::InvalidTransition {
-            operation_id,
-            from: entry.status,
-            to: Status::InFlight,
-        });
-    }
-    if entry.status == Status::Admitted {
-        return Err(JournalError::LeaseMismatch { operation_id });
-    }
-    if entry.status != Status::Leased {
-        return Err(JournalError::InvalidTransition {
-            operation_id,
-            from: entry.status,
-            to: Status::InFlight,
-        });
-    }
-    if entry.lease_id.as_deref() != Some(lease.as_str()) {
-        return Err(JournalError::LeaseMismatch { operation_id });
-    }
-    entry.status = Status::InFlight;
-    entry.session_name = Some(session_name);
-    if let Some(url) = session_url {
+    let mutation = state_machine::validate_record_session(
+        entry.as_snapshot(operation_id),
+        lease,
+        session_name,
+        session_url,
+        now_unix_secs,
+    )?;
+    entry.status = mutation.to_status;
+    entry.lease_expires_at = mutation.lease_expires_at;
+    entry.session_name = Some(mutation.session_name);
+    if let Some(url) = mutation.session_url {
         entry.session_url = Some(url);
     }
     Ok(())
@@ -644,6 +592,23 @@ impl InMemoryJournal {
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
+        self.record_session_at(
+            operation_id,
+            lease,
+            session_name,
+            session_url,
+            Utc::now().timestamp(),
+        )
+    }
+
+    pub fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        session_name: &str,
+        session_url: Option<&str>,
+        now_unix_secs: i64,
+    ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         record_session_in_map(
             &mut g,
@@ -651,6 +616,7 @@ impl InMemoryJournal {
             lease,
             session_name.to_owned(),
             session_url.map(ToOwned::to_owned),
+            now_unix_secs,
         )
     }
 
@@ -1067,6 +1033,23 @@ impl FileJournal {
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
+        self.record_session_at(
+            operation_id,
+            lease,
+            session_name,
+            session_url,
+            Utc::now().timestamp(),
+        )
+    }
+
+    pub fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        session_name: &str,
+        session_url: Option<&str>,
+        now_unix_secs: i64,
+    ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
             record_session_in_map(
                 map,
@@ -1074,6 +1057,7 @@ impl FileJournal {
                 lease,
                 session_name.to_owned(),
                 session_url.map(ToOwned::to_owned),
+                now_unix_secs,
             )?;
             Ok(((), true))
         })
@@ -1947,5 +1931,163 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn map_backends_reject_expired_or_missing_lease_expiry_and_clear_expiry_on_exit() {
+        let params = ContentHash::hash(b"params-expiry");
+        let policy = test_policy();
+        let clearance = test_clearance();
+
+        // 1. InMemoryJournal: expired (== now and < now) and missing lease_expires_at reject with LeaseExpired.
+        let mem = InMemoryJournal::new();
+        let op_exp = ContentHash::hash(b"mem-op-exp");
+        let lease_exp = test_lease("mem-lease-exp");
+        mem.admit_operation(op_exp, params).unwrap();
+        mem.acquire_lease(op_exp, params, &lease_exp, policy, clearance, 1_000)
+            .unwrap();
+        assert!(matches!(
+            mem.record_session_at(op_exp, &lease_exp, "sessions/exp", None, 1_000),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
+        ));
+        assert!(matches!(
+            mem.record_session_at(op_exp, &lease_exp, "sessions/exp", None, 1_500),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
+        ));
+        // Still Leased and expiry intact after rejected attempts.
+        assert_eq!(mem.get_status(&op_exp).unwrap(), Some(Status::Leased));
+
+        // Active lease succeeds and clears lease_expires_at to None.
+        mem.record_session_at(op_exp, &lease_exp, "sessions/ok", None, 999)
+            .unwrap();
+        let in_flight = mem.get_entry(&op_exp).unwrap().unwrap();
+        assert_eq!(in_flight.status, Status::InFlight);
+        assert_eq!(in_flight.lease_expires_at, None);
+
+        // Missing lease_expires_at fails closed with LeaseExpired.
+        let op_none = ContentHash::hash(b"mem-op-none-exp");
+        let lease_none = test_lease("mem-lease-none-exp");
+        mem.admit_operation(op_none, params).unwrap();
+        mem.acquire_lease(op_none, params, &lease_none, policy, clearance, 1_000)
+            .unwrap();
+        {
+            let mut g = mem.inner.lock().unwrap();
+            g.get_mut(&op_none).unwrap().lease_expires_at = None;
+        }
+        assert!(matches!(
+            mem.record_session_at(op_none, &lease_none, "sessions/none", None, 500),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_none
+        ));
+
+        // Transitioning out of Leased via mark_failed clears lease_expires_at.
+        let op_fail = ContentHash::hash(b"mem-op-fail-leased");
+        let lease_fail = test_lease("mem-lease-fail");
+        mem.admit_operation(op_fail, params).unwrap();
+        mem.acquire_lease(op_fail, params, &lease_fail, policy, clearance, 5_000)
+            .unwrap();
+        mem.mark_failed(op_fail, &lease_fail).unwrap();
+        assert_eq!(
+            mem.get_entry(&op_fail).unwrap().unwrap().lease_expires_at,
+            None
+        );
+
+        // InMemoryJournal: resume_for_reconciliation rejects policy_digest: None fail-closed.
+        let op_mem_legacy = ContentHash::hash(b"mem-op-legacy-no-policy");
+        let lease_mem_legacy = test_lease("mem-lease-legacy");
+        {
+            let mut g = mem.inner.lock().unwrap();
+            g.insert(
+                op_mem_legacy,
+                Entry {
+                    parameters_digest: params,
+                    status: Status::ManualReconciliationRequired,
+                    conflicted: false,
+                    response: None,
+                    lease_id: Some(lease_mem_legacy.as_str().to_owned()),
+                    lease_expires_at: None,
+                    policy_digest: None,
+                    safety_clearance_hash: None,
+                    session_name: Some("sessions/mem-legacy".into()),
+                    session_url: None,
+                    failure_reason: None,
+                    request_payload: None,
+                },
+            );
+        }
+        assert!(matches!(
+            mem.resume_for_reconciliation(op_mem_legacy, params, &lease_mem_legacy, policy, clearance),
+            Err(JournalError::PolicyDigestMismatch {
+                operation_id,
+                expected,
+                found,
+            }) if operation_id == op_mem_legacy && expected == policy && found == ContentHash::ZERO
+        ));
+        assert_eq!(
+            mem.get_entry(&op_mem_legacy)
+                .unwrap()
+                .unwrap()
+                .policy_digest,
+            None
+        );
+
+        // 2. FileJournal: same invariants + legacy policy_digest: None rejected fail-closed.
+        let path = unique_temp_path("expiry-and-legacy-policy");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+        let fj = FileJournal::open(&path).unwrap();
+        let op_fj = ContentHash::hash(b"fj-op-exp");
+        let lease_fj = test_lease("fj-lease-exp");
+        fj.admit_operation(op_fj, params).unwrap();
+        fj.acquire_lease(op_fj, params, &lease_fj, policy, clearance, 2_000)
+            .unwrap();
+        assert!(matches!(
+            fj.record_session_at(op_fj, &lease_fj, "sessions/fj-exp", None, 2_000),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_fj
+        ));
+        fj.record_session_at(op_fj, &lease_fj, "sessions/fj-ok", None, 1_999)
+            .unwrap();
+        assert_eq!(
+            fj.get_entry(&op_fj).unwrap().unwrap().lease_expires_at,
+            None
+        );
+
+        // Write a legacy JSON row with policy_digest: None and verify resume_for_reconciliation fails closed.
+        let op_legacy = ContentHash::hash(b"fj-op-legacy-no-policy");
+        let lease_legacy = test_lease("fj-lease-legacy");
+        let mut raw_map: BTreeMap<String, Entry> = BTreeMap::new();
+        raw_map.insert(
+            op_legacy.to_hex(),
+            Entry {
+                parameters_digest: params,
+                status: Status::ManualReconciliationRequired,
+                conflicted: false,
+                response: None,
+                lease_id: Some(lease_legacy.as_str().to_owned()),
+                lease_expires_at: None,
+                policy_digest: None,
+                safety_clearance_hash: None,
+                session_name: Some("sessions/legacy-no-policy".into()),
+                session_url: None,
+                failure_reason: Some("legacy crash".into()),
+                request_payload: None,
+            },
+        );
+        fs::write(&path, serde_json::to_vec_pretty(&raw_map).unwrap()).unwrap();
+
+        assert!(matches!(
+            fj.resume_for_reconciliation(op_legacy, params, &lease_legacy, policy, clearance),
+            Err(JournalError::PolicyDigestMismatch {
+                operation_id,
+                expected,
+                found,
+            }) if operation_id == op_legacy && expected == policy && found == ContentHash::ZERO
+        ));
+        assert_eq!(
+            fj.get_entry(&op_legacy).unwrap().unwrap().policy_digest,
+            None
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
     }
 }

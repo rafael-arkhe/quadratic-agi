@@ -80,8 +80,9 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     ));
 
     // Mismatched lease_id fails closed with LeaseMismatch.
+    let wrong_lease = LeaseToken::from_persisted("wrong-lease").unwrap();
     assert!(matches!(
-        reopened.mark_awaiting_review(op, "wrong-lease", b"{\"diff\":\"ok\"}".to_vec()),
+        reopened.mark_awaiting_review(op, &wrong_lease, b"{\"diff\":\"ok\"}".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
 
@@ -272,6 +273,15 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
 
     let journal = SqliteJournal::open(&path).unwrap();
     let params = ContentHash::hash(b"params-hardening");
+    let policy = ContentHash::hash(b"policy-hardening");
+    let clearance = ContentHash::hash(b"clearance-hardening");
+    let no_lease = LeaseToken::from_persisted("no-lease").unwrap();
+    let lease_ok = LeaseToken::from_persisted("lease-ok").unwrap();
+    let lease_bad = LeaseToken::from_persisted("lease-bad").unwrap();
+    let lease_crash_1 = LeaseToken::from_persisted("lease-crash-1").unwrap();
+    let lease_recovered_2 = LeaseToken::from_persisted("lease-recovered-2").unwrap();
+    let lease_crash_2 = LeaseToken::from_persisted("lease-crash-2").unwrap();
+    let future_expiry = i64::MAX / 2;
 
     // 1. Write-once set_request_payload in Admitted state, and forbidden direct Admitted -> Completed/AwaitingReview.
     let op_abort = ContentHash::hash(b"op-abort");
@@ -281,97 +291,105 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         .unwrap();
     assert!(matches!(
         journal.set_request_payload(op_abort, b"{\"prompt\":\"overwrite\"}".to_vec()),
-        Err(JournalError::Conflict { .. })
+        Err(JournalError::RequestPayloadImmutable { .. })
     ));
     assert!(matches!(
-        journal.mark_completed(op_abort, "no-lease", b"x".to_vec()),
+        journal.mark_completed(op_abort, &no_lease, b"x".to_vec()),
+        Err(JournalError::LeaseMismatch { .. })
+    ));
+    assert!(matches!(
+        journal.mark_awaiting_review(op_abort, &no_lease, b"x".to_vec()),
+        Err(JournalError::LeaseMismatch { .. })
+    ));
+    journal
+        .fail_admitted(op_abort, "rejected before lease")
+        .unwrap();
+    assert_eq!(journal.get_status(&op_abort).unwrap(), Some(Status::Failed));
+
+    // 2. Mismatched lease_id rejected on all Leased, InFlight, and reconciliation transitions.
+    let op_lease = ContentHash::hash(b"op-lease");
+    journal.admit_operation(op_lease, params).unwrap();
+    journal
+        .acquire_lease(
+            op_lease,
+            params,
+            &lease_ok,
+            policy,
+            clearance,
+            future_expiry,
+        )
+        .unwrap();
+    assert!(matches!(
+        journal.set_request_payload(op_lease, b"late-payload".to_vec()),
+        Err(JournalError::RequestPayloadImmutable { .. })
+    ));
+    assert!(matches!(
+        journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
         Err(JournalError::InvalidTransition {
-            from: Status::Admitted,
+            from: Status::Leased,
             to: Status::Completed,
             ..
         })
     ));
     assert!(matches!(
-        journal.mark_awaiting_review(op_abort, "no-lease", b"x".to_vec()),
-        Err(JournalError::InvalidTransition {
-            from: Status::Admitted,
-            to: Status::AwaitingReview,
-            ..
-        })
-    ));
-    journal
-        .abort_admitted(op_abort, Some("rejected before lease"))
-        .unwrap();
-    assert_eq!(journal.get_status(&op_abort).unwrap(), Some(Status::Failed));
-
-    // 2. Mismatched lease_id rejected on all InFlight and reconciliation transitions.
-    let op_lease = ContentHash::hash(b"op-lease");
-    journal.admit_operation(op_lease, params).unwrap();
-    journal.acquire_lease(op_lease, params, "lease-ok").unwrap();
-    assert!(matches!(
-        journal.set_request_payload(op_lease, b"late-payload".to_vec()),
-        Err(JournalError::InvalidTransition {
-            from: Status::InFlight,
-            ..
-        })
-    ));
-    assert!(matches!(
-        journal.mark_completed(op_lease, "lease-bad", b"done".to_vec()),
+        journal.mark_failed(op_lease, &lease_bad),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.mark_failed(op_lease, "lease-bad"),
+        journal.mark_failed_with_reason(op_lease, &lease_bad, "err"),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.mark_failed_with_reason(op_lease, "lease-bad", "err"),
-        Err(JournalError::LeaseMismatch { .. })
-    ));
-    assert!(matches!(
-        journal.mark_manual_reconciliation(op_lease, "lease-bad"),
+        journal.mark_manual_reconciliation(op_lease, &lease_bad),
         Err(JournalError::LeaseMismatch { .. })
     ));
     journal
-        .record_session(op_lease, "lease-ok", "sessions/s1", None)
+        .record_session(op_lease, &lease_ok, "sessions/s1", None)
         .unwrap();
     assert!(matches!(
-        journal.reconcile_to_completed(op_lease, "lease-bad", b"done".to_vec()),
+        journal.reconcile_to_completed(op_lease, &lease_bad, b"done".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.reconcile_to_awaiting_review(op_lease, "lease-bad", b"rev".to_vec()),
+        journal.reconcile_to_awaiting_review(op_lease, &lease_bad, b"rev".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.reconcile_to_failed(op_lease, "lease-bad", "fail"),
+        journal.reconcile_to_failed(op_lease, &lease_bad, "fail"),
         Err(JournalError::LeaseMismatch { .. })
     ));
     journal
-        .reconcile_to_completed(op_lease, "lease-ok", b"done".to_vec())
+        .reconcile_to_completed(op_lease, &lease_ok, b"done".to_vec())
         .unwrap();
     assert_eq!(
         journal.get_status(&op_lease).unwrap(),
         Some(Status::Completed)
     );
 
-    // 3. Pre-session crash (InFlight with session_name IS NULL) recovers cleanly once lease expires.
+    // 3. Pre-session crash (Leased with session_name IS NULL) recovers cleanly once lease expires.
     let op_crash_admitted = ContentHash::hash(b"op-crash-admitted");
     journal.admit_operation(op_crash_admitted, params).unwrap();
+    let exp = 10_000;
     journal
-        .acquire_lease_with_ttl(op_crash_admitted, params, "lease-crash-1", 10)
+        .acquire_lease(
+            op_crash_admitted,
+            params,
+            &lease_crash_1,
+            policy,
+            clearance,
+            exp,
+        )
         .unwrap();
     let entry = journal.get_entry(&op_crash_admitted).unwrap().unwrap();
-    let exp = entry
-        .lease_expires_at
-        .expect("lease_expires_at must be set");
+    assert_eq!(entry.lease_expires_at, Some(exp));
 
-    // Not yet expired -> returns Ok(false) and stays InFlight.
+    // Not yet expired -> returns Ok(false) and stays Leased.
     assert!(!journal
         .reclaim_expired_pre_session_lease(op_crash_admitted, exp - 1, true, "expired")
         .unwrap());
     assert_eq!(
         journal.get_status(&op_crash_admitted).unwrap(),
-        Some(Status::InFlight)
+        Some(Status::Leased)
     );
 
     // Expired -> rolls back to Admitted with cleared lease_id so it can be re-leased without MissingSessionName.
@@ -388,20 +406,29 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     assert!(reclaimed.lease_id.is_none());
     assert!(reclaimed.lease_expires_at.is_none());
     journal
-        .acquire_lease(op_crash_admitted, params, "lease-recovered-2")
+        .acquire_lease(
+            op_crash_admitted,
+            params,
+            &lease_recovered_2,
+            policy,
+            clearance,
+            future_expiry,
+        )
         .unwrap();
 
     // Expired pre-session lease rolled back to Failed.
     let op_crash_failed = ContentHash::hash(b"op-crash-failed");
     journal.admit_operation(op_crash_failed, params).unwrap();
+    let exp2 = 20_000;
     journal
-        .acquire_lease_with_ttl(op_crash_failed, params, "lease-crash-2", 5)
-        .unwrap();
-    let exp2 = journal
-        .get_entry(&op_crash_failed)
-        .unwrap()
-        .unwrap()
-        .lease_expires_at
+        .acquire_lease(
+            op_crash_failed,
+            params,
+            &lease_crash_2,
+            policy,
+            clearance,
+            exp2,
+        )
         .unwrap();
     assert!(journal
         .reclaim_expired_pre_session_lease(op_crash_failed, exp2 + 1, false, "pre-session crash")
