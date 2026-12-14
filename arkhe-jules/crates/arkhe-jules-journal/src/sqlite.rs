@@ -4,7 +4,9 @@ use crate::{
 };
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -216,8 +218,8 @@ fn decode_fencing_epoch(raw: i64) -> Result<u64, JournalError> {
     })
 }
 
-fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, JournalError> {
-    let mut stmt = tx.prepare(
+fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, JournalError> {
+    let mut stmt = conn.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
                 session_name, session_url, failure_reason, request_payload, response_payload, \
@@ -298,6 +300,126 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
     }))
 }
 
+fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, JournalError> {
+    let mut stmt = conn.prepare(
+        "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
+                lease_expires_at, policy_digest, safety_clearance_hash, \
+                session_name, session_url, failure_reason, request_payload, \
+                admitted_expires_at, reconcile_owner_id, reconcile_lease_expires_at, \
+                fencing_epoch \
+         FROM operations \
+         WHERE conflicted = 0 AND status IN ('InFlight', 'ManualReconciliationRequired') \
+         ORDER BY created_at ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let op_hex: String = row.get(0)?;
+        let params_hex: String = row.get(1)?;
+        let status_str: String = row.get(2)?;
+        let conflicted_int: i64 = row.get(3)?;
+        let policy_hex: Option<String> = row.get(6)?;
+        let clearance_hex: Option<String> = row.get(7)?;
+        let fencing_epoch_raw: i64 = row.get(15)?;
+        entries.push(JournalEntry {
+            operation_id: decode_hash(&op_hex, "operation_id")?,
+            parameters_digest: decode_hash(&params_hex, "parameters_digest")?,
+            status: str_to_status(&status_str)?,
+            conflicted: conflicted_int != 0,
+            lease_id: row.get(4)?,
+            lease_expires_at: row.get(5)?,
+            policy_digest: decode_opt_hash(policy_hex, "policy_digest")?,
+            safety_clearance_hash: decode_opt_hash(clearance_hex, "safety_clearance_hash")?,
+            session_name: row.get(8)?,
+            session_url: row.get(9)?,
+            failure_reason: row.get(10)?,
+            request_payload: row.get(11)?,
+            admitted_expires_at: row.get(12)?,
+            reconcile_owner_id: row.get(13)?,
+            reconcile_lease_expires_at: row.get(14)?,
+            fencing_epoch: decode_fencing_epoch(fencing_epoch_raw)?,
+        });
+    }
+    Ok(entries)
+}
+
+fn pending_reconciliation_count_from_conn(conn: &Connection) -> Result<usize, JournalError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM operations \
+         WHERE conflicted = 0 AND status = 'ManualReconciliationRequired'",
+        [],
+        |row| row.get(0),
+    )?;
+    usize::try_from(count)
+        .map_err(|e| JournalError::Serialization(format!("invalid reconciliation count: {e}")))
+}
+
+/// Read-only WAL-mode SQLite reader connection that observes committed snapshots
+/// without contending with or interfering with writer transactions.
+pub struct SqliteJournalReader {
+    path: PathBuf,
+    conn: Connection,
+}
+
+impl SqliteJournalReader {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, JournalError> {
+        Self::open_with_busy_timeout(path, DEFAULT_BUSY_TIMEOUT_MS)
+    }
+
+    pub fn open_with_busy_timeout(
+        path: impl Into<PathBuf>,
+        busy_timeout_ms: u64,
+    ) -> Result<Self, JournalError> {
+        let path = path.into();
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        Ok(Self { path, conn })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn journal_mode(&self) -> Result<String, JournalError> {
+        let mode: String = self
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    pub fn get_entry(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<JournalEntry>, JournalError> {
+        let row = load_row(&self.conn, &operation_id.to_hex())?;
+        Ok(row.map(|r| r.entry))
+    }
+
+    pub fn get_status(&self, operation_id: &ContentHash) -> Result<Option<Status>, JournalError> {
+        Ok(self.get_entry(operation_id)?.map(|e| e.status))
+    }
+
+    pub fn get_response(
+        &self,
+        operation_id: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        let row = load_row(&self.conn, &operation_id.to_hex())?;
+        Ok(row.and_then(|r| r.response_payload))
+    }
+
+    pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
+        list_reconcilable_from_conn(&self.conn)
+    }
+
+    pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
+        pending_reconciliation_count_from_conn(&self.conn)
+    }
+}
+
 /// Transactional SQLite journal running in WAL mode with `BEGIN IMMEDIATE` serialization
 /// and forward-only schema migrations.
 pub struct SqliteJournal {
@@ -367,6 +489,17 @@ impl SqliteJournal {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn open_read_only(&self) -> Result<SqliteJournalReader, JournalError> {
+        SqliteJournalReader::open(&self.path)
+    }
+
+    pub fn open_read_only_with_busy_timeout(
+        &self,
+        busy_timeout_ms: u64,
+    ) -> Result<SqliteJournalReader, JournalError> {
+        SqliteJournalReader::open_with_busy_timeout(&self.path, busy_timeout_ms)
     }
 
     pub fn journal_mode(&self) -> Result<String, JournalError> {
@@ -754,46 +887,12 @@ impl SqliteJournal {
 
     pub fn list_reconcilable(&self) -> Result<Vec<JournalEntry>, JournalError> {
         let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
-                    lease_expires_at, policy_digest, safety_clearance_hash, \
-                    session_name, session_url, failure_reason, request_payload, \
-                    admitted_expires_at, reconcile_owner_id, reconcile_lease_expires_at, \
-                    fencing_epoch \
-             FROM operations \
-             WHERE conflicted = 0 AND status IN ('InFlight', 'ManualReconciliationRequired') \
-             ORDER BY created_at ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next()? {
-            let op_hex: String = row.get(0)?;
-            let params_hex: String = row.get(1)?;
-            let status_str: String = row.get(2)?;
-            let conflicted_int: i64 = row.get(3)?;
-            let policy_hex: Option<String> = row.get(6)?;
-            let clearance_hex: Option<String> = row.get(7)?;
-            let fencing_epoch_raw: i64 = row.get(15)?;
-            entries.push(JournalEntry {
-                operation_id: decode_hash(&op_hex, "operation_id")?,
-                parameters_digest: decode_hash(&params_hex, "parameters_digest")?,
-                status: str_to_status(&status_str)?,
-                conflicted: conflicted_int != 0,
-                lease_id: row.get(4)?,
-                lease_expires_at: row.get(5)?,
-                policy_digest: decode_opt_hash(policy_hex, "policy_digest")?,
-                safety_clearance_hash: decode_opt_hash(clearance_hex, "safety_clearance_hash")?,
-                session_name: row.get(8)?,
-                session_url: row.get(9)?,
-                failure_reason: row.get(10)?,
-                request_payload: row.get(11)?,
-                admitted_expires_at: row.get(12)?,
-                reconcile_owner_id: row.get(13)?,
-                reconcile_lease_expires_at: row.get(14)?,
-                fencing_epoch: decode_fencing_epoch(fencing_epoch_raw)?,
-            });
-        }
-        Ok(entries)
+        list_reconcilable_from_conn(&conn)
+    }
+
+    pub fn pending_reconciliation_count(&self) -> Result<usize, JournalError> {
+        let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        pending_reconciliation_count_from_conn(&conn)
     }
 
     /// Atomically claims exclusive reconciliation ownership of an `InFlight` or
@@ -2201,6 +2300,78 @@ mod tests {
 
         let _ = fs::remove_file(&backup);
         let _ = fs::remove_file(format!("{}.lock", legacy_path.display()));
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn read_only_wal_reader_sees_committed_snapshots_and_rejects_writes() {
+        let sqlite_path = temp_path("readonly-wal.db");
+        let _ = fs::remove_file(&sqlite_path);
+        let writer = SqliteJournal::open(&sqlite_path).unwrap();
+        let reader = writer.open_read_only().unwrap();
+
+        assert_eq!(reader.journal_mode().unwrap(), "wal");
+        assert_eq!(reader.pending_reconciliation_count().unwrap(), 0);
+        assert!(reader.list_reconcilable().unwrap().is_empty());
+
+        let op_manual = ContentHash::hash(b"op-manual");
+        let op_done = ContentHash::hash(b"op-done");
+        let params = ContentHash::hash(b"params");
+        let policy = ContentHash::hash(b"policy");
+        let clearance = ContentHash::hash(b"clearance");
+        let lease_manual = LeaseToken::generate();
+        let lease_done = LeaseToken::generate();
+
+        writer.admit_operation(op_manual, params).unwrap();
+        writer
+            .acquire_lease(
+                op_manual,
+                params,
+                &lease_manual,
+                policy,
+                clearance,
+                now_unix_secs() + 300,
+            )
+            .unwrap();
+        writer
+            .mark_manual_reconciliation_with_reason(op_manual, &lease_manual, "needs operator")
+            .unwrap();
+        writer.admit_operation(op_done, params).unwrap();
+        writer
+            .acquire_lease(
+                op_done,
+                params,
+                &lease_done,
+                policy,
+                clearance,
+                now_unix_secs() + 300,
+            )
+            .unwrap();
+        writer
+            .record_session(op_done, &lease_done, "sessions/done", None)
+            .unwrap();
+        writer
+            .mark_completed(op_done, &lease_done, b"{\"status\":\"ok\"}".to_vec())
+            .unwrap();
+
+        assert_eq!(reader.pending_reconciliation_count().unwrap(), 1);
+        assert_eq!(reader.list_reconcilable().unwrap().len(), 1);
+        assert_eq!(
+            reader.get_status(&op_manual).unwrap(),
+            Some(Status::ManualReconciliationRequired)
+        );
+        assert_eq!(
+            reader.get_response(&op_done).unwrap().as_deref(),
+            Some(b"{\"status\":\"ok\"}".as_slice())
+        );
+
+        // Confirm reader connection rejects any write attempt (SQLITE_OPEN_READ_ONLY + query_only).
+        assert!(reader.conn.execute("DELETE FROM operations", []).is_err());
+
+        drop(reader);
+        drop(writer);
         let _ = fs::remove_file(&sqlite_path);
         let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
         let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
