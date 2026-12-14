@@ -394,6 +394,7 @@ class CognitionBridgeConfig:
         "OPTIMIZE_CONGESTION",
         "COLLECT_METRICS",
     )
+    trusted_rsi_pubkeys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         effective_policy = self.policy
@@ -451,9 +452,13 @@ class CognitionBridgeConfig:
         else:
             max_prediction_error = base_policy.max_prediction_error
 
-        raw_trusted_pubkeys = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "")
+        raw_nostr_pubkeys = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "").strip()
         trusted_nostr_pubkeys = tuple(
-            entry.strip() for entry in raw_trusted_pubkeys.split(",") if entry.strip()
+            entry.strip().lower() for entry in raw_nostr_pubkeys.split(",") if entry.strip()
+        )
+        raw_rsi_pubkeys = os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
+        trusted_rsi_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_rsi_pubkeys.split(",") if entry.strip()
         )
 
         return cls(
@@ -466,6 +471,7 @@ class CognitionBridgeConfig:
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
             trusted_nostr_pubkeys=trusted_nostr_pubkeys,
+            trusted_rsi_pubkeys=trusted_rsi_pubkeys,
         )
 
 
@@ -481,7 +487,7 @@ class CognitiveDecision:
     horizon: int
     env_keys_seen: Sequence[str] = field(default_factory=tuple)
     fallback_used: bool = False
-    l4_gate_allowed: bool = True
+    l4_gate_allowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -537,29 +543,178 @@ def _resolve_trusted_pubkeys(
 ) -> tuple[str, ...]:
     """Resolve e valida a lista obrigatória de chaves públicas Nostr BIP-340 (hex 64 chars)."""
     if trusted_pubkeys is None:
-        raw = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "")
+        raw = (
+            os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS", "").strip()
+            or os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
+        )
         candidates = [entry.strip() for entry in raw.split(",") if entry.strip()]
     else:
         if isinstance(trusted_pubkeys, (str, bytes, bytearray)):
             raise GovernanceLeaseError(
                 "trusted_pubkeys deve ser uma sequência de chaves hexadecimais, não uma string única."
             )
-        candidates = [str(entry).strip() for entry in trusted_pubkeys if str(entry).strip()]
+        candidates = []
+        for entry in trusted_pubkeys:
+            if not isinstance(entry, str):
+                raise GovernanceLeaseError(
+                    "Chave pública Nostr inválida em trusted_pubkeys: deve ser string hexadecimal."
+                )
+            stripped = entry.strip()
+            if stripped:
+                candidates.append(stripped)
 
     if not candidates:
         raise GovernanceLeaseError(
             "Lista de permissão `trusted_pubkeys` obrigatória ausente ou vazia; "
-            "informe `trusted_pubkeys` explicitamente ou configure `ARKHE_TRUSTED_NOSTR_PUBKEYS`."
+            "informe `trusted_pubkeys` explicitamente ou configure "
+            "`ARKHE_TRUSTED_NOSTR_PUBKEYS` ou `ARKHE_TRUSTED_RSI_PUBKEYS`."
         )
 
     validated: list[str] = []
     for pubkey in candidates:
-        if len(pubkey) != 64 or not all(ch in _HEX_LOWER_CHARS for ch in pubkey):
+        normalized = pubkey.lower()
+        if len(normalized) != 64 or not all(ch in _HEX_LOWER_CHARS for ch in normalized):
             raise GovernanceLeaseError(
-                f"Chave pública Nostr inválida em trusted_pubkeys (esperado hex minúsculo de 64 caracteres): {pubkey!r}"
+                f"Chave pública Nostr inválida em trusted_pubkeys (esperado hex de 64 caracteres): {pubkey!r}"
             )
-        validated.append(pubkey)
+        validated.append(normalized)
     return tuple(validated)
+
+
+def _verify_evidence_claim_bindings(
+    *,
+    checkpoint_digest: str,
+    profile: MetacognitiveProfile,
+    constraint_outcomes: Mapping[str, VerificationOutcome],
+    evidence_bundle: Mapping[str, Any] | str,
+) -> None:
+    """Vincula checkpoint_digest, MetacognitiveProfile e constraint_outcomes aos metadados do pacote RSI."""
+    if not isinstance(checkpoint_digest, str) or not checkpoint_digest.strip():
+        raise GovernanceLeaseError(
+            "checkpoint_digest vazio ou inválido rejeitado em modo fail-closed."
+        )
+
+    data: Any = evidence_bundle
+    if isinstance(evidence_bundle, str):
+        try:
+            data = json.loads(evidence_bundle)
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Pacote de evidências JSON inválido: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise GovernanceLeaseError("Pacote de evidências deve ser um mapeamento JSON.")
+
+    def _check_checkpoint(claimed: Any, source: str) -> None:
+        if not isinstance(claimed, str) or claimed.strip() != checkpoint_digest:
+            raise GovernanceLeaseError(
+                f"checkpoint_digest divergente dos metadados verificados ({source}): "
+                f"esperado {claimed!r}, recebido {checkpoint_digest!r}."
+            )
+
+    def _check_outcome(claimed: Any, actual: VerificationOutcome, label: str) -> None:
+        if not isinstance(claimed, str) or claimed.strip().lower() != actual.value:
+            raise GovernanceLeaseError(
+                f"{label} divergente dos metadados verificados: "
+                f"esperado {claimed!r}, recebido {actual.value!r}."
+            )
+
+    def _check_constraints_map(claimed_map: Any, source: str) -> None:
+        if not isinstance(claimed_map, Mapping):
+            raise GovernanceLeaseError(f"Metadado {source} malformado no pacote de evidências.")
+        normalized_actual = {str(k): v.value for k, v in constraint_outcomes.items()}
+        normalized_claimed: dict[str, str] = {}
+        for k, v in claimed_map.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise GovernanceLeaseError(f"Entrada inválida em {source} do pacote de evidências.")
+            normalized_claimed[k] = v.strip().lower()
+        if normalized_claimed != normalized_actual:
+            raise GovernanceLeaseError(
+                f"constraint_outcomes diverge dos metadados verificados ({source})."
+            )
+
+    if "checkpoint_digest" in data and data["checkpoint_digest"] is not None:
+        _check_checkpoint(data["checkpoint_digest"], "bundle.checkpoint_digest")
+
+    if "metacognitive_profile" in data and data["metacognitive_profile"] is not None:
+        mp = data["metacognitive_profile"]
+        if not isinstance(mp, Mapping):
+            raise GovernanceLeaseError("bundle.metacognitive_profile malformado.")
+        if "metacognitive_accuracy" in mp:
+            _check_outcome(
+                mp["metacognitive_accuracy"],
+                profile.metacognitive_accuracy,
+                "metacognitive_accuracy",
+            )
+        if "error_recovery" in mp:
+            _check_outcome(
+                mp["error_recovery"],
+                profile.error_recovery,
+                "error_recovery",
+            )
+
+    if "constraint_outcomes" in data and data["constraint_outcomes"] is not None:
+        _check_constraints_map(data["constraint_outcomes"], "bundle.constraint_outcomes")
+
+    nostr_event = data.get("nostr_event")
+    if isinstance(nostr_event, Mapping):
+        tags = nostr_event.get("tags")
+        if isinstance(tags, Sequence) and not isinstance(tags, (str, bytes, bytearray)):
+            tagged_constraints: dict[str, str] = {}
+            for tag in tags:
+                if (
+                    not isinstance(tag, Sequence)
+                    or isinstance(tag, (str, bytes, bytearray))
+                    or len(tag) < 2
+                ):
+                    continue
+                key = str(tag[0]).strip().lower()
+                if key == "checkpoint_digest":
+                    _check_checkpoint(tag[1], "nostr_event.tags.checkpoint_digest")
+                elif key == "metacognitive_accuracy":
+                    _check_outcome(
+                        tag[1],
+                        profile.metacognitive_accuracy,
+                        "nostr_event.tags.metacognitive_accuracy",
+                    )
+                elif key == "error_recovery":
+                    _check_outcome(
+                        tag[1],
+                        profile.error_recovery,
+                        "nostr_event.tags.error_recovery",
+                    )
+                elif key == "constraint_outcome":
+                    if len(tag) < 3 or not isinstance(tag[1], str) or not isinstance(tag[2], str):
+                        raise GovernanceLeaseError(
+                            "Tag constraint_outcome malformada em nostr_event.tags."
+                        )
+                    tagged_constraints[tag[1]] = tag[2].strip().lower()
+                elif key == "constraint_outcomes":
+                    try:
+                        parsed_map = json.loads(str(tag[1]))
+                    except Exception as exc:
+                        raise GovernanceLeaseError(
+                            f"Tag constraint_outcomes JSON inválida: {exc}"
+                        ) from exc
+                    _check_constraints_map(parsed_map, "nostr_event.tags.constraint_outcomes")
+            for cname, expected_val in tagged_constraints.items():
+                actual_outcome = constraint_outcomes.get(cname)
+                if actual_outcome is None or actual_outcome.value != expected_val:
+                    raise GovernanceLeaseError(
+                        f"constraint_outcomes['{cname}'] diverge de nostr_event.tags.constraint_outcome."
+                    )
+
+        content_raw = nostr_event.get("content")
+        content_obj: Any = None
+        if isinstance(content_raw, str):
+            try:
+                content_obj = json.loads(content_raw)
+            except Exception:
+                content_obj = None
+        elif isinstance(content_raw, Mapping):
+            content_obj = content_raw
+        if isinstance(content_obj, Mapping) and content_obj.get("checkpoint_digest") is not None:
+            _check_checkpoint(
+                content_obj["checkpoint_digest"], "nostr_event.content.checkpoint_digest"
+            )
 
 
 def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
@@ -668,51 +823,78 @@ def verify_rsi_evidence(
     *,
     trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
+    policy: VerificationPolicy | None = None,
     bridge_config: CognitionBridgeConfig | None = None,
 ) -> dict[str, Any]:
     """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy` ou IPC.
 
     Exige uma lista de permissão `trusted_pubkeys` não vazia (por parâmetro, via
-    `bridge_config.trusted_nostr_pubkeys` ou via `ARKHE_TRUSTED_NOSTR_PUBKEYS`) e falha de
-    forma fechada caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam disponíveis ou caso
-    o verificador canônico em `arkhe-chain` rejeite o pacote.
+    `bridge_config.trusted_nostr_pubkeys`/`bridge_config.trusted_rsi_pubkeys` ou via
+    `ARKHE_TRUSTED_NOSTR_PUBKEYS`/`ARKHE_TRUSTED_RSI_PUBKEYS`) e falha de forma fechada
+    caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam disponíveis ou caso o
+    verificador canônico em `arkhe-chain` rejeite o pacote.
     """
-    effective_trusted_pubkeys = (
-        trusted_pubkeys
-        if trusted_pubkeys is not None
-        else (
-            bridge_config.trusted_nostr_pubkeys
-            if bridge_config is not None and bridge_config.trusted_nostr_pubkeys
-            else None
-        )
-    )
+    _ = policy
+    effective_trusted_pubkeys: Sequence[str] | None = trusted_pubkeys
+    if effective_trusted_pubkeys is None and bridge_config is not None:
+        if bridge_config.trusted_nostr_pubkeys:
+            effective_trusted_pubkeys = bridge_config.trusted_nostr_pubkeys
+        elif bridge_config.trusted_rsi_pubkeys:
+            effective_trusted_pubkeys = bridge_config.trusted_rsi_pubkeys
     allowlist = list(_resolve_trusted_pubkeys(effective_trusted_pubkeys))
+
     if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
-        bundle_json = (
-            bundle
-            if isinstance(bundle, str)
-            else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
-        )
+        bundle_dict: Any = bundle
+        if isinstance(bundle, str):
+            bundle_json = bundle
+            try:
+                bundle_dict = json.loads(bundle)
+            except Exception:
+                bundle_dict = {}
+        else:
+            bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+
         try:
-            if bounds is not None:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+            if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_with_policy"):
+                if bounds is not None:
+                    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                        bundle_json,
+                        allowlist,
+                        policy_ceiling=bounds,
+                    )
+                else:
+                    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                        bundle_json,
+                        allowlist,
+                    )
+                return {
+                    "accumulator_hash": state.accumulator_hash_hex,
+                    "winding_index": int(state.winding_index),
+                    "invariant_roots_count": len(state.invariant_roots),
+                }
+            if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_json"):
+                acc_hash = arkhe_ann_py.verify_rsi_evidence_bundle_json(
                     bundle_json,
-                    allowlist,
                     policy_ceiling=bounds,
+                    trusted_pubkeys=allowlist,
                 )
-            else:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
-                    bundle_json,
-                    allowlist,
-                )
+                steps = bundle_dict.get("steps", []) if isinstance(bundle_dict, Mapping) else []
+                winding_index = len(steps) if isinstance(steps, Sequence) else 0
+                if isinstance(steps, Sequence) and steps and isinstance(steps[-1], Mapping):
+                    winding_index = int(steps[-1].get("winding_index", winding_index))
+                return {
+                    "accumulator_hash": str(acc_hash),
+                    "winding_index": winding_index,
+                    "invariant_roots_count": 0,
+                }
+            raise GovernanceError(
+                "Extensão `arkhe_ann_py` não expõe `verify_rsi_evidence_bundle_with_policy` "
+                "nem `verify_rsi_evidence_bundle_json` com suporte a `trusted_pubkeys`."
+            )
+        except GovernanceError:
+            raise
         except Exception as exc:
             raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
-
-        return {
-            "accumulator_hash": str(state.accumulator_hash_hex),
-            "winding_index": int(state.winding_index),
-            "invariant_roots_count": len(state.invariant_roots),
-        }
 
     cfg = bridge_config if bridge_config is not None else CognitionBridgeConfig.from_env()
     if cfg.runtime_dir and Path(cfg.runtime_dir).is_dir():
@@ -844,7 +1026,7 @@ class CognitionBridgeClient:
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
             l4_gate_allowed = (
-                bool(l4_gate.get("allowed", False)) if isinstance(l4_gate, Mapping) else False
+                l4_gate.get("allowed") is True if isinstance(l4_gate, Mapping) else False
             )
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
@@ -911,19 +1093,27 @@ class CognitionBridgeClient:
                 "Pacote de evidências marcado como não produtivo rejeitado pela política estrita."
             )
 
-        effective_trusted_pubkeys = (
+        effective_trusted_pubkeys: Sequence[str] | None = (
             trusted_pubkeys
             if trusted_pubkeys is not None
-            else (self.config.trusted_nostr_pubkeys or None)
+            else (self.config.trusted_nostr_pubkeys or self.config.trusted_rsi_pubkeys or None)
         )
         try:
             verify_params = inspect.signature(verify_rsi_evidence).parameters
             verify_kwargs: dict[str, Any] = {}
             if "trusted_pubkeys" in verify_params:
                 verify_kwargs["trusted_pubkeys"] = effective_trusted_pubkeys
+            if "policy" in verify_params:
+                verify_kwargs["policy"] = self.config.policy
             if "bridge_config" in verify_params:
                 verify_kwargs["bridge_config"] = self.config
             verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
+            _verify_evidence_claim_bindings(
+                checkpoint_digest=checkpoint_digest,
+                profile=profile,
+                constraint_outcomes=constraint_outcomes,
+                evidence_bundle=evidence_bundle,
+            )
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover
