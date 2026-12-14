@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
-
 from quadratic_agi import cli
 from quadratic_agi import governance as gov_mod
 
@@ -104,6 +103,10 @@ def test_cli_gate_approves_and_denies(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+    monkeypatch.setenv(
+        "ARKHE_TRUSTED_NOSTR_PUBKEYS",
+        "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    )
 
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")
