@@ -1,0 +1,45 @@
+{
+  "contracts": {
+    "AgiN1ActionGate": {
+      "abi_file": "AgiN1ActionGate.abi.json",
+      "event_count": 2,
+      "function_count": 14,
+      "sha256": "4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a",
+      "source": "ActionGate.sol"
+    },
+    "AgiN1SafetyPlane": {
+      "abi_file": "AgiN1SafetyPlane.abi.json",
+      "event_count": 7,
+      "function_count": 28,
+      "sha256": "936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c",
+      "source": "SafetyPlane.sol"
+    },
+    "AgiN1Stage3SafetyPlane": {
+      "abi_file": "AgiN1Stage3SafetyPlane.abi.json",
+      "event_count": 7,
+      "function_count": 28,
+      "sha256": "936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c",
+      "source": "SafetyPlane.sol"
+    },
+    "ModelVersionRegistry": {
+      "abi_file": "ModelVersionRegistry.abi.json",
+      "event_count": 3,
+      "function_count": 14,
+      "sha256": "fcc690285bc4b61b69791cf3403f2bac6d62eed218ce39169f8abfeb4897f83f",
+      "source": "ModelVersionRegistry.sol"
+    },
+    "N1EpisodeAnchor": {
+      "abi_file": "N1EpisodeAnchor.abi.json",
+      "event_count": 3,
+      "function_count": 13,
+      "sha256": "e2c1249a2d00f5e9defd71f21dee9967330757a9bf6830ce552af356dfea5a81",
+      "source": "N1EpisodeAnchor.sol"
+    }
+  },
+  "evm_version": "cancun",
+  "schema_version": 1,
+  "solc": "0.8.28",
+  "source_dir": "contracts/agi-n1",
+  "source_repo": "rafael-arkhe/arkhe-chain",
+  "via_ir": true
+}

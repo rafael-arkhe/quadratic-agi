@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Dict, Optional, Tuple
 
 _SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 _SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -12,10 +11,10 @@ _SECP256K1_G = (
     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
 )
 
-_PUBKEY_CACHE: Dict[int, Tuple[int, bytes]] = {}
+_PUBKEY_CACHE: dict[int, tuple[int, bytes]] = {}
 
 
-def _jac_double(p: Tuple[int, int, int]) -> Tuple[int, int, int]:
+def _jac_double(p: tuple[int, int, int]) -> tuple[int, int, int]:
     x1, y1, z1 = p
     if z1 == 0 or y1 == 0:
         return (0, 1, 0)
@@ -29,7 +28,7 @@ def _jac_double(p: Tuple[int, int, int]) -> Tuple[int, int, int]:
     return (x3, y3, z3)
 
 
-def _jac_add(p1: Tuple[int, int, int], p2: Tuple[int, int, int]) -> Tuple[int, int, int]:
+def _jac_add(p1: tuple[int, int, int], p2: tuple[int, int, int]) -> tuple[int, int, int]:
     x1, y1, z1 = p1
     x2, y2, z2 = p2
     if z1 == 0:
@@ -58,7 +57,7 @@ def _jac_add(p1: Tuple[int, int, int], p2: Tuple[int, int, int]) -> Tuple[int, i
     return (x3, y3, z3)
 
 
-def _point_mul(k: int, point: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+def _point_mul(k: int, point: tuple[int, int] | None) -> tuple[int, int] | None:
     if point is None or k == 0:
         return None
     res = (0, 1, 0)
@@ -77,7 +76,7 @@ def _point_mul(k: int, point: Optional[Tuple[int, int]]) -> Optional[Tuple[int, 
     return ((x * z_inv2) % P, (y * z_inv2 * z_inv) % P)
 
 
-def _lift_x(x: int) -> Optional[Tuple[int, int]]:
+def _lift_x(x: int) -> tuple[int, int] | None:
     if x < 0 or x >= _SECP256K1_P:
         return None
     y_sq = (pow(x, 3, _SECP256K1_P) + 7) % _SECP256K1_P
@@ -88,8 +87,8 @@ def _lift_x(x: int) -> Optional[Tuple[int, int]]:
 
 
 def _point_add_affine(
-    p1: Optional[Tuple[int, int]], p2: Optional[Tuple[int, int]]
-) -> Optional[Tuple[int, int]]:
+    p1: tuple[int, int] | None, p2: tuple[int, int] | None
+) -> tuple[int, int] | None:
     if p1 is None:
         return p2
     if p2 is None:
@@ -115,7 +114,7 @@ def _tagged_hash(tag: str, msg: bytes) -> bytes:
     return hashlib.sha256(tag_hash + tag_hash + msg).digest()
 
 
-def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> Tuple[str, str]:
+def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> tuple[str, str]:
     """Assina um digest de 32 bytes segundo BIP-340 Schnorr e retorna (pubkey_hex, sig_hex)."""
     if len(secret_key_bytes) != 32:
         raise ValueError("Chave secreta BIP-340 deve ter exatamente 32 bytes.")
@@ -141,7 +140,10 @@ def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> Tupl
     assert R is not None
     k = k0 if (R[1] % 2 == 0) else (_SECP256K1_N - k0)
     r_bytes = R[0].to_bytes(32, "big")
-    e = int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big") % _SECP256K1_N
+    e = (
+        int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big")
+        % _SECP256K1_N
+    )
     s = (k + e * d) % _SECP256K1_N
     sig_bytes = r_bytes + s.to_bytes(32, "big")
     return pk_bytes.hex(), sig_bytes.hex()
