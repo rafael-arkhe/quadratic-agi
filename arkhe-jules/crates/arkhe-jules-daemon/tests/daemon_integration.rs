@@ -1394,24 +1394,80 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
     // Seed SQLite journal simulating a crash with 2 InFlight entries, 1 existing manual entry, and 1 Completed entry.
     {
         let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+        let future_exp = Timestamp::now().0 + 300;
+        let policy = ContentHash::hash(b"test-policy");
+        let clearance = ContentHash::hash(b"test-clearance");
+
         sqlite.admit_operation(op_inflight_1, params).unwrap();
+        let lease_1 = arkhe_jules_journal::LeaseToken::from_persisted("lease-crash-1").unwrap();
         sqlite
-            .acquire_lease(op_inflight_1, params, "lease-crash-1")
+            .acquire_lease(
+                op_inflight_1,
+                params,
+                &lease_1,
+                policy,
+                clearance,
+                future_exp,
+            )
+            .unwrap();
+        sqlite
+            .record_session(op_inflight_1, &lease_1, "sessions/crash-1", None)
             .unwrap();
 
         sqlite.admit_operation(op_inflight_2, params).unwrap();
+        let lease_2 = arkhe_jules_journal::LeaseToken::from_persisted("lease-crash-2").unwrap();
         sqlite
-            .acquire_lease(op_inflight_2, params, "lease-crash-2")
+            .acquire_lease(
+                op_inflight_2,
+                params,
+                &lease_2,
+                policy,
+                clearance,
+                future_exp,
+            )
+            .unwrap();
+        sqlite
+            .record_session(op_inflight_2, &lease_2, "sessions/crash-2", None)
             .unwrap();
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
+        let lease_manual =
+            arkhe_jules_journal::LeaseToken::from_persisted("lease-manual-1").unwrap();
         sqlite
-            .mark_manual_reconciliation_with_reason(op_existing_manual, "prior operator hold")
+            .acquire_lease(
+                op_existing_manual,
+                params,
+                &lease_manual,
+                policy,
+                clearance,
+                future_exp,
+            )
+            .unwrap();
+        sqlite
+            .mark_manual_reconciliation_with_reason(
+                op_existing_manual,
+                &lease_manual,
+                "prior operator hold",
+            )
             .unwrap();
 
         sqlite.admit_operation(op_completed, params).unwrap();
+        let lease_done = arkhe_jules_journal::LeaseToken::from_persisted("lease-done-1").unwrap();
         sqlite
-            .mark_completed(op_completed, b"{\"ok\":true}".to_vec())
+            .acquire_lease(
+                op_completed,
+                params,
+                &lease_done,
+                policy,
+                clearance,
+                future_exp,
+            )
+            .unwrap();
+        sqlite
+            .record_session(op_completed, &lease_done, "sessions/done-1", None)
+            .unwrap();
+        sqlite
+            .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())
             .unwrap();
     }
 
