@@ -168,3 +168,24 @@ def test_seam_shared_env_key_provider_across_evidence_and_attestation_strict(
     )
     assert signed.status == "verified"
     assert decision == GateDecision(True, "ok")
+
+
+def test_seam_production_defaults_use_env_key_provider_without_explicit_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pk, sk = generate_mldsa65_keypair()
+    sk_bip340_hex = "9d" * 32
+    monkeypatch.setenv("ARKHE_TRUSTED_MLDSA65_KEYS", pk.hex())
+    monkeypatch.setenv("ARKHE_BIP340_SIGNING_KEY_HEX", sk_bip340_hex)
+
+    # Sem passar key_provider nem policy, os padrões de produção usam EnvKeyProvider + strict()
+    bundle = build_rsi_evidence_bundle(SEAM_TRAJECTORIES)
+    _verify_bundle_nip01_and_bip340(bundle)
+
+    signed, decision = attest_evaluation_summary(
+        {"episodes": 2, "solved_episodes": 2, "verified": True},
+        secret_key=sk,
+        public_key=pk,
+    )
+    assert signed.status == "verified"
+    assert decision == GateDecision(True, "ok")
