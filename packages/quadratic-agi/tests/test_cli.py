@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
+import blake3
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from quadratic_agi import cli
 from quadratic_agi import governance as gov_mod
 
@@ -104,9 +108,45 @@ def test_cli_gate_approves_and_denies(
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
     monkeypatch.setenv(
-        "ARKHE_TRUSTED_RSI_PUBKEYS",
+        "ARKHE_TRUSTED_NOSTR_PUBKEYS",
         "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
     )
+
+    sk = Ed25519PrivateKey.generate()
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    monkeypatch.setenv("ARKHE_GOVERNANCE_SIDECAR_SOCKET", str(tmp_path / "test-sidecar.sock"))
+    monkeypatch.setenv("ARKHE_GOVERNANCE_SIDECAR_PUBKEY_HEX", pk_hex)
+
+    def _fake_send(self: gov_mod.RustGovernanceAuthorityClient, req: dict) -> dict:
+        now = int(time.time())
+        payload = {
+            "action": "continue",
+            "allowed": True,
+            "checkpoint_digest": str(req["checkpoint_digest"]),
+            "evidence_hash": "a" * 64,
+            "expires_at": now + 300,
+            "issued_at": now,
+            "lease_id": "gate-cli-1",
+            "ledger_entry_hash": "b" * 64,
+            "runtime_id": str(req["runtime_id"]),
+        }
+        digest = blake3.blake3(
+            gov_mod.GATE_LEASE_DOMAIN + gov_mod.canonical_json_bytes(payload)
+        ).digest()
+        lease = {
+            "lease_id": payload["lease_id"],
+            "runtime_id": payload["runtime_id"],
+            "checkpoint_digest": payload["checkpoint_digest"],
+            "evidence_hash": payload["evidence_hash"],
+            "decision": {"allowed": True, "action": "continue", "reason": "ok"},
+            "issued_at": now,
+            "expires_at": now + 300,
+            "ledger_entry_hash": payload["ledger_entry_hash"],
+            "signature_hex": sk.sign(digest).hex(),
+        }
+        return {"status": "gate_lease", "lease": lease}
+
+    monkeypatch.setattr(gov_mod.RustGovernanceAuthorityClient, "send", _fake_send)
 
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")

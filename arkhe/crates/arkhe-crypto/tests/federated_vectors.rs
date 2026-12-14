@@ -1029,7 +1029,6 @@ fn fips204_registry_matches_index_and_spec() {
         let expected_ascii = std::str::from_utf8(bytes).expect("contexto ASCII válido");
         let expected_hex = hex::encode(bytes);
 
-        let (spec_id, spec_hex, spec_len) = &spec_hex_rows[idx];
         let entry = &index.fips204_contexts[idx];
         let (spec_id, spec_hex, spec_len) = &spec_hex_rows[idx];
         assert_eq!(

@@ -25,9 +25,6 @@ pub const DOMAIN_BRANCH_SIG: &[u8] = b"AKG:BRANCH-SIG:v1\0";
 pub const DOMAIN_ATTESTATION: &[u8] = b"AKG:ATTEST:v1\0";
 pub const DOMAIN_ATTESTATION_SIG: &[u8] = b"AKG:ATTEST-SIG:v1\0";
 
-/// Canonical FIPS 204 context for RFC-0002 ML-DSA-65 signatures.
-pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
-
 /// Exact FIPS 204 ML-DSA-65 key and signature lengths.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
@@ -201,6 +198,9 @@ pub fn verify_ed25519_pinned(
     verify_ed25519(public_key, message, signature, trusted_keys)
 }
 
+/// Contexto normativo FIPS 204 para assinaturas RFC-0002 (ML-DSA-65).
+pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
+
 /// Generates a FIPS 204 ML-DSA-65 keypair as `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     let (pk, sk) =
@@ -208,7 +208,8 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
-/// Signs `message` with a 4032-byte FIPS 204 ML-DSA-65 secret key.
+/// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
+/// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, EvidenceError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
@@ -225,8 +226,9 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
     Ok(sig.to_vec())
 }
 
-/// Strictly verifies a FIPS 204 ML-DSA-65 signature (1952-byte pubkey, 3309-byte signature).
-/// `trusted_keys` MUST be non-empty and contain `public_key` (fail-closed).
+/// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 (chave pública de 1952 bytes,
+/// assinatura de 3309 bytes) sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
+/// `trusted_keys` deve ser não vazio e conter `public_key` (fail-closed).
 pub fn verify_mldsa65(
     public_key: &[u8],
     message: &[u8],
@@ -1367,5 +1369,37 @@ mod tests {
         let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
         assert!(raw_pk.verify(msg, &sig_arr, b"arkhe-rfc0002-v1"));
         assert!(!raw_pk.verify(msg, &sig_arr, &[]));
+    }
+
+    #[test]
+    fn mldsa65_uses_named_rfc0002_context_and_gates_legacy_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().expect("keygen");
+        let trusted = vec![pk.clone()];
+        let msg = b"arkhe-rfc0002-named-context-test";
+
+        let named_sig = sign_mldsa65(&sk, msg).expect("sign");
+        assert!(verify_mldsa65(&pk, msg, &named_sig, &trusted));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let legacy_sig = raw_sk.try_sign(msg, &[]).unwrap();
+
+        #[cfg(not(feature = "legacy-empty-ctx-verify"))]
+        {
+            assert!(
+                !verify_mldsa65(&pk, msg, &legacy_sig, &trusted),
+                "legacy empty-context signature must be rejected by default"
+            );
+        }
+
+        #[cfg(feature = "legacy-empty-ctx-verify")]
+        {
+            let before = legacy_empty_ctx_verify_count();
+            assert!(
+                verify_mldsa65(&pk, msg, &legacy_sig, &trusted),
+                "legacy empty-context signature must be accepted under legacy-empty-ctx-verify"
+            );
+            assert_eq!(legacy_empty_ctx_verify_count(), before + 1);
+        }
     }
 }

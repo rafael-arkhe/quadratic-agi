@@ -4,30 +4,50 @@ set -euo pipefail
 HASHES_ONLY=0
 MANIFEST_FILE="${MANIFEST_FILE:-T0.json}"
 declare -A REPO_MAP=()
+declare -a SUPERSEDED_BY_MANIFESTS=()
 
 usage() {
     cat <<'EOF'
-Usage: verify_t0.sh [--manifest <file>] [--repo-map <name>=<dir>]... [--hashes-only] [-h|--help]
+Usage: verify_t0.sh [--manifest <file>] [--repo-map <name>=<dir>]... [--superseded-by <manifest>]... [--hashes-only] [-h|--help]
 
 Verifies an Arkhe sealed manifest (default: T0.json; override via --manifest or MANIFEST_FILE):
   1. Validates manifest JSON schema, non-empty artifacts, >= 1 normative: true entry,
      and that every scope.normative entry is backed by normative: true artifact(s).
-  2. Verifies SHA-256 digests of all listed artifacts (including cross-repo <repo>:<path>
+  2. If --superseded-by (or ARKHE_SUPERSEDED_BY) is supplied, recursively verifies each
+     successor manifest (fail-closed, including Cosign and Git commit signatures unless
+     --hashes-only is set) and redirects SHA-256 verification of superseded artifacts
+     to the historical blob in signatures.git_commit of the predecessor manifest.
+  3. Verifies SHA-256 digests of all listed artifacts (including cross-repo <repo>:<path>
      references resolved via --repo-map or ARKHE_REPO_MAP, safe for paths with spaces).
-  3. Unless --hashes-only is passed, verifies signatures.sigstore_bundle with
+  4. Unless --hashes-only is passed, verifies signatures.sigstore_bundle with
      cosign verify-blob and signatures.git_commit with git verify-commit.
 
 Options:
-  --manifest <file>       Manifest filename inside T0_DIR (default: T0.json).
-  --repo-map <name>=<dir> Map an external repository prefix (<name>:<relpath>) to a local
-                          directory. Can be repeated; overrides ARKHE_REPO_MAP entries.
-  --hashes-only           Verify manifest schema and file SHA-256 hashes only (skips
-                          cosign and git commit signature verification with a warning).
-  -h, --help              Show this help message and exit.
+  --manifest <file>           Manifest filename inside T0_DIR (default: T0.json).
+  --repo-map <name>=<dir>     Map an external repository prefix (<name>:<relpath>) to a local
+                              directory. Can be repeated; overrides ARKHE_REPO_MAP entries.
+  --superseded-by <manifest>  Path to a signed successor amendment manifest declaring
+                              supersedes_artifacts for this manifest. Can be repeated.
+  --hashes-only               Verify manifest schema and file SHA-256 hashes only (skips
+                              cosign and git commit signature verification with a warning).
+  -h, --help                  Show this help message and exit.
 
 Environment:
-  ARKHE_REPO_MAP          Comma-separated external repository mappings (<name>=<dir>,...).
+  ARKHE_REPO_MAP              Comma-separated external repository mappings (<name>=<dir>,...).
+  ARKHE_SUPERSEDED_BY         Comma-separated paths to successor amendment manifests.
 EOF
+}
+
+canonical_path() {
+    local p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "$p"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$p"
+    else
+        echo "❌ Neither realpath nor python3 is available to canonicalize paths." >&2
+        exit 1
+    fi
 }
 
 register_repo_map() {
@@ -63,6 +83,16 @@ if [ -n "${ARKHE_REPO_MAP:-}" ]; then
         fi
     done
     unset _env_repo_maps _entry
+fi
+
+if [ -n "${ARKHE_SUPERSEDED_BY:-}" ]; then
+    IFS=',' read -r -a _env_superseded_by <<< "$ARKHE_SUPERSEDED_BY"
+    for _entry in "${_env_superseded_by[@]}"; do
+        if [ -n "$_entry" ]; then
+            SUPERSEDED_BY_MANIFESTS+=("$_entry")
+        fi
+    done
+    unset _env_superseded_by _entry
 fi
 
 while [ "$#" -gt 0 ]; do
@@ -103,6 +133,26 @@ while [ "$#" -gt 0 ]; do
             fi
             register_repo_map "$_repo_map_arg"
             unset _repo_map_arg
+            shift
+            ;;
+        --superseded-by)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "❌ --superseded-by requires a non-empty manifest path argument." >&2
+                usage >&2
+                exit 1
+            fi
+            SUPERSEDED_BY_MANIFESTS+=("$2")
+            shift 2
+            ;;
+        --superseded-by=*)
+            _sup_arg="${1#*=}"
+            if [ -z "$_sup_arg" ]; then
+                echo "❌ --superseded-by requires a non-empty manifest path argument." >&2
+                usage >&2
+                exit 1
+            fi
+            SUPERSEDED_BY_MANIFESTS+=("$_sup_arg")
+            unset _sup_arg
             shift
             ;;
         --hashes-only)
@@ -180,10 +230,96 @@ if ! jq -e '
     ) and
     (.signatures | type == "object") and
     (.signatures.git_commit | type == "string" and length > 0) and
-    (.signatures.sigstore_bundle | type == "string" and length > 0)
+    (.signatures.sigstore_bundle | type == "string" and length > 0) and
+    (
+        (has("supersedes_artifacts") | not) or
+        (
+            (.supersedes_artifacts | type == "array") and
+            ([.supersedes_artifacts[] | (
+                type == "object" and
+                (.path | type == "string" and length > 0) and
+                (.predecessor_manifest | type == "string" and length > 0) and
+                ((has("predecessor_sha256") | not) or (.predecessor_sha256 | type == "string" and test("^[0-9a-f]{64}$"))) and
+                ((has("new_sha256") | not) or (.new_sha256 | type == "string" and test("^[0-9a-f]{64}$")))
+            )] | all)
+        )
+    )
 ' "$MANIFEST_FILE" >/dev/null 2>&1; then
     echo "❌ Invalid $MANIFEST_FILE manifest: must be valid JSON with non-empty artifacts (valid path/sha256/normative), at least one normative: true entry, complete scope.normative coverage in artifacts, and signatures metadata." >&2
     exit 1
+fi
+
+declare -A SUPERSEDED_PATHS=()
+declare -A SUPERSEDED_PREDECESSOR_SHA=()
+CURRENT_MANIFEST_CANON="$(canonical_path "$WORK_DIR/$MANIFEST_FILE")"
+
+if [ "${#SUPERSEDED_BY_MANIFESTS[@]}" -gt 0 ]; then
+    for succ_spec in "${SUPERSEDED_BY_MANIFESTS[@]}"; do
+        succ_abs="$(canonical_path "$succ_spec")"
+        if [ ! -f "$succ_abs" ]; then
+            echo "❌ Superseding manifest not found: $succ_spec (resolved: $succ_abs)" >&2
+            exit 1
+        fi
+        if [ "$succ_abs" = "$CURRENT_MANIFEST_CANON" ]; then
+            echo "❌ Manifest cannot supersede itself: $succ_spec" >&2
+            exit 1
+        fi
+        if ! jq -e '(.supersedes_artifacts | type == "array" and length > 0)' "$succ_abs" >/dev/null 2>&1; then
+            echo "❌ Superseding manifest '$succ_spec' must declare a non-empty supersedes_artifacts array." >&2
+            exit 1
+        fi
+
+        succ_dir="$(dirname "$succ_abs")"
+        succ_file="$(basename "$succ_abs")"
+        succ_cmd=(env -u ARKHE_SUPERSEDED_BY "T0_DIR=${succ_dir}" "MANIFEST_FILE=${succ_file}" "${SCRIPT_DIR}/verify_t0.sh")
+        for _rm_key in "${!REPO_MAP[@]}"; do
+            succ_cmd+=(--repo-map "${_rm_key}=${REPO_MAP[$_rm_key]}")
+        done
+        if [ "$HASHES_ONLY" -eq 1 ]; then
+            succ_cmd+=(--hashes-only)
+        fi
+
+        echo "Verifying superseding manifest (fail-closed): $succ_spec..."
+        if ! "${succ_cmd[@]}"; then
+            echo "❌ Superseding manifest verification FAILED: $succ_spec" >&2
+            exit 1
+        fi
+
+        declare -A _succ_artifacts=()
+        while IFS= read -r -d '' _s_path && IFS= read -r -d '' _s_sha; do
+            if [[ "$_s_path" =~ ^([A-Za-z0-9._-]+):(.*)$ ]]; then
+                continue
+            fi
+            _s_canon="$(cd "$succ_dir" && canonical_path "$_s_path")"
+            _succ_artifacts["$_s_canon"]="$_s_sha"
+        done < <(jq -j '.artifacts[] | .path, "\u0000", .sha256, "\u0000"' "$succ_abs")
+
+        matched_any=0
+        while IFS= read -r -d '' sup_path && IFS= read -r -d '' pred_manifest && IFS= read -r -d '' pred_sha && IFS= read -r -d '' new_sha; do
+            pred_abs="$(cd "$succ_dir" && canonical_path "$pred_manifest")"
+            if [ "$pred_abs" != "$CURRENT_MANIFEST_CANON" ]; then
+                continue
+            fi
+            art_abs="$(cd "$succ_dir" && canonical_path "$sup_path")"
+            if [[ -z "${_succ_artifacts[$art_abs]+x}" ]]; then
+                echo "❌ Superseding manifest '$succ_spec' lists '$sup_path' in supersedes_artifacts, but does not seal it in artifacts[]." >&2
+                exit 1
+            fi
+            if [ -n "$new_sha" ] && [ "${_succ_artifacts[$art_abs]}" != "$new_sha" ]; then
+                echo "❌ Superseding manifest '$succ_spec' has new_sha256 mismatch for '$sup_path' (supersedes_artifacts=${new_sha}, artifacts=${_succ_artifacts[$art_abs]})." >&2
+                exit 1
+            fi
+            SUPERSEDED_PATHS["$art_abs"]="$succ_spec"
+            SUPERSEDED_PREDECESSOR_SHA["$art_abs"]="$pred_sha"
+            matched_any=1
+        done < <(jq -j '.supersedes_artifacts[] | .path, "\u0000", .predecessor_manifest, "\u0000", (.predecessor_sha256 // ""), "\u0000", (.new_sha256 // ""), "\u0000"' "$succ_abs")
+
+        unset _succ_artifacts
+        if [ "$matched_any" -eq 0 ]; then
+            echo "❌ Superseding manifest '$succ_spec' does not declare any supersedes_artifacts entry targeting '$MANIFEST_FILE'." >&2
+            exit 1
+        fi
+    done
 fi
 
 echo "Verifying $MANIFEST_FILE file hashes..."
@@ -228,6 +364,61 @@ while IFS= read -r -d '' path && IFS= read -r -d '' expected_sha256; do
             fi
         fi
     else
+        CANON_TARGET="$(canonical_path "$TARGET_PATH")"
+        if [[ -n "${SUPERSEDED_PATHS[$CANON_TARGET]+x}" ]]; then
+            SUP_BY="${SUPERSEDED_PATHS[$CANON_TARGET]}"
+            SUP_PRED_SHA="${SUPERSEDED_PREDECESSOR_SHA[$CANON_TARGET]}"
+            if [ -n "$SUP_PRED_SHA" ] && [ "$SUP_PRED_SHA" != "$expected_sha256" ]; then
+                echo "❌ predecessor_sha256 mismatch in '$SUP_BY' for $path (declared: $SUP_PRED_SHA, expected by $MANIFEST_FILE: $expected_sha256)" >&2
+                FAILED=1
+                continue
+            fi
+
+            HIST_COMMIT="$(jq -er '.signatures.git_commit' "$MANIFEST_FILE")"
+            if [ "$HIST_COMMIT" = "PENDING" ] || [[ ! "$HIST_COMMIT" =~ ^[0-9a-f]{40,64}$ ]]; then
+                echo "❌ Cannot verify superseded artifact '$path': invalid or PENDING signatures.git_commit '$HIST_COMMIT' in $MANIFEST_FILE." >&2
+                FAILED=1
+                continue
+            fi
+
+            if ! command -v git >/dev/null 2>&1; then
+                echo "❌ git could not be found to verify historical blob for superseded artifact '$path'." >&2
+                FAILED=1
+                continue
+            fi
+
+            if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
+                echo "❌ Historical commit $HIST_COMMIT not found in local git history for superseded artifact '$path'." >&2
+                FAILED=1
+                continue
+            fi
+
+            REPO_TOPLEVEL="$(canonical_path "$(git rev-parse --show-toplevel)")"
+            if [[ "$CANON_TARGET" != "${REPO_TOPLEVEL}/"* ]]; then
+                echo "❌ Superseded artifact path '$path' escapes git repository root '$REPO_TOPLEVEL'." >&2
+                FAILED=1
+                continue
+            fi
+
+            REPO_REL_PATH="${CANON_TARGET#"${REPO_TOPLEVEL}/"}"
+            if ! git cat-file -e "${HIST_COMMIT}:${REPO_REL_PATH}" 2>/dev/null; then
+                echo "❌ Superseded artifact '$REPO_REL_PATH' not found at historical commit $HIST_COMMIT." >&2
+                FAILED=1
+                continue
+            fi
+
+            ACTUAL_HASH="$(git cat-file -p "${HIST_COMMIT}:${REPO_REL_PATH}" | sha256sum | awk '{print $1}')"
+            if [ "$ACTUAL_HASH" = "$expected_sha256" ]; then
+                echo "✅ OK (superseded by $SUP_BY; verified historical blob at ${HIST_COMMIT:0:12}): $path"
+            else
+                echo "❌ Historical hash mismatch for superseded artifact $path at commit $HIST_COMMIT" >&2
+                echo "   Expected: $expected_sha256" >&2
+                echo "   Actual:   $ACTUAL_HASH" >&2
+                FAILED=1
+            fi
+            continue
+        fi
+
         if [ ! -f "$TARGET_PATH" ]; then
             echo "❌ File missing: $path" >&2
             FAILED=1
