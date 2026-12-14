@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
-
 from quadratic_agi import cli
 from quadratic_agi import governance as gov_mod
 
@@ -139,3 +138,52 @@ def test_cli_gate_approves_and_denies(
     err_deny = capsys.readouterr().err
     assert rc_deny == 1
     assert "NEGADO" in err_deny
+
+
+def test_cli_parser_and_subcommand_dispatch_smoke(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Smoke test de construção do parser e despacho dos subcomandos gl, audit e gate."""
+    gl_calls: list[bool] = []
+    monkeypatch.setattr(cli, "gillot_langevin_reference", lambda: gl_calls.append(True))
+    assert cli.main(["gl"]) == 0
+    assert gl_calls == [True]
+
+    audit_calls: list[int] = []
+    monkeypatch.setattr(
+        cli,
+        "audit",
+        lambda k, **kwargs: audit_calls.append(k) or {"agl_certified": True, "bound_violations": 0},
+    )
+    assert cli.main(["audit", "--k", "3", "--quiet"]) == 0
+    assert audit_calls == [3]
+
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+    monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+    ok_dir = _write_dual_op_worker(tmp_path / "worker_smoke", l4_allowed=True, verify_ok=True)
+    monkeypatch.setenv("ARKHE_RUNTIME_DIR", ok_dir)
+
+    bundle_path = tmp_path / "smoke_bundle.json"
+    bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")
+
+    rc_gate = cli.main(
+        [
+            "gate",
+            "--bundle",
+            str(bundle_path),
+            "--checkpoint-digest",
+            "a" * 64,
+            "--runtime-id",
+            "smoke-runtime",
+            "--external-goal",
+            "VERIFY_SMOKE",
+            "--json",
+        ]
+    )
+    gate_out = json.loads(capsys.readouterr().out)
+    assert rc_gate == 0
+    assert gate_out["allowed"] is True
+    assert gate_out["checkpoint_digest"] == "a" * 64

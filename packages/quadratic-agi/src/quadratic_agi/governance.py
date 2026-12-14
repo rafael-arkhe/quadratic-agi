@@ -30,7 +30,6 @@ from typing import Any, Protocol, runtime_checkable
 
 import blake3
 
-from ._bip340 import _bip340_verify
 from .policy import NON_PRODUCTION_TAG, VerificationPolicy
 
 try:
@@ -522,7 +521,7 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
-def _serialize_bounds_for_ipc(bounds: Any) -> Optional[Dict[str, int]]:
+def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
     """Serializa limites de convergência para o contrato JSON IPC do bridge_worker."""
     if bounds is None:
         return None
@@ -541,7 +540,7 @@ def _verify_rsi_evidence_via_ipc(
     *,
     bounds: Any,
     config: CognitionBridgeConfig,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
@@ -554,9 +553,11 @@ def _verify_rsi_evidence_via_ipc(
     elif isinstance(bundle, Mapping):
         bundle_payload = dict(bundle)
     else:
-        raise GovernanceLeaseError("Pacote de evidências RSI deve ser um mapeamento JSON ou string.")
+        raise GovernanceLeaseError(
+            "Pacote de evidências RSI deve ser um mapeamento JSON ou string."
+        )
 
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
         "bundle": bundle_payload,
     }
@@ -623,8 +624,8 @@ def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
     bounds: Any = None,
-    bridge_config: Optional[CognitionBridgeConfig] = None,
-) -> Dict[str, Any]:
+    bridge_config: CognitionBridgeConfig | None = None,
+) -> dict[str, Any]:
     """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
 
     Falha de forma fechada caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam
@@ -775,9 +776,7 @@ class CognitionBridgeClient:
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
             l4_gate_allowed = (
-                bool(l4_gate.get("allowed", False))
-                if isinstance(l4_gate, Mapping)
-                else False
+                bool(l4_gate.get("allowed", False)) if isinstance(l4_gate, Mapping) else False
             )
             return CognitiveDecision(
                 anchor=str(data["anchor"]),

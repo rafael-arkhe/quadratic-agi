@@ -10,7 +10,6 @@ from typing import Any
 import pytest
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
-    ArkheAnnPyVerifier,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
@@ -18,15 +17,10 @@ from quadratic_agi.governance import (
     GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
-    PurePythonRsiVerifier,
-    RsiEvidenceVerifier,
     RustCheckpointCoordinatorClient,
     VerificationOutcome,
     _deterministic_fallback_decision,
-    verify_rsi_evidence,
 )
-from quadratic_agi.policy import VerificationPolicy
-from quadratic_agi.train.evidence import build_rsi_evidence_bundle
 
 
 def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code: int = 0) -> str:

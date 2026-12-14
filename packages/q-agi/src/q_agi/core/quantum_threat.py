@@ -12,8 +12,17 @@ Referências:
 
 from dataclasses import dataclass, field
 
-from .epistemic import Assumption
+from .epistemic import Assumption, VerificationStatus
 from .verifier import AssumptionVerifier, Falsifier
+
+__all__ = [
+    "Assumption",
+    "ECDSA_FAIL_2026_MAX_DEPTH",
+    "ECDSA_FAIL_2026_MIN_DEPTH",
+    "GOOGLE_2026_MAX_LOGICAL_QUBITS",
+    "ShorResourceModel",
+    "VerificationStatus",
+]
 
 # Limiares alinhados às referências documentadas:
 #   - Google Quantum AI (2026): <= 1,200 logical qubits para ECDLP-256
