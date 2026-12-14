@@ -189,7 +189,8 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
     let mut stmt = tx.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
-                session_name, session_url, failure_reason, request_payload, response_payload \
+                session_name, session_url, failure_reason, request_payload, response_payload, \
+                updated_at \
          FROM operations WHERE operation_id = ?1",
     )?;
     let row_opt = stmt
@@ -208,6 +209,7 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, Option<Vec<u8>>>(11)?,
                 row.get::<_, Option<Vec<u8>>>(12)?,
+                row.get::<_, i64>(13)?,
             ))
         })
         .optional()?;
@@ -507,23 +509,6 @@ impl SqliteJournal {
         safety_clearance_hash: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
-        self.acquire_lease_with_ttl(
-            operation_id,
-            parameters_digest,
-            lease_id,
-            DEFAULT_LEASE_TTL_SECS,
-        )
-    }
-
-    /// Atomically transitions `Admitted -> InFlight` with a unique lease token and explicit TTL
-    /// inside `BEGIN IMMEDIATE`.
-    pub fn acquire_lease_with_ttl(
-        &self,
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-        lease_id: &str,
-        ttl_secs: i64,
-    ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let op_hex = operation_id.to_hex();
@@ -774,6 +759,93 @@ impl SqliteJournal {
 
     pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
         self.expire_stale_leases(now_unix_secs())
+    }
+
+    /// Reclaims an expired pre-session lease (`Leased` or legacy `InFlight` with `session_name IS NULL`)
+    /// by either rolling it back to `Admitted` (clearing `lease_id` and `lease_expires_at`) or
+    /// transitioning it to `Failed`.
+    pub fn reclaim_expired_pre_session_lease(
+        &self,
+        operation_id: ContentHash,
+        now_unix: i64,
+        rollback_to_admitted: bool,
+        reason: &str,
+    ) -> Result<bool, JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+
+        let row =
+            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
+        if row.entry.conflicted {
+            return Err(JournalError::Conflict { operation_id });
+        }
+        if !matches!(row.entry.status, Status::Leased | Status::InFlight)
+            || row.entry.session_name.is_some()
+        {
+            return Ok(false);
+        }
+
+        let effective_expiry = row
+            .entry
+            .lease_expires_at
+            .unwrap_or_else(|| row.updated_at.saturating_add(DEFAULT_LEASE_TTL_SECS));
+        if now_unix < effective_expiry {
+            return Ok(false);
+        }
+
+        let prev_status = row.entry.status;
+        if rollback_to_admitted {
+            tx.execute(
+                "UPDATE operations SET status = ?2, lease_id = NULL, lease_expires_at = NULL, \
+                        failure_reason = ?3, updated_at = ?4 \
+                 WHERE operation_id = ?1 AND status = ?5 AND session_name IS NULL AND conflicted = 0",
+                params![
+                    op_hex,
+                    status_to_str(Status::Admitted),
+                    reason,
+                    now_unix,
+                    status_to_str(prev_status),
+                ],
+            )?;
+            record_event(
+                &tx,
+                &op_hex,
+                Some(prev_status),
+                Status::Admitted,
+                None,
+                row.entry.policy_digest.as_ref(),
+                row.entry.safety_clearance_hash.as_ref(),
+                Some(reason),
+                now_unix,
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE operations SET status = ?2, lease_expires_at = NULL, \
+                        failure_reason = ?3, updated_at = ?4 \
+                 WHERE operation_id = ?1 AND status = ?5 AND session_name IS NULL AND conflicted = 0",
+                params![
+                    op_hex,
+                    status_to_str(Status::Failed),
+                    reason,
+                    now_unix,
+                    status_to_str(prev_status),
+                ],
+            )?;
+            record_event(
+                &tx,
+                &op_hex,
+                Some(prev_status),
+                Status::Failed,
+                row.entry.lease_id.as_deref(),
+                row.entry.policy_digest.as_ref(),
+                row.entry.safety_clearance_hash.as_ref(),
+                Some(reason),
+                now_unix,
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Returns the append-only audit trail for `operation_id` ordered by insertion sequence.
@@ -1053,9 +1125,6 @@ impl SqliteJournal {
                 from: row.entry.status,
                 to: target,
             });
-        }
-        if row.entry.lease_id.as_deref() != Some(lease_id) {
-            return Err(JournalError::LeaseMismatch { operation_id });
         }
         if row.entry.session_name.is_none() {
             return Err(JournalError::MissingSessionName { operation_id });
