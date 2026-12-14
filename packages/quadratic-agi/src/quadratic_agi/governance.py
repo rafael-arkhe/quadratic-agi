@@ -878,6 +878,7 @@ def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
 def _verify_rsi_evidence_via_ipc(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str],
     bounds: Any,
     config: CognitionBridgeConfig,
     trusted_pubkeys: Sequence[str] | None = None,
@@ -901,6 +902,7 @@ def _verify_rsi_evidence_via_ipc(
     payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
         "bundle": bundle_payload,
+        "trusted_pubkeys": list(trusted_pubkeys),
     }
     serialized_bounds = _serialize_bounds_for_ipc(bounds)
     if serialized_bounds is not None:
@@ -966,6 +968,7 @@ def _verify_rsi_evidence_via_ipc(
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
     trusted_pubkeys: Sequence[str] | None = None,
     policy: VerificationPolicy | None = None,

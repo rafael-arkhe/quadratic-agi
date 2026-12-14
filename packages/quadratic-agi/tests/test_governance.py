@@ -733,6 +733,7 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
+    pk = "11" * 32
     pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -779,6 +780,7 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     trusted_pub = "a" * 64
     bundle = {"steps": [], "nostr_event": {"pubkey": trusted_pub}}
 
+    pk = "11" * 32
     with pytest.raises(
         GovernanceLeaseError,
         match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
