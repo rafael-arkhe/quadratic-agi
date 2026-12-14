@@ -11,11 +11,6 @@ repos:
 
   - repo: local
     hooks:
-      - id: ptbr-hygiene
-        name: Verificador de higiene linguística pt-BR
-        entry: python3 tools/scripts/check_ptbr_hygiene.py
-        language: system
-        pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py

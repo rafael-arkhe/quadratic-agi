@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "domain": "c2pa_manifest",
+  "manifest_id": "c2pa_manifest_v1",
+  "version": "1.0.0",
+  "spec": "C2PA 2.3 (Claim Canonicalization)",
+  "generator": "scripts/sync_vectors.py",
+  "vectors": [
+    {
+      "id": "C2PA-001",
+      "component": "C2PA Manifest Parsing",
+      "normative_source": "C2PA Spec 2.3 (Claim Canonicalization)",
+      "description": "Extraction and canonicalization of C2PA claim-map-v2 fields",
+      "input": {
+        "claim_json": {
+          "claim_generator_info": [
+            {
+              "name": "Arkhe",
+              "version": "1.0"
+            }
+          ],
+          "instanceID": "urn:uuid:dummy",
+          "signature": "sig_dummy",
+          "alg": "sha256"
+        }
+      },
+      "expected_output": {
+        "canonical_cbor_hex": "a463616c6766736861323536697369676e6174757265697369675f64756d6d796a696e7374616e636549446e75726e3a757569643a64756d6d7974636c61696d5f67656e657261746f725f696e666f81a2646e616d656541726b68656776657273696f6e63312e30",
+        "claim_hash_hex": "3d0295b5dd75dc0d496b6f07fbe5b746841368f2c499e532e7eba5e6ab95f0b5"
+      }
+    },
+    {
+      "id": "C2PA-NEG-001",
+      "component": "C2PA Manifest Parsing",
+      "normative_source": "C2PA Spec 2.3 (Claim Canonicalization)",
+      "description": "Malformed C2PA claim missing required fields, should be rejected",
+      "input": {
+        "claim_json": {
+          "claim_generator": "Arkhe/1.0",
+          "title": "test_asset.jpg",
+          "format": "image/jpeg",
+          "alg": "Ed25519"
+        }
+      },
+      "expected_output": {
+        "canonical_cbor_hex": "",
+        "claim_hash_hex": ""
+      }
+    }
+  ]
+}

@@ -7,6 +7,7 @@ members = [
     "crates/arkhe-verify",
     "crates/arkhe-crypto",
     "crates/arkhe-boot",
+    "crates/arkhe-constitutional-enforcement",
     "crates/integration-tests",
 ]
 resolver = "2"
@@ -17,16 +18,16 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-arkhe-mmr = { path = "../crates/arkhe-mmr" }
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
-arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
-arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "df9ca646c9c6cdf0c76fc503962cade19ad17711" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 blake3 = "1.5"
 sha2 = "0.10"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 fips204 = "=0.4.6"
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "2d1914b171e7f4c35577c5a613db581d6b3117a4", features = ["ml-dsa-65"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
 rand = "0.8"
 hex = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

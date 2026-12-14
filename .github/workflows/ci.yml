@@ -11,15 +11,13 @@ permissions:
   contents: read
 
 jobs:
-  ptbr-hygiene:
-    name: pt-BR Hygiene Baseline Check
+  telemetry-deps:
+    name: Telemetry Dependency Contract Check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run pt-BR hygiene checker
-        run: python3 tools/scripts/check_ptbr_hygiene.py
       - name: Verify arkhe-telemetry dependency contract
         run: python3 scripts/check_telemetry_deps.py
 
@@ -60,8 +58,8 @@ jobs:
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
-      - name: Check golden vectors for drift
-        run: uv run --offline --no-sync python scripts/generate_vectors.py --check
+      - name: Check unified domain vectors and index for drift
+        run: uv run --offline --no-sync python scripts/sync_vectors.py --check
 
       - name: Check federated vector index for drift
         run: python3 scripts/generate_vector_index.py --check
@@ -97,8 +95,6 @@ jobs:
             run_golden_vectors: false
           - workspace: arkhe-linux/verify/arkhe-verify-host
             run_golden_vectors: false
-          - workspace: crates/arkhe-mmr
-            run_golden_vectors: false
 
     defaults:
       run:
@@ -130,9 +126,11 @@ jobs:
       - name: Build workspace
         run: cargo build --locked --workspace
 
-      - name: Run golden vector verification suite
+      - name: Run unified vector verification suite
         if: ${{ matrix.run_golden_vectors }}
-        run: cargo test -p arkhe-crypto --test unified_golden_vectors
+        run: |
+          cargo test --locked -p arkhe-crypto --test federated_vectors
+          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
 
       - name: Run tests
         run: cargo test --locked --workspace

@@ -110,11 +110,37 @@ def _tagged_hash(tag: str, msg: bytes) -> bytes:
     return hashlib.sha256(tag_hash + tag_hash + msg).digest()
 
 
+def _parse_signing_key_hex(signing_key_hex: Optional[str]) -> bytes:
+    """Valida e decodifica `signing_key_hex` (32 bytes secp256k1) sem expor o segredo."""
+    if not isinstance(signing_key_hex, str) or len(signing_key_hex) != 64:
+        raise ValueError(
+            "signing_key_hex obrigatório: informe exatamente 64 caracteres hexadecimais (32 bytes)."
+        )
+    try:
+        sk_bytes = bytes.fromhex(signing_key_hex)
+    except ValueError:
+        raise ValueError(
+            "signing_key_hex inválido: contém caracteres não hexadecimais."
+        ) from None
+    if len(sk_bytes) != 32:
+        raise ValueError(
+            "signing_key_hex inválido: são exigidos exatamente 32 bytes sem espaços."
+        )
+    d0 = int.from_bytes(sk_bytes, "big")
+    if d0 == 0 or d0 >= _SECP256K1_N:
+        raise ValueError(
+            "signing_key_hex inválido: chave secreta fora do intervalo válido da curva secp256k1."
+        )
+    return sk_bytes
+
+
 def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> Tuple[str, str]:
     """Assina um digest de 32 bytes segundo BIP-340 Schnorr e retorna (pubkey_hex, sig_hex)."""
-    d0 = int.from_bytes(secret_key_bytes, "big") % _SECP256K1_N
-    if d0 == 0:
-        d0 = 1
+    if len(secret_key_bytes) != 32:
+        raise ValueError("Chave secreta BIP-340 deve ter exatamente 32 bytes.")
+    d0 = int.from_bytes(secret_key_bytes, "big")
+    if d0 == 0 or d0 >= _SECP256K1_N:
+        raise ValueError("Chave secreta BIP-340 fora do intervalo válido da curva secp256k1.")
     cached = _PUBKEY_CACHE.get(d0)
     if cached is not None:
         d, pk_bytes = cached
@@ -232,6 +258,7 @@ def build_rsi_evidence_bundle(
         raise ValueError("Não é possível construir pacote de evidências RSI a partir de trajetórias vazias.")
     if quasi_periodic_modulus <= 0:
         raise ValueError("quasi_periodic_modulus deve ser > 0.")
+    sk_bytes = _parse_signing_key_hex(signing_key_hex)
 
     sk_bytes = _resolve_bip340_signing_key(
         signing_key_hex=signing_key_hex,

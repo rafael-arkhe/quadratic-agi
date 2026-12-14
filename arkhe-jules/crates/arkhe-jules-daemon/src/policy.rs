@@ -20,6 +20,23 @@ pub fn approval_evidence_hash(
     )
 }
 
+/// Deterministic post-execution promotion approval hash bound to `operation_id`,
+/// verified `WorkerExecutionRecord` hash, and `policy_digest`.
+pub fn promotion_approval_hash(
+    operation_id: &ContentHash,
+    wer_record_hash: &ContentHash,
+    policy_digest: &ContentHash,
+) -> ContentHash {
+    ContentHash::domain(
+        "ARKHE/JULES/PROMOTION_APPROVAL/v1",
+        &[
+            operation_id.as_bytes(),
+            wer_record_hash.as_bytes(),
+            policy_digest.as_bytes(),
+        ],
+    )
+}
+
 pub struct JulesPolicy {
     pub policy_digest: ContentHash,
 }
