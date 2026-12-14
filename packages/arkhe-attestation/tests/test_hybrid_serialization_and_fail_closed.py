@@ -2,11 +2,14 @@ from dataclasses import replace
 
 import pytest
 from arkhe_attestation import (
+    SIG_ALG_ED25519,
+    SIG_ALG_MLDSA65,
     Attestation,
     GateDecision,
     SignedAttestation,
     _native,
     evaluate,
+    evaluate_signed,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
 )
@@ -164,3 +167,95 @@ def test_evaluate_hybrid_catches_verification_exceptions_fail_closed(monkeypatch
     )
     assert dec.allowed is False
     assert "falha simulada no kernel" in dec.reason
+
+
+@pytest.mark.parametrize("bad_input", [None, {}, "not-an-attestation", 42, object()])
+def test_evaluate_rejects_non_attestation_inputs_fail_closed(bad_input):
+    ed_pk, _ = generate_ed25519_keypair()
+
+    dec = evaluate(bad_input, trusted_keys=[ed_pk])  # type: ignore[arg-type]
+    assert isinstance(dec, GateDecision)
+    assert dec.allowed is False
+
+    malformed_envelope = SignedAttestation(
+        attestation=bad_input,  # type: ignore[arg-type]
+        algorithm=SIG_ALG_ED25519,
+        public_key=ed_pk,
+        signature=b"\x01" * 64,
+        digest="a" * 64,
+    )
+    dec_signed = evaluate_signed(malformed_envelope, trusted_keys=[ed_pk])
+    assert isinstance(dec_signed, GateDecision)
+    assert dec_signed.allowed is False
+
+
+@pytest.mark.parametrize("exc_cls", [OverflowError, RuntimeError, TypeError, ValueError])
+def test_evaluate_signed_catches_native_exceptions_fail_closed(monkeypatch, exc_cls):
+    base = _sample_base_attestation()
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+
+    ed_env = SignedAttestation.sign_ed25519(base, ed_sk, ed_pk)
+    pq_env = SignedAttestation.sign_mldsa65(base, pq_sk, pq_pk)
+
+    def _boom(*_args, **_kwargs):
+        raise exc_cls("falha nativa simulada em evaluate_signed")
+
+    # 1. compute_digest() raising inside evaluate_signed()
+    orig_compute_digest = Attestation.compute_digest
+    calls = {"count": 0}
+
+    def _boom_on_second_digest(self):
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            raise exc_cls("falha nativa simulada em compute_digest")
+        return orig_compute_digest(self)
+
+    monkeypatch.setattr(Attestation, "compute_digest", _boom_on_second_digest)
+    dec_digest = evaluate_signed(ed_env, trusted_keys=[ed_pk])
+    assert dec_digest.allowed is False
+    assert "falha nativa simulada em compute_digest" in dec_digest.reason
+    monkeypatch.undo()
+
+    # 2. verify_ed25519() raising inside evaluate_signed()
+    monkeypatch.setattr(Attestation, "verify_ed25519", _boom)
+    dec_ed = evaluate_signed(ed_env, trusted_keys=[ed_pk])
+    assert dec_ed.allowed is False
+    assert "falha nativa simulada em evaluate_signed" in dec_ed.reason
+    monkeypatch.undo()
+
+    # 3. verify_mldsa65() raising inside evaluate_signed()
+    monkeypatch.setattr(Attestation, "verify_mldsa65", _boom)
+    dec_pq = evaluate_signed(pq_env, trusted_keys=[pq_pk])
+    assert dec_pq.allowed is False
+    assert "falha nativa simulada em evaluate_signed" in dec_pq.reason
+
+
+@pytest.mark.parametrize("initial_record_hash", [None, "", "   "])
+@pytest.mark.parametrize("alg", [SIG_ALG_ED25519, SIG_ALG_MLDSA65])
+def test_signed_attestation_sign_populates_missing_record_hash(initial_record_hash, alg):
+    att = Attestation(
+        name="auto-record-hash",
+        item_count=2,
+        falsifier_count=2,
+        status="verified",
+        artifact_hash="c" * 64,
+        tree_commit="d" * 40,
+        counterexamples_executed=6,
+        counterexamples_survived=0,
+        counterexamples_equivalent=0,
+        record_hash=initial_record_hash,
+    )
+    expected_digest = att.compute_digest()
+
+    if alg == SIG_ALG_ED25519:
+        pk, sk = generate_ed25519_keypair()
+        env = SignedAttestation.sign(att, SIG_ALG_ED25519, pk, sk)
+    else:
+        pk, sk = generate_mldsa65_keypair()
+        env = SignedAttestation.sign(att, SIG_ALG_MLDSA65, pk, sk)
+
+    assert env.attestation.record_hash == expected_digest
+    assert env.digest == expected_digest
+    assert evaluate_signed(env, trusted_keys=[pk]) == GateDecision(allowed=True, reason="ok")
+    assert evaluate(env, trusted_keys=[pk]) == GateDecision(allowed=True, reason="ok")
