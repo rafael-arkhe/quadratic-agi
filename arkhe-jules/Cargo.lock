@@ -104,16 +104,12 @@ name = "arkhe-jules-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arkhe-jules-client",
  "arkhe-jules-core",
  "arkhe-jules-journal",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
- "async-trait",
- "chrono",
  "clap",
  "hex",
- "serde",
  "serde_json",
  "tokio",
  "tracing",
