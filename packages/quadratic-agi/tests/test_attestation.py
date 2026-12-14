@@ -130,11 +130,12 @@ def test_evaluate_verifier_rejects_empty_or_untrusted_keys():
     assert evaluate_verifier(signed, trusted_keys=[other_pk]).allowed is False
 
 
-def test_attest_evaluation_summary_strict_accepts_full_pass_with_key_provider():
-    from quadratic_agi.policy import StaticKeyProvider, VerificationPolicy
+def test_attest_evaluation_summary_strict_accepts_full_pass_with_key_provider(monkeypatch):
+    from quadratic_agi.policy import EnvKeyProvider, VerificationPolicy
 
     pk, sk = generate_mldsa65_keypair()
-    provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
+    monkeypatch.setenv("ARKHE_TRUSTED_MLDSA65_KEYS", pk.hex())
+    provider = EnvKeyProvider()
     signed, decision = attest_evaluation_summary(
         {"episodes": 4, "solved_episodes": 4, "verified": True},
         secret_key=sk,
@@ -149,11 +150,14 @@ def test_attest_evaluation_summary_strict_accepts_full_pass_with_key_provider():
     assert decision == GateDecision(True, "ok")
 
 
-def test_attest_evaluation_summary_strict_rejects_partial_failures_and_records_survived():
-    from quadratic_agi.policy import StaticKeyProvider, VerificationPolicy
+def test_attest_evaluation_summary_strict_rejects_partial_failures_and_records_survived(
+    monkeypatch,
+):
+    from quadratic_agi.policy import EnvKeyProvider, VerificationPolicy
 
     pk, sk = generate_mldsa65_keypair()
-    provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
+    monkeypatch.setenv("ARKHE_TRUSTED_MLDSA65_KEYS", pk.hex())
+    provider = EnvKeyProvider()
     signed, decision = attest_evaluation_summary(
         {"episodes": 5, "solved_episodes": 3, "verified": True},
         secret_key=sk,
@@ -168,11 +172,12 @@ def test_attest_evaluation_summary_strict_rejects_partial_failures_and_records_s
     assert decision.allowed is False
 
 
-def test_attest_evaluation_summary_strict_rejects_non_positive_episodes():
-    from quadratic_agi.policy import StaticKeyProvider
+def test_attest_evaluation_summary_strict_rejects_non_positive_episodes(monkeypatch):
+    from quadratic_agi.policy import EnvKeyProvider
 
     pk, sk = generate_mldsa65_keypair()
-    provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
+    monkeypatch.setenv("ARKHE_TRUSTED_MLDSA65_KEYS", pk.hex())
+    provider = EnvKeyProvider()
 
     for bad_episodes in (0, -2):
         signed, decision = attest_evaluation_summary(
@@ -185,8 +190,8 @@ def test_attest_evaluation_summary_strict_rejects_non_positive_episodes():
         assert decision.allowed is False
 
 
-def test_attest_evaluation_summary_eliminates_self_trust_without_trusted_keys():
-
+def test_attest_evaluation_summary_eliminates_self_trust_without_trusted_keys(monkeypatch):
+    monkeypatch.delenv("ARKHE_TRUSTED_MLDSA65_KEYS", raising=False)
     pk, sk = generate_mldsa65_keypair()
     signed, decision = attest_evaluation_summary(
         {"episodes": 3, "solved_episodes": 3, "verified": True},
