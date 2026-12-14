@@ -397,7 +397,7 @@ impl TestEnv {
                     kms_key_version: Some(KMS_KEY_VERSION.into()),
                 },
             ],
-            Some(default_model_weights_hash()),
+            default_model_weights_hash(),
             &root_signing_key,
         )
         .unwrap();
@@ -1339,6 +1339,16 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
+        Ok(CreatedSession {
+            session_name: "sessions/blocking-1".into(),
+            session_url: None,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
         Ok(mock_executed_session(session_name))
     }
 
