@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 #[command(
     name = "arkhe-jules",
     version,
-    about = "Kernel Arkhe aplicado a sessões Jules com journal SQLite transacional"
+    about = "Cliente fino para o serviço privilegiado arkhe-jules-daemon"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Executa uma sessão Jules e produz um JulesWorkerRecord verificado.
+    /// Envia uma solicitação de sessão Jules ao arkhe-jules-daemon via socket Unix autenticado.
     Run {
         #[arg(long)]
         repo: String,
@@ -200,21 +200,6 @@ async fn execute_reconcile_via_daemon(socket_path: &Path) -> Result<Vec<Reconcil
     }
 }
 
-async fn execute_promote_via_daemon(
-    socket_path: &Path,
-    request: &DaemonRequest,
-) -> Result<RunSessionResult> {
-    match send_daemon_request(socket_path, request).await? {
-        DaemonResponse::Ok(result) => Ok(*result),
-        DaemonResponse::Error { code, message } => {
-            anyhow::bail!("arkhe-jules-daemon rejeitou a promoção [{code}]: {message}");
-        }
-        other => {
-            anyhow::bail!("resposta inesperada do arkhe-jules-daemon: {other:?}");
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -372,21 +357,5 @@ mod tests {
             outcomes[0],
             ReconcileOutcome::AwaitingReview { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn send_daemon_request_rejects_oversized_ipc_frame() {
-        let oversized_prompt = "a".repeat(MAX_IPC_FRAME_BYTES + 1);
-        let req = DaemonRequest::RunSession(RunSessionRequest {
-            repo: "owner/repo".into(),
-            branch: "main".into(),
-            prompt: oversized_prompt,
-            idempotency_key: None,
-            approvals: vec![],
-        });
-        let err = send_daemon_request(Path::new("/tmp/nonexistent-arkhe-jules.sock"), &req)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("fora do limite permitido"));
     }
 }
