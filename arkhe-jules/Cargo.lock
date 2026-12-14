@@ -104,16 +104,10 @@ name = "arkhe-jules-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arkhe-jules-client",
  "arkhe-jules-core",
- "arkhe-jules-journal",
- "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
- "async-trait",
- "chrono",
  "clap",
  "hex",
- "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -197,6 +191,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -205,6 +200,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
  "arkhe-jules-journal",
+ "arkhe-jules-kernel",
  "ed25519-dalek",
  "hex",
  "serde",
@@ -251,6 +247,7 @@ dependencies = [
  "arkhe-jules-core",
  "async-trait",
  "ed25519-dalek",
+ "libc",
  "serde",
  "thiserror",
  "tokio",

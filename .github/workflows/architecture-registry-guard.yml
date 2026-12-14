@@ -18,3 +18,4 @@ jobs:
     uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@3c125cf238c481f6b0c05ab1c32b045812c0e96d # centralize-solidity-registry-workflows
     with:
       repo: rafael-arkhe/quadratic-agi
+      registry_ref: 3c125cf238c481f6b0c05ab1c32b045812c0e96d
