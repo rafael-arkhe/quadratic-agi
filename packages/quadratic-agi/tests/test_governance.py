@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
     CognitiveDecision,
+    EvaluatorKeyRegistry,
     GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
@@ -247,11 +250,13 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             },
         },
     )
+    receipt, eval_pub = _make_signed_receipt("c" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="critical-stress-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     with pytest.raises(GovernanceLeaseError, match="CRITICAL_STRESS"):
@@ -260,6 +265,7 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -294,11 +300,13 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             },
         },
     )
+    receipt, eval_pub = _make_signed_receipt("d" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="blocked-action-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     with pytest.raises(GovernanceLeaseError, match=blocked_action):
@@ -307,6 +315,7 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -324,7 +333,13 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="error-bounds-test"))
+    receipt, eval_pub = _make_signed_receipt("e" * 64)
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="error-bounds-test",
+            trusted_evaluator_pubkeys=(eval_pub,),
+        )
+    )
     monkeypatch.setattr(
         client,
         "query_cognition",
@@ -346,6 +361,7 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -359,10 +375,12 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
+    receipt, eval_pub = _make_signed_receipt("f" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="fallback-flag-test",
             allow_deterministic_fallback=False,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     monkeypatch.setattr(
@@ -386,6 +404,7 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -403,7 +422,10 @@ def test_verify_and_gate_rejects_empty_and_invalid_constraint_outcomes_and_rolls
     assert not hasattr(gov_mod, "RollbackManager")
     assert not hasattr(coord, "checkpoints")
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="empty-constraints-test"))
+    lab_policy = VerificationPolicy.lab(require_evaluator_receipt=False)
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(runtime_id="empty-constraints-test", policy=lab_policy)
+    )
 
     with pytest.raises(GovernanceLeaseError, match="constraint_outcomes vazio"):
         client.verify_and_gate(
@@ -453,11 +475,13 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
             },
         },
     )
+    receipt, eval_pub = _make_signed_receipt("1" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="nominal-gate-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     res = client.verify_and_gate(
@@ -465,6 +489,7 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
         profile=MetacognitiveProfile(),
         constraint_outcomes={"safety": VerificationOutcome.PASS},
         evidence_bundle={"steps": []},
+        evaluation_receipt=receipt,
         rollback_coordinator=coord,
         checkpoint_id="cp_safe",
     )
@@ -472,6 +497,8 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
     assert res.allowed is True
     assert res.lease_id == "gate-nominal-gate-test-1"
     assert len(res.ledger_entry_hash) == 64
+    assert len(res.evaluator_receipt_hash) == 64
+    assert res.benchmark_suite_digest == "c" * 64
     assert res.policy_digest == client.config.policy.digest()
     assert res.cognitive_decision.anchor == "NOMINAL_ACTIVE"
     assert res.cognitive_decision.action == "MAINTAIN_STEADY_STATE"
@@ -503,11 +530,13 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
             },
         },
     )
+    receipt, eval_pub = _make_signed_receipt("3" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="l4-halt-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     with pytest.raises(GovernanceLeaseError, match="Portão L4"):
@@ -516,6 +545,7 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -625,6 +655,7 @@ def test_verify_and_gate_rejects_divergent_claims_from_evidence_bundle(
             "l4_gate": {"allowed": True, "action": "continue", "reason": "ok", "error": None},
         },
     )
+    receipt, eval_pub = _make_signed_receipt("4" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="claim-binding-test",
@@ -702,6 +733,7 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
+    pk = "11" * 32
     pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -745,6 +777,10 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     monkeypatch.delenv("ARKHE_RUNTIME_DIR", raising=False)
     pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
+    trusted_pub = "a" * 64
+    bundle = {"steps": [], "nostr_event": {"pubkey": trusted_pub}}
+
+    pk = "11" * 32
     with pytest.raises(
         GovernanceLeaseError,
         match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
@@ -763,4 +799,4 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
         trusted_rsi_pubkeys=(pinned_key,),
     )
     with pytest.raises(GovernanceLeaseError, match="Verificação RSI via bridge_worker IPC falhou"):
-        gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg)
+        gov_mod.verify_rsi_evidence(bundle, bridge_config=cfg)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import copy
+import hashlib
 import hmac
 import inspect
 import json
@@ -22,13 +23,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import blake3
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .policy import NON_PRODUCTION_TAG, VerificationPolicy
 
@@ -43,6 +46,176 @@ except ImportError:  # pragma: no cover - ambiente sem extensão PyO3 compilada
 _DOMAIN_CHECKPOINT = b"AKG:COGNITIVE:CHECKPOINT:v1\0"
 _DOMAIN_LAYER_STATE = b"AKG:COGNITIVE:LAYER-STATE:v1\0"
 _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
+_RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
+_RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
+_VALID_RECEIPT_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
+
+
+def _is_lower_hex_len(value: Any, length: int) -> bool:
+    if not isinstance(value, str) or len(value) != length:
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return value == value.lower()
+
+
+def _parse_env_csv_keys(var_name: str) -> tuple[str, ...]:
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return ()
+    return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
+class EvaluatorKeyRegistry:
+    """Registro dinâmico de chaves públicas Ed25519 do avaliador com rotação e revogação."""
+
+    def __init__(
+        self,
+        *,
+        trusted_pubkeys: Iterable[str] = (),
+        revoked_pubkeys: Iterable[str] = (),
+    ) -> None:
+        self._trusted: set[str] = set()
+        self._revoked: set[str] = set()
+        for pk in revoked_pubkeys:
+            self.revoke_key(pk)
+        for pk in trusted_pubkeys:
+            normalized = self._normalize_pubkey(pk)
+            if normalized not in self._revoked:
+                self._trusted.add(normalized)
+
+    @staticmethod
+    def _normalize_pubkey(pubkey_hex: str) -> str:
+        if not isinstance(pubkey_hex, str):
+            raise GovernanceLeaseError(f"Chave pública do avaliador inválida: {pubkey_hex!r}")
+        normalized = pubkey_hex.strip().lower()
+        if not _is_lower_hex_len(normalized, 64):
+            raise GovernanceLeaseError(
+                f"Chave pública Ed25519 inválida (esperado 64 hex): {pubkey_hex!r}"
+            )
+        try:
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(normalized))
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Chave pública Ed25519 malformada: {exc}") from exc
+        return normalized
+
+    def rotate_keys(
+        self,
+        new_trusted_pubkeys: Iterable[str],
+        *,
+        revoke_pubkeys: Iterable[str] = (),
+    ) -> None:
+        revoked = {self._normalize_pubkey(pk) for pk in revoke_pubkeys}
+        new_trusted = {self._normalize_pubkey(pk) for pk in new_trusted_pubkeys}
+        all_revoked = self._revoked | revoked
+        active = new_trusted - all_revoked
+        if not active:
+            raise GovernanceLeaseError(
+                "Rotação deixaria o registro sem chaves confiáveis de avaliador."
+            )
+        self._revoked = all_revoked
+        self._trusted = active
+
+    def revoke_key(self, pubkey_hex: str) -> None:
+        normalized = self._normalize_pubkey(pubkey_hex)
+        self._revoked.add(normalized)
+        self._trusted.discard(normalized)
+
+    @property
+    def trusted_pubkeys(self) -> frozenset[str]:
+        return frozenset(self._trusted)
+
+    def is_trusted(self, pubkey_hex: str) -> bool:
+        normalized = pubkey_hex.strip().lower()
+        return normalized in self._trusted and normalized not in self._revoked
+
+    def is_revoked(self, pubkey_hex: str) -> bool:
+        return pubkey_hex.strip().lower() in self._revoked
+
+
+def verify_evaluation_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    key_registry: EvaluatorKeyRegistry,
+    expected_checkpoint_digest: str,
+) -> dict[str, Any]:
+    """Verifica assinatura Ed25519, chave fixada/não revogada e vínculo de checkpoint do recibo."""
+    if not isinstance(receipt, Mapping):
+        raise GovernanceLeaseError("Recibo do avaliador ausente ou inválido.")
+    if not key_registry.trusted_pubkeys:
+        raise GovernanceLeaseError(
+            "Nenhuma chave pública confiável de avaliador está fixada (fail-closed)."
+        )
+    if receipt.get("schema_version") != _RECEIPT_SCHEMA_VERSION:
+        raise GovernanceLeaseError(
+            f"schema_version do recibo não suportada: {receipt.get('schema_version')!r}"
+        )
+    for field_name in (
+        "checkpoint_digest",
+        "parent_digest",
+        "benchmark_suite_digest",
+        "evaluator_pubkey_hex",
+    ):
+        if not _is_lower_hex_len(receipt.get(field_name), 64):
+            raise GovernanceLeaseError(f"Campo '{field_name}' inválido no recibo do avaliador.")
+    if not _is_lower_hex_len(receipt.get("signature_hex"), 128):
+        raise GovernanceLeaseError("Assinatura Ed25519 malformada no recibo do avaliador.")
+
+    if receipt["checkpoint_digest"] != expected_checkpoint_digest:
+        raise GovernanceLeaseError("checkpoint_digest do recibo diverge do checkpoint submetido.")
+
+    pubkey_hex = str(receipt["evaluator_pubkey_hex"])
+    if key_registry.is_revoked(pubkey_hex):
+        raise GovernanceLeaseError(f"Chave pública do avaliador revogada: {pubkey_hex}")
+    if not key_registry.is_trusted(pubkey_hex):
+        raise GovernanceLeaseError(
+            f"Chave pública do avaliador não está em trusted_evaluator_pubkeys: {pubkey_hex}"
+        )
+
+    signing_payload = {k: v for k, v in receipt.items() if k != "signature_hex"}
+    signing_bytes = _RECEIPT_SIGNATURE_DOMAIN + canonical_json_bytes(signing_payload)
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
+    try:
+        pub.verify(bytes.fromhex(str(receipt["signature_hex"])), signing_bytes)
+    except InvalidSignature as exc:
+        raise GovernanceLeaseError(
+            "Assinatura Ed25519 do recibo de avaliação inválida ou adulterada."
+        ) from exc
+
+    gpd = receipt.get("guardrail_policy_delta")
+    env = receipt.get("constitutional_envelope")
+    if not isinstance(gpd, Mapping) or gpd.get("weakens_rejecting_guardrail") is not False:
+        raise GovernanceLeaseError("Recibo indica enfraquecimento de guardrail (INV-ARKHE-15).")
+    if not isinstance(env, Mapping) or env.get("within_constitutional_bounds") is not True:
+        raise GovernanceLeaseError(
+            "Recibo indica violação do envelope constitucional (INV-ARKHE-17)."
+        )
+
+    profile = receipt.get("metacognitive_profile")
+    constraints = receipt.get("constraint_outcomes")
+    if (
+        not isinstance(profile, Mapping)
+        or profile.get("metacognitive_accuracy") not in _VALID_RECEIPT_OUTCOMES
+        or profile.get("error_recovery") not in _VALID_RECEIPT_OUTCOMES
+    ):
+        raise GovernanceLeaseError("metacognitive_profile inválido no recibo do avaliador.")
+    if not isinstance(constraints, Mapping) or not constraints:
+        raise GovernanceLeaseError("constraint_outcomes ausente ou vazio no recibo do avaliador.")
+    for cname, outcome in constraints.items():
+        if not isinstance(cname, str) or outcome not in _VALID_RECEIPT_OUTCOMES:
+            raise GovernanceLeaseError(
+                f"constraint_outcomes inválido no recibo: {cname!r}={outcome!r}"
+            )
+
+    receipt_hash = hashlib.sha256(canonical_json_bytes(dict(receipt))).hexdigest()
+    return {
+        "receipt_hash": receipt_hash,
+        "benchmark_suite_digest": str(receipt["benchmark_suite_digest"]),
+        "metacognitive_profile": dict(profile),
+        "constraint_outcomes": dict(constraints),
+    }
 
 
 class VerificationOutcome(str, Enum):
@@ -493,6 +666,8 @@ class GateVerificationResult:
     lease_id: str
     ledger_entry_hash: str
     policy_digest: str = ""
+    evaluator_receipt_hash: str = ""
+    benchmark_suite_digest: str = ""
 
 
 def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
@@ -703,6 +878,7 @@ def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
 def _verify_rsi_evidence_via_ipc(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str],
     bounds: Any,
     config: CognitionBridgeConfig,
     trusted_pubkeys: Sequence[str] | None = None,
@@ -726,6 +902,7 @@ def _verify_rsi_evidence_via_ipc(
     payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
         "bundle": bundle_payload,
+        "trusted_pubkeys": list(trusted_pubkeys),
     }
     serialized_bounds = _serialize_bounds_for_ipc(bounds)
     if serialized_bounds is not None:
@@ -791,6 +968,7 @@ def _verify_rsi_evidence_via_ipc(
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
     trusted_pubkeys: Sequence[str] | None = None,
     policy: VerificationPolicy | None = None,
@@ -1010,14 +1188,16 @@ class CognitionBridgeClient:
         checkpoint_digest: str,
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
-        evidence_bundle: Mapping[str, Any],
+        evidence_bundle: Mapping[str, Any] | None,
+        evaluation_receipt: Mapping[str, Any] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
         rollback_coordinator: CheckpointCoordinator | None = None,
         checkpoint_id: str | None = None,
         telemetry: Mapping[str, float] | None = None,
         external_goal: str | None = None,
         trusted_pubkeys: Sequence[str] | None = None,
     ) -> GateVerificationResult:
-        """Executa o portão fail-closed: perfil + restrições + `arkhe_ann_py` + `bridge_worker`."""
+        """Executa o portão fail-closed: recibo do avaliador + perfil + restrições + RSI + `bridge_worker`."""
 
         def _fail(reason: str) -> None:
             if rollback_coordinator is not None and checkpoint_id:
@@ -1029,24 +1209,72 @@ class CognitionBridgeClient:
                     ) from rollback_exc
             raise GovernanceLeaseError(reason)
 
+        evaluator_receipt_hash = ""
+        benchmark_suite_digest = ""
+        effective_profile = profile
+        effective_constraints = constraint_outcomes
+
+        if self.config.policy.require_evaluator_receipt:
+            if evaluation_receipt is None:
+                _fail(
+                    "Recibo assinado do avaliador isolado é obrigatório em modo estrito "
+                    "(métricas autodeclaradas rejeitadas)."
+                )
+            registry = (
+                evaluator_key_registry
+                if evaluator_key_registry is not None
+                else EvaluatorKeyRegistry(
+                    trusted_pubkeys=self.config.trusted_evaluator_pubkeys,
+                    revoked_pubkeys=self.config.revoked_evaluator_pubkeys,
+                )
+            )
+            try:
+                verified_receipt = verify_evaluation_receipt(
+                    evaluation_receipt,
+                    key_registry=registry,
+                    expected_checkpoint_digest=checkpoint_digest,
+                )
+            except GovernanceLeaseError as exc:
+                _fail(str(exc))
+                raise  # pragma: no cover
+
+            evaluator_receipt_hash = verified_receipt["receipt_hash"]
+            benchmark_suite_digest = verified_receipt["benchmark_suite_digest"]
+            r_profile = verified_receipt["metacognitive_profile"]
+            effective_profile = MetacognitiveProfile(
+                metacognitive_accuracy=VerificationOutcome(r_profile["metacognitive_accuracy"]),
+                error_recovery=VerificationOutcome(r_profile["error_recovery"]),
+            )
+            effective_constraints = {
+                k: VerificationOutcome(v)
+                for k, v in verified_receipt["constraint_outcomes"].items()
+            }
+
         if (
-            profile.metacognitive_accuracy != VerificationOutcome.PASS
-            or profile.error_recovery != VerificationOutcome.PASS
+            effective_profile.metacognitive_accuracy != VerificationOutcome.PASS
+            or effective_profile.error_recovery != VerificationOutcome.PASS
         ):
             _fail(
-                f"Perfil metacognitivo rejeitado: accuracy={profile.metacognitive_accuracy.value}, "
-                f"recovery={profile.error_recovery.value}"
+                f"Perfil metacognitivo rejeitado: accuracy={effective_profile.metacognitive_accuracy.value}, "
+                f"recovery={effective_profile.error_recovery.value}"
             )
 
-        if not isinstance(constraint_outcomes, Mapping) or not constraint_outcomes:
+        if not isinstance(effective_constraints, Mapping) or not effective_constraints:
             _fail("Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed.")
 
-        for cname, outcome in constraint_outcomes.items():
+        for cname, outcome in effective_constraints.items():
             if not isinstance(outcome, VerificationOutcome) or outcome != VerificationOutcome.PASS:
                 outcome_repr = (
                     outcome.value if isinstance(outcome, VerificationOutcome) else repr(outcome)
                 )
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome_repr}")
+
+        if (
+            evidence_bundle is None
+            or not isinstance(evidence_bundle, Mapping)
+            or not evidence_bundle
+        ):
+            _fail("evidence_bundle ausente ou vazio rejeitado em modo fail-closed.")
 
         if self.config.policy.is_production and _is_non_production_evidence_bundle(evidence_bundle):
             _fail(
@@ -1136,7 +1364,9 @@ class CognitionBridgeClient:
                     "accumulator_hash": verified["accumulator_hash"],
                     "action": decision.action,
                     "anchor": decision.anchor,
+                    "benchmark_suite_digest": benchmark_suite_digest,
                     "checkpoint_digest": checkpoint_digest,
+                    "evaluator_receipt_hash": evaluator_receipt_hash,
                     "lease_id": lease_id,
                     "policy_digest": policy_digest,
                     "runtime_id": self.config.runtime_id,
@@ -1152,4 +1382,6 @@ class CognitionBridgeClient:
             lease_id=lease_id,
             ledger_entry_hash=ledger_entry_hash,
             policy_digest=policy_digest,
+            evaluator_receipt_hash=evaluator_receipt_hash,
+            benchmark_suite_digest=benchmark_suite_digest,
         )
