@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import math
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
-
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
     CheckpointHandle,

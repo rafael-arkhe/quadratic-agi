@@ -14,8 +14,9 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "archive"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -76,7 +77,9 @@ def scan_cargo_manifests(repo_root: Path) -> list[tuple[str, str]]:
 
 
 def canonical_json_sha256(obj: object) -> str:
-    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -115,7 +118,9 @@ def validate_constitutional_manifest(
     ):
         val = cm.get(sha_field, "")
         if isinstance(val, str) and not SHA256_RE.match(val):
-            errors.append(f"[constitutional_manifest].{sha_field} inválido (esperado 64 hex): {val!r}")
+            errors.append(
+                f"[constitutional_manifest].{sha_field} inválido (esperado 64 hex): {val!r}"
+            )
 
     min_core_rev = cm.get("min_arkhe_core_rev", "")
     if isinstance(min_core_rev, str) and not GIT_REV_RE.match(min_core_rev):
@@ -193,10 +198,14 @@ def validate_constitutional_manifest(
         start_idx = arch_text.find(ARCH_SECTION_START)
         end_idx = arch_text.find(ARCH_SECTION_END_MARKER, start_idx) if start_idx != -1 else -1
         if start_idx == -1 or end_idx == -1:
-            errors.append("Seção 4 de invariantes constitucionais não encontrada em docs/ARCHITECTURE.md")
+            errors.append(
+                "Seção 4 de invariantes constitucionais não encontrada em docs/ARCHITECTURE.md"
+            )
         else:
             section = arch_text[start_idx:end_idx]
-            missing_ids = [inv_id for inv_id in EXPECTED_INVARIANT_IDS if f"**{inv_id} (" not in section]
+            missing_ids = [
+                inv_id for inv_id in EXPECTED_INVARIANT_IDS if f"**{inv_id} (" not in section
+            ]
             if missing_ids:
                 errors.append(
                     f"docs/ARCHITECTURE.md sem cobertura de 100% dos 18 invariantes: ausentes {', '.join(missing_ids)}"
@@ -452,8 +461,12 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(args.repo_root).resolve()
     repo_name = args.repo or detect_repo_name(repo_root)
-    registry_path = Path(args.registry).resolve() if args.registry else repo_root / "architecture-registry.toml"
-    manifest_override = Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
+    registry_path = (
+        Path(args.registry).resolve() if args.registry else repo_root / "architecture-registry.toml"
+    )
+    manifest_override = (
+        Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
+    )
 
     try:
         errors = validate_repository(repo_root, repo_name, registry_path, manifest_override)

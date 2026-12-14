@@ -6,14 +6,15 @@ import hashlib
 import json
 import math
 import os
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import blake3
 
 from ..policy import (
+    NON_PRODUCTION_TAG,
     KeyProvider,
     KeyProviderError,
-    NON_PRODUCTION_TAG,
     VerificationPolicy,
     generate_ephemeral_bip340_secret_key,
     parse_bip340_secret_key_hex,
@@ -24,7 +25,7 @@ RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 METRIC_SCALE = 1_000_000.0
 FIXED_POINT_SCALE = 1_000_000
 
-DEFAULT_CONVERGENCE_BOUNDS: Dict[str, int] = {
+DEFAULT_CONVERGENCE_BOUNDS: dict[str, int] = {
     "max_entropy_fp": 100 * FIXED_POINT_SCALE,
     "max_loss_delta_fp": 100_000,
     "max_weight_norm_fp": 100 * FIXED_POINT_SCALE,
@@ -40,10 +41,10 @@ _SECP256K1_G = (
 )
 
 
-_PUBKEY_CACHE: Dict[int, Tuple[int, bytes]] = {}
+_PUBKEY_CACHE: dict[int, tuple[int, bytes]] = {}
 
 
-def _jac_double(p: Tuple[int, int, int]) -> Tuple[int, int, int]:
+def _jac_double(p: tuple[int, int, int]) -> tuple[int, int, int]:
     x1, y1, z1 = p
     if z1 == 0 or y1 == 0:
         return (0, 1, 0)
@@ -57,7 +58,7 @@ def _jac_double(p: Tuple[int, int, int]) -> Tuple[int, int, int]:
     return (x3, y3, z3)
 
 
-def _jac_add(p1: Tuple[int, int, int], p2: Tuple[int, int, int]) -> Tuple[int, int, int]:
+def _jac_add(p1: tuple[int, int, int], p2: tuple[int, int, int]) -> tuple[int, int, int]:
     x1, y1, z1 = p1
     x2, y2, z2 = p2
     if z1 == 0:
@@ -86,7 +87,7 @@ def _jac_add(p1: Tuple[int, int, int], p2: Tuple[int, int, int]) -> Tuple[int, i
     return (x3, y3, z3)
 
 
-def _point_mul(k: int, point: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+def _point_mul(k: int, point: tuple[int, int] | None) -> tuple[int, int] | None:
     if point is None or k == 0:
         return None
     res = (0, 1, 0)
@@ -136,7 +137,10 @@ def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> Tupl
     assert R is not None
     k = k0 if (R[1] % 2 == 0) else (_SECP256K1_N - k0)
     r_bytes = R[0].to_bytes(32, "big")
-    e = int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big") % _SECP256K1_N
+    e = (
+        int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big")
+        % _SECP256K1_N
+    )
     s = (k + e * d) % _SECP256K1_N
     sig_bytes = r_bytes + s.to_bytes(32, "big")
     return pk_bytes.hex(), sig_bytes.hex()
@@ -178,8 +182,8 @@ def _compute_transition_hash(
 
 def _resolve_bip340_signing_key(
     *,
-    signing_key_hex: Optional[str],
-    key_provider: Optional[KeyProvider],
+    signing_key_hex: str | None,
+    key_provider: KeyProvider | None,
     policy: VerificationPolicy,
 ) -> bytes:
     """Resolve e valida a chave secreta BIP-340 segundo `VerificationPolicy` e `KeyProvider`.
@@ -213,7 +217,7 @@ def _resolve_bip340_signing_key(
 
 
 def build_rsi_evidence_bundle(
-    trajectories: Sequence[Dict[str, Any]],
+    trajectories: Sequence[dict[str, Any]],
     *,
     mode: str = "rlvr",
     optimizer: str = "quadratic_rlvr",
@@ -223,15 +227,17 @@ def build_rsi_evidence_bundle(
     script_version: str = "0.7.3",
     timestamp: str = "2026-01-01T00:00:00Z",
     created_at: int = 1_767_225_600,
-    convergence_bounds: Optional[Dict[str, int]] = None,
-    signing_key_hex: Optional[str] = None,
-    key_provider: Optional[KeyProvider] = None,
-    policy: Optional[VerificationPolicy] = None,
-) -> Dict[str, Any]:
+    convergence_bounds: dict[str, int] | None = None,
+    signing_key_hex: str | None = None,
+    key_provider: KeyProvider | None = None,
+    policy: VerificationPolicy | None = None,
+) -> dict[str, Any]:
     """Converte trajetórias de treino em um `RsiEvidenceBundle` v2 verificável por `arkhe_ann_py`."""
     active_policy = policy if policy is not None else VerificationPolicy.strict()
     if not trajectories:
-        raise ValueError("Não é possível construir pacote de evidências RSI a partir de trajetórias vazias.")
+        raise ValueError(
+            "Não é possível construir pacote de evidências RSI a partir de trajetórias vazias."
+        )
     if quasi_periodic_modulus <= 0:
         raise ValueError("quasi_periodic_modulus deve ser > 0.")
 
@@ -247,26 +253,34 @@ def build_rsi_evidence_bundle(
 
     acc_hash = b"\x00" * 32
     winding_index = 0
-    steps: List[Dict[str, Any]] = []
+    steps: list[dict[str, Any]] = []
     concatenated_delta_digests = bytearray()
 
     last_purity = 1.0
     last_visibility = 1.0
     last_effective_rank = float(dim)
-    prev_loss_e6: Optional[int] = None
-    ema_loss: Optional[float] = None
+    prev_loss_e6: int | None = None
+    ema_loss: float | None = None
 
     for idx, item in enumerate(trajectories, start=1):
         if "loss" in item:
             raw_loss = item["loss"]
-            if not isinstance(raw_loss, (int, float)) or isinstance(raw_loss, bool) or not math.isfinite(float(raw_loss)):
+            if (
+                not isinstance(raw_loss, (int, float))
+                or isinstance(raw_loss, bool)
+                or not math.isfinite(float(raw_loss))
+            ):
                 raise ValueError(f"Perda não finita no passo {idx}: {raw_loss!r}")
             loss = max(0.0, float(raw_loss))
             reward = float(item.get("reward", max(0.0, 1.0 - loss)))
             ema_loss = loss
         else:
             raw_reward = item.get("reward", 0.0)
-            if not isinstance(raw_reward, (int, float)) or isinstance(raw_reward, bool) or not math.isfinite(float(raw_reward)):
+            if (
+                not isinstance(raw_reward, (int, float))
+                or isinstance(raw_reward, bool)
+                or not math.isfinite(float(raw_reward))
+            ):
                 raise ValueError(f"Recompensa não finita no passo {idx}: {raw_reward!r}")
             reward = float(raw_reward)
             inst_loss = max(0.0, 1.0 - reward)
@@ -461,7 +475,7 @@ def build_rsi_evidence_bundle(
     }
 
 
-def compute_eval_verdict_digest(bundle: Dict[str, Any]) -> str:
+def compute_eval_verdict_digest(bundle: dict[str, Any]) -> str:
     """Retorna o digest BLAKE3 canônico de 32 bytes (64 hex) do acumulador final."""
     final_hash = bundle.get("final_accumulator_hash")
     if not isinstance(final_hash, str) or len(final_hash) != 64:
