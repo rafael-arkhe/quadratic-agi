@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verifica se cada crate em `arkhe/crates/*/Cargo.toml` está declarada em
-`workspace.members` ou `workspace.exclude` de `arkhe/Cargo.toml`.
+`workspace.members` ou `workspace.exclude` do `Cargo.toml` raiz.
 """
 
 from __future__ import annotations
@@ -12,7 +12,8 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_WORKSPACE_DIR = ROOT / "arkhe"
+DEFAULT_WORKSPACE_DIR = ROOT
+ARKHE_CRATES_SUBDIR = Path("arkhe") / "crates"
 
 
 def _normalize_entry(entry: str) -> str:
@@ -23,7 +24,7 @@ def _normalize_entry(entry: str) -> str:
 
 
 def find_undeclared_crates(workspace_dir: Path) -> tuple[list[str], list[str]]:
-    """Retorna `(all_crates, missing_crates)` como caminhos POSIX relativos ao workspace."""
+    """Retorna `(all_crates, missing_crates)` como caminhos POSIX relativos ao workspace raiz."""
     manifest_path = workspace_dir / "Cargo.toml"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifesto do workspace não encontrado: {manifest_path}")
@@ -35,7 +36,7 @@ def find_undeclared_crates(workspace_dir: Path) -> tuple[list[str], list[str]]:
 
     declared_patterns = [_normalize_entry(item) for item in (*raw_members, *raw_exclude)]
 
-    crates_dir = workspace_dir / "crates"
+    crates_dir = workspace_dir / ARKHE_CRATES_SUBDIR
     all_crates: list[str] = []
     missing_crates: list[str] = []
 
@@ -61,10 +62,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERRO: {exc}", file=sys.stderr)
         return 1
 
+    crates_display = workspace_dir / ARKHE_CRATES_SUBDIR
     if missing_crates:
         manifest_display = workspace_dir / "Cargo.toml"
         print(
-            f"ERRO: crate(s) em '{workspace_dir / 'crates'}' ausente(s) de "
+            f"ERRO: crate(s) em '{crates_display}' ausente(s) de "
             f"workspace.members ou workspace.exclude em '{manifest_display}':",
             file=sys.stderr,
         )
@@ -73,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"OK: todos os {len(all_crates)} membros de '{workspace_dir / 'crates'}' "
+        f"OK: todos os {len(all_crates)} membros de '{crates_display}' "
         f"estão declarados em '{workspace_dir / 'Cargo.toml'}'."
     )
     return 0

@@ -17,16 +17,16 @@ import check_arkhe_workspace_members as guard  # noqa: E402
 
 class TestCheckArkheWorkspaceMembers(unittest.TestCase):
     def test_real_arkhe_workspace_approves_all_crates(self) -> None:
-        all_crates, missing_crates = guard.find_undeclared_crates(ROOT / "arkhe")
+        all_crates, missing_crates = guard.find_undeclared_crates(ROOT)
         self.assertEqual(len(all_crates), 10)
         self.assertEqual(missing_crates, [])
-        self.assertIn("crates/arkhe-rfc0002-attestation", all_crates)
+        self.assertIn("arkhe/crates/arkhe-rfc0002-attestation", all_crates)
 
     def test_fails_when_member_is_removed_from_workspace_toml(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             for name in ("crate-a", "crate-b"):
-                crate_dir = ws / "crates" / name
+                crate_dir = ws / "arkhe" / "crates" / name
                 crate_dir.mkdir(parents=True)
                 (crate_dir / "Cargo.toml").write_text(
                     f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
@@ -34,7 +34,7 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
                 )
 
             (ws / "Cargo.toml").write_text(
-                '[workspace]\nmembers = [\n    "crates/crate-a",\n]\n',
+                '[workspace]\nmembers = [\n    "arkhe/crates/crate-a",\n]\n',
                 encoding="utf-8",
             )
 
@@ -44,13 +44,13 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
                 code = guard.main([str(ws)])
 
             self.assertEqual(code, 1)
-            self.assertIn("crates/crate-b", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-b", stderr.getvalue())
 
     def test_accepts_crate_declared_in_workspace_exclude(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             for name in ("crate-a", "crate-excluded"):
-                crate_dir = ws / "crates" / name
+                crate_dir = ws / "arkhe" / "crates" / name
                 crate_dir.mkdir(parents=True)
                 (crate_dir / "Cargo.toml").write_text(
                     f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
@@ -58,7 +58,8 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
                 )
 
             (ws / "Cargo.toml").write_text(
-                '[workspace]\nmembers = ["crates/crate-a"]\nexclude = ["crates/crate-excluded"]\n',
+                '[workspace]\nmembers = ["arkhe/crates/crate-a"]\n'
+                'exclude = ["arkhe/crates/crate-excluded"]\n',
                 encoding="utf-8",
             )
 
