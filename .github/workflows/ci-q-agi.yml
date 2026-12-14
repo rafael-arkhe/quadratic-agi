@@ -4,12 +4,14 @@ on:
     paths:
       - "packages/q-agi/**"
       - "packages/arkhe-attestation/**"
+      - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "uv.lock"
       - ".github/workflows/ci-q-agi.yml"
   pull_request:
     paths:
       - "packages/q-agi/**"
       - "packages/arkhe-attestation/**"
+      - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "uv.lock"
       - ".github/workflows/ci-q-agi.yml"
 

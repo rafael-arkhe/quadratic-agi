@@ -3,6 +3,9 @@ name = "arkhe-crypto"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 sha2.workspace = true
 blake3.workspace = true
@@ -15,5 +18,7 @@ serde_json = "1"
 
 [dev-dependencies]
 arkhe-core.workspace = true
+arkhe-crypto = { path = ".", features = ["test-utils"] }
 arkhe-mmr.workspace = true
 arkhe-verify-primitives.workspace = true
+tempfile = "3"
