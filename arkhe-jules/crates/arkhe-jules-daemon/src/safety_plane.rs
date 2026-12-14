@@ -3,7 +3,8 @@ use arkhe_jules_kernel::{
     targets_safety_plane_override, ContainmentRejection, IndependentSafetyPlane, SafetyClearance,
 };
 use arkhe_jules_safety_sidecar::{SidecarEvalRequest, SidecarEvalResponse};
-use std::io::{Read, Write};
+use arkhe_safety_protocol::{decode_json_line, encode_json_line};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,8 +12,9 @@ use std::time::Duration;
 pub const DEFAULT_SAFETY_PLANE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fail-closed Unix-socket IPC client for an out-of-process `IndependentSafetyPlane`.
-/// Speaks the length-prefixed `SidecarEvalRequest` / `SidecarEvalResponse` protocol
-/// with strict read/write timeouts and `MAX_IPC_FRAME_BYTES` bounds.
+/// Speaks canonical newline-delimited JSON framing (`arkhe-safety-protocol`) over
+/// `SidecarEvalRequest` / `SidecarEvalResponse` with strict timeouts and
+/// `MAX_IPC_FRAME_BYTES` bounds.
 #[derive(Debug, Clone)]
 pub struct UnixSocketSafetyPlane {
     socket_path: PathBuf,
@@ -32,40 +34,37 @@ impl UnixSocketSafetyPlane {
     }
 }
 
-fn write_sync_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), String> {
-    if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {
+fn write_sync_json_line<W: Write, T: serde::Serialize>(
+    writer: &mut W,
+    msg: &T,
+) -> Result<(), String> {
+    let encoded =
+        encode_json_line(msg).map_err(|e| format!("failed to encode safety plane JSON: {e}"))?;
+    if encoded.is_empty() || encoded.len() > MAX_IPC_FRAME_BYTES {
         return Err(format!(
             "invalid safety plane frame size: {}",
-            payload.len()
+            encoded.len()
         ));
     }
-    let len = u32::try_from(payload.len()).map_err(|_| "frame length overflow".to_string())?;
     writer
-        .write_all(&len.to_be_bytes())
-        .map_err(|e| format!("failed to write frame length: {e}"))?;
-    writer
-        .write_all(payload)
-        .map_err(|e| format!("failed to write frame payload: {e}"))?;
+        .write_all(&encoded)
+        .map_err(|e| format!("failed to write safety plane JSON line: {e}"))?;
     writer
         .flush()
         .map_err(|e| format!("failed to flush safety plane socket: {e}"))?;
     Ok(())
 }
 
-fn read_sync_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, String> {
-    let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .map_err(|e| format!("failed to read safety plane response length: {e}"))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_IPC_FRAME_BYTES {
-        return Err(format!("invalid safety plane response frame size: {len}"));
+fn read_sync_json_line<R: Read>(reader: &mut R) -> Result<String, String> {
+    let mut limited = BufReader::new(reader.take((MAX_IPC_FRAME_BYTES + 1) as u64));
+    let mut line = String::new();
+    let n = limited
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read safety plane JSON line: {e}"))?;
+    if n == 0 || n > MAX_IPC_FRAME_BYTES {
+        return Err(format!("invalid safety plane response frame size: {n}"));
     }
-    let mut buf = vec![0u8; len];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| format!("failed to read safety plane response payload: {e}"))?;
-    Ok(buf)
+    Ok(line)
 }
 
 impl IndependentSafetyPlane for UnixSocketSafetyPlane {
@@ -95,14 +94,12 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
             intent: intent.clone(),
             policy_digest: *policy_digest,
         };
-        let encoded = serde_json::to_vec(&req)
-            .map_err(|e| ContainmentRejection::SafetyPlaneUnavailable(e.to_string()))?;
-        write_sync_frame(&mut stream, &encoded)
+        write_sync_json_line(&mut stream, &req)
             .map_err(ContainmentRejection::SafetyPlaneUnavailable)?;
 
-        let raw_resp =
-            read_sync_frame(&mut stream).map_err(ContainmentRejection::SafetyPlaneUnavailable)?;
-        let resp: SidecarEvalResponse = serde_json::from_slice(&raw_resp).map_err(|e| {
+        let raw_resp = read_sync_json_line(&mut stream)
+            .map_err(ContainmentRejection::SafetyPlaneUnavailable)?;
+        let resp: SidecarEvalResponse = decode_json_line(&raw_resp).map_err(|e| {
             ContainmentRejection::SafetyPlaneUnavailable(format!(
                 "invalid safety plane response JSON: {e}"
             ))
@@ -117,17 +114,16 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
     }
 }
 
-/// Evaluates a single `SidecarEvalRequest` over a Unix socket stream using the supplied
-/// deterministic policy callback.
+/// Evaluates a single `SidecarEvalRequest` over a Unix socket stream using canonical
+/// newline-delimited JSON framing and the supplied deterministic policy callback.
 pub fn serve_safety_plane_connection<F>(mut stream: UnixStream, evaluator: F) -> Result<(), String>
 where
     F: FnOnce(&SidecarEvalRequest) -> SidecarEvalResponse,
 {
-    let raw_req = read_sync_frame(&mut stream)?;
+    let raw_req = read_sync_json_line(&mut stream)?;
     let req: SidecarEvalRequest =
-        serde_json::from_slice(&raw_req).map_err(|e| format!("invalid request JSON: {e}"))?;
+        decode_json_line(&raw_req).map_err(|e| format!("invalid request JSON: {e}"))?;
     let resp = evaluator(&req);
-    let encoded = serde_json::to_vec(&resp).map_err(|e| format!("serialize response: {e}"))?;
-    write_sync_frame(&mut stream, &encoded)?;
+    write_sync_json_line(&mut stream, &resp)?;
     Ok(())
 }

@@ -19,6 +19,7 @@ arkhe-jules-kernel = { workspace = true }
 arkhe-jules-journal = { workspace = true }
 arkhe-jules-router = { workspace = true }
 arkhe-jules-safety-sidecar = { workspace = true }
+arkhe-safety-protocol = { workspace = true }
 arkhe-jules-verifier = { workspace = true }
 arkhe-jules-wormgraph = { workspace = true }
 anyhow = { workspace = true }

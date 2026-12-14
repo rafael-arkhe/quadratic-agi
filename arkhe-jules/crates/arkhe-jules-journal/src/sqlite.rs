@@ -189,7 +189,8 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
     let mut stmt = tx.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
-                session_name, session_url, failure_reason, request_payload, response_payload \
+                session_name, session_url, failure_reason, request_payload, response_payload, \
+                updated_at \
          FROM operations WHERE operation_id = ?1",
     )?;
     let row_opt = stmt
@@ -208,6 +209,7 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, Option<Vec<u8>>>(11)?,
                 row.get::<_, Option<Vec<u8>>>(12)?,
+                row.get::<_, i64>(13)?,
             ))
         })
         .optional()?;
@@ -507,23 +509,6 @@ impl SqliteJournal {
         safety_clearance_hash: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
-        self.acquire_lease_with_ttl(
-            operation_id,
-            parameters_digest,
-            lease_id,
-            DEFAULT_LEASE_TTL_SECS,
-        )
-    }
-
-    /// Atomically transitions `Admitted -> InFlight` with a unique lease token and explicit TTL
-    /// inside `BEGIN IMMEDIATE`.
-    pub fn acquire_lease_with_ttl(
-        &self,
-        operation_id: ContentHash,
-        parameters_digest: ContentHash,
-        lease_id: &str,
-        ttl_secs: i64,
-    ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let op_hex = operation_id.to_hex();
@@ -574,6 +559,29 @@ impl SqliteJournal {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically transitions `Admitted -> Leased` with a lease token string and explicit TTL
+    /// inside `BEGIN IMMEDIATE`.
+    pub fn acquire_lease_with_ttl(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+        ttl_secs: i64,
+    ) -> Result<(), JournalError> {
+        let lease = LeaseToken::from_persisted(lease_id).map_err(|_| {
+            JournalError::LeaseMismatch { operation_id }
+        })?;
+        let expires_at = now_unix_secs() + ttl_secs.max(1);
+        self.acquire_lease(
+            operation_id,
+            parameters_digest,
+            &lease,
+            ContentHash([0u8; 32]),
+            ContentHash([0u8; 32]),
+            expires_at,
+        )
     }
 
     /// Transactionally promotes `Leased -> InFlight` and persists `session_name` and optional
@@ -1053,9 +1061,6 @@ impl SqliteJournal {
                 from: row.entry.status,
                 to: target,
             });
-        }
-        if row.entry.lease_id.as_deref() != Some(lease_id) {
-            return Err(JournalError::LeaseMismatch { operation_id });
         }
         if row.entry.session_name.is_none() {
             return Err(JournalError::MissingSessionName { operation_id });

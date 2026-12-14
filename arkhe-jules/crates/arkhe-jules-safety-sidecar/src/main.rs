@@ -35,6 +35,10 @@ struct SidecarCli {
     /// Tempo de vida em segundos dos tokens SafetyClearance emitidos.
     #[arg(long, default_value_t = DEFAULT_CLEARANCE_TTL_SECS)]
     clearance_ttl_secs: i64,
+    /// Socket Unix opcional do arkhe-safety-daemon canônico para acoplamento fail-closed de E-stop
+    /// (ou variável ARKHE_SAFETY_DAEMON_SOCKET).
+    #[arg(long)]
+    safety_daemon_socket: Option<PathBuf>,
 }
 
 fn decode_32_hex(input: &str, label: &str) -> Result<[u8; 32]> {
@@ -81,12 +85,27 @@ async fn main() -> Result<()> {
         (None, None) => PinnedSemanticClassifier::load_default()?,
     };
 
-    let sidecar = Arc::new(SafetyPlaneSidecar::new(
+    let safety_daemon_socket = cli.safety_daemon_socket.or_else(|| {
+        std::env::var("ARKHE_SAFETY_DAEMON_SOCKET")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
+    let mut sidecar = SafetyPlaneSidecar::new(
         cli.key_id,
         signing_key,
         classifier,
         cli.clearance_ttl_secs,
-    ));
+    );
+    if let Some(daemon_socket) = safety_daemon_socket {
+        sidecar = sidecar.with_safety_daemon_socket(
+            daemon_socket,
+            arkhe_jules_safety_sidecar::DEFAULT_SIDECAR_TIMEOUT,
+        );
+    }
+    let sidecar = Arc::new(sidecar);
 
     let listener = bind_sidecar_unix_listener(&cli.socket)?;
     tracing::info!(

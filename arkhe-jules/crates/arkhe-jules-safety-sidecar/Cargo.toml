@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 arkhe-jules-core = { workspace = true }
 arkhe-jules-kernel = { workspace = true }
+arkhe-safety-protocol = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
