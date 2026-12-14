@@ -2365,6 +2365,7 @@ mod tests {
                 &lease,
                 policy_digest,
                 ContentHash::hash(b"poison-clearance"),
+                ContentHash::hash(b"poison-evidence"),
                 Timestamp::now().0 + 300,
             )
             .await
