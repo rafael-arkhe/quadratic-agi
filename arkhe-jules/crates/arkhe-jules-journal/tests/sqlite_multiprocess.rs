@@ -27,12 +27,13 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     let journal = SqliteJournal::open(&path).unwrap();
     assert_eq!(journal.journal_mode().unwrap().to_lowercase(), "wal");
-    assert_eq!(journal.schema_version().unwrap(), 2);
+    assert_eq!(journal.schema_version().unwrap(), 3);
 
     let op = ContentHash::hash(b"op-wal-1");
     let params = ContentHash::hash(b"params-wal-1");
     let policy = ContentHash::hash(b"policy-wal-1");
     let clearance = ContentHash::hash(b"clearance-wal-1");
+    let evidence = ContentHash::hash(b"evidence-wal-1");
     let lease_1 = LeaseToken::from_persisted("lease-1").unwrap();
     let lease_2 = LeaseToken::from_persisted("lease-2").unwrap();
     let expiry = i64::MAX / 2;
@@ -42,7 +43,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         AdmissionResult::New
     );
     journal
-        .acquire_lease(op, params, &lease_1, policy, clearance, expiry)
+        .acquire_lease(op, params, &lease_1, policy, clearance, evidence, expiry)
         .unwrap();
     assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Leased));
     journal
@@ -57,12 +58,13 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     // Re-open to verify durability and idempotent migrations.
     drop(journal);
     let reopened = SqliteJournal::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.schema_version().unwrap(), 3);
     let entry = reopened.get_entry(&op).unwrap().unwrap();
     assert_eq!(entry.status, Status::InFlight);
     assert_eq!(entry.lease_id.as_deref(), Some("lease-1"));
     assert_eq!(entry.policy_digest, Some(policy));
     assert_eq!(entry.safety_clearance_hash, Some(clearance));
+    assert_eq!(entry.pre_dispatch_evidence_digest, Some(evidence));
     assert_eq!(entry.session_name.as_deref(), Some("sessions/wal-1"));
     assert_eq!(
         entry.session_url.as_deref(),
@@ -71,7 +73,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     // Second acquire_lease on InFlight fails closed.
     assert!(matches!(
-        reopened.acquire_lease(op, params, &lease_2, policy, clearance, expiry),
+        reopened.acquire_lease(op, params, &lease_2, policy, clearance, evidence, expiry),
         Err(JournalError::InvalidTransition {
             from: Status::InFlight,
             to: Status::Leased,
@@ -132,6 +134,7 @@ fn multiprocess_worker_entry() {
     let journal = SqliteJournal::open_with_busy_timeout(&db_path, 15_000).unwrap();
     let policy = ContentHash::hash(b"stress-policy");
     let clearance = ContentHash::hash(b"stress-clearance");
+    let evidence = ContentHash::hash(b"stress-evidence");
     let expiry = i64::MAX / 2;
 
     for i in 0..shared_ops {
@@ -141,7 +144,7 @@ fn multiprocess_worker_entry() {
             AdmissionResult::New => {
                 let lease = LeaseToken::from_persisted(format!("lease-w{worker_id}-s{i}")).unwrap();
                 journal
-                    .acquire_lease(op, params, &lease, policy, clearance, expiry)
+                    .acquire_lease(op, params, &lease, policy, clearance, evidence, expiry)
                     .unwrap();
                 journal
                     .record_session(op, &lease, &format!("sessions/shared-{i}"), None)
@@ -166,7 +169,7 @@ fn multiprocess_worker_entry() {
         );
         let lease = LeaseToken::from_persisted(format!("lease-w{worker_id}-u{j}")).unwrap();
         journal
-            .acquire_lease(op, params, &lease, policy, clearance, expiry)
+            .acquire_lease(op, params, &lease, policy, clearance, evidence, expiry)
             .unwrap();
         journal
             .record_session(op, &lease, &format!("sessions/u-{worker_id}-{j}"), None)
@@ -307,10 +310,19 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     assert_eq!(journal.get_status(&op_abort).unwrap(), Some(Status::Failed));
 
     // 2. Mismatched lease_id rejected on all Leased/InFlight and reconciliation transitions.
+    let evidence = ContentHash::hash(b"evidence-mp");
     let op_lease = ContentHash::hash(b"op-lease");
     journal.admit_operation(op_lease, params).unwrap();
     journal
-        .acquire_lease(op_lease, params, &lease_ok, policy, clearance, now + 300)
+        .acquire_lease(
+            op_lease,
+            params,
+            &lease_ok,
+            policy,
+            clearance,
+            evidence,
+            now + 300,
+        )
         .unwrap();
     assert!(matches!(
         journal.set_request_payload(op_lease, b"late-payload".to_vec()),
@@ -371,6 +383,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_1,
             policy,
             clearance,
+            evidence,
             now + 10,
         )
         .unwrap();
@@ -408,6 +421,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_recovered_2,
             policy,
             clearance,
+            evidence,
             now + 300,
         )
         .unwrap();
@@ -423,6 +437,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_2,
             policy,
             clearance,
+            evidence,
             now + 5,
         )
         .unwrap();
