@@ -117,4 +117,7 @@ jobs:
 
       - name: Run Rust unified vector conformance tests
         working-directory: arkhe
-        run: cargo test --locked -p arkhe-crypto --test federated_vectors
+        run: |
+          cargo test --locked -p arkhe-crypto --test federated_vectors
+          cargo test -p arkhe-rfc0002-attestation --test federated_conformance
+          cargo test -p arkhe-rfc0002-attestation --features legacy-empty-ctx-verify
