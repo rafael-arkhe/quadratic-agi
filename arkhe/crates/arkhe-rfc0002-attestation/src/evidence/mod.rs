@@ -1345,4 +1345,36 @@ mod tests {
             "NEEDS_VERIFICATION"
         );
     }
+
+    #[test]
+    fn mldsa65_uses_named_rfc0002_context_and_gates_legacy_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().expect("keygen");
+        let trusted = vec![pk.clone()];
+        let msg = b"arkhe-rfc0002-named-context-test";
+
+        let named_sig = sign_mldsa65(&sk, msg).expect("sign");
+        assert!(verify_mldsa65(&pk, msg, &named_sig, &trusted));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let legacy_sig = raw_sk.try_sign(msg, &[]).unwrap();
+
+        #[cfg(not(feature = "legacy-empty-ctx-verify"))]
+        {
+            assert!(
+                !verify_mldsa65(&pk, msg, &legacy_sig, &trusted),
+                "legacy empty-context signature must be rejected by default"
+            );
+        }
+
+        #[cfg(feature = "legacy-empty-ctx-verify")]
+        {
+            let before = legacy_empty_ctx_verify_count();
+            assert!(
+                verify_mldsa65(&pk, msg, &legacy_sig, &trusted),
+                "legacy empty-context signature must be accepted under legacy-empty-ctx-verify"
+            );
+            assert_eq!(legacy_empty_ctx_verify_count(), before + 1);
+        }
+    }
 }
