@@ -421,6 +421,14 @@ impl DaemonService {
         }
 
         let journal_mode = journal.journal_mode()?.to_ascii_lowercase();
+        let expired_leases = journal.expire_stale_leases_now()?;
+        if !expired_leases.is_empty() {
+            tracing::warn!(
+                journal_mode = %journal_mode,
+                expired_lease_count = expired_leases.len(),
+                "expired stale pre-session Leased journal entries during daemon startup"
+            );
+        }
         let reconcilable = journal.list_reconcilable()?;
         let mut startup_quarantined_count = 0usize;
         let mut pending_reconciliation_count = 0usize;
@@ -428,11 +436,14 @@ impl DaemonService {
         for entry in reconcilable {
             match entry.status {
                 Status::InFlight => {
-                    journal.mark_manual_reconciliation_with_reason(
-                        entry.operation_id,
-                        CRASH_RECOVERY_QUARANTINE_REASON,
-                    )?;
-                    startup_quarantined_count += 1;
+                    if let Some(lease) = entry.lease_token() {
+                        journal.mark_manual_reconciliation_with_reason(
+                            entry.operation_id,
+                            &lease,
+                            CRASH_RECOVERY_QUARANTINE_REASON,
+                        )?;
+                        startup_quarantined_count += 1;
+                    }
                     pending_reconciliation_count += 1;
                 }
                 Status::ManualReconciliationRequired => {
@@ -773,9 +784,7 @@ impl DaemonService {
         let stored_req_bytes = match serde_json::to_vec(&stored_req) {
             Ok(bytes) => bytes,
             Err(err) => {
-                let _ = self
-                    .journal
-                    .mark_failed_with_reason(op_id, &err.to_string());
+                let _ = self.journal.fail_admitted(op_id, &err.to_string());
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: err.to_string(),
@@ -783,9 +792,7 @@ impl DaemonService {
             }
         };
         if let Err(err) = self.journal.set_request_payload(op_id, stored_req_bytes) {
-            let _ = self
-                .journal
-                .mark_failed_with_reason(op_id, &err.to_string());
+            let _ = self.journal.fail_admitted(op_id, &err.to_string());
             return DaemonResponse::Error {
                 code: "journal_error".into(),
                 message: err.to_string(),
@@ -820,7 +827,7 @@ impl DaemonService {
                 GateDecision::Permit(permit) => permit,
                 GateDecision::Reject(rejection) => {
                     let msg = format!("pre-dispatch gate rejected: {rejection}");
-                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                    let _ = self.journal.fail_admitted(op_id, &msg);
                     let code = if is_authority_or_safety_plane_rejection(&rejection) {
                         ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
                     } else {
@@ -830,7 +837,7 @@ impl DaemonService {
                 }
                 GateDecision::Allow { .. } => {
                     let msg = "unexpected Allow decision during pre-dispatch phase".to_string();
-                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                    let _ = self.journal.fail_admitted(op_id, &msg);
                     return DaemonResponse::Error {
                         code: "pre_dispatch_rejected".into(),
                         message: msg,
@@ -846,25 +853,31 @@ impl DaemonService {
         {
             Ok(created) => created,
             Err(SessionExecutionError::DispatchFailed(msg)) => {
-                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                let _ = self
+                    .journal
+                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg);
                 return DaemonResponse::Error {
                     code: "dispatch_failed".into(),
                     message: msg,
                 };
             }
             Err(SessionExecutionError::AmbiguousDispatchFailed(msg)) => {
-                let _ = self
-                    .journal
-                    .mark_manual_reconciliation_with_reason(op_id, &msg);
+                let _ = self.journal.mark_manual_reconciliation_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &msg,
+                );
                 return DaemonResponse::Error {
                     code: "dispatch_ambiguous".into(),
                     message: msg,
                 };
             }
             Err(SessionExecutionError::PostDispatchFailed(msg)) => {
-                let _ = self
-                    .journal
-                    .mark_manual_reconciliation_with_reason(op_id, &msg);
+                let _ = self.journal.mark_manual_reconciliation_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &msg,
+                );
                 return DaemonResponse::Error {
                     code: "post_dispatch_failed".into(),
                     message: msg,
@@ -874,14 +887,16 @@ impl DaemonService {
 
         if let Err(err) = self.journal.record_session(
             op_id,
-            permit.lease_id(),
+            permit.lease_token(),
             &created.session_name,
             created.session_url.as_deref(),
         ) {
             let reason = format!("failed to persist session_name in journal: {err}");
-            let _ = self
-                .journal
-                .mark_manual_reconciliation_with_reason(op_id, &reason);
+            let _ = self.journal.mark_manual_reconciliation_with_reason(
+                op_id,
+                permit.lease_token(),
+                &reason,
+            );
             return DaemonResponse::Error {
                 code: "journal_error".into(),
                 message: reason,
@@ -895,7 +910,9 @@ impl DaemonService {
         {
             Ok(executed) => executed,
             Err(SessionExecutionError::DispatchFailed(msg)) => {
-                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                let _ = self
+                    .journal
+                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg);
                 return DaemonResponse::Error {
                     code: "dispatch_failed".into(),
                     message: msg,
@@ -905,9 +922,11 @@ impl DaemonService {
                 SessionExecutionError::PostDispatchFailed(msg)
                 | SessionExecutionError::AmbiguousDispatchFailed(msg),
             ) => {
-                let _ = self
-                    .journal
-                    .mark_manual_reconciliation_with_reason(op_id, &msg);
+                let _ = self.journal.mark_manual_reconciliation_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &msg,
+                );
                 return DaemonResponse::Error {
                     code: "post_dispatch_failed".into(),
                     message: msg,
@@ -962,9 +981,11 @@ impl DaemonService {
         ) {
             Ok(r) => r,
             Err(err) => {
-                let _ = self
-                    .journal
-                    .mark_failed_with_reason(op_id, &err.to_string());
+                let _ = self.journal.mark_failed_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &err.to_string(),
+                );
                 return DaemonResponse::Error {
                     code: "record_build_failed".into(),
                     message: err.to_string(),
@@ -979,9 +1000,11 @@ impl DaemonService {
         {
             Ok(signed) => signed,
             Err(err) => {
-                let _ = self
-                    .journal
-                    .mark_manual_reconciliation_with_reason(op_id, &err.to_string());
+                let _ = self.journal.mark_manual_reconciliation_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &err.to_string(),
+                );
                 return DaemonResponse::Error {
                     code: "kms_signing_failed".into(),
                     message: err.to_string(),
@@ -999,7 +1022,9 @@ impl DaemonService {
             GateDecision::Allow { .. } => {}
             GateDecision::Reject(rejection) => {
                 let msg = format!("post-execution gate rejected: {rejection}");
-                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                let _ = self
+                    .journal
+                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg);
                 return DaemonResponse::Error {
                     code: "post_execution_rejected".into(),
                     message: msg,
@@ -1007,7 +1032,9 @@ impl DaemonService {
             }
             GateDecision::Permit(_) => {
                 let msg = "unexpected Permit decision during post-execution phase".to_string();
-                let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                let _ = self
+                    .journal
+                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg);
                 return DaemonResponse::Error {
                     code: "post_execution_rejected".into(),
                     message: msg,
@@ -1059,9 +1086,11 @@ impl DaemonService {
         tracing::info!(?review_decision, "review decision");
 
         if review_decision == ReviewDecision::AutoReject {
-            let _ = self
-                .journal
-                .mark_failed_with_reason(op_id, "review router rejected execution result");
+            let _ = self.journal.mark_failed_with_reason(
+                op_id,
+                permit.lease_token(),
+                "review router rejected execution result",
+            );
             return DaemonResponse::Error {
                 code: "review_rejected".into(),
                 message: "review router rejected execution result".into(),
@@ -1074,9 +1103,11 @@ impl DaemonService {
         let record_value = match serde_json::to_value(&record) {
             Ok(v) => v,
             Err(err) => {
-                let _ = self
-                    .journal
-                    .mark_failed_with_reason(op_id, &err.to_string());
+                let _ = self.journal.mark_failed_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &err.to_string(),
+                );
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: err.to_string(),
@@ -1107,9 +1138,11 @@ impl DaemonService {
         let serialized = match serde_json::to_vec(&result) {
             Ok(bytes) => bytes,
             Err(err) => {
-                let _ = self
-                    .journal
-                    .mark_failed_with_reason(op_id, &err.to_string());
+                let _ = self.journal.mark_failed_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &err.to_string(),
+                );
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: err.to_string(),
@@ -1118,8 +1151,14 @@ impl DaemonService {
         };
 
         let journal_res = match review_decision {
-            ReviewDecision::ReviewRequired => self.journal.mark_awaiting_review(op_id, serialized),
-            ReviewDecision::AutoAccept => self.journal.mark_completed(op_id, serialized),
+            ReviewDecision::ReviewRequired => {
+                self.journal
+                    .mark_awaiting_review(op_id, permit.lease_token(), serialized)
+            }
+            ReviewDecision::AutoAccept => {
+                self.journal
+                    .mark_completed(op_id, permit.lease_token(), serialized)
+            }
             ReviewDecision::AutoReject => unreachable!("handled above"),
         };
 
@@ -1160,6 +1199,8 @@ impl DaemonService {
         }
         let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
         let _reconcile_guard = self.reconcile_lock.lock().await;
+
+        let _ = self.journal.expire_stale_leases_now();
 
         let rows = match self.journal.list_reconcilable() {
             Ok(rows) => rows,

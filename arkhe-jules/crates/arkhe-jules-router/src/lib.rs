@@ -396,6 +396,8 @@ mod tests {
         let bundle = signed_bundle(&record, vec![], true, &key, VERIFIER_ID);
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
+            max_failed_tests_for_review: 1,
+            reject_on_any_failure: false,
             ..ReviewPolicy::default()
         });
         assert_eq!(
