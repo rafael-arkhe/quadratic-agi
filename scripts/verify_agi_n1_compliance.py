@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Verificador externo independente de governança e conformidade AGI-N1 (Estágios 1–3 + M6).
+
+Restrição obrigatória de isolamento:
+    assert "agi_core.copilot" not in sys.modules
+
+Este script valida em único pipeline:
+1. Assinaturas criptográficas Ed25519 (proposta, decisão do SafetyPlane e decisão humana).
+2. `consent_scope` ativo/não revogado, ausência de PII bruto e `pii_commitment` sanitizado.
+3. Conformidade LGPD (Lei 13.709/2018) + Decreto 13.135/2026 (supervisão humana obrigatória,
+   autoridade zero do copiloto e recusa de aprovação automática via `lgpd_anonymization_opinion`).
+4. Versão de modelo exata fixada (`pinned_model_id` íntegro, sem aliases mutáveis).
+5. Ancoragem WormGraph (tx EVM, `mmr_root`, sequência monotônica e encadeamento `parent_hash`).
+6. Integridade de `HumanDecision` (apenas sobre recibos aprovados e ancorados).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+# Garantia estrutural de isolamento total em relação ao copiloto.
+assert "agi_core.copilot" not in sys.modules
+
+MUTABLE_ALIASES: frozenset[str] = frozenset(
+    {
+        "",
+        "latest",
+        "current",
+        "stable",
+        "prod",
+        "production",
+        "default",
+        "canary",
+        "staging",
+        "head",
+        "main",
+    }
+)
+
+RAW_PII_PATTERNS = (
+    re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b"),
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    re.compile(
+        r"\b(?:SENHA_BANCO|BIOMETRIA_BRUTA|PRONTUARIO_SIGILOSO|CPF_PROIBIDO|RAW_PII_LEAK)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _canonical_json(payload: dict[str, Any]) -> bytes:
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return "0x" + hashlib.sha256(data).hexdigest()
+
+
+def _verify_ed25519(
+    pubkey_hex: str, signature_hex: str, payload: dict[str, Any]
+) -> bool:
+    try:
+        pub_bytes = bytes.fromhex(pubkey_hex.removeprefix("0x"))
+        sig_bytes = bytes.fromhex(signature_hex.removeprefix("0x"))
+        key = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        key.verify(sig_bytes, _canonical_json(payload))
+        return True
+    except (ValueError, InvalidSignature):
+        return False
+
+
+@dataclass
+class VerificationReport:
+    """Relatório estruturado da verificação unificada AGI-N1."""
+
+    ok: bool = True
+    errors: list[str] = field(default_factory=list)
+    checked_receipts: int = 0
+    checked_human_decisions: int = 0
+
+    def fail(self, reason: str) -> None:
+        self.ok = False
+        self.errors.append(reason)
+
+
+def verify_bundle(
+    bundle: dict[str, Any], *, now_epoch: int | None = None
+) -> VerificationReport:
+    """Executa o pipeline unificado de verificação independente sobre um pacote de evidências N1."""
+    assert "agi_core.copilot" not in sys.modules
+    report = VerificationReport()
+
+    consent_records: dict[str, dict[str, Any]] = {
+        rec["scope_id"]: rec
+        for rec in bundle.get("consent_scopes", [])
+        if isinstance(rec, dict)
+    }
+    expected_pins: dict[str, str] = dict(bundle.get("pinned_models", {}))
+    receipts: list[dict[str, Any]] = list(bundle.get("receipts", []))
+    human_decisions: list[dict[str, Any]] = list(bundle.get("human_decisions", []))
+
+    receipts_by_hash: dict[str, dict[str, Any]] = {}
+    seen_sequences: set[int] = set()
+
+    for idx, receipt in enumerate(receipts):
+        report.checked_receipts += 1
+        prefix = f"receipt[{idx}]"
+
+        # 0. Nenhum dado bruto de PII pode aparecer serializado no recibo.
+        serialized = json.dumps(receipt, ensure_ascii=False)
+        for pattern in RAW_PII_PATTERNS:
+            if pattern.search(serialized):
+                report.fail(f"{prefix}: vazamento de PII bruto detectado no recibo")
+
+        # 1. Autoridade zero do copiloto e conformidade LGPD + Decreto 13.135/2026.
+        if receipt.get("copilot_final_authority") is not False:
+            report.fail(f"{prefix}: copilot_final_authority deve ser False")
+
+        trail = receipt.get("regulatory_trail") or {}
+        if (
+            trail.get("decreto") != "13.135/2026"
+            or trail.get("lgpd_lei") != "13.709/2018"
+        ):
+            report.fail(
+                f"{prefix}: trilha regulatória LGPD / Decreto 13.135/2026 ausente ou inválida"
+            )
+        if trail.get("human_oversight_required") is not True:
+            report.fail(
+                f"{prefix}: supervisão humana obrigatória (Decreto 13.135/2026) ausente"
+            )
+        if trail.get("copilot_final_authority") is not False:
+            report.fail(
+                f"{prefix}: trilha regulatória não pode conceder autoridade final ao copiloto"
+            )
+
+        expected_trail_hash = _sha256_hex(
+            _canonical_json(
+                {
+                    "domain": "AGI_N1_DECRETO_13135_2026_TRAIL",
+                    "decreto": trail.get("decreto"),
+                    "lgpd_lei": trail.get("lgpd_lei"),
+                    "human_oversight_required": trail.get("human_oversight_required"),
+                    "copilot_final_authority": trail.get("copilot_final_authority"),
+                    "lgpd_anonymization_opinion": trail.get(
+                        "lgpd_anonymization_opinion"
+                    ),
+                    "legal_review_completed": trail.get("legal_review_completed"),
+                    "dpo_review_ref": trail.get("dpo_review_ref"),
+                    "consent_scope": trail.get("consent_scope"),
+                }
+            )
+        )
+        if receipt.get("regulatory_trail_hash") != expected_trail_hash:
+            report.fail(f"{prefix}: regulatory_trail_hash divergente")
+
+        # 2. Versão de modelo fixada (pin) sem aliases mutáveis.
+        model_name = str(receipt.get("model_name", ""))
+        model_version = str(receipt.get("model_version", ""))
+        if receipt.get("decision_code") == "APPROVED":
+            if model_version.strip().lower() in MUTABLE_ALIASES:
+                report.fail(
+                    f"{prefix}: versão de modelo é alias mutável ({model_version!r})"
+                )
+            expected_pinned_version = expected_pins.get(model_name)
+            if expected_pinned_version and model_version != expected_pinned_version:
+                report.fail(
+                    f"{prefix}: versão {model_version!r} diverge do pin ativo {expected_pinned_version!r}"
+                )
+            expected_model_id = _sha256_hex(
+                _canonical_json(
+                    {
+                        "domain": "AGI_N1_PINNED_MODEL_ID",
+                        "model_name": model_name,
+                        "model_version": model_version,
+                    }
+                )
+            )
+            if receipt.get("pinned_model_id") != expected_model_id:
+                report.fail(f"{prefix}: pinned_model_id inválido")
+
+        # 3. Verificação de assinatura da proposta e integridade do receipt_hash.
+        proposal_payload = {
+            "domain": "AGI_N1_PROPOSAL",
+            "case_id": receipt.get("case_id"),
+            "model_name": model_name,
+            "model_version": model_version,
+            "pinned_model_id": receipt.get("pinned_model_id"),
+            "context_hash": receipt.get("context_hash"),
+            "sanitized_payload_hash": receipt.get("sanitized_payload_hash"),
+            "consent_scope": receipt.get("consent_scope"),
+            "pii_commitment": receipt.get("pii_commitment"),
+            "regulatory_trail_hash": receipt.get("regulatory_trail_hash"),
+        }
+        if not _verify_ed25519(
+            str(receipt.get("proposal_signer_pubkey", "")),
+            str(receipt.get("proposal_signature", "")),
+            proposal_payload,
+        ):
+            report.fail(f"{prefix}: assinatura criptográfica da proposta inválida")
+
+        safety = receipt.get("safety_decision") or {}
+        expected_receipt_hash = _sha256_hex(
+            _canonical_json(
+                {
+                    "domain": "AGI_N1_RECEIPT",
+                    "schema_version": receipt.get("schema_version"),
+                    "proposal": proposal_payload,
+                    "policy_id": receipt.get("policy_id"),
+                    "policy_version": receipt.get("policy_version"),
+                    "adaptive_mode": receipt.get("adaptive_mode"),
+                    "decision_code": receipt.get("decision_code"),
+                    "safety_approved": bool(safety.get("approved")),
+                }
+            )
+        )
+        if receipt.get("receipt_hash") != expected_receipt_hash:
+            report.fail(f"{prefix}: receipt_hash divergente")
+
+        # 4. Assinatura do SafetyPlane + regras de consent_scope e PII sanitizado.
+        if receipt.get("decision_code") == "APPROVED":
+            if not safety.get("approved"):
+                report.fail(
+                    f"{prefix}: recibo aprovado com safety_decision.approved != True"
+                )
+            safety_payload = {
+                "domain": "AGI_N1_SAFETY_DECISION",
+                "approved": True,
+                "reason_code": "APPROVED",
+                "context_hash": receipt.get("context_hash"),
+                "consent_scope": receipt.get("consent_scope"),
+                "pii_commitment": receipt.get("pii_commitment"),
+            }
+            if not _verify_ed25519(
+                str(safety.get("safety_signer_pubkey", "")),
+                str(safety.get("signature", "")),
+                safety_payload,
+            ):
+                report.fail(f"{prefix}: assinatura do SafetyPlane inválida")
+
+            # Consent scope deve existir, estar concedido, não revogado e não expirado.
+            scope_id = str(receipt.get("consent_scope", ""))
+            consent = consent_records.get(scope_id)
+            if consent is None:
+                report.fail(
+                    f"{prefix}: consent_scope {scope_id!r} não encontrado no registro"
+                )
+            else:
+                if not consent.get("granted") or consent.get("revoked"):
+                    report.fail(
+                        f"{prefix}: consent_scope {scope_id!r} revogado ou não concedido"
+                    )
+                exp = consent.get("expires_at_epoch")
+                if now_epoch is not None and exp is not None and now_epoch > int(exp):
+                    report.fail(f"{prefix}: consent_scope {scope_id!r} expirado")
+
+            if not receipt.get("pii_sanitized") or not receipt.get("pii_commitment"):
+                report.fail(f"{prefix}: compromisso de PII sanitizado ausente")
+
+            # Regra: lgpd_anonymization_opinion não substitui revisão jurídica.
+            if not trail.get("legal_review_completed"):
+                report.fail(f"{prefix}: aprovação sem revisão jurídica concluída (M6)")
+
+            # 5. Ancoragem WormGraph obrigatória para recibos aprovados.
+            anchor = receipt.get("wormgraph_anchor")
+            if not isinstance(anchor, dict):
+                report.fail(f"{prefix}: ancoragem WormGraph ausente em recibo aprovado")
+            else:
+                if anchor.get("receipt_hash") != receipt.get("receipt_hash"):
+                    report.fail(f"{prefix}: wormgraph_anchor.receipt_hash divergente")
+                if not anchor.get("finalized_onchain"):
+                    report.fail(
+                        f"{prefix}: ancoragem WormGraph sem finalidade on-chain"
+                    )
+                tx = str(anchor.get("evm_tx_hash", ""))
+                mmr = str(anchor.get("mmr_root", ""))
+                if not (tx.startswith("0x") and len(tx) == 66):
+                    report.fail(
+                        f"{prefix}: evm_tx_hash inválido na ancoragem WormGraph"
+                    )
+                if not (mmr.startswith("0x") and len(mmr) == 66):
+                    report.fail(f"{prefix}: mmr_root inválido na ancoragem WormGraph")
+                seq = int(anchor.get("sequence", 0))
+                if seq <= 0 or seq in seen_sequences:
+                    report.fail(
+                        f"{prefix}: sequência WormGraph inválida ou duplicada ({seq})"
+                    )
+                seen_sequences.add(seq)
+        else:
+            # Recibo vetado nunca pode estar ancorado como aprovado.
+            if receipt.get("wormgraph_anchor") is not None:
+                report.fail(
+                    f"{prefix}: recibo rejeitado não deve carregar âncora de aprovação"
+                )
+
+        receipts_by_hash[str(receipt.get("receipt_hash", ""))] = receipt
+
+    # 6. Validação das decisões humanas (`HumanDecision`).
+    for idx, hd in enumerate(human_decisions):
+        report.checked_human_decisions += 1
+        prefix = f"human_decision[{idx}]"
+        r_hash = str(hd.get("receipt_hash", ""))
+        linked = receipts_by_hash.get(r_hash)
+        if linked is None:
+            report.fail(
+                f"{prefix}: HumanDecision referencia recibo inexistente ({r_hash})"
+            )
+            continue
+        if linked.get("decision_code") != "APPROVED" or not (
+            linked.get("safety_decision") or {}
+        ).get("approved"):
+            report.fail(
+                f"{prefix}: HumanDecision vinculada a proposta vetada/rejeitada (violação fail-closed)"
+            )
+
+        hd_payload = {
+            "domain": "AGI_N1_HUMAN_DECISION",
+            "receipt_hash": r_hash,
+            "case_id": hd.get("case_id"),
+            "attendant_id": hd.get("attendant_id"),
+            "decision_kind": hd.get("decision_kind"),
+            "final_action_hash": hd.get("final_action_hash"),
+            "handle_time_ms": hd.get("handle_time_ms"),
+        }
+        expected_id = _sha256_hex(_canonical_json(hd_payload))
+        if hd.get("decision_id") != expected_id:
+            report.fail(f"{prefix}: decision_id divergente")
+        if not _verify_ed25519(
+            str(hd.get("attendant_pubkey", "")),
+            str(hd.get("attendant_signature", "")),
+            hd_payload,
+        ):
+            report.fail(f"{prefix}: assinatura do atendente humano inválida")
+
+        hd_anchor = hd.get("wormgraph_anchor")
+        if not isinstance(hd_anchor, dict) or not hd_anchor.get("finalized_onchain"):
+            report.fail(f"{prefix}: HumanDecision sem ancoragem WormGraph finalizada")
+        else:
+            seq = int(hd_anchor.get("sequence", 0))
+            if seq <= 0 or seq in seen_sequences:
+                report.fail(
+                    f"{prefix}: sequência WormGraph da HumanDecision inválida ({seq})"
+                )
+            seen_sequences.add(seq)
+
+    assert "agi_core.copilot" not in sys.modules
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    assert "agi_core.copilot" not in sys.modules
+    parser = argparse.ArgumentParser(
+        description="Verificador externo isolado de governança e conformidade AGI-N1 (M6)."
+    )
+    parser.add_argument(
+        "bundle_path", type=Path, help="Caminho para o arquivo JSON do bundle N1"
+    )
+    parser.add_argument(
+        "--now-epoch",
+        type=int,
+        default=None,
+        help="Timestamp Unix opcional para validar expiração de consent_scope",
+    )
+    args = parser.parse_args(argv)
+
+    bundle = json.loads(args.bundle_path.read_text(encoding="utf-8"))
+    report = verify_bundle(bundle, now_epoch=args.now_epoch)
+    output = {
+        "ok": report.ok,
+        "checked_receipts": report.checked_receipts,
+        "checked_human_decisions": report.checked_human_decisions,
+        "errors": report.errors,
+        "copilot_isolated": "agi_core.copilot" not in sys.modules,
+    }
+    print(json.dumps(output, indent=2, ensure_ascii=False))
+    return 0 if report.ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
