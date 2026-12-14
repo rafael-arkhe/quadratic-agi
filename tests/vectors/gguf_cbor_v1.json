@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "domain": "gguf_cbor",
+  "manifest_id": "gguf_cbor_v1",
+  "version": "1.0.0",
+  "encoding_profile": "AKG-CBOR-v1",
+  "generator": "scripts/sync_vectors.py",
+  "vectors": [
+    {
+      "id": "GGUF-CANON-001",
+      "component": "GGUF Canonicalization",
+      "normative_source": "AKG-CBOR-v1 (RFC 8949 §4.2.1)",
+      "description": "Canonical CBOR encoding of GGUF metadata map",
+      "input": {
+        "metadata": {
+          "architecture": "llama",
+          "context_length": 4096,
+          "license": "MIT"
+        }
+      },
+      "expected_output": {
+        "canonical_cbor_hex": "a3676c6963656e7365634d49546c617263686974656374757265656c6c616d616e636f6e746578745f6c656e677468191000",
+        "canonical_hash_hex": "f21ac0a3545177abf1fac5a4b315ad6db71b5495febfdfc5e0db0a6273a34d12"
+      }
+    },
+    {
+      "id": "GGUF-CANON-NEG-001",
+      "component": "GGUF Canonicalization",
+      "normative_source": "AKG-CBOR-v1 (RFC 8949 §4.2.1)",
+      "description": "Floating-point values in GGUF metadata must be rejected by AKG-CBOR-v1",
+      "input": {
+        "metadata": {
+          "temperature": 0.75
+        }
+      },
+      "expected_output": {
+        "valid": false,
+        "error": "float_forbidden"
+      }
+    }
+  ]
+}

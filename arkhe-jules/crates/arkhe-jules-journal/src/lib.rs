@@ -1,10 +1,12 @@
 pub mod sqlite;
 
-pub use sqlite::SqliteJournal;
+pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal, SqliteJournalReader};
 
 use arkhe_jules_core::ContentHash;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +18,45 @@ use thiserror::Error;
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Typed capability token proving exclusive ownership of an active journal dispatch lease.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LeaseToken(String);
+
+impl LeaseToken {
+    pub fn generate() -> Self {
+        Self(uuid::Uuid::new_v4().to_string())
+    }
+
+    pub fn from_persisted(raw: impl Into<String>) -> Result<Self, JournalError> {
+        let value = raw.into();
+        if value.trim().is_empty() {
+            return Err(JournalError::Serialization(
+                "lease token must be non-empty".into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for LeaseToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for LeaseToken {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum JournalError {
@@ -36,6 +76,26 @@ pub enum JournalError {
     Conflict { operation_id: ContentHash },
     #[error("lease token mismatch for operation {operation_id}")]
     LeaseMismatch { operation_id: ContentHash },
+    #[error("lease expired for operation {operation_id}")]
+    LeaseExpired { operation_id: ContentHash },
+    #[error("request_payload is immutable after admission for operation {operation_id}")]
+    RequestPayloadImmutable { operation_id: ContentHash },
+    #[error(
+        "policy digest mismatch for operation {operation_id}: expected {expected}, found {found}"
+    )]
+    PolicyDigestMismatch {
+        operation_id: ContentHash,
+        expected: ContentHash,
+        found: ContentHash,
+    },
+    #[error(
+        "pre-dispatch evidence digest mismatch for operation {operation_id}: expected {expected}, found {found}"
+    )]
+    PreDispatchEvidenceDigestMismatch {
+        operation_id: ContentHash,
+        expected: ContentHash,
+        found: ContentHash,
+    },
     #[error("operation {operation_id} has no recorded session_name for reconciliation")]
     MissingSessionName { operation_id: ContentHash },
     #[error(
@@ -64,6 +124,7 @@ impl From<rusqlite::Error> for JournalError {
 pub enum Status {
     #[serde(alias = "Pending")]
     Admitted,
+    Leased,
     InFlight,
     AwaitingReview,
     Completed,
@@ -138,6 +199,14 @@ pub struct JournalEntry {
     #[serde(default)]
     pub lease_id: Option<String>,
     #[serde(default)]
+    pub lease_expires_at: Option<i64>,
+    #[serde(default)]
+    pub policy_digest: Option<ContentHash>,
+    #[serde(default)]
+    pub safety_clearance_hash: Option<ContentHash>,
+    #[serde(default)]
+    pub pre_dispatch_evidence_digest: Option<ContentHash>,
+    #[serde(default)]
     pub session_name: Option<String>,
     #[serde(default)]
     pub session_url: Option<String>,
@@ -148,6 +217,12 @@ pub struct JournalEntry {
 }
 
 impl JournalEntry {
+    pub fn lease_token(&self) -> Option<LeaseToken> {
+        self.lease_id
+            .as_deref()
+            .and_then(|raw| LeaseToken::from_persisted(raw).ok())
+    }
+
     pub fn reconciliation(&self) -> Option<ReconciliationMetadata> {
         let meta = ReconciliationMetadata {
             session_name: self.session_name.clone(),
@@ -170,6 +245,14 @@ struct Entry {
     response: Option<Vec<u8>>,
     #[serde(default)]
     lease_id: Option<String>,
+    #[serde(default)]
+    lease_expires_at: Option<i64>,
+    #[serde(default)]
+    policy_digest: Option<ContentHash>,
+    #[serde(default)]
+    safety_clearance_hash: Option<ContentHash>,
+    #[serde(default)]
+    pre_dispatch_evidence_digest: Option<ContentHash>,
     #[serde(default)]
     session_name: Option<String>,
     #[serde(default)]
@@ -195,6 +278,10 @@ fn admit_in_map(
                     conflicted: false,
                     response: None,
                     lease_id: None,
+                    lease_expires_at: None,
+                    policy_digest: None,
+                    safety_clearance_hash: None,
+                    pre_dispatch_evidence_digest: None,
                     session_name: None,
                     session_url: None,
                     failure_reason: None,
@@ -210,7 +297,7 @@ fn admit_in_map(
         }
         Some(e) => {
             let result = match e.status {
-                Status::Admitted | Status::InFlight => AdmissionResult::InFlight {
+                Status::Admitted | Status::Leased | Status::InFlight => AdmissionResult::InFlight {
                     operation_id,
                     parameters_digest,
                 },
@@ -244,12 +331,8 @@ fn is_valid_transition(from: Status, to: Status) -> bool {
     matches!(
         (from, to),
         (
-            Status::Admitted,
-            Status::InFlight
-                | Status::AwaitingReview
-                | Status::Completed
-                | Status::Failed
-                | Status::ManualReconciliationRequired,
+            Status::Leased,
+            Status::InFlight | Status::Failed | Status::ManualReconciliationRequired,
         ) | (
             Status::InFlight,
             Status::AwaitingReview
@@ -260,11 +343,53 @@ fn is_valid_transition(from: Status, to: Status) -> bool {
     )
 }
 
+fn fail_admitted_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    reason: Option<String>,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    if entry.conflicted || entry.status != Status::Admitted {
+        return Err(JournalError::InvalidTransition {
+            operation_id,
+            from: entry.status,
+            to: Status::Failed,
+        });
+    }
+    entry.status = Status::Failed;
+    if let Some(reason) = reason {
+        entry.failure_reason = Some(reason);
+    }
+    Ok(())
+}
+
+fn set_request_payload_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    payload: Vec<u8>,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    if entry.conflicted || entry.status != Status::Admitted || entry.request_payload.is_some() {
+        return Err(JournalError::RequestPayloadImmutable { operation_id });
+    }
+    entry.request_payload = Some(payload);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn acquire_lease_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     parameters_digest: ContentHash,
-    lease_id: &str,
+    lease: &LeaseToken,
+    policy_digest: ContentHash,
+    safety_clearance_hash: ContentHash,
+    pre_dispatch_evidence_digest: ContentHash,
+    lease_expires_at: i64,
 ) -> Result<(), JournalError> {
     let entry = map
         .get_mut(&operation_id)
@@ -276,19 +401,27 @@ fn acquire_lease_in_map(
         return Err(JournalError::InvalidTransition {
             operation_id,
             from: entry.status,
-            to: Status::InFlight,
+            to: Status::Leased,
         });
     }
-    entry.status = Status::InFlight;
-    entry.lease_id = Some(lease_id.to_owned());
+    entry.status = Status::Leased;
+    entry.lease_id = Some(lease.as_str().to_owned());
+    entry.lease_expires_at = Some(lease_expires_at);
+    entry.policy_digest = Some(policy_digest);
+    entry.safety_clearance_hash = Some(safety_clearance_hash);
+    entry.pre_dispatch_evidence_digest = Some(pre_dispatch_evidence_digest);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resume_for_reconciliation_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
     parameters_digest: ContentHash,
-    lease_id: &str,
+    lease: &LeaseToken,
+    policy_digest: ContentHash,
+    safety_clearance_hash: ContentHash,
+    pre_dispatch_evidence_digest: ContentHash,
 ) -> Result<(), JournalError> {
     let entry = map
         .get_mut(&operation_id)
@@ -299,13 +432,55 @@ fn resume_for_reconciliation_in_map(
     if entry.session_name.is_none() {
         return Err(JournalError::MissingSessionName { operation_id });
     }
-    if entry.lease_id.as_deref() != Some(lease_id) {
+    if entry.lease_id.as_deref() != Some(lease.as_str()) {
         return Err(JournalError::LeaseMismatch { operation_id });
     }
+    match entry.policy_digest {
+        Some(persisted_policy) if persisted_policy == policy_digest => {}
+        Some(persisted_policy) => {
+            return Err(JournalError::PolicyDigestMismatch {
+                operation_id,
+                expected: persisted_policy,
+                found: policy_digest,
+            });
+        }
+        None => {
+            return Err(JournalError::PolicyDigestMismatch {
+                operation_id,
+                expected: policy_digest,
+                found: ContentHash::ZERO,
+            });
+        }
+    }
+    match entry.pre_dispatch_evidence_digest {
+        Some(persisted) if persisted == pre_dispatch_evidence_digest => {}
+        Some(persisted) => {
+            return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                operation_id,
+                expected: persisted,
+                found: pre_dispatch_evidence_digest,
+            });
+        }
+        None => {
+            return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                operation_id,
+                expected: ContentHash::ZERO,
+                found: pre_dispatch_evidence_digest,
+            });
+        }
+    }
     match entry.status {
-        Status::InFlight => Ok(()),
+        Status::InFlight => {
+            entry.lease_expires_at = None;
+            entry.policy_digest = Some(policy_digest);
+            entry.safety_clearance_hash = Some(safety_clearance_hash);
+            Ok(())
+        }
         Status::ManualReconciliationRequired => {
             entry.status = Status::InFlight;
+            entry.lease_expires_at = None;
+            entry.policy_digest = Some(policy_digest);
+            entry.safety_clearance_hash = Some(safety_clearance_hash);
             Ok(())
         }
         other => Err(JournalError::InvalidTransition {
@@ -319,6 +494,7 @@ fn resume_for_reconciliation_in_map(
 fn transition_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
+    lease: &LeaseToken,
     target: Status,
     response: Option<Vec<u8>>,
     metadata: Option<ReconciliationMetadata>,
@@ -326,14 +502,28 @@ fn transition_in_map(
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    if entry.conflicted || !is_valid_transition(entry.status, target) {
+    if entry.conflicted {
         return Err(JournalError::InvalidTransition {
             operation_id,
             from: entry.status,
             to: target,
         });
     }
+    if entry.status == Status::Admitted {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
+    if !is_valid_transition(entry.status, target) {
+        return Err(JournalError::InvalidTransition {
+            operation_id,
+            from: entry.status,
+            to: target,
+        });
+    }
+    if entry.lease_id.as_deref() != Some(lease.as_str()) {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
     entry.status = target;
+    entry.lease_expires_at = None;
     if let Some(resp) = response {
         entry.response = Some(resp);
     }
@@ -351,27 +541,69 @@ fn transition_in_map(
     Ok(())
 }
 
-fn record_session_metadata_in_map(
+fn record_session_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
+    lease: &LeaseToken,
     session_name: String,
     session_url: Option<String>,
+    now_unix_secs: i64,
 ) -> Result<(), JournalError> {
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
-    if entry.conflicted || entry.status != Status::InFlight {
+    if entry.conflicted {
         return Err(JournalError::InvalidTransition {
             operation_id,
             from: entry.status,
             to: Status::InFlight,
         });
     }
+    if entry.status == Status::Admitted {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
+    if entry.status != Status::Leased {
+        return Err(JournalError::InvalidTransition {
+            operation_id,
+            from: entry.status,
+            to: Status::InFlight,
+        });
+    }
+    if entry.lease_id.as_deref() != Some(lease.as_str()) {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
+    match entry.lease_expires_at {
+        Some(exp) if exp > now_unix_secs => {}
+        _ => return Err(JournalError::LeaseExpired { operation_id }),
+    }
+    entry.status = Status::InFlight;
+    entry.lease_expires_at = None;
     entry.session_name = Some(session_name);
     if let Some(url) = session_url {
         entry.session_url = Some(url);
     }
     Ok(())
+}
+
+fn expire_stale_leases_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    now_unix_secs: i64,
+) -> Vec<ContentHash> {
+    let mut expired = Vec::new();
+    for (&op_id, entry) in map.iter_mut() {
+        if !entry.conflicted
+            && entry.status == Status::Leased
+            && entry
+                .lease_expires_at
+                .is_some_and(|exp| exp <= now_unix_secs)
+        {
+            entry.status = Status::Failed;
+            entry.failure_reason = Some("pre-session lease expired before session creation".into());
+            expired.push(op_id);
+        }
+    }
+    expired.sort_by_key(|id| id.to_hex());
+    expired
 }
 
 fn get_entry_in_map(
@@ -384,6 +616,10 @@ fn get_entry_in_map(
         status: e.status,
         conflicted: e.conflicted,
         lease_id: e.lease_id.clone(),
+        lease_expires_at: e.lease_expires_at,
+        policy_digest: e.policy_digest,
+        safety_clearance_hash: e.safety_clearance_hash,
+        pre_dispatch_evidence_digest: e.pre_dispatch_evidence_digest,
         session_name: e.session_name.clone(),
         session_url: e.session_url.clone(),
         failure_reason: e.failure_reason.clone(),
@@ -391,10 +627,12 @@ fn get_entry_in_map(
     })
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub struct InMemoryJournal {
     inner: Mutex<HashMap<ContentHash, Entry>>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryJournal {
     pub fn new() -> Self {
         Self {
@@ -433,30 +671,70 @@ impl InMemoryJournal {
         Ok(g.get(operation_id).and_then(|e| e.response.clone()))
     }
 
-    pub fn mark_in_flight(&self, operation_id: ContentHash) -> Result<(), JournalError> {
-        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        transition_in_map(&mut g, operation_id, Status::InFlight, None, None)
-    }
-
-    pub fn record_session_metadata(
+    pub fn set_request_payload(
         &self,
         operation_id: ContentHash,
-        session_name: String,
-        session_url: Option<String>,
+        payload: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        record_session_metadata_in_map(&mut g, operation_id, session_name, session_url)
+        set_request_payload_in_map(&mut g, operation_id, payload)
+    }
+
+    pub fn fail_admitted(
+        &self,
+        operation_id: ContentHash,
+        reason: impl Into<String>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        fail_admitted_in_map(&mut g, operation_id, Some(reason.into()))
+    }
+
+    pub fn record_session(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        session_name: &str,
+        session_url: Option<&str>,
+    ) -> Result<(), JournalError> {
+        self.record_session_at(
+            operation_id,
+            lease,
+            session_name,
+            session_url,
+            Utc::now().timestamp(),
+        )
+    }
+
+    pub(crate) fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        session_name: &str,
+        session_url: Option<&str>,
+        now_unix_secs: i64,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        record_session_in_map(
+            &mut g,
+            operation_id,
+            lease,
+            session_name.to_owned(),
+            session_url.map(ToOwned::to_owned),
+            now_unix_secs,
+        )
     }
 
     pub fn mark_awaiting_review(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
+            lease,
             Status::AwaitingReview,
             Some(response),
             None,
@@ -466,32 +744,40 @@ impl InMemoryJournal {
     pub fn mark_completed(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
+            lease,
             Status::Completed,
             Some(response),
             None,
         )
     }
 
-    pub fn mark_failed(&self, operation_id: ContentHash) -> Result<(), JournalError> {
+    pub fn mark_failed(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+    ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        transition_in_map(&mut g, operation_id, Status::Failed, None, None)
+        transition_in_map(&mut g, operation_id, lease, Status::Failed, None, None)
     }
 
     pub fn mark_failed_with_reason(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         reason: impl Into<String>,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
+            lease,
             Status::Failed,
             None,
             Some(ReconciliationMetadata {
@@ -505,11 +791,13 @@ impl InMemoryJournal {
     pub fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
+            lease,
             Status::ManualReconciliationRequired,
             None,
             None,
@@ -519,39 +807,79 @@ impl InMemoryJournal {
     pub fn mark_manual_reconciliation_with_metadata(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         metadata: ReconciliationMetadata,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         transition_in_map(
             &mut g,
             operation_id,
+            lease,
             Status::ManualReconciliationRequired,
             None,
             Some(metadata),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
         parameters_digest: ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
+        lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        acquire_lease_in_map(&mut g, operation_id, parameters_digest, lease_id)
+        acquire_lease_in_map(
+            &mut g,
+            operation_id,
+            parameters_digest,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+            pre_dispatch_evidence_digest,
+            lease_expires_at,
+        )
     }
 
     pub fn resume_for_reconciliation(
         &self,
         operation_id: ContentHash,
         parameters_digest: ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        resume_for_reconciliation_in_map(&mut g, operation_id, parameters_digest, lease_id)
+        resume_for_reconciliation_in_map(
+            &mut g,
+            operation_id,
+            parameters_digest,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+            pre_dispatch_evidence_digest,
+        )
+    }
+
+    pub fn expire_stale_leases(
+        &self,
+        now_unix_secs: i64,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        Ok(expire_stale_leases_in_map(&mut g, now_unix_secs))
+    }
+
+    pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases(Utc::now().timestamp())
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for InMemoryJournal {
     fn default() -> Self {
         Self::new()
@@ -773,28 +1101,73 @@ impl FileJournal {
     fn transition_and_persist(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         target: Status,
         response: Option<Vec<u8>>,
         metadata: Option<ReconciliationMetadata>,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            transition_in_map(map, operation_id, target, response, metadata)?;
+            transition_in_map(map, operation_id, lease, target, response, metadata)?;
             Ok(((), true))
         })
     }
 
-    pub fn mark_in_flight(&self, operation_id: ContentHash) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::InFlight, None, None)
-    }
-
-    pub fn record_session_metadata(
+    pub fn set_request_payload(
         &self,
         operation_id: ContentHash,
-        session_name: String,
-        session_url: Option<String>,
+        payload: Vec<u8>,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            record_session_metadata_in_map(map, operation_id, session_name, session_url)?;
+            set_request_payload_in_map(map, operation_id, payload)?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn fail_admitted(
+        &self,
+        operation_id: ContentHash,
+        reason: impl Into<String>,
+    ) -> Result<(), JournalError> {
+        let reason = reason.into();
+        self.with_locked_write(|map| {
+            fail_admitted_in_map(map, operation_id, Some(reason))?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn record_session(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        session_name: &str,
+        session_url: Option<&str>,
+    ) -> Result<(), JournalError> {
+        self.record_session_at(
+            operation_id,
+            lease,
+            session_name,
+            session_url,
+            Utc::now().timestamp(),
+        )
+    }
+
+    pub(crate) fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        session_name: &str,
+        session_url: Option<&str>,
+        now_unix_secs: i64,
+    ) -> Result<(), JournalError> {
+        self.with_locked_write(|map| {
+            record_session_in_map(
+                map,
+                operation_id,
+                lease,
+                session_name.to_owned(),
+                session_url.map(ToOwned::to_owned),
+                now_unix_secs,
+            )?;
             Ok(((), true))
         })
     }
@@ -802,30 +1175,44 @@ impl FileJournal {
     pub fn mark_awaiting_review(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::AwaitingReview, Some(response), None)
+        self.transition_and_persist(
+            operation_id,
+            lease,
+            Status::AwaitingReview,
+            Some(response),
+            None,
+        )
     }
 
     pub fn mark_completed(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::Completed, Some(response), None)
+        self.transition_and_persist(operation_id, lease, Status::Completed, Some(response), None)
     }
 
-    pub fn mark_failed(&self, operation_id: ContentHash) -> Result<(), JournalError> {
-        self.transition_and_persist(operation_id, Status::Failed, None, None)
+    pub fn mark_failed(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+    ) -> Result<(), JournalError> {
+        self.transition_and_persist(operation_id, lease, Status::Failed, None, None)
     }
 
     pub fn mark_failed_with_reason(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         reason: impl Into<String>,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(
             operation_id,
+            lease,
             Status::Failed,
             None,
             Some(ReconciliationMetadata {
@@ -839,9 +1226,11 @@ impl FileJournal {
     pub fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(
             operation_id,
+            lease,
             Status::ManualReconciliationRequired,
             None,
             None,
@@ -851,10 +1240,12 @@ impl FileJournal {
     pub fn mark_manual_reconciliation_with_metadata(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         metadata: ReconciliationMetadata,
     ) -> Result<(), JournalError> {
         self.transition_and_persist(
             operation_id,
+            lease,
             Status::ManualReconciliationRequired,
             None,
             Some(metadata),
@@ -864,10 +1255,12 @@ impl FileJournal {
     pub fn mark_manual_reconciliation_with_reason(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         reason: impl Into<String>,
     ) -> Result<(), JournalError> {
         self.mark_manual_reconciliation_with_metadata(
             operation_id,
+            lease,
             ReconciliationMetadata {
                 session_name: None,
                 session_url: None,
@@ -893,6 +1286,10 @@ impl FileJournal {
                     status: e.status,
                     conflicted: e.conflicted,
                     lease_id: e.lease_id.clone(),
+                    lease_expires_at: e.lease_expires_at,
+                    policy_digest: e.policy_digest,
+                    safety_clearance_hash: e.safety_clearance_hash,
+                    pre_dispatch_evidence_digest: e.pre_dispatch_evidence_digest,
                     session_name: e.session_name.clone(),
                     session_url: e.session_url.clone(),
                     failure_reason: e.failure_reason.clone(),
@@ -904,14 +1301,28 @@ impl FileJournal {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
         parameters_digest: ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
+        lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            acquire_lease_in_map(map, operation_id, parameters_digest, lease_id)?;
+            acquire_lease_in_map(
+                map,
+                operation_id,
+                parameters_digest,
+                lease,
+                policy_digest,
+                safety_clearance_hash,
+                pre_dispatch_evidence_digest,
+                lease_expires_at,
+            )?;
             Ok(((), true))
         })
     }
@@ -920,12 +1331,38 @@ impl FileJournal {
         &self,
         operation_id: ContentHash,
         parameters_digest: ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
-            resume_for_reconciliation_in_map(map, operation_id, parameters_digest, lease_id)?;
+            resume_for_reconciliation_in_map(
+                map,
+                operation_id,
+                parameters_digest,
+                lease,
+                policy_digest,
+                safety_clearance_hash,
+                pre_dispatch_evidence_digest,
+            )?;
             Ok(((), true))
         })
+    }
+
+    pub fn expire_stale_leases(
+        &self,
+        now_unix_secs: i64,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.with_locked_write(|map| {
+            let expired = expire_stale_leases_in_map(map, now_unix_secs);
+            let mutated = !expired.is_empty();
+            Ok((expired, mutated))
+        })
+    }
+
+    pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases(Utc::now().timestamp())
     }
 }
 
@@ -942,13 +1379,33 @@ mod tests {
         ))
     }
 
+    fn test_lease(name: &str) -> LeaseToken {
+        LeaseToken::from_persisted(name).unwrap()
+    }
+
+    fn test_policy() -> ContentHash {
+        ContentHash::hash(b"policy-v1")
+    }
+
+    fn test_clearance() -> ContentHash {
+        ContentHash::hash(b"clearance-v1")
+    }
+
+    fn test_evidence_digest() -> ContentHash {
+        ContentHash::hash(b"pre-dispatch-evidence-v1")
+    }
+
+    fn future_expiry() -> i64 {
+        Utc::now().timestamp() + 300
+    }
+
     #[test]
     fn in_memory_admission_distinguishes_all_states() {
         let journal = InMemoryJournal::new();
         let params = ContentHash::hash(b"params-1");
         let other_params = ContentHash::hash(b"params-2");
 
-        // New -> InFlight
+        // New -> InFlight (while Admitted or Leased)
         let op_inflight = ContentHash::hash(b"op-inflight");
         assert_eq!(
             journal.admit_operation(op_inflight, params).unwrap(),
@@ -964,12 +1421,27 @@ mod tests {
 
         // Completed -> AlreadyCompleted with cached response
         let op_done = ContentHash::hash(b"op-done");
+        let lease_done = test_lease("lease-done");
         assert_eq!(
             journal.admit_operation(op_done, params).unwrap(),
             AdmissionResult::New
         );
         journal
-            .mark_completed(op_done, b"{\"ok\":true}".to_vec())
+            .acquire_lease(
+                op_done,
+                params,
+                &lease_done,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                future_expiry(),
+            )
+            .unwrap();
+        journal
+            .record_session(op_done, &lease_done, "sessions/done", None)
+            .unwrap();
+        journal
+            .mark_completed(op_done, &lease_done, b"{\"ok\":true}".to_vec())
             .unwrap();
         assert_eq!(
             journal.admit_operation(op_done, params).unwrap(),
@@ -982,11 +1454,23 @@ mod tests {
 
         // Failed -> PriorFailure
         let op_failed = ContentHash::hash(b"op-failed");
+        let lease_failed = test_lease("lease-failed");
         assert_eq!(
             journal.admit_operation(op_failed, params).unwrap(),
             AdmissionResult::New
         );
-        journal.mark_failed(op_failed).unwrap();
+        journal
+            .acquire_lease(
+                op_failed,
+                params,
+                &lease_failed,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                future_expiry(),
+            )
+            .unwrap();
+        journal.mark_failed(op_failed, &lease_failed).unwrap();
         assert_eq!(
             journal.admit_operation(op_failed, params).unwrap(),
             AdmissionResult::PriorFailure {
@@ -997,11 +1481,25 @@ mod tests {
 
         // ManualReconciliationRequired -> ManualReconciliationRequired
         let op_manual = ContentHash::hash(b"op-manual");
+        let lease_manual = test_lease("lease-manual");
         assert_eq!(
             journal.admit_operation(op_manual, params).unwrap(),
             AdmissionResult::New
         );
-        journal.mark_manual_reconciliation(op_manual).unwrap();
+        journal
+            .acquire_lease(
+                op_manual,
+                params,
+                &lease_manual,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                future_expiry(),
+            )
+            .unwrap();
+        journal
+            .mark_manual_reconciliation(op_manual, &lease_manual)
+            .unwrap();
         assert_eq!(
             journal.admit_operation(op_manual, params).unwrap(),
             AdmissionResult::ManualReconciliationRequired {
@@ -1031,30 +1529,64 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_and_invalid_state_transitions() {
+    fn rejects_missing_unleased_and_invalid_state_transitions() {
         let journal = InMemoryJournal::new();
         let params = ContentHash::hash(b"p");
         let missing = ContentHash::hash(b"missing");
+        let any_lease = test_lease("lease-any");
 
         assert!(matches!(
-            journal.mark_completed(missing, b"resp".to_vec()),
+            journal.mark_completed(missing, &any_lease, b"resp".to_vec()),
             Err(JournalError::OperationNotFound { operation_id }) if operation_id == missing
         ));
         assert!(matches!(
-            journal.mark_failed(missing),
+            journal.mark_failed(missing, &any_lease),
             Err(JournalError::OperationNotFound { operation_id }) if operation_id == missing
         ));
         assert!(matches!(
-            journal.mark_manual_reconciliation(missing),
+            journal.mark_manual_reconciliation(missing, &any_lease),
             Err(JournalError::OperationNotFound { operation_id }) if operation_id == missing
+        ));
+
+        // Unleased Admitted entry rejects terminal transitions with LeaseMismatch
+        let op_unleased = ContentHash::hash(b"unleased");
+        journal.admit_operation(op_unleased, params).unwrap();
+        assert!(matches!(
+            journal.mark_completed(op_unleased, &any_lease, b"ok".to_vec()),
+            Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_unleased
+        ));
+        assert!(matches!(
+            journal.mark_failed(op_unleased, &any_lease),
+            Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_unleased
+        ));
+        assert!(matches!(
+            journal.record_session(op_unleased, &any_lease, "sessions/1", None),
+            Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_unleased
         ));
 
         // Completed cannot transition again
         let op_done = ContentHash::hash(b"done");
+        let lease_done = test_lease("lease-done");
         journal.admit_operation(op_done, params).unwrap();
-        journal.mark_completed(op_done, b"ok".to_vec()).unwrap();
+        journal
+            .acquire_lease(
+                op_done,
+                params,
+                &lease_done,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                future_expiry(),
+            )
+            .unwrap();
+        journal
+            .record_session(op_done, &lease_done, "sessions/done", None)
+            .unwrap();
+        journal
+            .mark_completed(op_done, &lease_done, b"ok".to_vec())
+            .unwrap();
         assert!(matches!(
-            journal.mark_failed(op_done),
+            journal.mark_failed(op_done, &lease_done),
             Err(JournalError::InvalidTransition {
                 from: Status::Completed,
                 to: Status::Failed,
@@ -1062,7 +1594,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            journal.mark_manual_reconciliation(op_done),
+            journal.mark_manual_reconciliation(op_done, &lease_done),
             Err(JournalError::InvalidTransition {
                 from: Status::Completed,
                 to: Status::ManualReconciliationRequired,
@@ -1070,7 +1602,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            journal.mark_completed(op_done, b"again".to_vec()),
+            journal.mark_completed(op_done, &lease_done, b"again".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::Completed,
                 to: Status::Completed,
@@ -1080,10 +1612,22 @@ mod tests {
 
         // Failed cannot transition again
         let op_fail = ContentHash::hash(b"fail");
+        let lease_fail = test_lease("lease-fail");
         journal.admit_operation(op_fail, params).unwrap();
-        journal.mark_failed(op_fail).unwrap();
+        journal
+            .acquire_lease(
+                op_fail,
+                params,
+                &lease_fail,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                future_expiry(),
+            )
+            .unwrap();
+        journal.mark_failed(op_fail, &lease_fail).unwrap();
         assert!(matches!(
-            journal.mark_completed(op_fail, b"ok".to_vec()),
+            journal.mark_completed(op_fail, &lease_fail, b"ok".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::Failed,
                 to: Status::Completed,
@@ -1091,12 +1635,26 @@ mod tests {
             })
         ));
 
-        // ManualReconciliationRequired cannot transition again
+        // ManualReconciliationRequired cannot transition via mark_completed
         let op_manual = ContentHash::hash(b"manual");
+        let lease_manual = test_lease("lease-manual");
         journal.admit_operation(op_manual, params).unwrap();
-        journal.mark_manual_reconciliation(op_manual).unwrap();
+        journal
+            .acquire_lease(
+                op_manual,
+                params,
+                &lease_manual,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                future_expiry(),
+            )
+            .unwrap();
+        journal
+            .mark_manual_reconciliation(op_manual, &lease_manual)
+            .unwrap();
         assert!(matches!(
-            journal.mark_completed(op_manual, b"ok".to_vec()),
+            journal.mark_completed(op_manual, &lease_manual, b"ok".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::ManualReconciliationRequired,
                 to: Status::Completed,
@@ -1104,14 +1662,14 @@ mod tests {
             })
         ));
 
-        // Conflicted entry cannot transition even if status is Pending
+        // Conflicted entry cannot transition
         let op_conf = ContentHash::hash(b"conf");
         journal.admit_operation(op_conf, params).unwrap();
         journal
             .admit_operation(op_conf, ContentHash::hash(b"other"))
             .unwrap();
         assert!(matches!(
-            journal.mark_completed(op_conf, b"ok".to_vec()),
+            journal.mark_completed(op_conf, &any_lease, b"ok".to_vec()),
             Err(JournalError::InvalidTransition { .. })
         ));
     }
@@ -1128,6 +1686,7 @@ mod tests {
 
         let op = ContentHash::hash(b"op");
         let params = ContentHash::hash(b"params");
+        let lease = test_lease("lease-poison");
         assert!(matches!(
             journal.admit_operation(op, params),
             Err(JournalError::LockPoisoned)
@@ -1145,15 +1704,15 @@ mod tests {
             Err(JournalError::LockPoisoned)
         ));
         assert!(matches!(
-            journal.mark_completed(op, b"resp".to_vec()),
+            journal.mark_completed(op, &lease, b"resp".to_vec()),
             Err(JournalError::LockPoisoned)
         ));
         assert!(matches!(
-            journal.mark_failed(op),
+            journal.mark_failed(op, &lease),
             Err(JournalError::LockPoisoned)
         ));
         assert!(matches!(
-            journal.mark_manual_reconciliation(op),
+            journal.mark_manual_reconciliation(op, &lease),
             Err(JournalError::LockPoisoned)
         ));
     }
@@ -1172,25 +1731,64 @@ mod tests {
 
         {
             let journal = FileJournal::open(&path).unwrap();
+            let l1 = test_lease("l1");
             assert_eq!(
                 journal.admit_operation(op_completed, params).unwrap(),
                 AdmissionResult::New
             );
             journal
-                .mark_completed(op_completed, b"cached-payload".to_vec())
+                .acquire_lease(
+                    op_completed,
+                    params,
+                    &l1,
+                    test_policy(),
+                    test_clearance(),
+                    test_evidence_digest(),
+                    future_expiry(),
+                )
+                .unwrap();
+            journal
+                .record_session(op_completed, &l1, "sessions/c1", None)
+                .unwrap();
+            journal
+                .mark_completed(op_completed, &l1, b"cached-payload".to_vec())
                 .unwrap();
 
+            let l2 = test_lease("l2");
             assert_eq!(
                 journal.admit_operation(op_failed, params).unwrap(),
                 AdmissionResult::New
             );
-            journal.mark_failed(op_failed).unwrap();
+            journal
+                .acquire_lease(
+                    op_failed,
+                    params,
+                    &l2,
+                    test_policy(),
+                    test_clearance(),
+                    test_evidence_digest(),
+                    future_expiry(),
+                )
+                .unwrap();
+            journal.mark_failed(op_failed, &l2).unwrap();
 
+            let l3 = test_lease("l3");
             assert_eq!(
                 journal.admit_operation(op_manual, params).unwrap(),
                 AdmissionResult::New
             );
-            journal.mark_manual_reconciliation(op_manual).unwrap();
+            journal
+                .acquire_lease(
+                    op_manual,
+                    params,
+                    &l3,
+                    test_policy(),
+                    test_clearance(),
+                    test_evidence_digest(),
+                    future_expiry(),
+                )
+                .unwrap();
+            journal.mark_manual_reconciliation(op_manual, &l3).unwrap();
 
             assert_eq!(
                 journal.admit_operation(op_pending, params).unwrap(),
@@ -1324,25 +1922,38 @@ mod tests {
         let params = ContentHash::hash(b"params");
         let op_review = ContentHash::hash(b"op-review");
         let op_reconcile = ContentHash::hash(b"op-reconcile");
+        let lease_review = test_lease("lease-review");
+        let lease_reconcile = test_lease("lease-reconcile");
 
         let j1 = FileJournal::open(&path).unwrap();
         let j2 = FileJournal::open(&path).unwrap();
 
-        // Admitted -> InFlight -> AwaitingReview
+        // Admitted -> Leased -> InFlight -> AwaitingReview
         assert_eq!(
             j1.admit_operation(op_review, params).unwrap(),
             AdmissionResult::New
         );
         assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::Admitted));
-        j1.mark_in_flight(op_review).unwrap();
-        assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::InFlight));
-        j1.record_session_metadata(
+        j1.acquire_lease(
             op_review,
-            "sessions/review-1".into(),
-            Some("https://jules.example/sessions/review-1".into()),
+            params,
+            &lease_review,
+            test_policy(),
+            test_clearance(),
+            test_evidence_digest(),
+            future_expiry(),
         )
         .unwrap();
-        j1.mark_awaiting_review(op_review, b"{\"diff\":\"...\"}".to_vec())
+        assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::Leased));
+        j1.record_session(
+            op_review,
+            &lease_review,
+            "sessions/review-1",
+            Some("https://jules.example/sessions/review-1"),
+        )
+        .unwrap();
+        assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::InFlight));
+        j1.mark_awaiting_review(op_review, &lease_review, b"{\"diff\":\"...\"}".to_vec())
             .unwrap();
         assert_eq!(
             j2.admit_operation(op_review, params).unwrap(),
@@ -1354,7 +1965,7 @@ mod tests {
         );
         // AwaitingReview is terminal for automated transitions
         assert!(matches!(
-            j1.mark_completed(op_review, b"done".to_vec()),
+            j1.mark_completed(op_review, &lease_review, b"done".to_vec()),
             Err(JournalError::InvalidTransition {
                 from: Status::AwaitingReview,
                 to: Status::Completed,
@@ -1362,20 +1973,31 @@ mod tests {
             })
         ));
 
-        // Admitted -> InFlight -> record session metadata -> ManualReconciliationRequired preserves session_name/url
+        // Admitted -> Leased -> InFlight -> ManualReconciliationRequired preserves session_name/url
         assert_eq!(
             j1.admit_operation(op_reconcile, params).unwrap(),
             AdmissionResult::New
         );
-        j1.mark_in_flight(op_reconcile).unwrap();
-        j1.record_session_metadata(
+        j1.acquire_lease(
             op_reconcile,
-            "sessions/rec-1".into(),
-            Some("https://jules.example/sessions/rec-1".into()),
+            params,
+            &lease_reconcile,
+            test_policy(),
+            test_clearance(),
+            test_evidence_digest(),
+            future_expiry(),
+        )
+        .unwrap();
+        j1.record_session(
+            op_reconcile,
+            &lease_reconcile,
+            "sessions/rec-1",
+            Some("https://jules.example/sessions/rec-1"),
         )
         .unwrap();
         j1.mark_manual_reconciliation_with_metadata(
             op_reconcile,
+            &lease_reconcile,
             ReconciliationMetadata {
                 session_name: None,
                 session_url: None,
@@ -1436,6 +2058,171 @@ mod tests {
                 .unwrap(),
             AdmissionResult::New
         );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn record_session_rejects_expired_and_missing_expiry_and_clears_lease_expiry() {
+        let params = ContentHash::hash(b"params-lease-exp");
+        let policy = ContentHash::hash(b"policy-lease-exp");
+        let clearance = ContentHash::hash(b"clearance-lease-exp");
+
+        // InMemoryJournal: expired (== now and < now), missing expiry, and valid lease.
+        let mem = InMemoryJournal::new();
+        let op_exp = ContentHash::hash(b"mem-op-exp");
+        let lease_exp = LeaseToken::generate();
+        mem.admit_operation(op_exp, params).unwrap();
+        mem.acquire_lease(op_exp, params, &lease_exp, policy, clearance, 1_000)
+            .unwrap();
+
+        assert!(matches!(
+            mem.record_session_at(op_exp, &lease_exp, "sessions/expired-eq", None, 1_000),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
+        ));
+        assert!(matches!(
+            mem.record_session_at(op_exp, &lease_exp, "sessions/expired-gt", None, 1_001),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
+        ));
+        let still_leased = mem.get_entry(&op_exp).unwrap().unwrap();
+        assert_eq!(still_leased.status, Status::Leased);
+        assert!(still_leased.session_name.is_none());
+
+        // Missing lease_expires_at on a Leased entry must fail closed with LeaseExpired.
+        let op_none = ContentHash::hash(b"mem-op-none-exp");
+        let lease_none = LeaseToken::generate();
+        mem.admit_operation(op_none, params).unwrap();
+        mem.acquire_lease(op_none, params, &lease_none, policy, clearance, 2_000)
+            .unwrap();
+        mem.inner
+            .lock()
+            .unwrap()
+            .get_mut(&op_none)
+            .unwrap()
+            .lease_expires_at = None;
+        assert!(matches!(
+            mem.record_session_at(op_none, &lease_none, "sessions/none-exp", None, 1_000),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_none
+        ));
+
+        // Valid lease (now < expiry) promotes to InFlight and clears lease_expires_at.
+        mem.record_session_at(op_exp, &lease_exp, "sessions/valid", None, 999)
+            .unwrap();
+        let inflight = mem.get_entry(&op_exp).unwrap().unwrap();
+        assert_eq!(inflight.status, Status::InFlight);
+        assert_eq!(inflight.lease_expires_at, None);
+        assert_eq!(inflight.session_name.as_deref(), Some("sessions/valid"));
+
+        // FileJournal: expired (== now and < now) and valid lease clearing lease_expires_at.
+        let path = unique_temp_path("record-session-expiry");
+        let lock_path = lock_path_for(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+        let file = FileJournal::open(&path).unwrap();
+
+        let op_file = ContentHash::hash(b"file-op-exp");
+        let lease_file = LeaseToken::generate();
+        file.admit_operation(op_file, params).unwrap();
+        file.acquire_lease(op_file, params, &lease_file, policy, clearance, 1_500)
+            .unwrap();
+        assert!(matches!(
+            file.record_session_at(op_file, &lease_file, "sessions/file-exp", None, 1_500),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_file
+        ));
+        assert!(matches!(
+            file.record_session_at(op_file, &lease_file, "sessions/file-exp", None, 1_501),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_file
+        ));
+        assert_eq!(file.get_status(&op_file).unwrap(), Some(Status::Leased));
+
+        file.record_session_at(op_file, &lease_file, "sessions/file-ok", None, 1_499)
+            .unwrap();
+        let file_inflight = file.get_entry(&op_file).unwrap().unwrap();
+        assert_eq!(file_inflight.status, Status::InFlight);
+        assert_eq!(file_inflight.lease_expires_at, None);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn resume_for_reconciliation_rejects_missing_policy_digest() {
+        let params = ContentHash::hash(b"params-legacy-policy");
+        let policy = ContentHash::hash(b"policy-caller");
+        let clearance = ContentHash::hash(b"clearance-caller");
+        let lease = LeaseToken::from_persisted("lease-legacy-none").unwrap();
+
+        // InMemoryJournal legacy row with policy_digest: None.
+        let mem = InMemoryJournal::new();
+        let op_mem = ContentHash::hash(b"mem-legacy-none-policy");
+        mem.inner.lock().unwrap().insert(
+            op_mem,
+            Entry {
+                parameters_digest: params,
+                status: Status::ManualReconciliationRequired,
+                conflicted: false,
+                response: None,
+                lease_id: Some(lease.as_str().to_owned()),
+                lease_expires_at: None,
+                policy_digest: None,
+                safety_clearance_hash: None,
+                session_name: Some("sessions/legacy-mem".into()),
+                session_url: None,
+                failure_reason: None,
+                request_payload: None,
+            },
+        );
+        assert!(matches!(
+            mem.resume_for_reconciliation(op_mem, params, &lease, policy, clearance),
+            Err(JournalError::PolicyDigestMismatch {
+                operation_id,
+                expected,
+                found,
+            }) if operation_id == op_mem && expected == policy && found == ContentHash::ZERO
+        ));
+        let unchanged = mem.get_entry(&op_mem).unwrap().unwrap();
+        assert_eq!(unchanged.status, Status::ManualReconciliationRequired);
+        assert_eq!(unchanged.policy_digest, None);
+
+        // FileJournal legacy row with policy_digest: None loaded from disk.
+        let path = unique_temp_path("legacy-none-policy");
+        let lock_path = lock_path_for(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+        let op_file = ContentHash::hash(b"file-legacy-none-policy");
+        let mut legacy_map = BTreeMap::new();
+        legacy_map.insert(
+            op_file.to_hex(),
+            Entry {
+                parameters_digest: params,
+                status: Status::ManualReconciliationRequired,
+                conflicted: false,
+                response: None,
+                lease_id: Some(lease.as_str().to_owned()),
+                lease_expires_at: None,
+                policy_digest: None,
+                safety_clearance_hash: None,
+                session_name: Some("sessions/legacy-file".into()),
+                session_url: None,
+                failure_reason: None,
+                request_payload: None,
+            },
+        );
+        fs::write(&path, serde_json::to_vec_pretty(&legacy_map).unwrap()).unwrap();
+
+        let file = FileJournal::open(&path).unwrap();
+        assert!(matches!(
+            file.resume_for_reconciliation(op_file, params, &lease, policy, clearance),
+            Err(JournalError::PolicyDigestMismatch {
+                operation_id,
+                expected,
+                found,
+            }) if operation_id == op_file && expected == policy && found == ContentHash::ZERO
+        ));
+        let file_unchanged = file.get_entry(&op_file).unwrap().unwrap();
+        assert_eq!(file_unchanged.status, Status::ManualReconciliationRequired);
+        assert_eq!(file_unchanged.policy_digest, None);
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&lock_path);

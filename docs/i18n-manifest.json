@@ -2,7 +2,7 @@
   "version": 1,
   "canonical_locale": "pt-BR",
   "mirror_locale": "en",
-  "mode": "warn",
+  "mode": "strict",
   "pairs": [
     {
       "canonical": "spec/mmr-profile-v2.md",

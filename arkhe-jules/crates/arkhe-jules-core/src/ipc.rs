@@ -23,8 +23,45 @@ pub struct RunSessionRequest {
     pub repo: String,
     pub branch: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     #[serde(default)]
     pub approvals: Vec<ApprovalSubmission>,
+}
+
+/// Request to promote an `AwaitingReview` operation to `Completed` using a verified approver signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteRequest {
+    pub operation_id: String,
+    pub approval: ApprovalSubmission,
+}
+
+/// Outcome for a single journal entry processed during `DaemonRequest::Reconcile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReconcileOutcome {
+    AwaitingReview {
+        operation_id: String,
+        session_name: String,
+    },
+    Completed {
+        operation_id: String,
+        session_name: String,
+    },
+    Failed {
+        operation_id: String,
+        session_name: String,
+        reason: String,
+    },
+    StillRunning {
+        operation_id: String,
+        session_name: String,
+        state: String,
+    },
+    RequiresOperatorResolution {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 /// Top-level IPC request envelope.
@@ -32,6 +69,9 @@ pub struct RunSessionRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
     RunSession(RunSessionRequest),
+    Reconcile,
+    Promote(PromoteRequest),
+    /// Consulta estruturada de prontidão e liveness do daemon.
     Health,
 }
 
@@ -44,18 +84,31 @@ pub struct HealthStatus {
     pub trust_root_digest: ContentHash,
     pub active_requests: usize,
     pub pending_reconciliation_count: usize,
+    pub health: arkhe_health::ipc::HealthIpcResponse,
 }
 
 /// Verified execution result returned by `arkhe-jules-daemon`, including
 /// KMS key version and trust root digest for independent offline auditing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSessionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_status: Option<String>,
     pub review_decision: String,
     pub record: serde_json::Value,
     pub wer: WorkerExecutionRecord,
     pub mmr_root: ContentHash,
     pub kms_key_version: String,
     pub trust_root_digest: ContentHash,
+    #[serde(default)]
+    pub promoted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_approval_hash: Option<ContentHash>,
 }
 
 /// Top-level IPC response envelope.
@@ -63,6 +116,7 @@ pub struct RunSessionResult {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok(Box<RunSessionResult>),
+    Reconciled { outcomes: Vec<ReconcileOutcome> },
     Health(HealthStatus),
     Error { code: String, message: String },
 }

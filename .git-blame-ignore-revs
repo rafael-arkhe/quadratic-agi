@@ -1,0 +1,5 @@
+# Baseline full-tree Ruff lint & format remediation
+# Configure locally with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# style(python): remediate and format full tree with Ruff 0.17.6
+c9f394552290ba345c1ae2eb4a06bd85bc4dc0b5

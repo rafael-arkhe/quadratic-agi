@@ -8,15 +8,17 @@ Uso:
     q-agi verify --attestation-out att.json       # executar falsificadores e emitir atestação
     q-agi gate --attestation-file att.json --trusted-keys-file keys.json
 """
+
 import argparse
-from dataclasses import replace
 import hashlib
 import hmac
 import json
-from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Dict, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 from arkhe_attestation import (
     derive_ed25519_public_key,
@@ -68,6 +70,10 @@ _OPTIONAL_SIGNATURE_FIELDS = (
     "signer_public_key",
     "public_key",
     "signature",
+    "ed25519_public_key",
+    "ed25519_signature",
+    "mldsa65_public_key",
+    "mldsa65_signature",
 )
 
 _ALL_ATTESTATION_FIELDS = (
@@ -98,7 +104,7 @@ def _resolve_git_commit() -> str:
     return ""
 
 
-def _compute_model_hash(payload: Dict[str, Any]) -> str:
+def _compute_model_hash(payload: dict[str, Any]) -> str:
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
@@ -121,9 +127,9 @@ def _load_key_bytes(path: str) -> bytes:
 
 def _load_signing_key(
     signing_key_path: str,
-    public_key_path: Optional[str] = None,
-    algorithm: Optional[str] = None,
-) -> Tuple[str, bytes, bytes]:
+    public_key_path: str | None = None,
+    algorithm: str | None = None,
+) -> tuple[str, bytes, bytes]:
     raw = Path(signing_key_path).read_bytes()
     explicit_pk = _load_key_bytes(public_key_path) if public_key_path else None
 
@@ -176,9 +182,7 @@ def _load_signing_key(
         elif len(key_bytes) == 32:
             secret_key = key_bytes
             public_key = (
-                explicit_pk
-                if explicit_pk is not None
-                else derive_ed25519_public_key(secret_key)
+                explicit_pk if explicit_pk is not None else derive_ed25519_public_key(secret_key)
             )
         else:
             raise ValueError(
@@ -200,7 +204,7 @@ def _load_signing_key(
     raise ValueError(f"algoritmo de assinatura não suportado: {alg}")
 
 
-def _load_single_trusted_keys(path: str) -> Tuple[Optional[list[bytes]], str]:
+def _load_single_trusted_keys(path: str) -> tuple[list[bytes] | None, str]:
     try:
         raw = Path(path).read_bytes()
     except OSError as exc:
@@ -232,7 +236,9 @@ def _load_single_trusted_keys(path: str) -> Tuple[Optional[list[bytes]], str]:
         except ValueError:
             return None, "hexadecimal inválido em trusted_keys"
     return keys, ""
-def _aggregate_status(report: Dict[str, Dict[str, Any]]) -> VerificationStatus:
+
+
+def _aggregate_status(report: dict[str, dict[str, Any]]) -> VerificationStatus:
     if not report:
         return VerificationStatus.CONJECTURE
     statuses = [VerificationStatus(entry["status"]) for entry in report.values()]
@@ -247,11 +253,11 @@ def _aggregate_status(report: Dict[str, Dict[str, Any]]) -> VerificationStatus:
 
 def run_verification(
     target: str = "all",
-    runner: Optional[FalsifierRunner] = None,
-) -> Tuple[AssumptionVerifier, Dict[str, Any]]:
+    runner: FalsifierRunner | None = None,
+) -> tuple[AssumptionVerifier, dict[str, Any]]:
     """Constrói e executa o verificador real para o alvo especificado."""
     v = AssumptionVerifier()
-    model_payload: Dict[str, Any] = {}
+    model_payload: dict[str, Any] = {}
 
     if target in ("all", "threat"):
         threat = ShorResourceModel()
@@ -269,9 +275,7 @@ def run_verification(
         mits = all_mitigations(runner=runner)
         for key, mitigation in mits.items():
             prefix = f"mitigations.{key}." if target == "all" else f"{key}."
-            register_mitigation_falsifiers(
-                mitigation, v, prefix=prefix, runner=runner
-            )
+            register_mitigation_falsifiers(mitigation, v, prefix=prefix, runner=runner)
         model_payload["mitigations"] = {k: m.report() for k, m in mits.items()}
 
     v.run_all()
@@ -280,8 +284,8 @@ def run_verification(
 
 def build_attestation_from_verification(
     target: str = "threat",
-    runner: Optional[FalsifierRunner] = None,
-    verification: Optional[Tuple[AssumptionVerifier, Dict[str, Any]]] = None,
+    runner: FalsifierRunner | None = None,
+    verification: tuple[AssumptionVerifier, dict[str, Any]] | None = None,
 ) -> AssumptionAttestation:
     """Executa a verificação real e monta uma AssumptionAttestation sem valores fabricados."""
     if verification is None:
@@ -290,15 +294,9 @@ def build_attestation_from_verification(
         v, model_payload = verification
     report = v.report()
     assumption_count = len(report)
-    falsifier_count = sum(
-        entry["falsifiers_registered"] for entry in report.values()
-    )
-    counterexamples_executed = sum(
-        entry["falsifiers_run"] for entry in report.values()
-    )
-    counterexamples_survived = sum(
-        entry["falsifiers_failed"] for entry in report.values()
-    )
+    falsifier_count = sum(entry["falsifiers_registered"] for entry in report.values())
+    counterexamples_executed = sum(entry["falsifiers_run"] for entry in report.values())
+    counterexamples_survived = sum(entry["falsifiers_failed"] for entry in report.values())
     aggregate = _aggregate_status(report)
 
     base = AssumptionAttestation.from_domain(
@@ -315,10 +313,10 @@ def build_attestation_from_verification(
     return replace(base, record_hash=base.compute_digest())
 
 
-def serialize_attestation_bundle(att: AssumptionAttestation) -> Dict[str, Any]:
+def serialize_attestation_bundle(att: AssumptionAttestation) -> dict[str, Any]:
     """Serializa uma atestação assinada com CBOR canônico RFC-0002 e assinaturas híbridas."""
     cbor_bytes, rfc0002_digest, _ = att.canonicalize_rfc0002()
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "name": att.name,
         "item_count": att.item_count,
         "falsifier_count": att.falsifier_count,
@@ -343,7 +341,7 @@ def serialize_attestation_bundle(att: AssumptionAttestation) -> Dict[str, Any]:
     return payload
 
 
-def _decode_optional_hex(data: Dict[str, Any], key: str) -> Tuple[Optional[bytes], str]:
+def _decode_optional_hex(data: dict[str, Any], key: str) -> tuple[bytes | None, str]:
     val = data.get(key)
     if val is None:
         return None, ""
@@ -355,7 +353,7 @@ def _decode_optional_hex(data: Dict[str, Any], key: str) -> Tuple[Optional[bytes
         return None, f"hexadecimal malformado em {key}"
 
 
-def _load_attestation_file(path: str) -> Tuple[Optional[AssumptionAttestation], str]:
+def _load_attestation_file(path: str) -> tuple[AssumptionAttestation | None, str]:
     try:
         raw = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
@@ -377,12 +375,18 @@ def _load_attestation_file(path: str) -> Tuple[Optional[AssumptionAttestation], 
     if extra:
         return None, f"campos desconhecidos na atestação: {', '.join(extra)}"
 
-    decoded_hex: Dict[str, Optional[bytes]] = {}
-    for key in _ATTESTATION_HEX_FIELDS:
-        decoded, err = _decode_optional_hex(data, key)
+    decoded_hex: dict[str, bytes | None] = {}
+    for base_key, hex_key in (
+        ("ed25519_public_key", "ed25519_public_key_hex"),
+        ("ed25519_signature", "ed25519_signature_hex"),
+        ("mldsa65_public_key", "mldsa65_public_key_hex"),
+        ("mldsa65_signature", "mldsa65_signature_hex"),
+    ):
+        selected_key = hex_key if data.get(hex_key) is not None else base_key
+        decoded, err = _decode_optional_hex(data, selected_key)
         if err:
             return None, err
-        decoded_hex[key] = decoded
+        decoded_hex[hex_key] = decoded
 
     sig_alg = data.get("signature_algorithm")
     if sig_alg is not None and not isinstance(sig_alg, str):
@@ -437,7 +441,7 @@ def _load_attestation_file(path: str) -> Tuple[Optional[AssumptionAttestation], 
     return att, ""
 
 
-def _load_signing_keys(path: str) -> Tuple[bytes, bytes, bytes, bytes]:
+def _load_signing_keys(path: str) -> tuple[bytes, bytes, bytes, bytes]:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Arquivo de chaves de assinatura deve ser um objeto JSON")
@@ -449,8 +453,8 @@ def _load_signing_keys(path: str) -> Tuple[bytes, bytes, bytes, bytes]:
 
 
 def _load_trusted_keys(
-    path: Optional[str],
-) -> Tuple[Sequence[bytes], Sequence[bytes], str]:
+    path: str | None,
+) -> tuple[Sequence[bytes], Sequence[bytes], str]:
     if not path:
         return (), (), ""
     try:
@@ -460,12 +464,8 @@ def _load_trusted_keys(
     if not isinstance(raw, dict):
         return (), (), "arquivo de chaves confiáveis deve ser um objeto JSON"
     try:
-        ed_keys = [
-            bytes.fromhex(k) for k in raw.get("ed25519_public_keys", [])
-        ]
-        pq_keys = [
-            bytes.fromhex(k) for k in raw.get("mldsa65_public_keys", [])
-        ]
+        ed_keys = [bytes.fromhex(k) for k in raw.get("ed25519_public_keys", [])]
+        pq_keys = [bytes.fromhex(k) for k in raw.get("mldsa65_public_keys", [])]
     except (TypeError, ValueError) as exc:
         return (), (), f"chave pública hexadecimal inválida: {exc}"
     return ed_keys, pq_keys, ""
@@ -537,6 +537,11 @@ def main(argv=None):
         choices=("ed25519", "ml-dsa-65"),
         help="Algoritmo de assinatura (inferido automaticamente se omitido)",
     )
+    p_verify.add_argument(
+        "--allow-ephemeral-keys",
+        action="store_true",
+        help="Permitir geração de chaves efêmeras descartáveis quando nenhuma chave de assinatura for informada",
+    )
 
     p_mit = sub.add_parser(
         "mitigations",
@@ -573,9 +578,7 @@ def main(argv=None):
             print(json.dumps({"allowed": False, "reason": err}, indent=2))
             return 1
         if args.trusted_keys_file:
-            trusted_ed, trusted_pq, key_err = _load_trusted_keys(
-                args.trusted_keys_file
-            )
+            trusted_ed, trusted_pq, key_err = _load_trusted_keys(args.trusted_keys_file)
             if key_err:
                 print(json.dumps({"allowed": False, "reason": key_err}, indent=2))
                 return 1
@@ -606,7 +609,7 @@ def main(argv=None):
         return 0 if d.allowed else 1
 
     if args.command == "verify":
-        runner: Optional[FalsifierRunner] = None
+        runner: FalsifierRunner | None = None
         if args.fixtures_dir:
             try:
                 runner = FixtureFalsifierRunner.from_path(args.fixtures_dir)
@@ -616,6 +619,11 @@ def main(argv=None):
 
         v, model_payload = run_verification(args.model, runner=runner)
         report = v.report()
+        has_falsified = any(
+            isinstance(entry, dict) and entry.get("status") == VerificationStatus.FALSIFIED.value
+            for entry in report.values()
+        )
+        exit_code = 1 if has_falsified else 0
 
         if args.attestation_out:
             base_att = build_attestation_from_verification(
@@ -650,12 +658,28 @@ def main(argv=None):
             else:
                 try:
                     if args.signing_keys_file:
-                        ed_pk, ed_sk, pq_pk, pq_sk = _load_signing_keys(
-                            args.signing_keys_file
+                        ed_pk, ed_sk, pq_pk, pq_sk = _load_signing_keys(args.signing_keys_file)
+                    elif args.allow_ephemeral_keys:
+                        print(
+                            "AVISO: gerando chaves efêmeras descartáveis para assinatura da atestação (--allow-ephemeral-keys).",
+                            file=sys.stderr,
                         )
-                    else:
                         ed_pk, ed_sk = generate_ed25519_keypair()
                         pq_pk, pq_sk = generate_mldsa65_keypair()
+                    else:
+                        print(
+                            json.dumps(
+                                {
+                                    "error": (
+                                        "nenhuma chave de assinatura informada; "
+                                        "forneça --signing-keys-file ou --signing-key, "
+                                        "ou use --allow-ephemeral-keys explicitamente"
+                                    )
+                                },
+                                indent=2,
+                            )
+                        )
+                        return 1
                 except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
                     print(
                         json.dumps(
@@ -673,25 +697,16 @@ def main(argv=None):
                 )
             if args.attestation_out == "-":
                 print(payload)
-                return 0
-            Path(args.attestation_out).write_text(
-                payload + "\n", encoding="utf-8"
-            )
+                return exit_code
+            Path(args.attestation_out).write_text(payload + "\n", encoding="utf-8")
 
         print(json.dumps(report, indent=2))
-        return 0
+        return exit_code
 
     if args.command == "mitigations":
-        runner = (
-            FixtureFalsifierRunner.from_path(args.fixtures_dir)
-            if args.fixtures_dir
-            else None
-        )
+        runner = FixtureFalsifierRunner.from_path(args.fixtures_dir) if args.fixtures_dir else None
         if args.adoptable:
-            report = {
-                name: m.report()
-                for name, m in adoptable_mitigations(runner=runner).items()
-            }
+            report = {name: m.report() for name, m in adoptable_mitigations(runner=runner).items()}
         else:
             report = mitigation_report(runner=runner)
         print(json.dumps(report, indent=2))

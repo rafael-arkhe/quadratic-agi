@@ -13,11 +13,8 @@ Baseado no script do NyraOS (tools/vm/vm-boot.py).
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
 
 
@@ -37,20 +34,25 @@ def install_to_disk(oci: Path, disk: Path):
         disk.unlink()
 
     # Cria disco qcow2 de 4 GiB
-    run([
-        "qemu-img", "create", "-f", "qcow2",
-        str(disk), "4G"
-    ])
+    run(["qemu-img", "create", "-f", "qcow2", str(disk), "4G"])
 
     # Instala via bootc (requer root)
-    run([
-        "sudo", "bootc", "install", "to-disk",
-        "--composefs-backend",
-        "--bootloader", "systemd",
-        "--filesystem", "ext4",
-        "--target", str(disk),
-        f"oci-archive:{oci}",
-    ])
+    run(
+        [
+            "sudo",
+            "bootc",
+            "install",
+            "to-disk",
+            "--composefs-backend",
+            "--bootloader",
+            "systemd",
+            "--filesystem",
+            "ext4",
+            "--target",
+            str(disk),
+            f"oci-archive:{oci}",
+        ]
+    )
 
 
 def boot_qemu(disk: Path, log_path: Path, timeout: int = 300):
@@ -68,12 +70,17 @@ def boot_qemu(disk: Path, log_path: Path, timeout: int = 300):
     cmd = [
         "qemu-system-x86_64",
         "-enable-kvm",
-        "-m", "2048",
-        "-cpu", "host",
-        "-drive", f"if=virtio,file={disk},format=qcow2",
-        "-bios", ovmf,
+        "-m",
+        "2048",
+        "-cpu",
+        "host",
+        "-drive",
+        f"if=virtio,file={disk},format=qcow2",
+        "-bios",
+        ovmf,
         "-nographic",
-        "-serial", "mon:stdio",
+        "-serial",
+        "mon:stdio",
         "-no-reboot",
     ]
 
@@ -114,10 +121,15 @@ def check_boot(log_path: Path) -> bool:
 def main():
     parser = argparse.ArgumentParser(description="Boot test para ArkheOS")
     parser.add_argument("--oci", type=Path, required=True, help="Caminho para o oci-archive")
-    parser.add_argument("--disk", type=Path, default=Path("/tmp/arkhe-os.qcow2"),
-                        help="Caminho para o disco qcow2")
-    parser.add_argument("--log", type=Path, default=Path("/tmp/arkhe-os-boot.log"),
-                        help="Caminho para o log de boot")
+    parser.add_argument(
+        "--disk", type=Path, default=Path("/tmp/arkhe-os.qcow2"), help="Caminho para o disco qcow2"
+    )
+    parser.add_argument(
+        "--log",
+        type=Path,
+        default=Path("/tmp/arkhe-os-boot.log"),
+        help="Caminho para o log de boot",
+    )
     parser.add_argument("--timeout", type=int, default=300, help="Timeout de boot (s)")
     args = parser.parse_args()
 

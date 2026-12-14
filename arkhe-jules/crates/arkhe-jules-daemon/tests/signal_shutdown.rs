@@ -1,18 +1,21 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
-    DaemonRequest, DaemonResponse, Did, RequestIdentity, RunSessionRequest, Timestamp, WorkIntent,
-    WorkIntentType, MAX_IPC_FRAME_BYTES,
+    DaemonRequest, DaemonResponse, Did, ExecutedTestSummary, RequestIdentity, RunSessionRequest,
+    Timestamp, VerificationBundle, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
-    approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    serve_safety_plane_connection, write_frame, DaemonJournal, DaemonService, ExecutedSession,
-    PeerAuthPolicy, SafetyPlaneResponse, SessionExecutionError, SessionExecutor,
-    UnixSocketSafetyPlane, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity, read_frame,
+    run_unix_server, serve_safety_plane_connection, write_frame, AsyncSafetyPlane,
+    AsyncSqliteJournal, CreatedSession, DaemonService, ExecutedSession, PeerAuthPolicy,
+    RemoteSessionStatus, SessionExecutionError, SessionExecutor, UnixSafetyPlaneClient,
+    DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_kernel::{
-    approval_signing_payload, DispatchPermit, IndependentSafetyPlane, SignerRole,
-    TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
 };
+use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
+use arkhe_jules_safety_sidecar::{default_model_weights_hash, SafetyPlaneSidecar};
+use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
@@ -26,6 +29,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
 const APPROVER_ID: &str = "approver-sigterm-1";
+const VERIFIER_ID: &str = "verifier-sigterm-1";
+const SAFETY_PLANE_ID: &str = "safety-plane-sigterm-1";
 const KMS_KEY_VERSION: &str =
     "projects/arkhe/locations/global/keyRings/jules/cryptoKeys/worker/cryptoKeyVersions/1";
 
@@ -52,6 +57,43 @@ impl WorkerSigner for MockKmsSigner {
     }
 }
 
+struct MockDiffVerifier {
+    verifier_key: SigningKey,
+}
+
+#[async_trait]
+impl DiffVerifier for MockDiffVerifier {
+    async fn verify_diff(
+        &self,
+        req: &VerificationRequest,
+    ) -> Result<VerificationBundle, VerifierError> {
+        let mut bundle = VerificationBundle {
+            operation_id: req.operation_id,
+            session_id: req.session_id.clone(),
+            diff_digest: ContentHash::hash(req.diff.as_bytes()),
+            modified_paths: vec!["a".into()],
+            disallowed_paths: vec![],
+            executed_tests: vec![ExecutedTestSummary {
+                command: "cargo test".into(),
+                exit_code: 0,
+                stdout_digest: ContentHash::hash(b"ok"),
+                stderr_digest: ContentHash::hash(b""),
+            }],
+            passed: true,
+            verified_at: Timestamp::now(),
+            signer_key_id: VERIFIER_ID.into(),
+            signature: vec![],
+        };
+        let payload = bundle.signing_payload().unwrap();
+        bundle.signature = self
+            .verifier_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        Ok(bundle)
+    }
+}
+
 struct DelayedExecutor {
     entered: Arc<Notify>,
     release: Arc<Notify>,
@@ -59,17 +101,27 @@ struct DelayedExecutor {
 
 #[async_trait]
 impl SessionExecutor for DelayedExecutor {
-    async fn execute_permitted_session(
+    async fn create_session(
         &self,
         _permit: &DispatchPermit,
         _prompt: &str,
         _repo: &str,
         _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        Ok(CreatedSession {
+            session_name: "sessions/sigterm-1".into(),
+            session_url: Some("https://jules.example/sessions/sigterm-1".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
         self.entered.notify_waiters();
         self.release.notified().await;
         Ok(ExecutedSession {
-            session_name: "sessions/sigterm-1".into(),
+            session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "ok"}),
             diff: "diff --git a/a b/a\n+ok\n".into(),
             diff_source: "mock".into(),
@@ -82,6 +134,21 @@ impl SessionExecutor for DelayedExecutor {
             vm_attestation: Some("mock".into()),
             completed_at: Timestamp::from_secs(1_700_000_050),
         })
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        Ok(RemoteSessionStatus::Completed(ExecutedSession {
+            session_name: session_name.to_string(),
+            plan: serde_json::json!({"plan": "ok"}),
+            diff: "diff --git a/a b/a\n+ok\n".into(),
+            diff_source: "mock".into(),
+            tests: vec![],
+            vm_attestation: Some("mock".into()),
+            completed_at: Timestamp::from_secs(1_700_000_050),
+        }))
     }
 }
 
@@ -96,28 +163,37 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let socket_path = std::env::temp_dir().join(format!("{unique}.sock"));
     let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
 
+    let root_key = SigningKey::from_bytes(&[11u8; 32]);
+    let approver_key = SigningKey::from_bytes(&[22u8; 32]);
+    let worker_key = SigningKey::from_bytes(&[33u8; 32]);
+    let verifier_key = SigningKey::from_bytes(&[44u8; 32]);
+    let safety_plane_key = SigningKey::from_bytes(&[55u8; 32]);
+    let policy_digest = ContentHash::hash(b"v1");
+
+    let sidecar = Arc::new(SafetyPlaneSidecar::new(
+        SAFETY_PLANE_ID,
+        safety_plane_key.clone(),
+        PinnedSemanticClassifier::load_default().unwrap(),
+        60,
+    ));
+
     let _ = std::fs::remove_file(&safety_plane_socket_path);
     let sp_listener = StdUnixListener::bind(&safety_plane_socket_path).unwrap();
+    let sidecar_for_thread = sidecar.clone();
     std::thread::spawn(move || {
         for stream in sp_listener.incoming().flatten() {
-            let _ = serve_safety_plane_connection(stream, |_req| SafetyPlaneResponse {
-                allowed: true,
-                rejection_code: None,
-                reason: None,
+            let sidecar_ref = sidecar_for_thread.clone();
+            let _ = serve_safety_plane_connection(stream, |req| {
+                sidecar_ref.evaluate(&req.intent, &req.policy_digest)
             });
         }
     });
-    let safety_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &safety_plane_socket_path,
         DEFAULT_SAFETY_PLANE_TIMEOUT,
     ));
 
-    let root_key = SigningKey::from_bytes(&[11u8; 32]);
-    let approver_key = SigningKey::from_bytes(&[22u8; 32]);
-    let worker_key = SigningKey::from_bytes(&[33u8; 32]);
-    let policy_digest = ContentHash::hash(b"v1");
-
-    let manifest = TrustRootManifest::sign(
+    let manifest = TrustRootManifest::sign_with_model_weights_hash(
         1,
         Timestamp::from_secs(1_700_000_000),
         vec![
@@ -128,12 +204,25 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
                 kms_key_version: None,
             },
             TrustRootKeyEntry {
+                key_id: VERIFIER_ID.into(),
+                role: SignerRole::Verifier,
+                verifying_key_hex: hex::encode(verifier_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
+                key_id: SAFETY_PLANE_ID.into(),
+                role: SignerRole::SafetyPlane,
+                verifying_key_hex: hex::encode(safety_plane_key.verifying_key().as_bytes()),
+                kms_key_version: None,
+            },
+            TrustRootKeyEntry {
                 key_id: JULES_MODULE_ID.into(),
                 role: SignerRole::Worker,
                 verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
                 kms_key_version: Some(KMS_KEY_VERSION.into()),
             },
         ],
+        default_model_weights_hash(),
         &root_key,
     )
     .unwrap();
@@ -144,7 +233,8 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         entered: entered.clone(),
         release: release.clone(),
     });
-    let journal = Arc::new(DaemonJournal::open_sqlite(&journal_path).unwrap());
+    let diff_verifier = Arc::new(MockDiffVerifier { verifier_key });
+    let journal = Arc::new(AsyncSqliteJournal::open(&journal_path).unwrap());
     let service = Arc::new(
         DaemonService::try_new(
             &manifest,
@@ -156,7 +246,8 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
             Some(safety_plane),
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .with_diff_verifier(diff_verifier),
     );
 
     let listener = bind_restricted_unix_listener(&socket_path).unwrap();
@@ -176,13 +267,14 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         &envelope.framed_prompt,
         &envelope.envelope_hash,
     );
+    let request_identity = derive_request_identity(None, &parameters);
     let intent = WorkIntent {
         requested_by: Did("did:arkhe:user".into()),
         intent_type: WorkIntentType::RunJulesSession,
         target: ContentHash::hash(repo.as_bytes()),
         parameters,
         context: vec![],
-        request_identity: RequestIdentity(ContentHash::hash(format!("{repo}:{branch}").as_bytes())),
+        request_identity: RequestIdentity(request_identity),
         created_at: Timestamp::from_secs(1_700_000_000),
     };
     let op_id = intent.operation_id();
@@ -202,6 +294,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
             repo: repo.into(),
             branch: branch.into(),
             prompt: prompt.into(),
+            idempotency_key: None,
             approvals: vec![approval],
         });
         let bytes = serde_json::to_vec(&req).unwrap();
@@ -233,7 +326,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         .await
         .expect("active session should finish")
         .unwrap();
-    assert!(matches!(resp, DaemonResponse::Ok(_)));
+    assert!(matches!(resp, DaemonResponse::Ok(_)), "got {resp:?}");
 
     tokio::time::timeout(Duration::from_secs(5), server_handle)
         .await
@@ -249,5 +342,4 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let _ = std::fs::remove_file(&journal_path);
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
-    let _ = std::fs::remove_file(&safety_plane_socket_path);
 }

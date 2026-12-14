@@ -8,6 +8,8 @@ on:
     paths:
       - "arkhe-t0/**"
       - "arkhe-t1/**"
+      - "arkhe-t2/**"
+      - "arkhe-t3/**"
       - "spec/**"
       - "arkhe/docs/MATURITY-CRITERIA.md"
       - ".github/workflows/ci-t0.yml"
@@ -19,7 +21,7 @@ permissions:
 
 jobs:
   verify_t0:
-    name: Verify Arkhe T0 Manifest and Signatures
+    name: Verify Arkhe T0/T1/T2/T3 Manifests and Signatures
     runs-on: ubuntu-latest
 
     steps:
@@ -36,7 +38,7 @@ jobs:
           jq --version
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: "v2.4.1"
 
@@ -45,15 +47,25 @@ jobs:
         run: |
           ./arkhe-t0/check_sealed_diff.sh --base-ref "origin/${{ github.base_ref }}" --head-ref HEAD
 
-      - name: Run T0 verification
+      - name: Run T0 verification (with T3 amendment chain)
         run: |
           cd arkhe-t0
-          ./verify_t0.sh
+          ./verify_t0.sh --superseded-by ../arkhe-t3/T3.json
 
       - name: Run T1 amendment verification
         run: |
           cd arkhe-t1
           ./verify_t0.sh
 
-      - name: Run T0/T1 verification regression tests
+      - name: Run T2 amendment verification
+        run: |
+          cd arkhe-t2
+          ./verify_t0.sh
+
+      - name: Run T3 amendment verification
+        run: |
+          cd arkhe-t3
+          ./verify_t0.sh
+
+      - name: Run T0/T1/T2/T3 verification regression tests
         run: ./arkhe-t0/test_verify_t0.sh

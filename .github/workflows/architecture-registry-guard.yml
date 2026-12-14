@@ -14,14 +14,22 @@ concurrency:
 
 jobs:
   canonical-registry-guard:
-    name: Validar crates reservados no registro canônico
+    name: Validar crates reservados, manifesto constitucional e pinos Cargo
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout do repositório
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Verificar registro arquitetural canônico
+      - name: Verificar paridade SHA-256 com o registro canônico (rafael-arkhe/arkhe-chain)
+        run: |
+          set -euo pipefail
+          sha256sum -c - <<'EOF'
+          ce80e1382d13feead48e8794608f82928d4dbe3db716715824ad3a2df4f41c73  architecture-registry.toml
+          56dcca97d8d655584cd6fa0a2fcc75a193ab9bc88b39f93b22f6c8f6486cd126  scripts/check_architecture_registry.py
+          EOF
+
+      - name: Verificar registro arquitetural canônico e manifesto constitucional
         run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi

@@ -1,6 +1,5 @@
-from collections.abc import Sequence
 import hmac
-from typing import Optional, Union
+from collections.abc import Sequence
 
 from . import contract as _contract
 from .contract import (
@@ -18,8 +17,8 @@ def _is_strict_int(value: object) -> bool:
 
 
 def _validate_trusted_keys(
-    trusted_keys: Optional[Sequence[bytes]],
-) -> tuple[Optional[list[bytes]], str]:
+    trusted_keys: Sequence[bytes] | None,
+) -> tuple[list[bytes] | None, str]:
     if (
         trusted_keys is None
         or isinstance(trusted_keys, (bytes, bytearray, str))
@@ -51,17 +50,14 @@ def _evaluate_structural(att: Attestation) -> GateDecision:
         if not _is_strict_int(value):
             return GateDecision(False, f"campo inteiro inválido: {field_name}")
         if value < 0:
-            return GateDecision(
-                False, f"contagem negativa: {field_name}={value}"
-            )
+            return GateDecision(False, f"contagem negativa: {field_name}={value}")
 
     if att.item_count <= 0:
         return GateDecision(False, f"item_count inválido: {att.item_count}")
     if att.falsifier_count < att.item_count:
         return GateDecision(
             False,
-            f"falsificadores insuficientes: "
-            f"{att.falsifier_count}/{att.item_count}",
+            f"falsificadores insuficientes: {att.falsifier_count}/{att.item_count}",
         )
     if att.counterexamples_executed <= 0:
         return GateDecision(False, "nenhum contraexemplo executado")
@@ -77,9 +73,7 @@ def _evaluate_structural(att: Attestation) -> GateDecision:
             f"dados inválidos: equivalent={att.counterexamples_equivalent} "
             f"> survived={att.counterexamples_survived}",
         )
-    effective = (
-        att.counterexamples_survived - att.counterexamples_equivalent
-    )
+    effective = att.counterexamples_survived - att.counterexamples_equivalent
     if effective > 0:
         return GateDecision(False, f"contraexemplos sobreviventes: {effective}")
     if att.status != "verified":
@@ -156,19 +150,13 @@ def evaluate_signed(
     signature = bytes(envelope.signature)
 
     if not any(hmac.compare_digest(public_key, key) for key in keys_bytes):
-        return GateDecision(
-            False, "assinante não confiável (chave ausente em trusted_keys)"
-        )
+        return GateDecision(False, "assinante não confiável (chave ausente em trusted_keys)")
 
     alg = envelope.algorithm.strip().lower()
     if alg == SIG_ALG_ED25519:
-        verified = envelope.attestation.verify_ed25519(
-            public_key, signature, keys_bytes
-        )
+        verified = envelope.attestation.verify_ed25519(public_key, signature, keys_bytes)
     else:
-        verified = envelope.attestation.verify_mldsa65(
-            public_key, signature, keys_bytes
-        )
+        verified = envelope.attestation.verify_mldsa65(public_key, signature, keys_bytes)
 
     if not verified:
         return GateDecision(False, f"assinatura {envelope.algorithm} inválida")
@@ -177,15 +165,15 @@ def evaluate_signed(
 
 
 def evaluate(
-    att: Union[SignedAttestation, Attestation],
-    trusted_keys: Optional[Sequence[bytes]] = None,
+    att: SignedAttestation | Attestation,
+    trusted_keys: Sequence[bytes] | None = None,
     *,
     trusted_ed25519_keys: Sequence[bytes] = (),
     trusted_mldsa65_keys: Sequence[bytes] = (),
-    ed25519_public_key: Optional[bytes] = None,
-    ed25519_signature: Optional[bytes] = None,
-    mldsa65_public_key: Optional[bytes] = None,
-    mldsa65_signature: Optional[bytes] = None,
+    ed25519_public_key: bytes | None = None,
+    ed25519_signature: bytes | None = None,
+    mldsa65_public_key: bytes | None = None,
+    mldsa65_signature: bytes | None = None,
 ) -> GateDecision:
     """
     Gate principal fail-closed.
@@ -226,62 +214,48 @@ def evaluate(
     )
 
     if hybrid_mode:
-        if not trusted_ed25519_keys:
-            return GateDecision(False, "chaves confiáveis Ed25519 ausentes")
-        if not trusted_mldsa65_keys:
-            return GateDecision(False, "chaves confiáveis ML-DSA-65 ausentes")
+        ed_keys_bytes, ed_err = _validate_trusted_keys(trusted_ed25519_keys)
+        if ed_keys_bytes is None:
+            return GateDecision(False, f"chaves confiáveis Ed25519 inválidas: {ed_err}")
+        pq_keys_bytes, pq_err = _validate_trusted_keys(trusted_mldsa65_keys)
+        if pq_keys_bytes is None:
+            return GateDecision(False, f"chaves confiáveis ML-DSA-65 inválidas: {pq_err}")
 
-        ed_pk = (
-            ed25519_public_key
-            if ed25519_public_key is not None
-            else att.ed25519_public_key
-        )
-        ed_sig = (
-            ed25519_signature
-            if ed25519_signature is not None
-            else att.ed25519_signature
-        )
-        pq_pk = (
-            mldsa65_public_key
-            if mldsa65_public_key is not None
-            else att.mldsa65_public_key
-        )
-        pq_sig = (
-            mldsa65_signature
-            if mldsa65_signature is not None
-            else att.mldsa65_signature
-        )
+        ed_pk = ed25519_public_key if ed25519_public_key is not None else att.ed25519_public_key
+        ed_sig = ed25519_signature if ed25519_signature is not None else att.ed25519_signature
+        pq_pk = mldsa65_public_key if mldsa65_public_key is not None else att.mldsa65_public_key
+        pq_sig = mldsa65_signature if mldsa65_signature is not None else att.mldsa65_signature
 
-        if not isinstance(ed_pk, bytes) or not ed_pk:
+        if not isinstance(ed_pk, (bytes, bytearray)) or not ed_pk:
             return GateDecision(False, "chave pública Ed25519 ausente")
-        if not isinstance(ed_sig, bytes) or not ed_sig:
+        if not isinstance(ed_sig, (bytes, bytearray)) or not ed_sig:
             return GateDecision(False, "assinatura Ed25519 ausente")
-        if not isinstance(pq_pk, bytes) or not pq_pk:
+        if not isinstance(pq_pk, (bytes, bytearray)) or not pq_pk:
             return GateDecision(False, "chave pública ML-DSA-65 ausente")
-        if not isinstance(pq_sig, bytes) or not pq_sig:
+        if not isinstance(pq_sig, (bytes, bytearray)) or not pq_sig:
             return GateDecision(False, "assinatura ML-DSA-65 ausente")
 
-        if not att.verify_ed25519(ed_pk, ed_sig, trusted_ed25519_keys):
-            return GateDecision(
-                False, "assinatura Ed25519 inválida ou chave não confiável"
-            )
-        if not att.verify_mldsa65(pq_pk, pq_sig, trusted_mldsa65_keys):
-            return GateDecision(
-                False, "assinatura ML-DSA-65 inválida ou chave não confiável"
-            )
+        try:
+            ed_ok = att.verify_ed25519(bytes(ed_pk), bytes(ed_sig), ed_keys_bytes)
+        except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            return GateDecision(False, f"erro na verificação de assinatura Ed25519: {exc}")
+        if not ed_ok:
+            return GateDecision(False, "assinatura Ed25519 inválida ou chave não confiável")
+
+        try:
+            pq_ok = att.verify_mldsa65(bytes(pq_pk), bytes(pq_sig), pq_keys_bytes)
+        except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            return GateDecision(False, f"erro na verificação de assinatura ML-DSA-65: {exc}")
+        if not pq_ok:
+            return GateDecision(False, "assinatura ML-DSA-65 inválida ou chave não confiável")
         return GateDecision(True, "ok")
 
     keys_bytes, err = _validate_trusted_keys(trusted_keys)
     if keys_bytes is None:
         return GateDecision(False, err)
 
-    if (
-        not isinstance(att.signature_algorithm, str)
-        or not att.signature_algorithm.strip()
-    ):
-        return GateDecision(
-            False, "assinatura ausente: signature_algorithm vazio"
-        )
+    if not isinstance(att.signature_algorithm, str) or not att.signature_algorithm.strip():
+        return GateDecision(False, "assinatura ausente: signature_algorithm vazio")
 
     alg = att.signature_algorithm.strip().lower()
     if alg not in SUPPORTED_SIGNATURE_ALGORITHMS:
@@ -289,10 +263,7 @@ def evaluate(
             False, f"algoritmo de assinatura desconhecido: {att.signature_algorithm}"
         )
 
-    if (
-        not isinstance(att.signer_public_key, (bytes, bytearray))
-        or len(att.signer_public_key) == 0
-    ):
+    if not isinstance(att.signer_public_key, (bytes, bytearray)) or len(att.signer_public_key) == 0:
         return GateDecision(False, "signer_public_key ausente ou inválido")
 
     if not isinstance(att.signature, (bytes, bytearray)) or len(att.signature) == 0:
@@ -303,19 +274,13 @@ def evaluate(
         public_key = bytes(att.signer_public_key)
         signature = bytes(att.signature)
         if alg in (SIG_ALG_MLDSA65, "mldsa65"):
-            verified = native.verify_mldsa65(
-                public_key, signing_msg, signature, keys_bytes
-            )
+            verified = native.verify_mldsa65(public_key, signing_msg, signature, keys_bytes)
         else:
-            verified = native.verify_ed25519(
-                public_key, signing_msg, signature, keys_bytes
-            )
+            verified = native.verify_ed25519(public_key, signing_msg, signature, keys_bytes)
     except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
         return GateDecision(False, f"erro na verificação de assinatura: {exc}")
 
     if not verified:
-        return GateDecision(
-            False, "assinatura criptográfica inválida ou chave não confiável"
-        )
+        return GateDecision(False, "assinatura criptográfica inválida ou chave não confiável")
 
     return GateDecision(True, "ok")

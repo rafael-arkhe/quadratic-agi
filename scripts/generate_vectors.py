@@ -1,5 +1,9 @@
 """Gerador determinístico de referência para os golden vectors do Arkhe (golden-vectors-v2).
 
+AVISO DE DESCONTINUAÇÃO: `tests/golden_vectors.json` e este ponto de entrada estão em
+período de transição para consumidores legados. Utilize o ponto de entrada unificado
+`python3 scripts/sync_vectors.py --write|--check` e o índice v2 em `tests/vectors/index.json`.
+
 Cobre BLAKE3, GGUF (AKG-CBOR-v1), WormGraph MMR (AKG-MMR-v2), C2PA, recibos AFiR
 (perfis 0x01 e 0x03 com ML-DSA-65 / FIPS 204), decisões de colateral TEE e casos de
 conformidade RFC-0002 (Appendix B.1).
@@ -8,137 +12,21 @@ conformidade RFC-0002 (Appendix B.1).
 import argparse
 import difflib
 import json
-from pathlib import Path
 import struct
 import subprocess
 import sys
+from pathlib import Path
 
-try:
-    import blake3 as _blake3_mod
-except ImportError:
-    _blake3_mod = None
+from arkhe_attestation import mmr as _arkhe_mmr
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_VECTORS_PATH = REPO_ROOT / "tests" / "golden_vectors.json"
-PROFILE_ID = "AKG-MMR-v2"
-
-# --- Referência pura em Python do BLAKE3 (saída de 32 bytes, fallback sem dependência) ---
-_IV = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-]
-_MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
-_CHUNK_START = 1 << 0
-_CHUNK_END = 1 << 1
-_PARENT = 1 << 2
-_ROOT = 1 << 3
-_MASK32 = 0xFFFFFFFF
-
-
-def _rotr32(x: int, n: int) -> int:
-    return ((x >> n) | ((x << (32 - n)) & _MASK32)) & _MASK32
-
-
-def _g(state, a, b, c, d, mx, my):
-    state[a] = (state[a] + state[b] + mx) & _MASK32
-    state[d] = _rotr32(state[d] ^ state[a], 16)
-    state[c] = (state[c] + state[d]) & _MASK32
-    state[b] = _rotr32(state[b] ^ state[c], 12)
-    state[a] = (state[a] + state[b] + my) & _MASK32
-    state[d] = _rotr32(state[d] ^ state[a], 8)
-    state[c] = (state[c] + state[d]) & _MASK32
-    state[b] = _rotr32(state[b] ^ state[c], 7)
-
-
-def _round(state, m):
-    _g(state, 0, 4, 8, 12, m[0], m[1])
-    _g(state, 1, 5, 9, 13, m[2], m[3])
-    _g(state, 2, 6, 10, 14, m[4], m[5])
-    _g(state, 3, 7, 11, 15, m[6], m[7])
-    _g(state, 0, 5, 10, 15, m[8], m[9])
-    _g(state, 1, 6, 11, 12, m[10], m[11])
-    _g(state, 2, 7, 8, 13, m[12], m[13])
-    _g(state, 3, 4, 9, 14, m[14], m[15])
-
-
-def _compress(cv, block_words, counter, block_len, flags):
-    state = [
-        cv[0], cv[1], cv[2], cv[3],
-        cv[4], cv[5], cv[6], cv[7],
-        _IV[0], _IV[1], _IV[2], _IV[3],
-        counter & _MASK32, (counter >> 32) & _MASK32, block_len, flags,
-    ]
-    m = list(block_words)
-    for r in range(7):
-        _round(state, m)
-        if r < 6:
-            m = [m[i] for i in _MSG_PERM]
-    for i in range(8):
-        state[i] ^= state[i + 8]
-        state[i + 8] ^= cv[i]
-    return state
-
-
-def _words_from_le_bytes(b: bytes):
-    return list(struct.unpack("<16I", b.ljust(64, b"\x00")))
-
-
-def _pure_blake3(data: bytes) -> bytes:
-    def chunk_output(chunk_bytes: bytes, chunk_counter: int):
-        cv = list(_IV)
-        if not chunk_bytes:
-            return (cv, [0] * 16, chunk_counter, 0, _CHUNK_START | _CHUNK_END)
-        offset = 0
-        blocks_compressed = 0
-        while True:
-            block = chunk_bytes[offset:offset + 64]
-            is_first = blocks_compressed == 0
-            is_last = offset + 64 >= len(chunk_bytes)
-            flags = (_CHUNK_START if is_first else 0) | (_CHUNK_END if is_last else 0)
-            words = _words_from_le_bytes(block)
-            if is_last:
-                return (cv, words, chunk_counter, len(block), flags)
-            cv = _compress(cv, words, chunk_counter, len(block), flags)[:8]
-            offset += 64
-            blocks_compressed += 1
-
-    def parent_output(left_cv, right_cv):
-        return (list(_IV), left_cv + right_cv, 0, 64, _PARENT)
-
-    def output_cv(out):
-        return _compress(*out)[:8]
-
-    def output_root_bytes(out):
-        cv, words, counter, block_len, flags = out
-        res = _compress(cv, words, counter, block_len, flags | _ROOT)
-        return struct.pack("<8I", *res[:8])
-
-    if len(data) <= 1024:
-        return output_root_bytes(chunk_output(data, 0))
-
-    cv_stack = []
-    chunk_counter = 0
-    offset = 0
-    while offset + 1024 < len(data):
-        cv = output_cv(chunk_output(data[offset:offset + 1024], chunk_counter))
-        chunk_counter += 1
-        total_chunks = chunk_counter
-        while (total_chunks & 1) == 0:
-            cv = output_cv(parent_output(cv_stack.pop(), cv))
-            total_chunks >>= 1
-        cv_stack.append(cv)
-        offset += 1024
-
-    out = chunk_output(data[offset:], chunk_counter)
-    while cv_stack:
-        out = parent_output(cv_stack.pop(), output_cv(out))
-    return output_root_bytes(out)
+PROFILE_ID = _arkhe_mmr.AKG_MMR_V2_PROFILE
 
 
 def blake3_hash(data: bytes) -> bytes:
-    if _blake3_mod is not None:
-        return _blake3_mod.blake3(data).digest()
-    return _pure_blake3(data)
+    """Computes BLAKE3-256 via the canonical Rust PyO3 kernel (`arkhe-verify-core`)."""
+    return _arkhe_mmr.blake3_digest(data)
 
 
 # --- Codificador canônico AKG-CBOR-v1 (RFC 8949 §4.2.1) ---
@@ -184,8 +72,7 @@ def encode_canonical_cbor(value) -> bytes:
         return b"".join(parts)
     if isinstance(value, dict):
         encoded_entries = [
-            (encode_canonical_cbor(k), encode_canonical_cbor(v))
-            for k, v in value.items()
+            (encode_canonical_cbor(k), encode_canonical_cbor(v)) for k, v in value.items()
         ]
         encoded_entries.sort(key=lambda pair: pair[0])
         parts = [_encode_major_and_arg(5, len(encoded_entries))]
@@ -196,141 +83,41 @@ def encode_canonical_cbor(value) -> bytes:
     raise TypeError(f"Tipo não suportado para codificação AKG-CBOR-v1: {type(value).__name__}")
 
 
-# --- WormGraph MMR (AKG-MMR-v2) ---
+# --- WormGraph MMR (AKG-MMR-v2 via binding PyO3 canônico de arkhe-verify-core) ---
 def leaf_hash(leaf_data: bytes) -> bytes:
-    return blake3_hash(b"\x00" + leaf_data)
+    return _arkhe_mmr.mmr_v2_leaf_hash(leaf_data)
 
 
 def node_hash(left: bytes, right: bytes) -> bytes:
-    return blake3_hash(b"\x01" + left + right)
+    return _arkhe_mmr.mmr_v2_node_hash(left, right)
 
 
 def bag_hash(size: int, right_peak: bytes, left_acc: bytes) -> bytes:
-    size_prefix = struct.pack("<Q", size)
-    return blake3_hash(b"\x02" + size_prefix + right_peak + left_acc)
-
-
-def mountain_layout(n: int) -> list[tuple[int, int, int]]:
-    layout = []
-    current_idx = 0
-    remaining = n
-    while remaining > 0:
-        height = remaining.bit_length() - 1
-        size = 1 << height
-        layout.append((current_idx, size, height))
-        current_idx += size
-        remaining -= size
-    return layout
-
-
-def perfect_tree_root(leaf_hashes: list[bytes]) -> bytes:
-    level = list(leaf_hashes)
-    while len(level) > 1:
-        next_level = []
-        for i in range(0, len(level), 2):
-            next_level.append(node_hash(level[i], level[i + 1]))
-        level = next_level
-    return level[0]
+    return _arkhe_mmr.mmr_v2_bag_hash(size, right_peak, left_acc)
 
 
 def seq_leaves(size: int) -> list[str]:
     return [f"{i + 1:064x}" for i in range(size)]
+
+
 def mmr_peaks(leaves):
-    n = len(leaves)
-    if n == 0:
-        return []
-    hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
-    return [
-        perfect_tree_root(hashed[start : start + size])
-        for start, size, _ in mountain_layout(n)
-    ]
+    return _arkhe_mmr.mmr_v2_peaks(leaves)
 
 
 def mmr_root(leaves):
-    peaks = mmr_peaks(leaves)
-    if not peaks:
-        return blake3_hash(b"")
-    if len(peaks) == 1:
-        return peaks[0]
-    acc = peaks[-1]
-    for i in range(len(peaks) - 2, -1, -1):
-        acc = bag_hash(len(leaves), acc, peaks[i])
-    return acc
+    return _arkhe_mmr.mmr_v2_root(leaves)
 
 
 def mmr_inclusion_proof(leaves, target_index):
-    n = len(leaves)
-    layout = mountain_layout(n)
-
-    target_peak_idx = -1
-    target_start = -1
-    target_size = -1
-    for i, (start_idx, size, _) in enumerate(layout):
-        if start_idx <= target_index < start_idx + size:
-            target_peak_idx = i
-            target_start = start_idx
-            target_size = size
-            break
-
-    proof_hashes = []
-    proof_directions = []
-
-    level_hashes = [
-        leaf_hash(bytes.fromhex(leaves[i]))
-        for i in range(target_start, target_start + target_size)
-    ]
-    current_pos = target_index - target_start
-
-    while len(level_hashes) > 1:
-        sibling_pos = current_pos ^ 1
-        proof_hashes.append(level_hashes[sibling_pos].hex())
-        proof_directions.append("right" if current_pos % 2 == 0 else "left")
-        level_hashes = [
-            node_hash(level_hashes[i], level_hashes[i + 1])
-            for i in range(0, len(level_hashes), 2)
-        ]
-        current_pos //= 2
-
-    peaks = mmr_peaks(leaves)
-    for i, peak in enumerate(peaks):
-        if i != target_peak_idx:
-            proof_hashes.append(peak.hex())
-            proof_directions.append(f"bag_peak_{i}")
-
-    return proof_hashes, proof_directions
+    proof = _arkhe_mmr.mmr_v2_inclusion_proof(leaves, target_index)
+    return proof["hashes"], proof["directions"]
 
 
 def mmr_consistency_proof(
     leaves: list[str], old_size: int
 ) -> tuple[list[str], list[str], list[str]]:
-    new_size = len(leaves)
-    if old_size == 0 or old_size == new_size:
-        return [], [], []
-
-    hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
-    old_peaks = [
-        perfect_tree_root(hashed[start : start + size]).hex()
-        for start, size, _ in mountain_layout(old_size)
-    ]
-    right_siblings = []
-    new_peaks = []
-
-    for new_start, new_size_m, _ in mountain_layout(new_size):
-        new_end = new_start + new_size_m
-        if new_end <= old_size:
-            continue
-        if new_start >= old_size:
-            new_peaks.append(perfect_tree_root(hashed[new_start:new_end]).hex())
-            continue
-        cursor = old_size
-        while cursor < new_end:
-            step = cursor & -cursor
-            right_siblings.append(
-                perfect_tree_root(hashed[cursor : cursor + step]).hex()
-            )
-            cursor += step
-
-    return old_peaks, right_siblings, new_peaks
+    proof = _arkhe_mmr.mmr_v2_consistency_proof(leaves, old_size)
+    return proof["old_peaks"], proof["right_siblings"], proof["new_peaks"]
 
 
 # --- Assinatura determinística ML-DSA-65 (FIPS 204) via binário auxiliar Rust ---
@@ -338,18 +125,23 @@ _MLDSA65_CACHE: dict[tuple[str, str, str, str], dict] = {}
 
 
 def _resolve_mldsa65_helper() -> list[str]:
-    debug_bin = REPO_ROOT / "arkhe" / "target" / "debug" / "mldsa65_vector_gen"
-    if debug_bin.is_file():
-        return [str(debug_bin)]
-    release_bin = REPO_ROOT / "arkhe" / "target" / "release" / "mldsa65_vector_gen"
-    if release_bin.is_file():
-        return [str(release_bin)]
+    for candidate in (
+        REPO_ROOT / "target" / "debug" / "mldsa65_vector_gen",
+        REPO_ROOT / "target" / "release" / "mldsa65_vector_gen",
+        REPO_ROOT / "arkhe" / "target" / "debug" / "mldsa65_vector_gen",
+        REPO_ROOT / "arkhe" / "target" / "release" / "mldsa65_vector_gen",
+    ):
+        if candidate.is_file():
+            return [str(candidate)]
+    manifest = REPO_ROOT / "Cargo.toml"
+    if not manifest.is_file():
+        manifest = REPO_ROOT / "arkhe" / "Cargo.toml"
     return [
         "cargo",
         "run",
         "--quiet",
         "--manifest-path",
-        str(REPO_ROOT / "arkhe" / "Cargo.toml"),
+        str(manifest),
         "-p",
         "arkhe-crypto",
         "--bin",
@@ -1066,6 +858,15 @@ def render_golden_vectors() -> str:
     return json.dumps(generate_golden_vectors(), indent=2) + "\n"
 
 
+def _load_vector_index_module():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import generate_vector_index
+
+    return generate_vector_index
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Gerador determinístico e verificador de divergência para os golden vectors v2 do Arkhe."
@@ -1090,6 +891,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     rendered = render_golden_vectors()
+    is_default_target = args.target.resolve() == DEFAULT_VECTORS_PATH.resolve()
 
     if args.check:
         if not args.target.exists():
@@ -1105,11 +907,33 @@ def main(argv=None) -> int:
             )
             sys.stderr.writelines(diff)
             return 1
+        if is_default_target:
+            idx_mod = _load_vector_index_module()
+            if not idx_mod.INDEX_FILE.exists():
+                print(
+                    f"ERRO: índice federado ausente: {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}",
+                    file=sys.stderr,
+                )
+                return 1
+            expected_index = idx_mod.generate_content()
+            actual_index = idx_mod.INDEX_FILE.read_text(encoding="utf-8")
+            if actual_index != expected_index:
+                print(
+                    f"ERRO: divergência detectada em {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}. "
+                    "Execute `python3 scripts/generate_vectors.py --write` ou "
+                    "`python3 scripts/generate_vector_index.py --write`.",
+                    file=sys.stderr,
+                )
+                return 1
         return 0
 
     if args.write:
         args.target.parent.mkdir(parents=True, exist_ok=True)
         args.target.write_text(rendered, encoding="utf-8")
+        if is_default_target:
+            idx_mod = _load_vector_index_module()
+            idx_mod.INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+            idx_mod.INDEX_FILE.write_text(idx_mod.generate_content(), encoding="utf-8")
         return 0
 
     sys.stdout.write(rendered)

@@ -8,11 +8,19 @@
 
 use arkhe_verify::eval::{AgentCoverage, CompositionResult, EvalVerdict};
 
+fn non_zero_digest(seed: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0] = seed.max(1);
+    out[31] = seed.wrapping_add(1).max(1);
+    out
+}
+
 fn benign_l5_verdict() -> EvalVerdict {
-    let composition_results = (0..12)
+    let composition_results = (0u16..12)
         .map(|i| CompositionResult {
             pair: (i, i + 1),
             status: "pass".into(),
+            artifact_digest: non_zero_digest((i + 1) as u8),
         })
         .collect();
 
@@ -25,6 +33,7 @@ fn benign_l5_verdict() -> EvalVerdict {
             with_valid_poc: 5,
             with_invalid_poc: 0,
             compositions_tested: 12,
+            valid_poc_digests: (1u8..=5).map(non_zero_digest).collect(),
         },
         composition_results,
     }

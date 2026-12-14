@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    # Crates de verificação, criptografia e observabilidade (antes em arkhe/)
+    "arkhe/crates/arkhe-l10n",
+    "arkhe/crates/arkhe-observability",
+    "arkhe/crates/arkhe-evidence-client",
+    "arkhe/crates/arkhe-evidence-service",
+    "arkhe/crates/arkhe-verify",
+    "arkhe/crates/arkhe-crypto",
+    "arkhe/crates/arkhe-boot",
+    "arkhe/crates/arkhe-constitutional-enforcement",
+    "arkhe/crates/integration-tests",
+
+    # Crates de runtime de agentes (antes em arkhe-jules/)
+    "arkhe-jules/crates/arkhe-jules-core",
+    "arkhe-jules/crates/arkhe-jules-client",
+    "arkhe-jules/crates/arkhe-jules-worker",
+    "arkhe-jules/crates/arkhe-jules-kernel",
+    "arkhe-jules/crates/arkhe-jules-journal",
+    "arkhe-jules/crates/arkhe-jules-router",
+    "arkhe-jules/crates/arkhe-jules-cost",
+    "arkhe-jules/crates/arkhe-jules-wormgraph",
+    "arkhe-jules/crates/arkhe-jules-daemon",
+    "arkhe-jules/crates/arkhe-jules-cli",
+    "arkhe-jules/crates/arkhe-jules-safety-sidecar",
+    "arkhe-jules/crates/arkhe-jules-verifier",
+
+    # Verificador host Linux
+    "arkhe-linux/verify/arkhe-verify-host",
+]
+exclude = [
+    "arkhe/crates/arkhe-rfc0002-attestation",
+    "packages/arkhe-attestation",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Crates internos
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
+arkhe-jules-core = { path = "arkhe-jules/crates/arkhe-jules-core" }
+arkhe-jules-client = { path = "arkhe-jules/crates/arkhe-jules-client" }
+arkhe-jules-worker = { path = "arkhe-jules/crates/arkhe-jules-worker" }
+arkhe-jules-kernel = { path = "arkhe-jules/crates/arkhe-jules-kernel" }
+arkhe-jules-journal = { path = "arkhe-jules/crates/arkhe-jules-journal" }
+arkhe-jules-router = { path = "arkhe-jules/crates/arkhe-jules-router" }
+arkhe-jules-wormgraph = { path = "arkhe-jules/crates/arkhe-jules-wormgraph" }
+arkhe-jules-safety-sidecar = { path = "arkhe-jules/crates/arkhe-jules-safety-sidecar" }
+arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
+
+# Dependências git canônicas fixadas
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
+arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
+
+# Dependências externas unificadas
+anyhow = "1"
+async-trait = "0.1"
+blake3 = "1.5"
+chrono = { version = "0.4", features = ["serde"] }
+ciborium = "0.2"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+fips204 = "=0.4.6"
+hex = "0.4"
+opentelemetry = "0.33"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-opentelemetry = "0.34"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+unicode-security = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }

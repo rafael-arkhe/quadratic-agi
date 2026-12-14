@@ -236,7 +236,9 @@ pub async fn serve_connection(
 
     let response = match serde_json::from_slice::<DaemonRequest>(&raw_request) {
         Ok(DaemonRequest::RunSession(req)) => service.handle_run_session(req).await,
-        Ok(DaemonRequest::Health) => service.handle_health(),
+        Ok(DaemonRequest::Reconcile) => service.handle_reconcile().await,
+        Ok(DaemonRequest::Promote(req)) => service.handle_promote(req).await,
+        Ok(DaemonRequest::Health) => service.handle_health().await,
         Err(err) => DaemonResponse::Error {
             code: "invalid_request".into(),
             message: format!("malformed IPC request JSON: {err}"),
@@ -327,6 +329,7 @@ where
     tokio::pin!(shutdown);
 
     let mut accept_err: Option<std::io::Error> = None;
+    let mut ticker = tokio::time::interval(Duration::from_secs(5));
 
     loop {
         tokio::select! {
@@ -335,9 +338,13 @@ where
                 service.begin_shutdown();
                 break;
             }
+            _ = ticker.tick() => {
+                service.heartbeat_lease().beat();
+            }
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
+                        service.heartbeat_lease().beat();
                         let service = service.clone();
                         let auth = auth.clone();
                         tasks.spawn(async move {

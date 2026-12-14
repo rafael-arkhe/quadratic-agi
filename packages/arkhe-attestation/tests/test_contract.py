@@ -1,9 +1,8 @@
-from dataclasses import FrozenInstanceError, replace
 import hashlib
 import json
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
-
 from arkhe_attestation import (
     Attestation,
     GateDecision,
@@ -62,9 +61,7 @@ def test_evaluate_success_single_signatures():
     ed_pk, ed_sk = generate_ed25519_keypair()
     base, _, _ = _valid_attestation(sign=False)
     ed_att = base.with_ed25519_signature(ed_sk, public_key=ed_pk)
-    assert evaluate(ed_att, trusted_keys=[ed_pk]) == GateDecision(
-        allowed=True, reason="ok"
-    )
+    assert evaluate(ed_att, trusted_keys=[ed_pk]) == GateDecision(allowed=True, reason="ok")
 
     pq_pk, pq_sk = generate_mldsa65_keypair()
     pq_att = base.with_mldsa65_signature(pq_pk, pq_sk)
@@ -86,9 +83,7 @@ def test_attestation_and_decision_are_frozen():
 
 
 def test_evaluate_rejects_zero_items():
-    att, trusted_ed, trusted_pq = _valid_attestation(
-        item_count=0, falsifier_count=0
-    )
+    att, trusted_ed, trusted_pq = _valid_attestation(item_count=0, falsifier_count=0)
     dec = evaluate(
         att,
         trusted_ed25519_keys=trusted_ed,
@@ -109,9 +104,7 @@ def test_evaluate_rejects_zero_items():
     ],
 )
 def test_evaluate_rejects_negative_counts(field_name):
-    att, trusted_ed, trusted_pq = _valid_attestation(
-        sign=False, **{field_name: -1}
-    )
+    att, trusted_ed, trusted_pq = _valid_attestation(sign=False, **{field_name: -1})
     dec = evaluate(
         att,
         trusted_ed25519_keys=trusted_ed,
@@ -132,9 +125,7 @@ def test_evaluate_rejects_negative_counts(field_name):
     ],
 )
 def test_evaluate_rejects_boolean_counts(field_name, value):
-    att, trusted_ed, trusted_pq = _valid_attestation(
-        sign=False, **{field_name: value}
-    )
+    att, trusted_ed, trusted_pq = _valid_attestation(sign=False, **{field_name: value})
     dec = evaluate(
         att,
         trusted_ed25519_keys=trusted_ed,
@@ -145,9 +136,7 @@ def test_evaluate_rejects_boolean_counts(field_name, value):
 
 
 def test_evaluate_rejects_unexecuted_counterexamples():
-    att, trusted_ed, trusted_pq = _valid_attestation(
-        counterexamples_executed=0
-    )
+    att, trusted_ed, trusted_pq = _valid_attestation(counterexamples_executed=0)
     dec = evaluate(
         att,
         trusted_ed25519_keys=trusted_ed,
@@ -206,9 +195,7 @@ def test_evaluate_rejects_tampered_record_hash_and_fields():
     assert dec.allowed is False
     assert "record_hash" in dec.reason
 
-    tampered_field = replace(
-        att, counterexamples_executed=att.counterexamples_executed + 1
-    )
+    tampered_field = replace(att, counterexamples_executed=att.counterexamples_executed + 1)
     dec2 = evaluate(
         tampered_field,
         trusted_ed25519_keys=trusted_ed,
@@ -354,3 +341,63 @@ def test_evaluate_rejects_unsigned_empty_trusted_keys_and_untrusted_key():
         signature=bytes([signed.signature[0] ^ 0xFF]) + signed.signature[1:],
     )
     assert evaluate(tampered_sig, trusted_keys=[ed_pk]).allowed is False
+
+
+@pytest.mark.parametrize(
+    "bad_keys",
+    [
+        None,
+        [],
+        b"raw-bytes-not-sequence",
+        "not-a-key-list",
+        [b""],
+        ["hex-string-instead-of-bytes"],
+        [123],
+        42,
+    ],
+)
+def test_evaluate_hybrid_rejects_malformed_trusted_keys(bad_keys):
+    att, trusted_ed, trusted_pq = _valid_attestation()
+
+    dec_ed = evaluate(
+        att,
+        trusted_ed25519_keys=bad_keys,  # type: ignore[arg-type]
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_ed.allowed is False
+    assert "Ed25519" in dec_ed.reason
+
+    dec_pq = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=bad_keys,  # type: ignore[arg-type]
+    )
+    assert dec_pq.allowed is False
+    assert "ML-DSA-65" in dec_pq.reason
+
+
+@pytest.mark.parametrize("exc_cls", [RuntimeError, ValueError, TypeError, OverflowError])
+def test_evaluate_hybrid_catches_native_exceptions(monkeypatch, exc_cls):
+    att, trusted_ed, trusted_pq = _valid_attestation()
+
+    def _boom(*_args, **_kwargs):
+        raise exc_cls("falha nativa simulada")
+
+    monkeypatch.setattr(Attestation, "verify_ed25519", _boom)
+    dec_ed = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_ed.allowed is False
+    assert "Ed25519" in dec_ed.reason
+
+    monkeypatch.undo()
+    monkeypatch.setattr(Attestation, "verify_mldsa65", _boom)
+    dec_pq = evaluate(
+        att,
+        trusted_ed25519_keys=trusted_ed,
+        trusted_mldsa65_keys=trusted_pq,
+    )
+    assert dec_pq.allowed is False
+    assert "ML-DSA-65" in dec_pq.reason

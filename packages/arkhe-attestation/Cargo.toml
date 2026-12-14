@@ -9,7 +9,10 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-arkhe-core = { path = "../../arkhe/crates/arkhe-core" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "58f3f49e8d0868e556daf6ff34bad6a0312df88c" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "58f3f49e8d0868e556daf6ff34bad6a0312df88c" }
 hex = "0.4"
 pyo3 = { version = "0.23", features = ["extension-module"] }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"

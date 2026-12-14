@@ -2,16 +2,19 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
     bind_restricted_unix_listener, check_daemon_health, run_unix_server_with_shutdown,
-    shutdown_signal, DaemonJournal, DaemonService, HttpKmsSigner, JournalBackend,
-    JulesSessionExecutor, PeerAuthPolicy, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    shutdown_signal, AsyncSqliteJournal, DaemonService, HttpKmsSigner, JulesSessionExecutor,
+    KmsTlsConfig, PeerAuthPolicy, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use arkhe_jules_kernel::TrustRootManifest;
 use arkhe_jules_router::ReviewPolicy;
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use ed25519_dalek::VerifyingKey;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+const DEFAULT_SQLITE_JOURNAL_PATH: &str = "/var/lib/arkhe-jules/journal.db";
 
 #[derive(Parser)]
 #[command(
@@ -23,12 +26,15 @@ struct DaemonCli {
     /// Caminho do socket Unix restrito para comunicação com o CLI.
     #[arg(long)]
     socket: Option<PathBuf>,
-    /// Backend de persistência do journal durável (`sqlite` padrão, `file` para compatibilidade legada).
-    #[arg(long, value_enum)]
-    journal_backend: Option<JournalBackend>,
-    /// Caminho do arquivo de journal durável de operações.
+    /// Verifica a prontidão do daemon em execução via IPC e encerra com código 0 (pronto) ou 1.
+    #[arg(long, default_value_t = false)]
+    check_health: bool,
+    /// Caminho do banco SQLite (modo WAL) do journal durável de operações.
     #[arg(long)]
     journal_path: Option<PathBuf>,
+    /// Caminho opcional de um arquivo `journal.json` legado para importação atômica na inicialização.
+    #[arg(long)]
+    legacy_journal_path: Option<PathBuf>,
     /// Tempo máximo em segundos para drenar conexões IPC ativas durante o encerramento gracioso.
     #[arg(long)]
     shutdown_timeout_secs: Option<u64>,
@@ -38,7 +44,7 @@ struct DaemonCli {
     /// Chave pública Ed25519 raiz (32 bytes em hex) fixada no host para verificar o manifesto de trust root.
     #[arg(long)]
     root_pubkey_hex: Option<String>,
-    /// Endpoint HTTP/TLS do serviço externo de KMS/HSM para assinatura de registros do worker.
+    /// Endpoint HTTPS/mTLS do serviço externo de KMS/HSM para assinatura de registros do worker.
     #[arg(long)]
     kms_endpoint: Option<String>,
     /// Identificador da versão da chave no KMS/HSM.
@@ -47,9 +53,21 @@ struct DaemonCli {
     /// Token bearer opcional para autenticação junto ao KMS/HSM.
     #[arg(long)]
     kms_bearer_token: Option<String>,
+    /// Caminho opcional do certificado CA PEM fixado para o servidor KMS.
+    #[arg(long)]
+    kms_ca_cert: Option<PathBuf>,
+    /// Caminho opcional do certificado cliente PEM para autenticação mTLS junto ao KMS.
+    #[arg(long)]
+    kms_client_cert: Option<PathBuf>,
+    /// Caminho opcional da chave privada cliente PEM para autenticação mTLS junto ao KMS.
+    #[arg(long)]
+    kms_client_key: Option<PathBuf>,
     /// Caminho do socket Unix do plano de segurança independente fora de processo.
     #[arg(long)]
     safety_plane_socket: Option<PathBuf>,
+    /// Timeout em milissegundos para chamadas IPC ao plano de segurança independente.
+    #[arg(long)]
+    safety_plane_timeout_ms: Option<u64>,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
@@ -75,18 +93,8 @@ fn require_path_or_env(arg: Option<PathBuf>, env_var: &str) -> Result<PathBuf> {
         .with_context(|| format!("caminho obrigatório ausente (defina via flag ou {env_var})"))
 }
 
-fn resolve_journal_backend(cli_backend: Option<JournalBackend>) -> Result<JournalBackend> {
-    if let Some(backend) = cli_backend {
-        return Ok(backend);
-    }
-    match std::env::var("ARKHE_JULES_JOURNAL_BACKEND") {
-        Ok(raw) => JournalBackend::from_str(&raw, true).map_err(|_| {
-            anyhow::anyhow!(
-                "valor inválido para ARKHE_JULES_JOURNAL_BACKEND: '{raw}' (use 'sqlite' ou 'file')"
-            )
-        }),
-        Err(_) => Ok(JournalBackend::Sqlite),
-    }
+fn optional_path_or_env(arg: Option<PathBuf>, env_var: &str) -> Option<PathBuf> {
+    arg.or_else(|| std::env::var(env_var).ok().map(PathBuf::from))
 }
 
 fn resolve_shutdown_timeout(cli_secs: Option<u64>) -> Result<Duration> {
@@ -110,10 +118,25 @@ fn parse_pinned_root_key(hex_str: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(&arr).context("chave pública Ed25519 raiz inválida")
 }
 
+fn resolve_legacy_journal_path(
+    explicit: Option<PathBuf>,
+    sqlite_journal_path: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path);
+    }
+    let sibling = sqlite_journal_path.with_file_name("journal.json");
+    if sibling != sqlite_journal_path && sibling.exists() {
+        Some(sibling)
+    } else {
+        None
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let telemetry =
-        arkhe_jules_daemon::telemetry::init("arkhe-jules-daemon", "info,arkhe_jules_daemon=info")
+        arkhe_jules_daemon::telemetry::init("arkhe-jules-daemon", "info,arkhe-jules-daemon=info")
             .await
             .map_err(anyhow::Error::msg)?;
 
@@ -122,6 +145,7 @@ async fn main() -> Result<()> {
         .socket
         .or_else(|| std::env::var("ARKHE_JULES_SOCKET").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH));
+
     if cli.check_health {
         match check_daemon_health(&socket).await {
             Ok(DaemonResponse::Health(health)) if health.ready => {
@@ -137,6 +161,7 @@ async fn main() -> Result<()> {
                         "pending_reconciliation_count": health.pending_reconciliation_count,
                     })
                 );
+                arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
                 return Ok(());
             }
             Ok(DaemonResponse::Health(health)) => {
@@ -152,6 +177,7 @@ async fn main() -> Result<()> {
                         "pending_reconciliation_count": health.pending_reconciliation_count,
                     })
                 );
+                arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
             Ok(other) => {
@@ -163,6 +189,7 @@ async fn main() -> Result<()> {
                         "error": format!("unexpected_response:{other:?}"),
                     })
                 );
+                arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
             Err(err) => {
@@ -174,11 +201,12 @@ async fn main() -> Result<()> {
                         "error": err.to_string(),
                     })
                 );
+                arkhe_jules_daemon::telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
         }
     }
-    let journal_backend = resolve_journal_backend(cli.journal_backend)?;
+
     let journal_path = cli
         .journal_path
         .or_else(|| {
@@ -186,7 +214,9 @@ async fn main() -> Result<()> {
                 .ok()
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(|| journal_backend.default_journal_path());
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SQLITE_JOURNAL_PATH));
+    let explicit_legacy =
+        optional_path_or_env(cli.legacy_journal_path, "ARKHE_JULES_LEGACY_JOURNAL_PATH");
     let shutdown_timeout = resolve_shutdown_timeout(cli.shutdown_timeout_secs)?;
     let trust_root_manifest_path =
         require_path_or_env(cli.trust_root_manifest, "ARKHE_TRUST_ROOT_MANIFEST")?;
@@ -196,8 +226,15 @@ async fn main() -> Result<()> {
     let kms_bearer_token = cli
         .kms_bearer_token
         .or_else(|| std::env::var("ARKHE_KMS_BEARER_TOKEN").ok());
+    let kms_ca_cert = optional_path_or_env(cli.kms_ca_cert, "ARKHE_KMS_CA_CERT");
+    let kms_client_cert = optional_path_or_env(cli.kms_client_cert, "ARKHE_KMS_CLIENT_CERT");
+    let kms_client_key = optional_path_or_env(cli.kms_client_key, "ARKHE_KMS_CLIENT_KEY");
     let safety_plane_socket =
         require_path_or_env(cli.safety_plane_socket, "ARKHE_SAFETY_PLANE_SOCKET")?;
+    let safety_plane_timeout = cli
+        .safety_plane_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_SAFETY_PLANE_TIMEOUT);
 
     let pinned_root_key = parse_pinned_root_key(&root_pubkey_hex)?;
 
@@ -212,23 +249,51 @@ async fn main() -> Result<()> {
 
     let api_key = std::env::var("JULES_API_KEY")
         .context("variável de ambiente JULES_API_KEY obrigatória no daemon")?;
-    let journal = Arc::new(
-        DaemonJournal::open_with_backend(&journal_path, journal_backend).with_context(|| {
-            format!(
-                "falha ao abrir journal ({journal_backend:?}) em {}",
-                journal_path.display()
-            )
-        })?,
-    );
-    let kms_signer = Arc::new(HttpKmsSigner::new(
+
+    let journal = Arc::new(AsyncSqliteJournal::open(&journal_path).with_context(|| {
+        format!(
+            "falha ao abrir AsyncSqliteJournal em {}",
+            journal_path.display()
+        )
+    })?);
+
+    if let Some(legacy_path) = resolve_legacy_journal_path(explicit_legacy, &journal_path) {
+        let report = journal
+            .import_legacy_json_file(&legacy_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "falha ao importar journal legado '{}'",
+                    legacy_path.display()
+                )
+            })?;
+        if let Some(backup) = report.backup_path {
+            tracing::info!(
+                legacy_path = %legacy_path.display(),
+                backup_path = %backup.display(),
+                imported = report.imported,
+                skipped = report.skipped,
+                "journal JSON legado migrado atomicamente para SqliteJournal"
+            );
+        }
+    }
+
+    let kms_tls = KmsTlsConfig::from_files(
+        kms_ca_cert.as_deref(),
+        kms_client_cert.as_deref(),
+        kms_client_key.as_deref(),
+    )
+    .context("falha ao carregar configuração TLS/mTLS do KMS")?;
+    let kms_signer = Arc::new(HttpKmsSigner::new_with_tls(
         kms_endpoint,
         kms_key_version,
         kms_bearer_token,
+        kms_tls,
     )?);
     let executor = Arc::new(JulesSessionExecutor::new(api_key));
-    let safety_plane = Arc::new(UnixSocketSafetyPlane::new(
+    let safety_plane = Arc::new(UnixSafetyPlaneClient::new(
         safety_plane_socket,
-        DEFAULT_SAFETY_PLANE_TIMEOUT,
+        safety_plane_timeout,
     ));
 
     let policy_digest = ContentHash::hash(b"v1");
@@ -239,6 +304,7 @@ async fn main() -> Result<()> {
         journal,
         kms_signer,
         executor,
+        Some(safety_plane),
     )
     .await
     .context("inicialização fail-closed do arkhe-jules-daemon falhou")?;
@@ -280,35 +346,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_defaults_to_sqlite_journal_db_and_30s_shutdown_timeout() {
+    fn cli_defaults_to_sqlite_journal_and_30s_shutdown_timeout() {
         let cli = DaemonCli::try_parse_from(["arkhe-jules-daemon"]).unwrap();
-        assert_eq!(cli.journal_backend, None);
         assert_eq!(cli.journal_path, None);
+        assert_eq!(cli.legacy_journal_path, None);
         assert_eq!(cli.shutdown_timeout_secs, None);
-        assert_eq!(
-            JournalBackend::Sqlite.default_journal_path(),
-            PathBuf::from("/var/lib/arkhe-jules/journal.db")
-        );
-        assert_eq!(
-            JournalBackend::File.default_journal_path(),
-            PathBuf::from("/var/lib/arkhe-jules/journal.json")
-        );
+        assert!(!cli.check_health);
     }
 
     #[test]
-    fn cli_accepts_explicit_journal_backend_and_shutdown_timeout() {
+    fn cli_accepts_mtls_and_legacy_migration_flags() {
         let cli = DaemonCli::try_parse_from([
             "arkhe-jules-daemon",
-            "--journal-backend",
-            "file",
             "--journal-path",
-            "/tmp/custom.json",
+            "/tmp/custom.db",
+            "--legacy-journal-path",
+            "/tmp/journal.json",
+            "--kms-ca-cert",
+            "/tmp/ca.pem",
+            "--kms-client-cert",
+            "/tmp/client.pem",
+            "--kms-client-key",
+            "/tmp/client.key",
             "--shutdown-timeout-secs",
             "15",
         ])
         .unwrap();
-        assert_eq!(cli.journal_backend, Some(JournalBackend::File));
-        assert_eq!(cli.journal_path, Some(PathBuf::from("/tmp/custom.json")));
+        assert_eq!(cli.journal_path, Some(PathBuf::from("/tmp/custom.db")));
+        assert_eq!(
+            cli.legacy_journal_path,
+            Some(PathBuf::from("/tmp/journal.json"))
+        );
+        assert_eq!(cli.kms_ca_cert, Some(PathBuf::from("/tmp/ca.pem")));
+        assert_eq!(cli.kms_client_cert, Some(PathBuf::from("/tmp/client.pem")));
+        assert_eq!(cli.kms_client_key, Some(PathBuf::from("/tmp/client.key")));
         assert_eq!(cli.shutdown_timeout_secs, Some(15));
     }
 }

@@ -3,15 +3,19 @@ pub mod evidence;
 pub mod policy;
 pub mod trust_root;
 
+pub use arkhe_jules_journal::LeaseToken;
 pub use containment::{
-    normalize_intent_text, targets_safety_plane_override, ContainmentGate, ContainmentRejection,
-    DispatchPermit, GateDecision, IndependentSafetyPlane, JournalLookup, JournalStatus,
-    JournalStore,
+    normalize_intent_text, pre_dispatch_evidence_digest, targets_safety_plane_override,
+    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, GateDecision,
+    IndependentSafetyPlane, JournalLookup, JournalStatus, JournalStore,
+    PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
 };
 pub use evidence::{
-    approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
-    InMemoryEvidenceStore, KeyVerificationError, SignerAttestation, SignerRole, TrustedKey,
-    TrustedKeyRegistry,
+    approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
+    Evidence, EvidenceStore, InMemoryEvidenceStore, KeyVerificationError, SafetyClearance,
+    SafetyRejectionReceipt, SignerAttestation, SignerRole, TrustedKey, TrustedKeyRegistry,
+    ZeroModelWeightsHashError, MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN,
+    SAFETY_REJECTION_DOMAIN,
 };
 pub use policy::{
     Binding, EvidenceKindRequirement, GatePhase, PolicyError, PolicyEvaluator, RequiredEvidence,

@@ -1,44 +1,129 @@
 {
-  "schema_version": 1,
-  "index_id": "arkhe-federated-vectors-index-v1",
-  "version": "1.0.0",
+  "schema_version": 2,
+  "index_id": "arkhe-unified-vectors-index-v2",
+  "version": "2.0.0",
   "generator": "scripts/generate_vector_index.py",
+  "unified_entrypoint": "scripts/sync_vectors.py",
   "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
-  "legacy_golden_vectors": {
-    "path": "tests/golden_vectors.json",
-    "status": "preserved_unmodified",
-    "sha256": "4a3b62bc353b4e0b27a4916dcc71094e3a257c15f0ec9e19ab302169e9bbaaf8"
-  },
+  "deprecation_notice": "tests/golden_vectors.json está descontinuado e mantido apenas para período de transição de consumidores legados; utilize os manifestos de domínio registrados neste índice (schema_version=2).",
   "fips204_contexts": [
     {
-      "id": "default",
-      "source": "arkhe-crypto-pqc/src/signature.rs:L19",
-      "ascii": "",
-      "fips204_context_hex": ""
-    },
-    {
       "id": "wormgraph-v1",
-      "source": "arkhe-wormgraph/src/types.rs:L16",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-wormgraph-v1",
       "fips204_context_hex": "61726b68652d776f726d67726170682d7631"
     },
     {
       "id": "evidential-v2",
-      "source": "arkhe-evidence/src/daemon.rs:L33",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-evidential-v2",
       "fips204_context_hex": "61726b68652d65766964656e7469616c2d7632"
+    },
+    {
+      "id": "evidential-v3",
+      "source": "arkhe-evidence-client/src/types.rs",
+      "ascii": "arkhe-evidential-v3",
+      "fips204_context_hex": "61726b68652d65766964656e7469616c2d7633"
+    },
+    {
+      "id": "hybrid-pqc-v1",
+      "source": "arkhe-crypto-pqc/src/signature.rs",
+      "ascii": "arkhe-hybrid-pqc-v1",
+      "fips204_context_hex": "61726b68652d6879627269642d7071632d7631"
+    },
+    {
+      "id": "afir-v2",
+      "source": "arkhe-afir/src/signer.rs",
+      "ascii": "arkhe-afir-v2",
+      "fips204_context_hex": "61726b68652d616669722d7632"
+    },
+    {
+      "id": "rfc0002-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-rfc0002-v1",
+      "fips204_context_hex": "61726b68652d726663303030322d7631"
+    },
+    {
+      "id": "c2pa-claim-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-c2pa-claim-v1",
+      "fips204_context_hex": "61726b68652d633270612d636c61696d2d7631"
+    },
+    {
+      "id": "rbb-evidence-v3",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "ARKHE_RBB_EVIDENCE_V3",
+      "fips204_context_hex": "41524b48455f5242425f45564944454e43455f5633"
+    },
+    {
+      "id": "rbb-attest-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "ARKHE_RBB_ATTEST_V1",
+      "fips204_context_hex": "41524b48455f5242425f4154544553545f5631"
+    },
+    {
+      "id": "chain-mldsa65-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "AKG:CHAIN:MLDSA65:v1",
+      "fips204_context_hex": "414b473a434841494e3a4d4c44534136353a7631"
+    },
+    {
+      "id": "receipt-envelope-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-receipt-envelope-v1",
+      "fips204_context_hex": "61726b68652d726563656970742d656e76656c6f70652d7631"
     }
   ],
   "manifests": [
     {
+      "domain": "blake3",
+      "manifest_id": "blake3_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/blake3_v1.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 2,
+      "sha256": "ad59bd7cb92d568ad59d8a14000fe629ed6adb50ab80a07109b6f3a8d84d19c8"
+    },
+    {
+      "domain": "gguf_cbor",
+      "manifest_id": "gguf_cbor_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/gguf_cbor_v1.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 2,
+      "sha256": "dc671cf27b89e9fe29b50ff7440cde259b2eeafe90864304453019623551d866"
+    },
+    {
+      "domain": "wormgraph_mmr",
+      "manifest_id": "wormgraph_mmr_v2",
+      "version": "2.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/wormgraph_mmr_v2.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 17,
+      "sha256": "8044e9c376e4bd51756f5b35ce6c3113f97e6e10b3b74e3d4600af160449684a"
+    },
+    {
+      "domain": "c2pa_manifest",
+      "manifest_id": "c2pa_manifest_v1",
+      "version": "1.0.0",
+      "schema_version": 1,
+      "path": "tests/vectors/c2pa_manifest_v1.json",
+      "generator": "scripts/sync_vectors.py",
+      "vector_count": 2,
+      "sha256": "bd1bb4e07c84d81363798a8866b33aadd3df8e201320eb0bf8b5c7c0e2cd84f6"
+    },
+    {
       "domain": "afir_mldsa65",
       "manifest_id": "afir_mldsa65_v1",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "schema_version": 1,
       "path": "tests/vectors/afir_mldsa65_v1.json",
       "generator": "scripts/generate_afir_vectors.py",
-      "vector_count": 6,
-      "sha256": "87fd01b54b3fb1681fc12a9d957e0d3ed02a67e05629fb9d73cc88e913d9f496"
+      "vector_count": 8,
+      "sha256": "e224bb48e48e0a717e58e0d833ce8e79dbc7cddbc80e4abda6806001fdd73953"
     },
     {
       "domain": "tee_collateral",
@@ -53,12 +138,12 @@
     {
       "domain": "rfc0002_conformance",
       "manifest_id": "rfc0002_conformance_v1",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "schema_version": 1,
       "path": "tests/vectors/rfc0002_conformance_v1.json",
       "generator": "scripts/generate_rfc0002_vectors.py",
-      "vector_count": 5,
-      "sha256": "55b85f583793ba8e073465057d3d881b4e2ff643b2db2c9758a4c4fd336ada27"
+      "vector_count": 13,
+      "sha256": "b496996c86bfd61ad2e6558f71c30cd6c947d9d5311b4e3b0a60dcbf977c577d"
     }
   ]
 }

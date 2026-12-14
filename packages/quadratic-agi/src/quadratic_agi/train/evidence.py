@@ -5,128 +5,47 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import os
+from collections.abc import Sequence
+from typing import Any
 
 import blake3
+
+from .._bip340 import (
+    _SECP256K1_G,
+    _bip340_sign,
+    _point_mul,
+)
+from .._bip340 import (
+    _SECP256K1_N as _SECP256K1_N,
+)
+from .._bip340 import (
+    _SECP256K1_P as _SECP256K1_P,
+)
+from .._bip340 import (
+    _tagged_hash as _tagged_hash,
+)
+from ..policy import (
+    NON_PRODUCTION_TAG,
+    EnvKeyProvider,
+    KeyProvider,
+    KeyProviderError,
+    VerificationPolicy,
+    generate_ephemeral_bip340_secret_key,
+    parse_bip340_secret_key_hex,
+    validate_bip340_secret_key_bytes,
+)
 
 RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 METRIC_SCALE = 1_000_000.0
 FIXED_POINT_SCALE = 1_000_000
 
-DEFAULT_CONVERGENCE_BOUNDS: Dict[str, int] = {
+DEFAULT_CONVERGENCE_BOUNDS: dict[str, int] = {
     "max_entropy_fp": 100 * FIXED_POINT_SCALE,
     "max_loss_delta_fp": 100_000,
     "max_weight_norm_fp": 100 * FIXED_POINT_SCALE,
     "min_entropy_fp": 0,
 }
-
-# Parâmetros da curva secp256k1 para assinatura BIP-340 Schnorr (stdlib pura)
-_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-_SECP256K1_G = (
-    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
-    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
-)
-
-
-_PUBKEY_CACHE: Dict[int, Tuple[int, bytes]] = {}
-
-
-def _jac_double(p: Tuple[int, int, int]) -> Tuple[int, int, int]:
-    x1, y1, z1 = p
-    if z1 == 0 or y1 == 0:
-        return (0, 1, 0)
-    P = _SECP256K1_P
-    y1_sq = (y1 * y1) % P
-    s = (4 * x1 * y1_sq) % P
-    m = (3 * x1 * x1) % P
-    x3 = (m * m - 2 * s) % P
-    y3 = (m * (s - x3) - 8 * y1_sq * y1_sq) % P
-    z3 = (2 * y1 * z1) % P
-    return (x3, y3, z3)
-
-
-def _jac_add(p1: Tuple[int, int, int], p2: Tuple[int, int, int]) -> Tuple[int, int, int]:
-    x1, y1, z1 = p1
-    x2, y2, z2 = p2
-    if z1 == 0:
-        return p2
-    if z2 == 0:
-        return p1
-    P = _SECP256K1_P
-    z1_sq = (z1 * z1) % P
-    z2_sq = (z2 * z2) % P
-    u1 = (x1 * z2_sq) % P
-    u2 = (x2 * z1_sq) % P
-    s1 = (y1 * z2_sq * z2) % P
-    s2 = (y2 * z1_sq * z1) % P
-    if u1 == u2:
-        if s1 != s2:
-            return (0, 1, 0)
-        return _jac_double(p1)
-    h = (u2 - u1) % P
-    r = (s2 - s1) % P
-    h_sq = (h * h) % P
-    h_cu = (h_sq * h) % P
-    u1_h_sq = (u1 * h_sq) % P
-    x3 = (r * r - h_cu - 2 * u1_h_sq) % P
-    y3 = (r * (u1_h_sq - x3) - s1 * h_cu) % P
-    z3 = (h * z1 * z2) % P
-    return (x3, y3, z3)
-
-
-def _point_mul(k: int, point: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
-    if point is None or k == 0:
-        return None
-    res = (0, 1, 0)
-    addend = (point[0], point[1], 1)
-    while k > 0:
-        if k & 1:
-            res = _jac_add(res, addend)
-        addend = _jac_double(addend)
-        k >>= 1
-    x, y, z = res
-    if z == 0:
-        return None
-    P = _SECP256K1_P
-    z_inv = pow(z, P - 2, P)
-    z_inv2 = (z_inv * z_inv) % P
-    return ((x * z_inv2) % P, (y * z_inv2 * z_inv) % P)
-
-
-def _tagged_hash(tag: str, msg: bytes) -> bytes:
-    tag_hash = hashlib.sha256(tag.encode("utf-8")).digest()
-    return hashlib.sha256(tag_hash + tag_hash + msg).digest()
-
-
-def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> Tuple[str, str]:
-    """Assina um digest de 32 bytes segundo BIP-340 Schnorr e retorna (pubkey_hex, sig_hex)."""
-    d0 = int.from_bytes(secret_key_bytes, "big") % _SECP256K1_N
-    if d0 == 0:
-        d0 = 1
-    cached = _PUBKEY_CACHE.get(d0)
-    if cached is not None:
-        d, pk_bytes = cached
-    else:
-        P = _point_mul(d0, _SECP256K1_G)
-        assert P is not None
-        d = d0 if (P[1] % 2 == 0) else (_SECP256K1_N - d0)
-        pk_bytes = P[0].to_bytes(32, "big")
-        _PUBKEY_CACHE[d0] = (d, pk_bytes)
-
-    t = bytes(a ^ b for a, b in zip(d.to_bytes(32, "big"), _tagged_hash("BIP0340/aux", aux_rand)))
-    rand = _tagged_hash("BIP0340/nonce", t + pk_bytes + msg32)
-    k0 = int.from_bytes(rand, "big") % _SECP256K1_N
-    if k0 == 0:
-        k0 = 1
-    R = _point_mul(k0, _SECP256K1_G)
-    assert R is not None
-    k = k0 if (R[1] % 2 == 0) else (_SECP256K1_N - k0)
-    r_bytes = R[0].to_bytes(32, "big")
-    e = int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big") % _SECP256K1_N
-    s = (k + e * d) % _SECP256K1_N
-    sig_bytes = r_bytes + s.to_bytes(32, "big")
-    return pk_bytes.hex(), sig_bytes.hex()
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -163,8 +82,36 @@ def _compute_transition_hash(
     return _blake3_bytes(data)
 
 
+def _resolve_bip340_signing_key(
+    *,
+    signing_key_hex: str | None,
+    key_provider: KeyProvider | None,
+    policy: VerificationPolicy,
+) -> bytes:
+    """Resolve e valida a chave secreta BIP-340 segundo `VerificationPolicy` e `KeyProvider`.
+
+    Nunca deriva chaves secretas de `seed`, `mode` ou qualquer dado público.
+    """
+    if signing_key_hex is not None:
+        return parse_bip340_secret_key_hex(signing_key_hex)
+
+    effective_provider = key_provider if key_provider is not None else EnvKeyProvider()
+    if policy.is_production and getattr(effective_provider, "is_ephemeral", False):
+        raise KeyProviderError(
+            "Provedor de chaves efêmero não é permitido sob política de produção."
+        )
+    candidate = effective_provider.get_bip340_signing_key()
+    if candidate is not None:
+        return validate_bip340_secret_key_bytes(candidate)
+    if policy.allow_ephemeral_signing_key and not policy.is_production:
+        return generate_ephemeral_bip340_secret_key()
+    raise KeyProviderError(
+        "Chave de assinatura BIP-340 ausente no KeyProvider sob política estrita."
+    )
+
+
 def build_rsi_evidence_bundle(
-    trajectories: Sequence[Dict[str, Any]],
+    trajectories: Sequence[dict[str, Any]],
     *,
     mode: str = "rlvr",
     optimizer: str = "quadratic_rlvr",
@@ -174,14 +121,25 @@ def build_rsi_evidence_bundle(
     script_version: str = "0.7.3",
     timestamp: str = "2026-01-01T00:00:00Z",
     created_at: int = 1_767_225_600,
-    convergence_bounds: Optional[Dict[str, int]] = None,
-    signing_key_hex: Optional[str] = None,
-) -> Dict[str, Any]:
+    convergence_bounds: dict[str, int] | None = None,
+    signing_key_hex: str | None = None,
+    key_provider: KeyProvider | None = None,
+    policy: VerificationPolicy | None = None,
+) -> dict[str, Any]:
     """Converte trajetórias de treino em um `RsiEvidenceBundle` v2 verificável por `arkhe_ann_py`."""
+    active_policy = policy if policy is not None else VerificationPolicy.strict()
     if not trajectories:
-        raise ValueError("Não é possível construir pacote de evidências RSI a partir de trajetórias vazias.")
+        raise ValueError(
+            "Não é possível construir pacote de evidências RSI a partir de trajetórias vazias."
+        )
     if quasi_periodic_modulus <= 0:
         raise ValueError("quasi_periodic_modulus deve ser > 0.")
+
+    sk_bytes = _resolve_bip340_signing_key(
+        signing_key_hex=signing_key_hex,
+        key_provider=key_provider,
+        policy=active_policy,
+    )
 
     bounds = dict(DEFAULT_CONVERGENCE_BOUNDS)
     if convergence_bounds is not None:
@@ -189,26 +147,34 @@ def build_rsi_evidence_bundle(
 
     acc_hash = b"\x00" * 32
     winding_index = 0
-    steps: List[Dict[str, Any]] = []
+    steps: list[dict[str, Any]] = []
     concatenated_delta_digests = bytearray()
 
     last_purity = 1.0
     last_visibility = 1.0
     last_effective_rank = float(dim)
-    prev_loss_e6: Optional[int] = None
-    ema_loss: Optional[float] = None
+    prev_loss_e6: int | None = None
+    ema_loss: float | None = None
 
     for idx, item in enumerate(trajectories, start=1):
         if "loss" in item:
             raw_loss = item["loss"]
-            if not isinstance(raw_loss, (int, float)) or isinstance(raw_loss, bool) or not math.isfinite(float(raw_loss)):
+            if (
+                not isinstance(raw_loss, (int, float))
+                or isinstance(raw_loss, bool)
+                or not math.isfinite(float(raw_loss))
+            ):
                 raise ValueError(f"Perda não finita no passo {idx}: {raw_loss!r}")
             loss = max(0.0, float(raw_loss))
             reward = float(item.get("reward", max(0.0, 1.0 - loss)))
             ema_loss = loss
         else:
             raw_reward = item.get("reward", 0.0)
-            if not isinstance(raw_reward, (int, float)) or isinstance(raw_reward, bool) or not math.isfinite(float(raw_reward)):
+            if (
+                not isinstance(raw_reward, (int, float))
+                or isinstance(raw_reward, bool)
+                or not math.isfinite(float(raw_reward))
+            ):
                 raise ValueError(f"Recompensa não finita no passo {idx}: {raw_reward!r}")
             reward = float(raw_reward)
             inst_loss = max(0.0, 1.0 - reward)
@@ -358,16 +324,12 @@ def build_rsi_evidence_bundle(
         ["d", f"arkhe-rsi:{script_version}:{mode}"],
         ["schema", RSI_STEP_DELTA_SCHEMA_VERSION],
     ]
-
-    if signing_key_hex:
-        sk_bytes = bytes.fromhex(signing_key_hex)
-    else:
-        sk_bytes = _blake3_bytes(f"arkhe-quadratic-agi-rsi-v2:{seed}:{mode}".encode("utf-8"))
+    if not active_policy.is_production:
+        tags.append(["policy_profile", active_policy.profile_name])
+        tags.append([NON_PRODUCTION_TAG[0], NON_PRODUCTION_TAG[1]])
 
     # Deriva chave pública BIP-340 antes de calcular o event_id NIP-01
-    d0 = int.from_bytes(sk_bytes, "big") % _SECP256K1_N
-    if d0 == 0:
-        d0 = 1
+    d0 = int.from_bytes(sk_bytes, "big")
     P = _point_mul(d0, _SECP256K1_G)
     assert P is not None
     pubkey_hex = P[0].to_bytes(32, "big").hex()
@@ -379,7 +341,7 @@ def build_rsi_evidence_bundle(
     ).encode("utf-8")
     event_id_bytes = hashlib.sha256(nip01_serialized).digest()
     event_id_hex = event_id_bytes.hex()
-    aux_rand = _blake3_bytes(b"arkhe-bip340-aux:" + event_id_bytes)
+    aux_rand = os.urandom(32)
     signed_pubkey_hex, sig_hex = _bip340_sign(event_id_bytes, sk_bytes, aux_rand)
     assert signed_pubkey_hex == pubkey_hex
 
@@ -407,7 +369,7 @@ def build_rsi_evidence_bundle(
     }
 
 
-def compute_eval_verdict_digest(bundle: Dict[str, Any]) -> str:
+def compute_eval_verdict_digest(bundle: dict[str, Any]) -> str:
     """Retorna o digest BLAKE3 canônico de 32 bytes (64 hex) do acumulador final."""
     final_hash = bundle.get("final_accumulator_hash")
     if not isinstance(final_hash, str) or len(final_hash) != 64:
