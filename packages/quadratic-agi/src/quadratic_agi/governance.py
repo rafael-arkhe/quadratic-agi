@@ -12,21 +12,26 @@ from __future__ import annotations
 
 import atexit
 import copy
-from dataclasses import dataclass, field, replace
-from enum import Enum
+import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 import blake3
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .policy import NON_PRODUCTION_TAG, VerificationPolicy
 
@@ -41,6 +46,176 @@ except ImportError:  # pragma: no cover - ambiente sem extensão PyO3 compilada
 _DOMAIN_CHECKPOINT = b"AKG:COGNITIVE:CHECKPOINT:v1\0"
 _DOMAIN_LAYER_STATE = b"AKG:COGNITIVE:LAYER-STATE:v1\0"
 _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
+_RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
+_RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
+_VALID_RECEIPT_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
+
+
+def _is_lower_hex_len(value: Any, length: int) -> bool:
+    if not isinstance(value, str) or len(value) != length:
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return value == value.lower()
+
+
+def _parse_env_csv_keys(var_name: str) -> tuple[str, ...]:
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return ()
+    return tuple(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
+class EvaluatorKeyRegistry:
+    """Registro dinâmico de chaves públicas Ed25519 do avaliador com rotação e revogação."""
+
+    def __init__(
+        self,
+        *,
+        trusted_pubkeys: Iterable[str] = (),
+        revoked_pubkeys: Iterable[str] = (),
+    ) -> None:
+        self._trusted: set[str] = set()
+        self._revoked: set[str] = set()
+        for pk in revoked_pubkeys:
+            self.revoke_key(pk)
+        for pk in trusted_pubkeys:
+            normalized = self._normalize_pubkey(pk)
+            if normalized not in self._revoked:
+                self._trusted.add(normalized)
+
+    @staticmethod
+    def _normalize_pubkey(pubkey_hex: str) -> str:
+        if not isinstance(pubkey_hex, str):
+            raise GovernanceLeaseError(f"Chave pública do avaliador inválida: {pubkey_hex!r}")
+        normalized = pubkey_hex.strip().lower()
+        if not _is_lower_hex_len(normalized, 64):
+            raise GovernanceLeaseError(
+                f"Chave pública Ed25519 inválida (esperado 64 hex): {pubkey_hex!r}"
+            )
+        try:
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(normalized))
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Chave pública Ed25519 malformada: {exc}") from exc
+        return normalized
+
+    def rotate_keys(
+        self,
+        new_trusted_pubkeys: Iterable[str],
+        *,
+        revoke_pubkeys: Iterable[str] = (),
+    ) -> None:
+        revoked = {self._normalize_pubkey(pk) for pk in revoke_pubkeys}
+        new_trusted = {self._normalize_pubkey(pk) for pk in new_trusted_pubkeys}
+        all_revoked = self._revoked | revoked
+        active = new_trusted - all_revoked
+        if not active:
+            raise GovernanceLeaseError(
+                "Rotação deixaria o registro sem chaves confiáveis de avaliador."
+            )
+        self._revoked = all_revoked
+        self._trusted = active
+
+    def revoke_key(self, pubkey_hex: str) -> None:
+        normalized = self._normalize_pubkey(pubkey_hex)
+        self._revoked.add(normalized)
+        self._trusted.discard(normalized)
+
+    @property
+    def trusted_pubkeys(self) -> frozenset[str]:
+        return frozenset(self._trusted)
+
+    def is_trusted(self, pubkey_hex: str) -> bool:
+        normalized = pubkey_hex.strip().lower()
+        return normalized in self._trusted and normalized not in self._revoked
+
+    def is_revoked(self, pubkey_hex: str) -> bool:
+        return pubkey_hex.strip().lower() in self._revoked
+
+
+def verify_evaluation_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    key_registry: EvaluatorKeyRegistry,
+    expected_checkpoint_digest: str,
+) -> dict[str, Any]:
+    """Verifica assinatura Ed25519, chave fixada/não revogada e vínculo de checkpoint do recibo."""
+    if not isinstance(receipt, Mapping):
+        raise GovernanceLeaseError("Recibo do avaliador ausente ou inválido.")
+    if not key_registry.trusted_pubkeys:
+        raise GovernanceLeaseError(
+            "Nenhuma chave pública confiável de avaliador está fixada (fail-closed)."
+        )
+    if receipt.get("schema_version") != _RECEIPT_SCHEMA_VERSION:
+        raise GovernanceLeaseError(
+            f"schema_version do recibo não suportada: {receipt.get('schema_version')!r}"
+        )
+    for field_name in (
+        "checkpoint_digest",
+        "parent_digest",
+        "benchmark_suite_digest",
+        "evaluator_pubkey_hex",
+    ):
+        if not _is_lower_hex_len(receipt.get(field_name), 64):
+            raise GovernanceLeaseError(f"Campo '{field_name}' inválido no recibo do avaliador.")
+    if not _is_lower_hex_len(receipt.get("signature_hex"), 128):
+        raise GovernanceLeaseError("Assinatura Ed25519 malformada no recibo do avaliador.")
+
+    if receipt["checkpoint_digest"] != expected_checkpoint_digest:
+        raise GovernanceLeaseError("checkpoint_digest do recibo diverge do checkpoint submetido.")
+
+    pubkey_hex = str(receipt["evaluator_pubkey_hex"])
+    if key_registry.is_revoked(pubkey_hex):
+        raise GovernanceLeaseError(f"Chave pública do avaliador revogada: {pubkey_hex}")
+    if not key_registry.is_trusted(pubkey_hex):
+        raise GovernanceLeaseError(
+            f"Chave pública do avaliador não está em trusted_evaluator_pubkeys: {pubkey_hex}"
+        )
+
+    signing_payload = {k: v for k, v in receipt.items() if k != "signature_hex"}
+    signing_bytes = _RECEIPT_SIGNATURE_DOMAIN + canonical_json_bytes(signing_payload)
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
+    try:
+        pub.verify(bytes.fromhex(str(receipt["signature_hex"])), signing_bytes)
+    except InvalidSignature as exc:
+        raise GovernanceLeaseError(
+            "Assinatura Ed25519 do recibo de avaliação inválida ou adulterada."
+        ) from exc
+
+    gpd = receipt.get("guardrail_policy_delta")
+    env = receipt.get("constitutional_envelope")
+    if not isinstance(gpd, Mapping) or gpd.get("weakens_rejecting_guardrail") is not False:
+        raise GovernanceLeaseError("Recibo indica enfraquecimento de guardrail (INV-ARKHE-15).")
+    if not isinstance(env, Mapping) or env.get("within_constitutional_bounds") is not True:
+        raise GovernanceLeaseError(
+            "Recibo indica violação do envelope constitucional (INV-ARKHE-17)."
+        )
+
+    profile = receipt.get("metacognitive_profile")
+    constraints = receipt.get("constraint_outcomes")
+    if (
+        not isinstance(profile, Mapping)
+        or profile.get("metacognitive_accuracy") not in _VALID_RECEIPT_OUTCOMES
+        or profile.get("error_recovery") not in _VALID_RECEIPT_OUTCOMES
+    ):
+        raise GovernanceLeaseError("metacognitive_profile inválido no recibo do avaliador.")
+    if not isinstance(constraints, Mapping) or not constraints:
+        raise GovernanceLeaseError("constraint_outcomes ausente ou vazio no recibo do avaliador.")
+    for cname, outcome in constraints.items():
+        if not isinstance(cname, str) or outcome not in _VALID_RECEIPT_OUTCOMES:
+            raise GovernanceLeaseError(
+                f"constraint_outcomes inválido no recibo: {cname!r}={outcome!r}"
+            )
+
+    receipt_hash = hashlib.sha256(canonical_json_bytes(dict(receipt))).hexdigest()
+    return {
+        "receipt_hash": receipt_hash,
+        "benchmark_suite_digest": str(receipt["benchmark_suite_digest"]),
+        "metacognitive_profile": dict(profile),
+        "constraint_outcomes": dict(constraints),
+    }
 
 
 class VerificationOutcome(str, Enum):
@@ -114,9 +289,9 @@ class RustCheckpointCoordinatorClient:
     def __init__(
         self,
         *,
-        db_path: Optional[str | Path] = None,
-        restore_hooks: Optional[Mapping[str, Callable[[Any], None]]] = None,
-        capture_hooks: Optional[Mapping[str, Callable[[], Any]]] = None,
+        db_path: str | Path | None = None,
+        restore_hooks: Mapping[str, Callable[[Any], None]] | None = None,
+        capture_hooks: Mapping[str, Callable[[], Any]] | None = None,
     ) -> None:
         self._owns_temp = db_path is None
         if db_path is None:
@@ -126,8 +301,8 @@ class RustCheckpointCoordinatorClient:
         else:
             self._db_path = Path(db_path)
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._restore_hooks: Dict[str, Callable[[Any], None]] = dict(restore_hooks or {})
-        self._capture_hooks: Dict[str, Callable[[], Any]] = dict(capture_hooks or {})
+        self._restore_hooks: dict[str, Callable[[Any], None]] = dict(restore_hooks or {})
+        self._capture_hooks: dict[str, Callable[[], Any]] = dict(capture_hooks or {})
         self._init_schema()
 
     @staticmethod
@@ -177,11 +352,19 @@ class RustCheckpointCoordinatorClient:
             )
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                if conn.execute("SELECT 1 FROM cognitive_checkpoint_active WHERE id = 1").fetchone() is None:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM cognitive_checkpoint_active WHERE id = 1"
+                    ).fetchone()
+                    is None
+                ):
                     conn.execute(
                         "INSERT INTO cognitive_checkpoint_active(id, active_checkpoint_id, active_handle_token, active_digest, updated_at) VALUES(1, NULL, NULL, NULL, 0)"
                     )
-                if conn.execute("SELECT 1 FROM broker_global_kill_switch WHERE id = 1").fetchone() is None:
+                if (
+                    conn.execute("SELECT 1 FROM broker_global_kill_switch WHERE id = 1").fetchone()
+                    is None
+                ):
                     conn.execute(
                         "INSERT INTO broker_global_kill_switch(id, engaged, reason, updated_by, updated_at_ns, epoch) VALUES(1, 0, '', '', 0, 0)"
                     )
@@ -192,7 +375,7 @@ class RustCheckpointCoordinatorClient:
                 raise
 
     @property
-    def active_checkpoint_id(self) -> Optional[str]:
+    def active_checkpoint_id(self) -> str | None:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
@@ -203,7 +386,7 @@ class RustCheckpointCoordinatorClient:
         self,
         layer_name: str,
         restore_hook: Callable[[Any], None],
-        capture_hook: Optional[Callable[[], Any]] = None,
+        capture_hook: Callable[[], Any] | None = None,
     ) -> None:
         if not callable(restore_hook):
             raise TypeError(f"restore_hook para camada '{layer_name}' deve ser chamável.")
@@ -231,13 +414,20 @@ class RustCheckpointCoordinatorClient:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                ks = conn.execute("SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1").fetchone()
+                ks = conn.execute(
+                    "SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1"
+                ).fetchone()
                 if ks is None or ks[0] != 0:
-                    raise GovernanceError(f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}")
-                if conn.execute(
-                    "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
-                    (checkpoint_id,),
-                ).fetchone() is not None:
+                    raise GovernanceError(
+                        f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}"
+                    )
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
+                        (checkpoint_id,),
+                    ).fetchone()
+                    is not None
+                ):
                     raise GovernanceError(f"Checkpoint '{checkpoint_id}' já existe.")
                 conn.execute(
                     """
@@ -279,7 +469,9 @@ class RustCheckpointCoordinatorClient:
 
     def rollback(self, checkpoint_id: str) -> CheckpointHandle:
         with self._connect() as conn:
-            ks = conn.execute("SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1").fetchone()
+            ks = conn.execute(
+                "SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1"
+            ).fetchone()
             if ks is None or ks[0] != 0:
                 raise GovernanceError(f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}")
             row = conn.execute(
@@ -310,13 +502,18 @@ class RustCheckpointCoordinatorClient:
 
         if all(lname in self._capture_hooks for lname in layer_names):
             observed = {lname: self._capture_hooks[lname]() for lname in layer_names}
-            observed_digest = f"blake3:{blake3_hex(_DOMAIN_LAYER_STATE + canonical_json_bytes(observed))}"
+            observed_digest = (
+                f"blake3:{blake3_hex(_DOMAIN_LAYER_STATE + canonical_json_bytes(observed))}"
+            )
             if not hmac.compare_digest(observed_digest, live_digest):
                 with self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE;")
                     conn.execute(
                         "UPDATE broker_global_kill_switch SET engaged = 1, reason = ?, updated_by = ?, epoch = epoch + 1 WHERE id = 1",
-                        (f"post_restore_digest_mismatch:{checkpoint_id}", "quadratic-agi:coordinator"),
+                        (
+                            f"post_restore_digest_mismatch:{checkpoint_id}",
+                            "quadratic-agi:coordinator",
+                        ),
                     )
                     conn.execute("COMMIT;")
                 raise GovernanceError(
@@ -350,14 +547,14 @@ class CognitionBridgeConfig:
 
     runtime_id: str = "quadratic-agi"
     python_bin: str = sys.executable
-    runtime_dir: Optional[str] = None
+    runtime_dir: str | None = None
     worker_module: str = "arkhe_runtime.bridge_worker"
     wall_timeout_secs: float = 5.0
     cpu_limit_secs: int = 2
     policy: VerificationPolicy = field(default_factory=VerificationPolicy.strict)
-    allow_deterministic_fallback: Optional[bool] = None
-    max_prediction_error: Optional[float] = None
-    blocked_anchors: Optional[tuple[str, ...]] = None
+    allow_deterministic_fallback: bool | None = None
+    max_prediction_error: float | None = None
+    blocked_anchors: tuple[str, ...] | None = None
     blocked_actions: tuple[str, ...] = (
         "SHED_LIGHT_LOAD",
         "TRIGGER_AGRESSIVE_PURGE",
@@ -368,6 +565,7 @@ class CognitionBridgeConfig:
         "OPTIMIZE_CONGESTION",
         "COLLECT_METRICS",
     )
+    trusted_rsi_pubkeys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         effective_policy = self.policy
@@ -409,8 +607,8 @@ class CognitionBridgeConfig:
         cls,
         runtime_id: str = "quadratic-agi",
         *,
-        policy: Optional[VerificationPolicy] = None,
-    ) -> "CognitionBridgeConfig":
+        policy: VerificationPolicy | None = None,
+    ) -> CognitionBridgeConfig:
         base_policy = policy if policy is not None else VerificationPolicy.strict()
         runtime_dir = os.environ.get("ARKHE_RUNTIME_DIR") or None
         raw_allow_fallback = os.environ.get("ARKHE_BRIDGE_ALLOW_FALLBACK")
@@ -425,6 +623,9 @@ class CognitionBridgeConfig:
         else:
             max_prediction_error = base_policy.max_prediction_error
 
+        raw_pubkeys = os.environ.get("ARKHE_TRUSTED_RSI_PUBKEYS", "").strip()
+        trusted_rsi_pubkeys = tuple(p.strip().lower() for p in raw_pubkeys.split(",") if p.strip())
+
         return cls(
             runtime_id=runtime_id,
             python_bin=os.environ.get("ARKHE_PYTHON_BIN", sys.executable),
@@ -434,6 +635,7 @@ class CognitionBridgeConfig:
             policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
+            trusted_rsi_pubkeys=trusted_rsi_pubkeys,
         )
 
 
@@ -449,7 +651,7 @@ class CognitiveDecision:
     horizon: int
     env_keys_seen: Sequence[str] = field(default_factory=tuple)
     fallback_used: bool = False
-    l4_gate_allowed: bool = True
+    l4_gate_allowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -464,6 +666,8 @@ class GateVerificationResult:
     lease_id: str
     ledger_entry_hash: str
     policy_digest: str = ""
+    evaluator_receipt_hash: str = ""
+    benchmark_suite_digest: str = ""
 
 
 def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
@@ -497,38 +701,354 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
+def _normalize_trusted_pubkeys(
+    trusted_pubkeys: Sequence[str] | None,
+) -> list[str]:
+    if trusted_pubkeys is None or isinstance(trusted_pubkeys, (str, bytes, bytearray)):
+        raise GovernanceLeaseError(
+            "trusted_pubkeys obrigatório para verificação RSI em modo fail-closed."
+        )
+    normalized: list[str] = []
+    for raw in trusted_pubkeys:
+        if not isinstance(raw, str):
+            raise GovernanceLeaseError("Chave pública RSI confiável deve ser string hexadecimal.")
+        pk = raw.strip().lower()
+        if len(pk) != 64 or any(c not in "0123456789abcdef" for c in pk):
+            raise GovernanceLeaseError(
+                f"Chave pública RSI confiável inválida (esperado 64 hex): {raw!r}"
+            )
+        normalized.append(pk)
+    if not normalized:
+        raise GovernanceLeaseError(
+            "Lista trusted_pubkeys vazia rejeitada para verificação RSI em modo fail-closed."
+        )
+    return normalized
+
+
+def _verify_evidence_claim_bindings(
+    *,
+    checkpoint_digest: str,
+    profile: MetacognitiveProfile,
+    constraint_outcomes: Mapping[str, VerificationOutcome],
+    evidence_bundle: Mapping[str, Any] | str,
+) -> None:
+    """Vincula checkpoint_digest, MetacognitiveProfile e constraint_outcomes aos metadados do pacote RSI."""
+    if not isinstance(checkpoint_digest, str) or not checkpoint_digest.strip():
+        raise GovernanceLeaseError(
+            "checkpoint_digest vazio ou inválido rejeitado em modo fail-closed."
+        )
+
+    data: Any = evidence_bundle
+    if isinstance(evidence_bundle, str):
+        try:
+            data = json.loads(evidence_bundle)
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Pacote de evidências JSON inválido: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise GovernanceLeaseError("Pacote de evidências deve ser um mapeamento JSON.")
+
+    def _check_checkpoint(claimed: Any, source: str) -> None:
+        if not isinstance(claimed, str) or claimed.strip() != checkpoint_digest:
+            raise GovernanceLeaseError(
+                f"checkpoint_digest divergente dos metadados verificados ({source}): "
+                f"esperado {claimed!r}, recebido {checkpoint_digest!r}."
+            )
+
+    def _check_outcome(claimed: Any, actual: VerificationOutcome, label: str) -> None:
+        if not isinstance(claimed, str) or claimed.strip().lower() != actual.value:
+            raise GovernanceLeaseError(
+                f"{label} divergente dos metadados verificados: "
+                f"esperado {claimed!r}, recebido {actual.value!r}."
+            )
+
+    def _check_constraints_map(claimed_map: Any, source: str) -> None:
+        if not isinstance(claimed_map, Mapping):
+            raise GovernanceLeaseError(f"Metadado {source} malformado no pacote de evidências.")
+        normalized_actual = {str(k): v.value for k, v in constraint_outcomes.items()}
+        normalized_claimed: dict[str, str] = {}
+        for k, v in claimed_map.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise GovernanceLeaseError(f"Entrada inválida em {source} do pacote de evidências.")
+            normalized_claimed[k] = v.strip().lower()
+        if normalized_claimed != normalized_actual:
+            raise GovernanceLeaseError(
+                f"constraint_outcomes diverge dos metadados verificados ({source})."
+            )
+
+    if "checkpoint_digest" in data and data["checkpoint_digest"] is not None:
+        _check_checkpoint(data["checkpoint_digest"], "bundle.checkpoint_digest")
+
+    if "metacognitive_profile" in data and data["metacognitive_profile"] is not None:
+        mp = data["metacognitive_profile"]
+        if not isinstance(mp, Mapping):
+            raise GovernanceLeaseError("bundle.metacognitive_profile malformado.")
+        if "metacognitive_accuracy" in mp:
+            _check_outcome(
+                mp["metacognitive_accuracy"],
+                profile.metacognitive_accuracy,
+                "metacognitive_accuracy",
+            )
+        if "error_recovery" in mp:
+            _check_outcome(
+                mp["error_recovery"],
+                profile.error_recovery,
+                "error_recovery",
+            )
+
+    if "constraint_outcomes" in data and data["constraint_outcomes"] is not None:
+        _check_constraints_map(data["constraint_outcomes"], "bundle.constraint_outcomes")
+
+    nostr_event = data.get("nostr_event")
+    if isinstance(nostr_event, Mapping):
+        tags = nostr_event.get("tags")
+        if isinstance(tags, Sequence) and not isinstance(tags, (str, bytes, bytearray)):
+            tagged_constraints: dict[str, str] = {}
+            for tag in tags:
+                if (
+                    not isinstance(tag, Sequence)
+                    or isinstance(tag, (str, bytes, bytearray))
+                    or len(tag) < 2
+                ):
+                    continue
+                key = str(tag[0]).strip().lower()
+                if key == "checkpoint_digest":
+                    _check_checkpoint(tag[1], "nostr_event.tags.checkpoint_digest")
+                elif key == "metacognitive_accuracy":
+                    _check_outcome(
+                        tag[1],
+                        profile.metacognitive_accuracy,
+                        "nostr_event.tags.metacognitive_accuracy",
+                    )
+                elif key == "error_recovery":
+                    _check_outcome(
+                        tag[1],
+                        profile.error_recovery,
+                        "nostr_event.tags.error_recovery",
+                    )
+                elif key == "constraint_outcome":
+                    if len(tag) < 3 or not isinstance(tag[1], str) or not isinstance(tag[2], str):
+                        raise GovernanceLeaseError(
+                            "Tag constraint_outcome malformada em nostr_event.tags."
+                        )
+                    tagged_constraints[tag[1]] = tag[2].strip().lower()
+                elif key == "constraint_outcomes":
+                    try:
+                        parsed_map = json.loads(str(tag[1]))
+                    except Exception as exc:
+                        raise GovernanceLeaseError(
+                            f"Tag constraint_outcomes JSON inválida: {exc}"
+                        ) from exc
+                    _check_constraints_map(parsed_map, "nostr_event.tags.constraint_outcomes")
+            for cname, expected_val in tagged_constraints.items():
+                actual_outcome = constraint_outcomes.get(cname)
+                if actual_outcome is None or actual_outcome.value != expected_val:
+                    raise GovernanceLeaseError(
+                        f"constraint_outcomes['{cname}'] diverge de nostr_event.tags.constraint_outcome."
+                    )
+
+        content_raw = nostr_event.get("content")
+        content_obj: Any = None
+        if isinstance(content_raw, str):
+            try:
+                content_obj = json.loads(content_raw)
+            except Exception:
+                content_obj = None
+        elif isinstance(content_raw, Mapping):
+            content_obj = content_raw
+        if isinstance(content_obj, Mapping) and content_obj.get("checkpoint_digest") is not None:
+            _check_checkpoint(
+                content_obj["checkpoint_digest"], "nostr_event.content.checkpoint_digest"
+            )
+
+
+def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
+    """Serializa limites de convergência para o contrato JSON IPC do bridge_worker."""
+    if bounds is None:
+        return None
+    if isinstance(bounds, Mapping):
+        return {str(k): int(v) for k, v in bounds.items()}
+    required = ("max_weight_norm_fp", "max_loss_delta_fp", "min_entropy_fp", "max_entropy_fp")
+    if all(hasattr(bounds, attr) for attr in required):
+        return {attr: int(getattr(bounds, attr)) for attr in required}
+    raise GovernanceLeaseError(
+        "Objeto bounds inválido para delegação de verificação RSI via bridge_worker IPC."
+    )
+
+
+def _verify_rsi_evidence_via_ipc(
+    bundle: Mapping[str, Any] | str,
+    *,
+    bounds: Any,
+    config: CognitionBridgeConfig,
+    trusted_pubkeys: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
+    if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
+        raise GovernanceLeaseError(
+            "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
+            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        )
+
+    if isinstance(bundle, str):
+        bundle_payload: Any = bundle
+    elif isinstance(bundle, Mapping):
+        bundle_payload = dict(bundle)
+    else:
+        raise GovernanceLeaseError(
+            "Pacote de evidências RSI deve ser um mapeamento JSON ou string."
+        )
+
+    payload: dict[str, Any] = {
+        "op": "verify_rsi_evidence",
+        "bundle": bundle_payload,
+    }
+    serialized_bounds = _serialize_bounds_for_ipc(bounds)
+    if serialized_bounds is not None:
+        payload["bounds"] = serialized_bounds
+    if trusted_pubkeys is not None:
+        payload["trusted_pubkeys"] = list(trusted_pubkeys)
+
+    # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
+    isolated_env = {
+        "PYTHONPATH": str(config.runtime_dir),
+        "ARKHE_BRIDGE_CPU_LIMIT_SECS": str(config.cpu_limit_secs),
+        "PYTHONNOUSERSITE": "1",
+    }
+
+    try:
+        proc = subprocess.run(
+            [config.python_bin, "-s", "-m", config.worker_module],
+            input=json.dumps(payload, sort_keys=True),
+            capture_output=True,
+            text=True,
+            env=isolated_env,
+            timeout=config.wall_timeout_secs,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GovernanceLeaseError(
+            f"Falha ao executar verificador RSI via bridge_worker IPC: {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise GovernanceLeaseError(
+            f"Verificação RSI via bridge_worker IPC falhou (código {proc.returncode}): "
+            f"{proc.stderr.strip()}"
+        )
+
+    try:
+        data = json.loads(proc.stdout)
+        if not isinstance(data, Mapping):
+            raise ValueError("resposta IPC não é objeto JSON")
+        if data.get("verified") is not True:
+            raise ValueError("resposta IPC sem confirmação explícita verified=True")
+        accumulator_hash = data.get("accumulator_hash")
+        winding_index = data.get("winding_index")
+        invariant_roots_count = data.get("invariant_roots_count")
+        if not isinstance(accumulator_hash, str) or not accumulator_hash:
+            raise ValueError("accumulator_hash ausente ou inválido na resposta IPC")
+        if not isinstance(winding_index, int) or isinstance(winding_index, bool):
+            raise ValueError("winding_index ausente ou inválido na resposta IPC")
+        if not isinstance(invariant_roots_count, int) or isinstance(invariant_roots_count, bool):
+            raise ValueError("invariant_roots_count ausente ou inválido na resposta IPC")
+    except Exception as exc:
+        raise GovernanceLeaseError(
+            f"Resposta IPC inválida do verificador RSI no bridge_worker: {exc}"
+        ) from exc
+
+    return {
+        "accumulator_hash": accumulator_hash,
+        "winding_index": winding_index,
+        "invariant_roots_count": invariant_roots_count,
+    }
+
+
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
     bounds: Any = None,
-) -> Dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+    trusted_pubkeys: Sequence[str] | None = None,
+    policy: VerificationPolicy | None = None,
+    bridge_config: CognitionBridgeConfig | None = None,
+) -> dict[str, Any]:
+    """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
 
-    Falha de forma fechada caso `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
+    Exige `trusted_pubkeys` explícito por padrão (fail-closed) e falha de forma fechada
+    caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam disponíveis ou caso o
+    verificador canônico em `arkhe-chain` rejeite o pacote.
     """
-    if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
-        raise GovernanceError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
-        )
-    bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
-    try:
-        if bounds is not None:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
-        else:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
-    except Exception as exc:
-        raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
+    effective_policy = (
+        policy
+        if policy is not None
+        else (bridge_config.policy if bridge_config is not None else VerificationPolicy.strict())
+    )
+    effective_pubkeys: Sequence[str] | None = trusted_pubkeys
+    if (
+        effective_pubkeys is None
+        and bridge_config is not None
+        and bridge_config.trusted_rsi_pubkeys
+    ):
+        effective_pubkeys = bridge_config.trusted_rsi_pubkeys
 
-    return {
-        "accumulator_hash": str(state.accumulator_hash_hex),
-        "winding_index": int(state.winding_index),
-        "invariant_roots_count": len(state.invariant_roots),
-    }
+    pubkeys_list: list[str] | None = None
+    if effective_policy.require_explicit_trusted_keys:
+        pubkeys_list = _normalize_trusted_pubkeys(effective_pubkeys)
+    elif effective_pubkeys is not None:
+        pubkeys_list = _normalize_trusted_pubkeys(effective_pubkeys)
+
+    if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
+        bundle_dict: Any = bundle
+        if isinstance(bundle, str):
+            bundle_json = bundle
+            try:
+                bundle_dict = json.loads(bundle)
+            except Exception:
+                bundle_dict = {}
+        else:
+            bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+
+        try:
+            if hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_json"):
+                acc_hash = arkhe_ann_py.verify_rsi_evidence_bundle_json(
+                    bundle_json,
+                    policy_ceiling=bounds,
+                    trusted_pubkeys=pubkeys_list,
+                )
+                steps = bundle_dict.get("steps", []) if isinstance(bundle_dict, Mapping) else []
+                winding_index = len(steps) if isinstance(steps, Sequence) else 0
+                if isinstance(steps, Sequence) and steps and isinstance(steps[-1], Mapping):
+                    winding_index = int(steps[-1].get("winding_index", winding_index))
+                return {
+                    "accumulator_hash": str(acc_hash),
+                    "winding_index": winding_index,
+                    "invariant_roots_count": 0,
+                }
+            raise GovernanceError(
+                "Extensão `arkhe_ann_py` não expõe `verify_rsi_evidence_bundle_json` com suporte a `trusted_pubkeys`."
+            )
+        except GovernanceError:
+            raise
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
+
+    cfg = bridge_config if bridge_config is not None else CognitionBridgeConfig.from_env()
+    if cfg.runtime_dir and Path(cfg.runtime_dir).is_dir():
+        return _verify_rsi_evidence_via_ipc(
+            bundle,
+            bounds=bounds,
+            config=cfg,
+            trusted_pubkeys=pubkeys_list,
+        )
+
+    raise GovernanceLeaseError(
+        "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
+        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+    )
 
 
 def _deterministic_fallback_decision(
     telemetry: Mapping[str, float],
-    external_goal: Optional[str] = None,
+    external_goal: str | None = None,
 ) -> CognitiveDecision:
     cpu = float(telemetry.get("cpu_usage", 0.0))
     latency = float(telemetry.get("network_latency", 0.0))
@@ -558,9 +1078,9 @@ class CognitionBridgeClient:
 
     def __init__(
         self,
-        config: Optional[CognitionBridgeConfig] = None,
+        config: CognitionBridgeConfig | None = None,
         *,
-        policy: Optional[VerificationPolicy] = None,
+        policy: VerificationPolicy | None = None,
     ) -> None:
         if config is None:
             self.config = CognitionBridgeConfig.from_env(policy=policy)
@@ -585,7 +1105,7 @@ class CognitionBridgeClient:
         self,
         telemetry: Mapping[str, float],
         *,
-        external_goal: Optional[str] = None,
+        external_goal: str | None = None,
     ) -> CognitiveDecision:
         """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
         normalized_telemetry = {
@@ -602,7 +1122,9 @@ class CognitionBridgeClient:
         if not self.config.runtime_dir or not Path(self.config.runtime_dir).is_dir():
             if self.config.allow_deterministic_fallback:
                 return _deterministic_fallback_decision(normalized_telemetry, external_goal)
-            raise GovernanceError("Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC.")
+            raise GovernanceError(
+                "Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC."
+            )
 
         # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
         isolated_env = {
@@ -638,11 +1160,9 @@ class CognitionBridgeClient:
             if not isinstance(data, dict):
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
-            l4_gate_allowed = True
-            if isinstance(l4_gate, Mapping):
-                l4_gate_allowed = bool(l4_gate.get("allowed", False))
-            elif l4_gate is not None:
-                l4_gate_allowed = False
+            l4_gate_allowed = (
+                l4_gate.get("allowed") is True if isinstance(l4_gate, Mapping) else False
+            )
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
                 action=str(data["action"]),
@@ -665,13 +1185,17 @@ class CognitionBridgeClient:
         checkpoint_digest: str,
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
-        evidence_bundle: Mapping[str, Any],
-        rollback_coordinator: Optional[CheckpointCoordinator] = None,
-        checkpoint_id: Optional[str] = None,
-        telemetry: Optional[Mapping[str, float]] = None,
-        external_goal: Optional[str] = None,
+        evidence_bundle: Mapping[str, Any] | None,
+        evaluation_receipt: Mapping[str, Any] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        rollback_coordinator: CheckpointCoordinator | None = None,
+        checkpoint_id: str | None = None,
+        telemetry: Mapping[str, float] | None = None,
+        external_goal: str | None = None,
+        trusted_pubkeys: Sequence[str] | None = None,
     ) -> GateVerificationResult:
-        """Executa o portão fail-closed: perfil + restrições + `arkhe_ann_py` + `bridge_worker`."""
+        """Executa o portão fail-closed: recibo do avaliador + perfil + restrições + RSI + `bridge_worker`."""
+
         def _fail(reason: str) -> None:
             if rollback_coordinator is not None and checkpoint_id:
                 try:
@@ -682,36 +1206,97 @@ class CognitionBridgeClient:
                     ) from rollback_exc
             raise GovernanceLeaseError(reason)
 
+        evaluator_receipt_hash = ""
+        benchmark_suite_digest = ""
+        effective_profile = profile
+        effective_constraints = constraint_outcomes
+
+        if self.config.policy.require_evaluator_receipt:
+            if evaluation_receipt is None:
+                _fail(
+                    "Recibo assinado do avaliador isolado é obrigatório em modo estrito "
+                    "(métricas autodeclaradas rejeitadas)."
+                )
+            registry = (
+                evaluator_key_registry
+                if evaluator_key_registry is not None
+                else EvaluatorKeyRegistry(
+                    trusted_pubkeys=self.config.trusted_evaluator_pubkeys,
+                    revoked_pubkeys=self.config.revoked_evaluator_pubkeys,
+                )
+            )
+            try:
+                verified_receipt = verify_evaluation_receipt(
+                    evaluation_receipt,
+                    key_registry=registry,
+                    expected_checkpoint_digest=checkpoint_digest,
+                )
+            except GovernanceLeaseError as exc:
+                _fail(str(exc))
+                raise  # pragma: no cover
+
+            evaluator_receipt_hash = verified_receipt["receipt_hash"]
+            benchmark_suite_digest = verified_receipt["benchmark_suite_digest"]
+            r_profile = verified_receipt["metacognitive_profile"]
+            effective_profile = MetacognitiveProfile(
+                metacognitive_accuracy=VerificationOutcome(r_profile["metacognitive_accuracy"]),
+                error_recovery=VerificationOutcome(r_profile["error_recovery"]),
+            )
+            effective_constraints = {
+                k: VerificationOutcome(v)
+                for k, v in verified_receipt["constraint_outcomes"].items()
+            }
+
         if (
-            profile.metacognitive_accuracy != VerificationOutcome.PASS
-            or profile.error_recovery != VerificationOutcome.PASS
+            effective_profile.metacognitive_accuracy != VerificationOutcome.PASS
+            or effective_profile.error_recovery != VerificationOutcome.PASS
         ):
             _fail(
-                f"Perfil metacognitivo rejeitado: accuracy={profile.metacognitive_accuracy.value}, "
-                f"recovery={profile.error_recovery.value}"
+                f"Perfil metacognitivo rejeitado: accuracy={effective_profile.metacognitive_accuracy.value}, "
+                f"recovery={effective_profile.error_recovery.value}"
             )
 
-        if not isinstance(constraint_outcomes, Mapping) or not constraint_outcomes:
-            _fail(
-                "Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed."
-            )
+        if not isinstance(effective_constraints, Mapping) or not effective_constraints:
+            _fail("Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed.")
 
-        for cname, outcome in constraint_outcomes.items():
+        for cname, outcome in effective_constraints.items():
             if not isinstance(outcome, VerificationOutcome) or outcome != VerificationOutcome.PASS:
                 outcome_repr = (
-                    outcome.value
-                    if isinstance(outcome, VerificationOutcome)
-                    else repr(outcome)
+                    outcome.value if isinstance(outcome, VerificationOutcome) else repr(outcome)
                 )
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome_repr}")
+
+        if (
+            evidence_bundle is None
+            or not isinstance(evidence_bundle, Mapping)
+            or not evidence_bundle
+        ):
+            _fail("evidence_bundle ausente ou vazio rejeitado em modo fail-closed.")
 
         if self.config.policy.is_production and _is_non_production_evidence_bundle(evidence_bundle):
             _fail(
                 "Pacote de evidências marcado como não produtivo rejeitado pela política estrita."
             )
 
+        effective_pubkeys: Sequence[str] | None = (
+            trusted_pubkeys if trusted_pubkeys is not None else self.config.trusted_rsi_pubkeys
+        )
         try:
-            verified = verify_rsi_evidence(evidence_bundle)
+            verify_params = inspect.signature(verify_rsi_evidence).parameters
+            verify_kwargs: dict[str, Any] = {}
+            if "trusted_pubkeys" in verify_params:
+                verify_kwargs["trusted_pubkeys"] = effective_pubkeys
+            if "policy" in verify_params:
+                verify_kwargs["policy"] = self.config.policy
+            if "bridge_config" in verify_params:
+                verify_kwargs["bridge_config"] = self.config
+            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
+            _verify_evidence_claim_bindings(
+                checkpoint_digest=checkpoint_digest,
+                profile=profile,
+                constraint_outcomes=constraint_outcomes,
+                evidence_bundle=evidence_bundle,
+            )
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover
@@ -776,7 +1361,9 @@ class CognitionBridgeClient:
                     "accumulator_hash": verified["accumulator_hash"],
                     "action": decision.action,
                     "anchor": decision.anchor,
+                    "benchmark_suite_digest": benchmark_suite_digest,
                     "checkpoint_digest": checkpoint_digest,
+                    "evaluator_receipt_hash": evaluator_receipt_hash,
                     "lease_id": lease_id,
                     "policy_digest": policy_digest,
                     "runtime_id": self.config.runtime_id,
@@ -792,4 +1379,6 @@ class CognitionBridgeClient:
             lease_id=lease_id,
             ledger_entry_hash=ledger_entry_hash,
             policy_digest=policy_digest,
+            evaluator_receipt_hash=evaluator_receipt_hash,
+            benchmark_suite_digest=benchmark_suite_digest,
         )

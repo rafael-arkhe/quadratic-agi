@@ -17,10 +17,8 @@ from .juno_skill_mcp import (
 )
 from .policy import (
     EnvKeyProvider,
-    EphemeralLabKeyProvider,
     KeyProvider,
     KeyProviderError,
-    StaticKeyProvider,
     VerificationPolicy,
 )
 
@@ -44,10 +42,7 @@ __all__ = [
     "compute_skill_id",
     "load_pinned_skill_registry_abi",
     "EnvKeyProvider",
-    "EphemeralLabKeyProvider",
     "KeyProvider",
     "KeyProviderError",
-    "StaticKeyProvider",
     "VerificationPolicy",
 ]
-

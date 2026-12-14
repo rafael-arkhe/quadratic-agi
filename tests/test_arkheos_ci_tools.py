@@ -16,9 +16,7 @@ MIGRATE_SCRIPT = REPO_ROOT / "tools" / "migrate-to-composefs.sh"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
 TOOLCHAIN_CONTAINERFILE = REPO_ROOT / "Containerfile.ci-toolchain"
 WORKFLOW_FILE = REPO_ROOT / ".github" / "workflows" / "arkheos-ci.yml"
-TOOLCHAIN_WORKFLOW_FILE = (
-    REPO_ROOT / ".github" / "workflows" / "arkheos-ci-toolchain.yml"
-)
+TOOLCHAIN_WORKFLOW_FILE = REPO_ROOT / ".github" / "workflows" / "arkheos-ci-toolchain.yml"
 TOOLCHAIN_DOC_FILE = REPO_ROOT / "docs" / "arkheos-ci-toolchain.md"
 ALLOWLIST_FILE = REPO_ROOT / "reprotest-allowlist.toml"
 
@@ -70,28 +68,20 @@ class TestReprotestAllowlist:
         assert res.returncode == 0
         assert res.stdout.splitlines() == ["a-pkg", "z-pkg"]
 
-    def test_discover_require_packages_fails_closed_when_empty(
-        self, tmp_path: Path
-    ) -> None:
+    def test_discover_require_packages_fails_closed_when_empty(self, tmp_path: Path) -> None:
         empty_dir = tmp_path / "packages"
         empty_dir.mkdir()
         (empty_dir / "python-only").mkdir()
 
-        res = _run_allowlist(
-            "--packages-dir", str(empty_dir), "discover", "--require-packages"
-        )
+        res = _run_allowlist("--packages-dir", str(empty_dir), "discover", "--require-packages")
         assert res.returncode != 0
         assert "no Debian packages" in res.stderr
 
-    def test_discover_require_packages_succeeds_when_packages_exist(
-        self, tmp_path: Path
-    ) -> None:
+    def test_discover_require_packages_succeeds_when_packages_exist(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
         _make_deb_package(packages_dir, "arkhe-demo")
 
-        res = _run_allowlist(
-            "--packages-dir", str(packages_dir), "discover", "--require-packages"
-        )
+        res = _run_allowlist("--packages-dir", str(packages_dir), "discover", "--require-packages")
         assert res.returncode == 0, res.stderr
         assert res.stdout.splitlines() == ["arkhe-demo"]
 
@@ -225,9 +215,7 @@ owner = "boot-team"
         assert res.returncode == 1
         assert "does not exist" in res.stderr
 
-    def test_validate_fails_on_missing_required_fields_or_duplicates(
-        self, tmp_path: Path
-    ) -> None:
+    def test_validate_fails_on_missing_required_fields_or_duplicates(self, tmp_path: Path) -> None:
         packages_dir = tmp_path / "packages"
         _make_deb_package(packages_dir, "arkhe-demo")
         allowlist = tmp_path / "allowlist.toml"
@@ -322,9 +310,7 @@ class TestMigrateToComposefs:
         assert "Verificando bootc-migrate" in res.stdout
         assert "bootc-migrate não encontrado" in res.stderr
 
-    def test_allow_unpinned_image_flag_bypasses_digest_guard(
-        self, tmp_path: Path
-    ) -> None:
+    def test_allow_unpinned_image_flag_bypasses_digest_guard(self, tmp_path: Path) -> None:
         env = os.environ.copy()
         env["PATH"] = str(tmp_path)
         res = subprocess.run(
@@ -378,7 +364,7 @@ class TestPipelineContracts:
         content = WORKFLOW_FILE.read_text(encoding="utf-8")
         assert "github.event.pull_request.updated_at" not in content
         assert ":ci-b-" not in content
-        assert content.count('--timestamp') >= 2
+        assert content.count("--timestamp") >= 2
         assert "--html diffoscope-report.html" in content
         assert "> /tmp/boot.log 2>&1" in content
         assert "debuild" not in content
