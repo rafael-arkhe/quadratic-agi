@@ -1,5 +1,5 @@
 use arkhe_jules_core::ContentHash;
-use arkhe_jules_journal::{AdmissionResult, JournalError, SqliteJournal, Status};
+use arkhe_jules_journal::{AdmissionResult, JournalError, LeaseToken, SqliteJournal, Status};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,15 +31,24 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     let op = ContentHash::hash(b"op-wal-1");
     let params = ContentHash::hash(b"params-wal-1");
+    let policy = ContentHash::hash(b"policy-wal-1");
+    let clearance = ContentHash::hash(b"clearance-wal-1");
+    let lease_1 = LeaseToken::from_persisted("lease-1").unwrap();
+    let lease_2 = LeaseToken::from_persisted("lease-2").unwrap();
+    let expiry = i64::MAX / 2;
+
     assert_eq!(
         journal.admit_operation(op, params).unwrap(),
         AdmissionResult::New
     );
-    journal.acquire_lease(op, params, "lease-1").unwrap();
+    journal
+        .acquire_lease(op, params, &lease_1, policy, clearance, expiry)
+        .unwrap();
+    assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Leased));
     journal
         .record_session(
             op,
-            "lease-1",
+            &lease_1,
             "sessions/wal-1",
             Some("https://jules.example/sessions/wal-1"),
         )
@@ -52,7 +61,8 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     let entry = reopened.get_entry(&op).unwrap().unwrap();
     assert_eq!(entry.status, Status::InFlight);
     assert_eq!(entry.lease_id.as_deref(), Some("lease-1"));
-    assert!(entry.lease_expires_at.is_some());
+    assert_eq!(entry.policy_digest, Some(policy));
+    assert_eq!(entry.safety_clearance_hash, Some(clearance));
     assert_eq!(entry.session_name.as_deref(), Some("sessions/wal-1"));
     assert_eq!(
         entry.session_url.as_deref(),
@@ -61,10 +71,10 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     // Second acquire_lease on InFlight fails closed.
     assert!(matches!(
-        reopened.acquire_lease(op, params, "lease-2"),
+        reopened.acquire_lease(op, params, &lease_2, policy, clearance, expiry),
         Err(JournalError::InvalidTransition {
             from: Status::InFlight,
-            to: Status::InFlight,
+            to: Status::Leased,
             ..
         })
     ));
@@ -77,7 +87,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     // AwaitingReview -> Completed promotion lifecycle.
     reopened
-        .mark_awaiting_review(op, "lease-1", b"{\"diff\":\"ok\"}".to_vec())
+        .mark_awaiting_review(op, &lease_1, b"{\"diff\":\"ok\"}".to_vec())
         .unwrap();
     assert!(matches!(
         reopened.admit_operation(op, params).unwrap(),
@@ -119,14 +129,19 @@ fn multiprocess_worker_entry() {
         .unwrap();
 
     let journal = SqliteJournal::open_with_busy_timeout(&db_path, 15_000).unwrap();
+    let policy = ContentHash::hash(b"stress-policy");
+    let clearance = ContentHash::hash(b"stress-clearance");
+    let expiry = i64::MAX / 2;
 
     for i in 0..shared_ops {
         let op = ContentHash::hash(format!("shared-op-{i}").as_bytes());
         let params = ContentHash::hash(format!("shared-params-{i}").as_bytes());
         match journal.admit_operation(op, params).unwrap() {
             AdmissionResult::New => {
-                let lease = format!("lease-w{worker_id}-s{i}");
-                journal.acquire_lease(op, params, &lease).unwrap();
+                let lease = LeaseToken::from_persisted(format!("lease-w{worker_id}-s{i}")).unwrap();
+                journal
+                    .acquire_lease(op, params, &lease, policy, clearance, expiry)
+                    .unwrap();
                 journal
                     .record_session(op, &lease, &format!("sessions/shared-{i}"), None)
                     .unwrap();
@@ -148,8 +163,13 @@ fn multiprocess_worker_entry() {
             journal.admit_operation(op, params).unwrap(),
             AdmissionResult::New
         );
-        let lease = format!("lease-w{worker_id}-u{j}");
-        journal.acquire_lease(op, params, &lease).unwrap();
+        let lease = LeaseToken::from_persisted(format!("lease-w{worker_id}-u{j}")).unwrap();
+        journal
+            .acquire_lease(op, params, &lease, policy, clearance, expiry)
+            .unwrap();
+        journal
+            .record_session(op, &lease, &format!("sessions/u-{worker_id}-{j}"), None)
+            .unwrap();
         journal
             .mark_completed(op, &lease, format!("done-{worker_id}-{j}").into_bytes())
             .unwrap();

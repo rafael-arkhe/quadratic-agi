@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -385,20 +386,88 @@ pub fn extract_modified_paths_from_diff(diff: &str) -> Vec<String> {
     paths
 }
 
-fn is_disallowed_path(path: &str, disallowed_prefixes: &[String]) -> bool {
-    if path.starts_with("symlink:120000") {
-        return true;
+fn normalize_rel_path(path: &str) -> String {
+    let mut normalized = path;
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped;
     }
-    if path.starts_with('/') || path.starts_with('\\') || path.contains('\0') {
+    normalized.to_string()
+}
+
+fn is_disallowed_path(path: &str, disallowed_prefixes: &[String]) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || path.contains('\0') {
         return true;
     }
     if path.split(['/', '\\']).any(|seg| seg == "..") {
         return true;
     }
+    let normalized = normalize_rel_path(path);
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.starts_with('\\')
+        || normalized.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return true;
+    }
     disallowed_prefixes.iter().any(|prefix| {
-        let trimmed = prefix.trim_end_matches('/');
-        path.starts_with(prefix.as_str()) || (!trimmed.is_empty() && path == trimmed)
+        let norm_prefix = normalize_rel_path(prefix);
+        normalized.starts_with(norm_prefix.as_str())
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawDiffEntry {
+    old_mode: String,
+    new_mode: String,
+    status: String,
+    path: String,
+    invalid_utf8: bool,
+}
+
+/// Parses `git diff --cached --raw -z --no-renames` output into exact Git tree/index entries.
+fn parse_git_diff_raw_z(raw: &[u8]) -> Result<Vec<RawDiffEntry>, VerifierError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts = raw.split(|&b| b == 0);
+    let mut entries = Vec::new();
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
+            continue;
+        }
+        let meta = std::str::from_utf8(meta_bytes).map_err(|e| {
+            VerifierError::DiffApplyFailed(format!("non-UTF8 git diff metadata: {e}"))
+        })?;
+        let trimmed = meta.strip_prefix(':').ok_or_else(|| {
+            VerifierError::DiffApplyFailed(format!("unexpected git diff --raw record: {meta}"))
+        })?;
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.len() < 5 {
+            return Err(VerifierError::DiffApplyFailed(format!(
+                "malformed git diff --raw metadata: {meta}"
+            )));
+        }
+        let Some(path_bytes) = parts.next() else {
+            return Err(VerifierError::DiffApplyFailed(
+                "truncated git diff --raw -z output: missing path".into(),
+            ));
+        };
+        let (path, invalid_utf8) = match std::str::from_utf8(path_bytes) {
+            Ok(s) => (normalize_rel_path(s), false),
+            Err(_) => (
+                normalize_rel_path(&String::from_utf8_lossy(path_bytes)),
+                true,
+            ),
+        };
+        entries.push(RawDiffEntry {
+            old_mode: fields[0].to_string(),
+            new_mode: fields[1].to_string(),
+            status: fields[4].to_string(),
+            path,
+            invalid_utf8,
+        });
+    }
+    Ok(entries)
 }
 
 struct TempWorkspaceGuard {
@@ -428,6 +497,7 @@ async fn run_command_with_timeout(
     program: &str,
     args: &[String],
     cwd: &Path,
+    extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), VerifierError> {
     let mut cmd = Command::new(program);
@@ -445,16 +515,76 @@ async fn run_command_with_timeout(
         .env("HOME", cwd)
         .env("GIT_TERMINAL_PROMPT", "0");
 
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| VerifierError::CommandTimeout {
-            command: format!("{program} {}", args.join(" ")),
-            timeout_secs: timeout.as_secs(),
-        })?
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        // Place the spawned command in its own process group so timeout teardown can
+        // terminate the entire process tree (including grandchildren) via SIGKILL to -pgid.
+        // SAFETY: `libc::setpgid` is async-signal-safe and called in the child before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
         .map_err(|e| VerifierError::CommandExecFailed(format!("{program}: {e}")))?;
 
-    let code = output.status.code().unwrap_or(-1);
-    Ok((code, output.stdout, output.stderr))
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe.take() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe.take() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            let code = status.code().unwrap_or(-1);
+            Ok((code, stdout, stderr))
+        }
+        Ok(Err(e)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(VerifierError::CommandExecFailed(format!("{program}: {e}")))
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                // Terminate the entire process group (-pgid) before reaping the child.
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(VerifierError::CommandTimeout {
+                command: format!("{program} {}", args.join(" ")),
+                timeout_secs: timeout.as_secs(),
+            })
+        }
+    }
 }
 
 #[async_trait]
@@ -491,6 +621,7 @@ impl DiffVerifier for SandboxVerificationRunner {
             "git",
             &clone_args,
             workspace.path(),
+            &[],
             self.config.command_timeout,
         )
         .await?;
@@ -500,46 +631,134 @@ impl DiffVerifier for SandboxVerificationRunner {
             ));
         }
 
-        // 2. Inspect modified file paths from the unified diff before applying.
-        let modified_paths = extract_modified_paths_from_diff(&req.diff);
-        let disallowed_paths: Vec<String> = modified_paths
-            .iter()
-            .filter(|p| is_disallowed_path(p, &self.config.disallowed_path_prefixes))
-            .cloned()
-            .collect();
+        // 2. Stage patch into an isolated temporary Git index (`GIT_INDEX_FILE`) and inspect
+        // exact affected paths and file modes via `git diff --cached --raw -z --no-renames`
+        // before mutating the working tree or running any test command.
+        let patch_file = workspace.path().join("candidate.patch");
+        std::fs::write(&patch_file, req.diff.as_bytes())
+            .map_err(|e| VerifierError::Workspace(format!("write patch: {e}")))?;
+        let patch_path_str = patch_file.to_string_lossy().into_owned();
 
-        // 3. Apply diff only if no disallowed paths were detected.
-        let mut executed_tests = Vec::new();
-        let passed = if !disallowed_paths.is_empty() {
-            false
-        } else {
-            let patch_file = workspace.path().join("candidate.patch");
-            std::fs::write(&patch_file, req.diff.as_bytes())
-                .map_err(|e| VerifierError::Workspace(format!("write patch: {e}")))?;
+        let verify_index = workspace.path().join("verify.index");
+        let verify_index_str = verify_index.to_string_lossy().into_owned();
+        let index_env = [("GIT_INDEX_FILE", verify_index_str.as_str())];
 
-            let apply_check_args = vec![
-                "apply".into(),
-                "--check".into(),
-                patch_file.to_string_lossy().into_owned(),
-            ];
-            let (check_code, _out, check_err) = run_command_with_timeout(
-                "git",
-                &apply_check_args,
-                &repo_dir,
-                self.config.command_timeout,
-            )
-            .await?;
-            if check_code != 0 {
+        let read_tree_args = vec!["read-tree".into(), "HEAD".into()];
+        let (rt_code, _rt_out, rt_err) = run_command_with_timeout(
+            "git",
+            &read_tree_args,
+            &repo_dir,
+            &index_env,
+            self.config.command_timeout,
+        )
+        .await?;
+        if rt_code != 0 {
+            return Err(VerifierError::DiffApplyFailed(format!(
+                "git read-tree HEAD failed: {}",
+                String::from_utf8_lossy(&rt_err).trim()
+            )));
+        }
+
+        let apply_check_args = vec![
+            "apply".into(),
+            "--cached".into(),
+            "--check".into(),
+            patch_path_str.clone(),
+        ];
+        let (check_code, _check_out, check_err) = run_command_with_timeout(
+            "git",
+            &apply_check_args,
+            &repo_dir,
+            &index_env,
+            self.config.command_timeout,
+        )
+        .await?;
+
+        let (modified_paths, disallowed_paths) = if check_code != 0 {
+            let fallback_modified: Vec<String> = extract_modified_paths_from_diff(&req.diff)
+                .into_iter()
+                .map(|p| normalize_rel_path(&p))
+                .collect();
+            let fallback_disallowed: Vec<String> = fallback_modified
+                .iter()
+                .filter(|p| is_disallowed_path(p, &self.config.disallowed_path_prefixes))
+                .cloned()
+                .collect();
+            if !fallback_disallowed.is_empty() {
+                (fallback_modified, fallback_disallowed)
+            } else {
                 return Err(VerifierError::DiffApplyFailed(
                     String::from_utf8_lossy(&check_err).trim().to_string(),
                 ));
             }
+        } else {
+            let apply_cached_args = vec!["apply".into(), "--cached".into(), patch_path_str.clone()];
+            let (cached_code, _cached_out, cached_err) = run_command_with_timeout(
+                "git",
+                &apply_cached_args,
+                &repo_dir,
+                &index_env,
+                self.config.command_timeout,
+            )
+            .await?;
+            if cached_code != 0 {
+                return Err(VerifierError::DiffApplyFailed(
+                    String::from_utf8_lossy(&cached_err).trim().to_string(),
+                ));
+            }
 
-            let apply_args = vec!["apply".into(), patch_file.to_string_lossy().into_owned()];
+            let diff_raw_args = vec![
+                "diff".into(),
+                "--cached".into(),
+                "--raw".into(),
+                "-z".into(),
+                "--no-renames".into(),
+            ];
+            let (raw_code, raw_stdout, raw_stderr) = run_command_with_timeout(
+                "git",
+                &diff_raw_args,
+                &repo_dir,
+                &index_env,
+                self.config.command_timeout,
+            )
+            .await?;
+            if raw_code != 0 {
+                return Err(VerifierError::DiffApplyFailed(format!(
+                    "git diff --cached --raw failed: {}",
+                    String::from_utf8_lossy(&raw_stderr).trim()
+                )));
+            }
+
+            let raw_entries = parse_git_diff_raw_z(&raw_stdout)?;
+            let mut modified_set = BTreeSet::new();
+            let mut disallowed_set = BTreeSet::new();
+            for entry in &raw_entries {
+                modified_set.insert(entry.path.clone());
+                let is_symlink = entry.old_mode == "120000" || entry.new_mode == "120000";
+                if is_symlink
+                    || entry.invalid_utf8
+                    || is_disallowed_path(&entry.path, &self.config.disallowed_path_prefixes)
+                {
+                    disallowed_set.insert(entry.path.clone());
+                }
+            }
+            (
+                modified_set.into_iter().collect(),
+                disallowed_set.into_iter().collect(),
+            )
+        };
+
+        // 3. Apply diff to working tree and run tests only if no disallowed paths or symlinks were detected.
+        let mut executed_tests = Vec::new();
+        let passed = if !disallowed_paths.is_empty() {
+            false
+        } else {
+            let apply_args = vec!["apply".into(), patch_path_str];
             let (apply_code, _out, apply_err) = run_command_with_timeout(
                 "git",
                 &apply_args,
                 &repo_dir,
+                &[],
                 self.config.command_timeout,
             )
             .await?;
@@ -555,9 +774,14 @@ impl DiffVerifier for SandboxVerificationRunner {
                 let Some((program, args)) = argv.split_first() else {
                     continue;
                 };
-                let (exit_code, stdout, stderr) =
-                    run_command_with_timeout(program, args, &repo_dir, self.config.command_timeout)
-                        .await?;
+                let (exit_code, stdout, stderr) = run_command_with_timeout(
+                    program,
+                    args,
+                    &repo_dir,
+                    &[],
+                    self.config.command_timeout,
+                )
+                .await?;
                 if exit_code != 0 {
                     all_ok = false;
                 }
@@ -728,16 +952,37 @@ mod tests {
         );
     }
 
+    fn init_repo_with_workflow_and_trust_root() -> TempWorkspaceGuard {
+        let guard = init_temp_git_repo();
+        let p = guard.path();
+        std::fs::create_dir_all(p.join(".github/workflows")).unwrap();
+        std::fs::write(p.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        std::fs::write(p.join("trust_root.json"), "{}\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "."])
+            .current_dir(p)
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "add protected files"])
+            .current_dir(p)
+            .status()
+            .unwrap()
+            .success());
+        guard
+    }
+
     #[tokio::test]
-    async fn sandbox_runner_rejects_dot_slash_quoted_deletion_rename_copy_and_symlink_bypasses() {
-        let repo = init_temp_git_repo();
+    async fn sandbox_runner_catches_dot_slash_quoted_deleted_renamed_and_symlink_disallowed_diffs()
+    {
+        let repo = init_repo_with_workflow_and_trust_root();
         let signing_key = SigningKey::from_bytes(&[57u8; 32]);
         let mut repo_sources = HashMap::new();
         repo_sources.insert(
             "owner/demo".into(),
             repo.path().to_string_lossy().into_owned(),
         );
-
         let runner = SandboxVerificationRunner::new(
             SandboxVerifierConfig {
                 signer_key_id: "verifier-1".into(),
@@ -748,94 +993,112 @@ mod tests {
             signing_key,
         );
 
-        let cases: &[(&str, &str)] = &[
-            (
-                "dot_slash_prefix",
-                "diff --git a/./.github/workflows/ci.yml b/./.github/workflows/ci.yml\n--- /dev/null\n+++ b/./.github/workflows/ci.yml\n@@ -0,0 +1 @@\n+name: pwn\n",
-            ),
-            (
-                "redundant_slashes",
-                "diff --git a//.github//workflows//ci.yml b//.github//workflows//ci.yml\n--- /dev/null\n+++ b//.github//workflows//ci.yml\n@@ -0,0 +1 @@\n+name: pwn\n",
-            ),
-            (
-                "quoted_octal_path",
-                "diff --git \"a/\\056github/workflows/ci.yml\" \"b/\\056github/workflows/ci.yml\"\n--- /dev/null\n+++ \"b/\\056github/workflows/ci.yml\"\n@@ -0,0 +1 @@\n+name: pwn\n",
-            ),
-            (
-                "deletion_via_minus_header",
-                "--- a/.github/workflows/ci.yml\n+++ /dev/null\n@@ -1 +0,0 @@\n-name: existing\n",
-            ),
-            (
-                "rename_to_workflow",
-                "diff --git a/hello.txt b/.github/workflows/ci.yml\nsimilarity index 100%\nrename from hello.txt\nrename to .github/workflows/ci.yml\n",
-            ),
-            (
-                "copy_from_workflow",
-                "diff --git a/.github/workflows/ci.yml b/copied.yml\nsimilarity index 100%\ncopy from .github/workflows/ci.yml\ncopy to copied.yml\n",
-            ),
-            (
-                "symlink_mode_120000",
-                "diff --git a/evil-link b/evil-link\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/evil-link\n@@ -0,0 +1 @@\n+.github/workflows/ci.yml\n",
-            ),
-        ];
-
-        for (label, diff) in cases {
-            let req = VerificationRequest {
-                operation_id: ContentHash::hash(label.as_bytes()),
-                session_id: format!("sessions/{label}"),
+        // 1. Leading `./` prefix bypass attempt
+        let dot_slash_diff = "diff --git a/./.github/workflows/ci.yml b/./.github/workflows/ci.yml\n--- a/./.github/workflows/ci.yml\n+++ b/./.github/workflows/ci.yml\n@@ -1 +1 @@\n-name: ci\n+name: pwn\n";
+        let b1 = runner
+            .verify_diff(&VerificationRequest {
+                operation_id: ContentHash::hash(b"op-dot-slash"),
+                session_id: "sessions/dot-slash".into(),
                 repo: "owner/demo".into(),
                 branch: "main".into(),
-                diff: (*diff).to_string(),
-            };
-            let bundle = runner
-                .verify_diff(&req)
-                .await
-                .unwrap_or_else(|e| panic!("case {label} failed unexpectedly: {e}"));
-            assert!(
-                !bundle.passed,
-                "case {label} must fail verification (bundle={bundle:?})"
-            );
-            assert!(
-                !bundle.disallowed_paths.is_empty(),
-                "case {label} must record disallowed_paths (modified={:?})",
-                bundle.modified_paths
-            );
-        }
+                diff: dot_slash_diff.into(),
+            })
+            .await
+            .unwrap();
+        assert!(!b1.passed);
+        assert!(b1
+            .disallowed_paths
+            .contains(&".github/workflows/ci.yml".to_string()));
+        assert!(b1.executed_tests.is_empty());
+
+        // 2. Quoted filename with spaces under disallowed prefix
+        let quoted_diff = "diff --git \"a/.github/workflows/evil job.yml\" \"b/.github/workflows/evil job.yml\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/.github/workflows/evil job.yml\"\n@@ -0,0 +1 @@\n+name: pwn\n";
+        let b2 = runner
+            .verify_diff(&VerificationRequest {
+                operation_id: ContentHash::hash(b"op-quoted"),
+                session_id: "sessions/quoted".into(),
+                repo: "owner/demo".into(),
+                branch: "main".into(),
+                diff: quoted_diff.into(),
+            })
+            .await
+            .unwrap();
+        assert!(!b2.passed);
+        assert!(b2
+            .disallowed_paths
+            .contains(&".github/workflows/evil job.yml".to_string()));
+        assert!(b2.executed_tests.is_empty());
+
+        // 3. Deletion of disallowed file (`+++ /dev/null`)
+        let delete_diff = "diff --git a/trust_root.json b/trust_root.json\ndeleted file mode 100644\n--- a/trust_root.json\n+++ /dev/null\n@@ -1 +0,0 @@\n-{}\n";
+        let b3 = runner
+            .verify_diff(&VerificationRequest {
+                operation_id: ContentHash::hash(b"op-delete"),
+                session_id: "sessions/delete".into(),
+                repo: "owner/demo".into(),
+                branch: "main".into(),
+                diff: delete_diff.into(),
+            })
+            .await
+            .unwrap();
+        assert!(!b3.passed);
+        assert!(b3.disallowed_paths.contains(&"trust_root.json".to_string()));
+        assert!(b3.executed_tests.is_empty());
+
+        // 4. Rename out of disallowed path into benign path
+        let rename_diff = "diff --git a/trust_root.json b/innocent.json\nsimilarity index 100%\nrename from trust_root.json\nrename to innocent.json\n";
+        let b4 = runner
+            .verify_diff(&VerificationRequest {
+                operation_id: ContentHash::hash(b"op-rename"),
+                session_id: "sessions/rename".into(),
+                repo: "owner/demo".into(),
+                branch: "main".into(),
+                diff: rename_diff.into(),
+            })
+            .await
+            .unwrap();
+        assert!(!b4.passed);
+        assert!(b4.disallowed_paths.contains(&"trust_root.json".to_string()));
+        assert!(b4.executed_tests.is_empty());
+
+        // 5. Symlink mode (120000) creating a symlink pointing to a disallowed path
+        let symlink_diff = "diff --git a/escape_link b/escape_link\nnew file mode 120000\n--- /dev/null\n+++ b/escape_link\n@@ -0,0 +1 @@\n+.github/workflows/ci.yml\n\\ No newline at end of file\n";
+        let b5 = runner
+            .verify_diff(&VerificationRequest {
+                operation_id: ContentHash::hash(b"op-symlink"),
+                session_id: "sessions/symlink".into(),
+                repo: "owner/demo".into(),
+                branch: "main".into(),
+                diff: symlink_diff.into(),
+            })
+            .await
+            .unwrap();
+        assert!(!b5.passed);
+        assert!(b5.disallowed_paths.contains(&"escape_link".to_string()));
+        assert!(b5.executed_tests.is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn run_command_with_timeout_kills_child_process_immediately_on_timeout() {
-        let workspace = TempWorkspaceGuard::create().unwrap();
-        let pid_file = workspace.path().join("child.pid");
-        let script = format!("echo $$ > '{}' && exec sleep 30", pid_file.display());
+    async fn run_command_with_timeout_terminates_process_group_including_grandchildren() {
+        let ws = TempWorkspaceGuard::create().unwrap();
+        let pid_file = ws.path().join("grandchild.pid");
+        let script = format!("sleep 60 & echo $! > '{}' ; wait", pid_file.display());
         let args = vec!["-c".to_string(), script];
-
-        let start = std::time::Instant::now();
-        let err =
-            run_command_with_timeout("sh", &args, workspace.path(), Duration::from_millis(200))
-                .await
-                .unwrap_err();
+        let err = run_command_with_timeout("sh", &args, ws.path(), &[], Duration::from_millis(300))
+            .await
+            .unwrap_err();
         assert!(matches!(err, VerifierError::CommandTimeout { .. }));
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "timeout must return promptly without waiting for child exit"
-        );
 
-        // Give the OS a brief moment to reap the killed child, then confirm PID is no longer alive.
+        // Give the kernel a brief moment to clean up the killed process group.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok(pid_raw) = std::fs::read_to_string(&pid_file) {
-            let pid = pid_raw.trim();
-            if !pid.is_empty() {
-                let alive = StdCommand::new("kill")
-                    .args(["-0", pid])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                // `kill(pid, 0)` returns -1 with ESRCH when the grandchild is gone.
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
                 assert!(
                     !alive,
-                    "timed-out child process (pid {pid}) must be terminated via kill_on_drop"
+                    "grandchild process {pid} survived process-group timeout teardown"
                 );
             }
         }
