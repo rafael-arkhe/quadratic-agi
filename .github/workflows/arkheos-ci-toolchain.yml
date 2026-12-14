@@ -8,15 +8,11 @@ on:
     paths:
       - "Containerfile.ci-toolchain"
       - ".github/workflows/arkheos-ci-toolchain.yml"
-  pull_request:
-    paths:
-      - "Containerfile.ci-toolchain"
-      - ".github/workflows/arkheos-ci-toolchain.yml"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -35,6 +31,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Derive deterministic build metadata from git
         id: epoch
@@ -71,14 +69,12 @@ jobs:
           '
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Push toolchain image and capture immutable digest
-        if: github.event_name != 'pull_request'
         id: push
         run: |
           podman push \
