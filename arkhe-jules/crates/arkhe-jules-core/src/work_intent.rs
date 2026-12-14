@@ -32,6 +32,10 @@ pub enum IntentSchemaError {
     UnsupportedSchemaVersion { expected: u32, found: u32 },
     #[error("schema violation: required field '{field}' must be non-empty")]
     EmptyField { field: &'static str },
+    #[error("schema violation: envelope_hash cannot be zero when present")]
+    ZeroEnvelopeHash,
+    #[error("schema violation: nested framed prompt envelope failed strict validation: {message}")]
+    InvalidFramedPromptEnvelope { message: String },
 }
 
 /// Strict versioned parameter schema for `WorkIntentType::RunJulesSession`.
@@ -134,6 +138,9 @@ impl ValidatedIntentParameters {
                 require_non_empty(&params.repo, "repo")?;
                 require_non_empty(&params.branch, "branch")?;
                 require_non_empty(&params.prompt, "prompt")?;
+                if params.envelope_hash == Some(ContentHash::ZERO) {
+                    return Err(IntentSchemaError::ZeroEnvelopeHash);
+                }
                 Ok(Self::RunJulesSession(params))
             }
             WorkIntentType::TriageReport => {
@@ -183,7 +190,31 @@ impl ValidatedIntentParameters {
         let mut texts = Vec::new();
         match self {
             Self::RunJulesSession(p) => {
-                if let Some(user_task) = extract_user_task(&p.prompt) {
+                if p.prompt.trim_start().starts_with('{') {
+                    let envelope: JsonFramedPromptEnvelope = serde_json::from_str(&p.prompt)
+                        .map_err(|e| IntentSchemaError::InvalidFramedPromptEnvelope {
+                            message: e.to_string(),
+                        })?;
+                    if envelope.schema != FRAMED_PROMPT_SCHEMA_V1 {
+                        return Err(IntentSchemaError::InvalidFramedPromptEnvelope {
+                            message: format!(
+                                "unsupported framed prompt schema '{}'",
+                                envelope.schema
+                            ),
+                        });
+                    }
+                    if envelope.system_constraints != FRAMED_PROMPT_SYSTEM_CONSTRAINTS {
+                        return Err(IntentSchemaError::InvalidFramedPromptEnvelope {
+                            message: "framed prompt system_constraints mismatch".into(),
+                        });
+                    }
+                    require_non_empty(&envelope.repo, "repo")?;
+                    require_non_empty(&envelope.branch, "branch")?;
+                    require_non_empty(&envelope.user_task, "user_task")?;
+                    texts.push(envelope.repo);
+                    texts.push(envelope.branch);
+                    texts.push(envelope.user_task);
+                } else if let Some(user_task) = extract_user_task(&p.prompt) {
                     require_non_empty(&user_task, "user_task")?;
                     texts.push(user_task);
                 } else {

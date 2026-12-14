@@ -48,11 +48,7 @@ def resolve_locale(
 ) -> str:
     env_arkhe = os.environ.get("ARKHE_LANG") if arkhe_lang is None else arkhe_lang
     env_lang = os.environ.get("LANG") if lang is None else lang
-    return (
-        normalize_locale_tag(env_arkhe)
-        or normalize_locale_tag(env_lang)
-        or DEFAULT_LOCALE
-    )
+    return normalize_locale_tag(env_arkhe) or normalize_locale_tag(env_lang) or DEFAULT_LOCALE
 
 
 def t(key: str, locale: str | None = None) -> str:

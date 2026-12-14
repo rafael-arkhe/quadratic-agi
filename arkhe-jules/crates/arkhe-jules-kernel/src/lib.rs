@@ -3,6 +3,7 @@ pub mod evidence;
 pub mod policy;
 pub mod trust_root;
 
+pub use arkhe_jules_journal::LeaseToken;
 pub use containment::{
     normalize_intent_text, targets_safety_plane_override, ContainmentGate,
     ContainmentGateInitError, ContainmentRejection, DispatchPermit, GateDecision,

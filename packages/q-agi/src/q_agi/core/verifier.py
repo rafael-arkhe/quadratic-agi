@@ -7,8 +7,8 @@ Adaptado do quadratic-agi:
   - A ausência de falsificador é registada, não escondida.
 """
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Set
 
 from .epistemic import Assumption, VerificationStatus
 
@@ -16,6 +16,7 @@ from .epistemic import Assumption, VerificationStatus
 @dataclass
 class Falsifier:
     """Um teste que pode refutar uma suposição."""
+
     name: str
     assumption: str
     fn: Callable[[], bool]  # retorna True se a suposição SOBREVIVE
@@ -27,7 +28,7 @@ class VerifierResult:
     assumption: str
     survived: bool
     falsifier: str
-    error: Optional[str] = None
+    error: str | None = None
 
 
 class AssumptionVerifier:
@@ -45,10 +46,10 @@ class AssumptionVerifier:
     """
 
     def __init__(self):
-        self.falsifiers: Dict[str, List[Falsifier]] = {}
-        self.declared_falsifiers: Dict[str, List[str]] = {}
-        self.results: List[VerifierResult] = []
-        self._latest: Dict[str, Dict[str, VerifierResult]] = {}
+        self.falsifiers: dict[str, list[Falsifier]] = {}
+        self.declared_falsifiers: dict[str, list[str]] = {}
+        self.results: list[VerifierResult] = []
+        self._latest: dict[str, dict[str, VerifierResult]] = {}
 
     def declare_assumption(
         self,
@@ -84,20 +85,19 @@ class AssumptionVerifier:
     def run(
         self,
         assumption: str,
-        falsifier_name: Optional[str] = None,
-    ) -> List[VerifierResult]:
+        falsifier_name: str | None = None,
+    ) -> list[VerifierResult]:
         registered = self.falsifiers.get(assumption, [])
         if falsifier_name is not None:
             targets = [f for f in registered if f.name == falsifier_name]
             if not targets:
                 raise KeyError(
-                    f"Falsificador '{falsifier_name}' não registado para "
-                    f"a suposição '{assumption}'"
+                    f"Falsificador '{falsifier_name}' não registado para a suposição '{assumption}'"
                 )
         else:
             targets = registered
 
-        results: List[VerifierResult] = []
+        results: list[VerifierResult] = []
         for f in targets:
             try:
                 survived = bool(f.fn())
@@ -118,21 +118,19 @@ class AssumptionVerifier:
         self.results.extend(results)
         return results
 
-    def run_all(self) -> Dict[str, List[VerifierResult]]:
+    def run_all(self) -> dict[str, list[VerifierResult]]:
         """Executa todos os falsificadores registados para todas as suposições."""
-        all_assumptions = sorted(
-            set(self.falsifiers.keys()) | set(self.declared_falsifiers.keys())
-        )
+        all_assumptions = sorted(set(self.falsifiers.keys()) | set(self.declared_falsifiers.keys()))
         return {a: self.run(a) for a in all_assumptions}
 
-    def _expected_falsifier_names(self, assumption: str) -> Set[str]:
+    def _expected_falsifier_names(self, assumption: str) -> set[str]:
         declared = set(self.declared_falsifiers.get(assumption, []))
         registered = {f.name for f in self.falsifiers.get(assumption, [])}
         return declared | registered
 
-    def _latest_results_for(self, assumption: str) -> Dict[str, VerifierResult]:
+    def _latest_results_for(self, assumption: str) -> dict[str, VerifierResult]:
         registered_names = {f.name for f in self.falsifiers.get(assumption, [])}
-        latest: Dict[str, VerifierResult] = {}
+        latest: dict[str, VerifierResult] = {}
         for r in self.results:
             if r.assumption == assumption and r.falsifier in registered_names:
                 latest[r.falsifier] = r
@@ -154,9 +152,7 @@ class AssumptionVerifier:
         return VerificationStatus.VERIFIED
 
     def report(self) -> dict:
-        assumptions = sorted(
-            set(self.falsifiers.keys()) | set(self.declared_falsifiers.keys())
-        )
+        assumptions = sorted(set(self.falsifiers.keys()) | set(self.declared_falsifiers.keys()))
         report_data = {}
         for a in assumptions:
             expected = self._expected_falsifier_names(a)
