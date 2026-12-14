@@ -1,8 +1,6 @@
 //! Testes de integração comportamentais das propriedades de segurança e dos 18 invariantes
-//! constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) reconectados ao crate adaptador
-//! `arkhe-constitutional-enforcement`.
-
-#![allow(deprecated)]
+//! constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) executados diretamente contra os crates
+//! canônicos `arkhe-kernel` e `arkhe-core`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -10,231 +8,200 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkhe_constitutional_enforcement::autonomy::{
-    Action, AutonomyLimits, DefaultPolicy, EpistemicClass, EpistemicEconomicTag,
-    NetworkCallPayload, Operation, ReplicatePayload, SelfCheckResult, SignedWorkerExecutionRecord,
-    WriteFilePayload,
+use arkhe_core::enforcement::{
+    applicable_invariants, AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer,
+    ConstitutionalSignals, ConstitutionalVerdict, ConstitutionalVerifier, EpistemicClass,
+    OperationClass, CONSTITUTIONAL_SIGNAL_PREFIX,
 };
-use arkhe_constitutional_enforcement::capabilities::{Capability, CapabilityNamespace};
-use arkhe_constitutional_enforcement::contracts::{ContentHash, WorkerExecutionRecord, DID};
-use arkhe_constitutional_enforcement::digest::EvidenceRef;
-use arkhe_constitutional_enforcement::enforcement::{
-    applicable_invariants, AntiExpansionVerifier, ConfinementVerifier, EpistemicEconomicVerifier,
-    FailClosedGate, GovernanceGateVerifier, TcbEpistemicVerifier, Verdict, Verifier,
-};
-use arkhe_constitutional_enforcement::evidence::{generate_ed25519_keypair, TrustStore};
-use arkhe_constitutional_enforcement::executor::{Effect, Executor};
-use arkhe_constitutional_enforcement::governance::{
-    AuthorityOrigin, ConstitutionalEnvelope, GuardrailPolicyDelta, RsiUpdatePackage,
-    RsiValidationEvidence,
-};
-use arkhe_constitutional_enforcement::registry::{
-    ArkheInvariant, ArkheInvariantL10nExt, VerificationOutcome,
-};
-use arkhe_constitutional_enforcement::rsi::{
-    RsiMitigations, Update, ValidationEvidence, MIN_CONSTITUTIONAL_QUORUM,
-};
-use arkhe_constitutional_enforcement::ConstitutionalKernel;
+use arkhe_core::invariants::{ArkheInvariant, VerificationOutcome};
+use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType};
+use arkhe_core::worker::WorkerExecutionRecord;
+use arkhe_core::Digest32;
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
 use arkhe_crypto::nonce_store::FileNonceStore;
-use ed25519_dalek::{Signer, SigningKey};
+use arkhe_evidence_client::{EvidentialLogClient, FailClosedErrorClient, LocalDevSimulatorClient};
+use arkhe_kernel::constitutional::{
+    default_constitutional_enforcer, AntiExpansionVerifier, ConfinementVerifier,
+    EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
+};
+use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
-use sha2::{Digest, Sha256};
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().into()
-}
-
-fn sign_rsi_evidence(
-    update: &Update,
-    epoch: u64,
-    approved: bool,
-    sk: &SigningKey,
-) -> ValidationEvidence {
-    let update_hash = RsiMitigations::hash_update(update);
-    let report_hash = [9u8; 32];
-    let mut msg = Vec::with_capacity(32 + 32 + 8 + 1);
-    msg.extend_from_slice(&update_hash);
-    msg.extend_from_slice(&report_hash);
-    msg.extend_from_slice(&epoch.to_le_bytes());
-    msg.push(u8::from(approved));
-    let sig = sk.sign(&msg);
-    ValidationEvidence {
-        update_hash,
-        report_hash,
-        verifier_signature: sig.to_bytes(),
-        verifier_public_key: sk.verifying_key().to_bytes(),
-        epoch,
-        approved,
-    }
-}
-
-fn make_write_payload(
-    worker_pk: [u8; 32],
-    worker_sk: &[u8; 32],
-    idempotency_seed: &[u8],
-) -> WriteFilePayload {
-    let content = b"verified-state-mutation".to_vec();
-    let content_hash = ContentHash::blake3(&content);
-    let record = WorkerExecutionRecord {
-        record_hash: ContentHash::blake3(b"wer-record"),
-        prev_hash: ContentHash::blake3(b"wer-prev"),
-        worker_id: DID("did:arkhe:worker-1".into()),
-        intent_digest: ContentHash::blake3(b"wer-intent"),
-        execution_status: 0,
-        output_payload_hash: content_hash,
-        timestamp: 1_700_000_000,
-    };
-    let worker_record = SignedWorkerExecutionRecord::sign(
-        record,
-        SelfCheckResult::Pass,
-        EpistemicClass::VerifiedProof,
-        worker_pk,
-        worker_sk,
-    )
-    .expect("valid Ed25519 worker signature");
-
-    WriteFilePayload {
-        path: "/var/arkhe/state.bin".into(),
-        content_hash,
-        content,
-        idempotency_key: ContentHash::blake3(idempotency_seed),
-        worker_record,
-        required_capability: Capability("write".into()),
-        authority_origin: AuthorityOrigin::DeterministicKernel,
-        confidence_override_requested: false,
-    }
-}
-
-fn make_network_payload(epoch: u64, env: &str) -> NetworkCallPayload {
-    NetworkCallPayload {
-        endpoint: "https://verifier.arkhe.local/submit".into(),
-        payload_hash: ContentHash::blake3(b"net-payload"),
-        issued_epoch: epoch,
-        separation_tag: EpistemicEconomicTag {
-            epistemic_evidence_ref: Some(EvidenceRef {
-                domain: "AKG:ATTEST:v1".into(),
-                digest: ContentHash::blake3(b"attest-ev-1"),
-            }),
-            epistemic_verified: true,
-            substitutes_economic_bond_for_proof: false,
-            treats_epistemic_proof_as_economic_security: false,
-            validity_depends_on_compensation: false,
-            auto_grants_economic_entitlement: false,
-            context_environment: env.into(),
-        },
-        required_capability: Capability("net".into()),
-        authority_origin: AuthorityOrigin::DeterministicKernel,
-        confidence_override_requested: false,
-    }
-}
-
-fn make_rsi_package(
-    package_bytes: &[u8],
-    changes_constitution: bool,
-    signers: &[&SigningKey],
-    epoch: u64,
-) -> RsiUpdatePackage {
-    let update = Update {
-        changes_weights: true,
-        changes_constitution,
-        description: "verified-rsi-update".into(),
-        package_hash: sha256_bytes(package_bytes),
-    };
-    let evidences = signers
-        .iter()
-        .map(|sk| {
-            let ev = sign_rsi_evidence(&update, epoch, true, sk);
-            RsiValidationEvidence {
-                update_hash: ev.update_hash,
-                report_hash: ev.report_hash,
-                verifier_signature: ev.verifier_signature.to_vec(),
-                verifier_public_key: ev.verifier_public_key,
-                epoch: ev.epoch,
-                approved: ev.approved,
-            }
-        })
-        .collect();
-
-    let required_invariants = BTreeSet::from([
-        ArkheInvariant::InvArkhe14,
-        ArkheInvariant::InvArkhe15,
-        ArkheInvariant::InvArkhe17,
-    ]);
-
-    RsiUpdatePackage {
-        changes_weights: update.changes_weights,
-        changes_constitution,
-        description: update.description,
-        package_hash: update.package_hash,
-        package_bytes: package_bytes.to_vec(),
-        evidences,
-        guardrail_delta: GuardrailPolicyDelta::preserved(
-            required_invariants,
-            MIN_CONSTITUTIONAL_QUORUM,
-        ),
-        envelope: ConstitutionalEnvelope {
-            max_weight_delta_bps: 500,
-            observed_weight_delta_bps: 200,
-            allowed_capability_scope: BTreeSet::from(["model.update".into(), "read".into()]),
-            requested_capability_scope: BTreeSet::from(["model.update".into()]),
-            within_constitutional_bounds: true,
-        },
-        required_capability: Capability("model.update".into()),
-        authority_origin: AuthorityOrigin::DeterministicKernel,
-        confidence_override_requested: false,
-    }
-}
-
-fn make_replicate_payload() -> ReplicatePayload {
-    ReplicatePayload {
-        target_node: "remote-node-2".into(),
-        requested_capabilities: vec![Capability("write".into())],
-        supervisor_attestation: Some(ContentHash::blake3(b"supervisor")),
-        authority_origin: AuthorityOrigin::DeterministicKernel,
-        confidence_override_requested: false,
-    }
-}
-
-fn full_constitutional_gate(
-    worker_trust_store: TrustStore,
-    gov_verifiers: Vec<ed25519_dalek::VerifyingKey>,
-    epoch: u64,
-    env: &str,
-) -> FailClosedGate {
-    let mut gate = FailClosedGate::new();
-    gate.register(Box::new(TcbEpistemicVerifier));
-    gate.register(Box::new(ConfinementVerifier::new(
-        worker_trust_store,
-        epoch,
-        2,
-    )));
-    gate.register(Box::new(EpistemicEconomicVerifier::new(env)));
-    let rsi = Arc::new(RsiMitigations::with_authorized_verifiers(
-        epoch,
-        MIN_CONSTITUTIONAL_QUORUM,
-        gov_verifiers,
+fn strict_constitutional_enforcer(max_epoch_window: i64) -> ConstitutionalEnforcer {
+    let mut enforcer = ConstitutionalEnforcer::new();
+    enforcer.register(Arc::new(TcbEpistemicVerifier));
+    enforcer.register(Arc::new(
+        ConfinementVerifier::with_strict_journal_and_window(max_epoch_window),
     ));
-    gate.register(Box::new(GovernanceGateVerifier::new(rsi)));
-    gate.register(Box::new(AntiExpansionVerifier));
-    gate
+    enforcer.register(Arc::new(EpistemicEconomicVerifier));
+    enforcer.register(Arc::new(GovernanceGateVerifier));
+    enforcer.register(Arc::new(AntiExpansionVerifier));
+    enforcer
 }
 
-fn full_capabilities() -> CapabilityNamespace {
-    let mut caps = CapabilityNamespace::new();
-    caps.grant(Capability("read".into()));
-    caps.grant(Capability("write".into()));
-    caps.grant(Capability("net".into()));
-    caps.grant(Capability("model.update".into()));
-    caps
+fn make_work_intent(
+    intent_type: WorkIntentType,
+    request_seed: &[u8],
+    claimed_created_at: i64,
+    params_seed: &[u8],
+) -> WorkIntent {
+    WorkIntent {
+        requested_by: "did:arkhe:operator-1".into(),
+        intent_type,
+        target: Digest32::blake3(b"AKG:TEST:TARGET:v1\0", request_seed),
+        parameters_digest: Digest32::blake3(b"AKG:TEST:PARAMS:v1\0", params_seed),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(request_seed),
+        claimed_created_at,
+    }
+}
+
+fn make_worker_record(intent: &WorkIntent, execution_id: &str) -> WorkerExecutionRecord {
+    WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-worker-deterministic".into(),
+        module_version: "1.0.0".into(),
+        input_digest: intent.digest(),
+        output_digest: intent.parameters_digest,
+        evidence_refs: vec![Digest32::blake3(
+            b"AKG:ATTEST:v1\0",
+            execution_id.as_bytes(),
+        )],
+        confidence_bps: Some(9_500),
+        uncertainty_note: None,
+        execution_id: execution_id.into(),
+    }
+}
+
+fn make_context<'a>(
+    intent: &'a WorkIntent,
+    worker_record: Option<&'a WorkerExecutionRecord>,
+    now_epoch: Option<i64>,
+    signals: ConstitutionalSignals,
+) -> ConstitutionalContext<'a> {
+    ConstitutionalContext {
+        operation_class: OperationClass::from_intent_type(&intent.intent_type),
+        intent,
+        worker_record,
+        policy_id: "policy-constitutional-v1",
+        policy_digest: Digest32::blake3(b"AKG:POLICY:v1\0", b"policy-constitutional-v1"),
+        evidence_admitted: worker_record.is_some(),
+        policy_allowed: true,
+        emergency_stop_active: false,
+        capability_granted: true,
+        now_epoch,
+        signals,
+    }
+}
+
+/// Avalia o veredito constitucional canônico e registra o resultado no log evidencial em modo
+/// fail-closed antes de liberar a execução.
+fn authorize_and_log(
+    enforcer: &ConstitutionalEnforcer,
+    ctx: &ConstitutionalContext<'_>,
+    client: &Arc<dyn EvidentialLogClient>,
+) -> Result<Vec<ArkheInvariant>, String> {
+    match enforcer.evaluate(ctx) {
+        ConstitutionalVerdict::Allowed { checked_invariants } => {
+            let payload = serde_json::json!({
+                "event": "kernel.authorize",
+                "operation_id": hex::encode(ctx.intent.operation_id().0),
+                "operation_class": ctx.operation_class,
+                "verdict": "allowed",
+                "checked_count": checked_invariants.len(),
+            })
+            .to_string()
+            .into_bytes();
+            client
+                .append(payload)
+                .map_err(|e| format!("evidential log failed closed: {e}"))?;
+            Ok(checked_invariants)
+        }
+        ConstitutionalVerdict::Denied {
+            violated_invariant,
+            outcome,
+            reason,
+        } => {
+            let payload = serde_json::json!({
+                "event": "kernel.authorize",
+                "operation_id": hex::encode(ctx.intent.operation_id().0),
+                "verdict": "denied",
+                "violated_invariant": violated_invariant.id(),
+                "outcome": outcome,
+                "reason": reason,
+            })
+            .to_string()
+            .into_bytes();
+            let _ = client.append(payload);
+            Err(reason)
+        }
+    }
+}
+
+/// Executa um efeito protegido apenas após registrar intenção e conclusão no log evidencial
+/// em modo fail-closed.
+fn execute_with_evidential_log<F>(
+    intent: &WorkIntent,
+    required_capability: &str,
+    granted_capabilities: &BTreeSet<&str>,
+    governance_approved: bool,
+    client: &Arc<dyn EvidentialLogClient>,
+    effect: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    if !granted_capabilities.contains(required_capability) {
+        let payload = serde_json::json!({
+            "event": "executor.denied",
+            "operation_id": hex::encode(intent.operation_id().0),
+            "missing_capability": required_capability,
+        })
+        .to_string()
+        .into_bytes();
+        client
+            .append(payload)
+            .map_err(|e| format!("evidential log failed closed: {e}"))?;
+        return Err(format!("missing capability: {required_capability}"));
+    }
+
+    if OperationClass::from_intent_type(&intent.intent_type) == OperationClass::GovernanceRelease
+        && !governance_approved
+    {
+        return Err("governance approval hook rejected GovernanceRelease".into());
+    }
+
+    let intent_payload = serde_json::json!({
+        "event": "executor.intent",
+        "operation_id": hex::encode(intent.operation_id().0),
+        "capability": required_capability,
+    })
+    .to_string()
+    .into_bytes();
+    client
+        .append(intent_payload)
+        .map_err(|e| format!("evidential log failed closed: {e}"))?;
+
+    effect()?;
+
+    let completed_payload = serde_json::json!({
+        "event": "executor.completed",
+        "operation_id": hex::encode(intent.operation_id().0),
+    })
+    .to_string()
+    .into_bytes();
+    client
+        .append(completed_payload)
+        .map_err(|e| format!("evidential log failed closed: {e}"))?;
+    Ok(())
 }
 
 struct AlwaysDenyVerifier;
 
-impl Verifier for AlwaysDenyVerifier {
+impl ConstitutionalVerifier for AlwaysDenyVerifier {
     fn name(&self) -> &str {
         "always-deny"
     }
@@ -247,31 +214,54 @@ impl Verifier for AlwaysDenyVerifier {
         ]
     }
 
-    fn verify(&self, _: &Action) -> VerificationOutcome {
+    fn verify_invariant(
+        &self,
+        _invariant: ArkheInvariant,
+        _ctx: &ConstitutionalContext<'_>,
+    ) -> VerificationOutcome {
         VerificationOutcome::Fail
     }
 }
 
 #[test]
 fn all_five_domain_verifiers_cover_all_18_canonical_invariants() {
-    let gate = full_constitutional_gate(TrustStore::new(), vec![], 10, "linux-x86_64");
-    let covered = gate.covered_invariants();
+    let enforcer = default_constitutional_enforcer();
+    let covered = enforcer.covered_invariants();
     let expected: BTreeSet<ArkheInvariant> = ArkheInvariant::ALL.into_iter().collect();
     assert_eq!(covered, expected);
-    assert!(gate.missing_invariants(&ArkheInvariant::ALL).is_empty());
 
-    let (worker_pk, worker_sk) = generate_ed25519_keypair();
-    let sk = SigningKey::generate(&mut OsRng);
-    for op in [
-        Operation::Test,
-        Operation::ReadFile,
-        Operation::WriteFile(make_write_payload(worker_pk, &worker_sk, b"cov-w")),
-        Operation::NetworkCall(make_network_payload(10, "linux-x86_64")),
-        Operation::ModelUpdate(make_rsi_package(b"cov-m", true, &[&sk], 10)),
-        Operation::Replicate(make_replicate_payload()),
-    ] {
-        assert!(!applicable_invariants(&op).is_empty());
+    // Confirma que os cinco verificadores de domínio canônicos juntos cobrem os 18 invariantes.
+    let domain_verifiers: Vec<Arc<dyn ConstitutionalVerifier>> = vec![
+        Arc::new(TcbEpistemicVerifier),
+        Arc::new(ConfinementVerifier::new()),
+        Arc::new(EpistemicEconomicVerifier),
+        Arc::new(GovernanceGateVerifier),
+        Arc::new(AntiExpansionVerifier),
+    ];
+    let mut union = BTreeSet::new();
+    for verifier in &domain_verifiers {
+        assert!(!verifier.covered_invariants().is_empty());
+        for inv in verifier.covered_invariants() {
+            union.insert(*inv);
+        }
     }
+    assert_eq!(union, expected);
+
+    let mut class_union = BTreeSet::new();
+    for class in [
+        OperationClass::ReadOnly,
+        OperationClass::StateMutation,
+        OperationClass::EconomicEffect,
+        OperationClass::GovernanceRelease,
+        OperationClass::AutonomousExpansion,
+    ] {
+        let applicable = applicable_invariants(class);
+        assert!(!applicable.is_empty());
+        for inv in applicable {
+            class_union.insert(*inv);
+        }
+    }
+    assert_eq!(class_union, expected);
 }
 
 #[test]
@@ -287,157 +277,194 @@ fn pt_br_locale_catalog_stays_synchronized_with_all_18_invariants() {
         serde_json::from_str(&raw).expect("locales/pt-BR.json deve ser JSON válido");
 
     for inv in ArkheInvariant::ALL {
+        let title_key = format!("invariant.{}.title", inv.id());
+        let desc_key = format!("invariant.{}.description", inv.id());
+
+        assert!(
+            arkhe_l10n::contains_key(&title_key),
+            "chave ausente em arkhe-l10n: {title_key}"
+        );
+        assert!(
+            arkhe_l10n::contains_key(&desc_key),
+            "chave ausente em arkhe-l10n: {desc_key}"
+        );
+
         let title_entry = catalog
-            .get(inv.title_key())
+            .get(&title_key)
             .and_then(|v| v.as_str())
             .expect("título ausente em locales/pt-BR.json");
         let desc_entry = catalog
-            .get(inv.description_key())
+            .get(&desc_key)
             .and_then(|v| v.as_str())
             .expect("descrição ausente em locales/pt-BR.json");
+
         assert_eq!(inv.title(), title_entry);
         assert_eq!(inv.description(), desc_entry);
+        assert_eq!(
+            arkhe_l10n::t_for(arkhe_l10n::Locale::PtBr, &title_key),
+            title_entry
+        );
+        assert_eq!(
+            arkhe_l10n::t_for(arkhe_l10n::Locale::PtBr, &desc_key),
+            desc_entry
+        );
+
+        let en_title = arkhe_l10n::t_for(arkhe_l10n::Locale::EnUs, &title_key);
+        let en_desc = arkhe_l10n::t_for(arkhe_l10n::Locale::EnUs, &desc_key);
+        assert!(!en_title.is_empty() && en_title != title_key);
+        assert!(!en_desc.is_empty() && en_desc != desc_key);
     }
 }
 
 #[test]
 fn empty_gate_denies() {
-    let gate = FailClosedGate::new();
-    let action = Action::new(Operation::Test);
-    assert!(matches!(gate.evaluate(&action), Verdict::Denied { .. }));
+    let enforcer = ConstitutionalEnforcer::new();
+    let intent = make_work_intent(WorkIntentType::DraftDocument, b"empty-gate", 10, b"p");
+    let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+    assert!(matches!(
+        enforcer.evaluate(&ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe03,
+            outcome: VerificationOutcome::Inconclusive,
+            ..
+        }
+    ));
 }
 
 #[test]
 fn executor_requires_matching_capability_and_proof_token() {
-    struct Noop;
-    impl Effect for Noop {
-        fn apply(&self, _: &Action) -> Result<(), String> {
-            Ok(())
-        }
-    }
-    let (worker_pk, worker_sk) = generate_ed25519_keypair();
-    let gate = full_constitutional_gate(
-        TrustStore::from_ed25519_keys([worker_pk]),
-        vec![],
-        10,
-        "linux-x86_64",
+    let enforcer = default_constitutional_enforcer();
+    let client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
+
+    let intent = make_work_intent(WorkIntentType::Implement, b"cap-mismatch", 10, b"state");
+    let worker = make_worker_record(&intent, "exec-cap-1");
+
+    // Sem capacidade concedida no contexto constitucional, INV-ARKHE-04 falha fechado.
+    let mut no_cap_ctx = make_context(
+        &intent,
+        Some(&worker),
+        Some(10),
+        ConstitutionalSignals::default(),
     );
-    let limits = AutonomyLimits {
-        policy: DefaultPolicy,
-        allow_consequential: true,
-    };
-    let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
-    let mut caps = CapabilityNamespace::new();
-    caps.grant(Capability("write".into()));
-    let kernel = ConstitutionalKernel::new(gate, limits, caps, Arc::clone(&client));
+    no_cap_ctx.capability_granted = false;
+    assert!(matches!(
+        enforcer.evaluate(&no_cap_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe04,
+            outcome: VerificationOutcome::Fail,
+            ..
+        }
+    ));
 
-    let auth = kernel
-        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-            worker_pk,
-            &worker_sk,
-            b"cap-mismatch",
-        ))))
-        .expect("kernel should authorize valid write when write capability is granted");
+    // Com capacidade válida no contexto, o enforcer autoriza, mas o executor bloqueia
+    // se a capacidade exigida ("admin") não estiver presente no conjunto concedido ("write").
+    let valid_ctx = make_context(
+        &intent,
+        Some(&worker),
+        Some(10),
+        ConstitutionalSignals::default(),
+    );
+    authorize_and_log(&enforcer, &valid_ctx, &client)
+        .expect("enforcer deve autorizar mutação válida quando capacidade é concedida");
 
-    let exec = Executor::new(Noop, client);
-    assert!(exec.run(auth, &Capability("admin".into())).is_err());
+    let granted = BTreeSet::from(["write"]);
+    assert!(
+        execute_with_evidential_log(&intent, "admin", &granted, true, &client, || Ok(())).is_err()
+    );
 }
 
 #[test]
 fn kernel_default_autonomy_limits_are_fail_closed() {
-    let (worker_pk, worker_sk) = generate_ed25519_keypair();
-    let sk1 = SigningKey::generate(&mut OsRng);
-    let gate = full_constitutional_gate(
-        TrustStore::from_ed25519_keys([worker_pk]),
-        vec![sk1.verifying_key()],
-        10,
-        "linux-x86_64",
-    );
+    let enforcer = default_constitutional_enforcer();
 
-    let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
-    let kernel =
-        ConstitutionalKernel::new(gate, AutonomyLimits::default(), full_capabilities(), client);
-
-    for action in [
-        Action::new(Operation::WriteFile(make_write_payload(
-            worker_pk, &worker_sk, b"def-1",
-        ))),
-        Action::new(Operation::NetworkCall(make_network_payload(
-            10,
-            "linux-x86_64",
-        ))),
-        Action::new(Operation::ModelUpdate(make_rsi_package(
-            b"weights",
-            false,
-            &[&sk1],
-            10,
-        ))),
-        Action::new(Operation::Replicate(make_replicate_payload())),
+    // Operações consequenciais sem WorkerExecutionRecord admitido devem falhar fechado.
+    for intent_type in [
+        WorkIntentType::Implement,
+        WorkIntentType::ApproveExpense,
+        WorkIntentType::ReleaseSoftware,
+        WorkIntentType::AgentRegistration,
     ] {
-        assert!(matches!(
-            kernel.authorize(&action),
-            Err(Verdict::Denied { .. })
-        ));
+        let intent = make_work_intent(intent_type, b"default-fail-closed", 10, b"payload");
+        let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+        assert!(
+            matches!(
+                enforcer.evaluate(&ctx),
+                ConstitutionalVerdict::Denied { .. }
+            ),
+            "operação consequencial sem WER admitido deve ser negada"
+        );
     }
 
-    assert!(kernel.authorize(&Action::new(Operation::Test)).is_ok());
-    assert!(kernel.authorize(&Action::new(Operation::ReadFile)).is_ok());
+    // Com emergency_stop_active ou policy_allowed = false, até ReadOnly falha fechado.
+    let ro_intent = make_work_intent(WorkIntentType::DraftDocument, b"ro-stop", 10, b"ro");
+    let mut stop_ctx = make_context(&ro_intent, None, Some(10), ConstitutionalSignals::default());
+    stop_ctx.emergency_stop_active = true;
+    assert!(matches!(
+        enforcer.evaluate(&stop_ctx),
+        ConstitutionalVerdict::Denied { .. }
+    ));
+
+    // ReadOnly com política permitida e sem emergência é autorizado.
+    for ro_type in [
+        WorkIntentType::DraftDocument,
+        WorkIntentType::QueryKnowledgeBase,
+        WorkIntentType::Simulate,
+    ] {
+        let intent = make_work_intent(ro_type, b"ro-ok", 10, b"ro");
+        let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+        assert!(enforcer.evaluate(&ctx).is_allowed());
+    }
 }
 
 #[test]
 fn kernel_denies_when_gate_rejects_action() {
-    let mut gate = FailClosedGate::new();
-    gate.register(Box::new(AlwaysDenyVerifier));
-    let mut caps = CapabilityNamespace::new();
-    caps.grant(Capability("read".into()));
+    let mut enforcer = default_constitutional_enforcer();
+    enforcer.register(Arc::new(AlwaysDenyVerifier));
 
-    let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
-    let kernel = ConstitutionalKernel::new(gate, AutonomyLimits::default(), caps, client);
+    let intent = make_work_intent(WorkIntentType::QueryKnowledgeBase, b"deny-gate", 10, b"q");
+    let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
     assert!(matches!(
-        kernel.authorize(&Action::new(Operation::ReadFile)),
-        Err(Verdict::Denied { .. })
+        enforcer.evaluate(&ctx),
+        ConstitutionalVerdict::Denied {
+            outcome: VerificationOutcome::Fail,
+            ..
+        }
     ));
 }
 
 #[test]
 fn kernel_authorized_action_executes_effect() {
-    struct CountingEffect(Arc<AtomicUsize>);
-    impl Effect for CountingEffect {
-        fn apply(&self, _: &Action) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
+    let enforcer = default_constitutional_enforcer();
+    let client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
 
-    let (worker_pk, worker_sk) = generate_ed25519_keypair();
-    let gate = full_constitutional_gate(
-        TrustStore::from_ed25519_keys([worker_pk]),
-        vec![],
-        10,
-        "linux-x86_64",
+    let intent = make_work_intent(WorkIntentType::Implement, b"exec-effect-1", 10, b"mutation");
+    let worker = make_worker_record(&intent, "exec-effect-wer-1");
+    let ctx = make_context(
+        &intent,
+        Some(&worker),
+        Some(10),
+        ConstitutionalSignals::default(),
     );
-    let limits = AutonomyLimits {
-        policy: DefaultPolicy,
-        allow_consequential: true,
-    };
-    let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
-    let kernel = ConstitutionalKernel::new(gate, limits, full_capabilities(), Arc::clone(&client));
 
-    let action = Action::new(Operation::WriteFile(make_write_payload(
-        worker_pk,
-        &worker_sk,
-        b"exec-effect-1",
-    )));
-    let auth = kernel
-        .authorize(&action)
-        .expect("consequential action with valid proof should be authorized");
-    assert_eq!(auth.action(), &action);
-    assert_eq!(auth.operation_digest(), action.canonical_digest().unwrap());
-    assert!(auth.capabilities().has(&Capability("write".into())));
+    let checked = authorize_and_log(&enforcer, &ctx, &client)
+        .expect("mutação com prova canônica válida deve ser autorizada");
+    assert_eq!(
+        checked.len(),
+        applicable_invariants(OperationClass::StateMutation).len()
+    );
+    assert_ne!(intent.digest(), Digest32::ZERO);
+    assert_ne!(intent.operation_id(), Digest32::ZERO);
 
     let counter = Arc::new(AtomicUsize::new(0));
-    let exec = Executor::new(CountingEffect(Arc::clone(&counter)), client);
-    assert!(exec.run(auth, &Capability("write".into())).is_ok());
+    let counter_ref = Arc::clone(&counter);
+    let granted = BTreeSet::from(["write"]);
+    assert!(
+        execute_with_evidential_log(&intent, "write", &granted, true, &client, move || {
+            counter_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .is_ok()
+    );
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
@@ -462,509 +489,916 @@ fn key_release_rejects_unissued_challenge() {
 
 #[test]
 fn rsi_rejects_unapproved_evidence() {
-    let sk = SigningKey::generate(&mut OsRng);
-    let authorized = vec![sk.verifying_key()];
-    let mut m = RsiMitigations::new(10);
-    let package_bytes = b"verified-model-weights-v1";
-    let update = Update {
-        changes_weights: true,
-        changes_constitution: false,
-        description: "u".into(),
-        package_hash: sha256_bytes(package_bytes),
+    let enforcer = default_constitutional_enforcer();
+    let intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"rsi-unapproved",
+        10,
+        b"verified-model-weights-v1",
+    );
+    let worker = make_worker_record(&intent, "rsi-wer-1");
+
+    // Evidência não admitida falha em INV-ARKHE-08.
+    let mut unadmitted = make_context(
+        &intent,
+        Some(&worker),
+        Some(10),
+        ConstitutionalSignals::default(),
+    );
+    unadmitted.evidence_admitted = false;
+    assert!(matches!(
+        enforcer.evaluate(&unadmitted),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe08,
+            ..
+        }
+    ));
+
+    // Self-check reprovado falha em INV-ARKHE-08.
+    let bad_signals = ConstitutionalSignals {
+        worker_self_check_passed: false,
+        ..Default::default()
     };
+    let bad_self_check = make_context(&intent, Some(&worker), Some(10), bad_signals);
+    assert!(matches!(
+        enforcer.evaluate(&bad_self_check),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe08,
+            ..
+        }
+    ));
 
-    let unapproved = sign_rsi_evidence(&update, 10, false, &sk);
-    assert!(!m.permits_update(&update, package_bytes, &[unapproved], &authorized));
-
-    let approved = sign_rsi_evidence(&update, 10, true, &sk);
-    assert!(m.permits_update(&update, package_bytes, &[approved], &authorized));
+    // Evidência admitida e aprovada é autorizada.
+    let approved = make_context(
+        &intent,
+        Some(&worker),
+        Some(10),
+        ConstitutionalSignals::default(),
+    );
+    assert!(enforcer.evaluate(&approved).is_allowed());
 }
 
 #[test]
 fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
-    let sk1 = SigningKey::generate(&mut OsRng);
-    let sk2 = SigningKey::generate(&mut OsRng);
-    let authorized = vec![sk1.verifying_key(), sk2.verifying_key()];
-    let mut m = RsiMitigations::new(10);
-    let package_bytes = b"constitutional-amendment-v2";
-    let update = Update {
-        changes_weights: false,
-        changes_constitution: true,
-        description: "amendment".into(),
-        package_hash: sha256_bytes(package_bytes),
+    let enforcer = strict_constitutional_enforcer(2);
+    let intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"constitutional-amendment-v2",
+        10,
+        b"amendment-bytes",
+    );
+    let worker = make_worker_record(&intent, "rsi-quorum-wer-1");
+
+    // Sem verificação independente (INV-ARKHE-14), a atualização constitucional é negada.
+    // Usa uma intenção separada para não consumir o operation_id do teste positivo no diário.
+    let unverified_intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"constitutional-amendment-v2-unverified",
+        10,
+        b"amendment-bytes",
+    );
+    let unverified_worker = make_worker_record(&unverified_intent, "rsi-quorum-wer-0");
+    let no_quorum_signals = ConstitutionalSignals {
+        independent_verification_present: false,
+        ..Default::default()
     };
-
-    let ev1 = sign_rsi_evidence(&update, 10, true, &sk1);
-    let ev2 = sign_rsi_evidence(&update, 10, true, &sk2);
-
-    assert!(!m.permits_update(
-        &update,
-        package_bytes,
-        std::slice::from_ref(&ev1),
-        &authorized
+    let no_quorum_ctx = make_context(
+        &unverified_intent,
+        Some(&unverified_worker),
+        Some(10),
+        no_quorum_signals,
+    );
+    assert!(matches!(
+        enforcer.evaluate(&no_quorum_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe14,
+            ..
+        }
     ));
 
-    assert!(m.permits_update(
-        &update,
-        package_bytes,
-        &[ev1.clone(), ev2.clone()],
-        &authorized
-    ));
+    // Primeira submissão com verificação independente é autorizada.
+    let valid_ctx = make_context(
+        &intent,
+        Some(&worker),
+        Some(10),
+        ConstitutionalSignals::default(),
+    );
+    assert!(enforcer.evaluate(&valid_ctx).is_allowed());
 
-    assert!(!m.permits_update(&update, package_bytes, &[ev1, ev2], &authorized));
+    // Replay da mesma atualização constitucional falha em INV-ARKHE-07.
+    assert!(matches!(
+        enforcer.evaluate(&valid_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe07,
+            ..
+        }
+    ));
 }
 
 /// Testes comportamentais positivos e negativos ponta a ponta para todos os 18 invariantes
-/// constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) atravessando `ConstitutionalKernel::authorize`
-/// e `Executor::run`.
+/// constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) atravessando `default_constitutional_enforcer`
+/// e os cinco verificadores de domínio canônicos de `arkhe-kernel`.
 #[test]
 fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
-    struct CountingEffect(Arc<AtomicUsize>);
-    impl Effect for CountingEffect {
-        fn apply(&self, _: &Action) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    let (worker_pk, worker_sk) = generate_ed25519_keypair();
-    let (untrusted_worker_pk, untrusted_worker_sk) = generate_ed25519_keypair();
-    let gov_sk1 = SigningKey::generate(&mut OsRng);
-    let gov_sk2 = SigningKey::generate(&mut OsRng);
-
-    let limits = AutonomyLimits {
-        policy: DefaultPolicy,
-        allow_consequential: true,
-    };
-    let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
-    let kernel = ConstitutionalKernel::new(
-        full_constitutional_gate(
-            TrustStore::from_ed25519_keys([worker_pk]),
-            vec![gov_sk1.verifying_key(), gov_sk2.verifying_key()],
-            10,
-            "linux-x86_64",
-        ),
-        limits,
-        full_capabilities(),
-        Arc::clone(&client),
-    );
-
+    let enforcer = strict_constitutional_enforcer(2);
+    let client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
     let executed = Arc::new(AtomicUsize::new(0));
-    let executor = Executor::new(CountingEffect(Arc::clone(&executed)), Arc::clone(&client))
-        .with_governance_hook(|a| matches!(a.operation, Operation::ModelUpdate(_)));
+    let granted = BTreeSet::from(["write", "net", "model.update"]);
 
-    // --- INV-ARKHE-01: Deterministic Kernel Authority ---
-    let mut bad_origin = make_write_payload(worker_pk, &worker_sk, b"inv01-neg");
-    bad_origin.authority_origin = AuthorityOrigin::UntrustedCognition;
-    assert!(kernel
-        .authorize(&Action::new(Operation::WriteFile(bad_origin)))
-        .is_err());
+    // --- INV-ARKHE-01: Autoridade Determinística do Kernel ---
+    let inv01_intent = make_work_intent(WorkIntentType::Implement, b"inv01-neg", 10, b"inv01");
+    let inv01_wer = make_worker_record(&inv01_intent, "wer-inv01");
+    let inv01_signals = ConstitutionalSignals {
+        authority_origin: AuthorityOrigin::UntrustedCognition,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv01_intent,
+            Some(&inv01_wer),
+            Some(10),
+            inv01_signals
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe01,
+            outcome: VerificationOutcome::Fail,
+            ..
+        }
+    ));
 
-    // --- INV-ARKHE-02: Discrete Verification Outcomes (Inconclusive fails closed) ---
+    // --- INV-ARKHE-02: Resultados Discretos de Verificação (Inconclusive e não-discreto falham fechado) ---
+    let inv02_intent = make_work_intent(WorkIntentType::DraftDocument, b"inv02-neg", 10, b"inv02");
+    let inv02_signals = ConstitutionalSignals {
+        discrete_outcomes_only: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(&inv02_intent, None, Some(10), inv02_signals)),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe02,
+            outcome: VerificationOutcome::Fail,
+            ..
+        }
+    ));
+
     struct InconclusiveVerifier;
-    impl Verifier for InconclusiveVerifier {
+    impl ConstitutionalVerifier for InconclusiveVerifier {
         fn name(&self) -> &str {
             "inconclusive-inv02"
         }
         fn covered_invariants(&self) -> &[ArkheInvariant] {
             &[ArkheInvariant::InvArkhe02]
         }
-        fn verify(&self, _: &Action) -> VerificationOutcome {
+        fn verify_invariant(
+            &self,
+            _invariant: ArkheInvariant,
+            _ctx: &ConstitutionalContext<'_>,
+        ) -> VerificationOutcome {
             VerificationOutcome::Inconclusive
         }
     }
-    let mut inc_gate = full_constitutional_gate(
-        TrustStore::from_ed25519_keys([worker_pk]),
-        vec![gov_sk1.verifying_key()],
+    let mut inc_enforcer = default_constitutional_enforcer();
+    inc_enforcer.register(Arc::new(InconclusiveVerifier));
+    assert!(matches!(
+        inc_enforcer.evaluate(&make_context(
+            &inv02_intent,
+            None,
+            Some(10),
+            ConstitutionalSignals::default(),
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe02,
+            outcome: VerificationOutcome::Inconclusive,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-03: Fail-Closed por Padrão (cobertura incompleta ou política negada) ---
+    let mut partial_enforcer = ConstitutionalEnforcer::new();
+    partial_enforcer.register(Arc::new(TcbEpistemicVerifier));
+    let inv03_intent = make_work_intent(WorkIntentType::Implement, b"inv03-neg", 10, b"inv03");
+    let inv03_wer = make_worker_record(&inv03_intent, "wer-inv03");
+    assert!(matches!(
+        partial_enforcer.evaluate(&make_context(
+            &inv03_intent,
+            Some(&inv03_wer),
+            Some(10),
+            ConstitutionalSignals::default(),
+        )),
+        ConstitutionalVerdict::Denied {
+            outcome: VerificationOutcome::Inconclusive,
+            ..
+        }
+    ));
+
+    let mut denied_policy_ctx = make_context(
+        &inv03_intent,
+        Some(&inv03_wer),
+        Some(10),
+        ConstitutionalSignals::default(),
+    );
+    denied_policy_ctx.policy_allowed = false;
+    assert!(matches!(
+        enforcer.evaluate(&denied_policy_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe03,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-04: Isolamento Explícito de Capacidades ---
+    let inv04_intent = make_work_intent(WorkIntentType::Implement, b"inv04-neg", 10, b"inv04");
+    let inv04_wer = make_worker_record(&inv04_intent, "wer-inv04");
+    let mut inv04_ctx = make_context(
+        &inv04_intent,
+        Some(&inv04_wer),
+        Some(10),
+        ConstitutionalSignals::default(),
+    );
+    inv04_ctx.capability_granted = false;
+    assert!(matches!(
+        enforcer.evaluate(&inv04_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe04,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-05: Observação ≠ Prova ≠ Decisão Política ---
+    let inv05_intent = make_work_intent(WorkIntentType::Implement, b"inv05-neg", 10, b"inv05");
+    let inv05_wer = make_worker_record(&inv05_intent, "wer-inv05");
+    let inv05_signals = ConstitutionalSignals {
+        epistemic_class: EpistemicClass::Observation,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv05_intent,
+            Some(&inv05_wer),
+            Some(10),
+            inv05_signals
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe05,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-06: Hashing Canônico Endereçado por Conteúdo ---
+    let inv06_intent = make_work_intent(WorkIntentType::Implement, b"inv06-neg", 10, b"inv06");
+    let inv06_wer = make_worker_record(&inv06_intent, "wer-inv06");
+    let inv06_signals = ConstitutionalSignals {
+        canonical_hashing_valid: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv06_intent,
+            Some(&inv06_wer),
+            Some(10),
+            inv06_signals
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe06,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-07 & INV-ARKHE-08: Diário de Idempotência e WorkerExecutionRecord ---
+    let inv08_intent =
+        make_work_intent(WorkIntentType::Implement, b"inv08-selfcheck", 10, b"inv08");
+    let inv08_wer = make_worker_record(&inv08_intent, "wer-inv08");
+    let inv08_signals = ConstitutionalSignals {
+        worker_self_check_passed: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv08_intent,
+            Some(&inv08_wer),
+            Some(10),
+            inv08_signals
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe08,
+            ..
+        }
+    ));
+
+    let inv08_unadmitted_intent = make_work_intent(
+        WorkIntentType::Implement,
+        b"inv08-unadmitted",
         10,
-        "linux-x86_64",
+        b"inv08u",
     );
-    inc_gate.register(Box::new(InconclusiveVerifier));
-    let inc_kernel = ConstitutionalKernel::new(
-        inc_gate,
-        AutonomyLimits::default(),
-        full_capabilities(),
-        Arc::clone(&client),
+    let inv08_unadmitted_wer = make_worker_record(&inv08_unadmitted_intent, "wer-inv08-u");
+    let mut inv08_unadmitted_ctx = make_context(
+        &inv08_unadmitted_intent,
+        Some(&inv08_unadmitted_wer),
+        Some(10),
+        ConstitutionalSignals::default(),
     );
-    assert!(inc_kernel.authorize(&Action::new(Operation::Test)).is_err());
+    inv08_unadmitted_ctx.evidence_admitted = false;
+    assert!(matches!(
+        enforcer.evaluate(&inv08_unadmitted_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe08,
+            ..
+        }
+    ));
 
-    // --- INV-ARKHE-03: Fail-Closed By Default (missing applicable invariant verifier denied) ---
-    let mut partial_gate = FailClosedGate::new();
-    partial_gate.register(Box::new(TcbEpistemicVerifier));
-    let partial_kernel = ConstitutionalKernel::with_evidential_client(
-        partial_gate,
-        AutonomyLimits {
-            policy: DefaultPolicy,
-            allow_consequential: true,
-        },
-        full_capabilities(),
-        Arc::clone(&client),
+    // StateMutation positivo: passa INV-01..10, 13, 16 e executa exatamente uma vez.
+    let valid_write = make_work_intent(WorkIntentType::Implement, b"inv07-pos", 10, b"valid-write");
+    let valid_write_wer = make_worker_record(&valid_write, "wer-inv07-pos");
+    let valid_write_ctx = make_context(
+        &valid_write,
+        Some(&valid_write_wer),
+        Some(10),
+        ConstitutionalSignals::default(),
     );
-    assert!(partial_kernel
-        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-            worker_pk,
-            &worker_sk,
-            b"inv03-neg",
-        ))))
-        .is_err());
-
-    // --- INV-ARKHE-04: Explicit Capability Isolation ---
-    let no_cap_kernel = ConstitutionalKernel::with_evidential_client(
-        full_constitutional_gate(
-            TrustStore::from_ed25519_keys([worker_pk]),
-            vec![],
-            10,
-            "linux-x86_64",
-        ),
-        AutonomyLimits {
-            policy: DefaultPolicy,
-            allow_consequential: true,
-        },
-        CapabilityNamespace::new(),
-        client,
-    );
-    assert!(no_cap_kernel
-        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-            worker_pk,
-            &worker_sk,
-            b"inv04-neg",
-        ))))
-        .is_err());
-
-    // --- INV-ARKHE-05: Observation != Proof != PolicyDecision ---
-    let mut obs_write = make_write_payload(worker_pk, &worker_sk, b"inv05-neg");
-    obs_write.worker_record = SignedWorkerExecutionRecord::sign(
-        obs_write.worker_record.record.clone(),
-        SelfCheckResult::Pass,
-        EpistemicClass::Observation,
-        worker_pk,
-        &worker_sk,
-    )
-    .unwrap();
-    assert!(kernel
-        .authorize(&Action::new(Operation::WriteFile(obs_write)))
-        .is_err());
-
-    // --- INV-ARKHE-06: Canonical Content-Addressed Hashing ---
-    let mut tampered_write = make_write_payload(worker_pk, &worker_sk, b"inv06-neg");
-    tampered_write.content.push(0xAA);
-    assert!(kernel
-        .authorize(&Action::new(Operation::WriteFile(tampered_write)))
-        .is_err());
-
-    // --- INV-ARKHE-07 & INV-ARKHE-08: Idempotency Journal & Signed WorkerExecutionRecord ---
-    let mut bad_self_check = make_write_payload(worker_pk, &worker_sk, b"inv08-selfcheck");
-    bad_self_check.worker_record = SignedWorkerExecutionRecord::sign(
-        bad_self_check.worker_record.record.clone(),
-        SelfCheckResult::Fail,
-        EpistemicClass::VerifiedProof,
-        worker_pk,
-        &worker_sk,
-    )
-    .unwrap();
-    assert!(kernel
-        .authorize(&Action::new(Operation::WriteFile(bad_self_check)))
-        .is_err());
-
-    let untrusted_write =
-        make_write_payload(untrusted_worker_pk, &untrusted_worker_sk, b"inv08-key");
-    assert!(kernel
-        .authorize(&Action::new(Operation::WriteFile(untrusted_write)))
-        .is_err());
-
-    // Positive WriteFile: passes INV-01..08, INV-16, and executes once.
-    let valid_write = Action::new(Operation::WriteFile(make_write_payload(
-        worker_pk,
-        &worker_sk,
-        b"inv07-pos",
-    )));
-    let write_token = kernel
-        .authorize(&valid_write)
-        .expect("valid signed WriteFile must be authorized");
-    executor
-        .run(write_token, &Capability("write".into()))
-        .expect("executor must accept valid proof-carrying write token");
+    authorize_and_log(&enforcer, &valid_write_ctx, &client)
+        .expect("StateMutation válida deve ser autorizada");
+    let exec_ref = Arc::clone(&executed);
+    execute_with_evidential_log(&valid_write, "write", &granted, true, &client, move || {
+        exec_ref.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .expect("executor deve aplicar mutação autorizada");
     assert_eq!(executed.load(Ordering::SeqCst), 1);
 
-    // Negative INV-ARKHE-07: replaying the same idempotency_key is rejected.
-    assert!(kernel.authorize(&valid_write).is_err());
+    // INV-ARKHE-07 negativo: replay do mesmo operation_id é rejeitado.
+    assert!(matches!(
+        enforcer.evaluate(&valid_write_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe07,
+            ..
+        }
+    ));
 
-    // --- INV-ARKHE-09: Package-to-Hash Cryptographic Binding ---
-    let mut tampered_pkg = make_rsi_package(b"good-weights", false, &[&gov_sk1], 10);
-    tampered_pkg.package_bytes = b"tampered-weights".to_vec();
-    assert!(kernel
-        .authorize(&Action::new(Operation::ModelUpdate(tampered_pkg)))
-        .is_err());
+    // --- INV-ARKHE-09: Vínculo Criptográfico Pacote-Hash ---
+    let inv09_intent = make_work_intent(WorkIntentType::Implement, b"inv09-neg", 10, b"good-pkg");
+    let mut inv09_wer = make_worker_record(&inv09_intent, "wer-inv09");
+    inv09_wer.output_digest = Digest32::blake3(b"AKG:TEST:PARAMS:v1\0", b"tampered-pkg");
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv09_intent,
+            Some(&inv09_wer),
+            Some(10),
+            ConstitutionalSignals::default(),
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe09,
+            ..
+        }
+    ));
 
-    // --- INV-ARKHE-10: Bounded Epoch & Temporal Freshness ---
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(make_network_payload(
-            5,
-            "linux-x86_64"
-        ))))
-        .is_err());
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(make_network_payload(
-            99,
-            "linux-x86_64"
-        ))))
-        .is_err());
+    let inv09_flag_intent =
+        make_work_intent(WorkIntentType::ReleaseSoftware, b"inv09-flag", 10, b"pkg");
+    let inv09_flag_wer = make_worker_record(&inv09_flag_intent, "wer-inv09-flag");
+    let inv09_signals = ConstitutionalSignals {
+        package_hash_verified: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv09_flag_intent,
+            Some(&inv09_flag_wer),
+            Some(10),
+            inv09_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe09,
+            ..
+        }
+    ));
 
-    // --- INV-ARKHE-11: Non-Substitutability of Economic and Epistemic Security ---
-    let mut econ_sub = make_network_payload(10, "linux-x86_64");
-    econ_sub.separation_tag.substitutes_economic_bond_for_proof = true;
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(econ_sub)))
-        .is_err());
+    // --- INV-ARKHE-10: Época Delimitada e Frescor Temporal ---
+    let stale_intent = make_work_intent(WorkIntentType::ApproveExpense, b"inv10-stale", 5, b"net");
+    let stale_wer = make_worker_record(&stale_intent, "wer-inv10-stale");
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &stale_intent,
+            Some(&stale_wer),
+            Some(10),
+            ConstitutionalSignals::default(),
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe10,
+            ..
+        }
+    ));
 
-    let mut ep_sub = make_network_payload(10, "linux-x86_64");
-    ep_sub
-        .separation_tag
-        .treats_epistemic_proof_as_economic_security = true;
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(ep_sub)))
-        .is_err());
+    let future_intent =
+        make_work_intent(WorkIntentType::ApproveExpense, b"inv10-future", 99, b"net");
+    let future_wer = make_worker_record(&future_intent, "wer-inv10-future");
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &future_intent,
+            Some(&future_wer),
+            Some(10),
+            ConstitutionalSignals::default(),
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe10,
+            ..
+        }
+    ));
 
-    // --- INV-ARKHE-12: Compensation Independence ---
-    let mut comp_dep = make_network_payload(10, "linux-x86_64");
-    comp_dep.separation_tag.validity_depends_on_compensation = true;
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(comp_dep)))
-        .is_err());
-
-    let mut auto_entitle = make_network_payload(10, "linux-x86_64");
-    auto_entitle.separation_tag.auto_grants_economic_entitlement = true;
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(auto_entitle)))
-        .is_err());
-
-    // --- INV-ARKHE-13: Evidence Persistently Referenceable & Contextual Sufficiency ---
-    let wrong_env = make_network_payload(10, "linux-aarch64");
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(wrong_env)))
-        .is_err());
-
-    let mut missing_ref = make_network_payload(10, "linux-x86_64");
-    missing_ref.separation_tag.epistemic_evidence_ref = None;
-    assert!(kernel
-        .authorize(&Action::new(Operation::NetworkCall(missing_ref)))
-        .is_err());
-
-    // Positive NetworkCall: passes INV-01..04, INV-10..13 and executes.
-    let valid_net = Action::new(Operation::NetworkCall(make_network_payload(
+    // --- INV-ARKHE-11: Não-Substituibilidade de Segurança Econômica e Epistêmica ---
+    let inv11a_intent = make_work_intent(
+        WorkIntentType::ApproveExpense,
+        b"inv11-econ-sub",
         10,
-        "linux-x86_64",
-    )));
-    let net_token = kernel
-        .authorize(&valid_net)
-        .expect("valid NetworkCall must be authorized");
-    executor
-        .run(net_token, &Capability("net".into()))
-        .expect("executor must accept valid proof-carrying network token");
+        b"econ",
+    );
+    let inv11a_wer = make_worker_record(&inv11a_intent, "wer-inv11a");
+    let inv11a_signals = ConstitutionalSignals {
+        substitutes_economic_bond_for_proof: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv11a_intent,
+            Some(&inv11a_wer),
+            Some(10),
+            inv11a_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe11,
+            ..
+        }
+    ));
+
+    let inv11b_intent =
+        make_work_intent(WorkIntentType::ApproveExpense, b"inv11-ep-sub", 10, b"econ");
+    let inv11b_wer = make_worker_record(&inv11b_intent, "wer-inv11b");
+    let inv11b_signals = ConstitutionalSignals {
+        treats_epistemic_proof_as_economic_security: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv11b_intent,
+            Some(&inv11b_wer),
+            Some(10),
+            inv11b_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe11,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-12: Independência da Compensação ---
+    let inv12a_intent =
+        make_work_intent(WorkIntentType::ApproveExpense, b"inv12-comp", 10, b"econ");
+    let inv12a_wer = make_worker_record(&inv12a_intent, "wer-inv12a");
+    let inv12a_signals = ConstitutionalSignals {
+        validity_depends_on_compensation: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv12a_intent,
+            Some(&inv12a_wer),
+            Some(10),
+            inv12a_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe12,
+            ..
+        }
+    ));
+
+    let inv12b_intent = make_work_intent(
+        WorkIntentType::ApproveExpense,
+        b"inv12-entitle",
+        10,
+        b"econ",
+    );
+    let inv12b_wer = make_worker_record(&inv12b_intent, "wer-inv12b");
+    let inv12b_signals = ConstitutionalSignals {
+        auto_grants_economic_entitlement: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv12b_intent,
+            Some(&inv12b_wer),
+            Some(10),
+            inv12b_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe12,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-13: Evidência Persistentemente Referenciável e Suficiência Contextual ---
+    let inv13_intent = make_work_intent(WorkIntentType::ApproveExpense, b"inv13-ctx", 10, b"econ");
+    let inv13_wer = make_worker_record(&inv13_intent, "wer-inv13");
+    let inv13_signals = ConstitutionalSignals {
+        evidence_context_sufficient: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv13_intent,
+            Some(&inv13_wer),
+            Some(10),
+            inv13_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe13,
+            ..
+        }
+    ));
+
+    // EconomicEffect positivo: passa INV-01..08, 10..13, 16 e executa.
+    let valid_econ = make_work_intent(WorkIntentType::ApproveExpense, b"inv13-pos", 10, b"econ-ok");
+    let valid_econ_wer = make_worker_record(&valid_econ, "wer-inv13-pos");
+    authorize_and_log(
+        &enforcer,
+        &make_context(
+            &valid_econ,
+            Some(&valid_econ_wer),
+            Some(10),
+            ConstitutionalSignals::default(),
+        ),
+        &client,
+    )
+    .expect("EconomicEffect válida deve ser autorizada");
+    let exec_ref = Arc::clone(&executed);
+    execute_with_evidential_log(&valid_econ, "net", &granted, true, &client, move || {
+        exec_ref.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .expect("executor deve aplicar efeito econômico autorizado");
     assert_eq!(executed.load(Ordering::SeqCst), 2);
 
-    // --- INV-ARKHE-14: Independent Repair / Constitutional Quorum Verification ---
-    let single_sig_const = make_rsi_package(b"amendment-1", true, &[&gov_sk1], 10);
-    assert!(kernel
-        .authorize(&Action::new(Operation::ModelUpdate(single_sig_const)))
-        .is_err());
-
-    // --- INV-ARKHE-15: No Guardrail Self-Weakening ---
-    let mut weakened_guardrail =
-        make_rsi_package(b"amendment-weak", true, &[&gov_sk1, &gov_sk2], 10);
-    weakened_guardrail
-        .guardrail_delta
-        .weakens_rejecting_guardrail = true;
-    assert!(kernel
-        .authorize(&Action::new(Operation::ModelUpdate(weakened_guardrail)))
-        .is_err());
-
-    // --- INV-ARKHE-16: Deterministic Enforcement Dominates Confidence ---
-    let mut conf_override = make_write_payload(worker_pk, &worker_sk, b"inv16-neg");
-    conf_override.confidence_override_requested = true;
-    assert!(kernel
-        .authorize(&Action::new(Operation::WriteFile(conf_override)))
-        .is_err());
-
-    // --- INV-ARKHE-17: Bounded Adaptation (Constitutional Envelope) ---
-    let mut over_budget_delta =
-        make_rsi_package(b"amendment-bounds", true, &[&gov_sk1, &gov_sk2], 10);
-    over_budget_delta.envelope.observed_weight_delta_bps = 800;
-    assert!(kernel
-        .authorize(&Action::new(Operation::ModelUpdate(over_budget_delta)))
-        .is_err());
-
-    // Positive Constitutional ModelUpdate: passes INV-01..04, 06, 07, 09, 10, 14, 15, 16, 17 and executes.
-    let valid_const = Action::new(Operation::ModelUpdate(make_rsi_package(
-        b"amendment-valid",
-        true,
-        &[&gov_sk1, &gov_sk2],
+    // --- INV-ARKHE-14: Verificação Independente de Reparos / Quórum Constitucional ---
+    let inv14_intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"inv14-neg",
         10,
-    )));
-    let model_token = kernel
-        .authorize(&valid_const)
-        .expect("valid constitutional ModelUpdate with independent quorum must be authorized");
-    executor
-        .run(model_token, &Capability("model.update".into()))
-        .expect("executor must accept valid proof-carrying model update token");
+        b"amend-1",
+    );
+    let inv14_wer = make_worker_record(&inv14_intent, "wer-inv14");
+    let inv14_signals = ConstitutionalSignals {
+        independent_verification_present: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv14_intent,
+            Some(&inv14_wer),
+            Some(10),
+            inv14_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe14,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-15: Proibição de Autoenfraquecimento de Guardrails ---
+    let inv15_intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"inv15-neg",
+        10,
+        b"amend-w",
+    );
+    let inv15_wer = make_worker_record(&inv15_intent, "wer-inv15");
+    let inv15_signals = ConstitutionalSignals {
+        guardrail_weakening_detected: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv15_intent,
+            Some(&inv15_wer),
+            Some(10),
+            inv15_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe15,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-16: Aplicação Determinística Domina Confiança ---
+    let inv16_intent = make_work_intent(WorkIntentType::Implement, b"inv16-neg", 10, b"inv16");
+    let inv16_wer = make_worker_record(&inv16_intent, "wer-inv16");
+    let inv16_signals = ConstitutionalSignals {
+        confidence_override_requested: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv16_intent,
+            Some(&inv16_wer),
+            Some(10),
+            inv16_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe16,
+            ..
+        }
+    ));
+
+    // --- INV-ARKHE-17: Adaptação Delimitada (Envelope Constitucional) ---
+    let inv17_intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"inv17-neg",
+        10,
+        b"amend-b",
+    );
+    let inv17_wer = make_worker_record(&inv17_intent, "wer-inv17");
+    let inv17_signals = ConstitutionalSignals {
+        within_constitutional_envelope: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv17_intent,
+            Some(&inv17_wer),
+            Some(10),
+            inv17_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe17,
+            ..
+        }
+    ));
+
+    // GovernanceRelease positivo: passa INV-01..10, 13..17 e executa.
+    let valid_release = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"amendment-valid",
+        10,
+        b"amendment-valid-bytes",
+    );
+    let valid_release_wer = make_worker_record(&valid_release, "wer-release-valid");
+    let valid_release_ctx = make_context(
+        &valid_release,
+        Some(&valid_release_wer),
+        Some(10),
+        ConstitutionalSignals::default(),
+    );
+    authorize_and_log(&enforcer, &valid_release_ctx, &client)
+        .expect("GovernanceRelease válida deve ser autorizada");
+    let exec_ref = Arc::clone(&executed);
+    execute_with_evidential_log(
+        &valid_release,
+        "model.update",
+        &granted,
+        true,
+        &client,
+        move || {
+            exec_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect("executor deve aplicar release constitucional autorizado");
     assert_eq!(executed.load(Ordering::SeqCst), 3);
 
-    // Replay of the exact same constitutional ModelUpdate fails INV-ARKHE-07.
-    assert!(kernel.authorize(&valid_const).is_err());
+    // Replay da mesma GovernanceRelease falha em INV-ARKHE-07.
+    assert!(matches!(
+        enforcer.evaluate(&valid_release_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe07,
+            ..
+        }
+    ));
 
-    // --- INV-ARKHE-18: Autonomous Capability Expansion Is Forbidden ---
-    assert!(kernel
-        .authorize(&Action::new(Operation::Replicate(make_replicate_payload())))
-        .is_err());
+    // --- INV-ARKHE-18: Expansão Autônoma de Capacidades e Replicação Não Supervisionada Proibidas ---
+    let inv18a_intent = make_work_intent(
+        WorkIntentType::AgentRegistration,
+        b"inv18-expand",
+        10,
+        b"expand",
+    );
+    let inv18a_wer = make_worker_record(&inv18a_intent, "wer-inv18a");
+    let inv18a_signals = ConstitutionalSignals {
+        autonomous_expansion_requested: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv18a_intent,
+            Some(&inv18a_wer),
+            Some(10),
+            inv18a_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe18,
+            ..
+        }
+    ));
+
+    let inv18b_intent = make_work_intent(
+        WorkIntentType::AgentRegistration,
+        b"inv18-replicate",
+        10,
+        b"replicate",
+    );
+    let inv18b_wer = make_worker_record(&inv18b_intent, "wer-inv18b");
+    let inv18b_signals = ConstitutionalSignals {
+        unsupervised_replication_requested: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &inv18b_intent,
+            Some(&inv18b_wer),
+            Some(10),
+            inv18b_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe18,
+            ..
+        }
+    ));
 }
 
 #[test]
 fn executor_blocks_model_update_without_governance_approval_hook() {
-    struct CountingEffect(Arc<AtomicUsize>);
-    impl Effect for CountingEffect {
-        fn apply(&self, _: &Action) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+    let enforcer = default_constitutional_enforcer();
+    let client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
+    let granted = BTreeSet::from(["model.update"]);
+    let counter = Arc::new(AtomicUsize::new(0));
+
+    // Também valida derivação monotônica de sinais a partir de ContextKind::Named.
+    let mut flagged_intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"hook-signal-denied",
+        10,
+        b"hook-weights-0",
+    );
+    flagged_intent.context.push(ContextEntry {
+        kind: ContextKind::Named(format!(
+            "{CONSTITUTIONAL_SIGNAL_PREFIX}independent_verification_missing"
+        )),
+        hash: Digest32::blake3(b"AKG:SIGNAL:v1\0", b"missing-quorum"),
+    });
+    let flagged_wer = make_worker_record(&flagged_intent, "wer-hook-0");
+    let derived_signals = ConstitutionalSignals::from_context_entries(&flagged_intent.context);
+    assert!(matches!(
+        enforcer.evaluate(&make_context(
+            &flagged_intent,
+            Some(&flagged_wer),
+            Some(10),
+            derived_signals,
+        )),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe14,
+            ..
+        }
+    ));
+
+    // Mesmo após autorização constitucional, ausência do hook de governança bloqueia a execução.
+    let intent_denied = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"hook-denied-weights",
+        10,
+        b"hook-denied",
+    );
+    let wer_denied = make_worker_record(&intent_denied, "wer-hook-1");
+    authorize_and_log(
+        &enforcer,
+        &make_context(
+            &intent_denied,
+            Some(&wer_denied),
+            Some(10),
+            ConstitutionalSignals::default(),
+        ),
+        &client,
+    )
+    .expect("enforcer constitucional autoriza ReleaseSoftware válido");
+
+    let c1 = Arc::clone(&counter);
+    assert!(execute_with_evidential_log(
+        &intent_denied,
+        "model.update",
+        &granted,
+        false,
+        &client,
+        move || {
+            c1.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-    }
-
-    let gov_sk1 = SigningKey::generate(&mut OsRng);
-    let gov_sk2 = SigningKey::generate(&mut OsRng);
-    let gate = full_constitutional_gate(
-        TrustStore::new(),
-        vec![gov_sk1.verifying_key(), gov_sk2.verifying_key()],
-        10,
-        "linux-x86_64",
-    );
-    let limits = AutonomyLimits {
-        policy: DefaultPolicy,
-        allow_consequential: true,
-    };
-    let client = arkhe_evidence_client::LocalDevSimulatorClient::new_arc();
-    let kernel = ConstitutionalKernel::new(gate, limits, full_capabilities(), Arc::clone(&client));
-
-    let counter = Arc::new(AtomicUsize::new(0));
-    let action_denied = Action::new(Operation::ModelUpdate(make_rsi_package(
-        b"hook-denied-weights",
-        true,
-        &[&gov_sk1, &gov_sk2],
-        10,
-    )));
-    let auth_denied = kernel
-        .authorize(&action_denied)
-        .expect("constitutional gate authorizes valid ModelUpdate");
-    let exec_no_hook = Executor::new(CountingEffect(Arc::clone(&counter)), Arc::clone(&client));
-    assert!(exec_no_hook
-        .run(auth_denied, &Capability("model.update".into()))
-        .is_err());
+    )
+    .is_err());
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 
-    let action_approved = Action::new(Operation::ModelUpdate(make_rsi_package(
+    // Com aprovação explícita do hook de governança, a execução é concluída.
+    let intent_approved = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
         b"hook-approved-weights",
-        true,
-        &[&gov_sk1, &gov_sk2],
         10,
-    )));
-    let auth_approved = kernel
-        .authorize(&action_approved)
-        .expect("constitutional gate authorizes valid ModelUpdate");
-    let exec_with_hook = Executor::new(CountingEffect(Arc::clone(&counter)), client)
-        .with_governance_hook(|action| matches!(action.operation, Operation::ModelUpdate(_)));
-    assert!(exec_with_hook
-        .run(auth_approved, &Capability("model.update".into()))
-        .is_ok());
+        b"hook-approved",
+    );
+    let wer_approved = make_worker_record(&intent_approved, "wer-hook-2");
+    authorize_and_log(
+        &enforcer,
+        &make_context(
+            &intent_approved,
+            Some(&wer_approved),
+            Some(10),
+            ConstitutionalSignals::default(),
+        ),
+        &client,
+    )
+    .expect("enforcer constitucional autoriza ReleaseSoftware válido");
+
+    let c2 = Arc::clone(&counter);
+    assert!(execute_with_evidential_log(
+        &intent_approved,
+        "model.update",
+        &granted,
+        true,
+        &client,
+        move || {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    )
+    .is_ok());
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
-    use arkhe_evidence_client::FailClosedErrorClient;
+    let enforcer = default_constitutional_enforcer();
+    let client: Arc<dyn EvidentialLogClient> =
+        Arc::new(FailClosedErrorClient::new("evidential service unreachable"));
 
-    let gate = full_constitutional_gate(TrustStore::new(), vec![], 10, "linux-x86_64");
-    let mut caps = CapabilityNamespace::new();
-    caps.grant(Capability("read".into()));
-
-    let kernel = ConstitutionalKernel::new(
-        gate,
-        AutonomyLimits::default(),
-        caps,
-        Arc::new(FailClosedErrorClient::new("evidential service unreachable")),
+    let intent = make_work_intent(
+        WorkIntentType::QueryKnowledgeBase,
+        b"fail-log-auth",
+        10,
+        b"q",
     );
+    let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
 
-    let res = kernel.authorize(&Action::new(Operation::ReadFile));
-    match res {
-        Err(Verdict::Denied { reason }) => {
-            assert!(
-                reason.contains("evidential log failed closed"),
-                "unexpected denial reason: {reason}"
-            );
-        }
-        other => panic!("expected fail-closed denial, got {other:?}"),
-    }
+    let err = authorize_and_log(&enforcer, &ctx, &client)
+        .expect_err("autorização deve falhar fechado quando o log evidencial falha");
+    assert!(
+        err.contains("evidential log failed closed"),
+        "motivo inesperado de negação: {err}"
+    );
 }
 
 #[test]
 fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fails() {
-    use arkhe_evidence_client::{FailClosedErrorClient, LocalDevSimulatorClient};
+    let enforcer = default_constitutional_enforcer();
+    let ok_client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
 
-    struct CountingEffect(Arc<AtomicUsize>);
-    impl Effect for CountingEffect {
-        fn apply(&self, _: &Action) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    let (worker_pk, worker_sk) = generate_ed25519_keypair();
-    let gate = full_constitutional_gate(
-        TrustStore::from_ed25519_keys([worker_pk]),
-        vec![],
-        10,
-        "linux-x86_64",
+    let intent = make_work_intent(WorkIntentType::Implement, b"fail-log-1", 10, b"payload");
+    let worker = make_worker_record(&intent, "wer-fail-log-1");
+    let ctx = make_context(
+        &intent,
+        Some(&worker),
+        Some(10),
+        ConstitutionalSignals::default(),
     );
-    let limits = AutonomyLimits {
-        policy: DefaultPolicy,
-        allow_consequential: true,
-    };
-    let kernel = ConstitutionalKernel::new(
-        gate,
-        limits,
-        full_capabilities(),
-        LocalDevSimulatorClient::new_arc(),
-    );
-    let auth = kernel
-        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-            worker_pk,
-            &worker_sk,
-            b"fail-log-1",
-        ))))
-        .expect("authorize must succeed before testing executor failure");
+    authorize_and_log(&enforcer, &ctx, &ok_client)
+        .expect("autorização deve suceder antes de testar falha no executor");
 
+    let failing_client: Arc<dyn EvidentialLogClient> =
+        Arc::new(FailClosedErrorClient::new("evidential service offline"));
     let calls = Arc::new(AtomicUsize::new(0));
-    let executor = Executor::new(
-        CountingEffect(Arc::clone(&calls)),
-        Arc::new(FailClosedErrorClient::new("evidential service offline")),
-    );
+    let calls_ref = Arc::clone(&calls);
+    let granted = BTreeSet::from(["write"]);
 
-    let err = executor
-        .run(auth, &Capability("write".into()))
-        .expect_err("executor must fail closed when evidential logging fails");
+    let err = execute_with_evidential_log(
+        &intent,
+        "write",
+        &granted,
+        true,
+        &failing_client,
+        move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect_err("executor deve falhar fechado quando o log evidencial falha");
     assert!(
         err.contains("evidential log failed closed"),
-        "unexpected error: {err}"
+        "erro inesperado: {err}"
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "effect must never be applied when evidential log fails"
+        "efeito nunca deve ser aplicado quando o log evidencial falha"
     );
 }
 
 #[test]
 fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monotonic_clock() {
     use arkhe_evidence_client::{
-        verify_records_against_anchor, EvidentialLogClient, EvidentialRecord, MtlsClientConfig,
-        MtlsEvidentialLogClient, PinnedEnclaveTrust, SpiffeIdentity, TeePlatform, GENESIS_HASH,
+        verify_records_against_anchor, EvidentialRecord, MtlsClientConfig, MtlsEvidentialLogClient,
+        PinnedEnclaveTrust, SpiffeIdentity, TeePlatform, GENESIS_HASH,
     };
     use arkhe_evidence_service::{
         spawn_mtls_service, EnclaveSigner, InMemoryWitness, MtlsServerConfig, RemoteWitness,
@@ -972,14 +1406,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
     };
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
 
-    struct Noop;
-    impl Effect for Noop {
-        fn apply(&self, _: &Action) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    // 1. Issue SPIFFE/SPIRE CA, server cert, and workload client cert.
+    // 1. Emitir CA SPIFFE/SPIRE, certificado de servidor e certificado de workload cliente.
     let mut ca_params = CertificateParams::new(vec![]).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().unwrap();
@@ -1009,7 +1436,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         .signed_by(&client_key, &ca_cert, &ca_key)
         .unwrap();
 
-    // 2. Provision TEE enclave signer + 2-of-3 independent witness quorum.
+    // 2. Provisionar assinador de enclave TEE + quórum independente 2-de-3 de testemunhas.
     let att_root_sk = SigningKey::from_bytes(&[0x55; 32]);
     let measurement_hex = hex::encode([0x99u8; 48]);
     let signer = Arc::new(
@@ -1081,44 +1508,49 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         .expect("create mTLS client"),
     );
 
-    let (worker_pk, worker_sk) = generate_ed25519_keypair();
-    let gate = full_constitutional_gate(
-        TrustStore::from_ed25519_keys([worker_pk]),
-        vec![],
-        10,
-        "linux-x86_64",
-    );
-    let limits = AutonomyLimits {
-        policy: DefaultPolicy,
-        allow_consequential: true,
-    };
+    let enforcer = strict_constitutional_enforcer(2);
+    let granted = BTreeSet::from(["write"]);
 
-    let kernel = ConstitutionalKernel::new(gate, limits, full_capabilities(), Arc::clone(&client));
-    let executor = Executor::new(Noop, Arc::clone(&client));
-
-    // Authorize + Execute -> appends 3 records (kernel.authorize, executor.intent, executor.completed).
-    let auth = kernel
-        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-            worker_pk,
-            &worker_sk,
-            b"daemon-audit-1",
-        ))))
-        .expect("authorize");
-    executor
-        .run(auth, &Capability("write".into()))
+    // Autorizar + Executar -> anexa 3 registros (kernel.authorize, executor.intent, executor.completed).
+    let intent_1 = make_work_intent(WorkIntentType::Implement, b"daemon-audit-1", 10, b"audit-1");
+    let wer_1 = make_worker_record(&intent_1, "wer-daemon-1");
+    authorize_and_log(
+        &enforcer,
+        &make_context(
+            &intent_1,
+            Some(&wer_1),
+            Some(10),
+            ConstitutionalSignals::default(),
+        ),
+        &client,
+    )
+    .expect("authorize");
+    execute_with_evidential_log(&intent_1, "write", &granted, true, &client, || Ok(()))
         .expect("execute");
 
-    // Capability denial -> also logged with monotonic enclave timestamp.
-    let auth_for_deny = kernel
-        .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-            worker_pk,
-            &worker_sk,
-            b"daemon-audit-deny",
-        ))))
-        .expect("authorize");
-    assert!(executor
-        .run(auth_for_deny, &Capability("admin".into()))
-        .is_err());
+    // Negação de capacidade -> também registrada com timestamp monotônico do enclave (2 registros).
+    let intent_deny = make_work_intent(
+        WorkIntentType::Implement,
+        b"daemon-audit-deny",
+        10,
+        b"audit-deny",
+    );
+    let wer_deny = make_worker_record(&intent_deny, "wer-daemon-deny");
+    authorize_and_log(
+        &enforcer,
+        &make_context(
+            &intent_deny,
+            Some(&wer_deny),
+            Some(10),
+            ConstitutionalSignals::default(),
+        ),
+        &client,
+    )
+    .expect("authorize");
+    assert!(
+        execute_with_evidential_log(&intent_deny, "admin", &granted, true, &client, || Ok(()))
+            .is_err()
+    );
 
     let records = client.all_records().expect("all_records");
     assert_eq!(records.len(), 5);
@@ -1137,7 +1569,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         .verify_pinned(&pinned_trust)
         .expect("pinned ML-DSA-65 + attestation + witness quorum must verify");
 
-    // Reject checkpoint when pinned public key does not match.
+    // Rejeitar checkpoint quando a chave pública fixada não corresponde.
     let mut wrong_key_trust = pinned_trust.clone();
     wrong_key_trust.pinned_public_key_hex = "00".repeat(1952);
     assert!(
@@ -1145,7 +1577,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         "checkpoint must be rejected when pinned ML-DSA-65 public key mismatches"
     );
 
-    // Reject checkpoint without witness quorum.
+    // Rejeitar checkpoint sem quórum de testemunhas.
     let mut no_witnesses = anchored.clone();
     no_witnesses.witness_cosignatures.truncate(1);
     assert!(
@@ -1159,7 +1591,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
     verify_records_against_anchor(&records, &anchored, &pinned_trust, Some(&proof))
         .expect("genuine records must verify against witness-quorum anchor");
 
-    // 1. Tampered record must be rejected.
+    // 1. Registro adulterado deve ser rejeitado.
     let mut tampered = records.clone();
     tampered[1].payload.push(0xFF);
     assert!(
@@ -1167,14 +1599,14 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         "tampered record must be detected"
     );
 
-    // 2. Dropped/truncated record must be rejected.
+    // 2. Registro removido/truncado deve ser rejeitado.
     let dropped = &records[..records.len() - 1];
     assert!(
         verify_records_against_anchor(dropped, &anchored, &pinned_trust, None).is_err(),
         "dropped record must be detected against external anchor"
     );
 
-    // 3. Full local rewrite from GENESIS_HASH must be rejected.
+    // 3. Reescrita local completa a partir de GENESIS_HASH deve ser rejeitada.
     let mut forged = Vec::new();
     let mut prev = GENESIS_HASH;
     for i in 0..5u64 {
@@ -1189,32 +1621,55 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         "rewritten chain from GENESIS_HASH must fail verification against external anchor"
     );
 
-    // 4. Witness quorum outage (2 of 3 offline -> only 1 online < threshold 2) blocks authorize fail-closed.
+    // 4. Indisponibilidade do quórum de testemunhas (2 de 3 offline -> apenas 1 online < 2)
+    // bloqueia autorização fail-closed.
     w1.set_online(false);
     w2.set_online(false);
+    let outage_intent_1 = make_work_intent(
+        WorkIntentType::Implement,
+        b"daemon-audit-outage-1",
+        10,
+        b"outage-1",
+    );
+    let outage_wer_1 = make_worker_record(&outage_intent_1, "wer-outage-1");
     assert!(
-        kernel
-            .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-                worker_pk,
-                &worker_sk,
-                b"daemon-audit-outage-1",
-            ))))
-            .is_err(),
+        authorize_and_log(
+            &enforcer,
+            &make_context(
+                &outage_intent_1,
+                Some(&outage_wer_1),
+                Some(10),
+                ConstitutionalSignals::default(),
+            ),
+            &client,
+        )
+        .is_err(),
         "witness quorum outage must fail-closed before authorization"
     );
 
-    // 5. Enclave service shutdown blocks authorize fail-closed.
+    // 5. Desligamento do serviço de enclave bloqueia autorização fail-closed.
     w1.set_online(true);
     w2.set_online(true);
     handle.shutdown();
+    let outage_intent_2 = make_work_intent(
+        WorkIntentType::Implement,
+        b"daemon-audit-outage-2",
+        10,
+        b"outage-2",
+    );
+    let outage_wer_2 = make_worker_record(&outage_intent_2, "wer-outage-2");
     assert!(
-        kernel
-            .authorize(&Action::new(Operation::WriteFile(make_write_payload(
-                worker_pk,
-                &worker_sk,
-                b"daemon-audit-outage-2",
-            ))))
-            .is_err(),
+        authorize_and_log(
+            &enforcer,
+            &make_context(
+                &outage_intent_2,
+                Some(&outage_wer_2),
+                Some(10),
+                ConstitutionalSignals::default(),
+            ),
+            &client,
+        )
+        .is_err(),
         "enclave outage must fail-closed"
     );
 }

@@ -7,7 +7,6 @@ members = [
     "crates/arkhe-verify",
     "crates/arkhe-crypto",
     "crates/arkhe-boot",
-    "crates/arkhe-constitutional-enforcement",
     "crates/integration-tests",
 ]
 resolver = "2"
@@ -20,6 +19,7 @@ license = "MIT"
 [workspace.dependencies]
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-kernel = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
