@@ -31,16 +31,23 @@ sha2 = "0.10"
 rand = "0.8"
 rusqlite = "0.32"
 
+[toolchain.solidity]
+foundry_version = "v1.10.1"
+foundry_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
+solc_version = "0.8.28"
+evm_version = "cancun"
+
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos AGIEVM e da camada P2P (crates, serviços, contratos Solidity e guest zkVM)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
 p2p_services_path = "p2p/services"
 p2p_contracts_path = "p2p/contracts"
 p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
+agievm_contracts_path = "contracts/agievm"
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -127,17 +134,19 @@ license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
 
+[reserved_crates.arkhe-mmr]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
+min_rev = "b15c6cd1ab427234b3c9e12ae2cc2945a56f61c5"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Implementação normativa no_std AKG-MMR-v2"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
-
-[domain_crates.arkhe-mmr]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
-min_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
-description = "Implementação normativa no_std AKG-MMR-v2"
 
 [domain_crates.arkhe-solana-billing]
 owner_repo = "rafael-arkhe/arkhe-solana"
@@ -175,3 +184,69 @@ deprecated = true
 delegates_to = "arkhe-core"
 sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
 description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
+
+[workspaces."rafael-arkhe/arkhe-os"]
+root = "."
+ci_workflows = [".github/workflows/ci.yml"]
+exceptions = []
+
+[workspaces."rafael-arkhe/arkhe-solana"]
+root = "."
+ci_workflows = [".github/workflows/ci.yml"]
+
+[[workspaces."rafael-arkhe/arkhe-solana".exceptions]]
+path = "programs/arkhe-verify"
+reason = "Programa Solana Anchor 0.30.1 incompatível com a árvore de dependências do workspace raiz"
+ci_workflow = ".github/workflows/ci.yml"
+
+[workspaces."rafael-arkhe/quadratic-agi"]
+root = "."
+ci_workflows = [".github/workflows/ci.yml"]
+exceptions = []
+
+[workspaces."rafael-arkhe/arkhe-chain"]
+root = "."
+ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml"]
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "p2p/crates/common/arkhe-zkvm-guest"
+reason = "Alvo guest zkVM (RISC Zero) incompatível com o host Linux padrão"
+ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "verification/spdx-zk-guest"
+reason = "Alvo guest zkVM (RISC Zero) incompatível com o host Linux padrão"
+ci_workflow = ".github/workflows/security.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "apps/arkhe-shmup-unity/Tests/Conformance/native"
+reason = "Biblioteca FFI nativa de conformidade Unity compilada com target-dir isolado"
+ci_workflow = ".github/workflows/unity-conformance.yml"
+
+[workspaces."rafael-arkhe/arkhe"]
+root = "."
+ci_workflows = [
+    ".github/workflows/monorepo-ci.yml",
+    ".github/workflows/root-rust-tests.yml",
+    ".github/workflows/rust-lint-format.yml",
+]
+
+[[workspaces."rafael-arkhe/arkhe".exceptions]]
+path = "kernel"
+reason = "Kernel bare-metal no_std (edition 2024) com fronteira de toolchain isolada"
+ci_workflow = ".github/workflows/root-rust-tests.yml"
+
+[[workspaces."rafael-arkhe/arkhe".exceptions]]
+path = "arkhe-ui/src-tauri"
+reason = "Aplicativo desktop Tauri v2 com dependências nativas GTK/WebKit2GTK"
+ci_workflow = ".github/workflows/arkhe-ui-ci.yml"
+
+[[workspaces."rafael-arkhe/arkhe".exceptions]]
+path = "verification/arkhe-proof-release"
+reason = "Pipeline de release WASM com toolchain fixada 1.96.0 e perfil wasm-release"
+ci_workflow = ".github/workflows/build-verify-wasm.yml"
+
+[[workspaces."rafael-arkhe/arkhe".exceptions]]
+path = "verification/arkhe-proof-release/loader"
+reason = "Carregador nativo de admissão Sigstore/Wasmtime com Cargo.lock isolado"
+ci_workflow = ".github/workflows/build-verify-wasm.yml"
