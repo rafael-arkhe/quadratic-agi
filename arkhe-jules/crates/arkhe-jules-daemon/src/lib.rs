@@ -19,4 +19,5 @@ pub use service::{
     derive_request_identity, CreatedSession, DaemonInitError, DaemonService, ExecutedSession,
     JulesSessionExecutor, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
     CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_RECONCILE_POLL_TIMEOUT,
 };

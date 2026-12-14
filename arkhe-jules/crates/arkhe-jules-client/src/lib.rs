@@ -148,8 +148,6 @@ impl JulesClient {
         Err(JulesError::Timeout(max_polls))
     }
 
-    /// Extrai o diff unificado a partir de `session.outputs` ou de uma lista de atividades já obtida,
-    /// sem realizar novas requisições HTTP.
     pub fn extract_diff_from_session_and_activities(
         session: &Session,
         activities: &[Activity],
@@ -365,6 +363,7 @@ mod tests {
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -580,6 +579,7 @@ mod tests {
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -715,15 +715,16 @@ mod tests {
     }
 
     #[test]
-    fn extract_diff_from_session_and_activities_prefers_outputs_and_falls_back_to_activities() {
+    fn extract_diff_from_session_and_activities_prefers_outputs_then_falls_back_to_activities() {
         let session_with_output: Session = serde_json::from_value(serde_json::json!({
             "name": "sessions/1",
             "state": "COMPLETED",
             "outputs": [
                 {
                     "changeSet": {
+                        "source": "sources/github/owner/repo",
                         "gitPatch": {
-                            "unidiffPatch": "diff --git a/out.rs b/out.rs\n+fn out() {}\n"
+                            "unidiffPatch": "diff --git a/out.rs b/out.rs\n+output\n"
                         }
                     }
                 }
@@ -737,8 +738,9 @@ mod tests {
                 "artifacts": [
                     {
                         "changeSet": {
+                            "source": "sources/github/owner/repo",
                             "gitPatch": {
-                                "unidiffPatch": "diff --git a/act.rs b/act.rs\n+fn act() {}\n"
+                                "unidiffPatch": "diff --git a/act.rs b/act.rs\n+activity\n"
                             }
                         }
                     }
@@ -752,8 +754,8 @@ mod tests {
             &activities_with_patch,
         )
         .unwrap();
+        assert_eq!(diff, "diff --git a/out.rs b/out.rs\n+output\n");
         assert_eq!(source, "session.outputs");
-        assert!(diff.contains("fn out()"));
 
         let session_without_output: Session = serde_json::from_value(serde_json::json!({
             "name": "sessions/2",
@@ -766,12 +768,12 @@ mod tests {
                 &activities_with_patch,
             )
             .unwrap();
+        assert_eq!(fallback_diff, "diff --git a/act.rs b/act.rs\n+activity\n");
         assert_eq!(fallback_source, "activities.artifacts");
-        assert!(fallback_diff.contains("fn act()"));
 
-        assert!(matches!(
-            JulesClient::extract_diff_from_session_and_activities(&session_without_output, &[]),
-            Err(JulesError::NoDiff)
-        ));
+        let err =
+            JulesClient::extract_diff_from_session_and_activities(&session_without_output, &[])
+                .unwrap_err();
+        assert!(matches!(err, JulesError::NoDiff));
     }
 }
