@@ -12,8 +12,11 @@ on:
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
+      - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
+      - "packages/*/pyproject.toml"
+      - "tools/*/pyproject.toml"
       - "uv.lock"
       - ".github/workflows/golden-vectors.yml"
   pull_request:
@@ -27,8 +30,11 @@ on:
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
+      - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
+      - "packages/*/pyproject.toml"
+      - "tools/*/pyproject.toml"
       - "uv.lock"
       - ".github/workflows/golden-vectors.yml"
 
@@ -62,6 +68,12 @@ jobs:
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
       - name: Verify unified domain manifests and index match generator output
         run: uv run --offline --no-sync python scripts/sync_vectors.py --check
 
@@ -69,9 +81,6 @@ jobs:
     name: Verify Native Rust Golden Vector Harness
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: arkhe
 
     steps:
       - name: Checkout code
@@ -84,8 +93,6 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: arkhe
 
       - name: Run unified vector test harness
         run: |
@@ -109,12 +116,12 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: arkhe
 
       - name: Verify all domain manifests and index match unified generator
         run: python3 scripts/sync_vectors.py --check
 
       - name: Run Rust unified vector conformance tests
-        working-directory: arkhe
-        run: cargo test --locked -p arkhe-crypto --test federated_vectors
+        run: |
+          cargo test --locked -p arkhe-crypto --test federated_vectors
+          cargo test -p arkhe-rfc0002-attestation --test federated_conformance
+          cargo test -p arkhe-rfc0002-attestation --features legacy-empty-ctx-verify

@@ -107,6 +107,7 @@ class VerificationPolicy:
     allowed_cognitive_actions: tuple[str, ...] = DEFAULT_ALLOWED_COGNITIVE_ACTIONS
     require_all_episodes_passed: bool = True
     require_explicit_trusted_keys: bool = True
+    require_evaluator_receipt: bool = True
     blocked_anchors: tuple[str, ...] = DEFAULT_BLOCKED_ANCHORS
     max_prediction_error: float = 0.5
     allow_ephemeral_signing_key: bool = False
@@ -151,6 +152,7 @@ class VerificationPolicy:
         require_non_empty_constraints: bool = True,
         require_all_episodes_passed: bool = True,
         require_explicit_trusted_keys: bool = True,
+        require_evaluator_receipt: bool = True,
         allowed_cognitive_actions: Sequence[str] = DEFAULT_ALLOWED_COGNITIVE_ACTIONS,
         blocked_anchors: Sequence[str] = DEFAULT_BLOCKED_ANCHORS,
         max_prediction_error: float = 0.5,
@@ -166,6 +168,7 @@ class VerificationPolicy:
             allowed_cognitive_actions=tuple(allowed_cognitive_actions),
             require_all_episodes_passed=require_all_episodes_passed,
             require_explicit_trusted_keys=require_explicit_trusted_keys,
+            require_evaluator_receipt=require_evaluator_receipt,
             blocked_anchors=tuple(blocked_anchors),
             max_prediction_error=max_prediction_error,
             allow_ephemeral_signing_key=allow_ephemeral_signing_key,
@@ -192,6 +195,7 @@ class VerificationPolicy:
             "max_prediction_error": self.max_prediction_error,
             "profile_name": self.profile_name,
             "require_all_episodes_passed": self.require_all_episodes_passed,
+            "require_evaluator_receipt": self.require_evaluator_receipt,
             "require_explicit_trusted_keys": self.require_explicit_trusted_keys,
             "require_non_empty_constraints": self.require_non_empty_constraints,
         }
