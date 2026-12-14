@@ -44,7 +44,8 @@ pub struct ValidationEvidence {
 pub struct RsiMitigations {
     pub current_epoch: u64,
     pub constitutional_quorum: usize,
-    authorized_verifiers: Vec<VerifyingKey>,
+    authorized_verifiers: Mutex<Vec<VerifyingKey>>,
+    revoked_verifiers: Mutex<BTreeSet<[u8; 32]>>,
     consumed_evidence: Mutex<BTreeMap<[u8; 32], u64>>,
 }
 
@@ -62,7 +63,8 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: MIN_CONSTITUTIONAL_QUORUM,
-            authorized_verifiers: Vec::new(),
+            authorized_verifiers: Mutex::new(Vec::new()),
+            revoked_verifiers: Mutex::new(BTreeSet::new()),
             consumed_evidence: Mutex::new(BTreeMap::new()),
         }
     }
@@ -71,7 +73,8 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: quorum.max(MIN_CONSTITUTIONAL_QUORUM),
-            authorized_verifiers: Vec::new(),
+            authorized_verifiers: Mutex::new(Vec::new()),
+            revoked_verifiers: Mutex::new(BTreeSet::new()),
             consumed_evidence: Mutex::new(BTreeMap::new()),
         }
     }
@@ -86,9 +89,49 @@ impl RsiMitigations {
         Self {
             current_epoch,
             constitutional_quorum: quorum.max(MIN_CONSTITUTIONAL_QUORUM),
-            authorized_verifiers,
+            authorized_verifiers: Mutex::new(authorized_verifiers),
+            revoked_verifiers: Mutex::new(BTreeSet::new()),
             consumed_evidence: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Rotaciona o conjunto de verificadores autorizados e revoga chaves antigas em runtime.
+    pub fn rotate_authorized_verifiers(
+        &self,
+        new_verifiers: Vec<VerifyingKey>,
+        revoke_keys: &[[u8; 32]],
+    ) -> bool {
+        let Ok(mut revoked) = self.revoked_verifiers.lock() else {
+            return false;
+        };
+        let Ok(mut authorized) = self.authorized_verifiers.lock() else {
+            return false;
+        };
+        for key in revoke_keys {
+            revoked.insert(*key);
+        }
+        let active: Vec<VerifyingKey> = new_verifiers
+            .into_iter()
+            .filter(|vk| !revoked.contains(&vk.to_bytes()))
+            .collect();
+        if active.is_empty() {
+            return false;
+        }
+        *authorized = active;
+        true
+    }
+
+    /// Revoga imediatamente um verificador sem recompilar o portão constitucional.
+    pub fn revoke_verifier(&self, verifier_pubkey: [u8; 32]) -> bool {
+        let Ok(mut revoked) = self.revoked_verifiers.lock() else {
+            return false;
+        };
+        let Ok(mut authorized) = self.authorized_verifiers.lock() else {
+            return false;
+        };
+        revoked.insert(verifier_pubkey);
+        authorized.retain(|vk| vk.to_bytes() != verifier_pubkey);
+        true
     }
 
     pub const fn covered_invariants() -> &'static [ArkheInvariant] {
@@ -146,6 +189,19 @@ impl RsiMitigations {
         hasher.update([u8::from(update.envelope.within_constitutional_bounds)]);
 
         hasher.finalize().into()
+    }
+
+    /// Calcula o digest completo de um `RsiUpdatePackage` incluindo `guardrail_delta` e `envelope`.
+    pub fn hash_package(package: &RsiUpdatePackage) -> [u8; 32] {
+        let update = Update {
+            changes_weights: package.changes_weights,
+            changes_constitution: package.changes_constitution,
+            description: package.description.clone(),
+            package_hash: package.package_hash,
+            guardrail_delta_hash: Self::hash_guardrail_delta(&package.guardrail_delta),
+            envelope_hash: Self::hash_constitutional_envelope(&package.envelope),
+        };
+        Self::hash_update(&update)
     }
 
     /// Calcula o digest único de uma evidência para rastreamento anti-replay.
@@ -207,6 +263,9 @@ impl RsiMitigations {
         let Ok(mut consumed) = self.consumed_evidence.lock() else {
             return VerificationOutcome::Inconclusive;
         };
+        let Ok(revoked) = self.revoked_verifiers.lock() else {
+            return VerificationOutcome::Inconclusive;
+        };
 
         let min_epoch = self.current_epoch.saturating_sub(MAX_EPOCH_WINDOW);
         consumed.retain(|_, &mut epoch| epoch >= min_epoch);
@@ -252,7 +311,10 @@ impl RsiMitigations {
                 return VerificationOutcome::Fail;
             }
 
-            // 5. Verificador autorizado e distinto? (INV-ARKHE-14)
+            // 5. Verificador autorizado, não revogado e distinto? (INV-ARKHE-14)
+            if revoked.contains(&ev.verifier_public_key) {
+                return VerificationOutcome::Fail;
+            }
             let Ok(vk) = VerifyingKey::from_bytes(&ev.verifier_public_key) else {
                 return VerificationOutcome::Fail;
             };
@@ -359,11 +421,17 @@ impl GovernanceVerifier for RsiMitigations {
             });
         }
 
+        let Ok(authorized) = self.authorized_verifiers.lock() else {
+            return VerificationOutcome::Inconclusive;
+        };
+        let authorized_snapshot = authorized.clone();
+        drop(authorized);
+
         self.verify_update_internal(
             &update,
             &package.package_bytes,
             &converted,
-            &self.authorized_verifiers,
+            &authorized_snapshot,
         )
     }
 }

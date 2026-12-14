@@ -108,7 +108,7 @@ def test_cli_gate_approves_and_denies(
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
     monkeypatch.setenv(
-        "ARKHE_TRUSTED_RSI_PUBKEYS",
+        "ARKHE_TRUSTED_NOSTR_PUBKEYS",
         "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
     )
 
