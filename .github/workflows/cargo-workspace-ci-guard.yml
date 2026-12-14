@@ -1,0 +1,27 @@
+name: Guarda de Cobertura de Workspaces Cargo no CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cargo-workspace-ci-guard:
+    name: Validar cobertura de CI de todos os workspaces Cargo
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar cobertura de workspaces Cargo em .github/workflows/
+        run: python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
