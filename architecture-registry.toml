@@ -34,13 +34,9 @@ rusqlite = "0.32"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno/P2P e dos contratos CosmWasm Juno"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
-p2p_workspace = "p2p"
-p2p_crates_path = "p2p/crates"
-p2p_services_path = "p2p/services"
-p2p_contracts_path = "p2p/contracts"
-p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
+p2p_contracts_path = "contracts/p2p"
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -56,8 +52,11 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo e arkhe-mmr"
+role = "Fonte canônica para pesquisa, especificações de protocolo e o workspace P2P ativo arkhe-agi-p2p (14 crates L1–L4 e 5 serviços P2P)"
 min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+p2p_workspace = "arkhe-agi-p2p"
+p2p_crates_path = "arkhe-agi-p2p/crates"
+p2p_services_path = "arkhe-agi-p2p/services"
 
 [repositories.arkhe-os]
 repo = "rafael-arkhe/arkhe-os"
@@ -120,12 +119,19 @@ layer = "orchestration"
 description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
-license = "Apache-2.0 OR MIT"
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/l4-governance/arkhe-openclaw"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+license = "MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
+
+[domain_crates.arkhe-p2p-core]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+license = "MIT"
+description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
 
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"

@@ -1,0 +1,86 @@
+name: Arkhe AGI P2P CI
+
+on:
+  push:
+    paths:
+      - "arkhe-agi-p2p/**"
+      - "tests/golden_vectors.json"
+      - ".github/workflows/p2p-ci.yml"
+  pull_request:
+    paths:
+      - "arkhe-agi-p2p/**"
+      - "tests/golden_vectors.json"
+      - ".github/workflows/p2p-ci.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check:
+    name: Rust Workspace Check & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: arkhe-agi-p2p
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: arkhe-agi-p2p
+
+      - name: Verify Non-Empty Workspace Members
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          members = metadata.get("workspace_members", [])
+          packages = {pkg["name"] for pkg in metadata.get("packages", [])}
+          required_services = {
+              "hyperspace-node-service",
+              "omninode-service",
+              "governance-sidecar",
+              "l4-governance-gateway",
+          }
+          if not members:
+              sys.exit("ERRO: cargo metadata --no-deps retornou zero workspace_members.")
+          missing = sorted(required_services - packages)
+          if missing:
+              sys.exit(f"ERRO: servicos P2P ausentes no workspace: {missing}")
+          print(f"Workspace valido com {len(members)} membros.")
+          PY
+
+      - name: Cargo Format Check
+        run: cargo fmt --all -- --check
+
+      - name: Cargo Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo Check
+        run: cargo check --workspace
+
+      - name: Cargo Test
+        run: cargo test --workspace

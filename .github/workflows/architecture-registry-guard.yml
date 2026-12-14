@@ -23,5 +23,5 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verificar registro arquitetural canônico e manifesto constitucional
-        run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+      - name: Verificar registro arquitetural canônico, manifesto constitucional e ancestralidade de pinos Cargo
+        run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi --check-git-pin-ancestry

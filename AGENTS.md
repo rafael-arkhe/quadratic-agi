@@ -64,9 +64,9 @@ ruff check .
 ruff format --check .
 ```
 
-## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)
+## Workspace P2P Ativo (`arkhe-agi-p2p/`)
 
-Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Os artefatos históricos restantes permanecem somente para consulta em `archive/arkhe-agi-p2p/`, sem manifesto `Cargo.toml` raiz e sem workflows ativos de Cargo ou `maturin` neste repositório.
+Os 14 crates Rust P2P (L1–L4) e os 5 serviços P2P (`omninode`, `hyperspace-node`, `governance-sidecar`, `l4-governance-gateway`, `petals-relay`) são mantidos de forma canônica em `arkhe-agi-p2p/` neste repositório (`rafael-arkhe/quadratic-agi:arkhe-agi-p2p`, licença `MIT`), conforme `architecture-registry.toml`, com CI ativo em `.github/workflows/p2p-ci.yml`, `.github/workflows/l1-consensus.yml` e `.github/workflows/l4-governance.yml`. A propriedade dos contratos Solidity P2P permanece exclusivamente em `rafael-arkhe/arkhe-chain:contracts/p2p`.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
