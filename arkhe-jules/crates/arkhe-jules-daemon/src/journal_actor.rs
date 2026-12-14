@@ -58,6 +58,7 @@ enum WriteCommand {
         lease: LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -259,6 +260,7 @@ impl AsyncSqliteJournal {
                             lease,
                             policy_digest,
                             safety_clearance_hash,
+                            pre_dispatch_evidence_digest,
                             lease_expires_at,
                             reply,
                         } => {
@@ -268,6 +270,7 @@ impl AsyncSqliteJournal {
                                 &lease,
                                 policy_digest,
                                 safety_clearance_hash,
+                                pre_dispatch_evidence_digest,
                                 lease_expires_at,
                             ));
                         }
@@ -624,6 +627,7 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn acquire_lease(
         &self,
         operation_id: ContentHash,
@@ -631,6 +635,7 @@ impl AsyncSqliteJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         let lease = lease.clone();
@@ -640,6 +645,7 @@ impl AsyncSqliteJournal {
             lease,
             policy_digest,
             safety_clearance_hash,
+            pre_dispatch_evidence_digest,
             lease_expires_at,
             reply,
         })

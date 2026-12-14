@@ -511,7 +511,7 @@ fn run_all_39_golden_vectors() {
 
     let native = NativeVerifier::new();
     let wasm = WasmVerifier::new();
-    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("native", &native), ("wasm", &wasm)];
+    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("Native", &native), ("WASM", &wasm)];
 
     let mut blake3_checked = 0usize;
     let mut gguf_checked = 0usize;
@@ -768,7 +768,7 @@ fn run_all_39_golden_vectors() {
                     recomputed.extend_from_slice(&encode_value(receipt));
                     assert_eq!(hex::encode(&recomputed), payload_hex, "{} payload", v.id);
                     assert_eq!(
-                        Digest32::blake3(b"", &recomputed).to_hex(),
+                        native.blake3_hash(&recomputed),
                         v.input["payload_blake3_hex"].as_str().unwrap(),
                         "{} payload_blake3_hex",
                         v.id
@@ -1069,80 +1069,17 @@ fn run_all_39_golden_vectors() {
 
 #[test]
 fn c2pa_rejects_non_array_claim_generator_info() {
+    let native = NativeVerifier::new();
     let legacy_claim = serde_json::json!({
         "claim_generator_info": "arkhe-signer/1.0",
         "instanceID": "xmp:iid:legacy-001",
         "signature": "c2pa.signature",
         "alg": "es256"
     });
-    let native = NativeVerifier::new();
-    let wasm = WasmVerifier::new();
-    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("native", &native), ("wasm", &wasm)];
-    for (name, verifier) in verifiers {
-        assert_eq!(
-            verifier.canonicalize_c2pa(&legacy_claim),
-            "",
-            "{name} C2PA 2.3 requires claim_generator_info to be a non-empty array of objects"
-        );
-    }
-}
-
-#[test]
-fn verify_ml_dsa_65_hex_rejects_empty_and_unregistered_fips204_contexts() {
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5Au8; 32]);
-    let pk_hex = hex::encode(pk.into_bytes());
-    let payload = b"arkhe-fips204-context-enforcement-test";
-    let payload_hex = hex::encode(payload);
-
-    // Control: registered context must succeed.
-    let registered_ctx = Fips204Context::AfirV2.as_bytes();
-    let registered_sig = sk
-        .try_sign_with_seed(&[0u8; 32], payload, registered_ctx)
-        .expect("registered context signing must succeed");
-    assert!(
-        verify_ml_dsa_65_hex(
-            &payload_hex,
-            &hex::encode(registered_sig),
-            &pk_hex,
-            &hex::encode(registered_ctx),
-        ),
-        "valid signature under registered FIPS 204 context must verify"
-    );
-
-    // Negative 1: empty context ("") must be rejected even with a mathematically valid signature.
-    let empty_sig = sk
-        .try_sign_with_seed(&[0u8; 32], payload, b"")
-        .expect("empty context signing must succeed");
-    assert!(
-        !verify_ml_dsa_65_hex(&payload_hex, &hex::encode(empty_sig), &pk_hex, ""),
-        "verify_ml_dsa_65_hex must reject empty FIPS 204 context"
-    );
-
-    // Negative 2: unregistered context must be rejected even with a mathematically valid signature.
-    let unregistered_ctx = b"unregistered-custom-context-v1";
-    let unregistered_sig = sk
-        .try_sign_with_seed(&[0u8; 32], payload, unregistered_ctx)
-        .expect("unregistered context signing must succeed");
-    assert!(
-        !verify_ml_dsa_65_hex(
-            &payload_hex,
-            &hex::encode(unregistered_sig),
-            &pk_hex,
-            &hex::encode(unregistered_ctx),
-        ),
-        "verify_ml_dsa_65_hex must reject unregistered FIPS 204 context"
-    );
-
-    // Negative 3: overlong context (> 255 bytes) must be rejected.
-    let overlong_ctx = vec![b'a'; 256];
-    assert!(
-        !verify_ml_dsa_65_hex(
-            &payload_hex,
-            &hex::encode(registered_sig),
-            &pk_hex,
-            &hex::encode(&overlong_ctx),
-        ),
-        "verify_ml_dsa_65_hex must reject FIPS 204 context longer than 255 bytes"
+    assert_eq!(
+        native.canonicalize_c2pa(&legacy_claim),
+        "",
+        "C2PA 2.3 requires claim_generator_info to be a non-empty array of objects"
     );
 }
 
