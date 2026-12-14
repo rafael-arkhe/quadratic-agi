@@ -1,6 +1,6 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
-    AdmissionResult, JournalEntry, JournalError, LegacyImportReport, SqliteJournal,
+    AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport, SqliteJournal,
     SqliteJournalReader, Status,
 };
 use std::path::{Path, PathBuf};
@@ -47,64 +47,92 @@ enum WriteCommand {
         payload: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
+    FailAdmitted {
+        operation_id: ContentHash,
+        reason: String,
+        reply: oneshot::Sender<Result<(), JournalError>>,
+    },
     AcquireLease {
         operation_id: ContentHash,
         parameters_digest: ContentHash,
-        lease_id: String,
+        lease: LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        lease_expires_at: i64,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     RecordSession {
         operation_id: ContentHash,
-        lease_id: String,
+        lease: LeaseToken,
         session_name: String,
         session_url: Option<String>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkAwaitingReview {
         operation_id: ContentHash,
+        lease: LeaseToken,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkCompleted {
         operation_id: ContentHash,
+        lease: LeaseToken,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkFailed {
         operation_id: ContentHash,
+        lease: LeaseToken,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkFailedWithReason {
         operation_id: ContentHash,
+        lease: LeaseToken,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkManualReconciliation {
         operation_id: ContentHash,
+        lease: LeaseToken,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     MarkManualReconciliationWithReason {
         operation_id: ContentHash,
+        lease: LeaseToken,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
+    ExpireStaleLeasesNow {
+        reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
+    },
+    ReclaimExpiredPreSessionLease {
+        operation_id: ContentHash,
+        now_unix: i64,
+        rollback_to_admitted: bool,
+        reason: String,
+        reply: oneshot::Sender<Result<bool, JournalError>>,
+    },
     ReconcileToAwaitingReview {
         operation_id: ContentHash,
+        lease: LeaseToken,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToCompleted {
         operation_id: ContentHash,
+        lease: LeaseToken,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToFailed {
         operation_id: ContentHash,
+        lease: LeaseToken,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     PromoteToCompleted {
         operation_id: ContentHash,
+        lease_id: String,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -218,113 +246,174 @@ impl AsyncSqliteJournal {
                             let _ = reply
                                 .send(writer_journal.set_request_payload(operation_id, payload));
                         }
+                        WriteCommand::FailAdmitted {
+                            operation_id,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.fail_admitted(operation_id, &reason));
+                        }
                         WriteCommand::AcquireLease {
                             operation_id,
                             parameters_digest,
-                            lease_id,
+                            lease,
+                            policy_digest,
+                            safety_clearance_hash,
+                            lease_expires_at,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.acquire_lease(
                                 operation_id,
                                 parameters_digest,
-                                &lease_id,
+                                &lease,
+                                policy_digest,
+                                safety_clearance_hash,
+                                lease_expires_at,
                             ));
                         }
                         WriteCommand::RecordSession {
                             operation_id,
-                            lease_id,
+                            lease,
                             session_name,
                             session_url,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.record_session(
                                 operation_id,
-                                &lease_id,
+                                &lease,
                                 &session_name,
                                 session_url.as_deref(),
                             ));
                         }
                         WriteCommand::MarkAwaitingReview {
                             operation_id,
+                            lease,
                             response,
                             reply,
                         } => {
-                            let _ = reply
-                                .send(writer_journal.mark_awaiting_review(operation_id, response));
+                            let _ = reply.send(writer_journal.mark_awaiting_review(
+                                operation_id,
+                                &lease,
+                                response,
+                            ));
                         }
                         WriteCommand::MarkCompleted {
                             operation_id,
+                            lease,
                             response,
                             reply,
                         } => {
-                            let _ =
-                                reply.send(writer_journal.mark_completed(operation_id, response));
+                            let _ = reply.send(writer_journal.mark_completed(
+                                operation_id,
+                                &lease,
+                                response,
+                            ));
                         }
                         WriteCommand::MarkFailed {
                             operation_id,
+                            lease,
                             reply,
                         } => {
-                            let _ = reply.send(writer_journal.mark_failed(operation_id));
+                            let _ = reply.send(writer_journal.mark_failed(operation_id, &lease));
                         }
                         WriteCommand::MarkFailedWithReason {
                             operation_id,
+                            lease,
                             reason,
                             reply,
                         } => {
-                            let _ = reply.send(
-                                writer_journal.mark_failed_with_reason(operation_id, &reason),
-                            );
+                            let _ = reply.send(writer_journal.mark_failed_with_reason(
+                                operation_id,
+                                &lease,
+                                &reason,
+                            ));
                         }
                         WriteCommand::MarkManualReconciliation {
                             operation_id,
+                            lease,
                             reply,
                         } => {
-                            let _ =
-                                reply.send(writer_journal.mark_manual_reconciliation(operation_id));
+                            let _ = reply.send(
+                                writer_journal.mark_manual_reconciliation(operation_id, &lease),
+                            );
                         }
                         WriteCommand::MarkManualReconciliationWithReason {
                             operation_id,
+                            lease,
                             reason,
                             reply,
                         } => {
-                            let _ = reply.send(
-                                writer_journal
-                                    .mark_manual_reconciliation_with_reason(operation_id, &reason),
-                            );
+                            let _ =
+                                reply.send(writer_journal.mark_manual_reconciliation_with_reason(
+                                    operation_id,
+                                    &lease,
+                                    &reason,
+                                ));
+                        }
+                        WriteCommand::ExpireStaleLeasesNow { reply } => {
+                            let _ = reply.send(writer_journal.expire_stale_leases_now());
+                        }
+                        WriteCommand::ReclaimExpiredPreSessionLease {
+                            operation_id,
+                            now_unix,
+                            rollback_to_admitted,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.reclaim_expired_pre_session_lease(
+                                operation_id,
+                                now_unix,
+                                rollback_to_admitted,
+                                &reason,
+                            ));
                         }
                         WriteCommand::ReconcileToAwaitingReview {
                             operation_id,
+                            lease,
                             response,
                             reply,
                         } => {
-                            let _ = reply.send(
-                                writer_journal.reconcile_to_awaiting_review(operation_id, response),
-                            );
+                            let _ = reply.send(writer_journal.reconcile_to_awaiting_review(
+                                operation_id,
+                                &lease,
+                                response,
+                            ));
                         }
                         WriteCommand::ReconcileToCompleted {
                             operation_id,
+                            lease,
                             response,
                             reply,
                         } => {
-                            let _ = reply.send(
-                                writer_journal.reconcile_to_completed(operation_id, response),
-                            );
+                            let _ = reply.send(writer_journal.reconcile_to_completed(
+                                operation_id,
+                                &lease,
+                                response,
+                            ));
                         }
                         WriteCommand::ReconcileToFailed {
                             operation_id,
+                            lease,
                             reason,
                             reply,
                         } => {
-                            let _ = reply
-                                .send(writer_journal.reconcile_to_failed(operation_id, &reason));
+                            let _ = reply.send(writer_journal.reconcile_to_failed(
+                                operation_id,
+                                &lease,
+                                &reason,
+                            ));
                         }
                         WriteCommand::PromoteToCompleted {
                             operation_id,
+                            lease_id,
                             response,
                             reply,
                         } => {
-                            let _ = reply
-                                .send(writer_journal.promote_to_completed(operation_id, response));
+                            let _ = reply.send(writer_journal.promote_to_completed(
+                                operation_id,
+                                &lease_id,
+                                response,
+                            ));
                         }
                         WriteCommand::ImportLegacyJsonFile { legacy_path, reply } => {
                             let _ =
@@ -521,17 +610,37 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    pub async fn fail_admitted(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::FailAdmitted {
+            operation_id,
+            reason,
+            reply,
+        })
+        .await
+    }
+
     pub async fn acquire_lease(
         &self,
         operation_id: ContentHash,
         parameters_digest: ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        lease_expires_at: i64,
     ) -> Result<(), JournalError> {
-        let lease_id = lease_id.to_owned();
+        let lease = lease.clone();
         self.send_write(|reply| WriteCommand::AcquireLease {
             operation_id,
             parameters_digest,
-            lease_id,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+            lease_expires_at,
             reply,
         })
         .await
@@ -540,16 +649,16 @@ impl AsyncSqliteJournal {
     pub async fn record_session(
         &self,
         operation_id: ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
-        let lease_id = lease_id.to_owned();
+        let lease = lease.clone();
         let session_name = session_name.to_owned();
         let session_url = session_url.map(ToOwned::to_owned);
         self.send_write(|reply| WriteCommand::RecordSession {
             operation_id,
-            lease_id,
+            lease,
             session_name,
             session_url,
             reply,
@@ -560,10 +669,13 @@ impl AsyncSqliteJournal {
     pub async fn mark_awaiting_review(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         self.send_write(|reply| WriteCommand::MarkAwaitingReview {
             operation_id,
+            lease,
             response,
             reply,
         })
@@ -573,19 +685,28 @@ impl AsyncSqliteJournal {
     pub async fn mark_completed(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         self.send_write(|reply| WriteCommand::MarkCompleted {
             operation_id,
+            lease,
             response,
             reply,
         })
         .await
     }
 
-    pub async fn mark_failed(&self, operation_id: ContentHash) -> Result<(), JournalError> {
+    pub async fn mark_failed(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+    ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         self.send_write(|reply| WriteCommand::MarkFailed {
             operation_id,
+            lease,
             reply,
         })
         .await
@@ -594,11 +715,14 @@ impl AsyncSqliteJournal {
     pub async fn mark_failed_with_reason(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         reason: &str,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::MarkFailedWithReason {
             operation_id,
+            lease,
             reason,
             reply,
         })
@@ -608,9 +732,12 @@ impl AsyncSqliteJournal {
     pub async fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         self.send_write(|reply| WriteCommand::MarkManualReconciliation {
             operation_id,
+            lease,
             reply,
         })
         .await
@@ -619,11 +746,37 @@ impl AsyncSqliteJournal {
     pub async fn mark_manual_reconciliation_with_reason(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         reason: &str,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::MarkManualReconciliationWithReason {
             operation_id,
+            lease,
+            reason,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
+        self.send_write(|reply| WriteCommand::ExpireStaleLeasesNow { reply })
+            .await
+    }
+
+    pub async fn reclaim_expired_pre_session_lease(
+        &self,
+        operation_id: ContentHash,
+        now_unix: i64,
+        rollback_to_admitted: bool,
+        reason: &str,
+    ) -> Result<bool, JournalError> {
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::ReclaimExpiredPreSessionLease {
+            operation_id,
+            now_unix,
+            rollback_to_admitted,
             reason,
             reply,
         })
@@ -633,10 +786,13 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_awaiting_review(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         self.send_write(|reply| WriteCommand::ReconcileToAwaitingReview {
             operation_id,
+            lease,
             response,
             reply,
         })
@@ -646,10 +802,13 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_completed(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         self.send_write(|reply| WriteCommand::ReconcileToCompleted {
             operation_id,
+            lease,
             response,
             reply,
         })
@@ -659,11 +818,14 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_failed(
         &self,
         operation_id: ContentHash,
+        lease: &LeaseToken,
         reason: &str,
     ) -> Result<(), JournalError> {
+        let lease = lease.clone();
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::ReconcileToFailed {
             operation_id,
+            lease,
             reason,
             reply,
         })
@@ -673,10 +835,13 @@ impl AsyncSqliteJournal {
     pub async fn promote_to_completed(
         &self,
         operation_id: ContentHash,
+        lease_id: &str,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
+        let lease_id = lease_id.to_owned();
         self.send_write(|reply| WriteCommand::PromoteToCompleted {
             operation_id,
+            lease_id,
             response,
             reply,
         })
