@@ -1,0 +1,379 @@
+{
+  "abi": [
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "contextHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "payload",
+          "type": "bytes"
+        }
+      ],
+      "name": "computeSigningDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "string",
+              "name": "model_name",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "model_version",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "context_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "payload",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "action_type",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bool",
+              "name": "is_write_action",
+              "type": "bool"
+            },
+            {
+              "internalType": "uint16",
+              "name": "risk_score",
+              "type": "uint16"
+            },
+            {
+              "internalType": "bytes32[]",
+              "name": "evidence_refs",
+              "type": "bytes32[]"
+            },
+            {
+              "internalType": "uint16",
+              "name": "evidence_coverage",
+              "type": "uint16"
+            },
+            {
+              "internalType": "bool",
+              "name": "pii_exposed",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "consent_scope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signature_scheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct Proposal",
+          "name": "proposal",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        }
+      ],
+      "name": "evaluate",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reason_code",
+              "type": "bytes32"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "string",
+                  "name": "model_name",
+                  "type": "string"
+                },
+                {
+                  "internalType": "string",
+                  "name": "model_version",
+                  "type": "string"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "policy_id",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "string",
+                  "name": "policy_version",
+                  "type": "string"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "context_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "uint16",
+                  "name": "evidence_coverage",
+                  "type": "uint16"
+                },
+                {
+                  "internalType": "uint16",
+                  "name": "risk_score",
+                  "type": "uint16"
+                },
+                {
+                  "components": [
+                    {
+                      "internalType": "bool",
+                      "name": "approved",
+                      "type": "bool"
+                    },
+                    {
+                      "internalType": "bytes32",
+                      "name": "reason_code",
+                      "type": "bytes32"
+                    },
+                    {
+                      "internalType": "bytes32",
+                      "name": "veto_hash",
+                      "type": "bytes32"
+                    },
+                    {
+                      "internalType": "bytes",
+                      "name": "signature",
+                      "type": "bytes"
+                    },
+                    {
+                      "internalType": "address",
+                      "name": "safety_signer",
+                      "type": "address"
+                    }
+                  ],
+                  "internalType": "struct SafetyDecision",
+                  "name": "safety_plane_decision",
+                  "type": "tuple"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "decision_code",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "receipt_hash",
+                  "type": "bytes32"
+                }
+              ],
+              "internalType": "struct SealedReceipt",
+              "name": "receipt",
+              "type": "tuple"
+            }
+          ],
+          "internalType": "struct GateDecision",
+          "name": "decision",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "policyId",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "policyVersion",
+      "outputs": [
+        {
+          "internalType": "string",
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "maxRiskScore",
+      "outputs": [
+        {
+          "internalType": "uint16",
+          "name": "",
+          "type": "uint16"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minEvidenceCoverage",
+      "outputs": [
+        {
+          "internalType": "uint16",
+          "name": "",
+          "type": "uint16"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minEvidenceRefs",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "contextHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "decisionCode",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "policyVersion",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint16",
+          "name": "evidenceCoverage",
+          "type": "uint16"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint16",
+          "name": "riskScore",
+          "type": "uint16"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reason_code",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "veto_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "address",
+              "name": "safety_signer",
+              "type": "address"
+            }
+          ],
+          "indexed": false,
+          "internalType": "struct SafetyDecision",
+          "name": "safetyPlaneDecision",
+          "type": "tuple"
+        }
+      ],
+      "name": "ReceiptSealed",
+      "type": "event"
+    }
+  ],
+  "abi_sha256": "8d73e6c371b04e3941a1977e18186d2b0775c064a21fadc236f47256e5fb3835",
+  "contract": "AgiN1ActionGate",
+  "evm_version": "cancun",
+  "schema_version": "agievm-abi-v1",
+  "solc_version": "0.8.28"
+}
