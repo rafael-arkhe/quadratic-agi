@@ -275,7 +275,10 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     let params = ContentHash::hash(b"params-hardening");
     let policy = ContentHash::hash(b"policy-hardening");
     let clearance = ContentHash::hash(b"clearance-hardening");
-    let expiry = i64::MAX / 2;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let no_lease = LeaseToken::from_persisted("no-lease").unwrap();
     let lease_ok = LeaseToken::from_persisted("lease-ok").unwrap();
     let lease_bad = LeaseToken::from_persisted("lease-bad").unwrap();
@@ -307,7 +310,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     let op_lease = ContentHash::hash(b"op-lease");
     journal.admit_operation(op_lease, params).unwrap();
     journal
-        .acquire_lease(op_lease, params, &lease_ok, policy, clearance, expiry)
+        .acquire_lease(op_lease, params, &lease_ok, policy, clearance, now + 300)
         .unwrap();
     assert!(matches!(
         journal.set_request_payload(op_lease, b"late-payload".to_vec()),
@@ -368,7 +371,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_1,
             policy,
             clearance,
-            1_700_000_010,
+            now + 10,
         )
         .unwrap();
     let entry = journal.get_entry(&op_crash_admitted).unwrap().unwrap();
@@ -405,7 +408,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_recovered_2,
             policy,
             clearance,
-            expiry,
+            now + 300,
         )
         .unwrap();
 
@@ -420,7 +423,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_2,
             policy,
             clearance,
-            1_700_000_005,
+            now + 5,
         )
         .unwrap();
     let exp2 = journal
