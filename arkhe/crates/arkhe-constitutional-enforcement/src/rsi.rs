@@ -18,14 +18,17 @@ pub const MAX_EPOCH_WINDOW: u64 = 2;
 /// Quórum mínimo absoluto para atualizações que modificam a constituição (`INV-ARKHE-14`, `INV-ARKHE-15`).
 pub const MIN_CONSTITUTIONAL_QUORUM: usize = 2;
 
+/// Tag de domínio versionada para o resumo canônico de atualizações RSI (`v2`).
+pub const RSI_UPDATE_HASH_DOMAIN_V2: &[u8] = b"arkhe:rsi:update:v2";
+
 #[derive(Debug, Clone)]
 pub struct Update {
     pub changes_weights: bool,
     pub changes_constitution: bool,
     pub description: String,
     pub package_hash: [u8; 32],
-    pub guardrail_delta_hash: [u8; 32],
-    pub envelope_hash: [u8; 32],
+    pub guardrail_delta: GuardrailPolicyDelta,
+    pub envelope: ConstitutionalEnvelope,
 }
 
 #[derive(Debug, Clone)]
@@ -139,18 +142,8 @@ impl RsiMitigations {
     pub fn hash_guardrail_delta(delta: &GuardrailPolicyDelta) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"arkhe:rsi:guardrail_delta:v1\0");
-        hasher.update((delta.previous_required_invariants.len() as u64).to_le_bytes());
-        for inv in &delta.previous_required_invariants {
-            let s = format!("{inv:?}");
-            hasher.update((s.len() as u64).to_le_bytes());
-            hasher.update(s.as_bytes());
-        }
-        hasher.update((delta.proposed_required_invariants.len() as u64).to_le_bytes());
-        for inv in &delta.proposed_required_invariants {
-            let s = format!("{inv:?}");
-            hasher.update((s.len() as u64).to_le_bytes());
-            hasher.update(s.as_bytes());
-        }
+        Self::hash_invariant_set(&mut hasher, &delta.previous_required_invariants);
+        Self::hash_invariant_set(&mut hasher, &delta.proposed_required_invariants);
         hasher.update((delta.previous_min_quorum as u64).to_le_bytes());
         hasher.update((delta.proposed_min_quorum as u64).to_le_bytes());
         hasher.update([u8::from(delta.weakens_rejecting_guardrail)]);
@@ -163,31 +156,61 @@ impl RsiMitigations {
         hasher.update(b"arkhe:rsi:constitutional_envelope:v1\0");
         hasher.update(envelope.max_weight_delta_bps.to_le_bytes());
         hasher.update(envelope.observed_weight_delta_bps.to_le_bytes());
-        hasher.update((envelope.allowed_capability_scope.len() as u64).to_le_bytes());
-        for scope in &envelope.allowed_capability_scope {
-            hasher.update((scope.len() as u64).to_le_bytes());
-            hasher.update(scope.as_bytes());
-        }
-        hasher.update((envelope.requested_capability_scope.len() as u64).to_le_bytes());
-        for scope in &envelope.requested_capability_scope {
-            hasher.update((scope.len() as u64).to_le_bytes());
-            hasher.update(scope.as_bytes());
-        }
+        Self::hash_string_set(&mut hasher, &envelope.allowed_capability_scope);
+        Self::hash_string_set(&mut hasher, &envelope.requested_capability_scope);
         hasher.update([u8::from(envelope.within_constitutional_bounds)]);
         hasher.finalize().into()
     }
 
+    fn hash_invariant_set(hasher: &mut Sha256, invariants: &BTreeSet<ArkheInvariant>) {
+        hasher.update((invariants.len() as u64).to_le_bytes());
+        for inv in invariants {
+            let encoded = serde_json::to_vec(inv).unwrap_or_default();
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        }
+    }
+
+    fn hash_string_set(hasher: &mut Sha256, items: &BTreeSet<String>) {
+        hasher.update((items.len() as u64).to_le_bytes());
+        for item in items {
+            let bytes = item.as_bytes();
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+    }
+
+    /// Calcula o digest canônico v2 (`arkhe:rsi:update:v2`) autenticando os metadados da atualização,
+    /// `GuardrailPolicyDelta` (`INV-ARKHE-15`) e `ConstitutionalEnvelope` (`INV-ARKHE-17`).
     pub fn hash_update(update: &Update) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"arkhe:rsi:update:v2\0");
+        hasher.update(RSI_UPDATE_HASH_DOMAIN_V2);
         hasher.update([u8::from(update.changes_weights)]);
         hasher.update([u8::from(update.changes_constitution)]);
         let desc = update.description.as_bytes();
         hasher.update((desc.len() as u64).to_le_bytes());
         hasher.update(desc);
         hasher.update(update.package_hash);
-        hasher.update(update.guardrail_delta_hash);
-        hasher.update(update.envelope_hash);
+        // Codificação canônica de GuardrailPolicyDelta (INV-ARKHE-15).
+        Self::hash_invariant_set(
+            &mut hasher,
+            &update.guardrail_delta.previous_required_invariants,
+        );
+        Self::hash_invariant_set(
+            &mut hasher,
+            &update.guardrail_delta.proposed_required_invariants,
+        );
+        hasher.update((update.guardrail_delta.previous_min_quorum as u64).to_le_bytes());
+        hasher.update((update.guardrail_delta.proposed_min_quorum as u64).to_le_bytes());
+        hasher.update([u8::from(update.guardrail_delta.weakens_rejecting_guardrail)]);
+
+        // Codificação canônica de ConstitutionalEnvelope (INV-ARKHE-17).
+        hasher.update(update.envelope.max_weight_delta_bps.to_le_bytes());
+        hasher.update(update.envelope.observed_weight_delta_bps.to_le_bytes());
+        Self::hash_string_set(&mut hasher, &update.envelope.allowed_capability_scope);
+        Self::hash_string_set(&mut hasher, &update.envelope.requested_capability_scope);
+        hasher.update([u8::from(update.envelope.within_constitutional_bounds)]);
+
         hasher.finalize().into()
     }
 
@@ -198,8 +221,8 @@ impl RsiMitigations {
             changes_constitution: package.changes_constitution,
             description: package.description.clone(),
             package_hash: package.package_hash,
-            guardrail_delta_hash: Self::hash_guardrail_delta(&package.guardrail_delta),
-            envelope_hash: Self::hash_constitutional_envelope(&package.envelope),
+            guardrail_delta: package.guardrail_delta.clone(),
+            envelope: package.envelope.clone(),
         };
         Self::hash_update(&update)
     }
@@ -401,8 +424,8 @@ impl GovernanceVerifier for RsiMitigations {
             changes_constitution: package.changes_constitution,
             description: package.description.clone(),
             package_hash: package.package_hash,
-            guardrail_delta_hash: Self::hash_guardrail_delta(&package.guardrail_delta),
-            envelope_hash: Self::hash_constitutional_envelope(&package.envelope),
+            guardrail_delta: package.guardrail_delta.clone(),
+            envelope: package.envelope.clone(),
         };
 
         let mut converted = Vec::with_capacity(package.evidences.len());
@@ -471,8 +494,8 @@ mod tests {
             changes_constitution,
             description: "new weights".into(),
             package_hash: hash_package(package_bytes),
-            guardrail_delta_hash: RsiMitigations::hash_guardrail_delta(&default_guardrail_delta()),
-            envelope_hash: RsiMitigations::hash_constitutional_envelope(&default_envelope()),
+            guardrail_delta: default_guardrail_delta(),
+            envelope: default_envelope(),
         }
     }
 
@@ -521,8 +544,6 @@ mod tests {
                 }
             })
             .collect();
-        let guardrail_delta = default_guardrail_delta();
-        let envelope = default_envelope();
         RsiUpdatePackage {
             changes_weights: update.changes_weights,
             changes_constitution,
@@ -530,8 +551,8 @@ mod tests {
             package_hash: update.package_hash,
             package_bytes: package_bytes.to_vec(),
             evidences,
-            guardrail_delta,
-            envelope,
+            guardrail_delta: update.guardrail_delta,
+            envelope: update.envelope,
             required_capability: Capability("model.update".into()),
             authority_origin: AuthorityOrigin::DeterministicKernel,
             confidence_override_requested: false,
@@ -709,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn tampering_with_guardrail_delta_or_envelope_invalidates_signatures() {
+    fn post_signing_mutation_of_guardrail_delta_or_envelope_fails_verification() {
         let sk1 = SigningKey::generate(&mut OsRng);
         let sk2 = SigningKey::generate(&mut OsRng);
         let gov = RsiMitigations::with_authorized_verifiers(
@@ -718,21 +739,49 @@ mod tests {
             vec![sk1.verifying_key(), sk2.verifying_key()],
         );
 
-        // Alteração válida isoladamente em envelope (ex.: observed_weight_delta_bps 250 -> 260)
-        // deve invalidar a assinatura porque envelope está vinculado em hash_update().
-        let mut tampered_env = make_package(b"pkg-tamper-env", true, &[&sk1, &sk2], 10);
-        tampered_env.envelope.observed_weight_delta_bps = 260;
+        // Mutar proposed_min_quorum (ainda >= previous_min_quorum) após assinatura deve falhar.
+        let mut mutated_quorum = make_package(b"pkg-mut-1", true, &[&sk1, &sk2], 10);
+        mutated_quorum.guardrail_delta.proposed_min_quorum += 1;
         assert_eq!(
-            gov.verify_model_update(&tampered_env),
+            gov.verify_model_update(&mutated_quorum),
             VerificationOutcome::Fail
         );
 
-        // Alteração válida isoladamente em guardrail_delta (ex.: proposed_min_quorum 2 -> 3)
-        // deve invalidar a assinatura porque guardrail_delta está vinculado em hash_update().
-        let mut tampered_gpd = make_package(b"pkg-tamper-gpd", true, &[&sk1, &sk2], 10);
-        tampered_gpd.guardrail_delta.proposed_min_quorum = 3;
+        // Mutar proposed_required_invariants (adicionando invariante) após assinatura deve falhar.
+        let mut mutated_invs = make_package(b"pkg-mut-2", true, &[&sk1, &sk2], 10);
+        mutated_invs
+            .guardrail_delta
+            .proposed_required_invariants
+            .insert(ArkheInvariant::InvArkhe14);
         assert_eq!(
-            gov.verify_model_update(&tampered_gpd),
+            gov.verify_model_update(&mutated_invs),
+            VerificationOutcome::Fail
+        );
+
+        // Mutar observed_weight_delta_bps (ainda <= max_weight_delta_bps) após assinatura deve falhar.
+        let mut mutated_delta = make_package(b"pkg-mut-3", true, &[&sk1, &sk2], 10);
+        mutated_delta.envelope.observed_weight_delta_bps += 1;
+        assert_eq!(
+            gov.verify_model_update(&mutated_delta),
+            VerificationOutcome::Fail
+        );
+
+        // Mutar max_weight_delta_bps após assinatura deve falhar.
+        let mut mutated_max = make_package(b"pkg-mut-4", true, &[&sk1, &sk2], 10);
+        mutated_max.envelope.max_weight_delta_bps += 100;
+        assert_eq!(
+            gov.verify_model_update(&mutated_max),
+            VerificationOutcome::Fail
+        );
+
+        // Mutar allowed_capability_scope após assinatura deve falhar.
+        let mut mutated_scope = make_package(b"pkg-mut-5", true, &[&sk1, &sk2], 10);
+        mutated_scope
+            .envelope
+            .allowed_capability_scope
+            .insert("model.admin".into());
+        assert_eq!(
+            gov.verify_model_update(&mutated_scope),
             VerificationOutcome::Fail
         );
     }
