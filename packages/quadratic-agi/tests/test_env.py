@@ -99,3 +99,32 @@ def test_verify_strict_boolean_parsing():
     assert verify(task_false, "") == 0.0
     assert verify(task_false, None) == 0.0
     assert verify(task_false, 0) == 0.0
+
+
+def test_task_generator_clean_import_and_reload():
+    import importlib
+
+    import quadratic_agi.env.tasks as tasks_mod
+
+    reloaded = importlib.reload(tasks_mod)
+    assert hasattr(reloaded, "TaskGenerator")
+    gen = reloaded.TaskGenerator(seed=0)
+    assert isinstance(gen, reloaded.TaskGenerator)
+
+
+def test_quadratic_agi_public_submodules_import_cleanly():
+    import importlib
+    import pkgutil
+
+    import quadratic_agi
+
+    imported = []
+    for mod in pkgutil.walk_packages(quadratic_agi.__path__, prefix="quadratic_agi."):
+        if any(part.startswith("_") for part in mod.name.split(".")):
+            continue
+        importlib.import_module(mod.name)
+        imported.append(mod.name)
+
+    assert "quadratic_agi.env.tasks" in imported
+    assert "quadratic_agi.governance" in imported
+    assert "quadratic_agi.train.evidence" in imported

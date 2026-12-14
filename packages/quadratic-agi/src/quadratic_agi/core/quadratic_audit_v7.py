@@ -179,7 +179,7 @@ def precompute_agl_canonical(k, verbose=True):
     return canonical
 
 
-_AGL_TABLE = {}
+_AGL_TABLE: dict[int, dict[int, int]] = {}
 
 
 def _get_agl_table(k):
@@ -624,7 +624,7 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
             )
             if k >= 5 and not HAS_BOOLCRYPT:
                 print(
-                    '  Dica: instale o extra opcional para habilitar verificação AGL em k>=5: '
+                    "  Dica: instale o extra opcional para habilitar verificação AGL em k>=5: "
                     'pip install "quadratic-agi[boolcrypt]"'
                 )
         elif not sols:

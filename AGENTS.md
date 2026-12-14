@@ -56,12 +56,13 @@ Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por S
 
 ## Guardrails de Python (Ruff em toda a árvore)
 
-Workflow de CI: jobs `lint` e `test` em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]` e `[tool.ruff.lint]`, mirando Python 3.10).
+Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` e `.github/workflows/ci-quadratic.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
 
 ```bash
-pip install ruff==0.17.6
+pip install ruff==0.17.6 mypy==2.4.1
 ruff check .
 ruff format --check .
+mypy packages/quadratic-agi/src
 ```
 
 ## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)

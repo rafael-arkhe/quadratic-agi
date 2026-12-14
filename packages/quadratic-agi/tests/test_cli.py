@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
-
 from quadratic_agi import cli
 from quadratic_agi import governance as gov_mod
 
