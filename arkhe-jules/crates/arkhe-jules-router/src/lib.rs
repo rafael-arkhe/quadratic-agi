@@ -243,7 +243,8 @@ mod tests {
 
     fn verifier_keys() -> (SigningKey, TrustedKeyRegistry) {
         let key = SigningKey::from_bytes(&[7u8; 32]);
-        let mut keys = TrustedKeyRegistry::new();
+        let mut keys =
+            TrustedKeyRegistry::try_new(ContentHash::hash(b"router-test-weights")).unwrap();
         keys.register(VERIFIER_ID, SignerRole::Verifier, key.verifying_key());
         (key, keys)
     }
@@ -444,6 +445,22 @@ mod tests {
         assert_eq!(
             router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
             ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn rejects_record_with_mismatched_diff_digest() {
+        let (key, keys) = verifier_keys();
+        let mut record = sample_record();
+        record.diff_digest = ContentHash::hash(b"tampered");
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+        assert_eq!(
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            ReviewDecision::AutoReject
         );
     }
 
