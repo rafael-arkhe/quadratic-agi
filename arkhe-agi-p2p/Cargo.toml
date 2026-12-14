@@ -13,7 +13,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-arkhe-crypto = { path = "crates/common/arkhe-crypto" }
+arkhe-crypto = { path = "crates/common/arkhe-crypto", version = "0.2.0" }
 arkhe-ann-spec = { path = "crates/l4-governance/arkhe-ann-spec" }
 
 blake3 = "1.5"

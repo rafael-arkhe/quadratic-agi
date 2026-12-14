@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "arkhe-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arkhe-p2p-core",
  "ed25519-dalek",
