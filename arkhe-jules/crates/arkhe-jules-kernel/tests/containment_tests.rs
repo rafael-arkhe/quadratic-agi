@@ -182,7 +182,7 @@ impl Fixture {
             SignerRole::SafetyPlane,
             safety_plane_key.verifying_key(),
         );
-        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"pinned-model-v1")));
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"arkhe-semantic-safety-v2")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let approval_hash = approval_hash_for(&intent, &policy_digest);
@@ -212,7 +212,7 @@ impl Fixture {
             operation_id: intent.operation_id(),
             parameters_digest: intent.parameters_digest(),
             policy_digest: self.policy_digest,
-            model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
+            model_weights_hash: ContentHash::hash(b"arkhe-semantic-safety-v2"),
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: SAFETY_PLANE_1.into(),
@@ -1880,7 +1880,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         fx.approver1_key.verifying_key(),
     );
     keys_without_safety_plane
-        .set_pinned_model_weights_hash(Some(ContentHash::hash(b"pinned-model-v1")));
+        .set_pinned_model_weights_hash(Some(ContentHash::hash(b"arkhe-semantic-safety-v2")));
     let empty_store = Arc::new(InMemoryEvidenceStore::new());
     let gate_no_sp = ContainmentGate {
         policy_digest: fx.policy_digest,
@@ -1942,7 +1942,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         operation_id: fx.intent.operation_id(),
         parameters_digest: fx.intent.parameters_digest(),
         policy_digest: new_policy_digest,
-        model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
+        model_weights_hash: ContentHash::hash(b"arkhe-semantic-safety-v2"),
         issued_at: now,
         expires_at: Timestamp::from_secs(now.0 + 60),
         signer_key_id: SAFETY_PLANE_1.into(),
@@ -1978,6 +1978,70 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
             expected: fx.policy_digest,
             found: new_policy_digest,
+        })
+    );
+}
+
+#[test]
+fn trust_root_manifest_rotation_accepts_v2_and_rejects_v1_clearances() {
+    use arkhe_jules_kernel::{TrustRootKeyEntry, TrustRootManifest};
+
+    let fx = Fixture::new();
+    let root_key = SigningKey::from_bytes(&[99u8; 32]);
+    let v1_hash = ContentHash::hash(b"arkhe-semantic-safety-v1");
+    let v2_hash = ContentHash::hash(b"arkhe-semantic-safety-v2");
+
+    let manifest = TrustRootManifest::sign_with_model_weights_hash(
+        2,
+        Timestamp::now(),
+        vec![TrustRootKeyEntry {
+            key_id: SAFETY_PLANE_1.into(),
+            role: SignerRole::SafetyPlane,
+            verifying_key_hex: hex::encode(fx.safety_plane_key.verifying_key().to_bytes()),
+            kms_key_version: None,
+        }],
+        Some(v2_hash),
+        &root_key,
+    )
+    .unwrap();
+
+    let (rotated_registry, _) = manifest
+        .verify_and_build_registry(&root_key.verifying_key())
+        .unwrap();
+    assert_eq!(rotated_registry.pinned_model_weights_hash(), Some(v2_hash));
+
+    let mut gate = fx.standard_gate();
+    gate.keys = rotated_registry;
+
+    let now = Timestamp::now();
+    let v2_clearance = fx.sign_safety_clearance(&fx.intent);
+    assert_eq!(v2_clearance.model_weights_hash, v2_hash);
+    assert!(gate
+        .verify_safety_clearance(&fx.intent, &v2_clearance, now)
+        .is_ok());
+
+    let mut v1_clearance = SafetyClearance {
+        operation_id: fx.intent.operation_id(),
+        parameters_digest: fx.intent.parameters_digest(),
+        policy_digest: fx.policy_digest,
+        model_weights_hash: v1_hash,
+        issued_at: now,
+        expires_at: Timestamp::from_secs(now.0 + 60),
+        signer_key_id: SAFETY_PLANE_1.into(),
+        signature: vec![],
+    };
+    let payload = v1_clearance.signing_payload().unwrap();
+    v1_clearance.signature = fx
+        .safety_plane_key
+        .sign(payload.as_bytes())
+        .to_bytes()
+        .to_vec();
+
+    assert_eq!(
+        gate.verify_safety_clearance(&fx.intent, &v1_clearance, now),
+        Err(ContainmentRejection::ModelWeightsHashMismatch {
+            expected: v2_hash,
+            found: v1_hash,
         })
     );
 }

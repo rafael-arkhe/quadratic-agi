@@ -1056,16 +1056,17 @@ impl ContainmentGate {
                 found: evaluator_digest,
             });
         }
-        match self
-            .policy
-            .required_evidence(intent, &self.policy_digest, GatePhase::PreDispatch)
-        {
-            Ok(reqs) if reqs.is_empty() => {
-                return GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence);
-            }
-            Ok(_) => {}
-            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
-        }
+        let pre_dispatch_evidence_refs: Vec<ContentHash> =
+            match self
+                .policy
+                .required_evidence(intent, &self.policy_digest, GatePhase::PreDispatch)
+            {
+                Ok(reqs) if reqs.is_empty() => {
+                    return GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence);
+                }
+                Ok(reqs) => reqs.into_iter().filter_map(|r| r.evidence_hash).collect(),
+                Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
+            };
 
         let safety_clearance_hash = match clearance.content_hash() {
             Ok(h) => h,
@@ -1090,7 +1091,7 @@ impl ContainmentGate {
             policy_digest: self.policy_digest,
             lease_token: lease.clone(),
             safety_clearance_hash,
-            pre_dispatch_evidence_refs: Vec::new(),
+            pre_dispatch_evidence_refs,
         })
     }
 

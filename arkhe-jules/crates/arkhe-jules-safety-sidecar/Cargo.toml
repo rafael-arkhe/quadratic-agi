@@ -24,3 +24,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+unicode-general-category = { workspace = true }
+unicode-normalization = { workspace = true }
