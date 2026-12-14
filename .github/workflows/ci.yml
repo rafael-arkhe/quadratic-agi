@@ -95,6 +95,8 @@ jobs:
             run_golden_vectors: false
           - workspace: arkhe-linux/verify/arkhe-verify-host
             run_golden_vectors: false
+          - workspace: arkhe/crates/arkhe-rfc0002-attestation
+            run_golden_vectors: false
 
     defaults:
       run:

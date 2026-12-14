@@ -10,6 +10,9 @@ members = [
     "crates/arkhe-constitutional-enforcement",
     "crates/integration-tests",
 ]
+exclude = [
+    "crates/arkhe-rfc0002-attestation",
+]
 resolver = "2"
 
 [workspace.package]
