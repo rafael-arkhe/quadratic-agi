@@ -13,14 +13,6 @@ from pathlib import Path
 
 import blake3
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    PublicFormat,
-)
-
 from agi_core.infra import (
     GovernanceLeaseError,
     GovernanceSidecarClient,
@@ -32,6 +24,13 @@ from agi_core.metacognition import (
     MetacognitiveProfile,
     RollbackManager,
     VerificationOutcome,
+)
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
 )
 from quadratic_agi.env.environment import QuadraticEnv
 from quadratic_agi.env.tasks import TaskGenerator
@@ -173,9 +172,7 @@ def test_cross_language_rust_sidecar_end_to_end():
             )
             lease = client.request_gate_lease(
                 checkpoint_digest="ab" * 32,
-                profile=MetacognitiveProfile(
-                    VerificationOutcome.PASS, VerificationOutcome.PASS
-                ),
+                profile=MetacognitiveProfile(VerificationOutcome.PASS, VerificationOutcome.PASS),
                 constraint_outcomes={"safety": VerificationOutcome.PASS},
                 evidence_bundle=bundle,
             )
@@ -284,9 +281,7 @@ def test_cross_language_rust_sidecar_end_to_end():
                 digest = blake3.blake3(
                     HUMAN_QUORUM_SIG_DOMAIN + canonical_json_bytes(vote_payload)
                 ).digest()
-                sigs.append(
-                    {"operator_id": op_id, "signature_hex": op_sk.sign(digest).hex()}
-                )
+                sigs.append({"operator_id": op_id, "signature_hex": op_sk.sign(digest).hex()})
 
             quorum_res = client.submit_human_quorum_signatures(
                 proposal_id=prop_id_hex, signatures=sigs
@@ -306,7 +301,9 @@ def test_cross_language_rust_sidecar_end_to_end():
                 os.unlink(ctx["sock_path"])
 
             rb_after_crash = RollbackManager()
-            rb_after_crash.save_checkpoint("cp_crash", {"rlvr": {"committed_episodes": 0, "seed": 1}})
+            rb_after_crash.save_checkpoint(
+                "cp_crash", {"rlvr": {"committed_episodes": 0, "seed": 1}}
+            )
             policy2 = RecordingPolicy(seed=1)
             with pytest.raises(GovernanceLeaseError):
                 train_rlvr(
