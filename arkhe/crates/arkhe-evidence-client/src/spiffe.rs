@@ -1,12 +1,5 @@
 //! SPIFFE/SPIRE workload identity validation and strict X.509-SVID SAN URI extraction.
 
-use x509_cert::certificate::Version;
-use x509_cert::der::oid::AssociatedOid;
-use x509_cert::der::Decode;
-use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::SubjectAltName;
-use x509_cert::Certificate;
-
 use crate::types::EvidentialError;
 
 /// Validated SPIFFE ID of the form `spiffe://<trust-domain>/<workload-path>`.
