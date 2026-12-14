@@ -59,7 +59,7 @@ def verify_peer(peer_dir: Path) -> list[str]:
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[2]
-    default_base = repo_root / "arkhe-agi-p2p"
+    default_base = repo_root / "archive" / "arkhe-agi-p2p"
 
     parser = argparse.ArgumentParser(
         description="Valida consolidação de contratos EVM e crates P2P em arkhe-chain/p2p."

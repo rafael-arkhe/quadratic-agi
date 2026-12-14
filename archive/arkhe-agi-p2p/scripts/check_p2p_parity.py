@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verifica consolidação de contratos e crates P2P entre arkhe-chain/p2p e quadratic-agi/arkhe-agi-p2p."""
+"""Verifica consolidação de contratos e crates P2P entre arkhe-chain/p2p e quadratic-agi/archive/arkhe-agi-p2p."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def check_quadratic_consolidated(quadratic_p2p: pathlib.Path) -> list[str]:
         if sol_files:
             listed = ", ".join(str(p.relative_to(quadratic_p2p)) for p in sol_files)
             errors.append(
-                f"Contratos Solidity duplicados encontrados em quadratic-agi/arkhe-agi-p2p: {listed}"
+                f"Contratos Solidity duplicados encontrados em quadratic-agi/archive/arkhe-agi-p2p: {listed}"
             )
     if not (contracts_dir / "README.md").is_file():
         errors.append("Documentação de redirecionamento ausente: contracts/README.md")
@@ -43,7 +43,7 @@ def check_quadratic_consolidated(quadratic_p2p: pathlib.Path) -> list[str]:
         if cargo_files:
             listed = ", ".join(str(p.relative_to(quadratic_p2p)) for p in cargo_files)
             errors.append(
-                f"Crates Rust P2P duplicados encontrados em quadratic-agi/arkhe-agi-p2p: {listed}"
+                f"Crates Rust P2P duplicados encontrados em quadratic-agi/archive/arkhe-agi-p2p: {listed}"
             )
     return errors
 
@@ -58,7 +58,7 @@ def check_canonical_files(arkhe_chain_p2p: pathlib.Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Valida consolidação de contratos e crates P2P entre arkhe-chain/p2p e quadratic-agi/arkhe-agi-p2p."
+        description="Valida consolidação de contratos e crates P2P entre arkhe-chain/p2p e quadratic-agi/archive/arkhe-agi-p2p."
     )
     parser.add_argument("--arkhe-chain-p2p", type=pathlib.Path, default=None)
     parser.add_argument("--quadratic-agi-p2p", type=pathlib.Path, default=None)
