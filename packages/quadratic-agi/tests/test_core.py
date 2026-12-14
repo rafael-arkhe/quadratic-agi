@@ -390,7 +390,18 @@ def test_cli_audit_exit_codes_and_json_output(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "audit", mixed_audit)
     out_mixed = tmp_path / "mixed.json"
     capsys.readouterr()
-    code = cli.main(["audit", "--k", "3", "5", "--json", str(out_mixed), "--quiet"])
+    code = cli.main(
+        [
+            "audit",
+            "--k",
+            "3",
+            "5",
+            "--allow-indeterminate",
+            "--json",
+            str(out_mixed),
+            "--quiet",
+        ]
+    )
     captured = capsys.readouterr()
     assert code == 1
     assert "MODEL_INVALID" in captured.err

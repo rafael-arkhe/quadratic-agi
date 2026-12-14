@@ -119,6 +119,7 @@ class Mitigation:
 
 _BIP322_TAG = b"BIP0322-signed-message"
 _BIP340_CHALLENGE_TAG = b"BIP0340/challenge"
+_BIP341_TAPSIGHASH_TAG = b"TapSighash"
 _OP_RETURN_OPCODE = 0x6A
 _MAX_STANDARD_OP_RETURN_BYTES = 83
 _MLDSA65_PK_LEN = 1952
@@ -745,6 +746,103 @@ def compute_bip322_to_spend_txid(
     return _sha256d(tx)[::-1].hex()
 
 
+def compute_bip322_to_sign_sighash(
+    to_spend_txid: str,
+    script_pubkey_hex: str,
+) -> bytes:
+    """
+    Calcula o sighash de 32 bytes da transação virtual BIP-322 `to_sign`.
+
+    A transação virtual `to_sign` tem:
+      - nVersion = 0
+      - 1 entrada gastando `to_spend_txid` (ordem interna) em vout = 0 com nSequence = 0
+      - 1 saída de valor 0 com scriptPubKey = OP_RETURN (0x6a)
+      - nLockTime = 0
+
+    Algoritmo de sighash conforme o tipo de `script_pubkey`:
+      - P2WPKH: BIP-143 `SIGHASH_ALL` (0x01)
+      - P2TR: BIP-341 `TapSighash` com `SIGHASH_DEFAULT` (0x00)
+      - P2PK / P2PKH: legado `SIGHASH_ALL` (0x01) double-SHA256
+    """
+    to_spend_hash = bytes.fromhex(to_spend_txid)
+    if len(to_spend_hash) != 32:
+        raise ValueError("to_spend_txid deve ter exatamente 32 bytes")
+    script_pubkey = bytes.fromhex(script_pubkey_hex)
+    if not script_pubkey:
+        raise ValueError("script_pubkey_hex não pode ser vazio")
+
+    n_version = (0).to_bytes(4, "little")
+    prevout_hash_internal = to_spend_hash[::-1]
+    outpoint = prevout_hash_internal + (0).to_bytes(4, "little")
+    n_sequence = (0).to_bytes(4, "little")
+    amount = (0).to_bytes(8, "little")
+    txout_bytes = (0).to_bytes(8, "little") + b"\x01\x6a"  # nValue=0, OP_RETURN
+    n_locktime = (0).to_bytes(4, "little")
+
+    # P2WPKH: OP_0 PUSH20 <20-byte keyhash> -> BIP-143 SIGHASH_ALL (0x01)
+    if len(script_pubkey) == 22 and script_pubkey[0] == 0x00 and script_pubkey[1] == 0x14:
+        script_code = b"\x19\x76\xa9\x14" + script_pubkey[2:22] + b"\x88\xac"
+        preimage = b"".join([
+            n_version,
+            _sha256d(outpoint),                 # hashPrevouts
+            _sha256d(n_sequence),               # hashSequence
+            outpoint,                           # outpoint
+            script_code,                        # scriptCode (CompactSize 0x19 + P2PKH)
+            amount,                             # value of spent output (0)
+            n_sequence,                         # nSequence
+            _sha256d(txout_bytes),              # hashOutputs
+            n_locktime,                         # nLockTime
+            (1).to_bytes(4, "little"),          # nHashType = SIGHASH_ALL (0x01)
+        ])
+        return _sha256d(preimage)
+
+    # P2TR: OP_1 PUSH32 <32-byte x-only pubkey> -> BIP-341 TapSighash (SIGHASH_DEFAULT = 0x00)
+    if len(script_pubkey) == 34 and script_pubkey[0] == 0x51 and script_pubkey[1] == 0x20:
+        sigmsg = b"".join([
+            b"\x00",                                                        # epoch = 0x00
+            b"\x00",                                                        # hash_type = SIGHASH_DEFAULT
+            n_version,                                                      # nVersion = 0
+            n_locktime,                                                     # nLockTime = 0
+            hashlib.sha256(outpoint).digest(),                              # sha_prevouts
+            hashlib.sha256(amount).digest(),                                # sha_amounts
+            hashlib.sha256(
+                _encode_compact_size(len(script_pubkey)) + script_pubkey
+            ).digest(),                                                     # sha_scriptpubkeys
+            hashlib.sha256(n_sequence).digest(),                            # sha_sequences
+            hashlib.sha256(txout_bytes).digest(),                           # sha_outputs
+            b"\x00",                                                        # spend_type = 0 (key-path, no annex)
+            (0).to_bytes(4, "little"),                                      # input_index = 0
+        ])
+        return _tagged_hash(_BIP341_TAPSIGHASH_TAG, sigmsg)
+
+    # P2PKH ou P2PK -> legado SIGHASH_ALL (0x01) double-SHA256
+    is_p2pkh = (
+        len(script_pubkey) == 25
+        and script_pubkey[:3] == b"\x76\xa9\x14"
+        and script_pubkey[23:] == b"\x88\xac"
+    )
+    is_p2pk = (
+        (len(script_pubkey) == 35 and script_pubkey[0] == 0x21 and script_pubkey[34] == 0xAC)
+        or (len(script_pubkey) == 67 and script_pubkey[0] == 0x41 and script_pubkey[66] == 0xAC)
+    )
+    if is_p2pkh or is_p2pk:
+        preimage = b"".join([
+            n_version,                                                      # nVersion = 0
+            b"\x01",                                                        # txin count = 1
+            outpoint,                                                       # prevout (txid internal + vout 0)
+            _encode_compact_size(len(script_pubkey)),                       # scriptCode len
+            script_pubkey,                                                  # scriptCode
+            n_sequence,                                                     # nSequence = 0
+            b"\x01",                                                        # txout count = 1
+            txout_bytes,                                                    # txout (value 0 + OP_RETURN)
+            n_locktime,                                                     # nLockTime = 0
+            (1).to_bytes(4, "little"),                                      # nHashType = SIGHASH_ALL (0x01)
+        ])
+        return _sha256d(preimage)
+
+    raise ValueError("formato de script_pubkey não suportado para BIP-322")
+
+
 @runtime_checkable
 class FalsifierRunner(Protocol):
     """Protocolo plugável para executores de falsificadores com evidências externas."""
@@ -945,12 +1043,15 @@ class FixtureFalsifierRunner:
                 script_pubkey = bytes.fromhex(script_pubkey_hex)
                 pk = bytes.fromhex(pk_hex)
                 sig = bytes.fromhex(sig_hex)
-                txid_bytes = bytes.fromhex(to_spend_txid)
+                sighash = compute_bip322_to_sign_sighash(
+                    to_spend_txid=to_spend_txid,
+                    script_pubkey_hex=script_pubkey_hex,
+                )
             except ValueError:
                 return False
             if not hmac.compare_digest(expected_txid, to_spend_txid.lower()):
                 return False
-            if not _verify_secp256k1_script_signature(script_pubkey, pk, txid_bytes, sig):
+            if not _verify_secp256k1_script_signature(script_pubkey, pk, sighash, sig):
                 return False
         return True
 

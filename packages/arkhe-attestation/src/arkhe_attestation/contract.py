@@ -292,19 +292,6 @@ class Attestation:
             "signer_public_key": (
                 self.signer_public_key.hex() if self.signer_public_key is not None else None
             ),
-            "signature": (self.signature.hex() if self.signature is not None else None),
-            "ed25519_public_key": (
-                self.ed25519_public_key.hex() if self.ed25519_public_key is not None else None
-            ),
-            "ed25519_signature": (
-                self.ed25519_signature.hex() if self.ed25519_signature is not None else None
-            ),
-            "mldsa65_public_key": (
-                self.mldsa65_public_key.hex() if self.mldsa65_public_key is not None else None
-            ),
-            "mldsa65_signature": (
-                self.mldsa65_signature.hex() if self.mldsa65_signature is not None else None
-            ),
         }
         for field_name in _HYBRID_BYTES_FIELDS:
             value = getattr(self, field_name)

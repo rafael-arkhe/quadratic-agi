@@ -28,6 +28,8 @@ from q_agi.core.mitigations import (
     _tagged_hash,
     adoptable_mitigations,
     all_mitigations,
+    bip322_tagged_hash,
+    compute_bip322_to_sign_sighash,
     compute_bip322_to_spend_txid,
     make_hourglass_v2,
     make_pacts,
@@ -92,8 +94,9 @@ def _build_valid_fixtures() -> dict:
     script_pubkey_hex = "0014" + _hash160(pk_compressed).hex()
     message = "PACTs control proof"
     to_spend_txid = compute_bip322_to_spend_txid(message, script_pubkey_hex)
+    sighash = compute_bip322_to_sign_sighash(to_spend_txid, script_pubkey_hex)
     sig = sk.sign(
-        bytes.fromhex(to_spend_txid),
+        sighash,
         ec.ECDSA(utils.Prehashed(hashes.SHA256())),
     )
 
@@ -340,7 +343,8 @@ def test_bip322_supports_p2pk_p2pkh_p2wpkh_and_p2tr():
         ("p2wpkh proof", p2wpkh_spk, pk_comp),
     ]:
         txid = compute_bip322_to_spend_txid(msg, spk)
-        sig = sk.sign(bytes.fromhex(txid), ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+        sighash = compute_bip322_to_sign_sighash(txid, spk)
+        sig = sk.sign(sighash, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
         proofs.append(
             {
                 "message": msg,
@@ -358,7 +362,8 @@ def test_bip322_supports_p2pk_p2pkh_p2wpkh_and_p2tr():
     p2tr_pk_xonly, _ = _sign_bip340(p2tr_secret, b"\x00" * 32)
     p2tr_spk = "5120" + p2tr_pk_xonly.hex()
     p2tr_txid = compute_bip322_to_spend_txid("p2tr proof", p2tr_spk)
-    p2tr_pk_xonly, p2tr_sig = _sign_bip340(p2tr_secret, bytes.fromhex(p2tr_txid))
+    p2tr_sighash = compute_bip322_to_sign_sighash(p2tr_txid, p2tr_spk)
+    p2tr_pk_xonly, p2tr_sig = _sign_bip340(p2tr_secret, p2tr_sighash)
     proofs.append(
         {
             "message": "p2tr proof",
@@ -388,8 +393,12 @@ def test_bip322_rejects_unbound_public_key():
         serialization.PublicFormat.CompressedPoint,
     )
     proof = fixtures["bip322"]["signature_proofs"][0]
+    other_sighash = compute_bip322_to_sign_sighash(
+        proof["to_spend_txid"],
+        proof["script_pubkey_hex"],
+    )
     other_sig = other_sk.sign(
-        bytes.fromhex(proof["to_spend_txid"]),
+        other_sighash,
         ec.ECDSA(utils.Prehashed(hashes.SHA256())),
     )
     proof["public_key_hex"] = other_pk.hex()
@@ -399,6 +408,87 @@ def test_bip322_rejects_unbound_public_key():
     m = make_pacts(runner=runner)
     statuses = {a.name: a.status for a in m.assumptions}
     assert statuses["bip322_signing"] == "falsified"
+
+
+def test_bip322_rejects_raw_to_spend_txid_signature():
+    sk = ec.derive_private_key(0xCAFEBABE12345678, ec.SECP256K1())
+    pk_comp = sk.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.CompressedPoint,
+    )
+    pk_uncomp = sk.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+
+    p2pk_spk = "21" + pk_comp.hex() + "ac"
+    p2pkh_spk = "76a914" + _hash160(pk_uncomp).hex() + "88ac"
+    p2wpkh_spk = "0014" + _hash160(pk_comp).hex()
+
+    for msg, spk, pk_bytes in [
+        ("p2pk raw", p2pk_spk, pk_comp),
+        ("p2pkh raw", p2pkh_spk, pk_uncomp),
+        ("p2wpkh raw", p2wpkh_spk, pk_comp),
+    ]:
+        txid = compute_bip322_to_spend_txid(msg, spk)
+        raw_sig = sk.sign(bytes.fromhex(txid), ec.ECDSA(utils.Prehashed(hashes.SHA256())))
+        fixtures = _build_valid_fixtures()
+        fixtures["bip322"]["signature_proofs"] = [
+            {
+                "message": msg,
+                "script_pubkey_hex": spk,
+                "prevout_txid": "00" * 32,
+                "prevout_vout": 0xFFFFFFFF,
+                "to_spend_txid": txid,
+                "public_key_hex": pk_bytes.hex(),
+                "signature_hex": raw_sig.hex(),
+            }
+        ]
+        m = make_pacts(runner=FixtureFalsifierRunner(fixtures))
+        statuses = {a.name: a.status for a in m.assumptions}
+        assert statuses["bip322_signing"] == "falsified"
+
+    # P2TR assinado sobre to_spend_txid bruto também deve ser rejeitado
+    p2tr_secret = 0xDEADBEEF99887766
+    p2tr_pk_xonly, _ = _sign_bip340(p2tr_secret, b"\x00" * 32)
+    p2tr_spk = "5120" + p2tr_pk_xonly.hex()
+    p2tr_txid = compute_bip322_to_spend_txid("p2tr raw", p2tr_spk)
+    p2tr_pk_xonly, raw_p2tr_sig = _sign_bip340(p2tr_secret, bytes.fromhex(p2tr_txid))
+    fixtures = _build_valid_fixtures()
+    fixtures["bip322"]["signature_proofs"] = [
+        {
+            "message": "p2tr raw",
+            "script_pubkey_hex": p2tr_spk,
+            "prevout_txid": "00" * 32,
+            "prevout_vout": 0xFFFFFFFF,
+            "to_spend_txid": p2tr_txid,
+            "public_key_hex": p2tr_pk_xonly.hex(),
+            "signature_hex": raw_p2tr_sig.hex(),
+        }
+    ]
+    m = make_pacts(runner=FixtureFalsifierRunner(fixtures))
+    statuses = {a.name: a.status for a in m.assumptions}
+    assert statuses["bip322_signing"] == "falsified"
+
+
+def test_bip322_rejects_unsupported_script_pubkey_and_invalid_hex():
+    valid_txid = "aa" * 32
+    p2sh_spk = "a914" + ("11" * 20) + "87"
+
+    with pytest.raises(ValueError):
+        compute_bip322_to_sign_sighash(valid_txid, p2sh_spk)
+    with pytest.raises(ValueError):
+        compute_bip322_to_sign_sighash("not-hex", "0014" + ("22" * 20))
+    with pytest.raises(ValueError):
+        compute_bip322_to_sign_sighash("aa" * 16, "0014" + ("22" * 20))
+
+    fixtures = _build_valid_fixtures()
+    txid = compute_bip322_to_spend_txid("p2sh", p2sh_spk)
+    fixtures["bip322"]["signature_proofs"][0]["message"] = "p2sh"
+    fixtures["bip322"]["signature_proofs"][0]["script_pubkey_hex"] = p2sh_spk
+    fixtures["bip322"]["signature_proofs"][0]["to_spend_txid"] = txid
+    runner = FixtureFalsifierRunner(fixtures)
+    assert runner.run("PACTs", "bip322_signing", "signature_verification") is False
 
 
 def test_ripemd160_pure_fallback_matches_vectors(monkeypatch):
