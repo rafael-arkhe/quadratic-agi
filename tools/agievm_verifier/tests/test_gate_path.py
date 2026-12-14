@@ -1,0 +1,881 @@
+"""Testes do caminho de portão S1/S2/S3 e do verificador independente AGIEVM Stage 0."""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agievm_verifier.abi import (
+    RECEIPT_ANCHORED_SIGNATURE,
+    RECEIPT_ANCHORED_TOPIC,
+    SELECTOR_CARD,
+    SELECTOR_CHAT,
+    SELECTOR_COMPUTE_MESSAGE_HASH,
+    SELECTOR_EXECUTE_ACTION,
+    SELECTOR_IS_ACTION_ALLOWED,
+    SELECTOR_MODEL_REGISTRY,
+    SELECTOR_REPLAY,
+    SELECTOR_RESOLVE,
+    SELECTOR_SET_MODEL,
+    SELECTOR_VERIFY,
+    Answer,
+    GateResult,
+    ReasonCodes,
+    ReceiptAnchoredEvent,
+    bytes_to_hex,
+    compute_message_hash_local,
+    compute_receipt_hash,
+    decode_answer,
+    decode_card,
+    decode_execute_action_calldata,
+    decode_gate_result,
+    decode_receipt_anchored_log,
+    decode_resolve,
+    encode_address,
+    encode_answer,
+    encode_bytes32,
+    encode_bytes_tail,
+    encode_card,
+    encode_card_return,
+    encode_chat,
+    encode_compute_message_hash,
+    encode_execute_action,
+    encode_gate_result,
+    encode_is_action_allowed,
+    encode_receipt_anchored_log,
+    encode_replay,
+    encode_resolve,
+    encode_set_model,
+    encode_uint256,
+    encode_verify,
+    function_selector,
+    hex_to_bytes,
+    keccak256,
+)
+from agievm_verifier.client import (
+    ReceiptVerificationError,
+    build_signed_action_request,
+    verify_stage0_receipt,
+)
+from agievm_verifier.rpc import JsonRpcClient
+from agievm_verifier.signing import (
+    SECP256K1_HALF_N,
+    SECP256K1_N,
+    derive_signer_address,
+    make_high_s_malleable,
+    sign_digest_low_s,
+    verify_ecdsa_signature,
+)
+
+VERIFIER_ROOT = Path(__file__).resolve().parents[1]
+VERIFY_RECEIPT_SCRIPT = VERIFIER_ROOT / "verify_receipt.py"
+SRC_DIR = VERIFIER_ROOT / "src" / "agievm_verifier"
+
+# Constantes alinhadas com ActionGate.t.sol (rafael-arkhe/arkhe-chain)
+CHAIN_ID = 421614  # Arbitrum Sepolia
+SIGNER_PK = (0xA11CE).to_bytes(32, "big")
+OTHER_PK = (0xB0B).to_bytes(32, "big")
+
+SAFETY_PLANE_ADDR = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+VERIFIER_ADDR = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512"
+REGISTRY_ADDR = "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0"
+MOCK_MODEL_ADDR = "0xcf7ed3acca5a467e9e704c703e8d87f634fb0fc9"
+GATE_ADDR = "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707"
+
+GATE_VERSION = keccak256(b"agievm-stage0-v0.1.0")
+POLICY_ID = keccak256(b"policy-stage0-default")
+MODEL_ID = keccak256(b"chatevm-mock-v0")
+PROPOSAL_HASH = keccak256(b"proposal-001")
+PROMPT = b"verificar acao stage0"
+DEFAULT_REPLY = b"resposta-stage0-ok"
+FIXED_SEED = keccak256(b"seed-stage0-deterministica")
+
+
+# ---------------------------------------------------------------------------
+# Simulador local do pipeline Stage 0 (espelho fiel de ActionGate.sol)
+# ---------------------------------------------------------------------------
+
+
+class Stage0GateSimulator:
+    """Espelho determinístico de ActionGate.sol + SafetyPlaneStub + ECDSAVerifier + MockChatModel."""
+
+    def __init__(self) -> None:
+        self.veto_all = False
+        self.vetoed_proposals: set[bytes] = set()
+        self.vetoed_models: set[bytes] = set()
+        self.models: dict[bytes, str] = {MODEL_ID: MOCK_MODEL_ADDR}
+        self.last_nonce: dict[bytes, int] = {}
+        self.default_reply = DEFAULT_REPLY
+        self.fixed_seed = FIXED_SEED
+        self.card_text = "mock-chatevm-stage0"
+
+        self.verifier_call_count = 0
+        self.chat_call_count = 0
+        self.replay_call_count = 0
+        self.emitted_logs: list[dict[str, Any]] = []
+
+    def is_action_allowed(self, proposal_hash: bytes, model_id: bytes) -> tuple[bool, bytes]:
+        if (
+            self.veto_all
+            or proposal_hash in self.vetoed_proposals
+            or model_id in self.vetoed_models
+        ):
+            return False, ReasonCodes.REJECTED_SAFETY_PLANE
+        return True, ReasonCodes.APPROVED
+
+    def _rejected(self, reason_code: bytes) -> GateResult:
+        return GateResult(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=b"\x00" * 32,
+            chat_seed=b"\x00" * 32,
+            reply_hash=b"\x00" * 32,
+            reply=b"",
+        )
+
+    def execute_action_calldata(self, calldata: bytes) -> GateResult:
+        args = decode_execute_action_calldata(calldata)
+        return self.execute_action(
+            proposal_hash=args["proposal_hash"],
+            model_id=args["model_id"],
+            nonce=args["nonce"],
+            prompt=args["prompt"],
+            signature=args["signature"],
+            pubkey=args["pubkey"],
+            signature_scheme=args["signature_scheme"],
+        )
+
+    def execute_action(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        nonce: int,
+        prompt: bytes,
+        signature: bytes,
+        pubkey: bytes,
+        signature_scheme: bytes,
+    ) -> GateResult:
+        # 1. Plano de segurança (SafetyPlaneStub)
+        allowed, safety_reason = self.is_action_allowed(proposal_hash, model_id)
+        if not allowed:
+            return self._rejected(safety_reason)
+
+        # 2. Verificação de assinatura (ISignatureVerifier)
+        self.verifier_call_count += 1
+        message_hash = compute_message_hash_local(
+            chain_id=CHAIN_ID,
+            gate_address=GATE_ADDR,
+            gate_version=GATE_VERSION,
+            policy_id=POLICY_ID,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            prompt=prompt,
+        )
+        valid_sig, verify_reason = verify_ecdsa_signature(
+            message_hash=message_hash,
+            signature=signature,
+            pubkey=pubkey,
+            signature_scheme=signature_scheme,
+        )
+        if not valid_sig:
+            return self._rejected(verify_reason)
+
+        # 3. Nonce monotônico por signatário + esquema
+        signer_key = keccak256(signature_scheme + pubkey)
+        if nonce <= self.last_nonce.get(signer_key, 0):
+            return self._rejected(ReasonCodes.REJECTED_REPLAY_NONCE)
+
+        # 4. Resolução do modelo no ModelRegistry
+        model_addr = self.models.get(model_id)
+        if not model_addr:
+            return self._rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL)
+
+        # 5. Atualiza nonce e invoca IChatModel.chat(bytes)
+        self.last_nonce[signer_key] = nonce
+        self.chat_call_count += 1
+        answer = Answer(read=prompt, reply=self.default_reply, seed=self.fixed_seed)
+
+        # 6. Ancora ReceiptAnchored
+        reply_hash = keccak256(answer.reply)
+        receipt_hash = compute_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            chat_seed=answer.seed,
+            reply_hash=reply_hash,
+            gate_version=GATE_VERSION,
+            policy_id=POLICY_ID,
+            signature_scheme=signature_scheme,
+        )
+        event = ReceiptAnchoredEvent(
+            receipt_hash=receipt_hash,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            chat_seed=answer.seed,
+            reply_hash=reply_hash,
+            gate_version=GATE_VERSION,
+            policy_id=POLICY_ID,
+            signature_scheme=signature_scheme,
+            emitter=GATE_ADDR,
+        )
+        self.emitted_logs.append(encode_receipt_anchored_log(event, GATE_ADDR))
+
+        return GateResult(
+            approved=True,
+            reason_code=ReasonCodes.APPROVED,
+            receipt_hash=receipt_hash,
+            chat_seed=answer.seed,
+            reply_hash=reply_hash,
+            reply=answer.reply,
+        )
+
+
+class MockJsonRpcServer:
+    """Servidor JSON-RPC HTTP local mínimo para validar S3 e `verify_receipt.py`."""
+
+    def __init__(
+        self,
+        *,
+        tx_receipts: dict[str, dict[str, Any]],
+        models: dict[bytes, str],
+        replay_handler: Any,
+        card_text: str = "mock-chatevm-stage0",
+    ) -> None:
+        self.tx_receipts = tx_receipts
+        self.models = models
+        self.replay_handler = replay_handler
+        self.card_text = card_text
+        self.requests: list[dict[str, Any]] = []
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> MockJsonRpcServer:
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                parent.requests.append(req)
+                method = req.get("method")
+                params = req.get("params", [])
+                req_id = req.get("id", 1)
+
+                try:
+                    result = parent._dispatch(method, params)
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+                except Exception as exc:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": str(exc)},
+                    }
+
+                body = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def _dispatch(self, method: str, params: list[Any]) -> Any:
+        if method == "eth_chainId":
+            return hex(CHAIN_ID)
+        if method == "eth_getTransactionReceipt":
+            return self.tx_receipts.get(params[0])
+        if method == "eth_call":
+            call_obj = params[0]
+            to = call_obj["to"].lower()
+            data = hex_to_bytes(call_obj["data"])
+            selector = data[:4]
+
+            if to == GATE_ADDR and selector == SELECTOR_MODEL_REGISTRY:
+                return bytes_to_hex(encode_address(REGISTRY_ADDR))
+
+            if to == REGISTRY_ADDR and selector == SELECTOR_RESOLVE:
+                model_id = data[4:36]
+                resolved = self.models.get(model_id, "0x" + ("00" * 20))
+                return bytes_to_hex(encode_address(resolved))
+
+            if to == MOCK_MODEL_ADDR and selector == SELECTOR_REPLAY:
+                body = data[4:]
+                prompt_offset = int.from_bytes(body[0:32], "big")
+                seed = body[32:64]
+                prompt_len = int.from_bytes(body[prompt_offset : prompt_offset + 32], "big")
+                prompt = body[prompt_offset + 32 : prompt_offset + 32 + prompt_len]
+                answer = self.replay_handler(prompt, seed)
+                return bytes_to_hex(encode_answer(answer))
+
+            if to == MOCK_MODEL_ADDR and selector == SELECTOR_CARD:
+                return bytes_to_hex(encode_card_return(self.card_text))
+
+            raise RuntimeError(f"eth_call não mapeada: to={to}, selector={selector.hex()}")
+
+        raise RuntimeError(f"Método JSON-RPC não suportado: {method}")
+
+
+# ---------------------------------------------------------------------------
+# 1. Paridade de ABI canônica (IChatModel, ModelRegistry, ActionGate)
+# ---------------------------------------------------------------------------
+
+
+def test_stage0_selectors_and_event_topic_parity() -> None:
+    assert SELECTOR_CHAT == function_selector("chat(bytes)")
+    assert SELECTOR_REPLAY == function_selector("replay(bytes,bytes32)")
+    assert SELECTOR_CARD == function_selector("card()")
+    assert SELECTOR_RESOLVE == function_selector("resolve(bytes32)")
+    assert SELECTOR_SET_MODEL == function_selector("setModel(bytes32,address)")
+    assert SELECTOR_COMPUTE_MESSAGE_HASH == function_selector(
+        "computeMessageHash(bytes32,bytes32,uint256,bytes)"
+    )
+    assert SELECTOR_EXECUTE_ACTION == function_selector(
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+    )
+    assert SELECTOR_IS_ACTION_ALLOWED == function_selector("isActionAllowed(bytes32,bytes32)")
+    assert SELECTOR_VERIFY == function_selector("verify(bytes32,bytes,bytes,bytes32)")
+    assert RECEIPT_ANCHORED_TOPIC == keccak256(RECEIPT_ANCHORED_SIGNATURE.encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        b"",
+        b"a",
+        b"x" * 31,
+        b"x" * 32,
+        b"x" * 33,
+        b"verificar acao stage0 com acentuacao utf-8 e mais de 64 bytes para testar padding!",
+    ],
+)
+def test_canonical_abi_bytes_and_answer_tuple_roundtrip(prompt: bytes) -> None:
+    # chat(bytes) layout: selector(4) || offset(0x20) || len || padded(prompt)
+    chat_cd = encode_chat(prompt)
+    expected_chat = SELECTOR_CHAT + encode_uint256(32) + encode_bytes_tail(prompt)
+    assert chat_cd == expected_chat
+    assert (len(chat_cd) - 4) % 32 == 0
+
+    # replay(bytes,bytes32) layout: selector(4) || offset(0x40) || seed(32) || len || padded(prompt)
+    replay_cd = encode_replay(prompt, FIXED_SEED)
+    expected_replay = (
+        SELECTOR_REPLAY
+        + encode_uint256(64)
+        + encode_bytes32(FIXED_SEED)
+        + encode_bytes_tail(prompt)
+    )
+    assert replay_cd == expected_replay
+    assert (len(replay_cd) - 4) % 32 == 0
+
+    # Answer(bytes read, bytes reply, bytes32 seed) tuple round-trip
+    answer = Answer(read=prompt, reply=DEFAULT_REPLY, seed=FIXED_SEED)
+    encoded_answer = encode_answer(answer)
+    assert len(encoded_answer) % 32 == 0
+    # Top-level offset 0x20, inner read offset 0x60, seed at 0x20 + 0x40
+    assert int.from_bytes(encoded_answer[0:32], "big") == 32
+    assert int.from_bytes(encoded_answer[32:64], "big") == 96
+    assert encoded_answer[96:128] == FIXED_SEED
+    assert decode_answer(encoded_answer) == answer
+
+
+def test_canonical_abi_card_registry_gate_result_and_auxiliary_encoders() -> None:
+    assert encode_card() == SELECTOR_CARD
+    assert decode_card(encode_card_return("mock-chatevm-stage0")) == "mock-chatevm-stage0"
+
+    resolve_cd = encode_resolve(MODEL_ID)
+    assert resolve_cd == SELECTOR_RESOLVE + MODEL_ID
+    assert decode_resolve(encode_address(MOCK_MODEL_ADDR)) == MOCK_MODEL_ADDR
+
+    set_model_cd = encode_set_model(MODEL_ID, MOCK_MODEL_ADDR)
+    assert set_model_cd == SELECTOR_SET_MODEL + MODEL_ID + encode_address(MOCK_MODEL_ADDR)
+
+    msg_hash_cd = encode_compute_message_hash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT)
+    assert msg_hash_cd[:4] == SELECTOR_COMPUTE_MESSAGE_HASH
+    assert (len(msg_hash_cd) - 4) % 32 == 0
+
+    allowed_cd = encode_is_action_allowed(PROPOSAL_HASH, MODEL_ID)
+    assert allowed_cd == SELECTOR_IS_ACTION_ALLOWED + PROPOSAL_HASH + MODEL_ID
+
+    sig = sign_digest_low_s(SIGNER_PK, keccak256(b"msg"))
+    pubkey = derive_signer_address(SIGNER_PK)
+    verify_cd = encode_verify(keccak256(b"msg"), sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1)
+    assert verify_cd[:4] == SELECTOR_VERIFY
+    assert (len(verify_cd) - 4) % 32 == 0
+
+    gate_res = GateResult(
+        approved=True,
+        reason_code=ReasonCodes.APPROVED,
+        receipt_hash=keccak256(b"r"),
+        chat_seed=FIXED_SEED,
+        reply_hash=keccak256(DEFAULT_REPLY),
+        reply=DEFAULT_REPLY,
+    )
+    encoded_res = encode_gate_result(gate_res)
+    assert len(encoded_res) % 32 == 0
+    assert decode_gate_result(encoded_res) == gate_res
+
+
+# ---------------------------------------------------------------------------
+# 2. S1: Assinatura ECDSA low-s estrita e codificação de requisição
+# ---------------------------------------------------------------------------
+
+
+def test_s1_low_s_signing_and_execute_action_encoding() -> None:
+    for nonce in range(1, 20):
+        req = build_signed_action_request(
+            chain_id=CHAIN_ID,
+            gate_address=GATE_ADDR,
+            gate_version=GATE_VERSION,
+            policy_id=POLICY_ID,
+            proposal_hash=PROPOSAL_HASH,
+            model_id=MODEL_ID,
+            nonce=nonce,
+            prompt=PROMPT,
+            private_key=SIGNER_PK,
+        )
+        assert len(req.signature) == 65
+        assert len(req.pubkey) == 20
+        s = int.from_bytes(req.signature[32:64], "big")
+        v = req.signature[64]
+        assert 1 <= s <= SECP256K1_HALF_N
+        assert v in (27, 28)
+
+        valid, reason = verify_ecdsa_signature(
+            req.message_hash, req.signature, req.pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        )
+        assert valid is True
+        assert reason == ReasonCodes.APPROVED
+
+        decoded = decode_execute_action_calldata(req.calldata)
+        assert decoded["proposal_hash"] == PROPOSAL_HASH
+        assert decoded["model_id"] == MODEL_ID
+        assert decoded["nonce"] == nonce
+        assert decoded["prompt"] == PROMPT
+        assert decoded["signature"] == req.signature
+        assert decoded["pubkey"] == req.pubkey
+        assert decoded["signature_scheme"] == ReasonCodes.SCHEME_ECDSA_SECP256K1
+
+
+# ---------------------------------------------------------------------------
+# 3. S2: Caminhos de aprovação e rejeição (high-s, veto, nonce, esquema)
+# ---------------------------------------------------------------------------
+
+
+def test_s2_valid_low_s_signature_approves_and_calls_chat_once() -> None:
+    gate = Stage0GateSimulator()
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    res = gate.execute_action_calldata(req.calldata)
+
+    assert res.approved is True
+    assert res.reason_code == ReasonCodes.APPROVED
+    assert res.chat_seed == FIXED_SEED
+    assert res.reply_hash == keccak256(DEFAULT_REPLY)
+    assert res.reply == DEFAULT_REPLY
+    assert gate.chat_call_count == 1
+    assert len(gate.emitted_logs) == 1
+
+    decoded_event = decode_receipt_anchored_log(gate.emitted_logs[0])
+    assert decoded_event.receipt_hash == res.receipt_hash
+    assert decoded_event.chat_seed == FIXED_SEED
+    assert decoded_event.model_id == MODEL_ID
+
+
+def test_s2_high_s_malleable_signature_rejects_without_calling_chat() -> None:
+    gate = Stage0GateSimulator()
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    malleable_sig = make_high_s_malleable(req.signature)
+    high_s = int.from_bytes(malleable_sig[32:64], "big")
+    assert SECP256K1_HALF_N < high_s < SECP256K1_N
+
+    malleable_calldata = encode_execute_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        signature=malleable_sig,
+        pubkey=req.pubkey,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    res = gate.execute_action_calldata(malleable_calldata)
+
+    assert res.approved is False
+    assert res.reason_code == ReasonCodes.REJECTED_INVALID_SIGNATURE
+    assert res.receipt_hash == b"\x00" * 32
+    assert gate.chat_call_count == 0
+    assert len(gate.emitted_logs) == 0
+
+
+def test_s2_wrong_signer_and_invalid_v_reject_without_calling_chat() -> None:
+    gate = Stage0GateSimulator()
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        private_key=OTHER_PK,
+    )
+    res_wrong_signer = gate.execute_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        signature=req.signature,
+        pubkey=derive_signer_address(SIGNER_PK),
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    assert res_wrong_signer.approved is False
+    assert res_wrong_signer.reason_code == ReasonCodes.REJECTED_INVALID_SIGNATURE
+    assert gate.chat_call_count == 0
+
+    bad_v_sig = req.signature[:64] + bytes([0])
+    res_bad_v = gate.execute_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        signature=bad_v_sig,
+        pubkey=req.pubkey,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    assert res_bad_v.approved is False
+    assert res_bad_v.reason_code == ReasonCodes.REJECTED_INVALID_SIGNATURE
+    assert gate.chat_call_count == 0
+
+
+def test_s2_safety_plane_veto_blocks_before_verifier_and_never_calls_chat() -> None:
+    gate = Stage0GateSimulator()
+    gate.vetoed_proposals.add(PROPOSAL_HASH)
+
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    res = gate.execute_action_calldata(req.calldata)
+
+    assert res.approved is False
+    assert res.reason_code == ReasonCodes.REJECTED_SAFETY_PLANE
+    assert res.receipt_hash == b"\x00" * 32
+    assert gate.verifier_call_count == 0
+    assert gate.chat_call_count == 0
+    assert len(gate.emitted_logs) == 0
+
+
+def test_s2_unsupported_scheme_replay_nonce_and_unknown_model_never_call_chat() -> None:
+    gate = Stage0GateSimulator()
+
+    # Esquema não suportado (ED25519)
+    res_ed = gate.execute_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        signature=b"\xde\xad\xbe\xef",
+        pubkey=b"\x12\x34",
+        signature_scheme=ReasonCodes.SCHEME_ED25519,
+    )
+    assert res_ed.approved is False
+    assert res_ed.reason_code == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
+    assert gate.chat_call_count == 0
+
+    # Nonce repetido
+    req1 = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    assert gate.execute_action_calldata(req1.calldata).approved is True
+    assert gate.chat_call_count == 1
+
+    res_replay = gate.execute_action_calldata(req1.calldata)
+    assert res_replay.approved is False
+    assert res_replay.reason_code == ReasonCodes.REJECTED_REPLAY_NONCE
+    assert gate.chat_call_count == 1
+
+    # Modelo desconhecido
+    unknown_model = keccak256(b"chatevm-unknown")
+    req2 = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=unknown_model,
+        nonce=2,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    res_unknown = gate.execute_action_calldata(req2.calldata)
+    assert res_unknown.approved is False
+    assert res_unknown.reason_code == ReasonCodes.REJECTED_UNKNOWN_MODEL
+    assert gate.chat_call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. S3: Rederivação de recibo e execução do script standalone verify_receipt.py
+# ---------------------------------------------------------------------------
+
+
+def test_s3_receipt_rederivation_and_standalone_verify_receipt_cli(tmp_path: Path) -> None:
+    gate = Stage0GateSimulator()
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=7,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    res = gate.execute_action_calldata(req.calldata)
+    assert res.approved is True
+
+    tx_hash = bytes_to_hex(keccak256(b"tx-stage0-007"))
+    tx_receipt = {
+        "transactionHash": tx_hash,
+        "blockNumber": "0x10",
+        "status": "0x1",
+        "logs": gate.emitted_logs,
+    }
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={tx_hash: tx_receipt},
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        # 4a. Validação via cliente da biblioteca (JsonRpcClient + verify_stage0_receipt)
+        client = JsonRpcClient(rpc_server.url)
+        assert client.eth_chain_id() == CHAIN_ID
+
+        verified = verify_stage0_receipt(
+            client,
+            tx_hash=tx_hash,
+            prompt=PROMPT,
+            nonce=7,
+            expected_chat_seed=FIXED_SEED,
+            expected_model_id=MODEL_ID,
+            expected_receipt_hash=res.receipt_hash,
+        )
+        assert verified.model_address == MOCK_MODEL_ADDR
+        assert verified.event.chat_seed == FIXED_SEED
+        assert verified.event.model_id == MODEL_ID
+        assert verified.computed_receipt_hash == res.receipt_hash
+        assert verified.replay_answer.reply == DEFAULT_REPLY
+
+        # 4b. Validação via CLI standalone verify_receipt.py com arquivo JSON de recibo
+        receipt_file = tmp_path / "receipt.json"
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_hash,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "nonce": 7,
+                    "chat_seed": bytes_to_hex(FIXED_SEED),
+                    "model_id": bytes_to_hex(MODEL_ID),
+                    "receipt_hash": bytes_to_hex(res.receipt_hash),
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        output = json.loads(proc.stdout)
+        assert output["verified"] is True
+        assert output["chat_seed"] == bytes_to_hex(FIXED_SEED)
+        assert output["model_id"] == bytes_to_hex(MODEL_ID)
+        assert output["receipt_hash"] == bytes_to_hex(res.receipt_hash)
+        assert output["receipt_hash_rederived"] is True
+
+        # 4c. Adulteração de chat_seed esperado deve falhar no CLI
+        tampered_file = tmp_path / "tampered.json"
+        tampered_file.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_hash,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "nonce": 7,
+                    "chat_seed": bytes_to_hex(keccak256(b"seed-adulterada")),
+                }
+            ),
+            encoding="utf-8",
+        )
+        tampered_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(tampered_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert tampered_proc.returncode != 0
+        assert "chat_seed" in tampered_proc.stderr
+
+
+def test_s3_replay_mismatch_and_reverted_tx_fail_verification() -> None:
+    gate = Stage0GateSimulator()
+    req = build_signed_action_request(
+        chain_id=CHAIN_ID,
+        gate_address=GATE_ADDR,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+        private_key=SIGNER_PK,
+    )
+    res = gate.execute_action_calldata(req.calldata)
+    assert res.approved is True
+
+    tx_hash_ok = bytes_to_hex(keccak256(b"tx-mismatch"))
+    tx_hash_reverted = bytes_to_hex(keccak256(b"tx-reverted"))
+    receipts = {
+        tx_hash_ok: {
+            "transactionHash": tx_hash_ok,
+            "blockNumber": "0x20",
+            "status": "0x1",
+            "logs": gate.emitted_logs,
+        },
+        tx_hash_reverted: {
+            "transactionHash": tx_hash_reverted,
+            "blockNumber": "0x21",
+            "status": "0x0",
+            "logs": [],
+        },
+    }
+
+    def replay_tampered(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=b"resposta-adulterada", seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts=receipts,
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_tampered,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+
+        with pytest.raises(ReceiptVerificationError, match="replyHash"):
+            verify_stage0_receipt(client, tx_hash=tx_hash_ok, prompt=PROMPT, nonce=1)
+
+        with pytest.raises(ReceiptVerificationError, match="falhou on-chain"):
+            verify_stage0_receipt(client, tx_hash=tx_hash_reverted, prompt=PROMPT, nonce=1)
+
+
+# ---------------------------------------------------------------------------
+# 5. Verificação AST: zero imports de `arkhe` e `web3`
+# ---------------------------------------------------------------------------
+
+
+def _collect_imported_roots(py_file: Path) -> set[str]:
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            roots.add(node.module.split(".")[0])
+    return roots
+
+
+def test_ast_zero_arkhe_and_web3_imports_in_verify_receipt_and_package() -> None:
+    verify_imports = _collect_imported_roots(VERIFY_RECEIPT_SCRIPT)
+    forbidden = {
+        mod for mod in verify_imports if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
+    }
+    assert forbidden == set(), f"Imports proibidos em verify_receipt.py: {forbidden}"
+
+    for py_file in sorted(SRC_DIR.glob("*.py")):
+        pkg_imports = _collect_imported_roots(py_file)
+        pkg_forbidden = {
+            mod
+            for mod in pkg_imports
+            if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
+        }
+        assert pkg_forbidden == set(), f"Imports proibidos em {py_file.name}: {pkg_forbidden}"
