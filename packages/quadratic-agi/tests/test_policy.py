@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 
 import pytest
-
 from quadratic_agi.policy import (
     DEFAULT_ALLOWED_COGNITIVE_ACTIONS,
     DEFAULT_BLOCKED_ANCHORS,
@@ -170,3 +169,18 @@ def test_ephemeral_lab_key_provider_uses_csprng() -> None:
     assert k1 is not None and k2 is not None
     assert len(k1) == 32 and len(k2) == 32
     assert k1 != k2
+
+
+def test_top_level_exports_isolate_non_production_key_providers() -> None:
+    import quadratic_agi
+    from quadratic_agi import policy as policy_mod
+
+    for exported in ("EnvKeyProvider", "KeyProvider", "KeyProviderError", "VerificationPolicy"):
+        assert exported in quadratic_agi.__all__
+        assert hasattr(quadratic_agi, exported)
+        assert exported in policy_mod.__all__
+
+    for isolated in ("StaticKeyProvider", "EphemeralLabKeyProvider"):
+        assert isolated not in quadratic_agi.__all__
+        assert not hasattr(quadratic_agi, isolated)
+        assert isolated not in policy_mod.__all__

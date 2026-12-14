@@ -13,20 +13,21 @@ from __future__ import annotations
 
 import atexit
 import copy
-from dataclasses import dataclass, field, replace
-from enum import Enum
 import hmac
 import inspect
 import json
 import math
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 import blake3
 
@@ -116,9 +117,9 @@ class RustCheckpointCoordinatorClient:
     def __init__(
         self,
         *,
-        db_path: Optional[str | Path] = None,
-        restore_hooks: Optional[Mapping[str, Callable[[Any], None]]] = None,
-        capture_hooks: Optional[Mapping[str, Callable[[], Any]]] = None,
+        db_path: str | Path | None = None,
+        restore_hooks: Mapping[str, Callable[[Any], None]] | None = None,
+        capture_hooks: Mapping[str, Callable[[], Any]] | None = None,
     ) -> None:
         self._owns_temp = db_path is None
         if db_path is None:
@@ -128,8 +129,8 @@ class RustCheckpointCoordinatorClient:
         else:
             self._db_path = Path(db_path)
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._restore_hooks: Dict[str, Callable[[Any], None]] = dict(restore_hooks or {})
-        self._capture_hooks: Dict[str, Callable[[], Any]] = dict(capture_hooks or {})
+        self._restore_hooks: dict[str, Callable[[Any], None]] = dict(restore_hooks or {})
+        self._capture_hooks: dict[str, Callable[[], Any]] = dict(capture_hooks or {})
         self._init_schema()
 
     @staticmethod
@@ -179,11 +180,19 @@ class RustCheckpointCoordinatorClient:
             )
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                if conn.execute("SELECT 1 FROM cognitive_checkpoint_active WHERE id = 1").fetchone() is None:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM cognitive_checkpoint_active WHERE id = 1"
+                    ).fetchone()
+                    is None
+                ):
                     conn.execute(
                         "INSERT INTO cognitive_checkpoint_active(id, active_checkpoint_id, active_handle_token, active_digest, updated_at) VALUES(1, NULL, NULL, NULL, 0)"
                     )
-                if conn.execute("SELECT 1 FROM broker_global_kill_switch WHERE id = 1").fetchone() is None:
+                if (
+                    conn.execute("SELECT 1 FROM broker_global_kill_switch WHERE id = 1").fetchone()
+                    is None
+                ):
                     conn.execute(
                         "INSERT INTO broker_global_kill_switch(id, engaged, reason, updated_by, updated_at_ns, epoch) VALUES(1, 0, '', '', 0, 0)"
                     )
@@ -194,7 +203,7 @@ class RustCheckpointCoordinatorClient:
                 raise
 
     @property
-    def active_checkpoint_id(self) -> Optional[str]:
+    def active_checkpoint_id(self) -> str | None:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
@@ -205,7 +214,7 @@ class RustCheckpointCoordinatorClient:
         self,
         layer_name: str,
         restore_hook: Callable[[Any], None],
-        capture_hook: Optional[Callable[[], Any]] = None,
+        capture_hook: Callable[[], Any] | None = None,
     ) -> None:
         if not callable(restore_hook):
             raise TypeError(f"restore_hook para camada '{layer_name}' deve ser chamável.")
@@ -233,13 +242,20 @@ class RustCheckpointCoordinatorClient:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                ks = conn.execute("SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1").fetchone()
+                ks = conn.execute(
+                    "SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1"
+                ).fetchone()
                 if ks is None or ks[0] != 0:
-                    raise GovernanceError(f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}")
-                if conn.execute(
-                    "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
-                    (checkpoint_id,),
-                ).fetchone() is not None:
+                    raise GovernanceError(
+                        f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}"
+                    )
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
+                        (checkpoint_id,),
+                    ).fetchone()
+                    is not None
+                ):
                     raise GovernanceError(f"Checkpoint '{checkpoint_id}' já existe.")
                 conn.execute(
                     """
@@ -281,7 +297,9 @@ class RustCheckpointCoordinatorClient:
 
     def rollback(self, checkpoint_id: str) -> CheckpointHandle:
         with self._connect() as conn:
-            ks = conn.execute("SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1").fetchone()
+            ks = conn.execute(
+                "SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1"
+            ).fetchone()
             if ks is None or ks[0] != 0:
                 raise GovernanceError(f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}")
             row = conn.execute(
@@ -312,13 +330,18 @@ class RustCheckpointCoordinatorClient:
 
         if all(lname in self._capture_hooks for lname in layer_names):
             observed = {lname: self._capture_hooks[lname]() for lname in layer_names}
-            observed_digest = f"blake3:{blake3_hex(_DOMAIN_LAYER_STATE + canonical_json_bytes(observed))}"
+            observed_digest = (
+                f"blake3:{blake3_hex(_DOMAIN_LAYER_STATE + canonical_json_bytes(observed))}"
+            )
             if not hmac.compare_digest(observed_digest, live_digest):
                 with self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE;")
                     conn.execute(
                         "UPDATE broker_global_kill_switch SET engaged = 1, reason = ?, updated_by = ?, epoch = epoch + 1 WHERE id = 1",
-                        (f"post_restore_digest_mismatch:{checkpoint_id}", "quadratic-agi:coordinator"),
+                        (
+                            f"post_restore_digest_mismatch:{checkpoint_id}",
+                            "quadratic-agi:coordinator",
+                        ),
                     )
                     conn.execute("COMMIT;")
                 raise GovernanceError(
@@ -352,14 +375,14 @@ class CognitionBridgeConfig:
 
     runtime_id: str = "quadratic-agi"
     python_bin: str = sys.executable
-    runtime_dir: Optional[str] = None
+    runtime_dir: str | None = None
     worker_module: str = "arkhe_runtime.bridge_worker"
     wall_timeout_secs: float = 5.0
     cpu_limit_secs: int = 2
     policy: VerificationPolicy = field(default_factory=VerificationPolicy.strict)
-    allow_deterministic_fallback: Optional[bool] = None
-    max_prediction_error: Optional[float] = None
-    blocked_anchors: Optional[tuple[str, ...]] = None
+    allow_deterministic_fallback: bool | None = None
+    max_prediction_error: float | None = None
+    blocked_anchors: tuple[str, ...] | None = None
     trusted_nostr_pubkeys: tuple[str, ...] = ()
     blocked_actions: tuple[str, ...] = (
         "SHED_LIGHT_LOAD",
@@ -412,8 +435,8 @@ class CognitionBridgeConfig:
         cls,
         runtime_id: str = "quadratic-agi",
         *,
-        policy: Optional[VerificationPolicy] = None,
-    ) -> "CognitionBridgeConfig":
+        policy: VerificationPolicy | None = None,
+    ) -> CognitionBridgeConfig:
         base_policy = policy if policy is not None else VerificationPolicy.strict()
         runtime_dir = os.environ.get("ARKHE_RUNTIME_DIR") or None
         raw_allow_fallback = os.environ.get("ARKHE_BRIDGE_ALLOW_FALLBACK")
@@ -510,7 +533,7 @@ _HEX_LOWER_CHARS = frozenset("0123456789abcdef")
 
 
 def _resolve_trusted_pubkeys(
-    trusted_pubkeys: Optional[Sequence[str]] = None,
+    trusted_pubkeys: Sequence[str] | None = None,
 ) -> tuple[str, ...]:
     """Resolve e valida a lista obrigatória de chaves públicas Nostr BIP-340 (hex 64 chars)."""
     if trusted_pubkeys is None:
@@ -539,7 +562,7 @@ def _resolve_trusted_pubkeys(
     return tuple(validated)
 
 
-def _serialize_bounds_for_ipc(bounds: Any) -> Optional[Dict[str, int]]:
+def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
     """Serializa limites de convergência para o contrato JSON IPC do bridge_worker."""
     if bounds is None:
         return None
@@ -559,7 +582,7 @@ def _verify_rsi_evidence_via_ipc(
     trusted_pubkeys: Sequence[str],
     bounds: Any,
     config: CognitionBridgeConfig,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
@@ -572,9 +595,11 @@ def _verify_rsi_evidence_via_ipc(
     elif isinstance(bundle, Mapping):
         bundle_payload = dict(bundle)
     else:
-        raise GovernanceLeaseError("Pacote de evidências RSI deve ser um mapeamento JSON ou string.")
+        raise GovernanceLeaseError(
+            "Pacote de evidências RSI deve ser um mapeamento JSON ou string."
+        )
 
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
         "bundle": bundle_payload,
         "trusted_pubkeys": list(trusted_pubkeys),
@@ -641,10 +666,10 @@ def _verify_rsi_evidence_via_ipc(
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
-    trusted_pubkeys: Optional[Sequence[str]] = None,
+    trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
-    bridge_config: Optional[CognitionBridgeConfig] = None,
-) -> Dict[str, Any]:
+    bridge_config: CognitionBridgeConfig | None = None,
+) -> dict[str, Any]:
     """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy` ou IPC.
 
     Exige uma lista de permissão `trusted_pubkeys` não vazia (por parâmetro, via
@@ -706,7 +731,7 @@ def verify_rsi_evidence(
 
 def _deterministic_fallback_decision(
     telemetry: Mapping[str, float],
-    external_goal: Optional[str] = None,
+    external_goal: str | None = None,
 ) -> CognitiveDecision:
     cpu = float(telemetry.get("cpu_usage", 0.0))
     latency = float(telemetry.get("network_latency", 0.0))
@@ -736,9 +761,9 @@ class CognitionBridgeClient:
 
     def __init__(
         self,
-        config: Optional[CognitionBridgeConfig] = None,
+        config: CognitionBridgeConfig | None = None,
         *,
-        policy: Optional[VerificationPolicy] = None,
+        policy: VerificationPolicy | None = None,
     ) -> None:
         if config is None:
             self.config = CognitionBridgeConfig.from_env(policy=policy)
@@ -763,7 +788,7 @@ class CognitionBridgeClient:
         self,
         telemetry: Mapping[str, float],
         *,
-        external_goal: Optional[str] = None,
+        external_goal: str | None = None,
     ) -> CognitiveDecision:
         """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
         normalized_telemetry = {
@@ -780,7 +805,9 @@ class CognitionBridgeClient:
         if not self.config.runtime_dir or not Path(self.config.runtime_dir).is_dir():
             if self.config.allow_deterministic_fallback:
                 return _deterministic_fallback_decision(normalized_telemetry, external_goal)
-            raise GovernanceError("Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC.")
+            raise GovernanceError(
+                "Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC."
+            )
 
         # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
         isolated_env = {
@@ -817,9 +844,7 @@ class CognitionBridgeClient:
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
             l4_gate_allowed = (
-                bool(l4_gate.get("allowed", False))
-                if isinstance(l4_gate, Mapping)
-                else False
+                bool(l4_gate.get("allowed", False)) if isinstance(l4_gate, Mapping) else False
             )
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
@@ -844,13 +869,14 @@ class CognitionBridgeClient:
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
         evidence_bundle: Mapping[str, Any],
-        rollback_coordinator: Optional[CheckpointCoordinator] = None,
-        checkpoint_id: Optional[str] = None,
-        telemetry: Optional[Mapping[str, float]] = None,
-        external_goal: Optional[str] = None,
-        trusted_pubkeys: Optional[Sequence[str]] = None,
+        rollback_coordinator: CheckpointCoordinator | None = None,
+        checkpoint_id: str | None = None,
+        telemetry: Mapping[str, float] | None = None,
+        external_goal: str | None = None,
+        trusted_pubkeys: Sequence[str] | None = None,
     ) -> GateVerificationResult:
         """Executa o portão fail-closed: perfil + restrições + `arkhe_ann_py` + `bridge_worker`."""
+
         def _fail(reason: str) -> None:
             if rollback_coordinator is not None and checkpoint_id:
                 try:
@@ -871,16 +897,12 @@ class CognitionBridgeClient:
             )
 
         if not isinstance(constraint_outcomes, Mapping) or not constraint_outcomes:
-            _fail(
-                "Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed."
-            )
+            _fail("Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed.")
 
         for cname, outcome in constraint_outcomes.items():
             if not isinstance(outcome, VerificationOutcome) or outcome != VerificationOutcome.PASS:
                 outcome_repr = (
-                    outcome.value
-                    if isinstance(outcome, VerificationOutcome)
-                    else repr(outcome)
+                    outcome.value if isinstance(outcome, VerificationOutcome) else repr(outcome)
                 )
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome_repr}")
 
@@ -896,7 +918,7 @@ class CognitionBridgeClient:
         )
         try:
             verify_params = inspect.signature(verify_rsi_evidence).parameters
-            verify_kwargs: Dict[str, Any] = {}
+            verify_kwargs: dict[str, Any] = {}
             if "trusted_pubkeys" in verify_params:
                 verify_kwargs["trusted_pubkeys"] = effective_trusted_pubkeys
             if "bridge_config" in verify_params:

@@ -105,8 +105,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-jules-core",
- "arkhe-jules-journal",
- "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
  "clap",
  "hex",
@@ -202,6 +200,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
  "arkhe-jules-journal",
+ "arkhe-jules-kernel",
  "ed25519-dalek",
  "hex",
  "serde",

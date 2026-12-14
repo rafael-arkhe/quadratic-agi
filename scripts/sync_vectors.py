@@ -129,10 +129,7 @@ def sync_write() -> int:
         content = module.generate_content()
         module.TARGET_FILE.parent.mkdir(parents=True, exist_ok=True)
         module.TARGET_FILE.write_text(content, encoding="utf-8")
-        print(
-            f"OK: manifesto {name} atualizado em "
-            f"{module.TARGET_FILE.relative_to(REPO_ROOT)}"
-        )
+        print(f"OK: manifesto {name} atualizado em {module.TARGET_FILE.relative_to(REPO_ROOT)}")
 
     index_content = generate_vector_index.generate_content()
     generate_vector_index.INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
