@@ -63,7 +63,9 @@ def load_registry(registry_path: Path) -> dict:
     for crate_name, entry in transversal.items():
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
-                raise ValueError(f"Crate transversal {crate_name!r} sem campo obrigatório {field!r}")
+                raise ValueError(
+                    f"Crate transversal {crate_name!r} sem campo obrigatório {field!r}"
+                )
     return data
 
 
@@ -232,9 +234,7 @@ def validate_constitutional_manifest(
     elif repo_name == cm.get("canonical_repo"):
         manifest_path = repo_root / cm.get("canonical_path", "")
         errors.extend(
-            _validate_manifest_file(
-                manifest_path, cm, "Manifesto constitucional canônico ausente"
-            )
+            _validate_manifest_file(manifest_path, cm, "Manifesto constitucional canônico ausente")
         )
 
     # 2. Validação dos catálogos locales/{pt-BR,en-US}.json e docs/ARCHITECTURE.md em quadratic-agi.
@@ -380,7 +380,9 @@ def validate_local_path_dependencies(
             manifest_path = Path(dirpath) / "Cargo.toml"
             rel_path = manifest_path.relative_to(repo_root).as_posix()
             try:
-                manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+                manifest = tomllib.loads(
+                    manifest_path.read_text(encoding="utf-8", errors="replace")
+                )
             except Exception as exc:
                 errors.append(f"{rel_path}: falha ao interpretar Cargo.toml: {exc}")
                 continue
@@ -397,7 +399,9 @@ def validate_local_path_dependencies(
                     if not isinstance(target_spec, dict):
                         continue
                     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-                        dep_tables.append((f"target.{target_cfg}.{section}", target_spec.get(section, {})))
+                        dep_tables.append(
+                            (f"target.{target_cfg}.{section}", target_spec.get(section, {}))
+                        )
 
             for section_name, deps in dep_tables:
                 if not isinstance(deps, dict):
@@ -427,12 +431,9 @@ def validate_repository(
     errors: list[str] = []
     registry = load_registry(registry_path)
     reserved: dict[str, dict] = registry["reserved_crates"]
-    transversal: dict[str, dict] = registry.get("transversal_crates", {})
     os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     os_is_submodule = bool(
-        os_repo
-        and repo_name != os_repo
-        and is_canonical_git_submodule(repo_root, "os", os_repo)
+        os_repo and repo_name != os_repo and is_canonical_git_submodule(repo_root, "os", os_repo)
     )
     skip_top_dirs = {"os"} if os_is_submodule else set()
     manifests, parse_errors = scan_cargo_manifests(repo_root, skip_top_dirs=skip_top_dirs)
@@ -464,8 +465,97 @@ def validate_repository(
                 f"Crate canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
             )
 
-    errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override))
+    errors.extend(
+        validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override)
+    )
     errors.extend(validate_deprecated_adapters(repo_root, repo_name, registry))
+    errors.extend(validate_min_rev_reachability(repo_root, repo_name, registry))
+
+    return errors
+
+
+def _git_is_shallow_repo(repo_root: Path) -> bool:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return out == "true"
+    except Exception:
+        return False
+
+
+def validate_min_rev_reachability(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    target_ref: str = "HEAD",
+) -> list[str]:
+    """Valida que todos os `min_rev` do repositório são SHAs válidos e alcançáveis a partir da branch principal."""
+    errors: list[str] = []
+    entries_to_check: list[tuple[str, str]] = []
+
+    for repo_key, meta in registry.get("repositories", {}).items():
+        if (
+            isinstance(meta, dict)
+            and meta.get("repo") == repo_name
+            and isinstance(meta.get("min_rev"), str)
+        ):
+            entries_to_check.append((f"[repositories.{repo_key}]", meta["min_rev"].strip()))
+
+    for section in ("reserved_crates", "transversal_crates", "domain_crates"):
+        sec_data = registry.get(section, {})
+        if not isinstance(sec_data, dict):
+            continue
+        for crate_name, spec in sec_data.items():
+            if (
+                isinstance(spec, dict)
+                and spec.get("owner_repo") == repo_name
+                and isinstance(spec.get("min_rev"), str)
+            ):
+                entries_to_check.append((f"[{section}.{crate_name}]", spec["min_rev"].strip()))
+
+    is_git_repo = (repo_root / ".git").exists()
+    is_shallow = _git_is_shallow_repo(repo_root) if is_git_repo else False
+
+    for label, min_rev in entries_to_check:
+        if not GIT_REV_RE.match(min_rev):
+            errors.append(
+                f"{label}.min_rev inválido em {repo_name} (esperado SHA Git de 40 hex): {min_rev!r}"
+            )
+            continue
+        if not is_git_repo:
+            continue
+        exists = (
+            subprocess.run(
+                ["git", "-C", str(repo_root), "cat-file", "-e", f"{min_rev}^{{commit}}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not exists:
+            if not is_shallow:
+                errors.append(
+                    f"{label}.min_rev={min_rev} inexistente ou inacessível no repositório {repo_name}"
+                )
+            continue
+        is_ancestor = (
+            subprocess.run(
+                ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", min_rev, target_ref],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not is_ancestor:
+            errors.append(
+                f"{label}.min_rev={min_rev} não é alcançável a partir de {target_ref} em {repo_name} "
+                "(proibido fixar commit fora da branch principal ou em branch não mesclada)"
+            )
 
     return errors
 

@@ -56,8 +56,9 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo e arkhe-mmr"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates L4 e primitivas P2P) e relayers/clientes off-chain Juno"
+min_rev = "48465fb52928807373518832fe1abcf26b158304"
+p2p_workspace = "arkhe-agi-p2p"
 
 [repositories.arkhe-os]
 repo = "rafael-arkhe/arkhe-os"
@@ -120,12 +121,19 @@ layer = "orchestration"
 description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
-license = "Apache-2.0 OR MIT"
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/l4-governance/arkhe-openclaw"
+min_rev = "48465fb52928807373518832fe1abcf26b158304"
+license = "MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
+
+[domain_crates.arkhe-p2p-core]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
+min_rev = "48465fb52928807373518832fe1abcf26b158304"
+license = "MIT"
+description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
 
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
