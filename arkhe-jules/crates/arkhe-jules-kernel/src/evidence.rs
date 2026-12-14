@@ -47,6 +47,14 @@ impl SafetyClearance {
         let bytes = cbor::canonical(&unsigned)?;
         Ok(ContentHash::domain(SAFETY_CLEARANCE_DOMAIN, &[&bytes]))
     }
+
+    pub fn content_hash(&self) -> Result<ContentHash, ArkheError> {
+        let bytes = cbor::canonical(self)?;
+        Ok(ContentHash::domain(
+            "ARKHE/JULES/SAFETY_CLEARANCE_HASH/v1",
+            &[&bytes],
+        ))
+    }
 }
 
 /// Cryptographically signed rejection receipt issued by the semantic safety-plane sidecar
