@@ -547,6 +547,11 @@ def main(argv=None):
         choices=("ed25519", "ml-dsa-65"),
         help="Algoritmo de assinatura (inferido automaticamente se omitido)",
     )
+    p_verify.add_argument(
+        "--allow-ephemeral-keys",
+        action="store_true",
+        help="Permitir geração de chaves efêmeras descartáveis quando nenhuma chave de assinatura for informada",
+    )
 
     p_mit = sub.add_parser(
         "mitigations",
@@ -626,6 +631,12 @@ def main(argv=None):
 
         v, model_payload = run_verification(args.model, runner=runner)
         report = v.report()
+        has_falsified = any(
+            isinstance(entry, dict)
+            and entry.get("status") == VerificationStatus.FALSIFIED.value
+            for entry in report.values()
+        )
+        exit_code = 1 if has_falsified else 0
 
         if args.attestation_out:
             base_att = build_attestation_from_verification(
@@ -663,9 +674,27 @@ def main(argv=None):
                         ed_pk, ed_sk, pq_pk, pq_sk = _load_signing_keys(
                             args.signing_keys_file
                         )
-                    else:
+                    elif args.allow_ephemeral_keys:
+                        print(
+                            "AVISO: gerando chaves efêmeras descartáveis para assinatura da atestação (--allow-ephemeral-keys).",
+                            file=sys.stderr,
+                        )
                         ed_pk, ed_sk = generate_ed25519_keypair()
                         pq_pk, pq_sk = generate_mldsa65_keypair()
+                    else:
+                        print(
+                            json.dumps(
+                                {
+                                    "error": (
+                                        "nenhuma chave de assinatura informada; "
+                                        "forneça --signing-keys-file ou --signing-key, "
+                                        "ou use --allow-ephemeral-keys explicitamente"
+                                    )
+                                },
+                                indent=2,
+                            )
+                        )
+                        return 1
                 except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
                     print(
                         json.dumps(
@@ -683,13 +712,13 @@ def main(argv=None):
                 )
             if args.attestation_out == "-":
                 print(payload)
-                return 0
+                return exit_code
             Path(args.attestation_out).write_text(
                 payload + "\n", encoding="utf-8"
             )
 
         print(json.dumps(report, indent=2))
-        return 0
+        return exit_code
 
     if args.command == "mitigations":
         runner = (
