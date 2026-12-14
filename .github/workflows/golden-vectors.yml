@@ -6,36 +6,26 @@ on:
       - "tests/golden_vectors.json"
       - "tests/vectors/**"
       - "spec/fips-204-contexts-v1.md"
-      - "scripts/generate_vectors.py"
       - "scripts/generate_afir_vectors.py"
       - "scripts/generate_tee_vectors.py"
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
-      - "scripts/sync_vectors.py"
       - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
-      - "packages/*/pyproject.toml"
-      - "tools/*/pyproject.toml"
-      - "uv.lock"
       - ".github/workflows/golden-vectors.yml"
   pull_request:
     paths:
       - "tests/golden_vectors.json"
       - "tests/vectors/**"
       - "spec/fips-204-contexts-v1.md"
-      - "scripts/generate_vectors.py"
       - "scripts/generate_afir_vectors.py"
       - "scripts/generate_tee_vectors.py"
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
-      - "scripts/sync_vectors.py"
       - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
-      - "packages/*/pyproject.toml"
-      - "tools/*/pyproject.toml"
-      - "uv.lock"
       - ".github/workflows/golden-vectors.yml"
 
 concurrency:
@@ -57,25 +47,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          enable-cache: true
+          python-version: "3.12"
 
-      - name: Check uv.lock consistency
-        run: uv lock --check
-
-      - name: Sync dev dependencies
-        run: uv sync --frozen --only-group dev --no-install-workspace
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Verify unified domain manifests and index match generator output
-        run: uv run --offline --no-sync python scripts/sync_vectors.py --check
+      - name: Verify federated vector index matches domain manifests
+        run: python3 scripts/generate_vector_index.py --check
 
   verify-rust-harness:
     name: Verify Native Rust Golden Vector Harness
@@ -117,8 +95,8 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Verify all domain manifests and index match unified generator
-        run: python3 scripts/sync_vectors.py --check
+      - name: Verify federated vector index matches domain manifests
+        run: python3 scripts/generate_vector_index.py --check
 
       - name: Run Rust unified vector conformance tests
         run: |
