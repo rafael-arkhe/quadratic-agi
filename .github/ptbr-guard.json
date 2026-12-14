@@ -12,6 +12,8 @@
     "arkhe-jules/docs/**"
   ],
   "sealedManifestPaths": [
-    "arkhe-t0/T0.json"
+    "arkhe-t0/T0.json",
+    "arkhe-t1/T1.json",
+    "arkhe-t2/T2.json"
   ]
 }
