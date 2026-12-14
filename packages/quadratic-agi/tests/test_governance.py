@@ -596,28 +596,38 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
     assert live_state == {"committed": False}
 
 
-def test_verify_and_gate_rejects_missing_or_invalid_l4_gate_and_rolls_back(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    "l4_gate_payload",
+    [
+        {},
+        {"l4_gate": None},
+        {"l4_gate": "allowed"},
+        {"l4_gate": True},
+        {"l4_gate": {"allowed": "true", "action": "continue"}},
+    ],
+)
+def test_query_cognition_missing_or_non_mapping_l4_gate_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, l4_gate_payload: dict[str, Any]
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
-    missing_dir = _write_stub_worker(
-        tmp_path / "missing_l4_gate",
-        {
-            "anchor": "NOMINAL_ACTIVE",
-            "action": "MAINTAIN_STEADY_STATE",
-            "saturation": 0.25,
-            "goal": "MAINTAIN_STABILITY",
-            "prediction_error": 0.05,
-            "horizon": 1,
-        },
-    )
+    payload: dict[str, Any] = {
+        "anchor": "NOMINAL_ACTIVE",
+        "action": "MAINTAIN_STEADY_STATE",
+        "saturation": 0.2,
+        "goal": "MAINTAIN_STABILITY",
+        "prediction_error": 0.05,
+        "horizon": 1,
+    }
+    payload.update(l4_gate_payload)
+
+    runtime_dir = _write_stub_worker(tmp_path / "missing_l4_gate", payload)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="missing-l4-gate-test",
             python_bin=sys.executable,
-            runtime_dir=missing_dir,
+            runtime_dir=runtime_dir,
         )
     )
     decision = client.query_cognition({"cpu_usage": 20.0})
@@ -818,11 +828,135 @@ def test_verify_gate_decision_lease_rejects_expired_and_mismatched_checkpoint() 
         )
 
 
+def test_verify_rsi_evidence_requires_trusted_pubkeys_and_forwards_to_ann_py(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeAnnPy:
+        @staticmethod
+        def verify_rsi_evidence_bundle_json(
+            bundle_json: str,
+            *,
+            policy_ceiling: Any = None,
+            trusted_pubkeys: Any = None,
+        ) -> str:
+            captured["bundle_json"] = bundle_json
+            captured["policy_ceiling"] = policy_ceiling
+            captured["trusted_pubkeys"] = trusted_pubkeys
+            return "a" * 64
+
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", True)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", _FakeAnnPy)
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []})
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[])
+
+    pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+    result = gov_mod.verify_rsi_evidence(
+        {"steps": [{"winding_index": 3}]},
+        trusted_pubkeys=[pinned_key.upper()],
+    )
+    assert result["accumulator_hash"] == "a" * 64
+    assert result["winding_index"] == 3
+    assert captured["trusted_pubkeys"] == [pinned_key]
+
+
+def test_verify_and_gate_rejects_divergent_claims_from_evidence_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    runtime_dir = _write_stub_worker(
+        tmp_path / "claim_binding",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+            "l4_gate": {"allowed": True, "action": "continue", "reason": "ok", "error": None},
+        },
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="claim-binding-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+        )
+    )
+
+    # 1. checkpoint_digest divergente
+    coord, live_state = _make_coordinator()
+    with pytest.raises(GovernanceLeaseError, match="checkpoint_digest diverge"):
+        client.verify_and_gate(
+            checkpoint_digest="a" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={
+                "steps": [],
+                "nostr_event": {"tags": [["checkpoint_digest", "b" * 64]]},
+            },
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+    # 2. MetacognitiveProfile divergente
+    coord, live_state = _make_coordinator()
+    with pytest.raises(GovernanceLeaseError, match="metacognitive_accuracy"):
+        client.verify_and_gate(
+            checkpoint_digest="a" * 64,
+            profile=MetacognitiveProfile(
+                metacognitive_accuracy=VerificationOutcome.PASS,
+                error_recovery=VerificationOutcome.PASS,
+            ),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={
+                "steps": [],
+                "nostr_event": {
+                    "tags": [
+                        ["checkpoint_digest", "a" * 64],
+                        ["metacognitive_accuracy", "fail"],
+                    ]
+                },
+            },
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+    # 3. constraint_outcomes divergente
+    coord, live_state = _make_coordinator()
+    with pytest.raises(GovernanceLeaseError, match="constraint_outcomes"):
+        client.verify_and_gate(
+            checkpoint_digest="a" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={
+                "steps": [],
+                "nostr_event": {
+                    "tags": [
+                        ["checkpoint_digest", "a" * 64],
+                        ["constraint_outcome", "safety", "fail"],
+                    ]
+                },
+            },
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
+
+
 def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+    pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
     pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
     pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -833,6 +967,7 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
                 "import json, os, sys",
                 "req = json.loads(sys.stdin.read())",
                 "assert req['op'] == 'verify_rsi_evidence'",
+                f"assert req['trusted_pubkeys'] == [{pinned_key!r}]",
                 "assert 'SECRET_HOST_TOKEN' not in os.environ",
                 "resp = {",
                 "    'verified': True,",
@@ -850,7 +985,7 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setenv("ARKHE_RUNTIME_DIR", str(tmp_path / "ipc_ok"))
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
 
-    verified = gov_mod.verify_rsi_evidence({"steps": []})
+    verified = gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pinned_key])
     assert verified == {
         "accumulator_hash": "f" * 64,
         "winding_index": 3,
@@ -864,12 +999,13 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.delenv("ARKHE_RUNTIME_DIR", raising=False)
+    pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
     with pytest.raises(
         GovernanceLeaseError,
         match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
     ):
-        gov_mod.verify_rsi_evidence({"steps": []})
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pinned_key])
 
     err_dir = _write_stub_worker(
         tmp_path / "ipc_fail",
@@ -880,6 +1016,7 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
         runtime_id="ipc-fail",
         python_bin=sys.executable,
         runtime_dir=err_dir,
+        trusted_rsi_pubkeys=(pinned_key,),
     )
     with pytest.raises(GovernanceLeaseError, match="Verificação RSI via bridge_worker IPC falhou"):
         gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg)

@@ -14,6 +14,12 @@ repos:
         entry: python3 scripts/check_pt_br_locale.py
         language: system
         pass_filenames: false
+      - id: uv-lock-check
+        name: Verificar consistência de uv.lock
+        entry: uv lock --check
+        language: system
+        files: '(^|/)pyproject\.toml$|^uv\.lock$'
+        pass_filenames: false
       - id: rustfmt-arkhe
         name: rustfmt (arkhe)
         entry: bash -c 'cd arkhe && cargo fmt --check'
