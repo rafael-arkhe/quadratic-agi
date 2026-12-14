@@ -1,9 +1,17 @@
 name: CI q-agi
 on:
   push:
-    paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
+    paths:
+      - "packages/q-agi/**"
+      - "packages/arkhe-attestation/**"
+      - "arkhe/crates/arkhe-rfc0002-attestation/**"
+      - ".github/workflows/ci-q-agi.yml"
   pull_request:
-    paths: ["packages/q-agi/**", "packages/arkhe-attestation/**"]
+    paths:
+      - "packages/q-agi/**"
+      - "packages/arkhe-attestation/**"
+      - "arkhe/crates/arkhe-rfc0002-attestation/**"
+      - ".github/workflows/ci-q-agi.yml"
 
 permissions:
   contents: read

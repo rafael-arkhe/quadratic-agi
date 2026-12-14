@@ -140,7 +140,9 @@ def get_changed_files(root: Path, base_ref: str) -> set[str] | None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify pt-BR canonical <-> docs/en/ mirror parity.")
+    parser = argparse.ArgumentParser(
+        description="Verify pt-BR canonical <-> docs/en/ mirror parity."
+    )
     parser.add_argument(
         "--manifest",
         default=MANIFEST_REL,
