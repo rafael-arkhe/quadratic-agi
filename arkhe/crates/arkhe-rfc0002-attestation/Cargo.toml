@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-verify-primitives.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true

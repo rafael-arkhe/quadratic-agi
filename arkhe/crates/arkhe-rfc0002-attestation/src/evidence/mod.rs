@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use arkhe_verify_primitives::FIPS204_CTX_RFC0002_V1;
 use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, SigningKey, VerifyingKey};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes as _, Signer as _, Verifier as _};
@@ -217,7 +218,7 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     let sig = sk
-        .try_sign(message, &[])
+        .try_sign(message, FIPS204_CTX_RFC0002_V1)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     Ok(sig.to_vec())
 }
@@ -249,7 +250,7 @@ pub fn verify_mldsa65(
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
         return false;
     };
-    pk.verify(message, &sig_arr, &[])
+    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
 }
 
 /// Strictly verifies a FIPS 204 ML-DSA-65 signature against a mandatory non-empty trust root (`trusted_keys`).
@@ -1339,5 +1340,25 @@ mod tests {
             evaluate_rfc0002_conformance(&untrusted_items_case, &trusted).unwrap(),
             "NEEDS_VERIFICATION"
         );
+    }
+
+    #[test]
+    fn mldsa65_uses_rfc0002_context_and_rejects_empty_context() {
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"arkhe-rfc0002-mldsa65-domain-separation";
+        let sig = sign_mldsa65(&sk, msg).unwrap();
+
+        assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
+
+        // Assinatura produzida com contexto vazio (&[]) deve ser rejeitada (fail-closed).
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let empty_ctx_sig = raw_sk.try_sign(msg, &[]).unwrap();
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &empty_ctx_sig,
+            std::slice::from_ref(&pk)
+        ));
     }
 }
