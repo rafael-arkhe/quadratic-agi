@@ -24,6 +24,9 @@ import tomllib
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "archive"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+GIT_LOCK_SOURCE_RE = re.compile(r"^git\+([^?#]+)(?:\?[^#]*)?#([0-9a-f]{40})$")
+SINGLE_REV_CRATES = ("arkhe-mmr", "arkhe-pqc-core", "arkhe-verify-primitives")
+CANONICAL_ARKHE_GIT_URL = "https://github.com/rafael-arkhe/arkhe"
 ARCH_SECTION_START = "1. **INV-ARKHE-01 a INV-ARKHE-06 (TCB & Epistemic Boundaries)**:"
 ARCH_SECTION_END_MARKER = "\n---\n\n## 5."
 EXPECTED_INVARIANT_IDS = [f"INV-ARKHE-{idx:02d}" for idx in range(1, 19)]
@@ -63,7 +66,9 @@ def load_registry(registry_path: Path) -> dict:
     for crate_name, entry in transversal.items():
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
-                raise ValueError(f"Crate transversal {crate_name!r} sem campo obrigatório {field!r}")
+                raise ValueError(
+                    f"Crate transversal {crate_name!r} sem campo obrigatório {field!r}"
+                )
     return data
 
 
@@ -232,9 +237,7 @@ def validate_constitutional_manifest(
     elif repo_name == cm.get("canonical_repo"):
         manifest_path = repo_root / cm.get("canonical_path", "")
         errors.extend(
-            _validate_manifest_file(
-                manifest_path, cm, "Manifesto constitucional canônico ausente"
-            )
+            _validate_manifest_file(manifest_path, cm, "Manifesto constitucional canônico ausente")
         )
 
     # 2. Validação dos catálogos locales/{pt-BR,en-US}.json e docs/ARCHITECTURE.md em quadratic-agi.
@@ -380,7 +383,9 @@ def validate_local_path_dependencies(
             manifest_path = Path(dirpath) / "Cargo.toml"
             rel_path = manifest_path.relative_to(repo_root).as_posix()
             try:
-                manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+                manifest = tomllib.loads(
+                    manifest_path.read_text(encoding="utf-8", errors="replace")
+                )
             except Exception as exc:
                 errors.append(f"{rel_path}: falha ao interpretar Cargo.toml: {exc}")
                 continue
@@ -397,7 +402,9 @@ def validate_local_path_dependencies(
                     if not isinstance(target_spec, dict):
                         continue
                     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-                        dep_tables.append((f"target.{target_cfg}.{section}", target_spec.get(section, {})))
+                        dep_tables.append(
+                            (f"target.{target_cfg}.{section}", target_spec.get(section, {}))
+                        )
 
             for section_name, deps in dep_tables:
                 if not isinstance(deps, dict):
@@ -417,6 +424,139 @@ def validate_local_path_dependencies(
     return errors
 
 
+def _parse_git_lock_source(source: str) -> tuple[str, str] | None:
+    """Extrai `(url, rev)` de uma string `source` git em `Cargo.lock`."""
+    match = GIT_LOCK_SOURCE_RE.match(source.strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def validate_workspace_crate_pins(
+    repo_root: Path,
+    repo_name: str,
+    workspace_dirs: tuple[str, ...] = ("arkhe", "arkhe-jules"),
+) -> list[str]:
+    """Valida offline que `arkhe-mmr`, `arkhe-pqc-core` e `arkhe-verify-primitives`
+    possuem revisão única e URL canônica sem `.git` dentro e entre workspaces."""
+    if repo_name != "rafael-arkhe/quadratic-agi":
+        return []
+
+    errors: list[str] = []
+    manifest_revs: dict[str, dict[str, str]] = {}
+    lock_revs_by_crate: dict[str, dict[str, set[str]]] = {}
+
+    for ws_dir_name in workspace_dirs:
+        ws_root = repo_root / ws_dir_name
+        manifest_path = ws_root / "Cargo.toml"
+        lock_path = ws_root / "Cargo.lock"
+
+        if manifest_path.is_file():
+            rel_manifest = manifest_path.relative_to(repo_root).as_posix()
+            try:
+                manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+
+            dep_tables = (
+                manifest.get("workspace", {}).get("dependencies", {}),
+                manifest.get("dependencies", {}),
+                manifest.get("dev-dependencies", {}),
+                manifest.get("build-dependencies", {}),
+            )
+            for deps in dep_tables:
+                if not isinstance(deps, dict):
+                    continue
+                for crate_name in SINGLE_REV_CRATES:
+                    dep_spec = deps.get(crate_name)
+                    if not isinstance(dep_spec, dict) or "git" not in dep_spec:
+                        continue
+                    git_url = str(dep_spec.get("git", "")).strip()
+                    if git_url != CANONICAL_ARKHE_GIT_URL:
+                        errors.append(
+                            f"{rel_manifest}: dependência {crate_name!r} deve usar URL canônica "
+                            f"{CANONICAL_ARKHE_GIT_URL!r} sem sufixo '.git' (obtido: {git_url!r})"
+                        )
+                    rev = dep_spec.get("rev")
+                    if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                        errors.append(
+                            f"{rel_manifest}: dependência {crate_name!r} deve fixar 'rev' Git "
+                            f"completo de 40 hex (obtido: {rev!r})"
+                        )
+                    else:
+                        manifest_revs.setdefault(crate_name, {})[rel_manifest] = rev
+
+            if not lock_path.is_file():
+                errors.append(f"{ws_dir_name}/Cargo.lock ausente para validação de duplicatas")
+                continue
+
+        if not lock_path.is_file():
+            continue
+
+        rel_lock = lock_path.relative_to(repo_root).as_posix()
+        try:
+            lock_data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"Erro de parsing TOML em {rel_lock}: {exc}")
+            continue
+
+        packages = lock_data.get("package", [])
+        if not isinstance(packages, list):
+            errors.append(f"{rel_lock}: seção [[package]] ausente ou inválida")
+            continue
+
+        entries_by_crate: dict[str, list[str]] = {}
+        for pkg in packages:
+            if not isinstance(pkg, dict):
+                continue
+            crate_name = pkg.get("name")
+            if crate_name not in SINGLE_REV_CRATES:
+                continue
+            source = str(pkg.get("source", "")).strip()
+            entries_by_crate.setdefault(crate_name, []).append(source)
+
+            parsed = _parse_git_lock_source(source)
+            if parsed is None:
+                errors.append(
+                    f"{rel_lock}: pacote {crate_name!r} deve declarar origem git canônica "
+                    f"com SHA de 40 hex (obtido: {source!r})"
+                )
+                continue
+            src_url, src_rev = parsed
+            if src_url != CANONICAL_ARKHE_GIT_URL:
+                errors.append(
+                    f"{rel_lock}: pacote {crate_name!r} usa URL git incompatível {src_url!r}; "
+                    f"esperado {CANONICAL_ARKHE_GIT_URL!r} sem sufixo '.git'"
+                )
+            lock_revs_by_crate.setdefault(crate_name, {}).setdefault(rel_lock, set()).add(src_rev)
+
+        for crate_name, sources in sorted(entries_by_crate.items()):
+            if len(sources) > 1:
+                errors.append(
+                    f"{rel_lock}: duplicata proibida do crate {crate_name!r} "
+                    f"({len(sources)} entradas: {', '.join(sorted(sources))})"
+                )
+
+    for crate_name, per_manifest in sorted(manifest_revs.items()):
+        if len(set(per_manifest.values())) > 1:
+            details = ", ".join(f"{path}={rev}" for path, rev in sorted(per_manifest.items()))
+            errors.append(
+                f"Revisões divergentes de {crate_name!r} entre manifestos Cargo.toml: {details}"
+            )
+
+    for crate_name, per_lock in sorted(lock_revs_by_crate.items()):
+        all_revs = {rev for revs in per_lock.values() for rev in revs}
+        if len(all_revs) > 1:
+            details = ", ".join(
+                f"{path}={','.join(sorted(revs))}" for path, revs in sorted(per_lock.items())
+            )
+            errors.append(
+                f"Revisões divergentes de {crate_name!r} entre workspaces (Cargo.lock): {details}"
+            )
+
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -427,12 +567,9 @@ def validate_repository(
     errors: list[str] = []
     registry = load_registry(registry_path)
     reserved: dict[str, dict] = registry["reserved_crates"]
-    transversal: dict[str, dict] = registry.get("transversal_crates", {})
     os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     os_is_submodule = bool(
-        os_repo
-        and repo_name != os_repo
-        and is_canonical_git_submodule(repo_root, "os", os_repo)
+        os_repo and repo_name != os_repo and is_canonical_git_submodule(repo_root, "os", os_repo)
     )
     skip_top_dirs = {"os"} if os_is_submodule else set()
     manifests, parse_errors = scan_cargo_manifests(repo_root, skip_top_dirs=skip_top_dirs)
@@ -464,8 +601,11 @@ def validate_repository(
                 f"Crate canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
             )
 
-    errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override))
+    errors.extend(
+        validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override)
+    )
     errors.extend(validate_deprecated_adapters(repo_root, repo_name, registry))
+    errors.extend(validate_workspace_crate_pins(repo_root, repo_name))
 
     return errors
 

@@ -25,3 +25,6 @@ jobs:
 
       - name: Verificar registro arquitetural canônico e manifesto constitucional
         run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+
+      - name: Executar testes automatizados do guarda arquitetural e de duplicatas
+        run: python3 -m unittest tests/test_constitutional_manifest_guard.py -v

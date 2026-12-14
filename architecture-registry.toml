@@ -17,7 +17,7 @@ pt_br_invariants_sha256 = "952512b145189b6ac3ea78d412484a26dfaccc3f6708334670284
 en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b9151243aca994"
 architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
-allowed_arkhe_core_revs = ["ec690651ded16889fccaf695d208d029caf635e6"]
+allowed_arkhe_core_revs = ["5dd52cdace026a7575441c230d2ba6ade2d5b3da"]
 
 [constitutional_manifest.allowed_legacy_arkhe_core_revs]
 "rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
@@ -127,17 +127,35 @@ license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
 
+[reserved_crates.arkhe-mmr]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
+min_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
+license = "MIT OR Apache-2.0"
+layer = "evidence"
+description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
+
+[reserved_crates.arkhe-pqc-core]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-pqc-core"
+min_rev = "137a0be12491696a2005e636ef8ae7aee22590bd"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Núcleo compartilhado de criptografia pós-quântica (FIPS 204 ML-DSA e FIPS 203 ML-KEM)"
+
+[reserved_crates.arkhe-verify-primitives]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-primitives"
+min_rev = "137a0be12491696a2005e636ef8ae7aee22590bd"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Primitivas compartilhadas de verificação criptográfica e contextos FIPS 204 não vazios"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
-
-[domain_crates.arkhe-mmr]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
-min_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
-description = "Implementação normativa no_std AKG-MMR-v2"
 
 [domain_crates.arkhe-solana-billing]
 owner_repo = "rafael-arkhe/arkhe-solana"
