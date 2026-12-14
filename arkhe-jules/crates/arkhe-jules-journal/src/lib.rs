@@ -478,6 +478,7 @@ fn transition_in_map(
         return Err(JournalError::LeaseMismatch { operation_id });
     }
     entry.status = target;
+    entry.lease_expires_at = None;
     if let Some(resp) = response {
         entry.response = Some(resp);
     }

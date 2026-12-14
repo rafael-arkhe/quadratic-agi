@@ -7,9 +7,10 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_journal::{AdmissionResult, JournalEntry, JournalError, SqliteJournal, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, ContainmentGate, ContainmentRejection, DispatchPermit, Evidence,
-    GateDecision, InMemoryEvidenceStore, IndependentSafetyPlane, SignerAttestation, SignerRole,
-    TrustRootError, TrustRootManifest, TrustedKeyRegistry,
+    approval_signing_payload, safety_clearance_evidence_hash, ContainmentGate,
+    ContainmentRejection, DispatchPermit, Evidence, GateDecision, InMemoryEvidenceStore,
+    IndependentSafetyPlane, SignerAttestation, SignerRole, TrustRootError, TrustRootManifest,
+    TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest};
@@ -239,6 +240,12 @@ impl SessionExecutor for JulesSessionExecutor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredApprovalAttestation {
+    key_id: String,
+    signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredDaemonRequest {
     repo: String,
     branch: String,
@@ -247,6 +254,8 @@ struct StoredDaemonRequest {
     request_identity: ContentHash,
     policy_digest: ContentHash,
     created_at_secs: i64,
+    #[serde(default)]
+    approvals: Vec<StoredApprovalAttestation>,
 }
 
 impl StoredDaemonRequest {
@@ -819,6 +828,13 @@ impl DaemonService {
             request_identity,
             policy_digest: self.policy_digest,
             created_at_secs: created_at.0,
+            approvals: attestations
+                .iter()
+                .map(|a| StoredApprovalAttestation {
+                    key_id: a.key_id.clone(),
+                    signature: a.signature.clone(),
+                })
+                .collect(),
         };
         let stored_req_bytes = match serde_json::to_vec(&stored_req) {
             Ok(bytes) => bytes,
@@ -1097,7 +1113,9 @@ impl DaemonService {
                 Ok(bundle) => Some(bundle),
                 Err(err) => {
                     let msg = format!("independent sandbox verifier failed: {err}");
-                    let _ = self.journal.mark_failed_with_reason(op_id, &msg);
+                    let _ = self
+                        .journal
+                        .mark_failed_with_reason(op_id, permit.lease_id(), &msg);
                     return DaemonResponse::Error {
                         code: "verification_failed".into(),
                         message: msg,
@@ -1219,6 +1237,7 @@ impl DaemonService {
             worker_signer: Arc::clone(&self.worker_signer),
             diff_verifier: self.diff_verifier.clone(),
             executor: Arc::clone(&self.executor),
+            safety_plane: Arc::clone(&self.safety_plane),
             review_policy: self.review_policy.clone(),
             reconcile_poll_timeout: self.reconcile_poll_timeout,
             active_operations: Arc::clone(&self.active_operations),
@@ -1452,7 +1471,17 @@ impl DaemonService {
             }
         };
 
-        if let Err(err) = self.journal.promote_to_completed(op_id, promoted_bytes) {
+        let Some(lease_id) = entry.lease_id.as_deref() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing lease_id"),
+            };
+        };
+
+        if let Err(err) = self
+            .journal
+            .promote_to_completed(op_id, lease_id, promoted_bytes)
+        {
             return DaemonResponse::Error {
                 code: "journal_error".into(),
                 message: err.to_string(),
@@ -1471,6 +1500,7 @@ struct ReconcileRowContext {
     worker_signer: Arc<dyn WorkerSigner>,
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     executor: Arc<dyn SessionExecutor>,
+    safety_plane: Arc<dyn IndependentSafetyPlane>,
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     active_operations: Arc<Mutex<HashSet<ContentHash>>>,
@@ -1495,6 +1525,22 @@ impl ReconcileRowContext {
         }
 
         let Some(session_name) = row.session_name.clone() else {
+            let now_secs = Timestamp::now().0;
+            if matches!(
+                self.journal.reclaim_expired_pre_session_lease(
+                    op_id,
+                    now_secs,
+                    false,
+                    "expired pre-session lease reclaimed",
+                ),
+                Ok(true)
+            ) {
+                return ReconcileOutcome::Failed {
+                    operation_id: op_hex,
+                    session_name: String::new(),
+                    reason: "expired pre-session lease reclaimed".into(),
+                };
+            }
             return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted session_name; operator resolution required".into(),
@@ -1562,7 +1608,7 @@ impl ReconcileRowContext {
                 state,
             },
             RemoteSessionStatus::Failed { reason } => {
-                if let Err(err) = self.journal.reconcile_to_failed(op_id, &reason) {
+                if let Err(err) = self.journal.reconcile_to_failed(op_id, &lease_id, &reason) {
                     ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
                         reason: format!("journal reconcile_to_failed error: {err}"),
@@ -1619,6 +1665,48 @@ impl ReconcileRowContext {
                     signed_wer.record.record_hash,
                     Evidence::WorkerExecution(signed_wer.record.clone()),
                 );
+                if !stored_req.approvals.is_empty() {
+                    let approval_hash = approval_evidence_hash(
+                        &op_id,
+                        &row.parameters_digest,
+                        &stored_req.policy_digest,
+                    );
+                    store.insert(
+                        approval_hash,
+                        Evidence::Approval {
+                            record_hash: approval_hash,
+                            operation_id: op_id,
+                            approvals: stored_req
+                                .approvals
+                                .iter()
+                                .map(|a| SignerAttestation {
+                                    key_id: a.key_id.clone(),
+                                    signature: a.signature.clone(),
+                                })
+                                .collect(),
+                        },
+                    );
+                }
+                let clearance = match self
+                    .safety_plane
+                    .verify_safety_plane(&intent, &stored_req.policy_digest)
+                {
+                    Ok(clearance) => clearance,
+                    Err(r) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("reconciliation safety plane rejected: {r}"),
+                        };
+                    }
+                };
+                store.insert(
+                    safety_clearance_evidence_hash(
+                        &op_id,
+                        &row.parameters_digest,
+                        &stored_req.policy_digest,
+                    ),
+                    Evidence::SafetyClearance(clearance),
+                );
 
                 let gate = ContainmentGate {
                     policy_digest: stored_req.policy_digest,
@@ -1648,7 +1736,7 @@ impl ReconcileRowContext {
                     GateDecision::Allow { .. } => {}
                     GateDecision::Reject(r) => {
                         let reason = format!("post-execution gate rejected: {r}");
-                        let _ = self.journal.reconcile_to_failed(op_id, &reason);
+                        let _ = self.journal.reconcile_to_failed(op_id, &lease_id, &reason);
                         return ReconcileOutcome::Failed {
                             operation_id: op_hex,
                             session_name,
@@ -1657,7 +1745,7 @@ impl ReconcileRowContext {
                     }
                     GateDecision::Permit(_) => {
                         let reason = "unexpected Permit during verify_execution".to_string();
-                        let _ = self.journal.reconcile_to_failed(op_id, &reason);
+                        let _ = self.journal.reconcile_to_failed(op_id, &lease_id, &reason);
                         return ReconcileOutcome::Failed {
                             operation_id: op_hex,
                             session_name,
@@ -1680,7 +1768,7 @@ impl ReconcileRowContext {
                         Ok(bundle) => Some(bundle),
                         Err(err) => {
                             let reason = format!("independent sandbox verifier failed: {err}");
-                            let _ = self.journal.reconcile_to_failed(op_id, &reason);
+                            let _ = self.journal.reconcile_to_failed(op_id, &lease_id, &reason);
                             return ReconcileOutcome::Failed {
                                 operation_id: op_hex,
                                 session_name,
@@ -1705,7 +1793,7 @@ impl ReconcileRowContext {
 
                 if review_decision == ReviewDecision::AutoReject {
                     let reason = "review router rejected reconciled execution result".to_string();
-                    let _ = self.journal.reconcile_to_failed(op_id, &reason);
+                    let _ = self.journal.reconcile_to_failed(op_id, &lease_id, &reason);
                     return ReconcileOutcome::Failed {
                         operation_id: op_hex,
                         session_name,
@@ -1758,8 +1846,9 @@ impl ReconcileRowContext {
 
                 match review_decision {
                     ReviewDecision::ReviewRequired => {
-                        if let Err(err) =
-                            self.journal.reconcile_to_awaiting_review(op_id, serialized)
+                        if let Err(err) = self
+                            .journal
+                            .reconcile_to_awaiting_review(op_id, &lease_id, serialized)
                         {
                             ReconcileOutcome::RequiresOperatorResolution {
                                 operation_id: op_hex,
@@ -1775,7 +1864,10 @@ impl ReconcileRowContext {
                         }
                     }
                     ReviewDecision::AutoAccept => {
-                        if let Err(err) = self.journal.reconcile_to_completed(op_id, serialized) {
+                        if let Err(err) = self
+                            .journal
+                            .reconcile_to_completed(op_id, &lease_id, serialized)
+                        {
                             ReconcileOutcome::RequiresOperatorResolution {
                                 operation_id: op_hex,
                                 reason: format!("journal reconcile_to_completed error: {err}"),

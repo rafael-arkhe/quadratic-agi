@@ -1759,6 +1759,7 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
         GateDecision::Permit(p) => p,
         other => panic!("expected recovered Permit, got {other:?}"),
     };
+    assert_eq!(recovered.evidence_refs(), &[fx.approval_hash]);
     assert!(matches!(
         gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
         GateDecision::Allow { .. }

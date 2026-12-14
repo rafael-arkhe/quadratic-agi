@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
 
 /// Explicit forward-only SQLite schema migrations.
 const MIGRATIONS: &[(u32, &str, &str)] = &[
@@ -181,6 +182,7 @@ fn record_event(
 struct StoredRow {
     entry: JournalEntry,
     response_payload: Option<Vec<u8>>,
+    updated_at: i64,
 }
 
 fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, JournalError> {
@@ -224,6 +226,7 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
         failure_reason,
         request_payload,
         response_payload,
+        updated_at,
     )) = row_opt
     else {
         return Ok(None);
@@ -245,6 +248,7 @@ fn load_row(tx: &Transaction<'_>, op_hex: &str) -> Result<Option<StoredRow>, Jou
             request_payload,
         },
         response_payload,
+        updated_at,
     }))
 }
 
@@ -502,6 +506,23 @@ impl SqliteJournal {
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
         lease_expires_at: i64,
+    ) -> Result<(), JournalError> {
+        self.acquire_lease_with_ttl(
+            operation_id,
+            parameters_digest,
+            lease_id,
+            DEFAULT_LEASE_TTL_SECS,
+        )
+    }
+
+    /// Atomically transitions `Admitted -> InFlight` with a unique lease token and explicit TTL
+    /// inside `BEGIN IMMEDIATE`.
+    pub fn acquire_lease_with_ttl(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+        ttl_secs: i64,
     ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1033,6 +1054,9 @@ impl SqliteJournal {
                 to: target,
             });
         }
+        if row.entry.lease_id.as_deref() != Some(lease_id) {
+            return Err(JournalError::LeaseMismatch { operation_id });
+        }
         if row.entry.session_name.is_none() {
             return Err(JournalError::MissingSessionName { operation_id });
         }
@@ -1105,10 +1129,12 @@ impl SqliteJournal {
         self.reconcile_transition(operation_id, lease, Status::Failed, None, Some(reason))
     }
 
-    /// Promotes an `AwaitingReview` operation to `Completed` after post-execution review approval.
+    /// Promotes an `AwaitingReview` operation to `Completed` after post-execution review approval,
+    /// requiring a matching `lease_id`.
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
+        lease_id: &str,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
@@ -1124,6 +1150,9 @@ impl SqliteJournal {
                 from: row.entry.status,
                 to: Status::Completed,
             });
+        }
+        if row.entry.lease_id.as_deref() != Some(lease_id) {
+            return Err(JournalError::LeaseMismatch { operation_id });
         }
 
         tx.execute(
