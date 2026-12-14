@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 arkhe-rfc0002-attestation = { path = "../../arkhe/crates/arkhe-rfc0002-attestation" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "58f3f49e8d0868e556daf6ff34bad6a0312df88c" }
 hex = "0.4"
 pyo3 = { version = "0.23", features = ["extension-module"] }
 serde = { version = "1.0", features = ["derive"] }
