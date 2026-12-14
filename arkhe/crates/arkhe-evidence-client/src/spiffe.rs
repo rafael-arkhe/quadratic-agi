@@ -247,7 +247,6 @@ fn parse_spiffe_id_from_cert_der(der: &[u8]) -> Option<String> {
                 }
                 gn_pos = next_gn_pos;
             }
-            san_ext_value = Some(ext.extn_value.as_bytes());
         }
 
         ext_pos = next_ext_pos;
