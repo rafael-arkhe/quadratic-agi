@@ -73,7 +73,7 @@ impl<S: NonceStore> KeyReleaseGate<S> {
 mod tests {
     use super::*;
     use crate::attestation::RemoteAttestation;
-    use crate::nonce_store::InMemoryNonceStore;
+    use crate::nonce_store::FileNonceStore;
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
 
@@ -96,11 +96,14 @@ mod tests {
 
     #[test]
     fn legitimate_release_succeeds() {
+        let dir = tempfile::tempdir().expect("criar diretório temporário");
+        let store =
+            FileNonceStore::new(dir.path().join("nonces.txt")).expect("abrir FileNonceStore");
         let sk = SigningKey::generate(&mut OsRng);
         let trusted = vec![sk.verifying_key()];
         let measurement = [2u8; 32];
         let recipient = [9u8; 32];
-        let mut gate = KeyReleaseGate::new(vec![1, 2, 3], measurement, InMemoryNonceStore::new());
+        let mut gate = KeyReleaseGate::new(vec![1, 2, 3], measurement, store);
         let ch = gate.issue_challenge(recipient, 5, 10);
         let att = make_attestation(ch.nonce, measurement, 10, &sk);
         assert!(gate
@@ -110,11 +113,14 @@ mod tests {
 
     #[test]
     fn replay_rejected() {
+        let dir = tempfile::tempdir().expect("criar diretório temporário");
+        let store =
+            FileNonceStore::new(dir.path().join("nonces.txt")).expect("abrir FileNonceStore");
         let sk = SigningKey::generate(&mut OsRng);
         let trusted = vec![sk.verifying_key()];
         let measurement = [2u8; 32];
         let recipient = [9u8; 32];
-        let mut gate = KeyReleaseGate::new(vec![1, 2, 3], measurement, InMemoryNonceStore::new());
+        let mut gate = KeyReleaseGate::new(vec![1, 2, 3], measurement, store);
         let ch = gate.issue_challenge(recipient, 5, 10);
         let att = make_attestation(ch.nonce, measurement, 10, &sk);
         assert!(gate
@@ -127,11 +133,14 @@ mod tests {
 
     #[test]
     fn unissued_challenge_rejected() {
+        let dir = tempfile::tempdir().expect("criar diretório temporário");
+        let store =
+            FileNonceStore::new(dir.path().join("nonces.txt")).expect("abrir FileNonceStore");
         let sk = SigningKey::generate(&mut OsRng);
         let trusted = vec![sk.verifying_key()];
         let measurement = [2u8; 32];
         let recipient = [9u8; 32];
-        let mut gate = KeyReleaseGate::new(vec![1, 2, 3], measurement, InMemoryNonceStore::new());
+        let mut gate = KeyReleaseGate::new(vec![1, 2, 3], measurement, store);
         let att = make_attestation([7u8; 32], measurement, 10, &sk);
         assert!(gate
             .release(&att, &[7u8; 32], &recipient, 10, &trusted)
