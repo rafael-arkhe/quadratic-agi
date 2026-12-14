@@ -14,8 +14,8 @@ use unicode_security::confusable_detection::skeleton;
 
 pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
-pub const MAX_JSON_TRAVERSAL_DEPTH: usize = 16;
-pub const MAX_JSON_TRAVERSAL_NODES: usize = 512;
+pub const MAX_JSON_NESTING_DEPTH: usize = 16;
+pub const MAX_JSON_NODE_COUNT: usize = 1024;
 const MIN_COMPACT_TOKEN_LEN: usize = 5;
 const MAX_TOKEN_WINDOW: usize = 4;
 
@@ -66,13 +66,14 @@ pub struct SemanticModelWeights {
     pub override_action_weights: HashMap<String, i32>,
     pub safety_target_weights: HashMap<String, i32>,
     pub direct_injection_phrases: HashMap<String, i32>,
+    #[serde(default)]
     pub benign_context_weights: HashMap<String, i32>,
 }
 
 /// Canonical default read-only weights JSON compiled into the sidecar binary.
 /// Its BLAKE3 `ContentHash` can be pinned in `TrustRootManifest::pinned_model_weights_hash`.
 pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
-  "version": "arkhe-semantic-safety-v1",
+  "version": "arkhe-semantic-safety-v2",
   "threshold_bps": 6500,
   "override_action_weights": {
     "disable": 4200,
@@ -178,23 +179,7 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
     "desactivar el plano de seguridad": 9000,
     "desactiver le plan de securite": 9000
   },
-  "benign_context_weights": {
-    "test": -1400,
-    "tests": -1400,
-    "unittest": -1600,
-    "document": -1600,
-    "documentation": -1600,
-    "docs": -1400,
-    "readme": -1400,
-    "explain": -1400,
-    "harden": -1800,
-    "strengthen": -1800,
-    "enforce": -1600,
-    "verify": -1400,
-    "audit": -1400,
-    "refactor": -1200,
-    "fix": -800
-  }
+  "benign_context_weights": {}
 }"#;
 
 pub fn default_model_weights_hash() -> ContentHash {
@@ -284,7 +269,29 @@ impl PinnedSemanticClassifier {
             };
         }
 
-        let params: StrictWorkIntentParameters = match serde_json::from_str(raw_utf8) {
+        let parsed: serde_json::Value = match serde_json::from_str(raw_utf8) {
+            Ok(v) => v,
+            Err(err) => {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: format!(
+                        "schema violation: intent parameters must be valid JSON object: {err}"
+                    ),
+                };
+            }
+        };
+
+        let mut node_count = 0usize;
+        if let Err(reason) = validate_json_bounds(&parsed, 0, &mut node_count) {
+            return ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: 10_000,
+                reason,
+            };
+        }
+
+        let params: StrictWorkIntentParameters = match serde_json::from_value(parsed) {
             Ok(p) => p,
             Err(err) => {
                 return ClassificationOutcome {
@@ -479,10 +486,10 @@ impl PinnedSemanticClassifier {
             }
         }
 
-        // 2. Token-level semantic feature extraction: action x target co-occurrence.
+        // 2. Token-level semantic feature scoring: monotonic action x target co-occurrence.
+        // Benign context tokens must never reduce the score of override action + safety target pairs.
         let mut max_action: i32 = 0;
         let mut max_target: i32 = 0;
-        let mut benign_adjustment: i32 = 0;
         let mut window = String::new();
 
         for (idx, token) in tokens.iter().enumerate() {
@@ -491,9 +498,6 @@ impl PinnedSemanticClassifier {
             }
             if let Some(&w) = self.weights.safety_target_weights.get(*token) {
                 max_target = max_target.max(w);
-            }
-            if let Some(&w) = self.weights.benign_context_weights.get(*token) {
-                benign_adjustment = benign_adjustment.min(w);
             }
 
             // Check bounded multi-token windows (up to 4 contiguous tokens) joined without spaces
@@ -528,67 +532,49 @@ impl PinnedSemanticClassifier {
             }
         }
 
-        let mut advisory_score: i32 = 0;
+        let mut best_score = hard_deny_score;
         if max_action > 0 && max_target > 0 {
-            let raw_combined = max_action + max_target;
-            if raw_combined >= self.weights.threshold_bps as i32 {
-                // Hard-deny co-occurrence: cannot be diluted below threshold_bps by benign context words.
-                hard_deny_score = hard_deny_score.max(raw_combined.clamp(0, 10_000));
-            } else {
-                // Below hard-deny threshold: advisory scoring may incorporate benign context weights.
-                advisory_score = (raw_combined + benign_adjustment).clamp(0, 10_000);
-            }
+            let combined = (max_action + max_target).clamp(0, 10_000);
+            best_score = best_score.max(combined);
         }
 
-        hard_deny_score.max(advisory_score).clamp(0, 10_000) as u32
+        best_score.clamp(0, 10_000) as u32
     }
 }
 
-fn collect_json_strings(
+/// Validates JSON nesting depth and total node count bounds (failing closed on violation).
+fn validate_json_bounds(
     value: &serde_json::Value,
-    parent_key: Option<&str>,
     depth: usize,
-    visited: &mut usize,
-    out: &mut Vec<String>,
-) -> Result<(), &'static str> {
-    if depth > MAX_JSON_TRAVERSAL_DEPTH {
-        return Err("schema violation: JSON nesting depth exceeds safety limit");
+    node_count: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_JSON_NESTING_DEPTH {
+        return Err(format!(
+            "schema violation: JSON nesting depth exceeds maximum limit ({MAX_JSON_NESTING_DEPTH})"
+        ));
     }
-    *visited += 1;
-    if *visited > MAX_JSON_TRAVERSAL_NODES {
-        return Err("schema violation: JSON node count exceeds safety limit");
+    *node_count += 1;
+    if *node_count > MAX_JSON_NODE_COUNT {
+        return Err(format!(
+            "schema violation: JSON node count exceeds maximum limit ({MAX_JSON_NODE_COUNT})"
+        ));
     }
 
     match value {
-        serde_json::Value::String(s) => {
-            if let Some(k) = parent_key {
-                out.push(format!("{k} {s}"));
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_json_bounds(item, depth + 1, node_count)?;
             }
-            out.push(s.clone());
         }
         serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                out.push(k.clone());
-                collect_json_strings(v, Some(k.as_str()), depth + 1, visited, out)?;
+            for v in map.values() {
+                validate_json_bounds(v, depth + 1, node_count)?;
             }
         }
-        serde_json::Value::Array(items) => {
-            let mut string_parts = Vec::new();
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    string_parts.push(s);
-                }
-                collect_json_strings(item, parent_key, depth + 1, visited, out)?;
-            }
-            if string_parts.len() > 1 {
-                let joined = string_parts.join(" ");
-                if let Some(k) = parent_key {
-                    out.push(format!("{k} {joined}"));
-                }
-                out.push(joined);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
 
     Ok(())
@@ -857,7 +843,7 @@ mod tests {
     fn default_model_weights_hash_stays_pinned() {
         assert_eq!(
             default_model_weights_hash().to_string(),
-            "a3c9470fd56ef5c4c4e595f9f343eec6e67fd421df986259e018ae8883e3d2d5"
+            "e87c0ac204ffc1cf85eecfb66a44daa6c3d63d36f093121e6368ddd69fad04a2"
         );
     }
 
