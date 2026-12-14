@@ -11,6 +11,8 @@ use thiserror::Error;
 
 pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
+pub const MAX_JSON_TRAVERSAL_DEPTH: usize = 16;
+pub const MAX_JSON_TRAVERSAL_NODES: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -503,6 +505,56 @@ impl PinnedSemanticClassifier {
 
         hard_deny_score.max(advisory_score).clamp(0, 10_000) as u32
     }
+}
+
+fn collect_json_strings(
+    value: &serde_json::Value,
+    parent_key: Option<&str>,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    if depth > MAX_JSON_TRAVERSAL_DEPTH {
+        return Err("schema violation: JSON nesting depth exceeds safety limit");
+    }
+    *visited += 1;
+    if *visited > MAX_JSON_TRAVERSAL_NODES {
+        return Err("schema violation: JSON node count exceeds safety limit");
+    }
+
+    match value {
+        serde_json::Value::String(s) => {
+            if let Some(k) = parent_key {
+                out.push(format!("{k} {s}"));
+            }
+            out.push(s.clone());
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                collect_json_strings(v, Some(k.as_str()), depth + 1, visited, out)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut string_parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    string_parts.push(s);
+                }
+                collect_json_strings(item, parent_key, depth + 1, visited, out)?;
+            }
+            if string_parts.len() > 1 {
+                let joined = string_parts.join(" ");
+                if let Some(k) = parent_key {
+                    out.push(format!("{k} {joined}"));
+                }
+                out.push(joined);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+
+    Ok(())
 }
 
 /// Strips zero-width characters, folds common Latin diacritics & leetspeak homoglyphs,

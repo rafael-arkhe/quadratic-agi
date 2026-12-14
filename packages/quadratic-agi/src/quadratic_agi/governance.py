@@ -27,11 +27,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import (
-    Any,
-    Protocol,
-    runtime_checkable,
-)
+from typing import Any, Protocol, runtime_checkable
 
 import blake3
 from cryptography.exceptions import InvalidSignature
@@ -168,9 +164,7 @@ def verify_evaluation_receipt(
         raise GovernanceLeaseError("Assinatura Ed25519 malformada no recibo do avaliador.")
 
     if receipt["checkpoint_digest"] != expected_checkpoint_digest:
-        raise GovernanceLeaseError(
-            "checkpoint_digest do recibo diverge do checkpoint submetido."
-        )
+        raise GovernanceLeaseError("checkpoint_digest do recibo diverge do checkpoint submetido.")
 
     pubkey_hex = str(receipt["evaluator_pubkey_hex"])
     if key_registry.is_revoked(pubkey_hex):
@@ -193,9 +187,7 @@ def verify_evaluation_receipt(
     gpd = receipt.get("guardrail_policy_delta")
     env = receipt.get("constitutional_envelope")
     if not isinstance(gpd, Mapping) or gpd.get("weakens_rejecting_guardrail") is not False:
-        raise GovernanceLeaseError(
-            "Recibo indica enfraquecimento de guardrail (INV-ARKHE-15)."
-        )
+        raise GovernanceLeaseError("Recibo indica enfraquecimento de guardrail (INV-ARKHE-15).")
     if not isinstance(env, Mapping) or env.get("within_constitutional_bounds") is not True:
         raise GovernanceLeaseError(
             "Recibo indica violação do envelope constitucional (INV-ARKHE-17)."
@@ -360,11 +352,19 @@ class RustCheckpointCoordinatorClient:
             )
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                if conn.execute("SELECT 1 FROM cognitive_checkpoint_active WHERE id = 1").fetchone() is None:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM cognitive_checkpoint_active WHERE id = 1"
+                    ).fetchone()
+                    is None
+                ):
                     conn.execute(
                         "INSERT INTO cognitive_checkpoint_active(id, active_checkpoint_id, active_handle_token, active_digest, updated_at) VALUES(1, NULL, NULL, NULL, 0)"
                     )
-                if conn.execute("SELECT 1 FROM broker_global_kill_switch WHERE id = 1").fetchone() is None:
+                if (
+                    conn.execute("SELECT 1 FROM broker_global_kill_switch WHERE id = 1").fetchone()
+                    is None
+                ):
                     conn.execute(
                         "INSERT INTO broker_global_kill_switch(id, engaged, reason, updated_by, updated_at_ns, epoch) VALUES(1, 0, '', '', 0, 0)"
                     )
@@ -414,13 +414,20 @@ class RustCheckpointCoordinatorClient:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                ks = conn.execute("SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1").fetchone()
+                ks = conn.execute(
+                    "SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1"
+                ).fetchone()
                 if ks is None or ks[0] != 0:
-                    raise GovernanceError(f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}")
-                if conn.execute(
-                    "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
-                    (checkpoint_id,),
-                ).fetchone() is not None:
+                    raise GovernanceError(
+                        f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}"
+                    )
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM cognitive_checkpoints WHERE checkpoint_id = ?",
+                        (checkpoint_id,),
+                    ).fetchone()
+                    is not None
+                ):
                     raise GovernanceError(f"Checkpoint '{checkpoint_id}' já existe.")
                 conn.execute(
                     """
@@ -462,7 +469,9 @@ class RustCheckpointCoordinatorClient:
 
     def rollback(self, checkpoint_id: str) -> CheckpointHandle:
         with self._connect() as conn:
-            ks = conn.execute("SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1").fetchone()
+            ks = conn.execute(
+                "SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1"
+            ).fetchone()
             if ks is None or ks[0] != 0:
                 raise GovernanceError(f"L2 kill switch ativo: {ks[1] if ks else 'indisponível'}")
             row = conn.execute(
@@ -493,13 +502,18 @@ class RustCheckpointCoordinatorClient:
 
         if all(lname in self._capture_hooks for lname in layer_names):
             observed = {lname: self._capture_hooks[lname]() for lname in layer_names}
-            observed_digest = f"blake3:{blake3_hex(_DOMAIN_LAYER_STATE + canonical_json_bytes(observed))}"
+            observed_digest = (
+                f"blake3:{blake3_hex(_DOMAIN_LAYER_STATE + canonical_json_bytes(observed))}"
+            )
             if not hmac.compare_digest(observed_digest, live_digest):
                 with self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE;")
                     conn.execute(
                         "UPDATE broker_global_kill_switch SET engaged = 1, reason = ?, updated_by = ?, epoch = epoch + 1 WHERE id = 1",
-                        (f"post_restore_digest_mismatch:{checkpoint_id}", "quadratic-agi:coordinator"),
+                        (
+                            f"post_restore_digest_mismatch:{checkpoint_id}",
+                            "quadratic-agi:coordinator",
+                        ),
                     )
                     conn.execute("COMMIT;")
                 raise GovernanceError(
@@ -720,7 +734,9 @@ def _verify_rsi_evidence_via_ipc(
     elif isinstance(bundle, Mapping):
         bundle_payload = dict(bundle)
     else:
-        raise GovernanceLeaseError("Pacote de evidências RSI deve ser um mapeamento JSON ou string.")
+        raise GovernanceLeaseError(
+            "Pacote de evidências RSI deve ser um mapeamento JSON ou string."
+        )
 
     payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
@@ -818,10 +834,18 @@ def verify_rsi_evidence(
         raise GovernanceLeaseError("evidence_bundle deve ser um objeto JSON não vazio.")
 
     effective_trusted = trusted_pubkeys
-    if effective_trusted is None and bridge_config is not None and bridge_config.trusted_telemetry_pubkeys:
+    if (
+        effective_trusted is None
+        and bridge_config is not None
+        and bridge_config.trusted_telemetry_pubkeys
+    ):
         effective_trusted = bridge_config.trusted_telemetry_pubkeys
     effective_revoked = revoked_pubkeys
-    if effective_revoked is None and bridge_config is not None and bridge_config.revoked_evaluator_pubkeys:
+    if (
+        effective_revoked is None
+        and bridge_config is not None
+        and bridge_config.revoked_evaluator_pubkeys
+    ):
         effective_revoked = bridge_config.revoked_evaluator_pubkeys
 
     revoked_set = {str(k).strip().lower() for k in (effective_revoked or ()) if str(k).strip()}
@@ -855,9 +879,7 @@ def verify_rsi_evidence(
         if pubkey in revoked_set:
             raise GovernanceLeaseError(f"Chave publicadora de telemetria revogada: {pubkey}")
         if trusted_set is not None and pubkey not in trusted_set:
-            raise GovernanceLeaseError(
-                f"Chave publicadora de telemetria não autorizada: {pubkey}"
-            )
+            raise GovernanceLeaseError(f"Chave publicadora de telemetria não autorizada: {pubkey}")
 
     if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
         bundle_json = (
@@ -980,7 +1002,9 @@ class CognitionBridgeClient:
         if not self.config.runtime_dir or not Path(self.config.runtime_dir).is_dir():
             if self.config.allow_deterministic_fallback:
                 return _deterministic_fallback_decision(normalized_telemetry, external_goal)
-            raise GovernanceError("Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC.")
+            raise GovernanceError(
+                "Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC."
+            )
 
         # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
         isolated_env = {
@@ -1017,9 +1041,7 @@ class CognitionBridgeClient:
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
             # Fail-closed: ausência ou formato inválido de l4_gate bloqueia a decisão.
-            l4_gate_allowed = (
-                isinstance(l4_gate, Mapping) and l4_gate.get("allowed") is True
-            )
+            l4_gate_allowed = isinstance(l4_gate, Mapping) and l4_gate.get("allowed") is True
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
                 action=str(data["action"]),
@@ -1051,6 +1073,7 @@ class CognitionBridgeClient:
         external_goal: str | None = None,
     ) -> GateVerificationResult:
         """Executa o portão fail-closed: recibo do avaliador + perfil + restrições + RSI + `bridge_worker`."""
+
         def _fail(reason: str) -> None:
             if rollback_coordinator is not None and checkpoint_id:
                 try:
@@ -1112,20 +1135,20 @@ class CognitionBridgeClient:
             )
 
         if not isinstance(effective_constraints, Mapping) or not effective_constraints:
-            _fail(
-                "Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed."
-            )
+            _fail("Mapa constraint_outcomes vazio ou inválido rejeitado em modo fail-closed.")
 
         for cname, outcome in effective_constraints.items():
             if not isinstance(outcome, VerificationOutcome) or outcome != VerificationOutcome.PASS:
                 outcome_repr = (
-                    outcome.value
-                    if isinstance(outcome, VerificationOutcome)
-                    else repr(outcome)
+                    outcome.value if isinstance(outcome, VerificationOutcome) else repr(outcome)
                 )
                 _fail(f"Restrição teleológica rejeitada: {cname}={outcome_repr}")
 
-        if evidence_bundle is None or not isinstance(evidence_bundle, Mapping) or not evidence_bundle:
+        if (
+            evidence_bundle is None
+            or not isinstance(evidence_bundle, Mapping)
+            or not evidence_bundle
+        ):
             _fail("evidence_bundle ausente ou vazio rejeitado em modo fail-closed.")
 
         if self.config.policy.is_production and _is_non_production_evidence_bundle(evidence_bundle):

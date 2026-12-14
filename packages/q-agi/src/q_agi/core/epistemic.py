@@ -7,25 +7,25 @@ partilham esta única definição de VerificationStatus e Assumption.
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional
 
 
 class VerificationStatus(str, Enum):
-    VERIFIED = "verified"          # todos os falsificadores executados e passaram
-    PARTIAL = "partial"            # alguns falsificadores executados, outros ausentes
-    CONJECTURE = "conjecture"      # nenhum falsificador executável
-    FALSIFIED = "falsified"        # pelo menos um falsificador mostrou que é falso
+    VERIFIED = "verified"  # todos os falsificadores executados e passaram
+    PARTIAL = "partial"  # alguns falsificadores executados, outros ausentes
+    CONJECTURE = "conjecture"  # nenhum falsificador executável
+    FALSIFIED = "falsified"  # pelo menos um falsificador mostrou que é falso
 
 
 @dataclass
 class Assumption:
     """Uma suposição com estado epistémico explícito e validado."""
+
     name: str
     claim: str
-    value: Optional[float] = None
+    value: float | None = None
     unit: str = ""
     status: VerificationStatus = VerificationStatus.CONJECTURE
-    falsifiers: List[str] = field(default_factory=list)
+    falsifiers: list[str] = field(default_factory=list)
     source: str = ""
 
     def __post_init__(self) -> None:
@@ -42,6 +42,5 @@ class Assumption:
                 ) from exc
             return
         raise TypeError(
-            f"status deve ser VerificationStatus ou str, recebeu "
-            f"{type(self.status).__name__}"
+            f"status deve ser VerificationStatus ou str, recebeu {type(self.status).__name__}"
         )

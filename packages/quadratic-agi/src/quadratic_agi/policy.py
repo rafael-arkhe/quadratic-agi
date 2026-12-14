@@ -130,9 +130,7 @@ class VerificationPolicy:
             or not math.isfinite(float(self.max_prediction_error))
             or float(self.max_prediction_error) < 0.0
         ):
-            raise ValueError(
-                f"max_prediction_error inválido: {self.max_prediction_error!r}"
-            )
+            raise ValueError(f"max_prediction_error inválido: {self.max_prediction_error!r}")
         object.__setattr__(self, "max_prediction_error", float(self.max_prediction_error))
 
         if self.is_production and self.allow_ephemeral_signing_key:
@@ -221,7 +219,10 @@ class KeyProvider(Protocol):
 
 
 class StaticKeyProvider:
-    """Provedor de chaves baseado em segredos explícitos validados em memória."""
+    """Provedor auxiliar não produtivo baseado em segredos explícitos em memória.
+
+    Restrito a testes e fixtures explícitas; em produção utilize `EnvKeyProvider`.
+    """
 
     is_ephemeral: bool = False
 
@@ -344,10 +345,8 @@ __all__ = [
     "NON_PRODUCTION_TAG",
     "SECP256K1_N",
     "EnvKeyProvider",
-    "EphemeralLabKeyProvider",
     "KeyProvider",
     "KeyProviderError",
-    "StaticKeyProvider",
     "VerificationPolicy",
     "generate_ephemeral_bip340_secret_key",
     "parse_bip340_secret_key_hex",
