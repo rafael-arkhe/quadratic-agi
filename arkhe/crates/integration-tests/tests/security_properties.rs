@@ -2,6 +2,8 @@
 //! constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) executados diretamente contra os
 //! contratos canônicos de `arkhe-core` e `arkhe-kernel` (`ContainmentGate`).
 
+#![allow(deprecated)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +20,7 @@ use arkhe_core::worker::{CognitiveOperation, WorkerExecutionRecord};
 use arkhe_core::{ArkheInvariant, Digest32, VerificationOutcome};
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
-use arkhe_crypto::nonce_store::InMemoryNonceStore;
+use arkhe_crypto::nonce_store::FileNonceStore;
 use arkhe_evidence_client::{EvidentialLogClient, FailClosedErrorClient, LocalDevSimulatorClient};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::kill_switch_model::EStopState;
@@ -413,7 +415,9 @@ fn kernel_denies_when_gate_or_policy_rejects_action() {
 fn key_release_rejects_unissued_challenge() {
     let sk = SigningKey::generate(&mut OsRng);
     let trusted = vec![sk.verifying_key()];
-    let mut gate = KeyReleaseGate::new(vec![1, 2, 3], [2u8; 32], InMemoryNonceStore::new());
+    let dir = tempfile::tempdir().expect("criar diretório temporário");
+    let store = FileNonceStore::new(dir.path().join("nonces.txt")).expect("abrir FileNonceStore");
+    let mut gate = KeyReleaseGate::new(vec![1, 2, 3], [2u8; 32], store);
     let att = RemoteAttestation {
         nonce: [7u8; 32],
         measurement: [2u8; 32],

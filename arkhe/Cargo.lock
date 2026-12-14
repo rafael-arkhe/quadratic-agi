@@ -66,6 +66,7 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-crypto",
  "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe.git?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
  "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "blake3",
@@ -76,6 +77,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
