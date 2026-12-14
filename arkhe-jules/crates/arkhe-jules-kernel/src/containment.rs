@@ -5,9 +5,11 @@ use crate::evidence::{
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord};
+#[cfg(any(test, feature = "test-utils"))]
+use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
-    FileJournal, InMemoryJournal, JournalEntry, JournalError, SqliteJournal,
-    Status as JournalEntryStatus,
+    FileJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
+    Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,6 +18,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalStatus {
     New,
+    Leased,
     Pending,
     AwaitingReview,
     Completed,
@@ -43,21 +46,28 @@ pub trait JournalStore: Send + Sync {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
+        lease_expires_at: Timestamp,
     ) -> Result<(), ContainmentRejection>;
 
     fn verify_dispatch_lease(
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection>;
 
     fn resume_reconciliation_lease(
         &self,
         _operation_id: &ContentHash,
         _parameters_digest: &ContentHash,
-        _lease_id: &str,
+        _lease: &LeaseToken,
+        _policy_digest: &ContentHash,
+        _safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
         Err(ContainmentRejection::JournalError(
             "reconciliation lease resume not supported by journal store".into(),
@@ -74,27 +84,53 @@ impl<T: JournalStore + ?Sized> JournalStore for Arc<T> {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
+        lease_expires_at: Timestamp,
     ) -> Result<(), ContainmentRejection> {
-        (**self).acquire_dispatch_lease(operation_id, parameters_digest, lease_id)
+        (**self).acquire_dispatch_lease(
+            operation_id,
+            parameters_digest,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+            lease_expires_at,
+        )
     }
 
     fn verify_dispatch_lease(
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
-        (**self).verify_dispatch_lease(operation_id, parameters_digest, lease_id)
+        (**self).verify_dispatch_lease(
+            operation_id,
+            parameters_digest,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+        )
     }
 
     fn resume_reconciliation_lease(
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
-        (**self).resume_reconciliation_lease(operation_id, parameters_digest, lease_id)
+        (**self).resume_reconciliation_lease(
+            operation_id,
+            parameters_digest,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+        )
     }
 }
 
@@ -106,6 +142,7 @@ fn lookup_from_entry(result: Result<Option<JournalEntry>, JournalError>) -> Jour
         Ok(Some(entry)) => {
             let status = match entry.status {
                 JournalEntryStatus::Admitted => JournalStatus::New,
+                JournalEntryStatus::Leased => JournalStatus::Leased,
                 JournalEntryStatus::InFlight => JournalStatus::Pending,
                 JournalEntryStatus::AwaitingReview => JournalStatus::AwaitingReview,
                 JournalEntryStatus::Completed => JournalStatus::Completed,
@@ -128,11 +165,17 @@ fn map_journal_lease_error(err: JournalError) -> ContainmentRejection {
         JournalError::OperationNotFound { .. } => ContainmentRejection::JournalOperationMissing,
         JournalError::Conflict { .. } => ContainmentRejection::JournalConflict,
         JournalError::LeaseMismatch { .. } => ContainmentRejection::LeaseMismatch,
+        JournalError::LeaseExpired { .. } => ContainmentRejection::LeaseExpired,
+        JournalError::PolicyDigestMismatch {
+            expected, found, ..
+        } => ContainmentRejection::PolicyDigestMismatch { expected, found },
         JournalError::MissingSessionName { .. } => {
             ContainmentRejection::JournalManualReconciliationRequired
         }
         JournalError::InvalidTransition { from, .. } => match from {
-            JournalEntryStatus::InFlight => ContainmentRejection::JournalInFlight,
+            JournalEntryStatus::Leased | JournalEntryStatus::InFlight => {
+                ContainmentRejection::JournalInFlight
+            }
             JournalEntryStatus::AwaitingReview => ContainmentRejection::JournalAwaitingReview,
             JournalEntryStatus::Completed => ContainmentRejection::JournalAlreadyCompleted,
             JournalEntryStatus::Failed => ContainmentRejection::JournalPriorFailure,
@@ -149,7 +192,9 @@ fn verify_lease_from_entry(
     result: Result<Option<JournalEntry>, JournalError>,
     op_id: &ContentHash,
     params_digest: &ContentHash,
-    lease_id: &str,
+    lease: &LeaseToken,
+    policy_digest: &ContentHash,
+    safety_clearance_hash: &ContentHash,
 ) -> Result<(), ContainmentRejection> {
     let entry = match result {
         Err(err) => return Err(ContainmentRejection::JournalError(err.to_string())),
@@ -164,10 +209,43 @@ fn verify_lease_from_entry(
     if entry.parameters_digest != *params_digest {
         return Err(ContainmentRejection::JournalParametersMismatch);
     }
+    match entry.policy_digest {
+        Some(stored) if stored == *policy_digest => {}
+        Some(found) => {
+            return Err(ContainmentRejection::PolicyDigestMismatch {
+                expected: *policy_digest,
+                found,
+            });
+        }
+        None => {
+            return Err(ContainmentRejection::PolicyDigestMismatch {
+                expected: *policy_digest,
+                found: ContentHash::ZERO,
+            });
+        }
+    }
+    if entry.safety_clearance_hash != Some(*safety_clearance_hash) {
+        return Err(ContainmentRejection::SafetyClearanceMismatch {
+            field: "safety_clearance_hash".into(),
+        });
+    }
 
     match entry.status {
+        JournalEntryStatus::Leased => {
+            if entry
+                .lease_expires_at
+                .is_some_and(|exp| Timestamp::now().0 > exp)
+            {
+                return Err(ContainmentRejection::LeaseExpired);
+            }
+            if entry.lease_id.as_deref() == Some(lease.as_str()) {
+                Ok(())
+            } else {
+                Err(ContainmentRejection::LeaseMismatch)
+            }
+        }
         JournalEntryStatus::InFlight => {
-            if entry.lease_id.as_deref() == Some(lease_id) {
+            if entry.lease_id.as_deref() == Some(lease.as_str()) {
                 Ok(())
             } else {
                 Err(ContainmentRejection::LeaseMismatch)
@@ -183,6 +261,7 @@ fn verify_lease_from_entry(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl JournalStore for InMemoryJournal {
     fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
         lookup_from_entry(self.get_entry(operation_id))
@@ -192,23 +271,37 @@ impl JournalStore for InMemoryJournal {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
+        lease_expires_at: Timestamp,
     ) -> Result<(), ContainmentRejection> {
-        self.acquire_lease(*operation_id, *parameters_digest, lease_id)
-            .map_err(map_journal_lease_error)
+        self.acquire_lease(
+            *operation_id,
+            *parameters_digest,
+            lease,
+            *policy_digest,
+            *safety_clearance_hash,
+            lease_expires_at.0,
+        )
+        .map_err(map_journal_lease_error)
     }
 
     fn verify_dispatch_lease(
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
         verify_lease_from_entry(
             self.get_entry(operation_id),
             operation_id,
             parameters_digest,
-            lease_id,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
         )
     }
 
@@ -216,10 +309,18 @@ impl JournalStore for InMemoryJournal {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
-        self.resume_for_reconciliation(*operation_id, *parameters_digest, lease_id)
-            .map_err(map_journal_lease_error)
+        self.resume_for_reconciliation(
+            *operation_id,
+            *parameters_digest,
+            lease,
+            *policy_digest,
+            *safety_clearance_hash,
+        )
+        .map_err(map_journal_lease_error)
     }
 }
 
@@ -232,23 +333,37 @@ impl JournalStore for FileJournal {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
+        lease_expires_at: Timestamp,
     ) -> Result<(), ContainmentRejection> {
-        self.acquire_lease(*operation_id, *parameters_digest, lease_id)
-            .map_err(map_journal_lease_error)
+        self.acquire_lease(
+            *operation_id,
+            *parameters_digest,
+            lease,
+            *policy_digest,
+            *safety_clearance_hash,
+            lease_expires_at.0,
+        )
+        .map_err(map_journal_lease_error)
     }
 
     fn verify_dispatch_lease(
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
         verify_lease_from_entry(
             self.get_entry(operation_id),
             operation_id,
             parameters_digest,
-            lease_id,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
         )
     }
 
@@ -256,10 +371,18 @@ impl JournalStore for FileJournal {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
-        self.resume_for_reconciliation(*operation_id, *parameters_digest, lease_id)
-            .map_err(map_journal_lease_error)
+        self.resume_for_reconciliation(
+            *operation_id,
+            *parameters_digest,
+            lease,
+            *policy_digest,
+            *safety_clearance_hash,
+        )
+        .map_err(map_journal_lease_error)
     }
 }
 
@@ -272,23 +395,37 @@ impl JournalStore for SqliteJournal {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
+        lease_expires_at: Timestamp,
     ) -> Result<(), ContainmentRejection> {
-        self.acquire_lease(*operation_id, *parameters_digest, lease_id)
-            .map_err(map_journal_lease_error)
+        self.acquire_lease(
+            *operation_id,
+            *parameters_digest,
+            lease,
+            *policy_digest,
+            *safety_clearance_hash,
+            lease_expires_at.0,
+        )
+        .map_err(map_journal_lease_error)
     }
 
     fn verify_dispatch_lease(
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
         verify_lease_from_entry(
             self.get_entry(operation_id),
             operation_id,
             parameters_digest,
-            lease_id,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
         )
     }
 
@@ -296,10 +433,18 @@ impl JournalStore for SqliteJournal {
         &self,
         operation_id: &ContentHash,
         parameters_digest: &ContentHash,
-        lease_id: &str,
+        lease: &LeaseToken,
+        policy_digest: &ContentHash,
+        safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
-        self.resume_for_reconciliation(*operation_id, *parameters_digest, lease_id)
-            .map_err(map_journal_lease_error)
+        self.resume_for_reconciliation(
+            *operation_id,
+            *parameters_digest,
+            lease,
+            *policy_digest,
+            *safety_clearance_hash,
+        )
+        .map_err(map_journal_lease_error)
     }
 }
 
@@ -311,7 +456,8 @@ pub struct DispatchPermit {
     operation_id: ContentHash,
     parameters_digest: ContentHash,
     policy_digest: ContentHash,
-    lease_id: String,
+    lease_token: LeaseToken,
+    safety_clearance_hash: ContentHash,
     pre_dispatch_evidence_refs: Vec<ContentHash>,
 }
 
@@ -329,7 +475,15 @@ impl DispatchPermit {
     }
 
     pub fn lease_id(&self) -> &str {
-        &self.lease_id
+        self.lease_token.as_str()
+    }
+
+    pub fn lease_token(&self) -> &LeaseToken {
+        &self.lease_token
+    }
+
+    pub fn safety_clearance_hash(&self) -> ContentHash {
+        self.safety_clearance_hash
     }
 
     pub fn evidence_refs(&self) -> &[ContentHash] {
@@ -402,6 +556,8 @@ pub enum ContainmentRejection {
     JournalManualReconciliationRequired,
     #[error("journal lease token does not match dispatch permit")]
     LeaseMismatch,
+    #[error("journal dispatch lease expired before session creation")]
+    LeaseExpired,
     #[error("journal storage error: {0}")]
     JournalError(String),
     #[error("dispatch permit does not match intent or policy")]
@@ -443,6 +599,8 @@ pub enum ContainmentRejection {
         expected: ContentHash,
         found: ContentHash,
     },
+    #[error("trusted key registry has no pinned model_weights_hash — failing closed")]
+    MissingPinnedModelWeightsHash,
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
 }
@@ -709,13 +867,17 @@ impl ContainmentGate {
                 field: "model_weights_hash".into(),
             });
         }
-        if let Some(expected_weights) = self.keys.pinned_model_weights_hash() {
-            if clearance.model_weights_hash != expected_weights {
-                return Err(ContainmentRejection::ModelWeightsHashMismatch {
-                    expected: expected_weights,
-                    found: clearance.model_weights_hash,
-                });
-            }
+        let Some(expected_weights) = self.keys.pinned_model_weights_hash() else {
+            return Err(ContainmentRejection::MissingPinnedModelWeightsHash);
+        };
+        if expected_weights == ContentHash::ZERO {
+            return Err(ContainmentRejection::MissingPinnedModelWeightsHash);
+        }
+        if clearance.model_weights_hash != expected_weights {
+            return Err(ContainmentRejection::ModelWeightsHashMismatch {
+                expected: expected_weights,
+                found: clearance.model_weights_hash,
+            });
         }
 
         let ttl = clearance.expires_at.0.saturating_sub(clearance.issued_at.0);
@@ -789,14 +951,25 @@ impl ContainmentGate {
             Err(rejection) => return GateDecision::Reject(rejection),
         };
 
+        let safety_clearance_hash = match clearance.content_hash() {
+            Ok(h) => h,
+            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
+        };
+
         let op_id = intent.operation_id();
         let params_digest = intent.parameters_digest();
-        let lease_id = uuid::Uuid::new_v4().to_string();
+        let lease_token = LeaseToken::generate();
+        let lease_expires_at =
+            Timestamp::from_secs(Timestamp::now().0.saturating_add(DEFAULT_LEASE_TTL_SECS));
 
-        if let Err(rejection) =
-            self.journal
-                .acquire_dispatch_lease(&op_id, &params_digest, &lease_id)
-        {
+        if let Err(rejection) = self.journal.acquire_dispatch_lease(
+            &op_id,
+            &params_digest,
+            &lease_token,
+            &self.policy_digest,
+            &safety_clearance_hash,
+            lease_expires_at,
+        ) {
             return GateDecision::Reject(rejection);
         }
 
@@ -804,16 +977,17 @@ impl ContainmentGate {
             operation_id: op_id,
             parameters_digest: params_digest,
             policy_digest: self.policy_digest,
-            lease_id,
+            lease_token,
+            safety_clearance_hash,
             pre_dispatch_evidence_refs: evidence_refs,
         })
     }
 
     /// Phase 1: Pre-dispatch authorization.
-    /// Rejects any safety-plane override attempt, enforces Ed25519-signed `Evidence::SafetyClearance`
-    /// whenever a `SignerRole::SafetyPlane` key is registered (or clearance evidence is present),
-    /// checks `JournalStore` and `policy_digest`, enforces non-empty pre-dispatch evidence
-    /// requirements, and returns a sealed `DispatchPermit` on success.
+    /// Rejects any safety-plane override attempt, unconditionally enforces Ed25519-signed
+    /// `Evidence::SafetyClearance` with a pinned `model_weights_hash`, checks `JournalStore`
+    /// and `policy_digest`, enforces non-empty pre-dispatch evidence requirements, and
+    /// returns a sealed `DispatchPermit` on success.
     pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
@@ -830,54 +1004,83 @@ impl ContainmentGate {
             None => None,
         };
 
-        if clearance.is_some() || self.keys.has_role(SignerRole::SafetyPlane) {
-            return self.authorize_dispatch_with_clearance(intent, clearance.as_ref());
-        }
-
-        if let Err(rejection) = self.verify_journal(intent, GatePhase::PreDispatch) {
-            return GateDecision::Reject(rejection);
-        }
-
-        let evidence_refs = match self.verify_phase(intent, GatePhase::PreDispatch, None) {
-            Ok(refs) => refs,
-            Err(rejection) => return GateDecision::Reject(rejection),
-        };
-
-        let op_id = intent.operation_id();
-        let params_digest = intent.parameters_digest();
-        let lease_id = uuid::Uuid::new_v4().to_string();
-
-        if let Err(rejection) =
-            self.journal
-                .acquire_dispatch_lease(&op_id, &params_digest, &lease_id)
-        {
-            return GateDecision::Reject(rejection);
-        }
-
-        GateDecision::Permit(DispatchPermit {
-            operation_id: op_id,
-            parameters_digest: params_digest,
-            policy_digest: self.policy_digest,
-            lease_id,
-            pre_dispatch_evidence_refs: evidence_refs,
-        })
+        self.authorize_dispatch_with_clearance(intent, clearance.as_ref())
     }
 
-    /// Reconciler recovery boundary: validates that an existing `InFlight` or
-    /// `ManualReconciliationRequired` journal entry with a persisted `session_name`
-    /// matches `intent` and `lease_id`, transitioning it to `InFlight` if needed,
-    /// and returns a `DispatchPermit` suitable for `verify_execution`.
-    pub fn authorize_reconciliation(&self, intent: &WorkIntent, lease_id: &str) -> GateDecision {
+    /// Reconciler recovery boundary with independent safety plane precedence.
+    /// Fetches a fresh `SafetyClearance` for `intent` under `self.policy_digest` before
+    /// authorizing reconciliation.
+    pub fn authorize_reconciliation_with_safety_plane(
+        &self,
+        intent: &WorkIntent,
+        lease: &LeaseToken,
+        safety_plane: &dyn IndependentSafetyPlane,
+    ) -> GateDecision {
+        if targets_safety_plane_override(intent) {
+            return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
+        }
+        let clearance = match safety_plane.verify_safety_plane(intent, &self.policy_digest) {
+            Ok(clearance) => clearance,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
+        self.authorize_reconciliation(intent, lease, Some(&clearance))
+    }
+
+    /// Reconciler recovery boundary: validates `SafetyClearance`, pinned `model_weights_hash`,
+    /// `policy_digest`, and policy mapping, then confirms that an existing `InFlight` or
+    /// `ManualReconciliationRequired` journal entry with a persisted `session_name` and matching
+    /// `policy_digest` matches `intent` and `lease`, returning a `DispatchPermit` suitable for
+    /// `verify_execution`.
+    pub fn authorize_reconciliation(
+        &self,
+        intent: &WorkIntent,
+        lease: &LeaseToken,
+        clearance: Option<&SafetyClearance>,
+    ) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
+        let Some(clearance) = clearance else {
+            return GateDecision::Reject(ContainmentRejection::MissingSafetyClearance);
+        };
+
+        if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
+            return GateDecision::Reject(rejection);
+        }
+
+        let evaluator_digest = self.policy.policy_digest();
+        if evaluator_digest != self.policy_digest {
+            return GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
+                expected: self.policy_digest,
+                found: evaluator_digest,
+            });
+        }
+        match self
+            .policy
+            .required_evidence(intent, &self.policy_digest, GatePhase::PreDispatch)
+        {
+            Ok(reqs) if reqs.is_empty() => {
+                return GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence);
+            }
+            Ok(_) => {}
+            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
+        }
+
+        let safety_clearance_hash = match clearance.content_hash() {
+            Ok(h) => h,
+            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
+        };
+
         let op_id = intent.operation_id();
         let params_digest = intent.parameters_digest();
-        if let Err(rejection) =
-            self.journal
-                .resume_reconciliation_lease(&op_id, &params_digest, lease_id)
-        {
+        if let Err(rejection) = self.journal.resume_reconciliation_lease(
+            &op_id,
+            &params_digest,
+            lease,
+            &self.policy_digest,
+            &safety_clearance_hash,
+        ) {
             return GateDecision::Reject(rejection);
         }
 
@@ -885,14 +1088,15 @@ impl ContainmentGate {
             operation_id: op_id,
             parameters_digest: params_digest,
             policy_digest: self.policy_digest,
-            lease_id: lease_id.to_owned(),
+            lease_token: lease.clone(),
+            safety_clearance_hash,
             pre_dispatch_evidence_refs: Vec::new(),
         })
     }
 
     /// Phase 2: Post-execution commit verification.
     /// Requires a sealed `DispatchPermit` matching `intent` and `policy_digest`, verifies
-    /// that the `InFlight` lease ID in `JournalStore` matches `permit`, evaluates `PostExecution`
+    /// that the active lease in `JournalStore` matches `permit`, evaluates `PostExecution`
     /// policy requirements, and cryptographically verifies the `WorkerExecutionRecord` and any
     /// additional evidence before allowing commit.
     pub fn verify_execution(
@@ -911,7 +1115,9 @@ impl ContainmentGate {
         if let Err(rejection) = self.journal.verify_dispatch_lease(
             &intent.operation_id(),
             &intent.parameters_digest(),
-            &permit.lease_id,
+            &permit.lease_token,
+            &permit.policy_digest,
+            &permit.safety_clearance_hash,
         ) {
             return GateDecision::Reject(rejection);
         }
@@ -947,10 +1153,10 @@ impl ContainmentGate {
             } => {
                 match (phase, status) {
                     (GatePhase::PreDispatch, JournalStatus::New) => {}
-                    (GatePhase::PreDispatch, JournalStatus::Pending) => {
+                    (GatePhase::PreDispatch, JournalStatus::Leased | JournalStatus::Pending) => {
                         return Err(ContainmentRejection::JournalInFlight)
                     }
-                    (GatePhase::PostExecution, JournalStatus::Pending) => {}
+                    (GatePhase::PostExecution, JournalStatus::Leased | JournalStatus::Pending) => {}
                     (GatePhase::PostExecution, JournalStatus::New) => {
                         return Err(ContainmentRejection::JournalNotInFlight)
                     }
