@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import random
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from ..env.environment import QuadraticEnv
 from ..env.tasks import Task
@@ -19,12 +20,12 @@ from ..governance import (
     blake3_hex,
     canonical_json_bytes,
 )
-from .attestation import attest_checkpoint_evaluation, attest_evaluation_summary, evaluate_verifier
+from .attestation import attest_evaluation_summary
 from .evidence import build_rsi_evidence_bundle
 from .policy import Policy, TabularReinforcePolicy
 
-DEFAULT_KINDS: Tuple[str, ...] = ("classify_graph", "compute_arf", "agl_equiv")
-KSchedule = Union[Sequence[int], Callable[[int, int], int]]
+DEFAULT_KINDS: tuple[str, ...] = ("classify_graph", "compute_arf", "agl_equiv")
+KSchedule = Sequence[int] | Callable[[int, int], int]
 
 
 @dataclass
@@ -34,14 +35,14 @@ class GRPOConfig:
     kl_coef: float = 0.04
     update_epochs: int = 2
     max_grad_norm: float = 1.0
-    dims: Tuple[int, ...] = (4,)
-    kinds: Tuple[str, ...] = DEFAULT_KINDS
+    dims: tuple[int, ...] = (4,)
+    kinds: tuple[str, ...] = DEFAULT_KINDS
 
 
 def compute_group_advantages(
     rewards: Sequence[float],
     eps: float = 1e-8,
-) -> List[float]:
+) -> list[float]:
     """Calcula vantagens relativas ao grupo: A_i = (r_i - média) / (desvio + eps)."""
     if not rewards:
         return []
@@ -56,21 +57,21 @@ def compute_group_advantages(
 def rollout_episode(
     policy: Policy,
     env: QuadraticEnv,
-    task: Optional[Task] = None,
+    task: Task | None = None,
     *,
     kind: str = "classify_graph",
     k: int = 4,
     deterministic: bool = False,
-    greedy: Optional[bool] = None,
-) -> Dict[str, Any]:
+    greedy: bool | None = None,
+) -> dict[str, Any]:
     """Executa um episódio multipasso completo no `QuadraticEnv`."""
     resolved_k = int(task.payload.get("k", k)) if task is not None else int(k)
     resolved_kind = task.kind if task is not None else kind
     obs = env.reset(kind=resolved_kind, k=resolved_k, task=task)
-    transitions: List[Dict[str, Any]] = []
+    transitions: list[dict[str, Any]] = []
     done = False
     reward = 0.0
-    info: Dict[str, Any] = {}
+    info: dict[str, Any] = {}
     use_greedy = deterministic if greedy is None else bool(greedy)
 
     while not done:
@@ -114,19 +115,19 @@ class GRPOTrainer:
     def __init__(
         self,
         policy: Policy,
-        config: Optional[GRPOConfig] = None,
+        config: GRPOConfig | None = None,
     ):
         self.policy = policy
         self.config = config or GRPOConfig()
-        self.history: List[Dict[str, float]] = []
+        self.history: list[dict[str, float]] = []
 
     def collect_group(
         self,
         env: QuadraticEnv,
         task: Task,
         group_id: int = 0,
-    ) -> List[Dict[str, Any]]:
-        group: List[Dict[str, Any]] = []
+    ) -> list[dict[str, Any]]:
+        group: list[dict[str, Any]] = []
         for member_idx in range(max(1, self.config.group_size)):
             traj = rollout_episode(self.policy, env, task, deterministic=False)
             traj["group_id"] = group_id
@@ -140,8 +141,8 @@ class GRPOTrainer:
 
     def update_from_trajectories(
         self,
-        trajectories: List[Dict[str, Any]],
-    ) -> Dict[str, float]:
+        trajectories: list[dict[str, Any]],
+    ) -> dict[str, float]:
         self.policy.update(trajectories)
         rewards = [float(t.get("reward", 0.0)) for t in trajectories]
         metrics = {
@@ -160,8 +161,8 @@ class GRPOTrainer:
         self,
         env: QuadraticEnv,
         tasks: Sequence[Task],
-    ) -> Tuple[List[Dict[str, Any]], Dict[str, float]]:
-        batch_trajectories: List[Dict[str, Any]] = []
+    ) -> tuple[list[dict[str, Any]], dict[str, float]]:
+        batch_trajectories: list[dict[str, Any]] = []
         for idx, task in enumerate(tasks):
             batch_trajectories.extend(self.collect_group(env, task, group_id=idx))
         metrics = self.update_from_trajectories(batch_trajectories)
@@ -171,8 +172,8 @@ class GRPOTrainer:
         self,
         env: QuadraticEnv,
         tasks: Sequence[Task],
-    ) -> Dict[str, Any]:
-        by_kind: Dict[str, List[float]] = {}
+    ) -> dict[str, Any]:
+        by_kind: dict[str, list[float]] = {}
         total_correct = 0
         for task in tasks:
             traj = rollout_episode(self.policy, env, task, deterministic=True)
@@ -182,8 +183,7 @@ class GRPOTrainer:
                 total_correct += 1
         total = len(tasks)
         per_kind_acc = {
-            kind: (sum(vals) / len(vals) if vals else 0.0)
-            for kind, vals in by_kind.items()
+            kind: (sum(vals) / len(vals) if vals else 0.0) for kind, vals in by_kind.items()
         }
         return {
             "total": total,
@@ -215,12 +215,12 @@ def evaluate_policy(
     kinds: Sequence[str] = DEFAULT_KINDS,
     seed: int = 0,
     greedy: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Avalia uma política em um conjunto determinístico de episódios."""
     rng = random.Random(seed)
-    rewards: List[float] = []
-    steps_list: List[int] = []
-    by_kind: Dict[str, List[float]] = {}
+    rewards: list[float] = []
+    steps_list: list[int] = []
+    by_kind: dict[str, list[float]] = {}
 
     for _ in range(max(1, episodes)):
         kind = rng.choice(list(kinds))
@@ -243,8 +243,7 @@ def evaluate_policy(
         "mean_reward": sum(rewards) / total if total else 0.0,
         "mean_steps": sum(steps_list) / total if total else 0.0,
         "per_kind_accuracy": {
-            k_name: (sum(vals) / len(vals) if vals else 0.0)
-            for k_name, vals in by_kind.items()
+            k_name: (sum(vals) / len(vals) if vals else 0.0) for k_name, vals in by_kind.items()
         },
     }
 
@@ -255,22 +254,24 @@ def train_rlvr(
     episodes: int = 100,
     seed: int = 0,
     *,
-    batch_size: Optional[int] = None,
+    batch_size: int | None = None,
     k_schedule: KSchedule = (4,),
     kinds: Sequence[str] = DEFAULT_KINDS,
-    governance_client: Optional[CognitionBridgeClient] = None,
-    rollback_manager: Optional[RollbackManager] = None,
+    governance_client: CognitionBridgeClient | None = None,
+    rollback_manager: RollbackManager | None = None,
     checkpoint_window: int = 64,
-    profile: Optional[MetacognitiveProfile] = None,
-    constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
-    attestation_keypair: Optional[Tuple[bytes, bytes]] = None,
-) -> List[Dict[str, Any]]:
+    profile: MetacognitiveProfile | None = None,
+    constraint_outcomes: Mapping[str, VerificationOutcome] | None = None,
+    attestation_keypair: tuple[bytes, bytes] | None = None,
+) -> list[dict[str, Any]]:
     """Executa o loop de treino RLVR com validação via `arkhe_ann_py` e ponte IPC `arkhe-chain`."""
     if checkpoint_window <= 0:
         raise ValueError("checkpoint_window deve ser > 0.")
 
-    client = governance_client or getattr(env, "governance_client", None) or CognitionBridgeClient(
-        CognitionBridgeConfig.from_env(runtime_id="quadratic-agi-rlvr")
+    client = (
+        governance_client
+        or getattr(env, "governance_client", None)
+        or CognitionBridgeClient(CognitionBridgeConfig.from_env(runtime_id="quadratic-agi-rlvr"))
     )
     rb_manager = rollback_manager or RollbackManager()
     active_profile = profile or MetacognitiveProfile(
@@ -284,16 +285,16 @@ def train_rlvr(
     )
 
     rng = random.Random(seed)
-    trajectories: List[Dict[str, Any]] = []
-    pending_batch: List[Dict[str, Any]] = []
-    window_telemetry: List[Dict[str, Any]] = []
+    trajectories: list[dict[str, Any]] = []
+    pending_batch: list[dict[str, Any]] = []
+    window_telemetry: list[dict[str, Any]] = []
     ema_loss = 1.0
 
     if not rb_manager.state_store.is_bound("rlvr"):
         rb_manager.state_store.bind_layer("rlvr", {"committed_episodes": 0, "seed": seed})
 
-    def _merged_layers(committed_episodes: int) -> Dict[str, Any]:
-        layers: Dict[str, Any] = {}
+    def _merged_layers(committed_episodes: int) -> dict[str, Any]:
+        layers: dict[str, Any] = {}
         if rb_manager.current_state_id and rb_manager.current_state_id in rb_manager.checkpoints:
             prev = rb_manager.checkpoints[rb_manager.current_state_id].layer_states
             for lname, lval in prev.items():
@@ -307,7 +308,7 @@ def train_rlvr(
     last_cp_id = rb_manager.current_state_id or base_cp_id
     window_index = 0
 
-    def _gate_commit_window(is_final_update: bool) -> Dict[str, Any]:
+    def _gate_commit_window(is_final_update: bool) -> dict[str, Any]:
         nonlocal window_index, last_cp_id
         window_index += 1
         batch = window_telemetry or [

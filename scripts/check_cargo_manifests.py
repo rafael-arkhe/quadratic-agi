@@ -11,8 +11,9 @@ from __future__ import annotations
 import argparse
 import pathlib
 import sys
-import tomllib
 from collections.abc import Iterator
+
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -42,9 +43,7 @@ def iter_active_manifests(root: pathlib.Path) -> Iterator[pathlib.Path]:
         yield path
 
 
-def _iter_path_deps_in_table(
-    section_name: str, table: object
-) -> Iterator[tuple[str, str, str]]:
+def _iter_path_deps_in_table(section_name: str, table: object) -> Iterator[tuple[str, str, str]]:
     if not isinstance(table, dict):
         return
     for dep_name, spec in table.items():
@@ -61,9 +60,7 @@ def iter_manifest_path_dependencies(
 
     workspace = data.get("workspace")
     if isinstance(workspace, dict):
-        yield from _iter_path_deps_in_table(
-            "workspace.dependencies", workspace.get("dependencies")
-        )
+        yield from _iter_path_deps_in_table("workspace.dependencies", workspace.get("dependencies"))
 
     targets = data.get("target")
     if isinstance(targets, dict):

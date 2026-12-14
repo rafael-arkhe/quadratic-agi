@@ -18,11 +18,11 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
-arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
-arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "5ff0c474e7779d080bedf7e093ce04654840a993" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 blake3 = "1.5"
 sha2 = "0.10"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
