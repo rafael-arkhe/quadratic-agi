@@ -40,7 +40,7 @@ Localização: `causal-topological-blockchain/`, `packages/q-agi`
   - Modelagem do Q-Day e estimativa de exposição criptográfica para sistemas dependentes de ECDSA, RSA e curvas elípticas clássicas.
 
 ### 2.2. L1 — Distribuição P2P e DAG de Consenso Causal
-Localização: `arkhe-agi-p2p/crates/l1-distribution/`
+Localização: `rafael-arkhe/arkhe-chain/p2p/crates/l1-distribution/`
 - **Arkhe Omninode Client (`arkhe-omninode-client`)**:
   - Chunking de parâmetros e matrizes de tensores neurais particionados em blocos de tamanho fixo com identificadores baseados em **BLAKE3 mapeados para CIDv1** (`dag-pb`/`raw`).
   - Cache local indexado e resolução de fragmentos de pesos com deduplicação nativa.
@@ -50,7 +50,7 @@ Localização: `arkhe-agi-p2p/crates/l1-distribution/`
   - Pipeline de streaming distribuído para cálculo de ativações de modelos de linguagem e transformadores, garantindo a troca de camadas entre múltiplos nós na borda.
 
 ### 2.3. L2 — Proveniência e Atestação Pós-Quântica (AFIR)
-Localização: `arkhe-agi-p2p/crates/l2-provenance/`
+Localização: `rafael-arkhe/arkhe-chain/p2p/crates/l2-provenance/`
 - **AFIR (Attestation & Formal Inference Receipt)**:
   - Recibo criptográfico padronizado para execuções de inferência emitido com assinaturas pós-quânticas **ML-DSA-65** (FIPS 204).
   - Garante resistência contra ataques "Harvest Now, Decrypt Later".
@@ -66,7 +66,7 @@ Localização: `arkhe-agi-p2p/crates/l2-provenance/`
   - Despacho baseado em reputação, capacidade computacional, suporte a hardware TEE e latência de rede.
 
 ### 2.4. L3 — Evidência Local e Estruturas MMR
-Localização: `arkhe-agi-p2p/crates/l3-evidence/`, `arkhe/crates/arkhe-wormgraph/`
+Localização: `rafael-arkhe/arkhe-chain/p2p/crates/l3-evidence/`, `arkhe/crates/arkhe-wormgraph/`
 - **Mobile Worker Execution Record (`arkhe-mobile-wer`)**:
   - Registro imutável de ações cognitivas locais executadas em dispositivos móveis e nós de borda.
   - Vínculo direto de integridade com o hardware de segurança Titan M2 (Google Pixel) e TEEs compatíveis.
@@ -78,7 +78,7 @@ Localização: `arkhe-agi-p2p/crates/l3-evidence/`, `arkhe/crates/arkhe-wormgrap
   - Integração do Titan M2 / StrongBox (com suporte a ML-DSA-65) com chave TEE/Software Ed25519 para conformidade em execução offline.
 
 ### 2.5. L4 — Governança BFT e Metacognição Fail-Closed
-Localização: `arkhe-agi-p2p/crates/l4-governance/`, `packages/agi-core/`, `arkhe/crates/arkhe-governance/`
+Localização: `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/`, `packages/agi-core/`, `arkhe/crates/arkhe-governance/`
 - **OpenClaw BFT (`arkhe-openclaw`)**:
   - Mecanismo de tolerância a falhas bizantinas operando com quórum estrito de $\ge 2f+1$.
   - Resolução de penalidades e slash automático para equivocação e duplo-gasto de atestações.
@@ -120,6 +120,12 @@ Sistema operacional imutável e seguro:
 Congelamento público formal de especificações e metodologia:
 - Disciplina T0 com hashing canônico `sha256-hex-lowercase`.
 - Rastreamento explícito de `non-claims` e separação rigorosa entre formulação matemática e execuções pendentes.
+
+### 3.5. Supervisão On-Chain Juno `x/clock` v2 e Exclusão de `cw-hooks` (`ADR-020`)
+Conforme formalizado em `rafael-arkhe/arkhe-chain:docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md`:
+- **Contratos canônicos em `arkhe-chain`**: o supervisor CosmWasm `x/clock` v2 (`contracts/cosmwasm/xclock-heartbeat-supervisor/`, com `SudoMsg::ClockEndBlock` `O(1)` abaixo de 100k gás/contrato e recuperação pré-verificada `Sudo(unjail)`) e o portão EVM `ActionGate.sol` (com TTL de heartbeat *fail-closed* retornando `ReasonCodes.REJECTED_INDETERMINATE`) permanecem exclusivamente em `rafael-arkhe/arkhe-chain`, sem duplicação em `arkhe-os` ou `arkhe-solana`.
+- **Papel de `quadratic-agi`**: mantém apenas integrações off-chain de relayer/cliente e referências arquiteturais.
+- **Exclusão explícita de `cw-hooks` (Juno Prop 380)**: o módulo `cw-hooks` está explicitamente excluído de curto prazo porque a **Juno Prop 380** neutralizou seus parâmetros para **`gas=1, failure=1, max=1`**. Qualquer PR em `arkhe-chain` ou `quadratic-agi` que introduza código ou dependências `cw-hooks` é rejeitado automaticamente pelo workflow `architecture-registry-guard.yml`.
 
 ---
 
@@ -166,7 +172,7 @@ uv run pytest packages/ tests/ tools/ causal-topological-blockchain/tests/
 cd arkhe && cargo test --workspace
 
 # Arkhe AGI-P2P (L1-L4 Stack)
-cd arkhe-agi-p2p && cargo test --workspace
+cd rafael-arkhe/arkhe-chain/p2p/ && cargo test --workspace
 
 # Arkhe Jules Kernel & CLI
 cd arkhe-jules && cargo test --workspace
