@@ -121,8 +121,8 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+canonical_path = "governance/arkhe-openclaw"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
