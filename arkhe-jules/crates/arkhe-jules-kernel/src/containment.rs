@@ -5,8 +5,10 @@ use crate::evidence::{
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord};
+#[cfg(any(test, feature = "test-utils"))]
+use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
-    FileJournal, InMemoryJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
+    FileJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
     Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::HashSet;
@@ -259,6 +261,7 @@ fn verify_lease_from_entry(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl JournalStore for InMemoryJournal {
     fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
         lookup_from_entry(self.get_entry(operation_id))

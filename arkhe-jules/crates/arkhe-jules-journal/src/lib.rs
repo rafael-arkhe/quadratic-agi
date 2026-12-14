@@ -575,10 +575,12 @@ fn get_entry_in_map(
     })
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub struct InMemoryJournal {
     inner: Mutex<HashMap<ContentHash, Entry>>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryJournal {
     pub fn new() -> Self {
         Self {
@@ -802,6 +804,7 @@ impl InMemoryJournal {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for InMemoryJournal {
     fn default() -> Self {
         Self::new()
