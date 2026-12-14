@@ -482,6 +482,10 @@ fn run_all_39_golden_vectors() {
         "golden_vectors.json must contain all 39 normative v2 vectors"
     );
 
+    let native = NativeVerifier::new();
+    let wasm = WasmVerifier::new();
+    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("Native", &native), ("WASM", &wasm)];
+
     let mut blake3_checked = 0usize;
     let mut gguf_checked = 0usize;
     let mut mmr_empty_checked = 0usize;
@@ -737,7 +741,7 @@ fn run_all_39_golden_vectors() {
                     recomputed.extend_from_slice(&encode_value(receipt));
                     assert_eq!(hex::encode(&recomputed), payload_hex, "{} payload", v.id);
                     assert_eq!(
-                        blake3_hex(&recomputed),
+                        native.blake3_hash(&recomputed),
                         v.input["payload_blake3_hex"].as_str().unwrap(),
                         "{} payload_blake3_hex",
                         v.id
@@ -959,6 +963,7 @@ fn run_all_39_golden_vectors() {
 
 #[test]
 fn c2pa_rejects_non_array_claim_generator_info() {
+    let native = NativeVerifier::new();
     let legacy_claim = serde_json::json!({
         "claim_generator_info": "arkhe-signer/1.0",
         "instanceID": "xmp:iid:legacy-001",
@@ -966,7 +971,7 @@ fn c2pa_rejects_non_array_claim_generator_info() {
         "alg": "es256"
     });
     assert_eq!(
-        canonicalize_c2pa(&legacy_claim),
+        native.canonicalize_c2pa(&legacy_claim),
         "",
         "C2PA 2.3 requires claim_generator_info to be a non-empty array of objects"
     );
