@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-import anchor_relayer as ar
+import anchor_relayer as ar  # noqa: E402
 
 
 def _make_sample_evm_log(
@@ -328,9 +328,7 @@ def test_relayer_rejects_high_s_locally_without_submitting_to_juno() -> None:
     assert relayer.rejection_log[0]["reason_code"] == ar.REJECTED_HIGH_S_SIGNATURE
 
 
-def test_validate_axelar_trust_declaration_enforces_50_validators_qv_two_thirds() -> (
-    None
-):
+def test_validate_axelar_trust_declaration_enforces_50_validators_qv_two_thirds() -> None:
     valid_manifest = {
         "target_network": {"feepay_wallet_limit": 100},
         "axelar_gmp_profile": {

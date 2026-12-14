@@ -66,9 +66,7 @@ SECP256K1_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B
 
 # Topic0 de ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32) em WormGraphReceiptAnchor.sol.
 # keccak256("ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)")
-RECEIPT_ANCHORED_TOPIC0 = (
-    "0x36c77df4e43c92df6be409f9fb651e8d6155fd3db0b3632e10e305b6d835d24c"
-)
+RECEIPT_ANCHORED_TOPIC0 = "0x36c77df4e43c92df6be409f9fb651e8d6155fd3db0b3632e10e305b6d835d24c"
 
 DEFAULT_FEEPAY_WALLET_LIMIT = 100
 DEFAULT_AXELAR_VALIDATOR_SET_SIZE = 50
@@ -150,9 +148,7 @@ def _point_add(
     if x1 == x2 and y1 == y2:
         lam = (3 * x1 * x1 * pow(2 * y1, SECP256K1_P - 2, SECP256K1_P)) % SECP256K1_P
     else:
-        lam = (
-            (y2 - y1) * pow((x2 - x1) % SECP256K1_P, SECP256K1_P - 2, SECP256K1_P)
-        ) % SECP256K1_P
+        lam = ((y2 - y1) * pow((x2 - x1) % SECP256K1_P, SECP256K1_P - 2, SECP256K1_P)) % SECP256K1_P
     x3 = (lam * lam - x1 - x2) % SECP256K1_P
     y3 = (lam * (x1 - x3) - y1) % SECP256K1_P
     return (x3, y3)
@@ -210,9 +206,7 @@ def derive_compressed_pubkey_hex(private_key_bytes: bytes) -> str:
     return (prefix + x.to_bytes(32, "big")).hex()
 
 
-def compute_canonical_receipt_digest(
-    source_chain: str, receipt_hash: str, timestamp: int
-) -> bytes:
+def compute_canonical_receipt_digest(source_chain: str, receipt_hash: str, timestamp: int) -> bytes:
     """Calcula `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` idêntico ao ReceiptAnchor."""
     payload = f"{source_chain}:{receipt_hash}:{timestamp}".encode()
     return hashlib.sha256(payload).digest()
@@ -369,9 +363,7 @@ def validate_axelar_trust_declaration(manifest: Mapping[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _evm_json_rpc(
-    rpc_url: str, method: str, params: list[Any], timeout_secs: float = 15.0
-) -> Any:
+def _evm_json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 15.0) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
@@ -407,9 +399,7 @@ def decode_receipt_anchored_log(
     data_hex = raw_data[2:] if raw_data.startswith(("0x", "0X")) else raw_data
     data_bytes = bytes.fromhex(data_hex)
     if len(data_bytes) < 96:
-        raise ValueError(
-            f"dados ABI de ReceiptAnchored truncados ({len(data_bytes)} bytes)"
-        )
+        raise ValueError(f"dados ABI de ReceiptAnchored truncados ({len(data_bytes)} bytes)")
 
     chat_seed = "0x" + data_bytes[0:32].hex()
     sequence = int.from_bytes(data_bytes[32:64], "big")
@@ -548,9 +538,7 @@ class JunoReceiptAnchorClient:
 
     @staticmethod
     def _default_http_get(url: str, timeout_secs: float) -> dict[str, Any]:
-        req = urllib.request.Request(
-            url, headers={"Accept": "application/json"}, method="GET"
-        )
+        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
         with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -674,9 +662,7 @@ class AnchorRelayer:
     pending_receipts: list[EvmAnchoredReceiptEvent] = field(default_factory=list)
     rejection_log: list[dict[str, Any]] = field(default_factory=list)
 
-    def _record_rejection(
-        self, receipt_hash: str, reason_code: str, detail: str
-    ) -> None:
+    def _record_rejection(self, receipt_hash: str, reason_code: str, detail: str) -> None:
         entry = {
             "receipt_hash": receipt_hash,
             "reason_code": reason_code,
@@ -737,9 +723,7 @@ class AnchorRelayer:
         anchor_state = self.juno_client.query_anchor_state()
         if anchored is None:
             detail = "recibo não encontrado em GetReceipt após broadcast"
-            self._record_rejection(
-                event.receipt_hash, "REJECTED_ANCHOR_MISMATCH", detail
-            )
+            self._record_rejection(event.receipt_hash, "REJECTED_ANCHOR_MISMATCH", detail)
             return RelayVerificationResult(
                 receipt_hash=event.receipt_hash,
                 sequence=event.sequence,
@@ -760,9 +744,7 @@ class AnchorRelayer:
                 f"divergência pós-ancoragem: esperado seq={event.sequence} mmr={event.mmr_root}, "
                 f"obtido seq={anchored.get('sequence')} mmr={anchored.get('mmr_root')}"
             )
-            self._record_rejection(
-                event.receipt_hash, "REJECTED_ANCHOR_MISMATCH", detail
-            )
+            self._record_rejection(event.receipt_hash, "REJECTED_ANCHOR_MISMATCH", detail)
             return RelayVerificationResult(
                 receipt_hash=event.receipt_hash,
                 sequence=int(anchored.get("sequence", 0)),
