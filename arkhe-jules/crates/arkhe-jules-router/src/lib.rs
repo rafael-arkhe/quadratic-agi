@@ -274,7 +274,8 @@ mod tests {
 
     fn verifier_keys() -> (SigningKey, TrustedKeyRegistry) {
         let key = SigningKey::from_bytes(&[7u8; 32]);
-        let mut keys = TrustedKeyRegistry::new();
+        let mut keys =
+            TrustedKeyRegistry::try_new(ContentHash::hash(b"router-test-weights")).unwrap();
         keys.register(VERIFIER_ID, SignerRole::Verifier, key.verifying_key());
         (key, keys)
     }
