@@ -1,5 +1,5 @@
 use arkhe_jules_core::ContentHash;
-use arkhe_jules_journal::{AdmissionResult, FileJournal, Status};
+use arkhe_jules_journal::{AdmissionResult, FileJournal, LeaseToken, Status};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,6 +32,9 @@ fn multiprocess_worker_entry() {
     let op_id = ContentHash::hash(op_label.as_bytes());
     let params = ContentHash::hash(b"shared-params");
     let extra_op = ContentHash::hash(extra_label.as_bytes());
+    let policy = ContentHash::hash(b"mp-policy");
+    let clearance = ContentHash::hash(b"mp-clearance");
+    let expiry = i64::MAX / 2;
 
     let journal = FileJournal::open(&journal_path).expect("open file journal in worker");
     let shared_res = journal
@@ -39,9 +42,13 @@ fn multiprocess_worker_entry() {
         .expect("admit shared operation");
     match shared_res {
         AdmissionResult::New => {
+            let shared_lease = LeaseToken::generate();
             journal
-                .mark_in_flight(op_id)
-                .expect("mark shared op in flight");
+                .acquire_lease(op_id, params, &shared_lease, policy, clearance, expiry)
+                .expect("acquire lease for shared op");
+            journal
+                .record_session(op_id, &shared_lease, "sessions/shared", None)
+                .expect("record shared session");
             println!("SHARED=NEW");
         }
         AdmissionResult::InFlight { .. } => {
@@ -55,8 +62,20 @@ fn multiprocess_worker_entry() {
         .admit_operation(extra_op, params)
         .expect("admit extra operation");
     assert_eq!(extra_res, AdmissionResult::New);
+    let extra_lease = LeaseToken::generate();
     journal
-        .mark_completed(extra_op, extra_label.as_bytes().to_vec())
+        .acquire_lease(extra_op, params, &extra_lease, policy, clearance, expiry)
+        .expect("acquire lease for extra op");
+    journal
+        .record_session(
+            extra_op,
+            &extra_lease,
+            &format!("sessions/{extra_label}"),
+            None,
+        )
+        .expect("record extra session");
+    journal
+        .mark_completed(extra_op, &extra_lease, extra_label.as_bytes().to_vec())
         .expect("mark extra operation completed");
     println!("EXTRA=OK");
 }

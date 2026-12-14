@@ -97,6 +97,7 @@ impl TeeEvidentialService {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn inject_next_wal_write_failure(&self) {
         self.fail_next_wal_write.store(true, Ordering::SeqCst);
     }
