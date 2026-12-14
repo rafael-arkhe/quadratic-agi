@@ -92,7 +92,7 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
             verifying_key_hex: hex::encode(verifying_key.to_bytes()),
             kms_key_version: None,
         }],
-        Some(weights_hash),
+        weights_hash,
         &root_key,
     )
     .unwrap();
@@ -104,7 +104,7 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
     assert_eq!(clearance.parameters_digest, benign.parameters_digest());
     assert_eq!(clearance.policy_digest, policy_digest);
     assert_eq!(clearance.model_weights_hash, weights_hash);
-    assert_eq!(registry.pinned_model_weights_hash(), Some(weights_hash));
+    assert_eq!(registry.pinned_model_weights_hash(), weights_hash);
     let payload = clearance.signing_payload().unwrap();
     registry
         .verify_strict(
