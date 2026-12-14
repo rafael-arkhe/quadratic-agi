@@ -272,10 +272,9 @@ mod tests {
     };
     use arkhe_jules_journal::SqliteJournal;
     use arkhe_jules_kernel::{
-        approval_signing_payload, safety_clearance_evidence_hash, ContainmentGate, Evidence,
-        EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore, PolicyError,
-        PolicyEvaluator, RequiredEvidence, SafetyClearance, SignerAttestation, SignerRole,
-        TrustedKeyRegistry,
+        approval_signing_payload, ContainmentGate, Evidence, EvidenceKindRequirement, GateDecision,
+        GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
+        SafetyClearance, SignerAttestation, SignerRole, TrustedKeyRegistry,
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::path::{Path, PathBuf};
@@ -391,14 +390,14 @@ mod tests {
 
         let approver = SigningKey::from_bytes(&[11u8; 32]);
         let safety_key = SigningKey::from_bytes(&[12u8; 32]);
-        let mut keys = TrustedKeyRegistry::new();
+        let weights_hash = ContentHash::hash(b"client-test-weights");
+        let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
         keys.register("op", SignerRole::Approver, approver.verifying_key());
         keys.register(
             "safety-plane-1",
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
-        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -419,7 +418,7 @@ mod tests {
             operation_id: op_id,
             parameters_digest: intent.parameters_digest(),
             policy_digest,
-            model_weights_hash: ContentHash::hash(b"client-test-weights"),
+            model_weights_hash: weights_hash,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: "safety-plane-1".into(),
@@ -430,22 +429,19 @@ mod tests {
             .sign(clearance_payload.as_bytes())
             .to_bytes()
             .to_vec();
-        store.insert(
-            safety_clearance_evidence_hash(&op_id, &intent.parameters_digest(), &policy_digest),
-            Evidence::SafetyClearance(clearance),
-        );
 
-        let gate = ContainmentGate {
+        let gate = ContainmentGate::try_new(
             policy_digest,
-            policy: Box::new(SingleApprovalPolicy {
+            Box::new(SingleApprovalPolicy {
                 digest: policy_digest,
                 approval_hash,
             }),
-            evidence: store,
+            store,
             journal,
             keys,
-        };
-        match gate.authorize_dispatch(&intent) {
+        )
+        .unwrap();
+        match gate.authorize_dispatch_with_clearance(&intent, &clearance) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit, got {other:?}"),
         }
@@ -608,14 +604,14 @@ mod tests {
 
         let approver = SigningKey::from_bytes(&[12u8; 32]);
         let safety_key = SigningKey::from_bytes(&[23u8; 32]);
-        let mut keys = TrustedKeyRegistry::new();
+        let weights_hash = ContentHash::hash(b"client-test-weights");
+        let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
         keys.register("op", SignerRole::Approver, approver.verifying_key());
         keys.register(
             "safety-plane-1",
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
-        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -635,7 +631,7 @@ mod tests {
             operation_id: op_id,
             parameters_digest: intent.parameters_digest(),
             policy_digest,
-            model_weights_hash: ContentHash::hash(b"client-test-weights"),
+            model_weights_hash: weights_hash,
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: "safety-plane-1".into(),
@@ -646,22 +642,19 @@ mod tests {
             .sign(clearance_payload.as_bytes())
             .to_bytes()
             .to_vec();
-        store.insert(
-            safety_clearance_evidence_hash(&op_id, &intent.parameters_digest(), &policy_digest),
-            Evidence::SafetyClearance(clearance),
-        );
 
-        let gate = ContainmentGate {
+        let gate = ContainmentGate::try_new(
             policy_digest,
-            policy: Box::new(SingleApprovalPolicy {
+            Box::new(SingleApprovalPolicy {
                 digest: policy_digest,
                 approval_hash,
             }),
-            evidence: store,
+            store,
             journal,
             keys,
-        };
-        let permit = match gate.authorize_dispatch(&intent) {
+        )
+        .unwrap();
+        let permit = match gate.authorize_dispatch_with_clearance(&intent, &clearance) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit, got {other:?}"),
         };
