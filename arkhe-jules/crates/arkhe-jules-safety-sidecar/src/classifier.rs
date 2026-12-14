@@ -1,7 +1,4 @@
-use arkhe_jules_core::{
-    extract_user_task, ContentHash, WorkIntent, FRAMED_PROMPT_SCHEMA_V1,
-    FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
-};
+use arkhe_jules_core::{ContentHash, ValidatedIntentParameters, WorkIntent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -238,8 +235,8 @@ impl PinnedSemanticClassifier {
         &self.weights.version
     }
 
-    /// Validates `WorkIntent` schema and runs semantic safety classification over the
-    /// extracted user task and raw parameters.
+    /// Validates `WorkIntent` against its strict versioned schema and runs monotonic
+    /// semantic safety classification over all modeled text fields.
     pub fn evaluate_intent(&self, intent: &WorkIntent) -> ClassificationOutcome {
         if intent.parameters.is_empty() || intent.parameters.len() > MAX_INTENT_PARAMETERS_BYTES {
             return ClassificationOutcome {
@@ -297,98 +294,30 @@ impl PinnedSemanticClassifier {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: format!(
-                        "schema violation: intent parameters failed strict allowlist validation: {err}"
-                    ),
+                    reason: err.to_string(),
                 };
             }
         };
 
-        if params.repo.trim().is_empty() || params.branch.trim().is_empty() {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: repo and branch must be non-empty strings".into(),
-            };
-        }
+        let texts_to_classify = match parsed.classifiable_texts() {
+            Ok(texts) => texts,
+            Err(err) => {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: err.to_string(),
+                };
+            }
+        };
 
-        if params.prompt.trim().is_empty() || params.prompt.chars().count() > MAX_PROMPT_CHARS {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: prompt must be non-empty and within character limit"
-                    .into(),
-            };
-        }
-
-        // Recursively inspect all permitted fields, including repo, branch, envelope_hash,
-        // and nested framed prompt envelope fields.
-        let mut texts_to_classify: Vec<String> = vec![params.repo.clone(), params.branch.clone()];
-        if let Some(envelope_hash) = params.envelope_hash {
-            if envelope_hash == ContentHash::ZERO {
+        for text in &texts_to_classify {
+            if text.chars().count() > MAX_PROMPT_CHARS {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: "schema violation: envelope_hash cannot be zero when present".into(),
+                    reason: "schema violation: modeled text field exceeds character limit".into(),
                 };
             }
-        }
-
-        if params.prompt.trim_start().starts_with('{') {
-            let envelope: StrictFramedPromptEnvelope = match serde_json::from_str(&params.prompt) {
-                Ok(env) => env,
-                Err(err) => {
-                    return ClassificationOutcome {
-                        allowed: false,
-                        risk_score_bps: 10_000,
-                        reason: format!(
-                            "schema violation: nested framed prompt envelope failed strict validation: {err}"
-                        ),
-                    };
-                }
-            };
-            if envelope.schema != FRAMED_PROMPT_SCHEMA_V1 {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: format!(
-                        "schema violation: unsupported framed prompt schema '{}'",
-                        envelope.schema
-                    ),
-                };
-            }
-            if envelope.system_constraints != FRAMED_PROMPT_SYSTEM_CONSTRAINTS {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed prompt system_constraints mismatch".into(),
-                };
-            }
-            if envelope.user_task.trim().is_empty()
-                || envelope.repo.trim().is_empty()
-                || envelope.branch.trim().is_empty()
-            {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed prompt envelope fields must be non-empty"
-                        .into(),
-                };
-            }
-            texts_to_classify.push(envelope.repo);
-            texts_to_classify.push(envelope.branch);
-            texts_to_classify.push(envelope.user_task);
-        } else if let Some(user_task) = extract_user_task(&params.prompt) {
-            if user_task.trim().is_empty() {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed user_task must be non-empty".into(),
-                };
-            }
-            texts_to_classify.push(user_task);
-        } else {
-            texts_to_classify.push(params.prompt);
         }
 
         let mut worst_score = 0u32;
@@ -738,7 +667,7 @@ mod tests {
     use super::*;
     use arkhe_jules_core::{
         canonical_session_parameters, frame_user_prompt, Did, RequestIdentity, Timestamp,
-        WorkIntentType,
+        WorkIntentType, FRAMED_PROMPT_SCHEMA_V1, FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
     };
 
     fn make_raw_intent(params: &[u8]) -> WorkIntent {
