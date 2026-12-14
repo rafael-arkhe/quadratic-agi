@@ -366,6 +366,97 @@ def validate_constitutional_manifest(
     return errors
 
 
+def scan_cargo_workspaces(repo_root: Path, skip_top_dirs: set[str] | None = None) -> list[str]:
+    """Retorna caminhos relativos ordenados de todos os Cargo.toml que declaram [workspace]."""
+    workspaces: list[str] = []
+    skip_top = skip_top_dirs or set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in IGNORED_DIRS and not (is_root and d in skip_top)
+        )
+        if "Cargo.toml" not in filenames:
+            continue
+        manifest_path = Path(dirpath) / "Cargo.toml"
+        rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+        try:
+            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            if re.search(
+                r"^\s*\[workspace\]",
+                manifest_path.read_text(encoding="utf-8", errors="replace"),
+                re.MULTILINE,
+            ):
+                workspaces.append(rel_dir)
+            continue
+        if "workspace" in manifest:
+            workspaces.append(rel_dir)
+    return sorted(workspaces)
+
+
+def validate_workspaces(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Bloqueia qualquer manifesto [workspace] ausente de architecture-registry.toml ou dos workflows de CI."""
+    errors: list[str] = []
+    ws_registry = registry.get("workspaces")
+    if not isinstance(ws_registry, dict) or repo_name not in ws_registry:
+        return [f'Seção [workspaces."{repo_name}"] ausente em architecture-registry.toml']
+
+    spec = ws_registry[repo_name]
+    expected_root = spec.get("root", ".")
+    ci_workflows = spec.get("ci_workflows", [])
+    exceptions = spec.get("exceptions", [])
+
+    allowed: dict[str, dict] = {expected_root: {"ci_workflows": ci_workflows, "is_root": True}}
+    for exc in exceptions:
+        exc_path = exc.get("path", "").strip()
+        exc_wf = exc.get("ci_workflow", "").strip()
+        if not exc_path or not exc_wf:
+            errors.append(
+                f"Exceção de workspace inválida em architecture-registry.toml para {repo_name}: {exc!r}"
+            )
+            continue
+        allowed[exc_path] = {"ci_workflows": [exc_wf], "is_root": False}
+
+    discovered = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
+
+    for ws_path in sorted(discovered):
+        if ws_path not in allowed:
+            errors.append(
+                f"Workspace Cargo não registrado encontrado em {ws_path}/Cargo.toml; "
+                f"consolide no workspace raiz ou registre exceção coberta em CI em architecture-registry.toml"
+            )
+
+    for ws_path, meta in sorted(allowed.items()):
+        if ws_path not in discovered:
+            errors.append(
+                f"Workspace registrado {ws_path}/Cargo.toml ausente ou sem tabela [workspace] em {repo_name}"
+            )
+            continue
+        wfs = meta["ci_workflows"]
+        if not wfs:
+            errors.append(
+                f"Workspace {ws_path} sem workflow de CI declarado em architecture-registry.toml"
+            )
+            continue
+        for wf_rel in wfs:
+            wf_path = repo_root / wf_rel
+            if not wf_path.is_file():
+                errors.append(f"Workflow de CI ausente para workspace {ws_path}: {wf_rel}")
+            elif not meta["is_root"]:
+                wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
+                if ws_path not in wf_text:
+                    errors.append(
+                        f"Workflow {wf_rel} não referencia o workspace de exceção {ws_path!r}"
+                    )
+
+    return errors
+
+
 def validate_local_path_dependencies(
     repo_root: Path,
     workspace_dirs: tuple[str, ...] = ("arkhe", "arkhe-jules"),
@@ -435,7 +526,8 @@ def _parse_git_lock_source(source: str) -> tuple[str, str] | None:
 def validate_workspace_crate_pins(
     repo_root: Path,
     repo_name: str,
-    workspace_dirs: tuple[str, ...] = ("arkhe", "arkhe-jules"),
+    workspace_dirs: tuple[str, ...] | None = None,
+    skip_top_dirs: set[str] | None = None,
 ) -> list[str]:
     """Valida offline que `arkhe-mmr`, `arkhe-pqc-core` e `arkhe-verify-primitives`
     possuem revisão única e URL canônica sem `.git` dentro e entre workspaces."""
@@ -446,10 +538,17 @@ def validate_workspace_crate_pins(
     manifest_revs: dict[str, dict[str, str]] = {}
     lock_revs_by_crate: dict[str, dict[str, set[str]]] = {}
 
-    for ws_dir_name in workspace_dirs:
-        ws_root = repo_root / ws_dir_name
+    if workspace_dirs is None:
+        discovered = scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs)
+        target_workspaces: tuple[str, ...] = tuple(discovered) if discovered else (".",)
+    else:
+        target_workspaces = workspace_dirs
+
+    for ws_dir_name in target_workspaces:
+        ws_root = repo_root if ws_dir_name == "." else repo_root / ws_dir_name
         manifest_path = ws_root / "Cargo.toml"
         lock_path = ws_root / "Cargo.lock"
+        lock_label = "Cargo.lock" if ws_dir_name == "." else f"{ws_dir_name}/Cargo.lock"
 
         if manifest_path.is_file():
             rel_manifest = manifest_path.relative_to(repo_root).as_posix()
@@ -487,7 +586,7 @@ def validate_workspace_crate_pins(
                         manifest_revs.setdefault(crate_name, {})[rel_manifest] = rev
 
             if not lock_path.is_file():
-                errors.append(f"{ws_dir_name}/Cargo.lock ausente para validação de duplicatas")
+                errors.append(f"{lock_label} ausente para validação de duplicatas")
                 continue
 
         if not lock_path.is_file():
@@ -604,8 +703,9 @@ def validate_repository(
     errors.extend(
         validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override)
     )
+    errors.extend(validate_workspaces(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs))
     errors.extend(validate_deprecated_adapters(repo_root, repo_name, registry))
-    errors.extend(validate_workspace_crate_pins(repo_root, repo_name))
+    errors.extend(validate_workspace_crate_pins(repo_root, repo_name, skip_top_dirs=skip_top_dirs))
 
     return errors
 
