@@ -185,6 +185,7 @@ name = "arkhe-jules-journal"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
+ "arkhe-jules-journal",
  "chrono",
  "hex",
  "rusqlite",

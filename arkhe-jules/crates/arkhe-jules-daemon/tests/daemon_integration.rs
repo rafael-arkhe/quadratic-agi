@@ -404,7 +404,7 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ = spawn_mock_safety_plane_server(
+        let _ = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
             false,
@@ -1065,7 +1065,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("veto-{}.sock", std::process::id()));
-    let _ = spawn_mock_safety_plane_server(
+    let _ = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -1329,6 +1329,16 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
+        Ok(CreatedSession {
+            session_name: "sessions/blocking-1".into(),
+            session_url: Some("https://jules.example/sessions/blocking-1".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
         Ok(mock_executed_session(session_name))
     }
 
@@ -1401,8 +1411,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_1 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_1,
+            lease_1.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_1, &lease_1, "sessions/crash-1", None)
+            .record_session(op_inflight_1, &proof_1, "sessions/crash-1", None)
             .unwrap();
 
         sqlite.admit_operation(op_inflight_2, params).unwrap();
@@ -1417,8 +1433,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_2 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_2,
+            lease_2.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_2, &lease_2, "sessions/crash-2", None)
+            .record_session(op_inflight_2, &proof_2, "sessions/crash-2", None)
             .unwrap();
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
@@ -1454,8 +1476,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_done = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_completed,
+            lease_done.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_completed, &lease_done, "sessions/done-1", None)
+            .record_session(op_completed, &proof_done, "sessions/done-1", None)
             .unwrap();
         sqlite
             .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())

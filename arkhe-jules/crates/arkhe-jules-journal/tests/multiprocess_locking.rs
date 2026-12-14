@@ -1,5 +1,7 @@
 use arkhe_jules_core::ContentHash;
-use arkhe_jules_journal::{AdmissionResult, FileJournal, LeaseToken, Status};
+use arkhe_jules_journal::{
+    AdmissionResult, FileJournal, LeaseToken, SessionPromotionProof, Status,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -43,11 +45,13 @@ fn multiprocess_worker_entry() {
     match shared_res {
         AdmissionResult::New => {
             let shared_lease = LeaseToken::generate();
+            let shared_proof =
+                SessionPromotionProof::for_test(op_id, shared_lease.clone(), policy, clearance);
             journal
                 .acquire_lease(op_id, params, &shared_lease, policy, clearance, expiry)
                 .expect("acquire lease for shared op");
             journal
-                .record_session(op_id, &shared_lease, "sessions/shared", None)
+                .record_session(op_id, &shared_proof, "sessions/shared", None)
                 .expect("record shared session");
             println!("SHARED=NEW");
         }
@@ -63,13 +67,15 @@ fn multiprocess_worker_entry() {
         .expect("admit extra operation");
     assert_eq!(extra_res, AdmissionResult::New);
     let extra_lease = LeaseToken::generate();
+    let extra_proof =
+        SessionPromotionProof::for_test(extra_op, extra_lease.clone(), policy, clearance);
     journal
         .acquire_lease(extra_op, params, &extra_lease, policy, clearance, expiry)
         .expect("acquire lease for extra op");
     journal
         .record_session(
             extra_op,
-            &extra_lease,
+            &extra_proof,
             &format!("sessions/{extra_label}"),
             None,
         )
