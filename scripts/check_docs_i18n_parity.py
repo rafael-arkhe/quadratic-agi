@@ -247,7 +247,9 @@ def check_sealed_compatibility(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify pt-BR canonical <-> docs/en/ mirror parity.")
+    parser = argparse.ArgumentParser(
+        description="Verify pt-BR canonical <-> docs/en/ mirror parity."
+    )
     parser.add_argument(
         "--repo-root",
         default=None,
@@ -316,7 +318,9 @@ def main() -> int:
         c_sealed_hint = ""
         if c_norm in sealed_artifacts:
             owners = ", ".join(sorted({owner for owner, _ in sealed_artifacts[c_norm]}))
-            c_sealed_hint = f" (sealed by {owners}; do not edit in place — remove from {args.manifest})"
+            c_sealed_hint = (
+                f" (sealed by {owners}; do not edit in place — remove from {args.manifest})"
+            )
 
         c_lineno, c_header = find_header_after_h1(c_text)
         if not c_header:
@@ -333,7 +337,11 @@ def main() -> int:
                     )
                 )
             else:
-                c_base = "" if c_path.parent == repo_root else c_path.parent.relative_to(repo_root).as_posix()
+                c_base = (
+                    ""
+                    if c_path.parent == repo_root
+                    else c_path.parent.relative_to(repo_root).as_posix()
+                )
                 resolved = normalize_relative(c_base, m.group(1))
                 if resolved != mirror:
                     issues.append(
@@ -349,7 +357,9 @@ def main() -> int:
         m_sealed_hint = ""
         if m_norm in sealed_artifacts:
             owners = ", ".join(sorted({owner for owner, _ in sealed_artifacts[m_norm]}))
-            m_sealed_hint = f" (sealed by {owners}; do not edit in place — remove from {args.manifest})"
+            m_sealed_hint = (
+                f" (sealed by {owners}; do not edit in place — remove from {args.manifest})"
+            )
 
         m_lineno, m_header = find_header_after_h1(m_text)
         if not m_header:
@@ -366,7 +376,11 @@ def main() -> int:
                     )
                 )
             else:
-                m_base = "" if m_path.parent == repo_root else m_path.parent.relative_to(repo_root).as_posix()
+                m_base = (
+                    ""
+                    if m_path.parent == repo_root
+                    else m_path.parent.relative_to(repo_root).as_posix()
+                )
                 resolved = normalize_relative(m_base, m.group(1))
                 if resolved != canonical:
                     issues.append(
