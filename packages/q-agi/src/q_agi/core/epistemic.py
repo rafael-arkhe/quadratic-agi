@@ -6,12 +6,12 @@ partilham esta única definição de VerificationStatus e Assumption.
 """
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 __all__ = ["Assumption", "VerificationStatus"]
 
 
-class VerificationStatus(str, Enum):
+class VerificationStatus(StrEnum):
     VERIFIED = "verified"  # todos os falsificadores executados e passaram
     PARTIAL = "partial"  # alguns falsificadores executados, outros ausentes
     CONJECTURE = "conjecture"  # nenhum falsificador executável

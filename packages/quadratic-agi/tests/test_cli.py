@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
+import blake3
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from quadratic_agi import cli
 from quadratic_agi import governance as gov_mod
 
@@ -104,9 +108,45 @@ def test_cli_gate_approves_and_denies(
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
     monkeypatch.setenv(
-        "ARKHE_TRUSTED_RSI_PUBKEYS",
+        "ARKHE_TRUSTED_NOSTR_PUBKEYS",
         "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
     )
+
+    sk = Ed25519PrivateKey.generate()
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    monkeypatch.setenv("ARKHE_GOVERNANCE_SIDECAR_SOCKET", str(tmp_path / "test-sidecar.sock"))
+    monkeypatch.setenv("ARKHE_GOVERNANCE_SIDECAR_PUBKEY_HEX", pk_hex)
+
+    def _fake_send(self: gov_mod.RustGovernanceAuthorityClient, req: dict) -> dict:
+        now = int(time.time())
+        payload = {
+            "action": "continue",
+            "allowed": True,
+            "checkpoint_digest": str(req["checkpoint_digest"]),
+            "evidence_hash": "a" * 64,
+            "expires_at": now + 300,
+            "issued_at": now,
+            "lease_id": "gate-cli-1",
+            "ledger_entry_hash": "b" * 64,
+            "runtime_id": str(req["runtime_id"]),
+        }
+        digest = blake3.blake3(
+            gov_mod.GATE_LEASE_DOMAIN + gov_mod.canonical_json_bytes(payload)
+        ).digest()
+        lease = {
+            "lease_id": payload["lease_id"],
+            "runtime_id": payload["runtime_id"],
+            "checkpoint_digest": payload["checkpoint_digest"],
+            "evidence_hash": payload["evidence_hash"],
+            "decision": {"allowed": True, "action": "continue", "reason": "ok"},
+            "issued_at": now,
+            "expires_at": now + 300,
+            "ledger_entry_hash": payload["ledger_entry_hash"],
+            "signature_hex": sk.sign(digest).hex(),
+        }
+        return {"status": "gate_lease", "lease": lease}
+
+    monkeypatch.setattr(gov_mod.RustGovernanceAuthorityClient, "send", _fake_send)
 
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")
@@ -164,18 +204,52 @@ def test_cli_parser_and_subcommand_dispatch_smoke(
     assert cli.main(["audit", "--k", "3", "--quiet"]) == 0
     assert audit_calls == [3]
 
-    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
-    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
-    monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
-    monkeypatch.setenv(
-        "ARKHE_TRUSTED_RSI_PUBKEYS",
-        "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
-    )
-    ok_dir = _write_dual_op_worker(tmp_path / "worker_smoke", l4_allowed=True, verify_ok=True)
-    monkeypatch.setenv("ARKHE_RUNTIME_DIR", ok_dir)
-
     bundle_path = tmp_path / "smoke_bundle.json"
     bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")
+
+    gate_calls: list[dict[str, object]] = []
+
+    class _StubBridgeClient:
+        def __init__(self, config: gov_mod.CognitionBridgeConfig) -> None:
+            self.config = config
+
+        def verify_and_gate(
+            self,
+            *,
+            checkpoint_digest: str,
+            profile: gov_mod.MetacognitiveProfile,
+            constraint_outcomes: dict[str, gov_mod.VerificationOutcome],
+            evidence_bundle: dict[str, object],
+            external_goal: str | None = None,
+        ) -> gov_mod.GateVerificationResult:
+            gate_calls.append(
+                {
+                    "runtime_id": self.config.runtime_id,
+                    "checkpoint_digest": checkpoint_digest,
+                    "external_goal": external_goal,
+                    "evidence_bundle": evidence_bundle,
+                }
+            )
+            return gov_mod.GateVerificationResult(
+                allowed=True,
+                checkpoint_digest=checkpoint_digest,
+                accumulator_hash="b" * 64,
+                winding_index=0,
+                cognitive_decision=gov_mod.CognitiveDecision(
+                    anchor="NOMINAL_ACTIVE",
+                    action="MAINTAIN_STEADY_STATE",
+                    saturation=0.2,
+                    goal="MAINTAIN_STABILITY",
+                    prediction_error=0.05,
+                    horizon=1,
+                    l4_gate_allowed=True,
+                ),
+                lease_id="smoke-lease-1",
+                ledger_entry_hash="c" * 64,
+                policy_digest="d" * 64,
+            )
+
+    monkeypatch.setattr(cli, "CognitionBridgeClient", _StubBridgeClient)
 
     rc_gate = cli.main(
         [
@@ -195,3 +269,6 @@ def test_cli_parser_and_subcommand_dispatch_smoke(
     assert rc_gate == 0
     assert gate_out["allowed"] is True
     assert gate_out["checkpoint_digest"] == "a" * 64
+    assert len(gate_calls) == 1
+    assert gate_calls[0]["runtime_id"] == "smoke-runtime"
+    assert gate_calls[0]["external_goal"] == "VERIFY_SMOKE"
