@@ -14,10 +14,12 @@ pub trait NonceStore: Send + Sync {
     fn is_consumed(&self, nonce: &[u8; 32]) -> bool;
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub struct InMemoryNonceStore {
     consumed: Mutex<HashSet<[u8; 32]>>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryNonceStore {
     pub fn new() -> Self {
         Self {
@@ -26,12 +28,14 @@ impl InMemoryNonceStore {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for InMemoryNonceStore {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl NonceStore for InMemoryNonceStore {
     fn consume(&self, nonce: &[u8; 32]) -> bool {
         self.consumed.lock().unwrap().insert(*nonce)

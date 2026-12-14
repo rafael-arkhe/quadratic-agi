@@ -114,9 +114,7 @@ def main() -> int:
         description="Gera ou valida o manifesto normativo de colateral TEE."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--write", action="store_true", help="Gera/atualiza o manifesto em disco."
-    )
+    mode.add_argument("--write", action="store_true", help="Gera/atualiza o manifesto em disco.")
     mode.add_argument(
         "--check",
         action="store_true",
