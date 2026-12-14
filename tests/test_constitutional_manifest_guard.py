@@ -20,18 +20,41 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
     def _clone_minimal_repo(self, target: Path) -> None:
         (target / "locales").mkdir(parents=True)
         (target / "docs").mkdir(parents=True)
-        (target / "arkhe").mkdir(parents=True)
-        (target / "arkhe-jules").mkdir(parents=True)
+        (target / ".github/workflows").mkdir(parents=True)
+        (target / "arkhe/crates/arkhe-rfc0002-attestation").mkdir(parents=True)
+        (target / "arkhe/crates/arkhe-constitutional-enforcement").mkdir(parents=True)
+        for rel_crate in (
+            "arkhe-jules/crates/arkhe-jules-core",
+            "arkhe-jules/crates/arkhe-jules-client",
+            "arkhe-jules/crates/arkhe-jules-worker",
+            "arkhe-jules/crates/arkhe-jules-kernel",
+            "arkhe-jules/crates/arkhe-jules-journal",
+            "arkhe-jules/crates/arkhe-jules-router",
+            "arkhe-jules/crates/arkhe-jules-wormgraph",
+            "arkhe-jules/crates/arkhe-jules-safety-sidecar",
+            "arkhe-jules/crates/arkhe-jules-verifier",
+        ):
+            crate_dir = target / rel_crate
+            crate_dir.mkdir(parents=True, exist_ok=True)
+            crate_name = Path(rel_crate).name
+            (crate_dir / "Cargo.toml").write_text(
+                f'[package]\nname = "{crate_name}"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
 
         shutil.copy2(ROOT / "architecture-registry.toml", target / "architecture-registry.toml")
         shutil.copy2(ROOT / "locales/pt-BR.json", target / "locales/pt-BR.json")
         shutil.copy2(ROOT / "locales/en-US.json", target / "locales/en-US.json")
         shutil.copy2(ROOT / "docs/ARCHITECTURE.md", target / "docs/ARCHITECTURE.md")
-        shutil.copy2(ROOT / "arkhe/Cargo.toml", target / "arkhe/Cargo.toml")
-        (target / "arkhe-jules/Cargo.toml").write_text(
-            "[workspace]\nmembers = []\n\n[workspace.dependencies]\n"
-            'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
-            'rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }\n',
+        shutil.copy2(ROOT / "Cargo.toml", target / "Cargo.toml")
+        shutil.copy2(ROOT / ".github/workflows/ci.yml", target / ".github/workflows/ci.yml")
+        shutil.copy2(
+            ROOT / "arkhe/crates/arkhe-rfc0002-attestation/Cargo.toml",
+            target / "arkhe/crates/arkhe-rfc0002-attestation/Cargo.toml",
+        )
+        (target / "arkhe/crates/arkhe-constitutional-enforcement/Cargo.toml").write_text(
+            '[package]\nname = "arkhe-constitutional-enforcement"\nversion = "0.1.0"\n\n'
+            "[dependencies]\narkhe-core = { workspace = true }\n",
             encoding="utf-8",
         )
 
@@ -45,7 +68,7 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
-            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path = tmp_root / "Cargo.toml"
             cargo_path.write_text(
                 re.sub(
                     r'(arkhe-core\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
@@ -63,10 +86,10 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
-            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path = tmp_root / "Cargo.toml"
             cargo_path.write_text(
                 cargo_path.read_text(encoding="utf-8")
-                + '\nlocal-missing = { path = "../crates/inexistente" }\n',
+                + '\nlocal-missing = { path = "crates/inexistente" }\n',
                 encoding="utf-8",
             )
             errors = check_architecture_registry.validate_repository(
@@ -84,11 +107,12 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
                 '[package]\nname = "arkhe-mmr"\nversion = "0.2.0"\n', encoding="utf-8"
             )
 
-            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path = tmp_root / "Cargo.toml"
             cargo_path.write_text(
-                cargo_path.read_text(encoding="utf-8").replace(
-                    'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }',
-                    'arkhe-mmr = { path = "../crates/arkhe-mmr" }',
+                re.sub(
+                    r"arkhe-mmr\s*=\s*\{[^}]+\}",
+                    'arkhe-mmr = { path = "crates/arkhe-mmr" }',
+                    cargo_path.read_text(encoding="utf-8"),
                 ),
                 encoding="utf-8",
             )
@@ -103,11 +127,12 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
-            jules_cargo = tmp_root / "arkhe-jules/Cargo.toml"
-            jules_cargo.write_text(
-                jules_cargo.read_text(encoding="utf-8").replace(
-                    "137a0be12491696a2005e636ef8ae7aee22590bd",
-                    "04dacb30b9c805eff2fb01d84e96df1aac0ff392",
+            cargo_path = tmp_root / "Cargo.toml"
+            cargo_path.write_text(
+                re.sub(
+                    r'(arkhe-mmr\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
+                    r"\g<1>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\g<2>",
+                    cargo_path.read_text(encoding="utf-8"),
                 ),
                 encoding="utf-8",
             )
@@ -120,11 +145,12 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
-            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path = tmp_root / "Cargo.toml"
             cargo_path.write_text(
-                cargo_path.read_text(encoding="utf-8").replace(
-                    'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }',
+                re.sub(
+                    r"arkhe-mmr\s*=\s*\{[^}]+\}",
                     'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "137a0be" }',
+                    cargo_path.read_text(encoding="utf-8"),
                 ),
                 encoding="utf-8",
             )
@@ -140,20 +166,21 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
-            extra_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
+            extra_rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             registry_path = tmp_root / "architecture-registry.toml"
             registry_path.write_text(
                 registry_path.read_text(encoding="utf-8").replace(
-                    'allowed_revs = ["137a0be12491696a2005e636ef8ae7aee22590bd"]',
-                    f'allowed_revs = ["137a0be12491696a2005e636ef8ae7aee22590bd", "{extra_rev}"]',
+                    '"137a0be12491696a2005e636ef8ae7aee22590bd",',
+                    f'"137a0be12491696a2005e636ef8ae7aee22590bd",\n    "{extra_rev}",',
                 ),
                 encoding="utf-8",
             )
-            jules_cargo = tmp_root / "arkhe-jules/Cargo.toml"
-            jules_cargo.write_text(
-                jules_cargo.read_text(encoding="utf-8").replace(
-                    "137a0be12491696a2005e636ef8ae7aee22590bd",
-                    extra_rev,
+            cargo_path = tmp_root / "Cargo.toml"
+            cargo_path.write_text(
+                re.sub(
+                    r'(arkhe-mmr\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
+                    rf"\g<1>{extra_rev}\g<2>",
+                    cargo_path.read_text(encoding="utf-8"),
                 ),
                 encoding="utf-8",
             )
