@@ -9,11 +9,14 @@ use std::collections::BTreeMap;
 /// matching `agi_core.teleology.constraint_engine.VerificationOutcome`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum VerificationOutcome {
+pub enum WireVerificationOutcome {
     Pass,
     Fail,
     Inconclusive,
 }
+
+/// Backwards-compatible alias for the governance sidecar wire DTO.
+pub type VerificationOutcome = WireVerificationOutcome;
 
 /// Metacognitive profile submitted by a client runtime,
 /// matching `agi_core.metacognition.interrupt.MetacognitiveProfile`.
