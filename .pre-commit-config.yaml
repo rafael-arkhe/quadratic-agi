@@ -28,7 +28,7 @@ repos:
         pass_filenames: false
       - id: clippy-arkhe
         name: clippy (arkhe)
-        entry: bash -c 'cd arkhe && cargo clippy --workspace -- -D warnings'
+        entry: bash -c 'cd arkhe && cargo clippy --workspace --all-targets -- -D warnings'
         language: system
         files: '^arkhe/.*\.(rs|toml)$'
         pass_filenames: false
