@@ -63,7 +63,9 @@ def load_registry(registry_path: Path) -> dict:
     for crate_name, entry in transversal.items():
         for field in ("owner_repo", "canonical_path", "min_rev"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
-                raise ValueError(f"Crate transversal {crate_name!r} sem campo obrigatório {field!r}")
+                raise ValueError(
+                    f"Crate transversal {crate_name!r} sem campo obrigatório {field!r}"
+                )
     return data
 
 
@@ -232,9 +234,7 @@ def validate_constitutional_manifest(
     elif repo_name == cm.get("canonical_repo"):
         manifest_path = repo_root / cm.get("canonical_path", "")
         errors.extend(
-            _validate_manifest_file(
-                manifest_path, cm, "Manifesto constitucional canônico ausente"
-            )
+            _validate_manifest_file(manifest_path, cm, "Manifesto constitucional canônico ausente")
         )
 
     # 2. Validação dos catálogos locales/{pt-BR,en-US}.json e docs/ARCHITECTURE.md em quadratic-agi.
@@ -380,7 +380,9 @@ def validate_local_path_dependencies(
             manifest_path = Path(dirpath) / "Cargo.toml"
             rel_path = manifest_path.relative_to(repo_root).as_posix()
             try:
-                manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+                manifest = tomllib.loads(
+                    manifest_path.read_text(encoding="utf-8", errors="replace")
+                )
             except Exception as exc:
                 errors.append(f"{rel_path}: falha ao interpretar Cargo.toml: {exc}")
                 continue
@@ -397,7 +399,9 @@ def validate_local_path_dependencies(
                     if not isinstance(target_spec, dict):
                         continue
                     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-                        dep_tables.append((f"target.{target_cfg}.{section}", target_spec.get(section, {})))
+                        dep_tables.append(
+                            (f"target.{target_cfg}.{section}", target_spec.get(section, {}))
+                        )
 
             for section_name, deps in dep_tables:
                 if not isinstance(deps, dict):
@@ -427,12 +431,9 @@ def validate_repository(
     errors: list[str] = []
     registry = load_registry(registry_path)
     reserved: dict[str, dict] = registry["reserved_crates"]
-    transversal: dict[str, dict] = registry.get("transversal_crates", {})
     os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     os_is_submodule = bool(
-        os_repo
-        and repo_name != os_repo
-        and is_canonical_git_submodule(repo_root, "os", os_repo)
+        os_repo and repo_name != os_repo and is_canonical_git_submodule(repo_root, "os", os_repo)
     )
     skip_top_dirs = {"os"} if os_is_submodule else set()
     manifests, parse_errors = scan_cargo_manifests(repo_root, skip_top_dirs=skip_top_dirs)
@@ -464,7 +465,9 @@ def validate_repository(
                 f"Crate canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
             )
 
-    errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override))
+    errors.extend(
+        validate_constitutional_manifest(repo_root, repo_name, registry, manifest_override)
+    )
     errors.extend(validate_deprecated_adapters(repo_root, repo_name, registry))
 
     return errors

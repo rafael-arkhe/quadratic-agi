@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import argparse
 import base64
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives import serialization
@@ -51,8 +51,7 @@ def resolve_git_head_sha(repo_root: Path = REPO_ROOT) -> str:
         ["git", "rev-parse", "HEAD"],
         cwd=repo_root,
         check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
     )
     sha = proc.stdout.strip().lower()
@@ -94,9 +93,9 @@ def load_private_key_from_env() -> Ed25519PrivateKey:
 
 def canonical_signing_bytes(unsigned_envelope: dict[str, Any]) -> bytes:
     clone = {k: v for k, v in unsigned_envelope.items() if k != "signature"}
-    canonical = json.dumps(
-        clone, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    canonical = json.dumps(clone, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
     return SIGNING_DOMAIN_PREFIX + canonical
 
 
@@ -146,12 +145,7 @@ def build_secondary_containment_report(
 ) -> dict[str, Any]:
     """Verifica o contrato secundário de `ContainmentGate` (`CG-3`, `CG-7`) em `quadratic-agi`."""
     containment_rs = (
-        repo_root
-        / "arkhe-jules"
-        / "crates"
-        / "arkhe-jules-kernel"
-        / "src"
-        / "containment.rs"
+        repo_root / "arkhe-jules" / "crates" / "arkhe-jules-kernel" / "src" / "containment.rs"
     )
     source = containment_rs.read_text(encoding="utf-8") if containment_rs.is_file() else ""
     cg3_ok = "RejectedAuthorityViolation" in source or "REJECTED_AUTHORITY_VIOLATION" in source
