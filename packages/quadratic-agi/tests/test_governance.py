@@ -10,7 +10,6 @@ from typing import Any
 import pytest
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
-    ArkheAnnPyVerifier,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
@@ -18,8 +17,6 @@ from quadratic_agi.governance import (
     GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
-    PurePythonRsiVerifier,
-    RsiEvidenceVerifier,
     RustCheckpointCoordinatorClient,
     VerificationOutcome,
     _deterministic_fallback_decision,
@@ -615,7 +612,7 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
 
     with pytest.raises(
         GovernanceLeaseError,
-        match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
+        match="rafael-arkhe/arkhe-chain/governance/arkhe-ann-py",
     ):
         gov_mod.verify_rsi_evidence({"steps": []})
 

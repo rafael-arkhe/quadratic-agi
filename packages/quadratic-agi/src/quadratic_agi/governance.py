@@ -546,7 +546,7 @@ def _verify_rsi_evidence_via_ipc(
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
             "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
-            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+            "compile `rafael-arkhe/arkhe-chain/governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
         )
 
     if isinstance(bundle, str):
@@ -656,7 +656,7 @@ def verify_rsi_evidence(
 
     raise GovernanceLeaseError(
         "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
-        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        "compile `rafael-arkhe/arkhe-chain/governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
     )
 
 
