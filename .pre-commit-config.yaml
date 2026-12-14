@@ -15,7 +15,7 @@ repos:
         language: system
         pass_filenames: false
       - id: uv-lock-check
-        name: Verificador de consistência do uv.lock
+        name: Verificar consistência de uv.lock
         entry: uv lock --check
         language: system
         files: '(^|/)pyproject\.toml$|^uv\.lock$'
