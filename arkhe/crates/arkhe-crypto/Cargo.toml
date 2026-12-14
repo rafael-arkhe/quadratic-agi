@@ -17,3 +17,4 @@ serde_json = "1"
 arkhe-core.workspace = true
 arkhe-mmr.workspace = true
 arkhe-verify-primitives.workspace = true
+tempfile = "3"
