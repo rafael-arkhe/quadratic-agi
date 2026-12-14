@@ -4,16 +4,16 @@ on:
     paths:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
+      - "packages/arkhe-attestation/**"
       - "tools/cross_verification/**"
-      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   push:
     paths:
       - "packages/quadratic-agi/**"
       - "packages/q-agi/**"
+      - "packages/arkhe-attestation/**"
       - "tools/cross_verification/**"
-      - "crates/arkhe-mmr/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   workflow_dispatch:

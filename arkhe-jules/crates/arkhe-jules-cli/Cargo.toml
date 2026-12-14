@@ -9,11 +9,17 @@ path = "src/main.rs"
 
 [dependencies]
 arkhe-jules-core = { workspace = true }
+arkhe-jules-client = { workspace = true }
+arkhe-jules-worker = { workspace = true }
+arkhe-jules-journal = { workspace = true }
 arkhe-jules-wormgraph = { workspace = true }
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
+chrono = { workspace = true }

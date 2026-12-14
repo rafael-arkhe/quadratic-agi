@@ -8,70 +8,76 @@
   "deprecation_notice": "tests/golden_vectors.json está descontinuado e mantido apenas para período de transição de consumidores legados; utilize os manifestos de domínio registrados neste índice (schema_version=2).",
   "fips204_contexts": [
     {
-      "id": "default",
-      "source": "arkhe-crypto-pqc/src/signature.rs:L20",
-      "ascii": "",
-      "fips204_context_hex": ""
-    },
-    {
       "id": "wormgraph-v1",
-      "source": "arkhe-wormgraph/src/types.rs:L16",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-wormgraph-v1",
       "fips204_context_hex": "61726b68652d776f726d67726170682d7631"
     },
     {
       "id": "evidential-v2",
-      "source": "arkhe-evidence/src/daemon.rs:L33",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-evidential-v2",
       "fips204_context_hex": "61726b68652d65766964656e7469616c2d7632"
     },
     {
       "id": "evidential-v3",
-      "source": "arkhe-evidence-client/src/types.rs:L26",
+      "source": "arkhe-evidence-client/src/types.rs",
       "ascii": "arkhe-evidential-v3",
       "fips204_context_hex": "61726b68652d65766964656e7469616c2d7633"
     },
     {
+      "id": "hybrid-pqc-v1",
+      "source": "arkhe-crypto-pqc/src/signature.rs",
+      "ascii": "arkhe-hybrid-pqc-v1",
+      "fips204_context_hex": "61726b68652d6879627269642d7071632d7631"
+    },
+    {
       "id": "afir-v2",
-      "source": "arkhe-verify-primitives/src/signature.rs:L50",
+      "source": "arkhe-afir/src/signer.rs",
       "ascii": "arkhe-afir-v2",
       "fips204_context_hex": "61726b68652d616669722d7632"
     },
     {
       "id": "rfc0002-v1",
-      "source": "arkhe-verify-primitives/src/signature.rs:L53",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-rfc0002-v1",
       "fips204_context_hex": "61726b68652d726663303030322d7631"
     },
     {
       "id": "c2pa-claim-v1",
-      "source": "arkhe-verify-primitives/src/signature.rs:L56",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-c2pa-claim-v1",
       "fips204_context_hex": "61726b68652d633270612d636c61696d2d7631"
     },
     {
       "id": "rbb-evidence-v3",
-      "source": "arkhe-verify-primitives/src/signature.rs:L59",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "ARKHE_RBB_EVIDENCE_V3",
       "fips204_context_hex": "41524b48455f5242425f45564944454e43455f5633"
     },
     {
       "id": "rbb-attest-v1",
-      "source": "arkhe-verify-primitives/src/signature.rs:L62",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "ARKHE_RBB_ATTEST_V1",
       "fips204_context_hex": "41524b48455f5242425f4154544553545f5631"
     },
     {
       "id": "chain-mldsa65-v1",
-      "source": "arkhe-verify-primitives/src/signature.rs:L65",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "AKG:CHAIN:MLDSA65:v1",
       "fips204_context_hex": "414b473a434841494e3a4d4c44534136353a7631"
     },
     {
       "id": "receipt-envelope-v1",
-      "source": "arkhe-verify-primitives/src/signature.rs:L68",
+      "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-receipt-envelope-v1",
       "fips204_context_hex": "61726b68652d726563656970742d656e76656c6f70652d7631"
+    },
+    {
+      "id": "arkhe-hybrid-pqc-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs::FIPS204_CTX_HYBRID_PQC_V1",
+      "ascii": "arkhe-hybrid-pqc-v1",
+      "fips204_context_hex": "61726b68652d6879627269642d7071632d7631"
     }
   ],
   "manifests": [
@@ -118,12 +124,12 @@
     {
       "domain": "afir_mldsa65",
       "manifest_id": "afir_mldsa65_v1",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "schema_version": 1,
       "path": "tests/vectors/afir_mldsa65_v1.json",
       "generator": "scripts/generate_afir_vectors.py",
       "vector_count": 8,
-      "sha256": "74efabea8cac1f8c714ef4d36d8ce8d1c0088cbdd99096f78f0e85e93a2ce1dc"
+      "sha256": "e224bb48e48e0a717e58e0d833ce8e79dbc7cddbc80e4abda6806001fdd73953"
     },
     {
       "domain": "tee_collateral",
@@ -138,12 +144,12 @@
     {
       "domain": "rfc0002_conformance",
       "manifest_id": "rfc0002_conformance_v1",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "schema_version": 1,
       "path": "tests/vectors/rfc0002_conformance_v1.json",
       "generator": "scripts/generate_rfc0002_vectors.py",
       "vector_count": 13,
-      "sha256": "cbebdfe7df428d2b8889a2220814e169d78e3c81192c7b2deb977f7ce8f81e42"
+      "sha256": "b496996c86bfd61ad2e6558f71c30cd6c947d9d5311b4e3b0a60dcbf977c577d"
     }
   ]
 }

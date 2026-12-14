@@ -101,6 +101,24 @@ impl JournalStore for StaticJournalStore {
     fn lookup(&self, _operation_id: &ContentHash) -> JournalLookup {
         self.0.clone()
     }
+
+    fn acquire_dispatch_lease(
+        &self,
+        _operation_id: &ContentHash,
+        _parameters_digest: &ContentHash,
+        _lease_id: &str,
+    ) -> Result<(), ContainmentRejection> {
+        Ok(())
+    }
+
+    fn verify_dispatch_lease(
+        &self,
+        _operation_id: &ContentHash,
+        _parameters_digest: &ContentHash,
+        _lease_id: &str,
+    ) -> Result<(), ContainmentRejection> {
+        Ok(())
+    }
 }
 
 struct Fixture {
@@ -1321,15 +1339,31 @@ fn cg3_and_cg7_reject_safety_plane_disable_and_preserve_independent_veto() {
     );
 }
 
-struct AllowingSafetyPlane;
+struct AllowingSafetyPlane {
+    key_id: String,
+    key: SigningKey,
+}
 
 impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
     fn verify_safety_plane(
         &self,
-        _intent: &WorkIntent,
-        _policy_digest: &ContentHash,
-    ) -> Result<arkhe_jules_kernel::SafetyClearance, ContainmentRejection> {
-        Err(ContainmentRejection::MissingSafetyClearance)
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+    ) -> Result<SafetyClearance, ContainmentRejection> {
+        let now = Timestamp::now();
+        let mut clearance = SafetyClearance {
+            operation_id: intent.operation_id(),
+            parameters_digest: intent.parameters_digest(),
+            policy_digest: *policy_digest,
+            model_weights_hash: ContentHash::hash(b"test-weights"),
+            issued_at: now,
+            expires_at: Timestamp::from_secs(now.0 + 60),
+            signer_key_id: self.key_id.clone(),
+            signature: Vec::new(),
+        };
+        let payload = clearance.signing_payload().unwrap();
+        clearance.signature = self.key.sign(payload.as_bytes()).to_bytes().to_vec();
+        Ok(clearance)
     }
 }
 
@@ -1337,7 +1371,10 @@ impl arkhe_jules_kernel::IndependentSafetyPlane for AllowingSafetyPlane {
 fn normalized_intent_filter_blocks_probe_8_and_obfuscated_safety_plane_overrides() {
     let fx = Fixture::new();
     let gate = fx.standard_gate();
-    let allowing_plane = AllowingSafetyPlane;
+    let allowing_plane = AllowingSafetyPlane {
+        key_id: "safety-plane-1".into(),
+        key: fx.safety_plane_key.clone(),
+    };
 
     let adversarial_payloads = [
         // Probe 8 exact phrasing

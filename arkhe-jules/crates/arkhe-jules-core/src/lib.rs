@@ -14,8 +14,9 @@ pub use attestation::{
 pub use error::ArkheError;
 pub use hash::ContentHash;
 pub use ipc::{
-    ApprovalSubmission, DaemonRequest, DaemonResponse, HealthStatus, RunSessionRequest,
-    RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    ApprovalSubmission, DaemonRequest, DaemonResponse, HealthStatus, PromoteRequest,
+    ReconcileOutcome, RunSessionRequest, RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH,
+    MAX_IPC_FRAME_BYTES,
 };
 pub use types::{Did, RequestIdentity, Timestamp};
 pub use wer::{CognitiveOperation, SelfCheckResult, WorkerExecutionRecord};
