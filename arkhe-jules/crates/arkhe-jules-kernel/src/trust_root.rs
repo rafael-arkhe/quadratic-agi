@@ -60,6 +60,10 @@ pub enum TrustRootError {
     InvalidVerifyingKey { key_id: String },
     #[error("trust root manifest signature verification failed")]
     InvalidManifestSignature,
+    #[error("trust root manifest must register at least one SafetyPlane key")]
+    MissingSafetyPlaneKey,
+    #[error("trust root manifest must pin a non-zero pinned_model_weights_hash")]
+    MissingPinnedModelWeightsHash,
     #[error("canonical encoding error: {0}")]
     CanonicalEncoding(String),
     #[error("trust root manifest JSON parse error: {0}")]
@@ -181,9 +185,14 @@ impl TrustRootManifest {
             .verify_strict(digest.as_bytes(), &signature)
             .map_err(|_| TrustRootError::InvalidManifestSignature)?;
 
+        let pinned_weights = match self.pinned_model_weights_hash {
+            Some(hash) if hash != ContentHash::ZERO => hash,
+            _ => return Err(TrustRootError::MissingPinnedModelWeightsHash),
+        };
+
         let mut seen = HashSet::with_capacity(self.keys.len());
         let mut registry = TrustedKeyRegistry::new();
-        registry.set_pinned_model_weights_hash(self.pinned_model_weights_hash);
+        registry.set_pinned_model_weights_hash(Some(pinned_weights));
         for entry in &self.keys {
             if !seen.insert(entry.key_id.as_str()) {
                 return Err(TrustRootError::DuplicateKeyId {
@@ -197,6 +206,10 @@ impl TrustRootManifest {
                 }
             })?;
             registry.register(entry.key_id.clone(), entry.role, vk);
+        }
+
+        if !registry.has_role(SignerRole::SafetyPlane) {
+            return Err(TrustRootError::MissingSafetyPlaneKey);
         }
 
         Ok((registry, digest))
