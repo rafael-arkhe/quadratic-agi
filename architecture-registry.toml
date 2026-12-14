@@ -43,8 +43,13 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
+p2p_workspace = "p2p"
+p2p_crates_path = "p2p/crates"
+p2p_services_path = "p2p/services"
+p2p_contracts_path = "p2p/contracts"
+p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 agievm_contracts_path = "contracts/agievm"
 juno_onchain_evm_contracts = ["ActionGate", "PinnedSkillRegistry.sol"]
 juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate"]
