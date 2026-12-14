@@ -22,6 +22,7 @@ from .._bip340 import (
 )
 from ..policy import (
     NON_PRODUCTION_TAG,
+    EnvKeyProvider,
     KeyProvider,
     KeyProviderError,
     VerificationPolicy,
@@ -202,26 +203,18 @@ def _resolve_bip340_signing_key(
     if signing_key_hex is not None:
         return parse_bip340_secret_key_hex(signing_key_hex)
 
-    if key_provider is not None:
-        if policy.is_production and getattr(key_provider, "is_ephemeral", False):
-            raise KeyProviderError(
-                "Provedor de chaves efêmero não é permitido sob política de produção."
-            )
-        candidate = key_provider.get_bip340_signing_key()
-        if candidate is not None:
-            return validate_bip340_secret_key_bytes(candidate)
-        if policy.allow_ephemeral_signing_key and not policy.is_production:
-            return generate_ephemeral_bip340_secret_key()
+    effective_provider = key_provider if key_provider is not None else EnvKeyProvider()
+    if policy.is_production and getattr(effective_provider, "is_ephemeral", False):
         raise KeyProviderError(
-            "Chave de assinatura BIP-340 ausente no KeyProvider sob política estrita."
+            "Provedor de chaves efêmero não é permitido sob política de produção."
         )
-
+    candidate = effective_provider.get_bip340_signing_key()
+    if candidate is not None:
+        return validate_bip340_secret_key_bytes(candidate)
     if policy.allow_ephemeral_signing_key and not policy.is_production:
         return generate_ephemeral_bip340_secret_key()
-
     raise KeyProviderError(
-        "Chave de assinatura BIP-340 obrigatória sob política estrita; "
-        "forneça signing_key_hex ou key_provider."
+        "Chave de assinatura BIP-340 ausente no KeyProvider sob política estrita."
     )
 
 
