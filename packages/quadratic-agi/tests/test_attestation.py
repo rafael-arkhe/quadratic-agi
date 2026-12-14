@@ -1,8 +1,8 @@
 from dataclasses import replace
 
 from arkhe_attestation import (
-    GateDecision,
     SIG_ALG_MLDSA65,
+    GateDecision,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
 )
@@ -132,7 +132,6 @@ def test_evaluate_verifier_rejects_empty_or_untrusted_keys():
 
 def test_attest_evaluation_summary_strict_accepts_full_pass_with_key_provider():
     from quadratic_agi.policy import StaticKeyProvider, VerificationPolicy
-    from quadratic_agi.train.attestation import attest_evaluation_summary
 
     pk, sk = generate_mldsa65_keypair()
     provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
@@ -152,7 +151,6 @@ def test_attest_evaluation_summary_strict_accepts_full_pass_with_key_provider():
 
 def test_attest_evaluation_summary_strict_rejects_partial_failures_and_records_survived():
     from quadratic_agi.policy import StaticKeyProvider, VerificationPolicy
-    from quadratic_agi.train.attestation import attest_evaluation_summary
 
     pk, sk = generate_mldsa65_keypair()
     provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
@@ -172,7 +170,6 @@ def test_attest_evaluation_summary_strict_rejects_partial_failures_and_records_s
 
 def test_attest_evaluation_summary_strict_rejects_non_positive_episodes():
     from quadratic_agi.policy import StaticKeyProvider
-    from quadratic_agi.train.attestation import attest_evaluation_summary
 
     pk, sk = generate_mldsa65_keypair()
     provider = StaticKeyProvider(trusted_mldsa65_keys=[pk])
@@ -189,7 +186,6 @@ def test_attest_evaluation_summary_strict_rejects_non_positive_episodes():
 
 
 def test_attest_evaluation_summary_eliminates_self_trust_without_trusted_keys():
-    from quadratic_agi.train.attestation import attest_evaluation_summary
 
     pk, sk = generate_mldsa65_keypair()
     signed, decision = attest_evaluation_summary(
@@ -200,4 +196,3 @@ def test_attest_evaluation_summary_eliminates_self_trust_without_trusted_keys():
 
     assert signed.status == "verified"
     assert decision.allowed is False
-

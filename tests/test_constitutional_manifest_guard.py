@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -28,7 +29,7 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         shutil.copy2(ROOT / "docs/ARCHITECTURE.md", target / "docs/ARCHITECTURE.md")
         shutil.copy2(ROOT / "arkhe/Cargo.toml", target / "arkhe/Cargo.toml")
         (target / "arkhe-jules/Cargo.toml").write_text(
-            '[workspace]\nmembers = []\n\n[workspace.dependencies]\n'
+            "[workspace]\nmembers = []\n\n[workspace.dependencies]\n"
             'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
             'rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }\n',
             encoding="utf-8",
@@ -46,9 +47,10 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             self._clone_minimal_repo(tmp_root)
             cargo_path = tmp_root / "arkhe/Cargo.toml"
             cargo_path.write_text(
-                cargo_path.read_text(encoding="utf-8").replace(
-                    "ec690651ded16889fccaf695d208d029caf635e6",
-                    "df9ca646c9c6cdf0c76fc503962cade19ad17711",
+                re.sub(
+                    r'(arkhe-core\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
+                    r"\g<1>df9ca646c9c6cdf0c76fc503962cade19ad17711\g<2>",
+                    cargo_path.read_text(encoding="utf-8"),
                 ),
                 encoding="utf-8",
             )
@@ -63,7 +65,8 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             self._clone_minimal_repo(tmp_root)
             cargo_path = tmp_root / "arkhe/Cargo.toml"
             cargo_path.write_text(
-                cargo_path.read_text(encoding="utf-8") + '\nlocal-missing = { path = "../crates/inexistente" }\n',
+                cargo_path.read_text(encoding="utf-8")
+                + '\nlocal-missing = { path = "../crates/inexistente" }\n',
                 encoding="utf-8",
             )
             errors = check_architecture_registry.validate_repository(
@@ -77,7 +80,9 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             self._clone_minimal_repo(tmp_root)
             fake_mmr = tmp_root / "crates/arkhe-mmr"
             fake_mmr.mkdir(parents=True)
-            (fake_mmr / "Cargo.toml").write_text('[package]\nname = "arkhe-mmr"\nversion = "0.2.0"\n', encoding="utf-8")
+            (fake_mmr / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-mmr"\nversion = "0.2.0"\n', encoding="utf-8"
+            )
 
             cargo_path = tmp_root / "arkhe/Cargo.toml"
             cargo_path.write_text(
@@ -90,7 +95,9 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             errors = check_architecture_registry.validate_repository(
                 tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
             )
-            self.assertTrue(any("dependência path local proibida para 'arkhe-mmr'" in e for e in errors))
+            self.assertTrue(
+                any("dependência path local proibida para 'arkhe-mmr'" in e for e in errors)
+            )
 
     def test_guard_rejects_divergent_arkhe_mmr_rev_between_workspaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,7 +131,9 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             errors = check_architecture_registry.validate_repository(
                 tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
             )
-            self.assertTrue(any("deve apontar via git para rafael-arkhe/arkhe" in e for e in errors))
+            self.assertTrue(
+                any("deve apontar via git para rafael-arkhe/arkhe" in e for e in errors)
+            )
             self.assertTrue(any("deve fixar 'rev' Git completo de 40 hex" in e for e in errors))
 
     def test_guard_supports_optional_allowed_revs_for_domain_crates(self) -> None:
@@ -189,7 +198,9 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
             fake_manifest = tmp_root / "constitutional_invariants.json"
-            fake_manifest.write_text('{"manifest_version":"1.0.0","invariants":[]}', encoding="utf-8")
+            fake_manifest.write_text(
+                '{"manifest_version":"1.0.0","invariants":[]}', encoding="utf-8"
+            )
 
             errors = check_architecture_registry.validate_repository(
                 tmp_root,
