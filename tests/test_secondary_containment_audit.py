@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-import generate_secondary_containment_audit as generator
+import generate_secondary_containment_audit as generator  # noqa: E402
 
 FAKE_CARGO_PASS_OUTPUT = (
     "running 18 tests\n"
@@ -49,7 +49,9 @@ class SecondaryContainmentAuditTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env_patch, clear=False),
                 mock.patch.object(generator.shutil, "which", return_value="/usr/bin/cargo"),
-                mock.patch.object(generator, "_run_cmd", return_value=(True, FAKE_CARGO_PASS_OUTPUT)),
+                mock.patch.object(
+                    generator, "_run_cmd", return_value=(True, FAKE_CARGO_PASS_OUTPUT)
+                ),
             ):
                 rc = generator.main(
                     ["--output-dir", str(out_dir), "--key-id", "ci-quadratic-agi-ed25519-v1"]
