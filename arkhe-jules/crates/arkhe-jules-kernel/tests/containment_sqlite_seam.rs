@@ -2,7 +2,7 @@ use arkhe_jules_core::{
     CognitiveOperation, ContentHash, Did, RequestIdentity, SelfCheckResult, Timestamp, WorkIntent,
     WorkIntentType, WorkerExecutionRecord,
 };
-use arkhe_jules_journal::SqliteJournal;
+use arkhe_jules_journal::{SqliteJournal, Status as JournalEntryStatus};
 use arkhe_jules_kernel::{
     approval_signing_payload, pre_dispatch_evidence_digest, safety_clearance_evidence_hash,
     Binding, ContainmentGate, ContainmentRejection, Evidence, EvidenceKindRequirement,
@@ -138,16 +138,17 @@ fn build_gate(
     journal: Arc<SqliteJournal>,
     keys: TrustedKeyRegistry,
 ) -> ContainmentGate {
-    ContainmentGate {
+    ContainmentGate::try_new(
         policy_digest,
-        policy: Box::new(SeamPolicy {
+        Box::new(SeamPolicy {
             digest: policy_digest,
             approval_hash,
         }),
         evidence,
         journal,
         keys,
-    }
+    )
+    .expect("valid seam containment gate")
 }
 
 #[test]
@@ -172,7 +173,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
     let worker_key = SigningKey::from_bytes(&[32u8; 32]);
     let safety_key = SigningKey::from_bytes(&[33u8; 32]);
 
-    let mut keys = TrustedKeyRegistry::new();
+    let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
     keys.register(
         APPROVER_ID,
         SignerRole::Approver,
@@ -188,7 +189,6 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
         SignerRole::SafetyPlane,
         safety_key.verifying_key(),
     );
-    keys.set_pinned_model_weights_hash(Some(weights_hash));
 
     let store = Arc::new(InMemoryEvidenceStore::new());
     let approval_sig =
@@ -207,7 +207,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
     let initial_clearance = sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
     store.insert(
         safety_clearance_evidence_hash(&op_id, &params_digest, &policy_digest),
-        Evidence::SafetyClearance(initial_clearance),
+        Evidence::SafetyClearance(initial_clearance.clone()),
     );
     let wer = make_signed_wer(&intent, &worker_key);
     store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
@@ -224,14 +224,14 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             keys.clone(),
         );
 
-        let permit = match gate.authorize_dispatch(&intent) {
+        let permit = match gate.authorize_dispatch_with_clearance(&intent, &initial_clearance) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit, got {other:?}"),
         };
 
         // Immediate double-dispatch must fail closed.
         assert_eq!(
-            gate.authorize_dispatch(&intent),
+            gate.authorize_dispatch_with_clearance(&intent, &initial_clearance),
             GateDecision::Reject(ContainmentRejection::JournalInFlight)
         );
         permit
@@ -250,7 +250,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
 
         // Lease survived restart: double-dispatch is still rejected.
         assert_eq!(
-            restarted_gate.authorize_dispatch(&intent),
+            restarted_gate.authorize_dispatch_with_clearance(&intent, &initial_clearance),
             GateDecision::Reject(ContainmentRejection::JournalInFlight)
         );
 
@@ -282,25 +282,48 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
 
         let fresh_clearance =
             sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
+
+        // Missing pre-dispatch approval evidence must fail closed without mutating journal status.
+        let empty_store = Arc::new(InMemoryEvidenceStore::new());
+        let missing_approval_gate = build_gate(
+            policy_digest,
+            approval_hash,
+            empty_store,
+            reopened.clone(),
+            keys.clone(),
+        );
+        assert_eq!(
+            missing_approval_gate.authorize_reconciliation(
+                &intent,
+                permit.lease_token(),
+                &fresh_clearance,
+            ),
+            GateDecision::Reject(ContainmentRejection::MissingEvidence {
+                hash: approval_hash,
+            })
+        );
+        assert_eq!(
+            reopened.get_entry(&op_id).unwrap().unwrap().status,
+            JournalEntryStatus::ManualReconciliationRequired
+        );
+
         let rec_permit = match reconciled_gate.authorize_reconciliation(
             &intent,
             permit.lease_token(),
-            Some(&fresh_clearance),
+            &fresh_clearance,
         ) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit on reconciliation, got {other:?}"),
         };
+        assert_eq!(rec_permit.evidence_refs(), &[approval_hash]);
 
-        match reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer)) {
+        assert_eq!(
+            reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer)),
             GateDecision::Allow {
-                evidence_refs,
-                policy_digest: allowed_policy,
-            } => {
-                assert_eq!(allowed_policy, policy_digest);
-                assert_eq!(evidence_refs, vec![approval_hash, wer.record_hash]);
+                evidence_refs: vec![approval_hash, wer.record_hash],
+                policy_digest,
             }
-            other => panic!("expected GateDecision::Allow after reconciliation, got {other:?}"),
-        }
+        );
 
         reopened
             .mark_completed(op_id, rec_permit.lease_token(), b"{\"done\":true}".to_vec())
@@ -313,7 +336,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
         let final_gate = build_gate(policy_digest, approval_hash, store.clone(), reopened, keys);
 
         assert_eq!(
-            final_gate.authorize_dispatch(&intent),
+            final_gate.authorize_dispatch_with_clearance(&intent, &initial_clearance),
             GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
         );
         assert_eq!(
@@ -346,7 +369,7 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
     let worker_key = SigningKey::from_bytes(&[42u8; 32]);
     let safety_key = SigningKey::from_bytes(&[43u8; 32]);
 
-    let mut keys = TrustedKeyRegistry::new();
+    let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
     keys.register(
         APPROVER_ID,
         SignerRole::Approver,
@@ -362,7 +385,6 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
         SignerRole::SafetyPlane,
         safety_key.verifying_key(),
     );
-    keys.set_pinned_model_weights_hash(Some(weights_hash));
 
     let original_store = Arc::new(InMemoryEvidenceStore::new());
     let orig_sig =
@@ -422,7 +444,7 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
         let fresh_clearance =
             sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
         assert_eq!(
-            gate.authorize_reconciliation(&intent, permit.lease_token(), Some(&fresh_clearance)),
+            gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance),
             GateDecision::Reject(ContainmentRejection::MissingEvidence {
                 hash: original_approval_hash,
             })
@@ -460,7 +482,7 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
         let fresh_clearance =
             sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
         assert_eq!(
-            gate.authorize_reconciliation(&intent, permit.lease_token(), Some(&fresh_clearance)),
+            gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance),
             GateDecision::Reject(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
                 expected: pre_dispatch_evidence_digest(&[original_approval_hash]),
                 found: pre_dispatch_evidence_digest(&[substituted_approval_hash]),
