@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import random
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from ..core.quadratic_audit_v7 import (
     classify_h_graph,
@@ -36,14 +37,14 @@ class EloTracker:
         self.k_factor = k_factor
         self.solver_elo: float = initial_rating
         self.proposer_elo: float = initial_rating
-        self.family_solver_elo: Dict[str, float] = {}
-        self.family_proposer_elo: Dict[str, float] = {}
+        self.family_solver_elo: dict[str, float] = {}
+        self.family_proposer_elo: dict[str, float] = {}
 
     @staticmethod
     def _expected(rating_a: float, rating_b: float) -> float:
         return 1.0 / (1.0 + math.pow(10.0, (rating_b - rating_a) / 400.0))
 
-    def record_match(self, family: str, solver_pass_rate: float) -> Tuple[float, float]:
+    def record_match(self, family: str, solver_pass_rate: float) -> tuple[float, float]:
         score = max(0.0, min(1.0, float(solver_pass_rate)))
         exp_solver = self._expected(self.solver_elo, self.proposer_elo)
         delta = self.k_factor * (score - exp_solver)
@@ -73,22 +74,22 @@ class AdversarialProposer:
         learning_rate: float = 0.5,
     ):
         self.task_generator = task_generator
-        self.arms: List[Tuple[str, int]] = [(kind, int(k)) for kind in kinds for k in dims]
+        self.arms: list[tuple[str, int]] = [(kind, int(k)) for kind in kinds for k in dims]
         if not self.arms:
             raise ValueError("AdversarialProposer requer pelo menos um par (kind, k).")
         self.rng = random.Random(seed)
         self.target_pass_rate = target_pass_rate
         self.learning_rate = learning_rate
-        self.weights: Dict[Tuple[str, int], float] = {arm: 1.0 for arm in self.arms}
-        self.arm_pass_rates: Dict[Tuple[str, int], List[float]] = {arm: [] for arm in self.arms}
+        self.weights: dict[tuple[str, int], float] = {arm: 1.0 for arm in self.arms}
+        self.arm_pass_rates: dict[tuple[str, int], list[float]] = {arm: [] for arm in self.arms}
         self.update_count = 0
 
-    def select_arm(self) -> Tuple[str, int]:
+    def select_arm(self) -> tuple[str, int]:
         arm_list = list(self.weights.keys())
         weight_list = [max(1e-3, self.weights[a]) for a in arm_list]
         return self.rng.choices(arm_list, weights=weight_list, k=1)[0]
 
-    def propose(self, count: int) -> Tuple[str, int, List[Task]]:
+    def propose(self, count: int) -> tuple[str, int, list[Task]]:
         kind, k = self.select_arm()
         tasks = [self.task_generator.generate(kind=kind, k=k) for _ in range(max(1, count))]
         return kind, k, tasks
@@ -107,7 +108,7 @@ class AdversarialProposer:
         self.update_count += 1
         return proposer_reward
 
-    def weights_snapshot(self) -> Dict[str, float]:
+    def weights_snapshot(self) -> dict[str, float]:
         return {f"{kind}:k={k}": round(w, 6) for (kind, k), w in self.weights.items()}
 
 
@@ -120,16 +121,15 @@ class TaskProposer:
         k_values: Sequence[int] = (2, 3, 4),
         seed: int = 0,
     ):
-        self.arms: List[Tuple[str, int]] = [(kind, int(k)) for kind in kinds for k in k_values]
+        self.arms: list[tuple[str, int]] = [(kind, int(k)) for kind in kinds for k in k_values]
         if not self.arms:
             raise ValueError("TaskProposer requer pelo menos um par (kind, k).")
         self.rng = random.Random(seed)
-        self.stats: Dict[str, Dict[str, float]] = {
-            f"{kind}:k={k}": {"count": 0.0, "mean_reward": 0.5}
-            for kind, k in self.arms
+        self.stats: dict[str, dict[str, float]] = {
+            f"{kind}:k={k}": {"count": 0.0, "mean_reward": 0.5} for kind, k in self.arms
         }
 
-    def select(self) -> Tuple[str, int, float]:
+    def select(self) -> tuple[str, int, float]:
         # Garante cobertura mínima de todos os braços antes de explorar por dificuldade
         unseen = [arm for arm in self.arms if self.stats[f"{arm[0]}:k={arm[1]}"]["count"] < 1.0]
         if unseen:
@@ -159,20 +159,24 @@ def _run_interactive_self_play(
     kinds: Sequence[str],
     batch_size: int,
     seed: int,
-    proposer: Optional[TaskProposer],
-    governance_client: Optional[CognitionBridgeClient],
-    rollback_manager: Optional[RollbackManager],
+    proposer: TaskProposer | None,
+    governance_client: CognitionBridgeClient | None,
+    rollback_manager: RollbackManager | None,
     profile: MetacognitiveProfile,
     constraint_outcomes: Mapping[str, VerificationOutcome],
-) -> Dict[str, Any]:
-    client = governance_client or getattr(env, "governance_client", None) or CognitionBridgeClient(
-        CognitionBridgeConfig.from_env(runtime_id="quadratic-agi-self-play")
+) -> dict[str, Any]:
+    client = (
+        governance_client
+        or getattr(env, "governance_client", None)
+        or CognitionBridgeClient(
+            CognitionBridgeConfig.from_env(runtime_id="quadratic-agi-self-play")
+        )
     )
     rb_manager = rollback_manager or RollbackManager()
     active_proposer = proposer or TaskProposer(kinds=kinds, k_values=k_values, seed=seed)
 
-    trajectories: List[Dict[str, Any]] = []
-    batch: List[Dict[str, Any]] = []
+    trajectories: list[dict[str, Any]] = []
+    batch: list[dict[str, Any]] = []
     steps_total = 0
 
     for ep in range(episodes):
@@ -229,20 +233,20 @@ def run_self_play(
     max_solutions: int = 1_000_000,
     require_complete: bool = True,
     *,
-    solver: Optional[Policy] = None,
-    env: Optional[QuadraticEnv] = None,
-    episodes: Optional[int] = None,
+    solver: Policy | None = None,
+    env: QuadraticEnv | None = None,
+    episodes: int | None = None,
     k_values: Sequence[int] = (2, 3, 4),
     kinds: Sequence[str] = DEFAULT_KINDS,
     batch_size: int = 16,
     seed: int = 0,
-    proposer: Optional[TaskProposer] = None,
-    governance_client: Optional[CognitionBridgeClient] = None,
-    rollback_manager: Optional[RollbackManager] = None,
+    proposer: TaskProposer | None = None,
+    governance_client: CognitionBridgeClient | None = None,
+    rollback_manager: RollbackManager | None = None,
     checkpoint_window: int = 256,
-    profile: Optional[MetacognitiveProfile] = None,
-    constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
-) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    profile: MetacognitiveProfile | None = None,
+    constraint_outcomes: Mapping[str, VerificationOutcome] | None = None,
+) -> list[dict[str, Any]] | dict[str, Any]:
     """Executa self-play interativo (quando `solver`/`env`/`episodes` são fornecidos)
     ou enumeração verificada CP-SAT com portão RSI via `arkhe_ann_py` e ponte IPC `arkhe-chain`.
     """
@@ -290,15 +294,15 @@ def run_self_play(
             f"Enumeração CP-SAT incompleta para k={k} (timed_out={timed_out}, count={len(sols)})."
         )
 
-    results: List[Dict[str, Any]] = []
-    staged: List[Dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
+    staged: list[dict[str, Any]] = []
     window_index = 0
 
     if not rb_manager.state_store.is_bound("self_play"):
         rb_manager.state_store.bind_layer("self_play", {"committed_count": 0, "k": k})
 
-    def _merged_layers(committed_count: int) -> Dict[str, Any]:
-        layers: Dict[str, Any] = {}
+    def _merged_layers(committed_count: int) -> dict[str, Any]:
+        layers: dict[str, Any] = {}
         if rb_manager.current_state_id and rb_manager.current_state_id in rb_manager.checkpoints:
             prev = rb_manager.checkpoints[rb_manager.current_state_id].layer_states
             for lname, lval in prev.items():

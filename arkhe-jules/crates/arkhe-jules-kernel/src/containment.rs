@@ -5,8 +5,10 @@ use crate::evidence::{
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord};
+#[cfg(any(test, feature = "test-utils"))]
+use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
-    FileJournal, InMemoryJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
+    FileJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
     Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::HashSet;
@@ -259,6 +261,7 @@ fn verify_lease_from_entry(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl JournalStore for InMemoryJournal {
     fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
         lookup_from_entry(self.get_entry(operation_id))
@@ -1024,10 +1027,10 @@ impl ContainmentGate {
     }
 
     /// Reconciler recovery boundary: validates `SafetyClearance`, pinned `model_weights_hash`,
-    /// `policy_digest`, and policy mapping, then confirms that an existing `InFlight` or
-    /// `ManualReconciliationRequired` journal entry with a persisted `session_name` and matching
-    /// `policy_digest` matches `intent` and `lease`, returning a `DispatchPermit` suitable for
-    /// `verify_execution`.
+    /// `policy_digest`, policy mapping, and required pre-dispatch evidence, then confirms that an
+    /// existing `InFlight` or `ManualReconciliationRequired` journal entry with a persisted
+    /// `session_name` and matching `policy_digest` matches `intent` and `lease`, returning a
+    /// `DispatchPermit` suitable for `verify_execution`.
     pub fn authorize_reconciliation(
         &self,
         intent: &WorkIntent,
@@ -1046,23 +1049,10 @@ impl ContainmentGate {
             return GateDecision::Reject(rejection);
         }
 
-        let evaluator_digest = self.policy.policy_digest();
-        if evaluator_digest != self.policy_digest {
-            return GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
-                expected: self.policy_digest,
-                found: evaluator_digest,
-            });
-        }
-        match self
-            .policy
-            .required_evidence(intent, &self.policy_digest, GatePhase::PreDispatch)
-        {
-            Ok(reqs) if reqs.is_empty() => {
-                return GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence);
-            }
-            Ok(_) => {}
-            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
-        }
+        let evidence_refs = match self.verify_phase(intent, GatePhase::PreDispatch, None) {
+            Ok(refs) => refs,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
 
         let safety_clearance_hash = match clearance.content_hash() {
             Ok(h) => h,
@@ -1087,7 +1077,7 @@ impl ContainmentGate {
             policy_digest: self.policy_digest,
             lease_token: lease.clone(),
             safety_clearance_hash,
-            pre_dispatch_evidence_refs: Vec::new(),
+            pre_dispatch_evidence_refs: evidence_refs,
         })
     }
 

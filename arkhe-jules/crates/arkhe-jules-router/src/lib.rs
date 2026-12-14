@@ -464,6 +464,21 @@ mod tests {
     }
 
     #[test]
+    fn bundle_passed_false_with_zero_failed_exit_codes_requires_review() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![passing_summary()], false, &key, VERIFIER_ID);
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+        assert_eq!(
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
     fn rejects_record_with_empty_session_or_zero_digests() {
         let (key, keys) = verifier_keys();
         let router = ReviewRouter::new(ReviewPolicy {

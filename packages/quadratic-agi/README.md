@@ -15,6 +15,8 @@ Dependência opcional (equivalência AGL exata para k ≥ 5):
 pip install -e ".[dev,boolcrypt]"
 ```
 
+> **Governança RSI (`governance` / `arkhe_ann_py`)**: A autoridade canônica de verificação criptográfica RSI reside no wheel Rust PyO3 distribuído a partir de [`rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p/crates/l4-governance/arkhe-ann-py). Quando `arkhe_ann_py` não estiver instalado localmente, configure `ARKHE_RUNTIME_DIR` apontando para o diretório `cognition/arkhe-runtime` do `arkhe-chain` para delegar a verificação via IPC isolado (`arkhe_runtime.bridge_worker`).
+
 ## Uso
 
 ### Linha de comando
@@ -25,6 +27,9 @@ quadratic-agi audit --k 3 4
 
 # Exportar resultados para JSON
 quadratic-agi audit --k 4 --json results.json
+
+# Portão de governança RSI via ponte cognitiva (requer ARKHE_RUNTIME_DIR)
+quadratic-agi gate --bundle evidence.json --checkpoint-digest <hex>
 
 # Referência Gillot–Langevin 2023
 quadratic-agi gl
