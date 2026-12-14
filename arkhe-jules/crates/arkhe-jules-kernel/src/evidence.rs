@@ -199,25 +199,51 @@ pub enum KeyVerificationError {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("pinned_model_weights_hash must be non-zero")]
+pub struct ZeroModelWeightsHashError;
+
+#[derive(Debug, Clone)]
 pub struct TrustedKeyRegistry {
     keys: HashMap<String, TrustedKey>,
-    pinned_model_weights_hash: Option<ContentHash>,
+    pinned_model_weights_hash: ContentHash,
 }
 
 impl TrustedKeyRegistry {
-    pub fn new() -> Self {
+    /// Creates a new `TrustedKeyRegistry` pinned to a mandatory non-zero semantic
+    /// safety-plane model weights hash.
+    pub fn try_new(
+        pinned_model_weights_hash: ContentHash,
+    ) -> Result<Self, ZeroModelWeightsHashError> {
+        if pinned_model_weights_hash == ContentHash::ZERO {
+            return Err(ZeroModelWeightsHashError);
+        }
+        Ok(Self {
+            keys: HashMap::new(),
+            pinned_model_weights_hash,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_zero_weights_hash_for_test() -> Self {
         Self {
             keys: HashMap::new(),
-            pinned_model_weights_hash: None,
+            pinned_model_weights_hash: ContentHash::ZERO,
         }
     }
 
-    pub fn set_pinned_model_weights_hash(&mut self, hash: Option<ContentHash>) {
+    pub fn set_pinned_model_weights_hash(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<(), ZeroModelWeightsHashError> {
+        if hash == ContentHash::ZERO {
+            return Err(ZeroModelWeightsHashError);
+        }
         self.pinned_model_weights_hash = hash;
+        Ok(())
     }
 
-    pub fn pinned_model_weights_hash(&self) -> Option<ContentHash> {
+    pub fn pinned_model_weights_hash(&self) -> ContentHash {
         self.pinned_model_weights_hash
     }
 
@@ -340,8 +366,13 @@ mod tests {
         let verifier_key = SigningKey::from_bytes(&[22u8; 32]);
         let worker_key = SigningKey::from_bytes(&[33u8; 32]);
 
-        let mut registry = TrustedKeyRegistry::new();
+        let mut registry =
+            TrustedKeyRegistry::try_new(ContentHash::hash(b"test-weights-v1")).unwrap();
         assert!(registry.is_empty());
+        assert_eq!(
+            TrustedKeyRegistry::try_new(ContentHash::ZERO).unwrap_err(),
+            ZeroModelWeightsHashError
+        );
 
         registry.register(
             "approver-1",
@@ -405,5 +436,17 @@ mod tests {
                 actual: SignerRole::Verifier,
             })
         );
+    }
+
+    #[test]
+    fn trusted_key_registry_rejects_zero_pinned_model_weights_hash() {
+        assert_eq!(
+            TrustedKeyRegistry::try_new(ContentHash::ZERO).unwrap_err(),
+            ZeroModelWeightsHashError
+        );
+
+        let valid = ContentHash::hash(b"model-weights-v2");
+        let registry = TrustedKeyRegistry::try_new(valid).unwrap();
+        assert_eq!(registry.pinned_model_weights_hash(), valid);
     }
 }
