@@ -222,3 +222,41 @@ def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mo
         bundle_1["nostr_event"]["pubkey"],
         bundle_1["nostr_event"]["sig"],
     )
+
+
+def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab() -> None:
+    empty_provider = StaticKeyProvider()
+
+    # Sob política estrita, KeyProvider sem chave BIP-340 deve falhar fechado
+    with pytest.raises(KeyProviderError):
+        build_rsi_evidence_bundle(
+            SAMPLE_TRAJECTORIES,
+            key_provider=empty_provider,
+            policy=VerificationPolicy.strict(),
+        )
+
+    # Sob política de laboratório, KeyProvider vazio recorre a chave efêmera CSPRNG
+    bundle_1 = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        key_provider=empty_provider,
+        policy=VerificationPolicy.lab(),
+    )
+    bundle_2 = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        key_provider=empty_provider,
+        policy=VerificationPolicy.lab(),
+    )
+
+    assert bundle_1["nostr_event"]["pubkey"] != bundle_2["nostr_event"]["pubkey"]
+    assert ["policy_profile", "lab"] in bundle_1["nostr_event"]["tags"]
+    assert ["non_production", "true"] in bundle_1["nostr_event"]["tags"]
+    assert _verify_bip340(
+        bytes.fromhex(bundle_1["nostr_event"]["id"]),
+        bundle_1["nostr_event"]["pubkey"],
+        bundle_1["nostr_event"]["sig"],
+    )
+    assert _verify_bip340(
+        bytes.fromhex(bundle_2["nostr_event"]["id"]),
+        bundle_2["nostr_event"]["pubkey"],
+        bundle_2["nostr_event"]["sig"],
+    )
