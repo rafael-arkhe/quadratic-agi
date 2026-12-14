@@ -148,10 +148,9 @@ impl JulesClient {
         Err(JulesError::Timeout(max_polls))
     }
 
-    pub async fn extract_diff(
-        &self,
+    pub fn extract_diff_from_session_and_activities(
         session: &Session,
-        session_name: &str,
+        activities: &[Activity],
     ) -> Result<(String, &'static str), JulesError> {
         if let Some(outs) = &session.outputs {
             for o in outs {
@@ -164,8 +163,7 @@ impl JulesClient {
             }
         }
 
-        let activities = self.get_activities(session_name).await?;
-        for act in &activities {
+        for act in activities {
             if let Some(arts) = &act.artifacts {
                 for art in arts {
                     if let Artifact::ChangeSet { change_set } = art {
@@ -178,6 +176,19 @@ impl JulesClient {
             }
         }
         Err(JulesError::NoDiff)
+    }
+
+    pub async fn extract_diff(
+        &self,
+        session: &Session,
+        session_name: &str,
+    ) -> Result<(String, &'static str), JulesError> {
+        if let Ok(found) = Self::extract_diff_from_session_and_activities(session, &[]) {
+            return Ok(found);
+        }
+
+        let activities = self.get_activities(session_name).await?;
+        Self::extract_diff_from_session_and_activities(session, &activities)
     }
 
     pub async fn get_activities(&self, session_name: &str) -> Result<Vec<Activity>, JulesError> {
@@ -352,6 +363,7 @@ mod tests {
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -567,6 +579,7 @@ mod tests {
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -699,5 +712,68 @@ mod tests {
             JulesClient::extract_vm_attestation(&unattested_session),
             None
         );
+    }
+
+    #[test]
+    fn extract_diff_from_session_and_activities_prefers_outputs_then_falls_back_to_activities() {
+        let session_with_output: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/1",
+            "state": "COMPLETED",
+            "outputs": [
+                {
+                    "changeSet": {
+                        "source": "sources/github/owner/repo",
+                        "gitPatch": {
+                            "unidiffPatch": "diff --git a/out.rs b/out.rs\n+output\n"
+                        }
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let activities_with_patch: Vec<Activity> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "sessions/1/activities/1",
+                "artifacts": [
+                    {
+                        "changeSet": {
+                            "source": "sources/github/owner/repo",
+                            "gitPatch": {
+                                "unidiffPatch": "diff --git a/act.rs b/act.rs\n+activity\n"
+                            }
+                        }
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+
+        let (diff, source) = JulesClient::extract_diff_from_session_and_activities(
+            &session_with_output,
+            &activities_with_patch,
+        )
+        .unwrap();
+        assert_eq!(diff, "diff --git a/out.rs b/out.rs\n+output\n");
+        assert_eq!(source, "session.outputs");
+
+        let session_without_output: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/2",
+            "state": "COMPLETED"
+        }))
+        .unwrap();
+        let (fallback_diff, fallback_source) =
+            JulesClient::extract_diff_from_session_and_activities(
+                &session_without_output,
+                &activities_with_patch,
+            )
+            .unwrap();
+        assert_eq!(fallback_diff, "diff --git a/act.rs b/act.rs\n+activity\n");
+        assert_eq!(fallback_source, "activities.artifacts");
+
+        let err =
+            JulesClient::extract_diff_from_session_and_activities(&session_without_output, &[])
+                .unwrap_err();
+        assert!(matches!(err, JulesError::NoDiff));
     }
 }

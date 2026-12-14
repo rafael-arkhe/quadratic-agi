@@ -8,11 +8,12 @@ explícitos de laboratório não produtivos (`VerificationPolicy.lab()`).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
 import os
-from typing import Any, Optional, Protocol, Sequence, runtime_checkable
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 import blake3
 
@@ -140,7 +141,7 @@ class VerificationPolicy:
             )
 
     @classmethod
-    def strict(cls) -> "VerificationPolicy":
+    def strict(cls) -> VerificationPolicy:
         """Retorna o perfil padrão estrito de produção (fail-closed)."""
         return cls()
 
@@ -157,7 +158,7 @@ class VerificationPolicy:
         allowed_cognitive_actions: Sequence[str] = DEFAULT_ALLOWED_COGNITIVE_ACTIONS,
         blocked_anchors: Sequence[str] = DEFAULT_BLOCKED_ANCHORS,
         max_prediction_error: float = 0.5,
-    ) -> "VerificationPolicy":
+    ) -> VerificationPolicy:
         """Retorna um perfil explícito de laboratório não produtivo.
 
         Artefatos emitidos sob este perfil recebem marcação explícita de modo não
@@ -214,7 +215,7 @@ class KeyProvider(Protocol):
         """Retorna as chaves públicas ML-DSA-65 confiáveis para verificação."""
         ...
 
-    def get_bip340_signing_key(self) -> Optional[bytes]:
+    def get_bip340_signing_key(self) -> bytes | None:
         """Retorna a chave secreta BIP-340 (32 bytes) ou None se não configurada."""
         ...
 
@@ -228,8 +229,8 @@ class StaticKeyProvider:
         self,
         *,
         trusted_mldsa65_keys: Sequence[bytes] = (),
-        bip340_signing_key: Optional[bytes] = None,
-        bip340_signing_key_hex: Optional[str] = None,
+        bip340_signing_key: bytes | None = None,
+        bip340_signing_key_hex: str | None = None,
     ) -> None:
         if bip340_signing_key is not None and bip340_signing_key_hex is not None:
             raise KeyProviderError(
@@ -248,7 +249,7 @@ class StaticKeyProvider:
         self._trusted_mldsa65_keys: tuple[bytes, ...] = tuple(validated_mldsa)
 
         if bip340_signing_key_hex is not None:
-            self._bip340_signing_key: Optional[bytes] = parse_bip340_secret_key_hex(
+            self._bip340_signing_key: bytes | None = parse_bip340_secret_key_hex(
                 bip340_signing_key_hex
             )
         elif bip340_signing_key is not None:
@@ -259,7 +260,7 @@ class StaticKeyProvider:
     def get_trusted_mldsa65_keys(self) -> tuple[bytes, ...]:
         return self._trusted_mldsa65_keys
 
-    def get_bip340_signing_key(self) -> Optional[bytes]:
+    def get_bip340_signing_key(self) -> bytes | None:
         return self._bip340_signing_key
 
 
@@ -301,7 +302,7 @@ class EnvKeyProvider:
             keys.append(decoded)
         return tuple(keys)
 
-    def get_bip340_signing_key(self) -> Optional[bytes]:
+    def get_bip340_signing_key(self) -> bytes | None:
         raw = os.environ.get(self.bip340_signing_key_env)
         if raw is None or not raw.strip():
             return None
@@ -333,7 +334,7 @@ class EphemeralLabKeyProvider:
     def get_trusted_mldsa65_keys(self) -> tuple[bytes, ...]:
         return self._trusted_mldsa65_keys
 
-    def get_bip340_signing_key(self) -> Optional[bytes]:
+    def get_bip340_signing_key(self) -> bytes | None:
         return self._bip340_signing_key
 
 

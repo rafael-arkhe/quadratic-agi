@@ -12,20 +12,26 @@ from __future__ import annotations
 
 import atexit
 import copy
-from dataclasses import dataclass, field, replace
-from enum import Enum
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Collection, Dict, Iterable, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from pathlib import Path
+from typing import (
+    Any,
+    Protocol,
+    runtime_checkable,
+)
 
 import blake3
 from cryptography.exceptions import InvalidSignature
@@ -291,9 +297,9 @@ class RustCheckpointCoordinatorClient:
     def __init__(
         self,
         *,
-        db_path: Optional[str | Path] = None,
-        restore_hooks: Optional[Mapping[str, Callable[[Any], None]]] = None,
-        capture_hooks: Optional[Mapping[str, Callable[[], Any]]] = None,
+        db_path: str | Path | None = None,
+        restore_hooks: Mapping[str, Callable[[Any], None]] | None = None,
+        capture_hooks: Mapping[str, Callable[[], Any]] | None = None,
     ) -> None:
         self._owns_temp = db_path is None
         if db_path is None:
@@ -303,8 +309,8 @@ class RustCheckpointCoordinatorClient:
         else:
             self._db_path = Path(db_path)
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._restore_hooks: Dict[str, Callable[[Any], None]] = dict(restore_hooks or {})
-        self._capture_hooks: Dict[str, Callable[[], Any]] = dict(capture_hooks or {})
+        self._restore_hooks: dict[str, Callable[[Any], None]] = dict(restore_hooks or {})
+        self._capture_hooks: dict[str, Callable[[], Any]] = dict(capture_hooks or {})
         self._init_schema()
 
     @staticmethod
@@ -369,7 +375,7 @@ class RustCheckpointCoordinatorClient:
                 raise
 
     @property
-    def active_checkpoint_id(self) -> Optional[str]:
+    def active_checkpoint_id(self) -> str | None:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
@@ -380,7 +386,7 @@ class RustCheckpointCoordinatorClient:
         self,
         layer_name: str,
         restore_hook: Callable[[Any], None],
-        capture_hook: Optional[Callable[[], Any]] = None,
+        capture_hook: Callable[[], Any] | None = None,
     ) -> None:
         if not callable(restore_hook):
             raise TypeError(f"restore_hook para camada '{layer_name}' deve ser chamável.")
@@ -527,14 +533,14 @@ class CognitionBridgeConfig:
 
     runtime_id: str = "quadratic-agi"
     python_bin: str = sys.executable
-    runtime_dir: Optional[str] = None
+    runtime_dir: str | None = None
     worker_module: str = "arkhe_runtime.bridge_worker"
     wall_timeout_secs: float = 5.0
     cpu_limit_secs: int = 2
     policy: VerificationPolicy = field(default_factory=VerificationPolicy.strict)
-    allow_deterministic_fallback: Optional[bool] = None
-    max_prediction_error: Optional[float] = None
-    blocked_anchors: Optional[tuple[str, ...]] = None
+    allow_deterministic_fallback: bool | None = None
+    max_prediction_error: float | None = None
+    blocked_anchors: tuple[str, ...] | None = None
     blocked_actions: tuple[str, ...] = (
         "SHED_LIGHT_LOAD",
         "TRIGGER_AGRESSIVE_PURGE",
@@ -589,8 +595,8 @@ class CognitionBridgeConfig:
         cls,
         runtime_id: str = "quadratic-agi",
         *,
-        policy: Optional[VerificationPolicy] = None,
-    ) -> "CognitionBridgeConfig":
+        policy: VerificationPolicy | None = None,
+    ) -> CognitionBridgeConfig:
         base_policy = policy if policy is not None else VerificationPolicy.strict()
         runtime_dir = os.environ.get("ARKHE_RUNTIME_DIR") or None
         raw_allow_fallback = os.environ.get("ARKHE_BRIDGE_ALLOW_FALLBACK")
@@ -682,21 +688,123 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
+def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
+    """Serializa limites de convergência para o contrato JSON IPC do bridge_worker."""
+    if bounds is None:
+        return None
+    if isinstance(bounds, Mapping):
+        return {str(k): int(v) for k, v in bounds.items()}
+    required = ("max_weight_norm_fp", "max_loss_delta_fp", "min_entropy_fp", "max_entropy_fp")
+    if all(hasattr(bounds, attr) for attr in required):
+        return {attr: int(getattr(bounds, attr)) for attr in required}
+    raise GovernanceLeaseError(
+        "Objeto bounds inválido para delegação de verificação RSI via bridge_worker IPC."
+    )
+
+
+def _verify_rsi_evidence_via_ipc(
+    bundle: Mapping[str, Any] | str,
+    *,
+    bounds: Any,
+    config: CognitionBridgeConfig,
+) -> dict[str, Any]:
+    """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
+    if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
+        raise GovernanceLeaseError(
+            "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
+            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        )
+
+    if isinstance(bundle, str):
+        bundle_payload: Any = bundle
+    elif isinstance(bundle, Mapping):
+        bundle_payload = dict(bundle)
+    else:
+        raise GovernanceLeaseError("Pacote de evidências RSI deve ser um mapeamento JSON ou string.")
+
+    payload: dict[str, Any] = {
+        "op": "verify_rsi_evidence",
+        "bundle": bundle_payload,
+    }
+    serialized_bounds = _serialize_bounds_for_ipc(bounds)
+    if serialized_bounds is not None:
+        payload["bounds"] = serialized_bounds
+
+    # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
+    isolated_env = {
+        "PYTHONPATH": str(config.runtime_dir),
+        "ARKHE_BRIDGE_CPU_LIMIT_SECS": str(config.cpu_limit_secs),
+        "PYTHONNOUSERSITE": "1",
+    }
+
+    try:
+        proc = subprocess.run(
+            [config.python_bin, "-s", "-m", config.worker_module],
+            input=json.dumps(payload, sort_keys=True),
+            capture_output=True,
+            text=True,
+            env=isolated_env,
+            timeout=config.wall_timeout_secs,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GovernanceLeaseError(
+            f"Falha ao executar verificador RSI via bridge_worker IPC: {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise GovernanceLeaseError(
+            f"Verificação RSI via bridge_worker IPC falhou (código {proc.returncode}): "
+            f"{proc.stderr.strip()}"
+        )
+
+    try:
+        data = json.loads(proc.stdout)
+        if not isinstance(data, Mapping):
+            raise ValueError("resposta IPC não é objeto JSON")
+        if data.get("verified") is not True:
+            raise ValueError("resposta IPC sem confirmação explícita verified=True")
+        accumulator_hash = data.get("accumulator_hash")
+        winding_index = data.get("winding_index")
+        invariant_roots_count = data.get("invariant_roots_count")
+        if not isinstance(accumulator_hash, str) or not accumulator_hash:
+            raise ValueError("accumulator_hash ausente ou inválido na resposta IPC")
+        if not isinstance(winding_index, int) or isinstance(winding_index, bool):
+            raise ValueError("winding_index ausente ou inválido na resposta IPC")
+        if not isinstance(invariant_roots_count, int) or isinstance(invariant_roots_count, bool):
+            raise ValueError("invariant_roots_count ausente ou inválido na resposta IPC")
+    except Exception as exc:
+        raise GovernanceLeaseError(
+            f"Resposta IPC inválida do verificador RSI no bridge_worker: {exc}"
+        ) from exc
+
+    return {
+        "accumulator_hash": accumulator_hash,
+        "winding_index": winding_index,
+        "invariant_roots_count": invariant_roots_count,
+    }
+
+
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
     bounds: Any = None,
-    trusted_pubkeys: Optional[Collection[str]] = None,
-    revoked_pubkeys: Optional[Collection[str]] = None,
-    policy: Optional[VerificationPolicy] = None,
-) -> Dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py` com lista obrigatória de chaves fixadas.
+    trusted_pubkeys: Collection[str] | None = None,
+    revoked_pubkeys: Collection[str] | None = None,
+    policy: VerificationPolicy | None = None,
+    bridge_config: CognitionBridgeConfig | None = None,
+) -> dict[str, Any]:
+    """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
 
     Falha de forma fechada caso `bundle` esteja ausente, `trusted_pubkeys` esteja vazia
     ou ausente sob política estrita, a chave do publicador esteja revogada/não autorizada,
-    ou `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
+    ou nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam disponíveis ou rejeitem o pacote.
     """
-    effective_policy = policy if policy is not None else VerificationPolicy.strict()
+    effective_policy = (
+        policy
+        if policy is not None
+        else (bridge_config.policy if bridge_config is not None else VerificationPolicy.strict())
+    )
     if bundle is None or (isinstance(bundle, str) and not bundle.strip()):
         raise GovernanceLeaseError("Pacote de evidências RSI ausente (rejeição fail-closed).")
 
@@ -709,11 +817,18 @@ def verify_rsi_evidence(
     if not isinstance(parsed_bundle, Mapping) or not parsed_bundle:
         raise GovernanceLeaseError("evidence_bundle deve ser um objeto JSON não vazio.")
 
-    revoked_set = {str(k).strip().lower() for k in (revoked_pubkeys or ()) if str(k).strip()}
-    trusted_set: Optional[set[str]] = None
-    if trusted_pubkeys is not None:
+    effective_trusted = trusted_pubkeys
+    if effective_trusted is None and bridge_config is not None and bridge_config.trusted_telemetry_pubkeys:
+        effective_trusted = bridge_config.trusted_telemetry_pubkeys
+    effective_revoked = revoked_pubkeys
+    if effective_revoked is None and bridge_config is not None and bridge_config.revoked_evaluator_pubkeys:
+        effective_revoked = bridge_config.revoked_evaluator_pubkeys
+
+    revoked_set = {str(k).strip().lower() for k in (effective_revoked or ()) if str(k).strip()}
+    trusted_set: set[str] | None = None
+    if effective_trusted is not None:
         trusted_set = {
-            str(k).strip().lower() for k in trusted_pubkeys if str(k).strip()
+            str(k).strip().lower() for k in effective_trusted if str(k).strip()
         } - revoked_set
 
     if effective_policy.require_explicit_trusted_keys:
@@ -744,40 +859,54 @@ def verify_rsi_evidence(
                 f"Chave publicadora de telemetria não autorizada: {pubkey}"
             )
 
-    if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
-        raise GovernanceError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-agi-p2p/crates/l4-governance/arkhe-ann-py`."
+    if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
+        bundle_json = (
+            bundle
+            if isinstance(bundle, str)
+            else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
         )
-    bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
-    try:
-        if trusted_set is not None and hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_json"):
-            acc_hex = arkhe_ann_py.verify_rsi_evidence_bundle_json(
-                bundle_json,
-                policy_ceiling=bounds,
-                trusted_pubkeys=sorted(trusted_set),
-            )
-            return {
-                "accumulator_hash": str(acc_hex),
-                "winding_index": len(parsed_bundle.get("steps", ())),
-                "invariant_roots_count": 1,
-            }
-        if bounds is not None:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
-        else:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
-    except Exception as exc:
-        raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
+        try:
+            if trusted_set is not None and hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_json"):
+                acc_hex = arkhe_ann_py.verify_rsi_evidence_bundle_json(
+                    bundle_json,
+                    policy_ceiling=bounds,
+                    trusted_pubkeys=sorted(trusted_set),
+                )
+                return {
+                    "accumulator_hash": str(acc_hex),
+                    "winding_index": len(parsed_bundle.get("steps", ())),
+                    "invariant_roots_count": 1,
+                }
+            if bounds is not None:
+                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
+            else:
+                state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
 
-    return {
-        "accumulator_hash": str(state.accumulator_hash_hex),
-        "winding_index": int(state.winding_index),
-        "invariant_roots_count": len(state.invariant_roots),
-    }
+        return {
+            "accumulator_hash": str(state.accumulator_hash_hex),
+            "winding_index": int(state.winding_index),
+            "invariant_roots_count": len(state.invariant_roots),
+        }
+
+    cfg = (
+        bridge_config
+        if bridge_config is not None
+        else CognitionBridgeConfig.from_env(policy=effective_policy)
+    )
+    if cfg.runtime_dir and Path(cfg.runtime_dir).is_dir():
+        return _verify_rsi_evidence_via_ipc(bundle, bounds=bounds, config=cfg)
+
+    raise GovernanceLeaseError(
+        "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
+        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+    )
 
 
 def _deterministic_fallback_decision(
     telemetry: Mapping[str, float],
-    external_goal: Optional[str] = None,
+    external_goal: str | None = None,
 ) -> CognitiveDecision:
     cpu = float(telemetry.get("cpu_usage", 0.0))
     latency = float(telemetry.get("network_latency", 0.0))
@@ -807,9 +936,9 @@ class CognitionBridgeClient:
 
     def __init__(
         self,
-        config: Optional[CognitionBridgeConfig] = None,
+        config: CognitionBridgeConfig | None = None,
         *,
-        policy: Optional[VerificationPolicy] = None,
+        policy: VerificationPolicy | None = None,
     ) -> None:
         if config is None:
             self.config = CognitionBridgeConfig.from_env(policy=policy)
@@ -834,7 +963,7 @@ class CognitionBridgeClient:
         self,
         telemetry: Mapping[str, float],
         *,
-        external_goal: Optional[str] = None,
+        external_goal: str | None = None,
     ) -> CognitiveDecision:
         """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
         normalized_telemetry = {
@@ -913,13 +1042,13 @@ class CognitionBridgeClient:
         checkpoint_digest: str,
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
-        evidence_bundle: Optional[Mapping[str, Any]],
-        evaluation_receipt: Optional[Mapping[str, Any]] = None,
-        evaluator_key_registry: Optional[EvaluatorKeyRegistry] = None,
-        rollback_coordinator: Optional[CheckpointCoordinator] = None,
-        checkpoint_id: Optional[str] = None,
-        telemetry: Optional[Mapping[str, float]] = None,
-        external_goal: Optional[str] = None,
+        evidence_bundle: Mapping[str, Any] | None,
+        evaluation_receipt: Mapping[str, Any] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        rollback_coordinator: CheckpointCoordinator | None = None,
+        checkpoint_id: str | None = None,
+        telemetry: Mapping[str, float] | None = None,
+        external_goal: str | None = None,
     ) -> GateVerificationResult:
         """Executa o portão fail-closed: recibo do avaliador + perfil + restrições + RSI + `bridge_worker`."""
         def _fail(reason: str) -> None:
@@ -1005,16 +1134,21 @@ class CognitionBridgeClient:
             )
 
         try:
-            verified = verify_rsi_evidence(
-                evidence_bundle,
-                trusted_pubkeys=(
+            verify_params = inspect.signature(verify_rsi_evidence).parameters
+            verify_kwargs: dict[str, Any] = {}
+            if "trusted_pubkeys" in verify_params:
+                verify_kwargs["trusted_pubkeys"] = (
                     self.config.trusted_telemetry_pubkeys
                     if self.config.trusted_telemetry_pubkeys
                     else None
-                ),
-                revoked_pubkeys=self.config.revoked_evaluator_pubkeys,
-                policy=self.config.policy,
-            )
+                )
+            if "revoked_pubkeys" in verify_params:
+                verify_kwargs["revoked_pubkeys"] = self.config.revoked_evaluator_pubkeys
+            if "policy" in verify_params:
+                verify_kwargs["policy"] = self.config.policy
+            if "bridge_config" in verify_params:
+                verify_kwargs["bridge_config"] = self.config
+            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover
