@@ -55,7 +55,7 @@ jobs:
           python-version: "3.11"
           use-uv: "true"
           cache-dependency-path: uv.lock
-      - run: uv run --frozen pytest tools/cross_verification/tests/ -v
+      - run: uv run --locked pytest tools/cross_verification/tests/ -v
 
   integration-gate:
     name: Integration Gate
