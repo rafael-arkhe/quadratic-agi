@@ -15,6 +15,7 @@ import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum
 import hmac
+import inspect
 import json
 import math
 import os
@@ -427,9 +428,7 @@ class CognitionBridgeConfig:
             max_prediction_error = base_policy.max_prediction_error
 
         raw_trusted_pubkeys = os.environ.get("ARKHE_TRUSTED_TELEMETRY_PUBKEYS", "")
-        trusted_pubkeys = tuple(
-            pk.strip() for pk in raw_trusted_pubkeys.split(",") if pk.strip()
-        )
+        trusted_pubkeys = tuple(pk.strip() for pk in raw_trusted_pubkeys.split(",") if pk.strip())
 
         return cls(
             runtime_id=runtime_id,
@@ -504,16 +503,119 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
+def _serialize_bounds_for_ipc(bounds: Any) -> Optional[Dict[str, int]]:
+    """Serializa limites de convergência para o contrato JSON IPC do bridge_worker."""
+    if bounds is None:
+        return None
+    if isinstance(bounds, Mapping):
+        return {str(k): int(v) for k, v in bounds.items()}
+    required = ("max_weight_norm_fp", "max_loss_delta_fp", "min_entropy_fp", "max_entropy_fp")
+    if all(hasattr(bounds, attr) for attr in required):
+        return {attr: int(getattr(bounds, attr)) for attr in required}
+    raise GovernanceLeaseError(
+        "Objeto bounds inválido para delegação de verificação RSI via bridge_worker IPC."
+    )
+
+
+def _verify_rsi_evidence_via_ipc(
+    bundle: Mapping[str, Any] | str,
+    *,
+    trusted_pubkeys: Sequence[str],
+    bounds: Any,
+    config: CognitionBridgeConfig,
+) -> dict[str, Any]:
+    """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
+    if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
+        raise GovernanceLeaseError(
+            "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
+            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        )
+
+    if isinstance(bundle, str):
+        bundle_payload: Any = bundle
+    elif isinstance(bundle, Mapping):
+        bundle_payload = dict(bundle)
+    else:
+        raise GovernanceLeaseError(
+            "Pacote de evidências RSI deve ser um mapeamento JSON ou string."
+        )
+
+    payload: dict[str, Any] = {
+        "op": "verify_rsi_evidence",
+        "bundle": bundle_payload,
+        "trusted_pubkeys": list(trusted_pubkeys),
+    }
+    serialized_bounds = _serialize_bounds_for_ipc(bounds)
+    if serialized_bounds is not None:
+        payload["bounds"] = serialized_bounds
+
+    # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
+    isolated_env = {
+        "PYTHONPATH": str(config.runtime_dir),
+        "ARKHE_BRIDGE_CPU_LIMIT_SECS": str(config.cpu_limit_secs),
+        "PYTHONNOUSERSITE": "1",
+    }
+
+    try:
+        proc = subprocess.run(
+            [config.python_bin, "-s", "-m", config.worker_module],
+            input=json.dumps(payload, sort_keys=True),
+            capture_output=True,
+            text=True,
+            env=isolated_env,
+            timeout=config.wall_timeout_secs,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GovernanceLeaseError(
+            f"Falha ao executar verificador RSI via bridge_worker IPC: {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise GovernanceLeaseError(
+            f"Verificação RSI via bridge_worker IPC falhou (código {proc.returncode}): "
+            f"{proc.stderr.strip()}"
+        )
+
+    try:
+        data = json.loads(proc.stdout)
+        if not isinstance(data, Mapping):
+            raise ValueError("resposta IPC não é objeto JSON")
+        if data.get("verified") is not True:
+            raise ValueError("resposta IPC sem confirmação explícita verified=True")
+        accumulator_hash = data.get("accumulator_hash")
+        winding_index = data.get("winding_index")
+        invariant_roots_count = data.get("invariant_roots_count")
+        if not isinstance(accumulator_hash, str) or not accumulator_hash:
+            raise ValueError("accumulator_hash ausente ou inválido na resposta IPC")
+        if not isinstance(winding_index, int) or isinstance(winding_index, bool):
+            raise ValueError("winding_index ausente ou inválido na resposta IPC")
+        if not isinstance(invariant_roots_count, int) or isinstance(invariant_roots_count, bool):
+            raise ValueError("invariant_roots_count ausente ou inválido na resposta IPC")
+    except Exception as exc:
+        raise GovernanceLeaseError(
+            f"Resposta IPC inválida do verificador RSI no bridge_worker: {exc}"
+        ) from exc
+
+    return {
+        "accumulator_hash": accumulator_hash,
+        "winding_index": winding_index,
+        "invariant_roots_count": invariant_roots_count,
+    }
+
+
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
     trusted_pubkeys: Optional[Sequence[str]] = None,
     bounds: Any = None,
+    bridge_config: Optional[CognitionBridgeConfig] = None,
 ) -> Dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+    """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
 
-    Falha de forma fechada caso `trusted_pubkeys` esteja ausente/vazia, caso
-    `arkhe_ann_py` não esteja disponível ou rejeite o pacote.
+    Falha de forma fechada caso `trusted_pubkeys` esteja ausente/vazia, caso nem
+    `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam disponíveis ou caso o verificador
+    canônico em `arkhe-chain` rejeite o pacote.
     """
     if trusted_pubkeys is None:
         raise GovernanceLeaseError(
@@ -526,31 +628,47 @@ def verify_rsi_evidence(
         raise GovernanceLeaseError(
             "Lista `trusted_pubkeys` não pode ser vazia para verificação RSI (fail-closed)."
         )
-    if not HAS_ARKHE_ANN_PY or arkhe_ann_py is None:
-        raise GovernanceError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível; compile `arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py`."
-        )
-    bundle_json = bundle if isinstance(bundle, str) else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
-    try:
-        if bounds is not None:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(
-                bundle_json,
-                bounds,
-                trusted_pubkeys=normalized_pubkeys,
-            )
-        else:
-            state = arkhe_ann_py.verify_rsi_evidence_bundle(
-                bundle_json,
-                trusted_pubkeys=normalized_pubkeys,
-            )
-    except Exception as exc:
-        raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
 
-    return {
-        "accumulator_hash": str(state.accumulator_hash_hex),
-        "winding_index": int(state.winding_index),
-        "invariant_roots_count": len(state.invariant_roots),
-    }
+    if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
+        bundle_json = (
+            bundle
+            if isinstance(bundle, str)
+            else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+        )
+        try:
+            if bounds is not None:
+                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(
+                    bundle_json,
+                    bounds,
+                    trusted_pubkeys=normalized_pubkeys,
+                )
+            else:
+                state = arkhe_ann_py.verify_rsi_evidence_bundle(
+                    bundle_json,
+                    trusted_pubkeys=normalized_pubkeys,
+                )
+        except Exception as exc:
+            raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
+
+        return {
+            "accumulator_hash": str(state.accumulator_hash_hex),
+            "winding_index": int(state.winding_index),
+            "invariant_roots_count": len(state.invariant_roots),
+        }
+
+    cfg = bridge_config if bridge_config is not None else CognitionBridgeConfig.from_env()
+    if cfg.runtime_dir and Path(cfg.runtime_dir).is_dir():
+        return _verify_rsi_evidence_via_ipc(
+            bundle,
+            trusted_pubkeys=normalized_pubkeys,
+            bounds=bounds,
+            config=cfg,
+        )
+
+    raise GovernanceLeaseError(
+        "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
+        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+    )
 
 
 def _deterministic_fallback_decision(
@@ -629,7 +747,9 @@ class CognitionBridgeClient:
         if not self.config.runtime_dir or not Path(self.config.runtime_dir).is_dir():
             if self.config.allow_deterministic_fallback:
                 return _deterministic_fallback_decision(normalized_telemetry, external_goal)
-            raise GovernanceError("Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC.")
+            raise GovernanceError(
+                "Diretório `arkhe-runtime` não configurado para ponte cognitiva IPC."
+            )
 
         # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
         isolated_env = {
@@ -665,11 +785,11 @@ class CognitionBridgeClient:
             if not isinstance(data, dict):
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
-            l4_gate_allowed = True
-            if isinstance(l4_gate, Mapping):
-                l4_gate_allowed = bool(l4_gate.get("allowed", False))
-            elif l4_gate is not None:
-                l4_gate_allowed = False
+            l4_gate_allowed = (
+                bool(l4_gate.get("allowed", False))
+                if isinstance(l4_gate, Mapping)
+                else False
+            )
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
                 action=str(data["action"]),
@@ -744,10 +864,13 @@ class CognitionBridgeClient:
             else self.config.trusted_telemetry_pubkeys
         )
         try:
-            verified = verify_rsi_evidence(
-                evidence_bundle,
-                trusted_pubkeys=effective_pubkeys,
-            )
+            sig_params = inspect.signature(verify_rsi_evidence).parameters
+            verify_kwargs: dict[str, Any] = {}
+            if "trusted_pubkeys" in sig_params:
+                verify_kwargs["trusted_pubkeys"] = effective_pubkeys
+            if "bridge_config" in sig_params:
+                verify_kwargs["bridge_config"] = self.config
+            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover
