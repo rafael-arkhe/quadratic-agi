@@ -70,11 +70,7 @@ def _rotl64(value: int, shift: int) -> int:
 def _keccak_f1600(state: list[int]) -> None:
     for rc in _KECCAK_ROUND_CONSTANTS:
         c = [
-            state[x]
-            ^ state[x + 5]
-            ^ state[x + 10]
-            ^ state[x + 15]
-            ^ state[x + 20]
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
             for x in range(5)
         ]
         d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
@@ -148,14 +144,18 @@ def _normalize_bytes32(value: str | bytes, field_name: str) -> str:
     if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
         if len(raw) != 32:
-            raise McpDiscoveryError(f"{field_name} deve ter exatamente 32 bytes, obtido {len(raw)}.")
+            raise McpDiscoveryError(
+                f"{field_name} deve ter exatamente 32 bytes, obtido {len(raw)}."
+            )
         return "0x" + raw.hex()
     if not isinstance(value, str):
         raise McpDiscoveryError(f"{field_name} deve ser string hexadecimal ou bytes.")
     cleaned = value.strip().lower()
     cleaned = cleaned.removeprefix("0x")
     if len(cleaned) != 64:
-        raise McpDiscoveryError(f"{field_name} hexadecimal deve ter 64 dígitos, obtido {len(cleaned)}.")
+        raise McpDiscoveryError(
+            f"{field_name} hexadecimal deve ter 64 dígitos, obtido {len(cleaned)}."
+        )
     try:
         bytes.fromhex(cleaned)
     except ValueError as exc:
@@ -294,7 +294,9 @@ class AegisPolicyRegistryAbi:
 
     def has_function(self, name: str) -> bool:
         return any(
-            isinstance(entry, Mapping) and entry.get("type") == "function" and entry.get("name") == name
+            isinstance(entry, Mapping)
+            and entry.get("type") == "function"
+            and entry.get("name") == name
             for entry in self.abi
         )
 
@@ -373,7 +375,9 @@ def _default_json_rpc_call(rpc_url: str, method: str, params: list[Any], timeout
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise McpDiscoveryError(f"Falha na chamada JSON-RPC '{method}' em '{rpc_url}': {exc}") from exc
+        raise McpDiscoveryError(
+            f"Falha na chamada JSON-RPC '{method}' em '{rpc_url}': {exc}"
+        ) from exc
     if not isinstance(body, Mapping):
         raise McpDiscoveryError(f"Resposta JSON-RPC inválida de '{rpc_url}'.")
     if "error" in body and body["error"] is not None:
@@ -468,7 +472,9 @@ class JunoSkillRegistryClient:
         data = self.query_smart(contract_address, {"get_skill": {"name": name}})
         skill_payload = data.get("skill", data)
         if not isinstance(skill_payload, Mapping):
-            raise McpDiscoveryError(f"Manifesto inválido para skill '{name}' em '{contract_address}'.")
+            raise McpDiscoveryError(
+                f"Manifesto inválido para skill '{name}' em '{contract_address}'."
+            )
         return self._normalize_skill(contract_address, skill_payload)
 
     def _normalize_skill(self, contract_address: str, item: Mapping[str, Any]) -> DiscoveredSkill:
@@ -663,7 +669,9 @@ class SkillDiscoveryMcpClient:
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(serialized, sort_keys=True)}],
+                        "content": [
+                            {"type": "text", "text": json.dumps(serialized, sort_keys=True)}
+                        ],
                         "skills": serialized,
                     },
                 }

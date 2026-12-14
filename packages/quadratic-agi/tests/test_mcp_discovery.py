@@ -41,9 +41,17 @@ def _encode_verify_skill_return(allowed: bool, reason_code_hex: str) -> str:
 def test_keccak256_matches_solidity_reason_codes_and_selector() -> None:
     abi = AegisPolicyRegistryAbi.from_file(FIXTURE_ABI_PATH)
     assert abi.verify_skill_selector == "0x373d8e40"
-    assert REASON_CODE_APPROVED == "0xe321069d1ac41cdfb1421ffa231cd2dc5e3a334703a998a5f84566b6fbf3f7bd"
-    assert REASON_CODE_UNPINNED_SKILL == "0x46db515ce41727c295d46446ef0906b6ee640c7673dd75e80e2bbe316a127590"
-    assert REASON_CODE_REVOKED_SKILL == "0xa74fa38c199db76dc49dbe9483dce19c70ae0a893262dbffb5e589ebe5a60e27"
+    assert (
+        REASON_CODE_APPROVED == "0xe321069d1ac41cdfb1421ffa231cd2dc5e3a334703a998a5f84566b6fbf3f7bd"
+    )
+    assert (
+        REASON_CODE_UNPINNED_SKILL
+        == "0x46db515ce41727c295d46446ef0906b6ee640c7673dd75e80e2bbe316a127590"
+    )
+    assert (
+        REASON_CODE_REVOKED_SKILL
+        == "0xa74fa38c199db76dc49dbe9483dce19c70ae0a893262dbffb5e589ebe5a60e27"
+    )
     assert (
         REASON_CODE_SKILL_HASH_MISMATCH
         == "0x21cff45f76218c1e62d67be13aaa22bdf321919a31fd4b1c47b0350eb47ddbcd"
@@ -110,7 +118,9 @@ def test_juno_mainnet_code_id_5145_discovery_and_mcp_verification() -> None:
             return {"contracts": [JUNO_CONTRACT_ADDR]}
         if f"/cosmwasm/wasm/v1/contract/{JUNO_CONTRACT_ADDR}/smart/" in url:
             encoded = url.split("/smart/", 1)[1]
-            decoded_query = json.loads(base64.b64decode(urllib.parse.unquote(encoded)).decode("utf-8"))
+            decoded_query = json.loads(
+                base64.b64decode(urllib.parse.unquote(encoded)).decode("utf-8")
+            )
             if "list_skills" in decoded_query:
                 return {"data": {"skills": [manifest_v1, manifest_revoked]}}
             if decoded_query == {"get_skill": {"name": "juno.swap.v1"}}:
@@ -165,7 +175,9 @@ def test_juno_mainnet_code_id_5145_discovery_and_mcp_verification() -> None:
     )
     skills = discover_resp["result"]["skills"]
     assert len(skills) == 2
-    assert any(f"/cosmwasm/wasm/v1/code/{JUNO_SKILL_REGISTRY_CODE_ID}/contracts" in u for u in seen_urls)
+    assert any(
+        f"/cosmwasm/wasm/v1/code/{JUNO_SKILL_REGISTRY_CODE_ID}/contracts" in u for u in seen_urls
+    )
 
     assert skills[0]["chain_id"] == "juno-1"
     assert skills[0]["code_id"] == 5145

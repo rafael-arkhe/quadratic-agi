@@ -19,10 +19,8 @@ from .mcp_discovery import (
 )
 from .policy import (
     EnvKeyProvider,
-    EphemeralLabKeyProvider,
     KeyProvider,
     KeyProviderError,
-    StaticKeyProvider,
     VerificationPolicy,
 )
 
@@ -39,14 +37,12 @@ __all__ = [
     "AegisSkillPinVerifier",
     "DiscoveredSkill",
     "EnvKeyProvider",
-    "EphemeralLabKeyProvider",
     "JunoSkillRegistryClient",
     "KeyProvider",
     "KeyProviderError",
     "McpDiscoveryError",
     "SkillDiscoveryMcpClient",
     "SkillPinStatus",
-    "StaticKeyProvider",
     "VerificationPolicy",
     "__version__",
     "compute_skill_hash",
@@ -54,4 +50,3 @@ __all__ = [
     "keccak256",
     "keccak256_hex",
 ]
-
