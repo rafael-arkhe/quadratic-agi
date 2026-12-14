@@ -2,7 +2,7 @@ use arkhe_jules_core::{
     CognitiveOperation, ContentHash, Did, RequestIdentity, SelfCheckResult, Timestamp, WorkIntent,
     WorkIntentType, WorkerExecutionRecord,
 };
-use arkhe_jules_journal::SqliteJournal;
+use arkhe_jules_journal::{SqliteJournal, Status as JournalEntryStatus};
 use arkhe_jules_kernel::{
     approval_signing_payload, safety_clearance_evidence_hash, Binding, ContainmentGate,
     ContainmentRejection, Evidence, EvidenceKindRequirement, GateDecision, GatePhase,
@@ -282,6 +282,31 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
 
         let fresh_clearance =
             sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
+
+        // Missing pre-dispatch approval evidence must fail closed without mutating journal status.
+        let empty_store = Arc::new(InMemoryEvidenceStore::new());
+        let missing_approval_gate = build_gate(
+            policy_digest,
+            approval_hash,
+            empty_store,
+            reopened.clone(),
+            keys.clone(),
+        );
+        assert_eq!(
+            missing_approval_gate.authorize_reconciliation(
+                &intent,
+                permit.lease_token(),
+                Some(&fresh_clearance),
+            ),
+            GateDecision::Reject(ContainmentRejection::MissingEvidence {
+                hash: approval_hash,
+            })
+        );
+        assert_eq!(
+            reopened.get_entry(&op_id).unwrap().unwrap().status,
+            JournalEntryStatus::ManualReconciliationRequired
+        );
+
         let rec_permit = match reconciled_gate.authorize_reconciliation(
             &intent,
             permit.lease_token(),
@@ -290,11 +315,15 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit on reconciliation, got {other:?}"),
         };
+        assert_eq!(rec_permit.evidence_refs(), &[approval_hash]);
 
-        assert!(matches!(
+        assert_eq!(
             reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer)),
-            GateDecision::Allow { .. }
-        ));
+            GateDecision::Allow {
+                evidence_refs: vec![approval_hash, wer.record_hash],
+                policy_digest,
+            }
+        );
 
         reopened
             .mark_completed(op_id, rec_permit.lease_token(), b"{\"done\":true}".to_vec())
