@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from collections.abc import Mapping
+from typing import Any
 
 from ..core.quadratic_audit_v7 import (
     classify_h_graph,
@@ -33,7 +34,7 @@ def _default_profile() -> MetacognitiveProfile:
     )
 
 
-def _default_constraints() -> Dict[str, VerificationOutcome]:
+def _default_constraints() -> dict[str, VerificationOutcome]:
     return {"teleology_integrity": VerificationOutcome.PASS}
 
 
@@ -45,40 +46,36 @@ class QuadraticEnv:
         task_generator: TaskGenerator,
         max_steps: int = 10,
         *,
-        governance_client: Optional[CognitionBridgeClient] = None,
-        rollback_manager: Optional[RollbackManager] = None,
-        profile: Optional[MetacognitiveProfile] = None,
-        constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
+        governance_client: CognitionBridgeClient | None = None,
+        rollback_manager: RollbackManager | None = None,
+        profile: MetacognitiveProfile | None = None,
+        constraint_outcomes: Mapping[str, VerificationOutcome] | None = None,
     ):
         self.task_generator = task_generator
         self.max_steps = max(1, int(max_steps))
-        self.task: Optional[Task] = None
+        self.task: Task | None = None
         self.steps = 0
         self.done = False
-        self.tool_feedback: Dict[str, Any] = {}
-        self.history: List[Dict[str, Any]] = []
+        self.tool_feedback: dict[str, Any] = {}
+        self.history: list[dict[str, Any]] = []
         self._checkpoint_seq = 0
         self.governance_client = governance_client or CognitionBridgeClient(
             CognitionBridgeConfig.from_env(runtime_id="quadratic-agi-env")
         )
         self.rollback_manager = rollback_manager or RollbackManager()
         if not self.rollback_manager.state_store.is_bound("env"):
-            self.rollback_manager.state_store.bind_layer(
-                "env", {"steps": 0, "task_id": None}
-            )
+            self.rollback_manager.state_store.bind_layer("env", {"steps": 0, "task_id": None})
         self._profile = profile or _default_profile()
         self._constraint_outcomes = (
-            dict(constraint_outcomes)
-            if constraint_outcomes is not None
-            else _default_constraints()
+            dict(constraint_outcomes) if constraint_outcomes is not None else _default_constraints()
         )
-        self.last_lease_id: Optional[str] = None
-        self.last_accumulator_hash: Optional[str] = None
+        self.last_lease_id: str | None = None
+        self.last_accumulator_hash: str | None = None
 
     def _save_env_checkpoint(self) -> str:
         self._checkpoint_seq += 1
         cp_id = f"env_cp_{self._checkpoint_seq}"
-        layers: Dict[str, Any] = {}
+        layers: dict[str, Any] = {}
         if (
             self.rollback_manager.current_state_id
             and self.rollback_manager.current_state_id in self.rollback_manager.checkpoints
@@ -95,7 +92,7 @@ class QuadraticEnv:
         self.rollback_manager.save_checkpoint(cp_id, layers)
         return cp_id
 
-    def snapshot_state(self) -> Dict[str, Any]:
+    def snapshot_state(self) -> dict[str, Any]:
         return {
             "steps": self.steps,
             "done": self.done,
@@ -113,7 +110,7 @@ class QuadraticEnv:
         self.history = list(state.get("history", []))
         self.last_lease_id = state.get("last_lease_id")
 
-    def _build_observation(self) -> Dict[str, Any]:
+    def _build_observation(self) -> dict[str, Any]:
         assert self.task is not None
         k = int(self.task.payload.get("k", 4))
         remaining = max(0, self.max_steps - self.steps)
@@ -131,7 +128,7 @@ class QuadraticEnv:
             "done": self.done,
         }
 
-    def _run_tool(self, tool_name: str, args: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    def _run_tool(self, tool_name: str, args: Mapping[str, Any] | None = None) -> dict[str, Any]:
         assert self.task is not None
         payload = self.task.payload
         k = int(payload.get("k", 4))
@@ -207,8 +204,8 @@ class QuadraticEnv:
         self,
         kind: str = "classify_graph",
         k: int = 4,
-        task: Optional[Task] = None,
-    ) -> Dict[str, Any]:
+        task: Task | None = None,
+    ) -> dict[str, Any]:
         self.task = task if task is not None else self.task_generator.generate(kind, k)
         self.steps = 0
         self.done = False
@@ -221,9 +218,9 @@ class QuadraticEnv:
         self,
         action: Any,
         *,
-        profile: Optional[MetacognitiveProfile] = None,
-        constraint_outcomes: Optional[Mapping[str, VerificationOutcome]] = None,
-    ) -> Tuple[Dict[str, Any], float, bool, Dict[str, Any]]:
+        profile: MetacognitiveProfile | None = None,
+        constraint_outcomes: Mapping[str, VerificationOutcome] | None = None,
+    ) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
         if self.task is None:
             raise RuntimeError("Ambiente não inicializado: chame reset() antes de step().")
         if self.done:
@@ -234,8 +231,8 @@ class QuadraticEnv:
 
         # Interpreta ações estruturadas multipasso ou resposta direta
         is_inspect = False
-        tool_name: Optional[str] = None
-        tool_args: Dict[str, Any] = {}
+        tool_name: str | None = None
+        tool_args: dict[str, Any] = {}
         answer: Any = action
 
         if isinstance(action, Mapping):
@@ -263,7 +260,7 @@ class QuadraticEnv:
             self.done = reached_limit
             done_reason = "max_steps" if reached_limit else "in_progress"
             obs = self._build_observation()
-            info: Dict[str, Any] = {
+            info: dict[str, Any] = {
                 "task_id": self.task.id,
                 "done_reason": done_reason,
                 "remaining_budget": obs["remaining_budget"],
