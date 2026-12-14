@@ -12,9 +12,10 @@ Juno `uni-7` em modo estritamente fail-closed:
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
 import json
-from typing import Any, Mapping, Optional, Protocol
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
@@ -84,8 +85,8 @@ class JunoUni7Config:
     agent_registry_address: str
     chain_id: str = EXPECTED_CHAIN_ID
     agent_registry_code_id: int = EXPECTED_AGENT_REGISTRY_CODE_ID
-    task_ledger_address: Optional[str] = None
-    escrow_address: Optional[str] = None
+    task_ledger_address: str | None = None
+    escrow_address: str | None = None
     timeout_secs: float = 10.0
 
     def __post_init__(self) -> None:
@@ -116,7 +117,10 @@ class JunoUni7Config:
                 f"{self.rest_url!r}."
             )
 
-        if not isinstance(self.agent_registry_address, str) or not self.agent_registry_address.strip():
+        if (
+            not isinstance(self.agent_registry_address, str)
+            or not self.agent_registry_address.strip()
+        ):
             raise JunoQueryError("agent_registry_address deve ser um endereço não vazio.")
 
         if self.task_ledger_address is not None and not self.task_ledger_address.strip():
@@ -148,8 +152,8 @@ class TaskLedgerRecord:
 
     task_id: str
     status: str
-    assignee: Optional[str]
-    escrow_id: Optional[str]
+    assignee: str | None
+    escrow_id: str | None
     chain_id: str
     raw: Mapping[str, Any]
 
@@ -162,8 +166,8 @@ class EscrowRecord:
     status: str
     amount: int
     denom: str
-    payer: Optional[str]
-    payee: Optional[str]
+    payer: str | None
+    payee: str | None
     chain_id: str
     raw: Mapping[str, Any]
 
@@ -199,10 +203,12 @@ class JunoUni7Reader:
         self,
         config: JunoUni7Config,
         *,
-        transport: Optional[HttpJsonTransport] = None,
+        transport: HttpJsonTransport | None = None,
     ) -> None:
         self.config = config
-        self._transport: HttpJsonTransport = transport if transport is not None else UrllibJsonTransport()
+        self._transport: HttpJsonTransport = (
+            transport if transport is not None else UrllibJsonTransport()
+        )
         self._base_url = config.rest_url.rstrip("/")
 
     def verify_chain_id(self) -> str:
@@ -259,7 +265,7 @@ class JunoUni7Reader:
         contract_address: str,
         query_msg: Mapping[str, Any],
         *,
-        expected_code_id: Optional[int] = None,
+        expected_code_id: int | None = None,
     ) -> Mapping[str, Any]:
         """Executa consulta CosmWasm smart read-only após validar `uni-7` (e `code_id` opcional)."""
         if expected_code_id is not None:
@@ -322,7 +328,9 @@ class JunoUni7Reader:
 
         status = record.get("status")
         if not isinstance(status, str) or not status.strip():
-            raise JunoQueryError(f"Registro task-ledger sem status válido para task_id={task_id!r}.")
+            raise JunoQueryError(
+                f"Registro task-ledger sem status válido para task_id={task_id!r}."
+            )
 
         assignee = record.get("assignee")
         escrow_id = record.get("escrow_id")

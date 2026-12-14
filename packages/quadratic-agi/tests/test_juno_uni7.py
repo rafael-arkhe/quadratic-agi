@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
-from pathlib import Path
 import sys
-from typing import Any, Mapping
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
 import pytest
-
 from quadratic_agi.governance import CognitionBridgeClient, CognitionBridgeConfig
 from quadratic_agi.juno_uni7 import (
     EXPECTED_AGENT_REGISTRY_CODE_ID,
@@ -108,9 +108,15 @@ def test_config_rejects_juno1_mainnet_and_non_69_code_id() -> None:
 
 def test_queries_agent_registry_task_ledger_and_escrow_on_uni7() -> None:
     """Consulta bem-sucedida em `uni-7` valida `codeId 69` antes de confiar em registros."""
-    agent_query = json.dumps({"get_agent": {"agent_id": "agent-107"}}, sort_keys=True, separators=(",", ":"))
-    task_query = json.dumps({"get_task": {"task_id": "task-42"}}, sort_keys=True, separators=(",", ":"))
-    escrow_query = json.dumps({"get_escrow": {"escrow_id": "escrow-99"}}, sort_keys=True, separators=(",", ":"))
+    agent_query = json.dumps(
+        {"get_agent": {"agent_id": "agent-107"}}, sort_keys=True, separators=(",", ":")
+    )
+    task_query = json.dumps(
+        {"get_task": {"task_id": "task-42"}}, sort_keys=True, separators=(",", ":")
+    )
+    escrow_query = json.dumps(
+        {"get_escrow": {"escrow_id": "escrow-99"}}, sort_keys=True, separators=(",", ":")
+    )
 
     transport = MockJunoTransport(
         network="uni-7",
@@ -179,7 +185,9 @@ def test_queries_agent_registry_task_ledger_and_escrow_on_uni7() -> None:
 
 def test_fails_closed_when_live_node_reports_juno1_or_wrong_code_id() -> None:
     """Falha fechada se o nó remoto reportar `juno-1` ou se o contrato tiver `code_id != 69`."""
-    agent_query = json.dumps({"get_agent": {"agent_id": "agent-1"}}, sort_keys=True, separators=(",", ":"))
+    agent_query = json.dumps(
+        {"get_agent": {"agent_id": "agent-1"}}, sort_keys=True, separators=(",", ":")
+    )
     smart_payload = {
         (AGENT_REGISTRY_ADDR, agent_query): {
             "agent_id": "agent-1",
@@ -214,7 +222,9 @@ def test_fails_closed_when_live_node_reports_juno1_or_wrong_code_id() -> None:
 
 def test_fails_closed_on_malformed_or_missing_contract_config() -> None:
     """Falha fechada em campos negativos/ausentes ou endereços não configurados."""
-    agent_query = json.dumps({"get_agent": {"agent_id": "agent-bad"}}, sort_keys=True, separators=(",", ":"))
+    agent_query = json.dumps(
+        {"get_agent": {"agent_id": "agent-bad"}}, sort_keys=True, separators=(",", ":")
+    )
     transport = MockJunoTransport(
         network="uni-7",
         contract_code_ids={AGENT_REGISTRY_ADDR: 69},
