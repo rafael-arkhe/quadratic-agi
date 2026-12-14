@@ -24,9 +24,8 @@ pub struct TrustRootManifest {
     pub version: u64,
     pub issued_at: Timestamp,
     pub keys: Vec<TrustRootKeyEntry>,
-    /// Optional content-hash pin for the semantic safety-plane classifier weights.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned_model_weights_hash: Option<ContentHash>,
+    /// Mandatory non-zero content-hash pin for the semantic safety-plane classifier weights.
+    pub pinned_model_weights_hash: ContentHash,
     /// Hex-encoded 64-byte Ed25519 signature by the pinned root key over `self.digest()`.
     pub signature_hex: String,
 }
@@ -36,8 +35,7 @@ struct UnsignedTrustRootManifest<'a> {
     version: u64,
     issued_at: Timestamp,
     keys: &'a [TrustRootKeyEntry],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pinned_model_weights_hash: Option<&'a ContentHash>,
+    pinned_model_weights_hash: &'a ContentHash,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -46,6 +44,8 @@ pub enum TrustRootError {
     InvalidVersion,
     #[error("trust root manifest contains no keys")]
     EmptyKeys,
+    #[error("trust root manifest pinned_model_weights_hash must be non-zero")]
+    ZeroPinnedModelWeightsHash,
     #[error("duplicate key_id '{key_id}' in trust root manifest")]
     DuplicateKeyId { key_id: String },
     #[error("invalid hex encoding for {field}: {reason}")]
@@ -120,32 +120,43 @@ impl TrustRootManifest {
             version: self.version,
             issued_at: self.issued_at,
             keys: &self.keys,
-            pinned_model_weights_hash: self.pinned_model_weights_hash.as_ref(),
+            pinned_model_weights_hash: &self.pinned_model_weights_hash,
         };
         let bytes = cbor::canonical(&unsigned)
             .map_err(|e| TrustRootError::CanonicalEncoding(e.to_string()))?;
         Ok(ContentHash::domain(TRUST_ROOT_MANIFEST_DOMAIN, &[&bytes]))
     }
 
-    /// Creates and signs a new `TrustRootManifest` using the root signing key.
+    /// Creates and signs a new `TrustRootManifest` using the root signing key
+    /// and a mandatory non-zero pinned safety classifier model weights hash.
     pub fn sign(
         version: u64,
         issued_at: Timestamp,
         keys: Vec<TrustRootKeyEntry>,
+        pinned_model_weights_hash: ContentHash,
         root_signing_key: &SigningKey,
     ) -> Result<Self, TrustRootError> {
-        Self::sign_with_model_weights_hash(version, issued_at, keys, None, root_signing_key)
+        Self::sign_with_model_weights_hash(
+            version,
+            issued_at,
+            keys,
+            pinned_model_weights_hash,
+            root_signing_key,
+        )
     }
 
-    /// Creates and signs a new `TrustRootManifest` with an optional pinned safety classifier
-    /// model weights content hash.
+    /// Creates and signs a new `TrustRootManifest` with a mandatory non-zero pinned
+    /// safety classifier model weights content hash.
     pub fn sign_with_model_weights_hash(
         version: u64,
         issued_at: Timestamp,
         keys: Vec<TrustRootKeyEntry>,
-        pinned_model_weights_hash: Option<ContentHash>,
+        pinned_model_weights_hash: ContentHash,
         root_signing_key: &SigningKey,
     ) -> Result<Self, TrustRootError> {
+        if pinned_model_weights_hash == ContentHash::ZERO {
+            return Err(TrustRootError::ZeroPinnedModelWeightsHash);
+        }
         let mut manifest = Self {
             version,
             issued_at,
@@ -177,6 +188,9 @@ impl TrustRootManifest {
         if self.keys.is_empty() {
             return Err(TrustRootError::EmptyKeys);
         }
+        if self.pinned_model_weights_hash == ContentHash::ZERO {
+            return Err(TrustRootError::ZeroPinnedModelWeightsHash);
+        }
 
         let digest = self.digest()?;
         let sig_bytes = decode_fixed_hex::<64>(&self.signature_hex, "signature_hex")?;
@@ -185,14 +199,9 @@ impl TrustRootManifest {
             .verify_strict(digest.as_bytes(), &signature)
             .map_err(|_| TrustRootError::InvalidManifestSignature)?;
 
-        let pinned_weights = match self.pinned_model_weights_hash {
-            Some(hash) if hash != ContentHash::ZERO => hash,
-            _ => return Err(TrustRootError::MissingPinnedModelWeightsHash),
-        };
-
         let mut seen = HashSet::with_capacity(self.keys.len());
-        let mut registry = TrustedKeyRegistry::new();
-        registry.set_pinned_model_weights_hash(Some(pinned_weights));
+        let mut registry = TrustedKeyRegistry::try_new(self.pinned_model_weights_hash)
+            .map_err(|_| TrustRootError::ZeroPinnedModelWeightsHash)?;
         for entry in &self.keys {
             if !seen.insert(entry.key_id.as_str()) {
                 return Err(TrustRootError::DuplicateKeyId {

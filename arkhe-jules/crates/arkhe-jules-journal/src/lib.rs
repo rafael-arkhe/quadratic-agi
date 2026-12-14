@@ -1,6 +1,6 @@
 pub mod sqlite;
 
-pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal};
+pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal, SqliteJournalReader};
 
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
@@ -84,6 +84,14 @@ pub enum JournalError {
         "policy digest mismatch for operation {operation_id}: expected {expected}, found {found}"
     )]
     PolicyDigestMismatch {
+        operation_id: ContentHash,
+        expected: ContentHash,
+        found: ContentHash,
+    },
+    #[error(
+        "pre-dispatch evidence digest mismatch for operation {operation_id}: expected {expected}, found {found}"
+    )]
+    PreDispatchEvidenceDigestMismatch {
         operation_id: ContentHash,
         expected: ContentHash,
         found: ContentHash,
@@ -197,6 +205,8 @@ pub struct JournalEntry {
     #[serde(default)]
     pub safety_clearance_hash: Option<ContentHash>,
     #[serde(default)]
+    pub pre_dispatch_evidence_digest: Option<ContentHash>,
+    #[serde(default)]
     pub session_name: Option<String>,
     #[serde(default)]
     pub session_url: Option<String>,
@@ -242,6 +252,8 @@ struct Entry {
     #[serde(default)]
     safety_clearance_hash: Option<ContentHash>,
     #[serde(default)]
+    pre_dispatch_evidence_digest: Option<ContentHash>,
+    #[serde(default)]
     session_name: Option<String>,
     #[serde(default)]
     session_url: Option<String>,
@@ -269,6 +281,7 @@ fn admit_in_map(
                     lease_expires_at: None,
                     policy_digest: None,
                     safety_clearance_hash: None,
+                    pre_dispatch_evidence_digest: None,
                     session_name: None,
                     session_url: None,
                     failure_reason: None,
@@ -367,6 +380,7 @@ fn set_request_payload_in_map(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acquire_lease_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
@@ -374,6 +388,7 @@ fn acquire_lease_in_map(
     lease: &LeaseToken,
     policy_digest: ContentHash,
     safety_clearance_hash: ContentHash,
+    pre_dispatch_evidence_digest: ContentHash,
     lease_expires_at: i64,
 ) -> Result<(), JournalError> {
     let entry = map
@@ -394,9 +409,11 @@ fn acquire_lease_in_map(
     entry.lease_expires_at = Some(lease_expires_at);
     entry.policy_digest = Some(policy_digest);
     entry.safety_clearance_hash = Some(safety_clearance_hash);
+    entry.pre_dispatch_evidence_digest = Some(pre_dispatch_evidence_digest);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resume_for_reconciliation_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
@@ -404,6 +421,7 @@ fn resume_for_reconciliation_in_map(
     lease: &LeaseToken,
     policy_digest: ContentHash,
     safety_clearance_hash: ContentHash,
+    pre_dispatch_evidence_digest: ContentHash,
 ) -> Result<(), JournalError> {
     let entry = map
         .get_mut(&operation_id)
@@ -423,6 +441,23 @@ fn resume_for_reconciliation_in_map(
                 operation_id,
                 expected: persisted_policy,
                 found: policy_digest,
+            });
+        }
+    }
+    match entry.pre_dispatch_evidence_digest {
+        Some(persisted) if persisted == pre_dispatch_evidence_digest => {}
+        Some(persisted) => {
+            return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                operation_id,
+                expected: persisted,
+                found: pre_dispatch_evidence_digest,
+            });
+        }
+        None => {
+            return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                operation_id,
+                expected: ContentHash::ZERO,
+                found: pre_dispatch_evidence_digest,
             });
         }
     }
@@ -568,6 +603,7 @@ fn get_entry_in_map(
         lease_expires_at: e.lease_expires_at,
         policy_digest: e.policy_digest,
         safety_clearance_hash: e.safety_clearance_hash,
+        pre_dispatch_evidence_digest: e.pre_dispatch_evidence_digest,
         session_name: e.session_name.clone(),
         session_url: e.session_url.clone(),
         failure_reason: e.failure_reason.clone(),
@@ -751,6 +787,7 @@ impl InMemoryJournal {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
@@ -758,6 +795,7 @@ impl InMemoryJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
@@ -768,6 +806,7 @@ impl InMemoryJournal {
             lease,
             policy_digest,
             safety_clearance_hash,
+            pre_dispatch_evidence_digest,
             lease_expires_at,
         )
     }
@@ -779,6 +818,7 @@ impl InMemoryJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
     ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         resume_for_reconciliation_in_map(
@@ -788,6 +828,7 @@ impl InMemoryJournal {
             lease,
             policy_digest,
             safety_clearance_hash,
+            pre_dispatch_evidence_digest,
         )
     }
 
@@ -1196,6 +1237,7 @@ impl FileJournal {
                     lease_expires_at: e.lease_expires_at,
                     policy_digest: e.policy_digest,
                     safety_clearance_hash: e.safety_clearance_hash,
+                    pre_dispatch_evidence_digest: e.pre_dispatch_evidence_digest,
                     session_name: e.session_name.clone(),
                     session_url: e.session_url.clone(),
                     failure_reason: e.failure_reason.clone(),
@@ -1207,6 +1249,7 @@ impl FileJournal {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
@@ -1214,6 +1257,7 @@ impl FileJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
@@ -1224,6 +1268,7 @@ impl FileJournal {
                 lease,
                 policy_digest,
                 safety_clearance_hash,
+                pre_dispatch_evidence_digest,
                 lease_expires_at,
             )?;
             Ok(((), true))
@@ -1237,6 +1282,7 @@ impl FileJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
     ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
             resume_for_reconciliation_in_map(
@@ -1246,6 +1292,7 @@ impl FileJournal {
                 lease,
                 policy_digest,
                 safety_clearance_hash,
+                pre_dispatch_evidence_digest,
             )?;
             Ok(((), true))
         })
@@ -1292,6 +1339,10 @@ mod tests {
         ContentHash::hash(b"clearance-v1")
     }
 
+    fn test_evidence_digest() -> ContentHash {
+        ContentHash::hash(b"pre-dispatch-evidence-v1")
+    }
+
     fn future_expiry() -> i64 {
         Utc::now().timestamp() + 300
     }
@@ -1330,6 +1381,7 @@ mod tests {
                 &lease_done,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1362,6 +1414,7 @@ mod tests {
                 &lease_failed,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1388,6 +1441,7 @@ mod tests {
                 &lease_manual,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1469,6 +1523,7 @@ mod tests {
                 &lease_done,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1514,6 +1569,7 @@ mod tests {
                 &lease_fail,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1538,6 +1594,7 @@ mod tests {
                 &lease_manual,
                 test_policy(),
                 test_clearance(),
+                test_evidence_digest(),
                 future_expiry(),
             )
             .unwrap();
@@ -1634,6 +1691,7 @@ mod tests {
                     &l1,
                     test_policy(),
                     test_clearance(),
+                    test_evidence_digest(),
                     future_expiry(),
                 )
                 .unwrap();
@@ -1656,6 +1714,7 @@ mod tests {
                     &l2,
                     test_policy(),
                     test_clearance(),
+                    test_evidence_digest(),
                     future_expiry(),
                 )
                 .unwrap();
@@ -1673,6 +1732,7 @@ mod tests {
                     &l3,
                     test_policy(),
                     test_clearance(),
+                    test_evidence_digest(),
                     future_expiry(),
                 )
                 .unwrap();
@@ -1828,6 +1888,7 @@ mod tests {
             &lease_review,
             test_policy(),
             test_clearance(),
+            test_evidence_digest(),
             future_expiry(),
         )
         .unwrap();
@@ -1871,6 +1932,7 @@ mod tests {
             &lease_reconcile,
             test_policy(),
             test_clearance(),
+            test_evidence_digest(),
             future_expiry(),
         )
         .unwrap();
