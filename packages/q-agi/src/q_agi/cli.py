@@ -620,8 +620,7 @@ def main(argv=None):
         v, model_payload = run_verification(args.model, runner=runner)
         report = v.report()
         has_falsified = any(
-            isinstance(entry, dict)
-            and entry.get("status") == VerificationStatus.FALSIFIED.value
+            isinstance(entry, dict) and entry.get("status") == VerificationStatus.FALSIFIED.value
             for entry in report.values()
         )
         exit_code = 1 if has_falsified else 0
@@ -659,9 +658,7 @@ def main(argv=None):
             else:
                 try:
                     if args.signing_keys_file:
-                        ed_pk, ed_sk, pq_pk, pq_sk = _load_signing_keys(
-                            args.signing_keys_file
-                        )
+                        ed_pk, ed_sk, pq_pk, pq_sk = _load_signing_keys(args.signing_keys_file)
                     elif args.allow_ephemeral_keys:
                         print(
                             "AVISO: gerando chaves efêmeras descartáveis para assinatura da atestação (--allow-ephemeral-keys).",
@@ -701,9 +698,7 @@ def main(argv=None):
             if args.attestation_out == "-":
                 print(payload)
                 return exit_code
-            Path(args.attestation_out).write_text(
-                payload + "\n", encoding="utf-8"
-            )
+            Path(args.attestation_out).write_text(payload + "\n", encoding="utf-8")
 
         print(json.dumps(report, indent=2))
         return exit_code

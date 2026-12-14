@@ -1,0 +1,71 @@
+"""Cliente Python puro AGIEVM Stage 0 (S1/S3) sem dependências Rust ou arkhe."""
+
+from agievm_client.abis import (
+    canonical_abi_hashes,
+    load_abi,
+    load_abi_manifest,
+    verify_pinned_abis,
+)
+from agievm_client.client import (
+    ActionGateClient,
+    ChatAnswer,
+    ChatModelClient,
+    GateExecutionResult,
+    LocalGateSimulator,
+    SignedActionRequest,
+    Stage0Receipt,
+)
+from agievm_client.constants import (
+    ANVIL_DEFAULT_CHAIN_ID,
+    ARBITRUM_SEPOLIA_CHAIN_ID,
+    DEFAULT_GATE_VERSION,
+    DEFAULT_MODEL_ID,
+    DEFAULT_POLICY_ID,
+    SECP256K1_HALF_N,
+    SECP256K1_N,
+    ReasonCodes,
+)
+from agievm_client.crypto import (
+    compute_message_hash,
+    compute_receipt_hash,
+    compute_signer_key,
+    is_low_s_signature,
+    make_malleable_high_s_signature,
+    normalize_low_s,
+    pack_signature,
+    sign_message_hash,
+    unpack_signature,
+    verify_ecdsa_signature,
+)
+
+__all__ = [
+    "ANVIL_DEFAULT_CHAIN_ID",
+    "ARBITRUM_SEPOLIA_CHAIN_ID",
+    "DEFAULT_GATE_VERSION",
+    "DEFAULT_MODEL_ID",
+    "DEFAULT_POLICY_ID",
+    "SECP256K1_HALF_N",
+    "SECP256K1_N",
+    "ActionGateClient",
+    "ChatAnswer",
+    "ChatModelClient",
+    "GateExecutionResult",
+    "LocalGateSimulator",
+    "ReasonCodes",
+    "SignedActionRequest",
+    "Stage0Receipt",
+    "canonical_abi_hashes",
+    "compute_message_hash",
+    "compute_receipt_hash",
+    "compute_signer_key",
+    "is_low_s_signature",
+    "load_abi",
+    "load_abi_manifest",
+    "make_malleable_high_s_signature",
+    "normalize_low_s",
+    "pack_signature",
+    "sign_message_hash",
+    "unpack_signature",
+    "verify_ecdsa_signature",
+    "verify_pinned_abis",
+]
