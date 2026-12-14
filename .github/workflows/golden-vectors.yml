@@ -12,6 +12,7 @@ on:
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
+      - "scripts/verify_golden_vectors.sh"
       - "arkhe/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -27,6 +28,7 @@ on:
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
+      - "scripts/verify_golden_vectors.sh"
       - "arkhe/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -88,10 +90,8 @@ jobs:
           workspaces: arkhe
 
       - name: Run unified vector test harness
-        run: |
-          cargo test --locked -p arkhe-crypto --test federated_vectors
-          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
-          cargo test --locked -p integration-tests --test golden_vectors
+        working-directory: .
+        run: bash scripts/verify_golden_vectors.sh
 
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance

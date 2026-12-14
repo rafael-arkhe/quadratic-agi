@@ -128,9 +128,8 @@ jobs:
 
       - name: Run unified vector verification suite
         if: ${{ matrix.run_golden_vectors }}
-        run: |
-          cargo test --locked -p arkhe-crypto --test federated_vectors
-          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
+        working-directory: .
+        run: bash scripts/verify_golden_vectors.sh
 
       - name: Run tests
         run: cargo test --locked --workspace
