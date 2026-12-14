@@ -3,6 +3,8 @@ name: Humanoid Secondary Containment Conformance
 on:
   pull_request:
     paths:
+      - "arkhe-jules/crates/arkhe-jules-core/**"
+      - "arkhe-jules/crates/arkhe-jules-journal/**"
       - "arkhe-jules/crates/arkhe-jules-kernel/**"
       - "scripts/generate_secondary_containment_audit.py"
       - "tests/test_secondary_containment_audit.py"
@@ -13,6 +15,8 @@ on:
       - main
       - create-quadratic-agi-repo-10910192364603196741
     paths:
+      - "arkhe-jules/crates/arkhe-jules-core/**"
+      - "arkhe-jules/crates/arkhe-jules-journal/**"
       - "arkhe-jules/crates/arkhe-jules-kernel/**"
       - "scripts/generate_secondary_containment_audit.py"
       - "tests/test_secondary_containment_audit.py"
