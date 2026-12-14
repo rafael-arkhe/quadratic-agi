@@ -223,7 +223,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
                 kms_key_version: Some(KMS_KEY_VERSION.into()),
             },
         ],
-        Some(default_model_weights_hash()),
+        default_model_weights_hash(),
         &root_key,
     )
     .unwrap();
