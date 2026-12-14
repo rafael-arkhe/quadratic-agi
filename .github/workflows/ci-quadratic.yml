@@ -24,7 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/arkhe-attestation
-      - run: cargo test --manifest-path arkhe/Cargo.toml -p arkhe-rfc0002-attestation
+      - run: cargo test --locked -p arkhe-rfc0002-attestation
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
