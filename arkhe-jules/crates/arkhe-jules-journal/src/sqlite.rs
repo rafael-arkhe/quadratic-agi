@@ -85,6 +85,14 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     END;
     "#,
     ),
+    (
+        3,
+        "0003_pre_dispatch_evidence_digest",
+        r#"
+    ALTER TABLE operations ADD COLUMN pre_dispatch_evidence_digest TEXT;
+    ALTER TABLE journal_events ADD COLUMN pre_dispatch_evidence_digest TEXT;
+    "#,
+    ),
 ];
 
 /// Immutable append-only audit record stored in `journal_events` for every state transition.
@@ -97,6 +105,7 @@ pub struct JournalEvent {
     pub lease_id: Option<String>,
     pub policy_digest: Option<ContentHash>,
     pub safety_clearance_hash: Option<ContentHash>,
+    pub pre_dispatch_evidence_digest: Option<ContentHash>,
     pub reason: Option<String>,
     pub created_at: i64,
 }
@@ -161,15 +170,17 @@ fn record_event(
     lease_id: Option<&str>,
     policy_digest: Option<&ContentHash>,
     safety_clearance_hash: Option<&ContentHash>,
+    pre_dispatch_evidence_digest: Option<&ContentHash>,
     reason: Option<&str>,
     created_at: i64,
 ) -> Result<(), JournalError> {
     let policy_hex = policy_digest.map(ContentHash::to_hex);
     let clearance_hex = safety_clearance_hash.map(ContentHash::to_hex);
+    let evidence_hex = pre_dispatch_evidence_digest.map(ContentHash::to_hex);
     tx.execute(
         "INSERT INTO journal_events \
-         (operation_id, from_status, to_status, lease_id, policy_digest, safety_clearance_hash, reason, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         (operation_id, from_status, to_status, lease_id, policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest, reason, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             op_hex,
             from_status.map(status_to_str),
@@ -177,6 +188,7 @@ fn record_event(
             lease_id,
             policy_hex,
             clearance_hex,
+            evidence_hex,
             reason,
             created_at,
         ],
@@ -194,6 +206,7 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
     let mut stmt = conn.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
+                pre_dispatch_evidence_digest, \
                 session_name, session_url, failure_reason, request_payload, response_payload, \
                 updated_at \
          FROM operations WHERE operation_id = ?1",
@@ -212,9 +225,10 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, Option<String>>(10)?,
-                row.get::<_, Option<Vec<u8>>>(11)?,
+                row.get::<_, Option<String>>(11)?,
                 row.get::<_, Option<Vec<u8>>>(12)?,
-                row.get::<_, i64>(13)?,
+                row.get::<_, Option<Vec<u8>>>(13)?,
+                row.get::<_, i64>(14)?,
             ))
         })
         .optional()?;
@@ -228,6 +242,7 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
         lease_expires_at,
         policy_hex,
         clearance_hex,
+        evidence_hex,
         session_name,
         session_url,
         failure_reason,
@@ -249,6 +264,10 @@ fn load_row(conn: &Connection, op_hex: &str) -> Result<Option<StoredRow>, Journa
             lease_expires_at,
             policy_digest: decode_opt_hash(policy_hex, "policy_digest")?,
             safety_clearance_hash: decode_opt_hash(clearance_hex, "safety_clearance_hash")?,
+            pre_dispatch_evidence_digest: decode_opt_hash(
+                evidence_hex,
+                "pre_dispatch_evidence_digest",
+            )?,
             session_name,
             session_url,
             failure_reason,
@@ -263,6 +282,7 @@ fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, J
     let mut stmt = conn.prepare(
         "SELECT operation_id, parameters_digest, status, conflicted, lease_id, \
                 lease_expires_at, policy_digest, safety_clearance_hash, \
+                pre_dispatch_evidence_digest, \
                 session_name, session_url, failure_reason, request_payload \
          FROM operations \
          WHERE conflicted = 0 AND status IN ('InFlight', 'ManualReconciliationRequired') \
@@ -277,6 +297,7 @@ fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, J
         let conflicted_int: i64 = row.get(3)?;
         let policy_hex: Option<String> = row.get(6)?;
         let clearance_hex: Option<String> = row.get(7)?;
+        let evidence_hex: Option<String> = row.get(8)?;
         entries.push(JournalEntry {
             operation_id: decode_hash(&op_hex, "operation_id")?,
             parameters_digest: decode_hash(&params_hex, "parameters_digest")?,
@@ -286,10 +307,14 @@ fn list_reconcilable_from_conn(conn: &Connection) -> Result<Vec<JournalEntry>, J
             lease_expires_at: row.get(5)?,
             policy_digest: decode_opt_hash(policy_hex, "policy_digest")?,
             safety_clearance_hash: decode_opt_hash(clearance_hex, "safety_clearance_hash")?,
-            session_name: row.get(8)?,
-            session_url: row.get(9)?,
-            failure_reason: row.get(10)?,
-            request_payload: row.get(11)?,
+            pre_dispatch_evidence_digest: decode_opt_hash(
+                evidence_hex,
+                "pre_dispatch_evidence_digest",
+            )?,
+            session_name: row.get(9)?,
+            session_url: row.get(10)?,
+            failure_reason: row.get(11)?,
+            request_payload: row.get(12)?,
         });
     }
     Ok(entries)
@@ -504,6 +529,7 @@ impl SqliteJournal {
                     None,
                     None,
                     None,
+                    None,
                     Some("admitted"),
                     now,
                 )?;
@@ -523,6 +549,7 @@ impl SqliteJournal {
                     row.entry.lease_id.as_deref(),
                     row.entry.policy_digest.as_ref(),
                     row.entry.safety_clearance_hash.as_ref(),
+                    row.entry.pre_dispatch_evidence_digest.as_ref(),
                     Some("parameters_digest_conflict"),
                     now,
                 )?;
@@ -620,6 +647,7 @@ impl SqliteJournal {
             None,
             None,
             None,
+            None,
             Some(reason),
             now,
         )?;
@@ -628,7 +656,9 @@ impl SqliteJournal {
     }
 
     /// Atomically transitions `Admitted -> Leased` with a typed `LeaseToken`, `policy_digest`,
-    /// `safety_clearance_hash`, and `lease_expires_at` TTL inside `BEGIN IMMEDIATE`.
+    /// `safety_clearance_hash`, `pre_dispatch_evidence_digest`, and `lease_expires_at` TTL
+    /// inside `BEGIN IMMEDIATE`.
+    #[allow(clippy::too_many_arguments)]
     pub fn acquire_lease(
         &self,
         operation_id: ContentHash,
@@ -636,6 +666,7 @@ impl SqliteJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
@@ -658,12 +689,14 @@ impl SqliteJournal {
 
         let policy_hex = policy_digest.to_hex();
         let clearance_hex = safety_clearance_hash.to_hex();
+        let evidence_hex = pre_dispatch_evidence_digest.to_hex();
 
         tx.execute(
             "UPDATE operations \
              SET status = ?2, lease_id = ?3, lease_expires_at = ?4, \
-                 policy_digest = ?5, safety_clearance_hash = ?6, updated_at = ?7 \
-             WHERE operation_id = ?1 AND status = ?8 AND conflicted = 0",
+                 policy_digest = ?5, safety_clearance_hash = ?6, \
+                 pre_dispatch_evidence_digest = ?7, updated_at = ?8 \
+             WHERE operation_id = ?1 AND status = ?9 AND conflicted = 0",
             params![
                 op_hex,
                 status_to_str(Status::Leased),
@@ -671,6 +704,7 @@ impl SqliteJournal {
                 lease_expires_at,
                 policy_hex,
                 clearance_hex,
+                evidence_hex,
                 now,
                 status_to_str(Status::Admitted)
             ],
@@ -683,6 +717,64 @@ impl SqliteJournal {
             Some(lease.as_str()),
             Some(&policy_digest),
             Some(&safety_clearance_hash),
+            Some(&pre_dispatch_evidence_digest),
+            Some("lease_acquired"),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically transitions `Admitted -> Leased` with a unique lease token and explicit TTL
+    /// inside `BEGIN IMMEDIATE`.
+    pub fn acquire_lease_with_ttl(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        lease_id: &str,
+        ttl_secs: i64,
+    ) -> Result<(), JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+        let now = now_unix_secs();
+        let lease_expires_at = now.saturating_add(ttl_secs.max(1));
+
+        let row =
+            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
+        if row.entry.conflicted || row.entry.parameters_digest != parameters_digest {
+            return Err(JournalError::Conflict { operation_id });
+        }
+        if row.entry.status != Status::Admitted {
+            return Err(JournalError::InvalidTransition {
+                operation_id,
+                from: row.entry.status,
+                to: Status::Leased,
+            });
+        }
+
+        tx.execute(
+            "UPDATE operations \
+             SET status = ?2, lease_id = ?3, lease_expires_at = ?4, updated_at = ?5 \
+             WHERE operation_id = ?1 AND status = ?6 AND conflicted = 0",
+            params![
+                op_hex,
+                status_to_str(Status::Leased),
+                lease_id,
+                lease_expires_at,
+                now,
+                status_to_str(Status::Admitted)
+            ],
+        )?;
+        record_event(
+            &tx,
+            &op_hex,
+            Some(Status::Admitted),
+            Status::Leased,
+            Some(lease_id),
+            None,
+            None,
+            None,
             Some("lease_acquired"),
             now,
         )?;
@@ -794,6 +886,7 @@ impl SqliteJournal {
             Some(proof.lease_token().as_str()),
             row.entry.policy_digest.as_ref(),
             row.entry.safety_clearance_hash.as_ref(),
+            row.entry.pre_dispatch_evidence_digest.as_ref(),
             Some("session_recorded"),
             now,
         )?;
@@ -850,11 +943,12 @@ impl SqliteJournal {
             lease_id: Option<String>,
             policy_hex: Option<String>,
             clearance_hex: Option<String>,
+            evidence_hex: Option<String>,
         }
 
         let stale_rows: Vec<StaleLeaseRow> = {
             let mut stmt = tx.prepare(
-                "SELECT operation_id, lease_id, policy_digest, safety_clearance_hash \
+                "SELECT operation_id, lease_id, policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest \
                  FROM operations \
                  WHERE conflicted = 0 AND status = 'Leased' \
                    AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1 \
@@ -866,6 +960,7 @@ impl SqliteJournal {
                     lease_id: row.get::<_, Option<String>>(1)?,
                     policy_hex: row.get::<_, Option<String>>(2)?,
                     clearance_hex: row.get::<_, Option<String>>(3)?,
+                    evidence_hex: row.get::<_, Option<String>>(4)?,
                 })
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
@@ -877,11 +972,13 @@ impl SqliteJournal {
             lease_id,
             policy_hex,
             clearance_hex,
+            evidence_hex,
         } in stale_rows
         {
             let op_id = decode_hash(&op_hex, "operation_id")?;
             let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
             let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
+            let evidence_digest = decode_opt_hash(evidence_hex, "pre_dispatch_evidence_digest")?;
             tx.execute(
                 "UPDATE operations SET status = ?2, lease_expires_at = NULL, failure_reason = ?3, updated_at = ?4 \
                  WHERE operation_id = ?1 AND status = 'Leased' AND conflicted = 0",
@@ -895,6 +992,7 @@ impl SqliteJournal {
                 lease_id.as_deref(),
                 policy_digest.as_ref(),
                 clearance_hash.as_ref(),
+                evidence_digest.as_ref(),
                 Some(reason),
                 now_unix_secs,
             )?;
@@ -964,6 +1062,7 @@ impl SqliteJournal {
                 None,
                 row.entry.policy_digest.as_ref(),
                 row.entry.safety_clearance_hash.as_ref(),
+                row.entry.pre_dispatch_evidence_digest.as_ref(),
                 Some(reason),
                 now_unix,
             )?;
@@ -988,6 +1087,7 @@ impl SqliteJournal {
                 row.entry.lease_id.as_deref(),
                 row.entry.policy_digest.as_ref(),
                 row.entry.safety_clearance_hash.as_ref(),
+                row.entry.pre_dispatch_evidence_digest.as_ref(),
                 Some(reason),
                 now_unix,
             )?;
@@ -1004,7 +1104,8 @@ impl SqliteJournal {
         let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, operation_id, from_status, to_status, lease_id, \
-                    policy_digest, safety_clearance_hash, reason, created_at \
+                    policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest, \
+                    reason, created_at \
              FROM journal_events \
              WHERE operation_id = ?1 \
              ORDER BY id ASC",
@@ -1017,6 +1118,7 @@ impl SqliteJournal {
             let to_str: String = row.get(3)?;
             let policy_hex: Option<String> = row.get(5)?;
             let clearance_hex: Option<String> = row.get(6)?;
+            let evidence_hex: Option<String> = row.get(7)?;
             events.push(JournalEvent {
                 id: row.get(0)?,
                 operation_id: decode_hash(&op_hex, "operation_id")?,
@@ -1025,8 +1127,12 @@ impl SqliteJournal {
                 lease_id: row.get(4)?,
                 policy_digest: decode_opt_hash(policy_hex, "policy_digest")?,
                 safety_clearance_hash: decode_opt_hash(clearance_hex, "safety_clearance_hash")?,
-                reason: row.get(7)?,
-                created_at: row.get(8)?,
+                pre_dispatch_evidence_digest: decode_opt_hash(
+                    evidence_hex,
+                    "pre_dispatch_evidence_digest",
+                )?,
+                reason: row.get(8)?,
+                created_at: row.get(9)?,
             });
         }
         Ok(events)
@@ -1093,6 +1199,7 @@ impl SqliteJournal {
             Some(lease.as_str()),
             row.entry.policy_digest.as_ref(),
             row.entry.safety_clearance_hash.as_ref(),
+            row.entry.pre_dispatch_evidence_digest.as_ref(),
             failure_reason,
             now,
         )?;
@@ -1171,8 +1278,10 @@ impl SqliteJournal {
     }
 
     /// Resumes an `InFlight` or `ManualReconciliationRequired` entry with a persisted `session_name`,
-    /// matching `lease`, and matching `policy_digest` into `InFlight` for reconciliation verification.
-    /// Fails closed if `session_name` is missing.
+    /// matching `lease`, matching `policy_digest`, and matching `pre_dispatch_evidence_digest` into
+    /// `InFlight` for reconciliation verification.
+    /// Fails closed if `session_name` is missing or if `pre_dispatch_evidence_digest` is `NULL` or
+    /// differs from the persisted value.
     pub fn resume_for_reconciliation(
         &self,
         operation_id: ContentHash,
@@ -1180,6 +1289,7 @@ impl SqliteJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
     ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1214,6 +1324,23 @@ impl SqliteJournal {
                 });
             }
         }
+        match row.entry.pre_dispatch_evidence_digest {
+            Some(persisted) if persisted == pre_dispatch_evidence_digest => {}
+            Some(persisted) => {
+                return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                    operation_id,
+                    expected: persisted,
+                    found: pre_dispatch_evidence_digest,
+                });
+            }
+            None => {
+                return Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                    operation_id,
+                    expected: ContentHash::ZERO,
+                    found: pre_dispatch_evidence_digest,
+                });
+            }
+        }
         let policy_hex = policy_digest.to_hex();
         let clearance_hex = safety_clearance_hash.to_hex();
         match row.entry.status {
@@ -1239,6 +1366,7 @@ impl SqliteJournal {
                     Some(lease.as_str()),
                     Some(&policy_digest),
                     Some(&safety_clearance_hash),
+                    Some(&pre_dispatch_evidence_digest),
                     Some("reconciliation_resumed"),
                     now,
                 )?;
@@ -1352,6 +1480,7 @@ impl SqliteJournal {
             Some(proof.lease_token().as_str()),
             Some(&proof.policy_digest()),
             Some(&proof.safety_clearance_hash()),
+            row.entry.pre_dispatch_evidence_digest.as_ref(),
             failure_reason.or(Some("reconciled")),
             now,
         )?;
@@ -1464,6 +1593,7 @@ impl SqliteJournal {
             row.entry.lease_id.as_deref(),
             row.entry.policy_digest.as_ref(),
             row.entry.safety_clearance_hash.as_ref(),
+            row.entry.pre_dispatch_evidence_digest.as_ref(),
             Some("promoted_after_review"),
             now,
         )?;
@@ -1518,13 +1648,18 @@ impl SqliteJournal {
                     .safety_clearance_hash
                     .as_ref()
                     .map(ContentHash::to_hex);
+                let evidence_hex = entry
+                    .pre_dispatch_evidence_digest
+                    .as_ref()
+                    .map(ContentHash::to_hex);
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO operations \
                      (operation_id, parameters_digest, status, conflicted, lease_id, \
                       lease_expires_at, policy_digest, safety_clearance_hash, \
+                      pre_dispatch_evidence_digest, \
                       session_name, session_url, failure_reason, request_payload, \
                       response_payload, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
                     params![
                         op_hex,
                         params_hex,
@@ -1534,6 +1669,7 @@ impl SqliteJournal {
                         lease_expires_at,
                         policy_hex,
                         clearance_hex,
+                        evidence_hex,
                         entry.session_name,
                         entry.session_url,
                         entry.failure_reason,
@@ -1551,6 +1687,7 @@ impl SqliteJournal {
                         entry.lease_id.as_deref(),
                         entry.policy_digest.as_ref(),
                         entry.safety_clearance_hash.as_ref(),
+                        entry.pre_dispatch_evidence_digest.as_ref(),
                         Some("imported_legacy_json"),
                         now,
                     )?;
@@ -1629,13 +1766,22 @@ mod tests {
             let legacy = FileJournal::open(&legacy_path).unwrap();
             let policy = ContentHash::hash(b"legacy-policy");
             let clearance = ContentHash::hash(b"legacy-clearance");
+            let evidence = ContentHash::hash(b"legacy-pre-dispatch-evidence");
             let expiry = now_unix_secs() + 300;
 
             let l1 = LeaseToken::from_persisted("lease-legacy-completed").unwrap();
             let p1 = SessionPromotionProof::for_test(op_completed, l1.clone(), policy, clearance);
             legacy.admit_operation(op_completed, params).unwrap();
             legacy
-                .acquire_lease(op_completed, params, &l1, policy, clearance, expiry)
+                .acquire_lease(
+                    op_completed,
+                    params,
+                    &l1,
+                    policy,
+                    clearance,
+                    evidence,
+                    expiry,
+                )
                 .unwrap();
             legacy
                 .record_session(
@@ -1653,7 +1799,15 @@ mod tests {
             let p2 = SessionPromotionProof::for_test(op_inflight, l2.clone(), policy, clearance);
             legacy.admit_operation(op_inflight, params).unwrap();
             legacy
-                .acquire_lease(op_inflight, params, &l2, policy, clearance, expiry)
+                .acquire_lease(
+                    op_inflight,
+                    params,
+                    &l2,
+                    policy,
+                    clearance,
+                    evidence,
+                    expiry,
+                )
                 .unwrap();
             legacy
                 .record_session(op_inflight, &p2, "sessions/legacy-2", None)
@@ -1663,7 +1817,7 @@ mod tests {
         let sqlite = SqliteJournal::open(&sqlite_path).unwrap();
         assert_eq!(sqlite.journal_mode().unwrap(), "wal");
         assert_eq!(sqlite.synchronous_mode().unwrap(), 2);
-        assert_eq!(sqlite.schema_version().unwrap(), 2);
+        assert_eq!(sqlite.schema_version().unwrap(), 3);
 
         let report = sqlite.import_legacy_json_file(&legacy_path).unwrap();
         assert_eq!(report.imported, 2);
@@ -1722,6 +1876,7 @@ mod tests {
         let params = ContentHash::hash(b"params");
         let policy = ContentHash::hash(b"policy");
         let clearance = ContentHash::hash(b"clearance");
+        let evidence = ContentHash::hash(b"evidence");
         let lease_manual = LeaseToken::generate();
         let lease_done = LeaseToken::generate();
 
@@ -1733,6 +1888,7 @@ mod tests {
                 &lease_manual,
                 policy,
                 clearance,
+                evidence,
                 now_unix_secs() + 300,
             )
             .unwrap();
@@ -1747,6 +1903,7 @@ mod tests {
                 &lease_done,
                 policy,
                 clearance,
+                evidence,
                 now_unix_secs() + 300,
             )
             .unwrap();
@@ -1760,7 +1917,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(reader.pending_reconciliation_count().unwrap(), 1);
-        assert_eq!(reader.list_reconcilable().unwrap().len(), 1);
+        let reconcilable = reader.list_reconcilable().unwrap();
+        assert_eq!(reconcilable.len(), 1);
+        assert_eq!(reconcilable[0].pre_dispatch_evidence_digest, Some(evidence));
         assert_eq!(
             reader.get_status(&op_manual).unwrap(),
             Some(Status::ManualReconciliationRequired)
@@ -1822,7 +1981,7 @@ mod tests {
         }
 
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 2);
+        assert_eq!(journal.schema_version().unwrap(), 3);
 
         // Pre-session InFlight row was migrated to Leased with lease_expires_at = 1000.
         let pre_entry = journal.get_entry(&op_presession).unwrap().unwrap();
@@ -1870,6 +2029,7 @@ mod tests {
         let params = ContentHash::hash(b"params-audit");
         let policy = ContentHash::hash(b"policy-audit");
         let clearance = ContentHash::hash(b"clearance-audit");
+        let evidence = ContentHash::hash(b"evidence-audit");
         let lease = LeaseToken::generate();
         let wrong_lease = LeaseToken::generate();
 
@@ -1897,14 +2057,23 @@ mod tests {
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op
         ));
 
-        // Acquire lease transitions Admitted -> Leased and persists policy_digest & clearance_hash.
+        // Acquire lease transitions Admitted -> Leased and persists policy_digest, clearance_hash, & pre_dispatch_evidence_digest.
         journal
-            .acquire_lease(op, params, &lease, policy, clearance, now_unix_secs() + 300)
+            .acquire_lease(
+                op,
+                params,
+                &lease,
+                policy,
+                clearance,
+                evidence,
+                now_unix_secs() + 300,
+            )
             .unwrap();
         let leased = journal.get_entry(&op).unwrap().unwrap();
         assert_eq!(leased.status, Status::Leased);
         assert_eq!(leased.policy_digest, Some(policy));
         assert_eq!(leased.safety_clearance_hash, Some(clearance));
+        assert_eq!(leased.pre_dispatch_evidence_digest, Some(evidence));
 
         // Wrong lease fails on record_session and mark_failed.
         let wrong_proof =
@@ -1955,6 +2124,7 @@ mod tests {
         );
         assert_eq!(events[1].policy_digest, Some(policy));
         assert_eq!(events[1].safety_clearance_hash, Some(clearance));
+        assert_eq!(events[1].pre_dispatch_evidence_digest, Some(evidence));
 
         // Verify journal_events is append-only (UPDATE and DELETE abort).
         {
@@ -1980,6 +2150,7 @@ mod tests {
         let params = ContentHash::hash(b"params-expiry");
         let policy = ContentHash::hash(b"policy-expiry");
         let clearance = ContentHash::hash(b"clearance-expiry");
+        let evidence = ContentHash::hash(b"evidence-expiry");
         let lease_exp = LeaseToken::generate();
         let proof_exp =
             SessionPromotionProof::for_test(op_expired, lease_exp.clone(), policy, clearance);
@@ -1992,6 +2163,7 @@ mod tests {
                 &lease_exp,
                 policy,
                 clearance,
+                evidence,
                 now_unix_secs() - 10,
             )
             .unwrap();
@@ -2026,6 +2198,7 @@ mod tests {
         let wrong_policy = ContentHash::hash(b"policy-rec-wrong");
         let clearance = ContentHash::hash(b"clearance-rec");
         let wrong_clearance = ContentHash::hash(b"clearance-rec-wrong");
+        let evidence = ContentHash::hash(b"evidence-rec");
 
         // 1. Legacy row with policy_digest = NULL must fail closed on resume_for_reconciliation.
         let op_null_policy = ContentHash::hash(b"op-null-policy");
@@ -2047,6 +2220,7 @@ mod tests {
                 &lease_null,
                 policy,
                 clearance,
+                evidence,
             ),
             Err(JournalError::PolicyDigestMismatch { operation_id, expected, found })
                 if operation_id == op_null_policy && expected == policy && found == ContentHash::ZERO
@@ -2071,6 +2245,7 @@ mod tests {
                 &lease_rec,
                 policy,
                 clearance,
+                evidence,
                 now_unix_secs() + 300,
             )
             .unwrap();
@@ -2103,7 +2278,14 @@ mod tests {
         // 3. Resume to InFlight with matching policy_digest and new clearance, then verify mismatch rejections.
         let fresh_clearance = ContentHash::hash(b"clearance-rec-fresh");
         journal
-            .resume_for_reconciliation(op_rec, params, &lease_rec, policy, fresh_clearance)
+            .resume_for_reconciliation(
+                op_rec,
+                params,
+                &lease_rec,
+                policy,
+                fresh_clearance,
+                evidence,
+            )
             .unwrap();
         assert_eq!(journal.get_status(&op_rec).unwrap(), Some(Status::InFlight));
 
@@ -2134,6 +2316,78 @@ mod tests {
             journal.get_status(&op_rec).unwrap(),
             Some(Status::Completed)
         );
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn migration_0003_preserves_inflight_rows_and_fails_closed_on_null_evidence_digest() {
+        let sqlite_path = temp_path("migration-0003.db");
+        let _ = fs::remove_file(&sqlite_path);
+
+        let op = ContentHash::hash(b"op-v2-inflight");
+        let params = ContentHash::hash(b"params-v2");
+        let policy = ContentHash::hash(b"policy-v2");
+        let clearance = ContentHash::hash(b"clearance-v2");
+        let evidence = ContentHash::hash(b"evidence-v3");
+        let lease = LeaseToken::from_persisted("lease-v2").unwrap();
+
+        // Create a v2 schema database manually with an existing InFlight operation (no pre_dispatch_evidence_digest column).
+        {
+            let conn = Connection::open(&sqlite_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    applied_at INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATIONS[0].2).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '0001_initial_journal_schema', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATIONS[1].2).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, '0002_signed_leases_and_audit_events', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations (operation_id, parameters_digest, status, conflicted, lease_id, policy_digest, safety_clearance_hash, session_name, created_at, updated_at) \
+                 VALUES (?1, ?2, 'InFlight', 0, ?3, ?4, ?5, 'sessions/v2-1', 1000, 1000)",
+                params![
+                    op.to_hex(),
+                    params.to_hex(),
+                    lease.as_str(),
+                    policy.to_hex(),
+                    clearance.to_hex(),
+                ],
+            )
+            .unwrap();
+        }
+
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+        assert_eq!(journal.schema_version().unwrap(), 3);
+
+        // Existing in-flight row survives migration with NULL pre_dispatch_evidence_digest.
+        let entry = journal.get_entry(&op).unwrap().unwrap();
+        assert_eq!(entry.status, Status::InFlight);
+        assert_eq!(entry.session_name.as_deref(), Some("sessions/v2-1"));
+        assert_eq!(entry.pre_dispatch_evidence_digest, None);
+
+        // Pre-migration NULL row must fail closed during reconciliation.
+        assert!(matches!(
+            journal.resume_for_reconciliation(op, params, &lease, policy, clearance, evidence),
+            Err(JournalError::PreDispatchEvidenceDigestMismatch {
+                operation_id,
+                expected,
+                found,
+            }) if operation_id == op && expected == ContentHash::ZERO && found == evidence
+        ));
 
         let _ = fs::remove_file(&sqlite_path);
         let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
