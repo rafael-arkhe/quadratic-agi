@@ -92,9 +92,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe.git?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
  "blake3",
+ "der 0.7.10",
  "ed25519-dalek",
  "fips204",
  "hex",
+ "p256",
  "rand 0.8.8",
  "rcgen",
  "rustls",
@@ -102,6 +104,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "thiserror 1.0.69",
  "x509-cert",
@@ -858,6 +861,7 @@ dependencies = [
  "elliptic-curve 0.13.8",
  "rfc6979",
  "signature 2.2.0",
+ "spki 0.7.3",
 ]
 
 [[package]]
@@ -920,6 +924,7 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
+ "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1 0.7.3",
  "subtle",
@@ -2674,6 +2679,7 @@ dependencies = [
  "base16ct 0.2.0",
  "der 0.7.10",
  "generic-array",
+ "pkcs8 0.10.2",
  "subtle",
  "zeroize",
 ]
