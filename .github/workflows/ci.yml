@@ -88,6 +88,18 @@ jobs:
           bash /tmp/download-actionlint.bash 1.7.7 /tmp
           /tmp/actionlint .github/workflows/ci.yml
 
+  cargo-manifests:
+    name: Cargo Manifest Path Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Cargo.toml path dependencies
+        run: python3 scripts/check_cargo_manifests.py
+
   build_and_test:
     name: Build and Test Unified Root Rust Workspace
     runs-on: ubuntu-latest
@@ -104,6 +116,9 @@ jobs:
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify Cargo manifest matches Cargo.lock
+        run: cargo metadata --no-deps --locked --format-version 1 > /dev/null
 
       - name: Check formatting
         run: cargo fmt --all --check
