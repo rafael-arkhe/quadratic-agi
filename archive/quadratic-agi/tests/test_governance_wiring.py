@@ -1,13 +1,11 @@
 """Testes de fiação de governança via `arkhe_ann_py` e ponte IPC `bridge_worker`."""
 
 import json
-import os
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
-
 from quadratic_agi.env.environment import QuadraticEnv
 from quadratic_agi.env.tasks import TaskGenerator
 from quadratic_agi.governance import (

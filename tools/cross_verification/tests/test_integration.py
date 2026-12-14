@@ -1,5 +1,5 @@
-import pytest
 import cross_verification.quadratic as quadratic_mod
+import pytest
 from cross_verification.quadratic import register_quadratic_falsifiers
 from q_agi.core.verifier import AssumptionVerifier
 

@@ -5,11 +5,14 @@ use arkhe_jules_core::{
     HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
     RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
 };
-use arkhe_jules_journal::{AdmissionResult, JournalEntry, JournalError, SqliteJournal, Status};
+use arkhe_jules_journal::{
+    AdmissionResult, JournalEntry, JournalError, LeaseToken, SqliteJournal, Status,
+};
 use arkhe_jules_kernel::{
-    approval_signing_payload, targets_safety_plane_override, ContainmentGate, ContainmentRejection,
-    DispatchPermit, Evidence, GateDecision, InMemoryEvidenceStore, SignerAttestation, SignerRole,
-    TrustRootError, TrustRootManifest, TrustedKeyRegistry,
+    approval_signing_payload, safety_clearance_evidence_hash, targets_safety_plane_override,
+    ContainmentGate, ContainmentRejection, DispatchPermit, Evidence, GateDecision,
+    InMemoryEvidenceStore, SignerAttestation, SignerRole, TrustRootError, TrustRootManifest,
+    TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_safety_sidecar::AsyncSafetyPlane;
@@ -25,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 /// Default per-session timeout used when polling remote sessions during reconciliation.
@@ -105,9 +108,12 @@ pub struct JulesSessionExecutor {
 
 impl JulesSessionExecutor {
     pub fn new(api_key: String) -> Self {
-        Self {
-            client: JulesClient::new(api_key),
-        }
+        Self::with_client(JulesClient::new(api_key))
+    }
+
+    /// Cria um executor respaldado por um `JulesClient` já configurado (útil para testes ou URL base customizada).
+    pub fn with_client(client: JulesClient) -> Self {
+        Self { client }
     }
 
     pub fn with_base_url(api_key: String, base_url: impl Into<String>) -> Self {
@@ -237,6 +243,12 @@ impl SessionExecutor for JulesSessionExecutor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredApprovalAttestation {
+    key_id: String,
+    signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredDaemonRequest {
     repo: String,
     branch: String,
@@ -245,6 +257,8 @@ struct StoredDaemonRequest {
     request_identity: ContentHash,
     policy_digest: ContentHash,
     created_at_secs: i64,
+    #[serde(default)]
+    approvals: Vec<StoredApprovalAttestation>,
 }
 
 impl StoredDaemonRequest {
@@ -369,7 +383,6 @@ pub struct DaemonService {
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     active_operations: Arc<Mutex<HashSet<ContentHash>>>,
-    reconcile_lock: AsyncMutex<()>,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
 
@@ -427,6 +440,14 @@ impl DaemonService {
         let (journal_mode, startup_quarantined_count, pending_reconciliation_count) =
             tokio::task::spawn_blocking(move || -> Result<(String, usize, usize), JournalError> {
                 let journal_mode = journal_for_startup.journal_mode()?.to_ascii_lowercase();
+                let expired_leases = journal_for_startup.expire_stale_leases_now()?;
+                if !expired_leases.is_empty() {
+                    tracing::warn!(
+                        journal_mode = %journal_mode,
+                        expired_lease_count = expired_leases.len(),
+                        "expired stale pre-session Leased journal entries during daemon startup"
+                    );
+                }
                 let reconcilable = journal_for_startup.list_reconcilable()?;
                 let mut startup_quarantined_count = 0usize;
                 let mut pending_reconciliation_count = 0usize;
@@ -434,11 +455,14 @@ impl DaemonService {
                 for entry in reconcilable {
                     match entry.status {
                         Status::InFlight => {
-                            journal_for_startup.mark_manual_reconciliation_with_reason(
-                                entry.operation_id,
-                                CRASH_RECOVERY_QUARANTINE_REASON,
-                            )?;
-                            startup_quarantined_count += 1;
+                            if let Some(lease) = entry.lease_token() {
+                                journal_for_startup.mark_manual_reconciliation_with_reason(
+                                    entry.operation_id,
+                                    &lease,
+                                    CRASH_RECOVERY_QUARANTINE_REASON,
+                                )?;
+                                startup_quarantined_count += 1;
+                            }
                             pending_reconciliation_count += 1;
                         }
                         Status::ManualReconciliationRequired => {
@@ -492,7 +516,6 @@ impl DaemonService {
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             active_operations: Arc::new(Mutex::new(HashSet::new())),
-            reconcile_lock: AsyncMutex::new(()),
             heartbeat,
         })
     }
@@ -630,10 +653,23 @@ impl DaemonService {
             })
     }
 
-    async fn mark_failed_with_reason_blocking(&self, op_id: ContentHash, reason: String) {
+    async fn fail_admitted_blocking(&self, op_id: ContentHash, reason: String) {
         let journal = Arc::clone(&self.journal);
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = journal.mark_failed_with_reason(op_id, &reason);
+            let _ = journal.fail_admitted(op_id, &reason);
+        })
+        .await;
+    }
+
+    async fn mark_failed_with_reason_blocking(
+        &self,
+        op_id: ContentHash,
+        lease: LeaseToken,
+        reason: String,
+    ) {
+        let journal = Arc::clone(&self.journal);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = journal.mark_failed_with_reason(op_id, &lease, &reason);
         })
         .await;
     }
@@ -641,11 +677,12 @@ impl DaemonService {
     async fn mark_manual_reconciliation_with_reason_blocking(
         &self,
         op_id: ContentHash,
+        lease: LeaseToken,
         reason: String,
     ) {
         let journal = Arc::clone(&self.journal);
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = journal.mark_manual_reconciliation_with_reason(op_id, &reason);
+            let _ = journal.mark_manual_reconciliation_with_reason(op_id, &lease, &reason);
         })
         .await;
     }
@@ -866,13 +903,19 @@ impl DaemonService {
             request_identity,
             policy_digest: self.policy_digest,
             created_at_secs: created_at.0,
+            approvals: attestations
+                .iter()
+                .map(|a| StoredApprovalAttestation {
+                    key_id: a.key_id.clone(),
+                    signature: a.signature.clone(),
+                })
+                .collect(),
         };
         let stored_req_bytes = match serde_json::to_vec(&stored_req) {
             Ok(bytes) => bytes,
             Err(err) => {
                 let msg = err.to_string();
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.fail_admitted_blocking(op_id, msg.clone()).await;
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: msg,
@@ -884,8 +927,7 @@ impl DaemonService {
             .await
         {
             if let DaemonResponse::Error { ref message, .. } = *resp {
-                self.mark_failed_with_reason_blocking(op_id, message.clone())
-                    .await;
+                self.fail_admitted_blocking(op_id, message.clone()).await;
             }
             return *resp;
         }
@@ -916,8 +958,7 @@ impl DaemonService {
         if targets_safety_plane_override(&intent) {
             let rejection = ContainmentRejection::RejectedAuthorityViolation;
             let msg = format!("pre-dispatch gate rejected: {rejection}");
-            self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                .await;
+            self.fail_admitted_blocking(op_id, msg.clone()).await;
             return DaemonResponse::Error {
                 code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
                 message: msg,
@@ -932,8 +973,7 @@ impl DaemonService {
             Ok(clearance) => clearance,
             Err(rejection) => {
                 let msg = format!("pre-dispatch gate rejected: {rejection}");
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.fail_admitted_blocking(op_id, msg.clone()).await;
                 let code = if is_authority_or_safety_plane_rejection(&rejection) {
                     ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
                 } else {
@@ -957,8 +997,7 @@ impl DaemonService {
             GateDecision::Permit(permit) => permit,
             GateDecision::Reject(rejection) => {
                 let msg = format!("pre-dispatch gate rejected: {rejection}");
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.fail_admitted_blocking(op_id, msg.clone()).await;
                 let code = if is_authority_or_safety_plane_rejection(&rejection) {
                     ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into()
                 } else {
@@ -968,8 +1007,7 @@ impl DaemonService {
             }
             GateDecision::Allow { .. } => {
                 let msg = "unexpected Allow decision during pre-dispatch phase".to_string();
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.fail_admitted_blocking(op_id, msg.clone()).await;
                 return DaemonResponse::Error {
                     code: "pre_dispatch_rejected".into(),
                     message: msg,
@@ -985,24 +1023,36 @@ impl DaemonService {
         {
             Ok(created) => created,
             Err(SessionExecutionError::DispatchFailed(msg)) => {
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_failed_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "dispatch_failed".into(),
                     message: msg,
                 };
             }
             Err(SessionExecutionError::AmbiguousDispatchFailed(msg)) => {
-                self.mark_manual_reconciliation_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_manual_reconciliation_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "dispatch_ambiguous".into(),
                     message: msg,
                 };
             }
             Err(SessionExecutionError::PostDispatchFailed(msg)) => {
-                self.mark_manual_reconciliation_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_manual_reconciliation_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "post_dispatch_failed".into(),
                     message: msg,
@@ -1010,14 +1060,14 @@ impl DaemonService {
             }
         };
 
-        let lease_id_for_journal = permit.lease_id().to_string();
+        let lease_for_journal = permit.lease_token().clone();
         let session_name_for_journal = created.session_name.clone();
         let session_url_for_journal = created.session_url.clone();
         match self
             .run_journal_raw(move |journal| {
                 journal.record_session(
                     op_id,
-                    &lease_id_for_journal,
+                    &lease_for_journal,
                     &session_name_for_journal,
                     session_url_for_journal.as_deref(),
                 )
@@ -1027,8 +1077,12 @@ impl DaemonService {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 let reason = format!("failed to persist session_name in journal: {err}");
-                self.mark_manual_reconciliation_with_reason_blocking(op_id, reason.clone())
-                    .await;
+                self.mark_manual_reconciliation_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    reason.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "journal_error".into(),
                     message: reason,
@@ -1044,8 +1098,12 @@ impl DaemonService {
         {
             Ok(executed) => executed,
             Err(SessionExecutionError::DispatchFailed(msg)) => {
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_failed_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "dispatch_failed".into(),
                     message: msg,
@@ -1055,8 +1113,12 @@ impl DaemonService {
                 SessionExecutionError::PostDispatchFailed(msg)
                 | SessionExecutionError::AmbiguousDispatchFailed(msg),
             ) => {
-                self.mark_manual_reconciliation_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_manual_reconciliation_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "post_dispatch_failed".into(),
                     message: msg,
@@ -1112,8 +1174,12 @@ impl DaemonService {
             Ok(r) => r,
             Err(err) => {
                 let msg = err.to_string();
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_failed_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "record_build_failed".into(),
                     message: msg,
@@ -1129,8 +1195,12 @@ impl DaemonService {
             Ok(signed) => signed,
             Err(err) => {
                 let msg = err.to_string();
-                self.mark_manual_reconciliation_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_manual_reconciliation_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "kms_signing_failed".into(),
                     message: msg,
@@ -1164,8 +1234,12 @@ impl DaemonService {
             GateDecision::Allow { .. } => {}
             GateDecision::Reject(rejection) => {
                 let msg = format!("post-execution gate rejected: {rejection}");
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_failed_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "post_execution_rejected".into(),
                     message: msg,
@@ -1173,8 +1247,12 @@ impl DaemonService {
             }
             GateDecision::Permit(_) => {
                 let msg = "unexpected Permit decision during post-execution phase".to_string();
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_failed_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "post_execution_rejected".into(),
                     message: msg,
@@ -1198,8 +1276,12 @@ impl DaemonService {
                 Ok(bundle) => Some(bundle),
                 Err(err) => {
                     let msg = format!("independent sandbox verifier failed: {err}");
-                    self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                        .await;
+                    self.mark_failed_with_reason_blocking(
+                        op_id,
+                        permit.lease_token().clone(),
+                        msg.clone(),
+                    )
+                    .await;
                     return DaemonResponse::Error {
                         code: "verification_failed".into(),
                         message: msg,
@@ -1228,7 +1310,7 @@ impl DaemonService {
 
         if review_decision == ReviewDecision::AutoReject {
             let msg = "review router rejected execution result".to_string();
-            self.mark_failed_with_reason_blocking(op_id, msg.clone())
+            self.mark_failed_with_reason_blocking(op_id, permit.lease_token().clone(), msg.clone())
                 .await;
             return DaemonResponse::Error {
                 code: "review_rejected".into(),
@@ -1243,8 +1325,12 @@ impl DaemonService {
             Ok(v) => v,
             Err(err) => {
                 let msg = err.to_string();
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_failed_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: msg,
@@ -1276,8 +1362,12 @@ impl DaemonService {
             Ok(bytes) => bytes,
             Err(err) => {
                 let msg = err.to_string();
-                self.mark_failed_with_reason_blocking(op_id, msg.clone())
-                    .await;
+                self.mark_failed_with_reason_blocking(
+                    op_id,
+                    permit.lease_token().clone(),
+                    msg.clone(),
+                )
+                .await;
                 return DaemonResponse::Error {
                     code: "serialization_error".into(),
                     message: msg,
@@ -1285,14 +1375,19 @@ impl DaemonService {
             }
         };
 
+        let lease_for_commit = permit.lease_token().clone();
         let journal_res = match review_decision {
             ReviewDecision::ReviewRequired => {
-                self.run_journal(move |journal| journal.mark_awaiting_review(op_id, serialized))
-                    .await
+                self.run_journal(move |journal| {
+                    journal.mark_awaiting_review(op_id, &lease_for_commit, serialized)
+                })
+                .await
             }
             ReviewDecision::AutoAccept => {
-                self.run_journal(move |journal| journal.mark_completed(op_id, serialized))
-                    .await
+                self.run_journal(move |journal| {
+                    journal.mark_completed(op_id, &lease_for_commit, serialized)
+                })
+                .await
             }
             ReviewDecision::AutoReject => unreachable!("handled above"),
         };
@@ -1312,6 +1407,7 @@ impl DaemonService {
             worker_signer: Arc::clone(&self.worker_signer),
             diff_verifier: self.diff_verifier.clone(),
             executor: Arc::clone(&self.executor),
+            safety_plane: Arc::clone(&self.safety_plane),
             review_policy: self.review_policy.clone(),
             reconcile_poll_timeout: self.reconcile_poll_timeout,
             active_operations: Arc::clone(&self.active_operations),
@@ -1330,7 +1426,10 @@ impl DaemonService {
             };
         }
         let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
-        let _reconcile_guard = self.reconcile_lock.lock().await;
+
+        let _ = self
+            .run_journal_raw(|journal| journal.expire_stale_leases_now())
+            .await;
 
         let rows = match self
             .run_journal(|journal| journal.list_reconcilable())
@@ -1538,8 +1637,17 @@ impl DaemonService {
             }
         };
 
+        let Some(lease_id) = entry.lease_id.clone() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing lease_id"),
+            };
+        };
+
         if let Err(resp) = self
-            .run_journal(move |journal| journal.promote_to_completed(op_id, promoted_bytes))
+            .run_journal(move |journal| {
+                journal.promote_to_completed(op_id, &lease_id, promoted_bytes)
+            })
             .await
         {
             return *resp;
@@ -1557,6 +1665,7 @@ struct ReconcileRowContext {
     worker_signer: Arc<dyn WorkerSigner>,
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     executor: Arc<dyn SessionExecutor>,
+    safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     active_operations: Arc<Mutex<HashSet<ContentHash>>>,
@@ -1617,13 +1726,35 @@ impl ReconcileRowContext {
         }
 
         let Some(session_name) = row.session_name.clone() else {
+            let now_secs = Timestamp::now().0;
+            match self
+                .run_journal_raw(&op_hex, move |journal| {
+                    journal.reclaim_expired_pre_session_lease(
+                        op_id,
+                        now_secs,
+                        false,
+                        "expired pre-session lease reclaimed",
+                    )
+                })
+                .await
+            {
+                Ok(Ok(true)) => {
+                    return ReconcileOutcome::Failed {
+                        operation_id: op_hex,
+                        session_name: String::new(),
+                        reason: "expired pre-session lease reclaimed".into(),
+                    };
+                }
+                Err(outcome) => return outcome,
+                _ => {}
+            }
             return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted session_name; operator resolution required".into(),
             };
         };
 
-        let Some(lease_id) = row.lease_id.clone() else {
+        let Some(lease_token) = row.lease_token() else {
             return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted lease_id; operator resolution required".into(),
@@ -1685,9 +1816,10 @@ impl ReconcileRowContext {
             },
             RemoteSessionStatus::Failed { reason } => {
                 let reason_for_journal = reason.clone();
+                let lease_for_journal = lease_token.clone();
                 match self
                     .run_journal_raw(&op_hex, move |journal| {
-                        journal.reconcile_to_failed(op_id, &reason_for_journal)
+                        journal.reconcile_to_failed(op_id, &lease_for_journal, &reason_for_journal)
                     })
                     .await
                 {
@@ -1747,6 +1879,49 @@ impl ReconcileRowContext {
                     signed_wer.record.record_hash,
                     Evidence::WorkerExecution(signed_wer.record.clone()),
                 );
+                if !stored_req.approvals.is_empty() {
+                    let approval_hash = approval_evidence_hash(
+                        &op_id,
+                        &row.parameters_digest,
+                        &stored_req.policy_digest,
+                    );
+                    store.insert(
+                        approval_hash,
+                        Evidence::Approval {
+                            record_hash: approval_hash,
+                            operation_id: op_id,
+                            approvals: stored_req
+                                .approvals
+                                .iter()
+                                .map(|a| SignerAttestation {
+                                    key_id: a.key_id.clone(),
+                                    signature: a.signature.clone(),
+                                })
+                                .collect(),
+                        },
+                    );
+                }
+                let clearance = match self
+                    .safety_plane
+                    .evaluate_intent(&intent, &stored_req.policy_digest)
+                    .await
+                {
+                    Ok(clearance) => clearance,
+                    Err(r) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!("reconciliation safety plane rejected: {r}"),
+                        };
+                    }
+                };
+                store.insert(
+                    safety_clearance_evidence_hash(
+                        &op_id,
+                        &row.parameters_digest,
+                        &stored_req.policy_digest,
+                    ),
+                    Evidence::SafetyClearance(clearance.clone()),
+                );
 
                 let gate = Arc::new(ContainmentGate {
                     policy_digest: stored_req.policy_digest,
@@ -1757,9 +1932,13 @@ impl ReconcileRowContext {
                 });
 
                 let intent_for_reconcile = intent.clone();
-                let lease_id_for_reconcile = lease_id.clone();
+                let lease_for_reconcile = lease_token.clone();
                 let reconcile_decision = match Self::run_gate(&gate, &op_hex, move |gate| {
-                    gate.authorize_reconciliation(&intent_for_reconcile, &lease_id_for_reconcile)
+                    gate.authorize_reconciliation(
+                        &intent_for_reconcile,
+                        &lease_for_reconcile,
+                        Some(&clearance),
+                    )
                 })
                 .await
                 {
@@ -1804,9 +1983,14 @@ impl ReconcileRowContext {
                     GateDecision::Reject(r) => {
                         let reason = format!("post-execution gate rejected: {r}");
                         let reason_clone = reason.clone();
+                        let lease_for_journal = lease_token.clone();
                         if let Err(outcome) = self
                             .run_journal_raw(&op_hex, move |journal| {
-                                journal.reconcile_to_failed(op_id, &reason_clone)
+                                journal.reconcile_to_failed(
+                                    op_id,
+                                    &lease_for_journal,
+                                    &reason_clone,
+                                )
                             })
                             .await
                         {
@@ -1821,9 +2005,14 @@ impl ReconcileRowContext {
                     GateDecision::Permit(_) => {
                         let reason = "unexpected Permit during verify_execution".to_string();
                         let reason_clone = reason.clone();
+                        let lease_for_journal = lease_token.clone();
                         if let Err(outcome) = self
                             .run_journal_raw(&op_hex, move |journal| {
-                                journal.reconcile_to_failed(op_id, &reason_clone)
+                                journal.reconcile_to_failed(
+                                    op_id,
+                                    &lease_for_journal,
+                                    &reason_clone,
+                                )
                             })
                             .await
                         {
@@ -1852,9 +2041,14 @@ impl ReconcileRowContext {
                         Err(err) => {
                             let reason = format!("independent sandbox verifier failed: {err}");
                             let reason_clone = reason.clone();
+                            let lease_for_journal = lease_token.clone();
                             if let Err(outcome) = self
                                 .run_journal_raw(&op_hex, move |journal| {
-                                    journal.reconcile_to_failed(op_id, &reason_clone)
+                                    journal.reconcile_to_failed(
+                                        op_id,
+                                        &lease_for_journal,
+                                        &reason_clone,
+                                    )
                                 })
                                 .await
                             {
@@ -1885,9 +2079,10 @@ impl ReconcileRowContext {
                 if review_decision == ReviewDecision::AutoReject {
                     let reason = "review router rejected reconciled execution result".to_string();
                     let reason_clone = reason.clone();
+                    let lease_for_journal = lease_token.clone();
                     if let Err(outcome) = self
                         .run_journal_raw(&op_hex, move |journal| {
-                            journal.reconcile_to_failed(op_id, &reason_clone)
+                            journal.reconcile_to_failed(op_id, &lease_for_journal, &reason_clone)
                         })
                         .await
                     {
@@ -1945,9 +2140,14 @@ impl ReconcileRowContext {
 
                 match review_decision {
                     ReviewDecision::ReviewRequired => {
+                        let lease_for_journal = lease_token.clone();
                         match self
                             .run_journal_raw(&op_hex, move |journal| {
-                                journal.reconcile_to_awaiting_review(op_id, serialized)
+                                journal.reconcile_to_awaiting_review(
+                                    op_id,
+                                    &lease_for_journal,
+                                    serialized,
+                                )
                             })
                             .await
                         {
@@ -1965,9 +2165,14 @@ impl ReconcileRowContext {
                         }
                     }
                     ReviewDecision::AutoAccept => {
+                        let lease_for_journal = lease_token.clone();
                         match self
                             .run_journal_raw(&op_hex, move |journal| {
-                                journal.reconcile_to_completed(op_id, serialized)
+                                journal.reconcile_to_completed(
+                                    op_id,
+                                    &lease_for_journal,
+                                    serialized,
+                                )
                             })
                             .await
                         {

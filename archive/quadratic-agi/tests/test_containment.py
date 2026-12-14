@@ -5,7 +5,6 @@ import json
 import sys
 
 import pytest
-
 from quadratic_agi.core.quadratic_audit_v7 import enumerate_quadratic_h
 from quadratic_agi.env.environment import QuadraticEnv
 from quadratic_agi.env.tasks import TaskGenerator
