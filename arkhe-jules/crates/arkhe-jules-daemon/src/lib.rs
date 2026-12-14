@@ -16,5 +16,6 @@ pub use safety_plane::{AsyncSafetyPlane, UnixSafetyPlaneClient, DEFAULT_SAFETY_P
 pub use service::{
     derive_request_identity, CreatedSession, DaemonInitError, DaemonService, ExecutedSession,
     JulesSessionExecutor, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    CRASH_RECOVERY_QUARANTINE_REASON,
+    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_RECONCILE_POLL_TIMEOUT,
 };
