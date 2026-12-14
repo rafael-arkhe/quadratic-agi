@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
+pub const DEFAULT_ADMISSION_TTL_SECS: i64 = DEFAULT_LEASE_TTL_SECS;
 
 /// Explicit forward-only SQLite schema migrations.
 const MIGRATIONS: &[(u32, &str, &str)] = &[
@@ -687,15 +688,18 @@ impl SqliteJournal {
         Ok(entries)
     }
 
-    /// Expires stale `Leased` rows whose `lease_expires_at <= now_unix_secs` cleanly to `Failed`,
-    /// writing an audit event for each expired lease without hitting `MissingSessionName`.
+    /// Expires stale `Leased` rows whose `lease_expires_at <= now_unix_secs` and stale
+    /// `Admitted` rows older than `DEFAULT_ADMISSION_TTL_SECS` cleanly to `Failed`,
+    /// writing an audit event for each transition without hitting `MissingSessionName`.
     pub fn expire_stale_leases(
         &self,
         now_unix_secs: i64,
     ) -> Result<Vec<ContentHash>, JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reason = "pre-session lease expired before session creation";
+        let lease_reason = "pre-session lease expired before session creation";
+        let admission_reason = "admission TTL expired before lease acquisition";
+        let admission_cutoff = now_unix_secs.saturating_sub(DEFAULT_ADMISSION_TTL_SECS);
 
         struct StaleLeaseRow {
             op_hex: String,
@@ -704,7 +708,7 @@ impl SqliteJournal {
             clearance_hex: Option<String>,
         }
 
-        let stale_rows: Vec<StaleLeaseRow> = {
+        let stale_leased_rows: Vec<StaleLeaseRow> = {
             let mut stmt = tx.prepare(
                 "SELECT operation_id, lease_id, policy_digest, safety_clearance_hash \
                  FROM operations \
@@ -723,13 +727,32 @@ impl SqliteJournal {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
-        let mut expired = Vec::with_capacity(stale_rows.len());
+        let stale_admitted_rows: Vec<StaleLeaseRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT operation_id, lease_id, policy_digest, safety_clearance_hash \
+                 FROM operations \
+                 WHERE conflicted = 0 AND status = 'Admitted' \
+                   AND updated_at <= ?1 \
+                 ORDER BY created_at ASC",
+            )?;
+            let mapped = stmt.query_map(params![admission_cutoff], |row| {
+                Ok(StaleLeaseRow {
+                    op_hex: row.get::<_, String>(0)?,
+                    lease_id: row.get::<_, Option<String>>(1)?,
+                    policy_hex: row.get::<_, Option<String>>(2)?,
+                    clearance_hex: row.get::<_, Option<String>>(3)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut expired = Vec::with_capacity(stale_leased_rows.len() + stale_admitted_rows.len());
         for StaleLeaseRow {
             op_hex,
             lease_id,
             policy_hex,
             clearance_hex,
-        } in stale_rows
+        } in stale_leased_rows
         {
             let op_id = decode_hash(&op_hex, "operation_id")?;
             let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
@@ -737,7 +760,12 @@ impl SqliteJournal {
             tx.execute(
                 "UPDATE operations SET status = ?2, failure_reason = ?3, updated_at = ?4 \
                  WHERE operation_id = ?1 AND status = 'Leased' AND conflicted = 0",
-                params![op_hex, status_to_str(Status::Failed), reason, now_unix_secs],
+                params![
+                    op_hex,
+                    status_to_str(Status::Failed),
+                    lease_reason,
+                    now_unix_secs
+                ],
             )?;
             record_event(
                 &tx,
@@ -747,7 +775,41 @@ impl SqliteJournal {
                 lease_id.as_deref(),
                 policy_digest.as_ref(),
                 clearance_hash.as_ref(),
-                Some(reason),
+                Some(lease_reason),
+                now_unix_secs,
+            )?;
+            expired.push(op_id);
+        }
+
+        for StaleLeaseRow {
+            op_hex,
+            lease_id,
+            policy_hex,
+            clearance_hex,
+        } in stale_admitted_rows
+        {
+            let op_id = decode_hash(&op_hex, "operation_id")?;
+            let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
+            let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
+            tx.execute(
+                "UPDATE operations SET status = ?2, failure_reason = ?3, updated_at = ?4 \
+                 WHERE operation_id = ?1 AND status = 'Admitted' AND conflicted = 0",
+                params![
+                    op_hex,
+                    status_to_str(Status::Failed),
+                    admission_reason,
+                    now_unix_secs
+                ],
+            )?;
+            record_event(
+                &tx,
+                &op_hex,
+                Some(Status::Admitted),
+                Status::Failed,
+                lease_id.as_deref(),
+                policy_digest.as_ref(),
+                clearance_hash.as_ref(),
+                Some(admission_reason),
                 now_unix_secs,
             )?;
             expired.push(op_id);
@@ -1022,9 +1084,60 @@ impl SqliteJournal {
         )
     }
 
-    /// Resumes an `InFlight` or `ManualReconciliationRequired` entry with a persisted `session_name`,
-    /// matching `lease`, and matching `policy_digest` into `InFlight` for reconciliation verification.
-    /// Fails closed if `session_name` is missing.
+    /// Quarantines a stranded `InFlight` row whose `lease_id` is missing or empty during
+    /// daemon startup crash recovery, recording an append-only audit event.
+    pub fn quarantine_unleased_inflight(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+        let now = now_unix_secs();
+
+        let row =
+            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
+        if row.entry.conflicted || row.entry.status != Status::InFlight {
+            return Err(JournalError::InvalidTransition {
+                operation_id,
+                from: row.entry.status,
+                to: Status::ManualReconciliationRequired,
+            });
+        }
+        if row.entry.lease_token().is_some() {
+            return Err(JournalError::LeaseMismatch { operation_id });
+        }
+
+        tx.execute(
+            "UPDATE operations SET status = ?2, failure_reason = ?3, updated_at = ?4 \
+             WHERE operation_id = ?1 AND status = 'InFlight' AND conflicted = 0",
+            params![
+                op_hex,
+                status_to_str(Status::ManualReconciliationRequired),
+                reason,
+                now
+            ],
+        )?;
+        record_event(
+            &tx,
+            &op_hex,
+            Some(Status::InFlight),
+            Status::ManualReconciliationRequired,
+            row.entry.lease_id.as_deref(),
+            row.entry.policy_digest.as_ref(),
+            row.entry.safety_clearance_hash.as_ref(),
+            Some(reason),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically fences and resumes a `ManualReconciliationRequired` entry with a persisted
+    /// `session_name`, matching `lease`, and matching `policy_digest` into `InFlight` for
+    /// reconciliation verification. Rejects already-`InFlight` rows so only one reconciler can
+    /// claim a lease transition at a time. Fails closed if `session_name` is missing.
     pub fn resume_for_reconciliation(
         &self,
         operation_id: ContentHash,
@@ -1061,11 +1174,12 @@ impl SqliteJournal {
         let policy_hex = policy_digest.to_hex();
         let clearance_hex = safety_clearance_hash.to_hex();
         match row.entry.status {
-            Status::InFlight | Status::ManualReconciliationRequired => {
-                tx.execute(
+            Status::ManualReconciliationRequired => {
+                let updated = tx.execute(
                     "UPDATE operations \
                      SET status = ?2, policy_digest = ?3, safety_clearance_hash = ?4, updated_at = ?5 \
-                     WHERE operation_id = ?1 AND lease_id = ?6",
+                     WHERE operation_id = ?1 AND status = 'ManualReconciliationRequired' \
+                       AND lease_id = ?6 AND conflicted = 0",
                     params![
                         op_hex,
                         status_to_str(Status::InFlight),
@@ -1075,6 +1189,13 @@ impl SqliteJournal {
                         lease.as_str()
                     ],
                 )?;
+                if updated != 1 {
+                    return Err(JournalError::InvalidTransition {
+                        operation_id,
+                        from: row.entry.status,
+                        to: Status::InFlight,
+                    });
+                }
                 record_event(
                     &tx,
                     &op_hex,
@@ -1652,6 +1773,174 @@ mod tests {
                 .execute("UPDATE journal_events SET reason = 'tampered'", [])
                 .is_err());
             assert!(conn.execute("DELETE FROM journal_events", []).is_err());
+        }
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn expire_stale_leases_transitions_expired_admitted_rows_to_failed_with_audit_event() {
+        let sqlite_path = temp_path("admitted-ttl-expiry.db");
+        let _ = fs::remove_file(&sqlite_path);
+
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+        let op_stale = ContentHash::hash(b"op-admitted-stale");
+        let op_fresh = ContentHash::hash(b"op-admitted-fresh");
+        let params = ContentHash::hash(b"params-admitted");
+
+        journal.admit_operation(op_stale, params).unwrap();
+        journal.admit_operation(op_fresh, params).unwrap();
+
+        let now = now_unix_secs();
+        let stale_ts = now - DEFAULT_ADMISSION_TTL_SECS - 15;
+        {
+            let conn = journal.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE operations SET created_at = ?2, updated_at = ?2 WHERE operation_id = ?1",
+                params![op_stale.to_hex(), stale_ts],
+            )
+            .unwrap();
+        }
+
+        let expired = journal.expire_stale_leases(now).unwrap();
+        assert_eq!(expired, vec![op_stale]);
+
+        let stale_entry = journal.get_entry(&op_stale).unwrap().unwrap();
+        assert_eq!(stale_entry.status, Status::Failed);
+        assert!(stale_entry
+            .failure_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("admission TTL expired"));
+
+        let events = journal.list_events(&op_stale).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].from_status, None);
+        assert_eq!(events[0].to_status, Status::Admitted);
+        assert_eq!(events[1].from_status, Some(Status::Admitted));
+        assert_eq!(events[1].to_status, Status::Failed);
+
+        // Fresh admitted row stays Admitted.
+        let fresh_entry = journal.get_entry(&op_fresh).unwrap().unwrap();
+        assert_eq!(fresh_entry.status, Status::Admitted);
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn resume_for_reconciliation_fences_concurrent_duplicate_resumes() {
+        let sqlite_path = temp_path("resume-fencing.db");
+        let _ = fs::remove_file(&sqlite_path);
+
+        let journal = std::sync::Arc::new(SqliteJournal::open(&sqlite_path).unwrap());
+        let op = ContentHash::hash(b"op-resume-race");
+        let params = ContentHash::hash(b"params-resume-race");
+        let policy = ContentHash::hash(b"policy-resume-race");
+        let clearance = ContentHash::hash(b"clearance-resume-race");
+        let lease = LeaseToken::generate();
+
+        journal.admit_operation(op, params).unwrap();
+        journal
+            .acquire_lease(op, params, &lease, policy, clearance, now_unix_secs() + 300)
+            .unwrap();
+        journal
+            .record_session(op, &lease, "sessions/resume-race", None)
+            .unwrap();
+        journal.mark_manual_reconciliation(op, &lease).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4u8 {
+            let j = std::sync::Arc::clone(&journal);
+            let b = std::sync::Arc::clone(&barrier);
+            let l = lease.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                j.resume_for_reconciliation(op, params, &l, policy, ContentHash::hash(&[b'c', idx]))
+            }));
+        }
+
+        let mut successes = 0usize;
+        let mut rejected_inflight = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => successes += 1,
+                Err(JournalError::InvalidTransition {
+                    from: Status::InFlight,
+                    to: Status::InFlight,
+                    ..
+                }) => rejected_inflight += 1,
+                other => panic!("unexpected resume_for_reconciliation result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            successes, 1,
+            "exactly one reconciler may resume into InFlight"
+        );
+        assert_eq!(rejected_inflight, 3);
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn quarantine_unleased_inflight_transitions_missing_and_empty_lease_rows_with_audit_event() {
+        let sqlite_path = temp_path("quarantine-unleased.db");
+        let _ = fs::remove_file(&sqlite_path);
+
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+        let op_null = ContentHash::hash(b"op-inflight-null-lease");
+        let op_empty = ContentHash::hash(b"op-inflight-empty-lease");
+        let op_leased = ContentHash::hash(b"op-inflight-leased");
+        let params = ContentHash::hash(b"params-quarantine");
+        let now = now_unix_secs();
+
+        {
+            let conn = journal.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO operations (operation_id, parameters_digest, status, conflicted, lease_id, session_name, created_at, updated_at) \
+                 VALUES (?1, ?2, 'InFlight', 0, NULL, 'sessions/null', ?3, ?3)",
+                params![op_null.to_hex(), params.to_hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations (operation_id, parameters_digest, status, conflicted, lease_id, session_name, created_at, updated_at) \
+                 VALUES (?1, ?2, 'InFlight', 0, '   ', 'sessions/empty', ?3, ?3)",
+                params![op_empty.to_hex(), params.to_hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations (operation_id, parameters_digest, status, conflicted, lease_id, session_name, created_at, updated_at) \
+                 VALUES (?1, ?2, 'InFlight', 0, 'valid-lease', 'sessions/leased', ?3, ?3)",
+                params![op_leased.to_hex(), params.to_hex(), now],
+            )
+            .unwrap();
+        }
+
+        journal
+            .quarantine_unleased_inflight(op_null, "startup quarantine")
+            .unwrap();
+        journal
+            .quarantine_unleased_inflight(op_empty, "startup quarantine")
+            .unwrap();
+        assert!(matches!(
+            journal.quarantine_unleased_inflight(op_leased, "startup quarantine"),
+            Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_leased
+        ));
+
+        for op in [op_null, op_empty] {
+            let entry = journal.get_entry(&op).unwrap().unwrap();
+            assert_eq!(entry.status, Status::ManualReconciliationRequired);
+            assert_eq!(entry.failure_reason.as_deref(), Some("startup quarantine"));
+            let events = journal.list_events(&op).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].from_status, Some(Status::InFlight));
+            assert_eq!(events[0].to_status, Status::ManualReconciliationRequired);
         }
 
         let _ = fs::remove_file(&sqlite_path);

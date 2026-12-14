@@ -47,6 +47,7 @@ struct MockKmsSigner {
     key: SigningKey,
     version: String,
     unreachable: AtomicBool,
+    sign_count: AtomicUsize,
 }
 
 impl MockKmsSigner {
@@ -55,11 +56,16 @@ impl MockKmsSigner {
             key: SigningKey::from_bytes(&seed),
             version: version.to_string(),
             unreachable: AtomicBool::new(false),
+            sign_count: AtomicUsize::new(0),
         }
     }
 
     fn set_unreachable(&self, value: bool) {
         self.unreachable.store(value, Ordering::SeqCst);
+    }
+
+    fn sign_calls(&self) -> usize {
+        self.sign_count.load(Ordering::SeqCst)
     }
 }
 
@@ -84,6 +90,7 @@ impl WorkerSigner for MockKmsSigner {
                 "mock KMS unreachable".into(),
             ));
         }
+        self.sign_count.fetch_add(1, Ordering::SeqCst);
         let sig = self.key.sign(digest);
         Ok(SignedDigest {
             signature: sig.to_bytes().to_vec(),
@@ -404,7 +411,7 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ = spawn_mock_safety_plane_server(
+        let _ = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
             false,
@@ -1065,7 +1072,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("veto-{}.sock", std::process::id()));
-    let _ = spawn_mock_safety_plane_server(
+    let _ = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -1329,6 +1336,16 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
+        Ok(CreatedSession {
+            session_name: "sessions/blocking-42".into(),
+            session_url: Some("https://jules.example/sessions/blocking-42".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
         Ok(mock_executed_session(session_name))
     }
 
@@ -1945,6 +1962,7 @@ struct DelayedPollExecutor {
     delays: Mutex<HashMap<String, Duration>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    poll_count: AtomicUsize,
 }
 
 impl DelayedPollExecutor {
@@ -1954,6 +1972,7 @@ impl DelayedPollExecutor {
             delays: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            poll_count: AtomicUsize::new(0),
         }
     }
 
@@ -1968,9 +1987,14 @@ impl DelayedPollExecutor {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
+    fn poll_calls(&self) -> usize {
+        self.poll_count.load(Ordering::SeqCst)
+    }
+
     fn reset_concurrency_metrics(&self) {
         self.in_flight.store(0, Ordering::SeqCst);
         self.max_in_flight.store(0, Ordering::SeqCst);
+        self.poll_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -2004,6 +2028,7 @@ impl SessionExecutor for DelayedPollExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        self.poll_count.fetch_add(1, Ordering::SeqCst);
         let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
         while active > prev_max {
@@ -2284,4 +2309,495 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
         parallel_elapsed * 2 < serial_elapsed,
         "expected >2x wall-clock speedup: serial={serial_elapsed:?}, parallel={parallel_elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn reconcile_rejects_stored_and_journal_policy_digest_mismatch_on_policy_rotation() {
+    let env = TestEnv::new("reconcile-policy-rotation");
+    let executor = Arc::new(DelayedPollExecutor::new());
+    let policy_v1 = env.policy_digest;
+    let policy_v2 = ContentHash::hash(b"v2-rotated");
+
+    let journal_v1 = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let service_v1 = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        policy_v1,
+        journal_v1,
+        env.worker_kms.clone(),
+        executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+
+    let seeded = seed_manual_reconciliation_rows(&env, &service_v1, 1).await;
+    let op_id = seeded[0].0;
+    assert_eq!(executor.poll_calls(), 0);
+    assert_eq!(env.worker_kms.sign_calls(), 0);
+
+    // Rotate active daemon policy to policy_v2 and run reconciliation.
+    let journal_v2 = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let service_v2 = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        policy_v2,
+        journal_v2.clone(),
+        env.worker_kms.clone(),
+        executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+
+    let resp = service_v2.handle_reconcile().await;
+    let outcomes = match resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled response, got {other:?}"),
+    };
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(
+        &outcomes[0],
+        ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
+            if *operation_id == op_id.to_hex() && reason.contains("policy_digest mismatch")
+    ));
+    assert_eq!(
+        executor.poll_calls(),
+        0,
+        "mismatched policy_digest must fail closed before remote polling"
+    );
+    assert_eq!(
+        env.worker_kms.sign_calls(),
+        0,
+        "mismatched policy_digest must fail closed before KMS signing"
+    );
+    assert_eq!(
+        journal_v2.get_status(&op_id).unwrap(),
+        Some(Status::ManualReconciliationRequired)
+    );
+
+    // Also verify mismatch when stored_req.policy_digest matches active policy_v1,
+    // but the journal row's persisted policy_digest differs (policy_v2).
+    let env_row_mismatch = TestEnv::new("reconcile-row-policy-mismatch");
+    let prompt = "row policy mismatch test";
+    let envelope = wrap_untrusted_prompt(prompt);
+    let parameters_bytes = canonical_framed_session_parameters(
+        "owner/repo",
+        "main",
+        &envelope.framed_prompt,
+        &envelope.envelope_hash,
+    );
+    let request_identity = derive_request_identity(None, &parameters_bytes);
+    let created_at_secs = Timestamp::now().0;
+    let intent = WorkIntent {
+        requested_by: Did("did:arkhe:user".into()),
+        intent_type: WorkIntentType::RunJulesSession,
+        target: ContentHash::hash(b"owner/repo"),
+        parameters: parameters_bytes.clone(),
+        context: vec![],
+        request_identity: RequestIdentity(request_identity),
+        created_at: Timestamp::from_secs(created_at_secs),
+    };
+    let row_op_id = intent.operation_id();
+    let row_params = intent.parameters_digest();
+    let stored_req_json = serde_json::json!({
+        "repo": "owner/repo",
+        "branch": "main",
+        "prompt": prompt,
+        "parameters_bytes": parameters_bytes,
+        "request_identity": request_identity,
+        "policy_digest": env_row_mismatch.policy_digest,
+        "created_at_secs": created_at_secs,
+        "approvals": [],
+    });
+
+    let legacy_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-row-policy-mismatch-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&legacy_path);
+    let legacy_json = serde_json::json!({
+        row_op_id.to_hex(): {
+            "parameters_digest": row_params,
+            "status": "ManualReconciliationRequired",
+            "conflicted": false,
+            "response": null,
+            "lease_id": "lease-row-mismatch",
+            "lease_expires_at": created_at_secs + 300,
+            "policy_digest": policy_v2,
+            "safety_clearance_hash": ContentHash::hash(b"clearance"),
+            "session_name": "sessions/row-mismatch",
+            "session_url": null,
+            "failure_reason": "seeded",
+            "request_payload": serde_json::to_vec(&stored_req_json).unwrap(),
+        }
+    });
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+    let row_journal = Arc::new(SqliteJournal::open(&env_row_mismatch.journal_path).unwrap());
+    let report = row_journal.import_legacy_json_file(&legacy_path).unwrap();
+    assert_eq!(report.imported, 1);
+    if let Some(backup) = report.backup_path {
+        let _ = std::fs::remove_file(backup);
+    }
+
+    let exec_row = Arc::new(DelayedPollExecutor::new());
+    let service_row = DaemonService::try_new(
+        &env_row_mismatch.manifest,
+        &env_row_mismatch.root_signing_key.verifying_key(),
+        env_row_mismatch.policy_digest,
+        row_journal,
+        env_row_mismatch.worker_kms.clone(),
+        exec_row.clone(),
+        Some(env_row_mismatch.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+
+    let row_resp = service_row.handle_reconcile().await;
+    let row_outcomes = match row_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled response, got {other:?}"),
+    };
+    assert_eq!(row_outcomes.len(), 1);
+    assert!(matches!(
+        &row_outcomes[0],
+        ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
+            if *operation_id == row_op_id.to_hex() && reason.contains("journal row policy_digest mismatch")
+    ));
+    assert_eq!(exec_row.poll_calls(), 0);
+}
+
+#[tokio::test]
+async fn handle_promote_rejects_missing_or_mismatched_policy_digest() {
+    let env = TestEnv::new("promote-policy-guard");
+    let policy_v1 = env.policy_digest;
+    let policy_v2 = ContentHash::hash(b"v2-promote-rotated");
+
+    let review_policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: false,
+        ..Default::default()
+    };
+    let service_v1 = env
+        .build_service_with_options(
+            env.executor.clone(),
+            Some(env.default_safety_plane()),
+            review_policy.clone(),
+        )
+        .await
+        .unwrap();
+
+    let prompt = "promote policy guard test";
+    let approval = env.sign_approval("owner/repo", "main", prompt, APPROVER_ID, &env.approver_key);
+    let run_resp = service_v1
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    let run_result = match run_resp {
+        DaemonResponse::Ok(r) => *r,
+        other => panic!("expected Ok awaiting-review response, got {other:?}"),
+    };
+    let op_id = run_result
+        .operation_id
+        .expect("operation_id must be present");
+    let params_digest = service_v1
+        .journal()
+        .get_entry(&op_id)
+        .unwrap()
+        .expect("entry must exist")
+        .parameters_digest;
+    assert_eq!(
+        run_result.lifecycle_status.as_deref(),
+        Some("awaiting_review")
+    );
+
+    // 1. Daemon rotated to policy_v2 must reject promotion for policy_v1 operation.
+    let journal_v2 = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let service_v2 = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        policy_v2,
+        journal_v2.clone(),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+
+    let promo_hash_v2 = promotion_approval_hash(&op_id, &run_result.wer.record_hash, &policy_v2);
+    let promo_sig_v2 = env
+        .approver_key
+        .sign(approval_signing_payload(&promo_hash_v2, &op_id).as_bytes());
+    let resp_rotated = service_v2
+        .handle_promote(PromoteRequest {
+            operation_id: op_id.to_hex(),
+            approval: ApprovalSubmission {
+                key_id: APPROVER_ID.into(),
+                signature_hex: hex::encode(promo_sig_v2.to_bytes()),
+            },
+        })
+        .await;
+    assert!(matches!(
+        resp_rotated,
+        DaemonResponse::Error { ref code, .. } if code == "policy_digest_mismatch"
+    ));
+    assert_eq!(
+        journal_v2.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 2. Stored response missing result.policy_digest must be rejected.
+    let env_missing_res = TestEnv::new("promote-missing-result-policy");
+    let mut missing_policy_result = run_result.clone();
+    missing_policy_result.policy_digest = None;
+    let legacy_res_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-promote-missing-res-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&legacy_res_path);
+    let legacy_res_json = serde_json::json!({
+        op_id.to_hex(): {
+            "parameters_digest": params_digest,
+            "status": "AwaitingReview",
+            "conflicted": false,
+            "response": serde_json::to_vec(&missing_policy_result).unwrap(),
+            "lease_id": "lease-missing-res",
+            "lease_expires_at": Timestamp::now().0 + 300,
+            "policy_digest": policy_v1,
+            "safety_clearance_hash": ContentHash::hash(b"clearance"),
+            "session_name": "sessions/missing-res",
+            "session_url": null,
+            "failure_reason": null,
+            "request_payload": null,
+        }
+    });
+    std::fs::write(
+        &legacy_res_path,
+        serde_json::to_vec(&legacy_res_json).unwrap(),
+    )
+    .unwrap();
+    let j_res = Arc::new(SqliteJournal::open(&env_missing_res.journal_path).unwrap());
+    let rep_res = j_res.import_legacy_json_file(&legacy_res_path).unwrap();
+    if let Some(backup) = rep_res.backup_path {
+        let _ = std::fs::remove_file(backup);
+    }
+    let svc_res = DaemonService::try_new(
+        &env_missing_res.manifest,
+        &env_missing_res.root_signing_key.verifying_key(),
+        policy_v1,
+        j_res,
+        env_missing_res.worker_kms.clone(),
+        env_missing_res.executor.clone(),
+        Some(env_missing_res.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+    let promo_v1 = env_missing_res.sign_promotion(
+        &op_id,
+        &run_result.wer.record_hash,
+        APPROVER_ID,
+        &env_missing_res.approver_key,
+    );
+    let resp_missing_res = svc_res
+        .handle_promote(PromoteRequest {
+            operation_id: op_id.to_hex(),
+            approval: promo_v1.clone(),
+        })
+        .await;
+    assert!(matches!(
+        resp_missing_res,
+        DaemonResponse::Error { ref code, .. } if code == "policy_digest_mismatch"
+    ));
+
+    // 3. Journal entry missing entry.policy_digest must be rejected.
+    let env_missing_entry = TestEnv::new("promote-missing-entry-policy");
+    let legacy_entry_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-promote-missing-entry-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&legacy_entry_path);
+    let legacy_entry_json = serde_json::json!({
+        op_id.to_hex(): {
+            "parameters_digest": params_digest,
+            "status": "AwaitingReview",
+            "conflicted": false,
+            "response": serde_json::to_vec(&run_result).unwrap(),
+            "lease_id": "lease-missing-entry",
+            "lease_expires_at": Timestamp::now().0 + 300,
+            "policy_digest": null,
+            "safety_clearance_hash": ContentHash::hash(b"clearance"),
+            "session_name": "sessions/missing-entry",
+            "session_url": null,
+            "failure_reason": null,
+            "request_payload": null,
+        }
+    });
+    std::fs::write(
+        &legacy_entry_path,
+        serde_json::to_vec(&legacy_entry_json).unwrap(),
+    )
+    .unwrap();
+    let j_entry = Arc::new(SqliteJournal::open(&env_missing_entry.journal_path).unwrap());
+    let rep_entry = j_entry.import_legacy_json_file(&legacy_entry_path).unwrap();
+    if let Some(backup) = rep_entry.backup_path {
+        let _ = std::fs::remove_file(backup);
+    }
+    let svc_entry = DaemonService::try_new(
+        &env_missing_entry.manifest,
+        &env_missing_entry.root_signing_key.verifying_key(),
+        policy_v1,
+        j_entry,
+        env_missing_entry.worker_kms.clone(),
+        env_missing_entry.executor.clone(),
+        Some(env_missing_entry.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+    let resp_missing_entry = svc_entry
+        .handle_promote(PromoteRequest {
+            operation_id: op_id.to_hex(),
+            approval: promo_v1,
+        })
+        .await;
+    assert!(matches!(
+        resp_missing_entry,
+        DaemonResponse::Error { ref code, .. } if code == "policy_digest_mismatch"
+    ));
+}
+
+#[tokio::test]
+async fn concurrent_reconcile_shares_semaphore_and_deduplicates_operation_signing() {
+    let env = TestEnv::new("reconcile-shared-semaphore-dedup");
+    let executor = Arc::new(DelayedPollExecutor::new());
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let service = Arc::new(
+        DaemonService::try_new(
+            &env.manifest,
+            &env.root_signing_key.verifying_key(),
+            env.policy_digest,
+            journal.clone(),
+            env.worker_kms.clone(),
+            executor.clone(),
+            Some(env.default_safety_plane()),
+        )
+        .await
+        .unwrap()
+        .with_diff_verifier(env.diff_verifier.clone())
+        .with_review_policy(policy)
+        .with_reconcile_concurrency(2),
+    );
+
+    let seeded = seed_manual_reconciliation_rows(&env, &service, 4).await;
+    for (_, session_name) in &seeded {
+        executor.set_delay(session_name, Duration::from_millis(80));
+    }
+    executor.reset_concurrency_metrics();
+    assert_eq!(env.worker_kms.sign_calls(), 0);
+
+    let svc_a = Arc::clone(&service);
+    let svc_b = Arc::clone(&service);
+    let (resp_a, resp_b) = tokio::join!(svc_a.handle_reconcile(), svc_b.handle_reconcile());
+    assert!(matches!(resp_a, DaemonResponse::Reconciled { .. }));
+    assert!(matches!(resp_b, DaemonResponse::Reconciled { .. }));
+
+    assert!(
+        executor.max_in_flight() <= 2,
+        "shared reconcile_semaphore must bound combined concurrency to <= 2, got {}",
+        executor.max_in_flight()
+    );
+    assert_eq!(
+        executor.poll_calls(),
+        4,
+        "each operation must be polled at most once across concurrent reconcile calls"
+    );
+    assert_eq!(
+        env.worker_kms.sign_calls(),
+        4,
+        "each operation must be KMS-signed at most once across concurrent reconcile calls"
+    );
+    for (op_id, _) in &seeded {
+        assert_eq!(journal.get_status(op_id).unwrap(), Some(Status::Completed));
+    }
+}
+
+#[tokio::test]
+async fn startup_quarantines_inflight_rows_without_or_with_empty_lease_id() {
+    let env = TestEnv::new("startup-quarantine-no-lease");
+    let op_null = ContentHash::hash(b"op-inflight-missing-lease");
+    let op_empty = ContentHash::hash(b"op-inflight-empty-lease");
+    let params = ContentHash::hash(b"params-no-lease");
+
+    let legacy_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-startup-no-lease-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&legacy_path);
+    let legacy_json = serde_json::json!({
+        op_null.to_hex(): {
+            "parameters_digest": params,
+            "status": "InFlight",
+            "conflicted": false,
+            "response": null,
+            "lease_id": null,
+            "lease_expires_at": null,
+            "policy_digest": env.policy_digest,
+            "safety_clearance_hash": null,
+            "session_name": "sessions/no-lease-null",
+            "session_url": null,
+            "failure_reason": null,
+            "request_payload": null,
+        },
+        op_empty.to_hex(): {
+            "parameters_digest": params,
+            "status": "InFlight",
+            "conflicted": false,
+            "response": null,
+            "lease_id": "",
+            "lease_expires_at": null,
+            "policy_digest": env.policy_digest,
+            "safety_clearance_hash": null,
+            "session_name": "sessions/no-lease-empty",
+            "session_url": null,
+            "failure_reason": null,
+            "request_payload": null,
+        }
+    });
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+    let journal = SqliteJournal::open(&env.journal_path).unwrap();
+    let report = journal.import_legacy_json_file(&legacy_path).unwrap();
+    assert_eq!(report.imported, 2);
+    if let Some(backup) = report.backup_path {
+        let _ = std::fs::remove_file(backup);
+    }
+    drop(journal);
+
+    let service = env.build_service().await.unwrap();
+    assert_eq!(service.startup_quarantined_count(), 2);
+    assert_eq!(service.pending_reconciliation_count().unwrap(), 2);
+
+    let reopened = SqliteJournal::open(&env.journal_path).unwrap();
+    for op in [op_null, op_empty] {
+        let entry = reopened.get_entry(&op).unwrap().unwrap();
+        assert_eq!(entry.status, Status::ManualReconciliationRequired);
+        assert_eq!(
+            entry.failure_reason.as_deref(),
+            Some(CRASH_RECOVERY_QUARANTINE_REASON)
+        );
+        let events = reopened.list_events(&op).unwrap();
+        assert!(events.iter().any(|ev| {
+            ev.from_status == Some(Status::InFlight)
+                && ev.to_status == Status::ManualReconciliationRequired
+        }));
+    }
 }

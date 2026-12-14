@@ -1,6 +1,6 @@
 pub mod sqlite;
 
-pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal};
+pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal, DEFAULT_ADMISSION_TTL_SECS};
 
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
@@ -427,11 +427,6 @@ fn resume_for_reconciliation_in_map(
         }
     }
     match entry.status {
-        Status::InFlight => {
-            entry.policy_digest = Some(policy_digest);
-            entry.safety_clearance_hash = Some(safety_clearance_hash);
-            Ok(())
-        }
         Status::ManualReconciliationRequired => {
             entry.status = Status::InFlight;
             entry.policy_digest = Some(policy_digest);
