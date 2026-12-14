@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0.0",
+  "milestone": "M6",
+  "jurisdiction": "BR",
+  "frameworks": ["LGPD (Lei nº 13.709/2018)", "Decreto nº 13.135/2026"],
+  "onchain_data_minimization": {
+    "raw_pii_allowed_onchain": false,
+    "anchored_fields_only": [
+      "receipt_hash",
+      "proposal_hash",
+      "context_hash",
+      "consent_scope",
+      "operator_id_hash",
+      "rationale_hash",
+      "mmr_root"
+    ],
+    "hash_algorithm": "SHA-256 / Keccak-256"
+  },
+  "processing_activities": [
+    {
+      "activity_id": "N1-ATENDIMENTO-ASSISTIDO",
+      "purpose": "Assistência cognitiva a atendentes humanos N1 com consulta a episódios finalizados no WormGraph e sugestão de resposta sem execução autônoma.",
+      "legal_basis_lgpd": "Art. 7º, V — Execução de contrato ou de procedimentos preliminares relacionados a contrato",
+      "decree_13135_category": "Sistema de IA de apoio à decisão com supervisão humana obrigatória",
+      "consent_scope_id": "consent-n1-atendimento-v1",
+      "allowed_actions": ["N1_TICKET_SUGGESTION", "N1_TICKET_ESCALATION"],
+      "retention_days": 365,
+      "human_oversight_mandatory": true
+    },
+    {
+      "activity_id": "N1-AUDITORIA-CONFORMIDADE",
+      "purpose": "Preservação de trilha imutável de recibos, vetos de segurança e decisões humanas para auditoria regulatória independente.",
+      "legal_basis_lgpd": "Art. 7º, II — Cumprimento de obrigação legal ou regulatória pelo controlador",
+      "decree_13135_category": "Registro de auditoria e rastreabilidade algorítmica independente",
+      "consent_scope_id": "consent-n1-auditoria-v1",
+      "allowed_actions": ["N1_AUDIT_EXPORT", "N1_TICKET_SUGGESTION"],
+      "retention_days": 1825,
+      "human_oversight_mandatory": true
+    },
+    {
+      "activity_id": "N1-DADOS-SENSIVEIS-CONSENTIMENTO",
+      "purpose": "Processamento restrito de solicitações contendo metadados associados a dados pessoais mediante consentimento explícito, delimitado e com prazo de validade.",
+      "legal_basis_lgpd": "Art. 7º, I e Art. 11, I — Fornecimento de consentimento específico e destacado pelo titular",
+      "decree_13135_category": "Tratamento sujeito à guarda de PII fail-closed e consent_scope com expiração",
+      "consent_scope_id": "consent-n1-pii-explicito-v1",
+      "allowed_actions": ["N1_TICKET_SUGGESTION", "N1_TICKET_ESCALATION"],
+      "retention_days": 180,
+      "human_oversight_mandatory": true
+    }
+  ]
+}

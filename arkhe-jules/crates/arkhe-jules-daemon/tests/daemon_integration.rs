@@ -1414,6 +1414,7 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
         let future_exp = Timestamp::now().0 + 300;
         let policy = ContentHash::hash(b"test-policy");
         let clearance = ContentHash::hash(b"test-clearance");
+        let evidence = ContentHash::hash(b"test-pre-dispatch-evidence");
 
         sqlite.admit_operation(op_inflight_1, params).unwrap();
         let lease_1 = arkhe_jules_journal::LeaseToken::from_persisted("lease-crash-1").unwrap();
@@ -1424,6 +1425,7 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 &lease_1,
                 policy,
                 clearance,
+                evidence,
                 future_exp,
             )
             .unwrap();
@@ -1440,6 +1442,7 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 &lease_2,
                 policy,
                 clearance,
+                evidence,
                 future_exp,
             )
             .unwrap();
@@ -1457,6 +1460,7 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 &lease_manual,
                 policy,
                 clearance,
+                evidence,
                 future_exp,
             )
             .unwrap();
@@ -1477,6 +1481,7 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 &lease_done,
                 policy,
                 clearance,
+                evidence,
                 future_exp,
             )
             .unwrap();
