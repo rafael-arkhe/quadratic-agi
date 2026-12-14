@@ -6,7 +6,6 @@ on:
       - "packages/q-agi/**"
       - "packages/arkhe-attestation/**"
       - "tools/cross_verification/**"
-      - "arkhe/crates/arkhe-wormgraph/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   push:
@@ -15,7 +14,6 @@ on:
       - "packages/q-agi/**"
       - "packages/arkhe-attestation/**"
       - "tools/cross_verification/**"
-      - "arkhe/crates/arkhe-wormgraph/**"
       - "uv.lock"
       - ".github/workflows/integration.yml"
   workflow_dispatch:
