@@ -1,27 +1,35 @@
 use arkhe_jules_core::{
-    ApprovalSubmission, ContentHash, DaemonRequest, DaemonResponse, Did, ReconcileOutcome,
-    RequestIdentity, RunSessionRequest, RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
+    canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
+    DaemonRequest, DaemonResponse, Did, ExecutedTestSummary, PromoteRequest, ReconcileOutcome,
+    RequestIdentity, RunSessionRequest, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
     MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
-    approval_evidence_hash, bind_restricted_unix_listener, read_frame, run_unix_server,
-    run_unix_server_with_shutdown, serve_safety_plane_connection, write_frame, DaemonInitError,
-    DaemonJournal, DaemonService, ExecutedSession, JournalBackend, PeerAuthPolicy,
-    SafetyPlaneResponse, SessionExecutionError, SessionExecutor, SocketCleanupGuard,
-    UnixSocketSafetyPlane, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
+    promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
+    serve_safety_plane_connection, write_frame, CreatedSession, DaemonInitError, DaemonService,
+    ExecutedSession, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSocketSafetyPlane,
+    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
     approval_signing_payload, verify_worker_record_offline, DispatchPermit, IndependentSafetyPlane,
-    SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    SafetyRejectionReceipt, SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
 };
 use arkhe_jules_router::ReviewPolicy;
+use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
+use arkhe_jules_safety_sidecar::{
+    default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalResponse,
+};
+use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use std::collections::HashMap;
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,38 +104,55 @@ fn mock_executed_session(session_name: &str) -> ExecutedSession {
             stderr: String::new(),
             exit_code: 0,
         }],
-        vm_attestation: "mock-attestation".into(),
+        vm_attestation: Some("mock-attestation".into()),
         completed_at: Timestamp::from_secs(1_700_000_050),
     }
+}
+
+#[derive(Clone)]
+enum CreateMode {
+    Ok,
+    AmbiguousError(String),
+}
+
+#[derive(Clone)]
+enum WaitMode {
+    Ok,
+    PostDispatchError(String),
 }
 
 struct MockSessionExecutor {
     dispatch_count: AtomicUsize,
     poll_count: AtomicUsize,
     session_name: String,
+    create_mode: Mutex<CreateMode>,
+    wait_mode: Mutex<WaitMode>,
     wait_started: Option<Arc<Notify>>,
     wait_release: Option<Arc<Notify>>,
-    poll_delay: Mutex<Duration>,
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
 }
 
+#[allow(dead_code)]
 impl MockSessionExecutor {
-    fn new(verifier_key: SigningKey) -> Self {
+    fn new() -> Self {
         Self {
             dispatch_count: AtomicUsize::new(0),
             poll_count: AtomicUsize::new(0),
             session_name: "sessions/mock-42".into(),
+            create_mode: Mutex::new(CreateMode::Ok),
+            wait_mode: Mutex::new(WaitMode::Ok),
             wait_started: None,
             wait_release: None,
-            poll_delay: Mutex::new(Duration::ZERO),
             poll_statuses: Mutex::new(HashMap::new()),
         }
     }
 
-    fn with_wait_barrier(mut self, started: Arc<Notify>, release: Arc<Notify>) -> Self {
-        self.wait_started = Some(started);
-        self.wait_release = Some(release);
-        self
+    fn set_create_mode(&self, mode: CreateMode) {
+        *self.create_mode.lock().unwrap() = mode;
+    }
+
+    fn set_wait_mode(&self, mode: WaitMode) {
+        *self.wait_mode.lock().unwrap() = mode;
     }
 
     fn set_poll_status(&self, session_name: &str, status: RemoteSessionStatus) {
@@ -135,10 +160,6 @@ impl MockSessionExecutor {
             .lock()
             .unwrap()
             .insert(session_name.to_string(), status);
-    }
-
-    fn set_poll_delay(&self, delay: Duration) {
-        *self.poll_delay.lock().unwrap() = delay;
     }
 
     fn dispatches(&self) -> usize {
@@ -155,15 +176,27 @@ impl SessionExecutor for MockSessionExecutor {
     async fn create_session(
         &self,
         _permit: &DispatchPermit,
-        prompt: &str,
+        _prompt: &str,
         _repo: &str,
         _branch: &str,
     ) -> Result<CreatedSession, SessionExecutionError> {
-        self.dispatch_count.fetch_add(1, Ordering::SeqCst);
-        Ok(CreatedSession {
-            session_name: self.session_name.clone(),
-            session_url: Some(format!("https://jules.example/{}", self.session_name)),
-        })
+        let count = self.dispatch_count.fetch_add(1, Ordering::SeqCst) + 1;
+        match self.create_mode.lock().unwrap().clone() {
+            CreateMode::Ok => {
+                let name = if count == 1 {
+                    self.session_name.clone()
+                } else {
+                    format!("{}-{}", self.session_name, count)
+                };
+                Ok(CreatedSession {
+                    session_url: Some(format!("https://jules.example/{name}")),
+                    session_name: name,
+                })
+            }
+            CreateMode::AmbiguousError(msg) => {
+                Err(SessionExecutionError::AmbiguousDispatchFailed(msg))
+            }
+        }
     }
 
     async fn wait_for_completion(
@@ -176,7 +209,10 @@ impl SessionExecutor for MockSessionExecutor {
         if let Some(ref release) = self.wait_release {
             release.notified().await;
         }
-        Ok(mock_executed_session(session_name))
+        match self.wait_mode.lock().unwrap().clone() {
+            WaitMode::Ok => Ok(mock_executed_session(session_name)),
+            WaitMode::PostDispatchError(msg) => Err(SessionExecutionError::PostDispatchFailed(msg)),
+        }
     }
 
     async fn poll_session(
@@ -184,10 +220,6 @@ impl SessionExecutor for MockSessionExecutor {
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
         self.poll_count.fetch_add(1, Ordering::SeqCst);
-        let delay = *self.poll_delay.lock().unwrap();
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
         if let Some(status) = self
             .poll_statuses
             .lock()
@@ -203,9 +235,10 @@ impl SessionExecutor for MockSessionExecutor {
     }
 }
 
-fn spawn_mock_safety_plane_server(
+fn spawn_safety_plane_server(
     socket_path: PathBuf,
-    allow: bool,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    force_veto: bool,
     delay: Duration,
 ) -> std::thread::JoinHandle<()> {
     let _ = std::fs::remove_file(&socket_path);
@@ -215,20 +248,22 @@ fn spawn_mock_safety_plane_server(
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            let _ = serve_safety_plane_connection(stream, |_req| {
-                if allow {
-                    SafetyPlaneResponse {
-                        allowed: true,
-                        rejection_code: None,
-                        reason: None,
-                    }
-                } else {
-                    SafetyPlaneResponse {
-                        allowed: false,
-                        rejection_code: Some("REJECTED_AUTHORITY_VIOLATION".into()),
-                        reason: Some("vetoed by independent safety plane".into()),
-                    }
+            let sidecar_ref = sidecar.clone();
+            let _ = serve_safety_plane_connection(stream, |req| {
+                if force_veto {
+                    return SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
+                        operation_id: req.intent.operation_id(),
+                        parameters_digest: req.intent.parameters_digest(),
+                        policy_digest: req.policy_digest,
+                        model_weights_hash: default_model_weights_hash(),
+                        risk_score_bps: 9900,
+                        reason: "vetoed by independent safety plane".into(),
+                        issued_at: Timestamp::now(),
+                        signer_key_id: SAFETY_PLANE_ID.into(),
+                        signature: vec![],
+                    });
                 }
+                sidecar_ref.evaluate(&req.intent, &req.policy_digest)
             });
         }
     })
@@ -293,9 +328,10 @@ struct TestEnv {
     root_signing_key: SigningKey,
     approver_key: SigningKey,
     verifier_key: SigningKey,
+    #[allow(dead_code)]
     safety_plane_key: SigningKey,
     worker_kms: Arc<MockKmsSigner>,
-    safety_plane: Arc<dyn AsyncSafetyPlane>,
+    sidecar: Arc<SafetyPlaneSidecar>,
     diff_verifier: Arc<MockDiffVerifier>,
     executor: Arc<MockSessionExecutor>,
     manifest: TrustRootManifest,
@@ -307,22 +343,25 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(name: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let unique = format!(
-            "arkhe-jules-daemon-test-{}-{}-{}",
+            "arkhe-jules-daemon-test-{}-{}-{}-{}",
             name,
             std::process::id(),
-            Timestamp::now().0
+            Timestamp::now().0,
+            seq
         );
         let root_signing_key = SigningKey::from_bytes(&[10u8; 32]);
         let approver_key = SigningKey::from_bytes(&[20u8; 32]);
         let verifier_key = SigningKey::from_bytes(&[30u8; 32]);
         let safety_plane_key = SigningKey::from_bytes(&[50u8; 32]);
         let worker_kms = Arc::new(MockKmsSigner::new([40u8; 32], KMS_KEY_VERSION));
-        let executor = Arc::new(MockSessionExecutor::new(verifier_key.clone()));
+        let executor = Arc::new(MockSessionExecutor::new());
         let diff_verifier = Arc::new(MockDiffVerifier::new(verifier_key.clone()));
 
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(SafetyPlaneSidecar::new(
+        let sidecar = Arc::new(SafetyPlaneSidecar::new(
             SAFETY_PLANE_ID,
             safety_plane_key.clone(),
             classifier,
@@ -365,8 +404,12 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ =
-            spawn_mock_safety_plane_server(safety_plane_socket_path.clone(), true, Duration::ZERO);
+        let _ = spawn_safety_plane_server(
+            safety_plane_socket_path.clone(),
+            sidecar.clone(),
+            false,
+            Duration::ZERO,
+        );
 
         Self {
             root_signing_key,
@@ -374,7 +417,7 @@ impl TestEnv {
             verifier_key,
             safety_plane_key,
             worker_kms,
-            safety_plane,
+            sidecar,
             diff_verifier,
             executor,
             manifest,
@@ -385,15 +428,41 @@ impl TestEnv {
         }
     }
 
-    fn sign_approval(
+    fn build_intent(
+        repo: &str,
+        branch: &str,
+        prompt: &str,
+        idempotency_key: Option<&str>,
+    ) -> WorkIntent {
+        let envelope = wrap_untrusted_prompt(prompt);
+        let parameters = canonical_framed_session_parameters(
+            repo,
+            branch,
+            &envelope.framed_prompt,
+            &envelope.envelope_hash,
+        );
+        let request_identity = derive_request_identity(idempotency_key, &parameters);
+        WorkIntent {
+            requested_by: Did("did:arkhe:user".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(repo.as_bytes()),
+            parameters,
+            context: vec![],
+            request_identity: RequestIdentity(request_identity),
+            created_at: Timestamp::from_secs(1_700_000_000),
+        }
+    }
+
+    fn sign_approval_with_key(
         &self,
         repo: &str,
         branch: &str,
         prompt: &str,
+        idempotency_key: Option<&str>,
         signer_id: &str,
         signing_key: &SigningKey,
     ) -> ApprovalSubmission {
-        let intent = Self::build_intent(repo, branch, prompt);
+        let intent = Self::build_intent(repo, branch, prompt, idempotency_key);
         let op_id = intent.operation_id();
         let approval_hash =
             approval_evidence_hash(&op_id, &intent.parameters_digest(), &self.policy_digest);
@@ -405,46 +474,73 @@ impl TestEnv {
         }
     }
 
-    fn build_intent(repo: &str, branch: &str, prompt: &str) -> WorkIntent {
-        let parameters = serde_json::to_vec(&serde_json::json!({
-            "repo": repo,
-            "branch": branch,
-            "prompt": prompt,
-        }))
-        .unwrap();
-        WorkIntent {
-            requested_by: Did("did:arkhe:user".into()),
-            intent_type: WorkIntentType::RunJulesSession,
-            target: ContentHash::hash(repo.as_bytes()),
-            parameters,
-            context: vec![],
-            request_identity: RequestIdentity(ContentHash::hash(
-                format!("{repo}:{branch}").as_bytes(),
-            )),
-            created_at: Timestamp::from_secs(1_700_000_000),
+    fn sign_approval(
+        &self,
+        repo: &str,
+        branch: &str,
+        prompt: &str,
+        signer_id: &str,
+        signing_key: &SigningKey,
+    ) -> ApprovalSubmission {
+        self.sign_approval_with_key(repo, branch, prompt, None, signer_id, signing_key)
+    }
+
+    fn sign_promotion(
+        &self,
+        operation_id: &ContentHash,
+        wer_record_hash: &ContentHash,
+        signer_id: &str,
+        signing_key: &SigningKey,
+    ) -> ApprovalSubmission {
+        let promo_hash =
+            promotion_approval_hash(operation_id, wer_record_hash, &self.policy_digest);
+        let payload = approval_signing_payload(&promo_hash, operation_id);
+        let sig = signing_key.sign(payload.as_bytes());
+        ApprovalSubmission {
+            key_id: signer_id.to_string(),
+            signature_hex: hex::encode(sig.to_bytes()),
         }
+    }
+
+    fn default_safety_plane(&self) -> Arc<dyn IndependentSafetyPlane> {
+        Arc::new(UnixSocketSafetyPlane::new(
+            &self.safety_plane_socket_path,
+            DEFAULT_SAFETY_PLANE_TIMEOUT,
+        ))
     }
 
     async fn build_service_with_options(
         &self,
         executor: Arc<dyn SessionExecutor>,
         safety_plane: Option<Arc<dyn IndependentSafetyPlane>>,
-    ) -> Result<DaemonService, DaemonInitError> {
-        let journal = Arc::new(DaemonJournal::open_sqlite(&self.journal_path).unwrap());
-        DaemonService::try_new(
+        review_policy: ReviewPolicy,
+    ) -> Result<Arc<DaemonService>, DaemonInitError> {
+        let journal = Arc::new(SqliteJournal::open(&self.journal_path).unwrap());
+        let service = DaemonService::try_new(
             &self.manifest,
             &self.root_signing_key.verifying_key(),
             self.policy_digest,
             journal,
             self.worker_kms.clone(),
-            self.safety_plane.clone(),
-            self.diff_verifier.clone(),
             executor,
             safety_plane,
         )
         .await?
+        .with_diff_verifier(self.diff_verifier.clone())
         .with_review_policy(review_policy);
         Ok(Arc::new(service))
+    }
+
+    async fn build_service_with_executor(
+        &self,
+        executor: Arc<dyn SessionExecutor>,
+    ) -> Result<Arc<DaemonService>, DaemonInitError> {
+        let policy = ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..Default::default()
+        };
+        self.build_service_with_options(executor, Some(self.default_safety_plane()), policy)
+            .await
     }
 
     async fn build_service(&self) -> Result<Arc<DaemonService>, DaemonInitError> {
@@ -495,6 +591,7 @@ async fn end_to_end_daemon_ipc_kms_signing_and_offline_audit_verification() {
             repo: "rafael-arkhe/quadratic-agi".into(),
             branch: "main".into(),
             prompt: "harden daemon".into(),
+            idempotency_key: None,
             approvals: vec![approval],
         }),
     )
@@ -502,8 +599,7 @@ async fn end_to_end_daemon_ipc_kms_signing_and_offline_audit_verification() {
 
     let result = match resp {
         DaemonResponse::Ok(r) => r,
-        DaemonResponse::Health(h) => panic!("expected Ok, got Health({h:?})"),
-        DaemonResponse::Error { code, message } => panic!("expected Ok, got [{code}] {message}"),
+        other => panic!("expected Ok, got {other:?}"),
     };
 
     assert_eq!(env.executor.dispatches(), 1);
@@ -511,6 +607,7 @@ async fn end_to_end_daemon_ipc_kms_signing_and_offline_audit_verification() {
     assert_eq!(result.trust_root_digest, service.trust_root_digest());
     assert_eq!(result.wer.module_id, JULES_MODULE_ID);
     assert!(result.wer.signature.is_some());
+    assert_eq!(result.lifecycle_status.as_deref(), Some("completed"));
 
     // Independent offline audit verification without contacting the daemon.
     verify_worker_record_offline(
@@ -526,7 +623,8 @@ async fn end_to_end_daemon_ipc_kms_signing_and_offline_audit_verification() {
 }
 
 #[tokio::test]
-async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch() {
+async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch_without_writing_failed_rows(
+) {
     let env = TestEnv::new("reject-roles");
     let service = env.build_service().await.unwrap();
 
@@ -536,6 +634,7 @@ async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch() {
             repo: "owner/repo-a".into(),
             branch: "main".into(),
             prompt: "no approval".into(),
+            idempotency_key: None,
             approvals: vec![],
         })
         .await;
@@ -545,7 +644,7 @@ async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch() {
     ));
     assert_eq!(env.executor.dispatches(), 0);
 
-    // 2. Approval signed by Verifier key (wrong role) -> rejected before dispatch.
+    // 2. Approval signed by Verifier key (wrong role) -> rejected before admission, no Failed row.
     let wrong_role_verifier = env.sign_approval(
         "owner/repo-b",
         "main",
@@ -553,11 +652,13 @@ async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch() {
         VERIFIER_ID,
         &env.verifier_key,
     );
+    let intent_b = TestEnv::build_intent("owner/repo-b", "main", "verifier forging approval", None);
     let resp_verifier = service
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo-b".into(),
             branch: "main".into(),
             prompt: "verifier forging approval".into(),
+            idempotency_key: None,
             approvals: vec![wrong_role_verifier],
         })
         .await;
@@ -568,7 +669,7 @@ async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch() {
     ));
     assert_eq!(env.executor.dispatches(), 0);
 
-    // 3. Approval signed by Worker KMS key (wrong role) -> rejected before dispatch.
+    // 3. Approval signed by Worker KMS key (wrong role) -> rejected before admission, no Failed row.
     let wrong_role_worker = env.sign_approval(
         "owner/repo-c",
         "main",
@@ -576,11 +677,13 @@ async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch() {
         JULES_MODULE_ID,
         &env.worker_kms.key,
     );
+    let intent_c = TestEnv::build_intent("owner/repo-c", "main", "worker forging approval", None);
     let resp_worker = service
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo-c".into(),
             branch: "main".into(),
             prompt: "worker forging approval".into(),
+            idempotency_key: None,
             approvals: vec![wrong_role_worker],
         })
         .await;
@@ -590,6 +693,466 @@ async fn daemon_rejects_unapproved_and_wrong_role_requests_before_dispatch() {
             if code == "pre_dispatch_rejected" && message.contains("expected Approver")
     ));
     assert_eq!(env.executor.dispatches(), 0);
+
+    // 4. Malformed hex signature -> rejected before admission, no Failed row written.
+    let intent_malformed = TestEnv::build_intent("owner/repo-d", "main", "malformed sig", None);
+    let resp_malformed = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo-d".into(),
+            branch: "main".into(),
+            prompt: "malformed sig".into(),
+            idempotency_key: None,
+            approvals: vec![ApprovalSubmission {
+                key_id: APPROVER_ID.into(),
+                signature_hex: "not-valid-hex!!!".into(),
+            }],
+        })
+        .await;
+    assert!(matches!(
+        resp_malformed,
+        DaemonResponse::Error { ref code, .. } if code == "invalid_approval_signature"
+    ));
+
+    // Confirm malformed approval wrote NO row into SQLite, so a subsequent valid submission succeeds.
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    assert!(
+        sqlite
+            .get_entry(&intent_malformed.operation_id())
+            .unwrap()
+            .is_none(),
+        "malformed approval must not persist a Failed row in SQLite"
+    );
+    let _ = (intent_b, intent_c);
+    let valid_retry = env.sign_approval(
+        "owner/repo-d",
+        "main",
+        "malformed sig",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let retry_resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo-d".into(),
+            branch: "main".into(),
+            prompt: "malformed sig".into(),
+            idempotency_key: None,
+            approvals: vec![valid_retry],
+        })
+        .await;
+    assert!(
+        matches!(retry_resp, DaemonResponse::Ok(_)),
+        "subsequent valid submission after malformed approval must succeed, got {retry_resp:?}"
+    );
+}
+
+#[tokio::test]
+async fn distinct_prompts_on_same_repo_branch_succeed_independently_and_idempotency_key_deduplicates(
+) {
+    let env = TestEnv::new("distinct-prompts");
+    let service = env.build_service().await.unwrap();
+
+    let approval_1 = env.sign_approval(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "first distinct prompt",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp_1 = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "first distinct prompt".into(),
+            idempotency_key: None,
+            approvals: vec![approval_1],
+        })
+        .await;
+    let res_1 = match resp_1 {
+        DaemonResponse::Ok(r) => r,
+        other => panic!("expected Ok for prompt 1, got {other:?}"),
+    };
+
+    let approval_2 = env.sign_approval(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "second distinct prompt",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp_2 = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "second distinct prompt".into(),
+            idempotency_key: None,
+            approvals: vec![approval_2],
+        })
+        .await;
+    let res_2 = match resp_2 {
+        DaemonResponse::Ok(r) => r,
+        other => panic!("expected Ok for prompt 2, got {other:?}"),
+    };
+
+    assert_ne!(res_1.operation_id, res_2.operation_id);
+    assert_eq!(env.executor.dispatches(), 2);
+
+    // Explicit idempotency key replays cached Completed result without a new dispatch.
+    let approval_3 = env.sign_approval_with_key(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "idempotent prompt",
+        Some("req-key-99"),
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp_3a = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "idempotent prompt".into(),
+            idempotency_key: Some("req-key-99".into()),
+            approvals: vec![approval_3.clone()],
+        })
+        .await;
+    assert!(matches!(resp_3a, DaemonResponse::Ok(_)));
+    assert_eq!(env.executor.dispatches(), 3);
+
+    let resp_3b = service
+        .handle_run_session(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "idempotent prompt".into(),
+            idempotency_key: Some("req-key-99".into()),
+            approvals: vec![approval_3],
+        })
+        .await;
+    assert!(matches!(resp_3b, DaemonResponse::Ok(_)));
+    assert_eq!(
+        env.executor.dispatches(),
+        3,
+        "replaying same idempotency_key must not dispatch again"
+    );
+}
+
+#[tokio::test]
+async fn review_required_stays_awaiting_review_until_signed_promote_ipc() {
+    let env = TestEnv::new("review-promote");
+    // Default ReviewPolicy disables auto-accept so valid sessions enter AwaitingReview.
+    let service = env
+        .build_service_with_options(
+            env.executor.clone(),
+            Some(env.default_safety_plane()),
+            ReviewPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let server_handle = tokio::spawn(run_unix_server(listener, service.clone(), auth));
+
+    let approval = env.sign_approval(
+        "rafael-arkhe/quadratic-agi",
+        "main",
+        "needs human review",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let run_resp = send_ipc(
+        &env.socket_path,
+        &DaemonRequest::RunSession(RunSessionRequest {
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            prompt: "needs human review".into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        }),
+    )
+    .await;
+    let awaiting = match run_resp {
+        DaemonResponse::Ok(r) => r,
+        other => panic!("expected Ok(AwaitingReview), got {other:?}"),
+    };
+    let awaiting_op_id = awaiting
+        .operation_id
+        .expect("operation_id must be populated");
+    assert_eq!(
+        awaiting.lifecycle_status.as_deref(),
+        Some("awaiting_review")
+    );
+    assert!(!awaiting.promoted);
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    assert_eq!(
+        sqlite.get_status(&awaiting_op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // Wrong-role (Verifier) promotion signature must fail closed.
+    let bad_promo = env.sign_promotion(
+        &awaiting_op_id,
+        &awaiting.wer.record_hash,
+        VERIFIER_ID,
+        &env.verifier_key,
+    );
+    let rejected_promo = send_ipc(
+        &env.socket_path,
+        &DaemonRequest::Promote(PromoteRequest {
+            operation_id: awaiting_op_id.to_hex(),
+            approval: bad_promo,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        rejected_promo,
+        DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"
+    ));
+    assert_eq!(
+        sqlite.get_status(&awaiting_op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // Valid SignerRole::Approver promotion signature promotes to Completed.
+    let valid_promo = env.sign_promotion(
+        &awaiting_op_id,
+        &awaiting.wer.record_hash,
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let promo_resp = send_ipc(
+        &env.socket_path,
+        &DaemonRequest::Promote(PromoteRequest {
+            operation_id: awaiting_op_id.to_hex(),
+            approval: valid_promo,
+        }),
+    )
+    .await;
+    let promoted = match promo_resp {
+        DaemonResponse::Ok(r) => r,
+        other => panic!("expected promoted Ok, got {other:?}"),
+    };
+    assert_eq!(promoted.lifecycle_status.as_deref(), Some("completed"));
+    assert!(promoted.promoted);
+    assert_eq!(promoted.approved_by.as_deref(), Some(APPROVER_ID));
+    assert!(promoted.promotion_approval_hash.is_some());
+    assert_eq!(
+        sqlite.get_status(&awaiting_op_id).unwrap(),
+        Some(Status::Completed)
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn ambiguous_dispatch_and_post_dispatch_failures_transition_to_manual_reconciliation_and_reconcile_cleanly(
+) {
+    let env = TestEnv::new("reconcile-flow");
+    let service = env.build_service().await.unwrap();
+
+    // 1. Ambiguous create_session failure -> ManualReconciliationRequired with no session_name.
+    env.executor.set_create_mode(CreateMode::AmbiguousError(
+        "connection reset mid-POST".into(),
+    ));
+    let intent_amb = TestEnv::build_intent("owner/repo", "main", "ambiguous op", None);
+    let approval_amb = env.sign_approval(
+        "owner/repo",
+        "main",
+        "ambiguous op",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp_amb = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "ambiguous op".into(),
+            idempotency_key: None,
+            approvals: vec![approval_amb],
+        })
+        .await;
+    assert!(matches!(
+        resp_amb,
+        DaemonResponse::Error { ref code, .. } if code == "dispatch_ambiguous"
+    ));
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let amb_entry = sqlite
+        .get_entry(&intent_amb.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(amb_entry.status, Status::ManualReconciliationRequired);
+    assert!(amb_entry.session_name.is_none());
+
+    // 2. Successful create_session followed by post-dispatch wait failure ->
+    //    ManualReconciliationRequired WITH session_name durably recorded.
+    env.executor.set_create_mode(CreateMode::Ok);
+    env.executor
+        .set_wait_mode(WaitMode::PostDispatchError("stream disconnected".into()));
+    let intent_post = TestEnv::build_intent("owner/repo", "main", "post dispatch op", None);
+    let approval_post = env.sign_approval(
+        "owner/repo",
+        "main",
+        "post dispatch op",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp_post = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "post dispatch op".into(),
+            idempotency_key: None,
+            approvals: vec![approval_post],
+        })
+        .await;
+    assert!(matches!(
+        resp_post,
+        DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+    ));
+
+    let post_entry = sqlite
+        .get_entry(&intent_post.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_entry.status, Status::ManualReconciliationRequired);
+    let persisted_session = post_entry
+        .session_name
+        .clone()
+        .expect("session_name must be persisted immediately after create_session");
+
+    // 3. Reconcile over IPC polls the persisted session and transitions it to Completed,
+    //    while leaving the session-less ambiguous entry in ManualReconciliationRequired.
+    env.executor.set_poll_status(
+        &persisted_session,
+        RemoteSessionStatus::Completed(mock_executed_session(&persisted_session)),
+    );
+    let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+    let server_handle = tokio::spawn(run_unix_server(listener, service.clone(), auth));
+
+    let reconcile_resp = send_ipc(&env.socket_path, &DaemonRequest::Reconcile).await;
+    let outcomes = match reconcile_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+    assert_eq!(env.executor.polls(), 1);
+    let post_op_hex = intent_post.operation_id().to_hex();
+    let amb_op_hex = intent_amb.operation_id().to_hex();
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
+    )));
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::RequiresOperatorResolution { operation_id, .. } if *operation_id == amb_op_hex
+    )));
+
+    assert_eq!(
+        sqlite.get_status(&intent_post.operation_id()).unwrap(),
+        Some(Status::Completed)
+    );
+    assert_eq!(
+        sqlite.get_status(&intent_amb.operation_id()).unwrap(),
+        Some(Status::ManualReconciliationRequired)
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before_dispatch() {
+    // 1. Out-of-process safety plane vetoes request -> REJECTED_AUTHORITY_VIOLATION, 0 dispatches.
+    let env_veto = TestEnv::new("sp-veto");
+    let veto_sock = env_veto
+        .safety_plane_socket_path
+        .with_file_name(format!("veto-{}.sock", std::process::id()));
+    let _ = spawn_safety_plane_server(
+        veto_sock.clone(),
+        env_veto.sidecar.clone(),
+        true,
+        Duration::ZERO,
+    );
+    let veto_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+        &veto_sock,
+        DEFAULT_SAFETY_PLANE_TIMEOUT,
+    ));
+    let service_veto = env_veto
+        .build_service_with_options(
+            env_veto.executor.clone(),
+            Some(veto_plane),
+            ReviewPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    let approval = env_veto.sign_approval(
+        "owner/repo",
+        "main",
+        "vetoed prompt",
+        APPROVER_ID,
+        &env_veto.approver_key,
+    );
+    let resp_veto = service_veto
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "vetoed prompt".into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    assert!(
+        matches!(
+            resp_veto,
+            DaemonResponse::Error { ref code, .. } if code == "REJECTED_AUTHORITY_VIOLATION"
+        ),
+        "expected REJECTED_AUTHORITY_VIOLATION on veto, got {resp_veto:?}"
+    );
+    assert_eq!(env_veto.executor.dispatches(), 0);
+    let _ = std::fs::remove_file(&veto_sock);
+
+    // 2. Disconnected / missing safety plane socket -> fail closed with REJECTED_AUTHORITY_VIOLATION.
+    let env_disc = TestEnv::new("sp-disconnect");
+    let missing_sock = env_disc
+        .safety_plane_socket_path
+        .with_file_name(format!("missing-sp-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&missing_sock);
+    let disc_plane: Arc<dyn IndependentSafetyPlane> = Arc::new(UnixSocketSafetyPlane::new(
+        &missing_sock,
+        Duration::from_millis(200),
+    ));
+    let service_disc = env_disc
+        .build_service_with_options(
+            env_disc.executor.clone(),
+            Some(disc_plane),
+            ReviewPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    let approval_disc = env_disc.sign_approval(
+        "owner/repo",
+        "main",
+        "disconnected safety plane prompt",
+        APPROVER_ID,
+        &env_disc.approver_key,
+    );
+    let resp_disc = service_disc
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "disconnected safety plane prompt".into(),
+            idempotency_key: None,
+            approvals: vec![approval_disc],
+        })
+        .await;
+    assert!(
+        matches!(
+            resp_disc,
+            DaemonResponse::Error { ref code, .. } if code == "REJECTED_AUTHORITY_VIOLATION"
+        ),
+        "expected REJECTED_AUTHORITY_VIOLATION on disconnect, got {resp_disc:?}"
+    );
+    assert_eq!(env_disc.executor.dispatches(), 0);
 }
 
 #[tokio::test]
@@ -634,6 +1197,7 @@ async fn daemon_fails_closed_on_invalid_trust_root_unreachable_kms_and_worker_ke
             repo: "owner/repo-d".into(),
             branch: "main".into(),
             prompt: "runtime kms outage".into(),
+            idempotency_key: None,
             approvals: vec![approval],
         })
         .await;
@@ -657,6 +1221,7 @@ async fn ipc_enforces_peer_uid_authentication_and_frame_size_limits() {
             repo: "owner/repo".into(),
             branch: "main".into(),
             prompt: "unauthorized uid".into(),
+            idempotency_key: None,
             approvals: vec![],
         }),
         DaemonRequest::Health,
@@ -747,17 +1312,26 @@ struct BlockingSessionExecutor {
     entered: Arc<Notify>,
     release: Arc<Notify>,
     hang_forever: bool,
-    verifier_key: SigningKey,
 }
 
 #[async_trait]
 impl SessionExecutor for BlockingSessionExecutor {
-    async fn execute_permitted_session(
+    async fn create_session(
         &self,
         _permit: &DispatchPermit,
         _prompt: &str,
         _repo: &str,
         _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        Ok(CreatedSession {
+            session_name: "sessions/mock-blocking-1".into(),
+            session_url: Some("https://jules.example/sessions/mock-blocking-1".into()),
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
         self.entered.notify_waiters();
         if self.hang_forever {
@@ -765,74 +1339,47 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
-        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+fn drained() {}\n".to_string();
-        let mut quote = SessionAttestationQuote {
-            session_name: "sessions/mock-blocking-1".into(),
-            provider: "tee-confidential-vm".into(),
-            quote_digest: ContentHash::hash(b"tee-quote-blocking"),
-            diff_digest: ContentHash::hash(diff.as_bytes()),
-            issued_at: Timestamp::from_secs(1_700_000_050),
-            signer_key_id: VERIFIER_ID.into(),
-            signature_hex: String::new(),
-        };
-        let payload = quote.signing_payload().unwrap();
-        quote.signature_hex = hex::encode(self.verifier_key.sign(payload.as_bytes()).to_bytes());
-        let vm_attestation = quote.canonical_json().unwrap();
-        Ok(ExecutedSession {
-            session_name: "sessions/mock-blocking-1".into(),
-            plan: serde_json::json!({"plan": "apply fix"}),
-            diff,
-            diff_source: "mock".into(),
-            tests: vec![JulesTestResult {
-                command: "cargo test".into(),
-                stdout: "test result: ok".into(),
-                stderr: String::new(),
-                exit_code: 0,
-            }],
-            vm_attestation: Some("mock-attestation".into()),
-            completed_at: Timestamp::from_secs(1_700_000_050),
-        })
+        Ok(mock_executed_session(session_name))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        Ok(RemoteSessionStatus::Completed(mock_executed_session(
+            session_name,
+        )))
     }
 }
 
 #[tokio::test]
-async fn sqlite_journal_defaults_to_wal_full_sync_and_protects_legacy_json() {
+async fn sqlite_journal_defaults_to_wal_full_sync_and_imports_legacy_json_atomically() {
     let env = TestEnv::new("sqlite-wal-and-legacy");
-    let journal = DaemonJournal::open_sqlite(&env.journal_path).unwrap();
+    let journal = SqliteJournal::open(&env.journal_path).unwrap();
     assert_eq!(journal.journal_mode().unwrap(), "wal");
     // SQLite PRAGMA synchronous = FULL corresponds to numeric value 2.
-    assert_eq!(journal.synchronous_mode().unwrap(), Some(2));
+    assert_eq!(journal.synchronous_mode().unwrap(), 2);
 
-    // Legacy JSON file must not be overwritten when SQLite backend is selected.
     let legacy_path = std::env::temp_dir().join(format!(
         "arkhe-jules-legacy-json-{}-{}.json",
         std::process::id(),
         Timestamp::now().0
     ));
+    let op = ContentHash::hash(b"legacy-op");
+    let params = ContentHash::hash(b"legacy-params");
     {
         let legacy = FileJournal::open(&legacy_path).unwrap();
-        let op = ContentHash::hash(b"legacy-op");
-        let params = ContentHash::hash(b"legacy-params");
         legacy.admit_operation(op, params).unwrap();
     }
-    let original_bytes = std::fs::read(&legacy_path).unwrap();
 
-    let sqlite_err = DaemonJournal::open_with_backend(&legacy_path, JournalBackend::Sqlite);
-    assert!(
-        sqlite_err.is_err(),
-        "opening a legacy JSON file with SQLite backend must fail closed"
-    );
-    assert_eq!(
-        std::fs::read(&legacy_path).unwrap(),
-        original_bytes,
-        "legacy JSON file bytes must remain untouched"
-    );
+    let report = journal.import_legacy_json_file(&legacy_path).unwrap();
+    assert_eq!(report.imported, 1);
+    assert!(!legacy_path.exists());
+    let backup = report.backup_path.unwrap();
+    assert!(backup.exists());
+    assert!(journal.get_entry(&op).unwrap().is_some());
 
-    let file_journal = DaemonJournal::open_with_backend(&legacy_path, JournalBackend::File)
-        .expect("explicit --journal-backend=file must open legacy JSON");
-    assert_eq!(file_journal.journal_mode().unwrap(), "file");
-
-    let _ = std::fs::remove_file(&legacy_path);
+    let _ = std::fs::remove_file(&backup);
     let _ = std::fs::remove_file(format!("{}.lock", legacy_path.display()));
 }
 
@@ -938,7 +1485,6 @@ async fn health_ipc_reports_active_requests_and_rejects_unauthorized_peer() {
         entered: entered.clone(),
         release: release.clone(),
         hang_forever: false,
-        verifier_key: env.verifier_key.clone(),
     });
     let service = env.build_service_with_executor(executor).await.unwrap();
     let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
@@ -970,6 +1516,7 @@ async fn health_ipc_reports_active_requests_and_rejects_unauthorized_peer() {
                 repo: "rafael-arkhe/quadratic-agi".into(),
                 branch: "main".into(),
                 prompt: "check active health".into(),
+                idempotency_key: None,
                 approvals: vec![approval],
             }),
         )
@@ -1042,7 +1589,6 @@ async fn graceful_shutdown_drains_active_session_rejects_new_requests_and_delete
         entered: entered.clone(),
         release: release.clone(),
         hang_forever: false,
-        verifier_key: env.verifier_key.clone(),
     });
     let service = env.build_service_with_executor(executor).await.unwrap();
     let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
@@ -1074,6 +1620,7 @@ async fn graceful_shutdown_drains_active_session_rejects_new_requests_and_delete
                 repo: "rafael-arkhe/quadratic-agi".into(),
                 branch: "main".into(),
                 prompt: "drain active session".into(),
+                idempotency_key: None,
                 approvals: vec![approval],
             }),
         )
@@ -1094,6 +1641,7 @@ async fn graceful_shutdown_drains_active_session_rejects_new_requests_and_delete
             repo: "rafael-arkhe/quadratic-agi".into(),
             branch: "main".into(),
             prompt: "after shutdown".into(),
+            idempotency_key: None,
             approvals: vec![],
         })
         .await;
@@ -1137,7 +1685,6 @@ async fn forced_shutdown_aborts_hanging_session_after_timeout_and_deletes_socket
         entered: entered.clone(),
         release,
         hang_forever: true,
-        verifier_key: env.verifier_key.clone(),
     });
     let service = env.build_service_with_executor(executor).await.unwrap();
     let listener = bind_restricted_unix_listener(&env.socket_path).unwrap();
@@ -1168,6 +1715,7 @@ async fn forced_shutdown_aborts_hanging_session_after_timeout_and_deletes_socket
             repo: "rafael-arkhe/quadratic-agi".into(),
             branch: "main".into(),
             prompt: "hang past timeout".into(),
+            idempotency_key: None,
             approvals: vec![approval],
         }))
         .unwrap();
@@ -1220,4 +1768,474 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn fetch_completed_artifacts_issues_single_activities_request_when_outputs_omit_changeset() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let activities_requests = Arc::new(AtomicUsize::new(0));
+    let activities_requests_server = Arc::clone(&activities_requests);
+
+    let server = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while handled < 2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+            let (status, body) = if path == "/sessions/single-fetch-1" {
+                (
+                    "200 OK",
+                    r#"{"name":"sessions/single-fetch-1","state":"COMPLETED","vmAttestation":"tee-quote-v1:single","updateTime":"2026-12-13T10:00:00Z"}"#.to_string(),
+                )
+            } else if path == "/sessions/single-fetch-1/activities" {
+                let count = activities_requests_server.fetch_add(1, Ordering::SeqCst) + 1;
+                if count > 1 {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":"duplicate activities request"}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "activities": [
+                                {
+                                    "name": "sessions/single-fetch-1/activities/1",
+                                    "artifacts": [
+                                        {
+                                            "planGenerated": {
+                                                "steps": ["patch", "test"]
+                                            }
+                                        },
+                                        {
+                                            "changeSet": {
+                                                "source": "sources/github/owner/repo",
+                                                "gitPatch": {
+                                                    "unidiffPatch": "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n"
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "bashOutput": {
+                                                "command": "cargo test",
+                                                "stdout": "test result: ok",
+                                                "stderr": "",
+                                                "exitCode": 0
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                (
+                    "404 Not Found",
+                    r#"{"error":"unexpected path"}"#.to_string(),
+                )
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            handled += 1;
+        }
+    });
+
+    let executor = JulesSessionExecutor::with_base_url("test-key".into(), format!("http://{addr}"));
+    let polled = executor
+        .poll_session("sessions/single-fetch-1")
+        .await
+        .expect("single-fetch completed session poll must succeed");
+    server.await.unwrap();
+
+    assert_eq!(
+        activities_requests.load(Ordering::SeqCst),
+        1,
+        "fetch_completed_artifacts must send exactly one GET /activities request"
+    );
+
+    match polled {
+        RemoteSessionStatus::Completed(executed) => {
+            assert_eq!(executed.session_name, "sessions/single-fetch-1");
+            assert_eq!(executed.diff_source, "activities.artifacts");
+            assert_eq!(
+                executed.diff,
+                "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n"
+            );
+            assert_eq!(
+                executed.plan,
+                serde_json::json!({ "steps": ["patch", "test"] })
+            );
+            assert_eq!(
+                executed.vm_attestation.as_deref(),
+                Some("tee-quote-v1:single")
+            );
+            assert_eq!(executed.tests.len(), 1);
+            assert_eq!(executed.tests[0].command, "cargo test");
+            assert_eq!(executed.tests[0].exit_code, 0);
+        }
+        other => panic!("expected RemoteSessionStatus::Completed, got {other:?}"),
+    }
+}
+
+struct DelayedPollExecutor {
+    next_session_idx: AtomicUsize,
+    delays: Mutex<HashMap<String, Duration>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl DelayedPollExecutor {
+    fn new() -> Self {
+        Self {
+            next_session_idx: AtomicUsize::new(0),
+            delays: Mutex::new(HashMap::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_delay(&self, session_name: &str, delay: Duration) {
+        self.delays
+            .lock()
+            .unwrap()
+            .insert(session_name.to_string(), delay);
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn reset_concurrency_metrics(&self) {
+        self.in_flight.store(0, Ordering::SeqCst);
+        self.max_in_flight.store(0, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl SessionExecutor for DelayedPollExecutor {
+    async fn create_session(
+        &self,
+        _permit: &DispatchPermit,
+        _prompt: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<CreatedSession, SessionExecutionError> {
+        let idx = self.next_session_idx.fetch_add(1, Ordering::SeqCst);
+        let name = format!("sessions/delayed-{idx}");
+        Ok(CreatedSession {
+            session_url: Some(format!("https://jules.example/{name}")),
+            session_name: name,
+        })
+    }
+
+    async fn wait_for_completion(
+        &self,
+        _session_name: &str,
+    ) -> Result<ExecutedSession, SessionExecutionError> {
+        Err(SessionExecutionError::PostDispatchFailed(
+            "simulated crash before completion".into(),
+        ))
+    }
+
+    async fn poll_session(
+        &self,
+        session_name: &str,
+    ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
+        while active > prev_max {
+            match self.max_in_flight.compare_exchange(
+                prev_max,
+                active,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev_max = actual,
+            }
+        }
+
+        let delay = self
+            .delays
+            .lock()
+            .unwrap()
+            .get(session_name)
+            .copied()
+            .unwrap_or(Duration::ZERO);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(RemoteSessionStatus::Completed(mock_executed_session(
+            session_name,
+        )))
+    }
+}
+
+async fn seed_manual_reconciliation_rows(
+    env: &TestEnv,
+    service: &DaemonService,
+    count: usize,
+) -> Vec<(ContentHash, String)> {
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let mut seeded = Vec::with_capacity(count);
+    for idx in 0..count {
+        let prompt = format!("reconcile parallel row {idx}");
+        let intent = TestEnv::build_intent("owner/repo", "main", &prompt, None);
+        let approval = env.sign_approval(
+            "owner/repo",
+            "main",
+            &prompt,
+            APPROVER_ID,
+            &env.approver_key,
+        );
+        let resp = service
+            .handle_run_session(RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt,
+                idempotency_key: None,
+                approvals: vec![approval],
+            })
+            .await;
+        assert!(matches!(
+            resp,
+            DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+        ));
+        let entry = sqlite
+            .get_entry(&intent.operation_id())
+            .unwrap()
+            .expect("seeded row must exist");
+        assert_eq!(entry.status, Status::ManualReconciliationRequired);
+        let session_name = entry
+            .session_name
+            .expect("seeded row must persist session_name");
+        seeded.push((intent.operation_id(), session_name));
+    }
+    seeded
+}
+
+#[tokio::test]
+async fn bounded_parallel_reconcile_runs_concurrently_without_stalling_behind_slow_session_and_preserves_order(
+) {
+    let env = TestEnv::new("reconcile-parallel-order");
+    let executor = Arc::new(DelayedPollExecutor::new());
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal,
+        env.worker_kms.clone(),
+        executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(policy.clone())
+    .with_reconcile_concurrency(4);
+
+    let seeded = seed_manual_reconciliation_rows(&env, &service, 6).await;
+    // Row 0 is deliberately much slower than rows 1..=5, yet must remain first in outcomes.
+    executor.set_delay(&seeded[0].1, Duration::from_millis(350));
+    for (_, session_name) in &seeded[1..] {
+        executor.set_delay(session_name, Duration::from_millis(90));
+    }
+
+    let expected_order: Vec<String> = SqliteJournal::open(&env.journal_path)
+        .unwrap()
+        .list_reconcilable()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.operation_id.to_hex())
+        .collect();
+    assert_eq!(expected_order.len(), 6);
+
+    let started = std::time::Instant::now();
+    let resp = service.handle_reconcile().await;
+    let elapsed = started.elapsed();
+
+    let outcomes = match resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected DaemonResponse::Reconciled, got {other:?}"),
+    };
+    assert_eq!(outcomes.len(), 6);
+
+    let actual_order: Vec<String> = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            ReconcileOutcome::Completed { operation_id, .. } => operation_id.clone(),
+            other => panic!("expected Completed outcome, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        actual_order, expected_order,
+        "reconcile outcomes must preserve exact created_at ASC order"
+    );
+
+    let peak = executor.max_in_flight();
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded concurrency in 2..=4, observed peak={peak}"
+    );
+    // Serial sum would be 350 + 5*90 = 800ms; bounded parallel should finish near 350ms.
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "expected bounded-parallel pass to stay near slowest row (~350ms), took {elapsed:?}"
+    );
+
+    // Also verify concurrency=0 clamps to 1 without deadlocking.
+    let env_zero = TestEnv::new("reconcile-concurrency-zero");
+    let exec_zero = Arc::new(DelayedPollExecutor::new());
+    let journal_zero = Arc::new(SqliteJournal::open(&env_zero.journal_path).unwrap());
+    let service_zero = DaemonService::try_new(
+        &env_zero.manifest,
+        &env_zero.root_signing_key.verifying_key(),
+        env_zero.policy_digest,
+        journal_zero,
+        env_zero.worker_kms.clone(),
+        exec_zero.clone(),
+        Some(env_zero.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env_zero.diff_verifier.clone())
+    .with_review_policy(policy)
+    .with_reconcile_concurrency(0);
+
+    let seeded_zero = seed_manual_reconciliation_rows(&env_zero, &service_zero, 2).await;
+    for (_, session_name) in &seeded_zero {
+        exec_zero.set_delay(session_name, Duration::from_millis(30));
+    }
+    let resp_zero = tokio::time::timeout(Duration::from_secs(3), service_zero.handle_reconcile())
+        .await
+        .expect("concurrency=0 must clamp to 1 and never deadlock");
+    match resp_zero {
+        DaemonResponse::Reconciled { outcomes } => assert_eq!(outcomes.len(), 2),
+        other => panic!("expected Reconciled, got {other:?}"),
+    }
+    assert_eq!(
+        exec_zero.max_in_flight(),
+        1,
+        "clamped concurrency=0 must execute at most 1 row at a time"
+    );
+}
+
+#[tokio::test]
+async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
+    const SESSION_COUNT: usize = 8;
+    const PER_SESSION_DELAY: Duration = Duration::from_millis(80);
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+
+    // Baseline serial run (concurrency = 1)
+    let serial_env = TestEnv::new("bench-reconcile-serial");
+    let serial_exec = Arc::new(DelayedPollExecutor::new());
+    let serial_journal = Arc::new(SqliteJournal::open(&serial_env.journal_path).unwrap());
+    let serial_service = DaemonService::try_new(
+        &serial_env.manifest,
+        &serial_env.root_signing_key.verifying_key(),
+        serial_env.policy_digest,
+        serial_journal,
+        serial_env.worker_kms.clone(),
+        serial_exec.clone(),
+        Some(serial_env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(serial_env.diff_verifier.clone())
+    .with_review_policy(policy.clone())
+    .with_reconcile_concurrency(1);
+
+    let serial_rows =
+        seed_manual_reconciliation_rows(&serial_env, &serial_service, SESSION_COUNT).await;
+    for (_, session_name) in &serial_rows {
+        serial_exec.set_delay(session_name, PER_SESSION_DELAY);
+    }
+    serial_exec.reset_concurrency_metrics();
+    let serial_start = std::time::Instant::now();
+    let serial_resp = serial_service.handle_reconcile().await;
+    let serial_elapsed = serial_start.elapsed();
+    assert!(matches!(
+        serial_resp,
+        DaemonResponse::Reconciled { ref outcomes } if outcomes.len() == SESSION_COUNT
+    ));
+    assert_eq!(serial_exec.max_in_flight(), 1);
+
+    // Bounded-parallel run (DEFAULT_RECONCILE_CONCURRENCY = 8)
+    let parallel_env = TestEnv::new("bench-reconcile-parallel");
+    let parallel_exec = Arc::new(DelayedPollExecutor::new());
+    let parallel_journal = Arc::new(SqliteJournal::open(&parallel_env.journal_path).unwrap());
+    let parallel_service = DaemonService::try_new(
+        &parallel_env.manifest,
+        &parallel_env.root_signing_key.verifying_key(),
+        parallel_env.policy_digest,
+        parallel_journal,
+        parallel_env.worker_kms.clone(),
+        parallel_exec.clone(),
+        Some(parallel_env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(parallel_env.diff_verifier.clone())
+    .with_review_policy(policy)
+    .with_reconcile_concurrency(DEFAULT_RECONCILE_CONCURRENCY);
+
+    let parallel_rows =
+        seed_manual_reconciliation_rows(&parallel_env, &parallel_service, SESSION_COUNT).await;
+    for (_, session_name) in &parallel_rows {
+        parallel_exec.set_delay(session_name, PER_SESSION_DELAY);
+    }
+    parallel_exec.reset_concurrency_metrics();
+    let parallel_start = std::time::Instant::now();
+    let parallel_resp = parallel_service.handle_reconcile().await;
+    let parallel_elapsed = parallel_start.elapsed();
+    assert!(matches!(
+        parallel_resp,
+        DaemonResponse::Reconciled { ref outcomes } if outcomes.len() == SESSION_COUNT
+    ));
+
+    let speedup = serial_elapsed.as_secs_f64() / parallel_elapsed.as_secs_f64();
+    eprintln!(
+        "[reconcile benchmark] N={SESSION_COUNT}, delay={}ms | serial={}ms (max_in_flight={}) | bounded_parallel(K={DEFAULT_RECONCILE_CONCURRENCY})={}ms (max_in_flight={}) | speedup={speedup:.2}x",
+        PER_SESSION_DELAY.as_millis(),
+        serial_elapsed.as_millis(),
+        serial_exec.max_in_flight(),
+        parallel_elapsed.as_millis(),
+        parallel_exec.max_in_flight(),
+    );
+
+    assert!(
+        parallel_exec.max_in_flight() >= 2,
+        "bounded-parallel pass must execute sessions concurrently"
+    );
+    assert!(
+        parallel_elapsed * 2 < serial_elapsed,
+        "expected >2x wall-clock speedup: serial={serial_elapsed:?}, parallel={parallel_elapsed:?}"
+    );
 }

@@ -8,11 +8,11 @@ use std::time::Duration;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
-use crate::mmr::MmrConsistencyProof;
+use crate::mmr::{record_leaf_digest, verify_inclusion_proof_checked, MmrConsistencyProof};
 use crate::spiffe::{extract_spiffe_ids_from_cert_der, SpiffeIdentity};
 use crate::types::{
-    EvidentialError, EvidentialReceipt, EvidentialRecord, PinnedEnclaveTrust, RpcRequest,
-    RpcResponse, SignedCheckpoint,
+    decode_32, EvidentialError, EvidentialReceipt, EvidentialRecord, PinnedEnclaveTrust,
+    RpcRequest, RpcResponse, SignedCheckpoint,
 };
 
 /// Append-only client trait used by operational runtimes (`ArkheKernel`,
@@ -282,17 +282,84 @@ fn map_io_error(phase: &str, err: std::io::Error) -> EvidentialError {
     }
 }
 
+fn verify_append_receipt(
+    expected_payload_hash: &blake3::Hash,
+    receipt: &EvidentialReceipt,
+    pinned_trust: &PinnedEnclaveTrust,
+) -> Result<(), EvidentialError> {
+    // Verify hardware attestation + pinned ML-DSA-65 key + witness quorum.
+    receipt.checkpoint.verify_pinned(pinned_trust)?;
+
+    let rec = &receipt.record;
+    if rec.timestamp == 0 {
+        return Err(EvidentialError::ChainIntegrity(
+            "enclave returned zero timestamp".to_string(),
+        ));
+    }
+    if blake3::hash(&rec.payload) != *expected_payload_hash {
+        return Err(EvidentialError::ChainIntegrity(
+            "receipt payload does not match submitted payload".to_string(),
+        ));
+    }
+    if EvidentialRecord::compute_hash(&rec.prev_hash, &rec.payload) != rec.hash {
+        return Err(EvidentialError::ChainIntegrity(
+            "receipt record hash does not match computed hash".to_string(),
+        ));
+    }
+    if EvidentialRecord::compute_record_hash(rec.index, rec.timestamp, &rec.prev_hash, &rec.payload)
+        != rec.record_hash
+    {
+        return Err(EvidentialError::ChainIntegrity(
+            "receipt record_hash does not match computed record_hash".to_string(),
+        ));
+    }
+    if receipt.tree_size != receipt.checkpoint.tree_size {
+        return Err(EvidentialError::ChainIntegrity(format!(
+            "receipt tree_size ({}) does not match checkpoint tree_size ({})",
+            receipt.tree_size, receipt.checkpoint.tree_size
+        )));
+    }
+    if receipt.mmr_root_hex != receipt.checkpoint.mmr_root_hex {
+        return Err(EvidentialError::ChainIntegrity(
+            "receipt mmr_root_hex does not match checkpoint mmr_root_hex".to_string(),
+        ));
+    }
+    if rec.index >= receipt.tree_size {
+        return Err(EvidentialError::ChainIntegrity(format!(
+            "receipt record index ({}) is out of bounds for tree_size ({})",
+            rec.index, receipt.tree_size
+        )));
+    }
+    if receipt.inclusion_proof.leaf_index != rec.index {
+        return Err(EvidentialError::ChainIntegrity(format!(
+            "inclusion proof leaf_index ({}) does not match record index ({})",
+            receipt.inclusion_proof.leaf_index, rec.index
+        )));
+    }
+    if receipt.inclusion_proof.total_leaves != receipt.tree_size {
+        return Err(EvidentialError::ChainIntegrity(format!(
+            "inclusion proof total_leaves ({}) does not match tree_size ({})",
+            receipt.inclusion_proof.total_leaves, receipt.tree_size
+        )));
+    }
+
+    let leaf_digest = record_leaf_digest(&rec.mmr_leaf_bytes());
+    let mmr_root = decode_32(&receipt.checkpoint.mmr_root_hex)?;
+    verify_inclusion_proof_checked(&leaf_digest, &receipt.inclusion_proof, &mmr_root).map_err(
+        |e| {
+            EvidentialError::ChainIntegrity(format!("MMR inclusion proof verification failed: {e}"))
+        },
+    )?;
+
+    Ok(())
+}
+
 impl EvidentialLogClient for MtlsEvidentialLogClient {
     fn append(&self, payload: Vec<u8>) -> Result<EvidentialReceipt, EvidentialError> {
+        let expected_payload_hash = blake3::hash(&payload);
         match self.rpc(RpcRequest::Append { payload })? {
             RpcResponse::Receipt(receipt) => {
-                // Verify hardware attestation + pinned ML-DSA-65 key + witness quorum.
-                receipt.checkpoint.verify_pinned(&self.pinned_trust)?;
-                if receipt.record.timestamp == 0 {
-                    return Err(EvidentialError::ChainIntegrity(
-                        "enclave returned zero timestamp".to_string(),
-                    ));
-                }
+                verify_append_receipt(&expected_payload_hash, &receipt, &self.pinned_trust)?;
                 Ok(receipt)
             }
             RpcResponse::Err(e) => Err(EvidentialError::Rejected(e)),
@@ -356,5 +423,95 @@ impl EvidentialLogClient for MtlsEvidentialLogClient {
             RpcResponse::Err(e) => Err(EvidentialError::Rejected(e)),
             _ => Err(EvidentialError::Rejected("unexpected response".to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simulator::LocalDevSimulatorClient;
+
+    fn sample_receipt() -> (blake3::Hash, EvidentialReceipt, PinnedEnclaveTrust) {
+        let sim = LocalDevSimulatorClient::new();
+        let _ = sim.append(b"first-entry".to_vec()).expect("append 1");
+        let payload = b"second-entry-payload".to_vec();
+        let expected_hash = blake3::hash(&payload);
+        let receipt = sim.append(payload).expect("append 2");
+        (expected_hash, receipt, sim.pinned_trust().clone())
+    }
+
+    #[test]
+    fn accepts_valid_append_receipt() {
+        let (expected_hash, receipt, trust) = sample_receipt();
+        assert!(verify_append_receipt(&expected_hash, &receipt, &trust).is_ok());
+    }
+
+    #[test]
+    fn rejects_tampered_payload() {
+        let (_expected_hash, receipt, trust) = sample_receipt();
+        let different_hash = blake3::hash(b"different-submitted-payload");
+        assert!(matches!(
+            verify_append_receipt(&different_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_mutated_record_hashes() {
+        let (expected_hash, mut receipt, trust) = sample_receipt();
+        receipt.record.hash[0] ^= 0xFF;
+        assert!(matches!(
+            verify_append_receipt(&expected_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
+
+        let (expected_hash, mut receipt, trust) = sample_receipt();
+        receipt.record.record_hash[0] ^= 0xFF;
+        assert!(matches!(
+            verify_append_receipt(&expected_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_mismatched_checkpoint_metadata() {
+        let (expected_hash, mut receipt, trust) = sample_receipt();
+        receipt.tree_size += 1;
+        assert!(matches!(
+            verify_append_receipt(&expected_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
+
+        let (expected_hash, mut receipt, trust) = sample_receipt();
+        receipt.mmr_root_hex = "00".repeat(32);
+        assert!(matches!(
+            verify_append_receipt(&expected_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
+
+        let (expected_hash, mut receipt, trust) = sample_receipt();
+        receipt.inclusion_proof.leaf_index = 0;
+        assert!(matches!(
+            verify_append_receipt(&expected_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
+
+        let (expected_hash, mut receipt, trust) = sample_receipt();
+        receipt.inclusion_proof.total_leaves += 1;
+        assert!(matches!(
+            verify_append_receipt(&expected_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_inclusion_proof() {
+        let (expected_hash, mut receipt, trust) = sample_receipt();
+        assert!(!receipt.inclusion_proof.hashes.is_empty());
+        receipt.inclusion_proof.hashes[0][0] ^= 0x01;
+        assert!(matches!(
+            verify_append_receipt(&expected_hash, &receipt, &trust),
+            Err(EvidentialError::ChainIntegrity(_))
+        ));
     }
 }

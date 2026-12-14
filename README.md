@@ -23,7 +23,7 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 
 ### 2. Crate de Especificação e Protocolo (`crates/arkhe-mmr`)
 - **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).
-- **Camada P2P consolidada**: Todos os crates, serviços, contratos Solidity e o guest zkVM da camada P2P foram consolidados em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) como fonte canônica única.
+- **Camada P2P consolidada (`arkhe-openclaw`, `arkhe-ann-spec` e crates L1–L4)**: Todos os crates, serviços, contratos Solidity e o guest zkVM da camada P2P foram consolidados em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) como fonte canônica única conforme `architecture-registry.toml`.
 
 ### 3. Artefatos Selados (`arkhe-t0/`, `arkhe-t1/`)
 - **`arkhe-t0/`**: Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), com scripts de verificação (`verify_t0.sh` e `test_verify_t0.sh`).
