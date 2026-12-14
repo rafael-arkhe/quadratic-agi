@@ -1,9 +1,17 @@
+[tool.uv]
+# `boolcrypt` é uma dependência de pesquisa (SageMath/fora do PyPI) declarada
+# como extra opcional em `quadratic-agi`; excluí-la da resolução do uv mantém
+# `uv.lock` reproduzível sem remover o extra `[boolcrypt]` do pacote.
+exclude-dependencies = ["boolcrypt"]
+
 [tool.uv.workspace]
 members = [
+    "packages/agievm-client",
     "packages/arkhe-attestation",
     "packages/q-agi",
     "packages/quadratic-agi",
     "tools/cross_verification",
+    "tools/agievm_verifier",
     "causal-topological-blockchain",
 ]
 
@@ -16,3 +24,11 @@ dev = [
     "pytest>=8.0",
     "scipy>=1.15.3",
 ]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+ignore = ["E501"]

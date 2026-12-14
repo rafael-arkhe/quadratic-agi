@@ -243,7 +243,8 @@ mod tests {
 
     fn verifier_keys() -> (SigningKey, TrustedKeyRegistry) {
         let key = SigningKey::from_bytes(&[7u8; 32]);
-        let mut keys = TrustedKeyRegistry::new();
+        let mut keys =
+            TrustedKeyRegistry::try_new(ContentHash::hash(b"router-test-weights")).unwrap();
         keys.register(VERIFIER_ID, SignerRole::Verifier, key.verifying_key());
         (key, keys)
     }
@@ -396,6 +397,8 @@ mod tests {
         let bundle = signed_bundle(&record, vec![], true, &key, VERIFIER_ID);
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
+            max_failed_tests_for_review: 1,
+            reject_on_any_failure: false,
             ..ReviewPolicy::default()
         });
         assert_eq!(
@@ -437,6 +440,37 @@ mod tests {
             max_diff_digest_allowed_to_autaccept: true,
             max_failed_tests_for_review: 1,
             reject_on_any_failure: true,
+            ..ReviewPolicy::default()
+        });
+        assert_eq!(
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn rejects_record_with_mismatched_diff_digest() {
+        let (key, keys) = verifier_keys();
+        let mut record = sample_record();
+        record.diff_digest = ContentHash::hash(b"tampered");
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+        assert_eq!(
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            ReviewDecision::AutoReject
+        );
+    }
+
+    #[test]
+    fn bundle_passed_false_with_zero_failed_exit_codes_requires_review() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![passing_summary()], false, &key, VERIFIER_ID);
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
         assert_eq!(
