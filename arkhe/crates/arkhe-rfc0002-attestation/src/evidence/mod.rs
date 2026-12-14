@@ -30,6 +30,50 @@ pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
 pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
+/// Registered FIPS 204 context string for RFC-0002 ML-DSA-65 signatures (`Fips204Context::Rfc0002V1`).
+pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
+
+/// Structured warning code emitted when `ContextPolicy::LegacyAudit` accepts a pre-cutover
+/// RFC-0002 ML-DSA-65 signature created with an empty (`&[]`) FIPS 204 context.
+pub const RFC0002_LEGACY_EMPTY_CONTEXT_USED: &str = "RFC0002_LEGACY_EMPTY_CONTEXT_USED";
+
+/// Sunset date for `legacy-fips204-context-audit` fallback verification.
+pub const LEGACY_FIPS204_CONTEXT_SUNSET_DATE: &str = "2027-06-30";
+
+/// Tracking ticket for removing `legacy-fips204-context-audit`.
+pub const LEGACY_FIPS204_CONTEXT_REMOVAL_TICKET: &str = "ARKHE-FIPS204-LEGACY-SUNSET";
+
+/// FIPS 204 context verification policy.
+///
+/// Defaults to [`ContextPolicy::Strict`], which requires `FIPS204_CTX_RFC0002_V1`
+/// and rejects empty (`&[]`) or mismatched contexts fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextPolicy {
+    /// Strict mode (default): require the canonical registered FIPS 204 context.
+    #[default]
+    Strict,
+    /// Opt-in legacy audit mode for verifying pre-cutover signatures created with `&[]`.
+    /// Sunset date: `2027-06-30` (`ARKHE-FIPS204-LEGACY-SUNSET`).
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    LegacyAudit,
+}
+
+/// Structured warning emitted when a legacy context fallback is used during audit verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyContextWarning {
+    pub code: String,
+    pub message: String,
+    pub sunset_date: String,
+    pub removal_ticket: String,
+}
+
+/// Result of policy-aware ML-DSA-65 signature verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationOutcome {
+    pub verified: bool,
+    pub warnings: Vec<LegacyContextWarning>,
+}
+
 /// Exact Ed25519 key and signature lengths.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ED25519_SECRET_KEY_LEN: usize = 32;
@@ -205,7 +249,10 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
-/// Signs `message` with a 4032-byte FIPS 204 ML-DSA-65 secret key.
+/// Signs `message` with a 4032-byte FIPS 204 ML-DSA-65 secret key using the registered
+/// `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`) context.
+///
+/// Active signers always emit the registered non-empty context (never `&[]`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, EvidenceError> {
     let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
         secret_key
@@ -217,12 +264,13 @@ pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, Eviden
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     let sig = sk
-        .try_sign(message, &[])
+        .try_sign(message, FIPS204_CTX_RFC0002_V1)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     Ok(sig.to_vec())
 }
 
-/// Strictly verifies a FIPS 204 ML-DSA-65 signature (1952-byte pubkey, 3309-byte signature).
+/// Strictly verifies a FIPS 204 ML-DSA-65 signature (1952-byte pubkey, 3309-byte signature)
+/// under `FIPS204_CTX_RFC0002_V1`.
 /// `trusted_keys` MUST be non-empty and contain `public_key` (fail-closed).
 pub fn verify_mldsa65(
     public_key: &[u8],
@@ -230,26 +278,74 @@ pub fn verify_mldsa65(
     signature: &[u8],
     trusted_keys: &[Vec<u8>],
 ) -> bool {
+    verify_mldsa65_with_policy(
+        public_key,
+        message,
+        signature,
+        trusted_keys,
+        ContextPolicy::Strict,
+    )
+    .verified
+}
+
+/// Verifies a FIPS 204 ML-DSA-65 signature under an explicit [`ContextPolicy`].
+///
+/// Under [`ContextPolicy::Strict`], only `FIPS204_CTX_RFC0002_V1` is accepted.
+/// Under `ContextPolicy::LegacyAudit` (requires Cargo feature `legacy-fips204-context-audit`),
+/// if canonical context verification fails, a fallback check against `&[]` is attempted and,
+/// when valid, emits a [`RFC0002_LEGACY_EMPTY_CONTEXT_USED`] warning.
+pub fn verify_mldsa65_with_policy(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    trusted_keys: &[Vec<u8>],
+    policy: ContextPolicy,
+) -> VerificationOutcome {
+    let rejected = VerificationOutcome {
+        verified: false,
+        warnings: Vec::new(),
+    };
     if public_key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
-        return false;
+        return rejected;
     }
     if trusted_keys.is_empty()
         || !trusted_keys
             .iter()
             .any(|k| constant_time_eq(k.as_slice(), public_key))
     {
-        return false;
+        return rejected;
     }
     let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
-        return false;
+        return rejected;
     };
     let Ok(sig_arr): Result<[u8; MLDSA65_SIGNATURE_LEN], _> = signature.try_into() else {
-        return false;
+        return rejected;
     };
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-        return false;
+        return rejected;
     };
-    pk.verify(message, &sig_arr, &[])
+    if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
+        return VerificationOutcome {
+            verified: true,
+            warnings: Vec::new(),
+        };
+    }
+
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    if matches!(policy, ContextPolicy::LegacyAudit) && pk.verify(message, &sig_arr, &[]) {
+        return VerificationOutcome {
+            verified: true,
+            warnings: vec![LegacyContextWarning {
+                code: RFC0002_LEGACY_EMPTY_CONTEXT_USED.to_string(),
+                message: "Verified pre-cutover RFC-0002 ML-DSA-65 signature using legacy empty FIPS 204 context (&[]); expected arkhe-rfc0002-v1.".to_string(),
+                sunset_date: LEGACY_FIPS204_CONTEXT_SUNSET_DATE.to_string(),
+                removal_ticket: LEGACY_FIPS204_CONTEXT_REMOVAL_TICKET.to_string(),
+            }],
+        };
+    }
+
+    let _ = policy;
+    rejected
 }
 
 /// Strictly verifies a FIPS 204 ML-DSA-65 signature against a mandatory non-empty trust root (`trusted_keys`).
@@ -733,6 +829,28 @@ impl TrustStore {
             return false;
         }
         verify_mldsa65(public_key, message, signature, &[public_key.to_vec()])
+    }
+
+    pub fn verify_mldsa65_with_policy(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+        policy: ContextPolicy,
+    ) -> VerificationOutcome {
+        if !self.contains_mldsa65(public_key) {
+            return VerificationOutcome {
+                verified: false,
+                warnings: Vec::new(),
+            };
+        }
+        verify_mldsa65_with_policy(
+            public_key,
+            message,
+            signature,
+            &[public_key.to_vec()],
+            policy,
+        )
     }
 }
 
@@ -1339,5 +1457,107 @@ mod tests {
             evaluate_rfc0002_conformance(&untrusted_items_case, &trusted).unwrap(),
             "NEEDS_VERIFICATION"
         );
+    }
+
+    #[test]
+    fn mldsa65_strict_verification_rejects_empty_and_wrong_contexts() {
+        let msg = b"rfc0002-context-separation-test";
+        let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = pq_sk.as_slice().try_into().unwrap();
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+
+        // Active signer always emits FIPS204_CTX_RFC0002_V1.
+        let strict_sig = sign_mldsa65(&pq_sk, msg).unwrap();
+        let strict_outcome = verify_mldsa65_with_policy(
+            &pq_pk,
+            msg,
+            &strict_sig,
+            std::slice::from_ref(&pq_pk),
+            ContextPolicy::Strict,
+        );
+        assert!(strict_outcome.verified);
+        assert!(strict_outcome.warnings.is_empty());
+
+        // Pre-cutover empty-context signature MUST be rejected in strict mode.
+        let legacy_empty_sig = sk.try_sign(msg, &[]).unwrap();
+        assert!(!verify_mldsa65(
+            &pq_pk,
+            msg,
+            &legacy_empty_sig,
+            std::slice::from_ref(&pq_pk)
+        ));
+        let empty_strict = verify_mldsa65_with_policy(
+            &pq_pk,
+            msg,
+            &legacy_empty_sig,
+            std::slice::from_ref(&pq_pk),
+            ContextPolicy::Strict,
+        );
+        assert!(!empty_strict.verified);
+        assert!(empty_strict.warnings.is_empty());
+
+        // Wrong non-empty context MUST always be rejected.
+        let wrong_ctx_sig = sk.try_sign(msg, b"arkhe-afir-v2").unwrap();
+        assert!(!verify_mldsa65(
+            &pq_pk,
+            msg,
+            &wrong_ctx_sig,
+            std::slice::from_ref(&pq_pk)
+        ));
+    }
+
+    #[cfg(feature = "legacy-fips204-context-audit")]
+    #[test]
+    fn mldsa65_legacy_audit_accepts_empty_context_with_warning_and_rejects_wrong_context() {
+        let msg = b"rfc0002-legacy-audit-test";
+        let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = pq_sk.as_slice().try_into().unwrap();
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+
+        let legacy_empty_sig = sk.try_sign(msg, &[]).unwrap();
+        let outcome = verify_mldsa65_with_policy(
+            &pq_pk,
+            msg,
+            &legacy_empty_sig,
+            std::slice::from_ref(&pq_pk),
+            ContextPolicy::LegacyAudit,
+        );
+        assert!(outcome.verified);
+        assert_eq!(outcome.warnings.len(), 1);
+        assert_eq!(outcome.warnings[0].code, RFC0002_LEGACY_EMPTY_CONTEXT_USED);
+        assert_eq!(
+            outcome.warnings[0].sunset_date,
+            LEGACY_FIPS204_CONTEXT_SUNSET_DATE
+        );
+        assert_eq!(
+            outcome.warnings[0].removal_ticket,
+            LEGACY_FIPS204_CONTEXT_REMOVAL_TICKET
+        );
+
+        // Wrong non-empty context MUST still be rejected even in LegacyAudit mode.
+        let wrong_ctx_sig = sk.try_sign(msg, b"arkhe-afir-v2").unwrap();
+        let wrong_outcome = verify_mldsa65_with_policy(
+            &pq_pk,
+            msg,
+            &wrong_ctx_sig,
+            std::slice::from_ref(&pq_pk),
+            ContextPolicy::LegacyAudit,
+        );
+        assert!(!wrong_outcome.verified);
+        assert!(wrong_outcome.warnings.is_empty());
+    }
+
+    #[test]
+    fn default_manifest_never_enables_legacy_fips204_context_audit() {
+        let cargo_toml = include_str!("../../Cargo.toml");
+        for line in cargo_toml.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("default") && trimmed.contains('=') {
+                assert!(
+                    !trimmed.contains("legacy-fips204-context-audit"),
+                    "arkhe-rfc0002-attestation default feature must never enable legacy-fips204-context-audit"
+                );
+            }
+        }
     }
 }

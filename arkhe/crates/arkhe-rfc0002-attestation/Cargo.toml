@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in legacy audit mode for verifying pre-cutover RFC-0002 ML-DSA-65 signatures
+# created with an empty FIPS 204 context (`&[]`).
+# Sunset date: 2027-06-30 | Removal ticket: ARKHE-FIPS204-LEGACY-SUNSET
+# MUST NOT be enabled in default production builds or release manifests.
+legacy-fips204-context-audit = []
+
 [dependencies]
 blake3.workspace = true
 ed25519-dalek.workspace = true

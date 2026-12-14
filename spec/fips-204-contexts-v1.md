@@ -29,3 +29,21 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 1. **Limite FIPS 204**: O comprimento do contexto `ctx` deve estar entre 1 e 255 bytes conforme a seção 5.2 da FIPS 204 e o registro canônico `Fips204Context::ALL`.
 2. **Determinismo dos Vetores**: Os geradores de vetores ML-DSA-65 (`scripts/generate_afir_vectors.py` e `scripts/generate_rfc0002_vectors.py`) utilizam a implementação de referência `fips204` em modo determinístico (`keygen_from_seed` e `try_sign_with_seed([0u8; 32], message, ctx)`), garantindo saída reproduzível bit a bit entre execuções de CI.
 3. **Alinhamento entre Repositórios**: Esta especificação espelha `docs/FIPS-204-CONTEXTOS.md` no repositório `rafael-arkhe/arkhe`.
+
+## Contexto ML-DSA-87 (`pqc-mldsa87-v1`) e Política de Auditoria Legada
+
+Além dos 11 contextos ML-DSA-65 acima, o registro canônico em `arkhe-verify-primitives` (`rafael-arkhe/arkhe`) inclui o contexto dedicado para assinaturas **ML-DSA-87** do pacote `arkhe-pqc`:
+
+- **Identificador**: `pqc-mldsa87-v1`
+- **Constante canônica**: `FIPS204_CTX_PQC_MLDSA87_V1` (`Fips204Context::PqcMldsa87V1`)
+- **Representação ASCII**: `"arkhe-pqc-mldsa87-v1"`
+- **`fips204_context_hex`**: `"61726b68652d7071632d6d6c64736138372d7631"` (`20` bytes)
+
+### Janela de Depreciação para Auditoria Legada (`legacy-fips204-context-audit`)
+
+- **Assinatura estrita imediata**: Todos os assinadores ativos ML-DSA-65 e ML-DSA-87 emitem exclusivamente contextos não vazios registrados em `Fips204Context`. Não existe flag para gerar assinaturas com contexto vazio (`&[]`) ou divergente.
+- **Verificação estrita por padrão**: Toda verificação padrão opera sob `ContextPolicy::Strict` e rejeita contextos vazios ou não registrados em modo fail-closed.
+- **Modo de auditoria legado opt-in**: Para auditar artefatos anteriores à migração sem afrouxar a verificação de produção, as crates `arkhe-verify-wasm`, `arkhe-verify`, `arkhe-verify-core`, `arkhe-core`, `arkhe-rfc0002-attestation` e `arkhe-pqc` expõem a feature Cargo não padrão `legacy-fips204-context-audit` e a política explícita `ContextPolicy::LegacyAudit`.
+- **Alertas estruturados obrigatórios**: Quando o fallback legado valida uma assinatura pré-migração, o verificador emite um aviso estruturado (`OVB_LEGACY_CONTEXT_USED` para recibos AFiR em `.ovb` assinados com `arkhe-hybrid-pqc-v1`; `RFC0002_LEGACY_EMPTY_CONTEXT_USED` para assinaturas RFC-0002 com `&[]`; `PQC_MLDSA87_LEGACY_EMPTY_CONTEXT_USED` para assinaturas ML-DSA-87 com `&[]`).
+- **Remoção programada**: Data de encerramento (`sunset_date`) em `2027-06-30`, rastreada pelo ticket `ARKHE-FIPS204-LEGACY-SUNSET`. Manifestos de produção e bundles WASM nunca devem habilitar `legacy-fips204-context-audit` por padrão.
+
