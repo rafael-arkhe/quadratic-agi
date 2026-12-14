@@ -1,4 +1,6 @@
-use arkhe_jules_core::{ContentHash, VerificationBundle};
+use arkhe_jules_core::{
+    extract_modified_paths_from_diff, normalize_diff_path, ContentHash, VerificationBundle,
+};
 use arkhe_jules_kernel::{SignerRole, TrustedKeyRegistry};
 use arkhe_jules_worker::JulesWorkerRecord;
 use serde::{Deserialize, Serialize};
@@ -45,8 +47,15 @@ impl Default for ReviewPolicy {
                 "safety_plane.rs".into(),
                 "arkhe-jules-kernel/".into(),
                 "arkhe-jules-router/".into(),
+                "arkhe-jules-safety-sidecar/".into(),
+                "arkhe-jules-journal/".into(),
+                "arkhe-jules-daemon/".into(),
+                "arkhe-jules-verifier/".into(),
+                "arkhe-jules-core/".into(),
                 "arkhe-verify/".into(),
                 ".github/workflows/".into(),
+                "Cargo.toml".into(),
+                "Cargo.lock".into(),
             ],
         }
     }
@@ -85,48 +94,56 @@ fn is_allowlisted_test_command(command: &str, allowlist: &[String]) -> bool {
     })
 }
 
-fn extract_diff_paths(diff: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            for token in rest.split_whitespace() {
-                let cleaned = token
-                    .strip_prefix("a/")
-                    .or_else(|| token.strip_prefix("b/"))
-                    .unwrap_or(token);
-                if !cleaned.is_empty() && cleaned != "/dev/null" {
-                    paths.push(cleaned.to_string());
-                }
-            }
-        } else if let Some(rest) = line
-            .strip_prefix("--- ")
-            .or_else(|| line.strip_prefix("+++ "))
-        {
-            let token = rest.split_whitespace().next().unwrap_or_default();
-            let cleaned = token
-                .strip_prefix("a/")
-                .or_else(|| token.strip_prefix("b/"))
-                .unwrap_or(token);
-            if !cleaned.is_empty() && cleaned != "/dev/null" {
-                paths.push(cleaned.to_string());
-            }
-        }
-    }
-    paths
+fn is_symlink_marker(path: &str) -> bool {
+    path == "symlink:120000" || path.starts_with("symlink:120000:")
 }
 
-fn diff_touches_protected_path(diff: &str, protected_patterns: &[String]) -> bool {
+fn path_matches_protected_pattern(path: &str, protected_patterns: &[String]) -> bool {
+    let path_lower = path.to_ascii_lowercase();
+    protected_patterns.iter().any(|pattern| {
+        let pat_lower = pattern.to_ascii_lowercase();
+        !pat_lower.is_empty() && path_lower.contains(&pat_lower)
+    })
+}
+
+fn diff_touches_protected_path(
+    diff: &str,
+    bundle_modified_paths: &[String],
+    protected_patterns: &[String],
+) -> bool {
+    let extracted_paths = extract_modified_paths_from_diff(diff);
+
+    // Fail closed when a non-empty diff yields no parsed paths or contains symlink markers.
+    if !diff.trim().is_empty() && extracted_paths.is_empty() {
+        return true;
+    }
+    if extracted_paths.iter().any(|p| is_symlink_marker(p)) {
+        return true;
+    }
+
+    let mut normalized_bundle_paths = Vec::with_capacity(bundle_modified_paths.len());
+    for raw in bundle_modified_paths {
+        if is_symlink_marker(raw) {
+            return true;
+        }
+        if let Some(norm) = normalize_diff_path(raw, false) {
+            if is_symlink_marker(&norm) {
+                return true;
+            }
+            normalized_bundle_paths.push(norm);
+        } else if !raw.trim().is_empty() {
+            normalized_bundle_paths.push(raw.trim().to_string());
+        }
+    }
+
     if protected_patterns.is_empty() {
         return false;
     }
-    let paths = extract_diff_paths(diff);
-    paths.iter().any(|path| {
-        let path_lower = path.to_ascii_lowercase();
-        protected_patterns.iter().any(|pattern| {
-            let pat_lower = pattern.to_ascii_lowercase();
-            !pat_lower.is_empty() && path_lower.contains(&pat_lower)
-        })
-    })
+
+    extracted_paths
+        .iter()
+        .chain(normalized_bundle_paths.iter())
+        .any(|path| path_matches_protected_pattern(path, protected_patterns))
 }
 
 pub struct ReviewRouter {
@@ -139,21 +156,24 @@ impl ReviewRouter {
     }
 
     /// Decides based on the `JulesWorkerRecord`, an independently signed `VerificationBundle`,
-    /// the verified `TrustedKeyRegistry`, and the extracted diff.
-    /// Fails closed: rejects malformed records, missing/tampered/untrusted bundles, disallowed
-    /// modified paths, or `diff_digest` mismatches; never auto-accepts when zero allowlisted
-    /// tests ran, when the diff exceeds the line threshold, when protected safety/policy/eval
-    /// paths are modified, or when auto-accept is disabled by policy.
+    /// the verified `TrustedKeyRegistry`, the extracted diff, and the expected `operation_id`.
+    /// Fails closed: rejects malformed records, zero or mismatched `operation_id`,
+    /// missing/tampered/untrusted bundles, disallowed modified paths, or `diff_digest`
+    /// mismatches; never auto-accepts when zero allowlisted tests ran, when the diff exceeds
+    /// the line threshold, when protected safety/policy/eval paths or symlinks are modified,
+    /// when a non-empty diff yields no parsed paths, or when auto-accept is disabled by policy.
     pub fn decide(
         &self,
         record: &JulesWorkerRecord,
         bundle: Option<&VerificationBundle>,
         keys: &TrustedKeyRegistry,
         diff: &str,
+        expected_operation_id: ContentHash,
     ) -> ReviewDecision {
         if record.session_id.is_empty()
             || record.record_hash == ContentHash::ZERO
             || record.diff_digest == ContentHash::ZERO
+            || expected_operation_id == ContentHash::ZERO
         {
             return ReviewDecision::AutoReject;
         }
@@ -166,7 +186,10 @@ impl ReviewRouter {
             return ReviewDecision::AutoReject;
         };
 
-        if bundle.diff_digest != record.diff_digest || bundle.session_id != record.session_id {
+        if bundle.diff_digest != record.diff_digest
+            || bundle.session_id != record.session_id
+            || bundle.operation_id != expected_operation_id
+        {
             return ReviewDecision::AutoReject;
         }
 
@@ -223,7 +246,11 @@ impl ReviewRouter {
             return ReviewDecision::ReviewRequired;
         }
 
-        if diff_touches_protected_path(diff, &self.policy.protected_path_patterns) {
+        if diff_touches_protected_path(
+            diff,
+            &bundle.modified_paths,
+            &self.policy.protected_path_patterns,
+        ) {
             return ReviewDecision::ReviewRequired;
         }
 
@@ -240,6 +267,10 @@ mod tests {
 
     const VERIFIER_ID: &str = "verifier-1";
     const SAMPLE_DIFF: &str = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n+fn ok() {}\n";
+
+    fn sample_op_id() -> ContentHash {
+        ContentHash::hash(b"op-1")
+    }
 
     fn verifier_keys() -> (SigningKey, TrustedKeyRegistry) {
         let key = SigningKey::from_bytes(&[7u8; 32]);
@@ -324,7 +355,7 @@ mod tests {
         assert!(!policy.allowed_test_commands.is_empty());
         let router = ReviewRouter::new(policy);
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::ReviewRequired
         );
     }
@@ -339,7 +370,7 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::AutoAccept
         );
     }
@@ -356,7 +387,7 @@ mod tests {
 
         // 1. Missing bundle -> AutoReject
         assert_eq!(
-            router.decide(&record, None, &keys, SAMPLE_DIFF),
+            router.decide(&record, None, &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::AutoReject
         );
 
@@ -366,7 +397,7 @@ mod tests {
         tampered.passed = true;
         tampered.executed_tests[0].exit_code = 0;
         assert_eq!(
-            router.decide(&record, Some(&tampered), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&tampered), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::AutoReject
         );
 
@@ -377,7 +408,13 @@ mod tests {
         let payload = wrong_diff.signing_payload().unwrap();
         wrong_diff.signature = key.sign(payload.as_bytes()).to_bytes().to_vec();
         assert_eq!(
-            router.decide(&record, Some(&wrong_diff), &keys, SAMPLE_DIFF),
+            router.decide(
+                &record,
+                Some(&wrong_diff),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id()
+            ),
             ReviewDecision::AutoReject
         );
 
@@ -385,7 +422,13 @@ mod tests {
         let rogue_key = SigningKey::from_bytes(&[99u8; 32]);
         let untrusted = signed_bundle(&record, vec![passing_summary()], true, &rogue_key, "rogue");
         assert_eq!(
-            router.decide(&record, Some(&untrusted), &keys, SAMPLE_DIFF),
+            router.decide(
+                &record,
+                Some(&untrusted),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id()
+            ),
             ReviewDecision::AutoReject
         );
     }
@@ -402,7 +445,7 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::ReviewRequired
         );
     }
@@ -420,7 +463,7 @@ mod tests {
         );
         let router = ReviewRouter::new(ReviewPolicy::default());
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::AutoReject
         );
     }
@@ -443,7 +486,7 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::ReviewRequired
         );
     }
@@ -474,7 +517,7 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::ReviewRequired
         );
     }
@@ -497,7 +540,13 @@ mod tests {
             VERIFIER_ID,
         );
         assert_eq!(
-            router.decide(&empty_session, Some(&b1), &keys, SAMPLE_DIFF),
+            router.decide(
+                &empty_session,
+                Some(&b1),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id()
+            ),
             ReviewDecision::AutoReject
         );
 
@@ -511,7 +560,13 @@ mod tests {
             VERIFIER_ID,
         );
         assert_eq!(
-            router.decide(&zero_record_hash, Some(&b2), &keys, SAMPLE_DIFF),
+            router.decide(
+                &zero_record_hash,
+                Some(&b2),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id()
+            ),
             ReviewDecision::AutoReject
         );
 
@@ -519,7 +574,7 @@ mod tests {
         zero_diff.diff_digest = ContentHash::ZERO;
         let b3 = signed_bundle(&zero_diff, vec![passing_summary()], true, &key, VERIFIER_ID);
         assert_eq!(
-            router.decide(&zero_diff, Some(&b3), &keys, SAMPLE_DIFF),
+            router.decide(&zero_diff, Some(&b3), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::AutoReject
         );
     }
@@ -542,7 +597,7 @@ mod tests {
             };
             let bundle = signed_bundle(&record, vec![summary], true, &key, VERIFIER_ID);
             assert_eq!(
-                router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+                router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
                 ReviewDecision::ReviewRequired,
                 "command '{cmd}' must not trigger AutoAccept"
             );
@@ -562,7 +617,13 @@ mod tests {
         let record_c = sample_record_with_diff(containment_diff);
         let bundle_c = signed_bundle(&record_c, vec![passing_summary()], true, &key, VERIFIER_ID);
         assert_eq!(
-            router.decide(&record_c, Some(&bundle_c), &keys, containment_diff),
+            router.decide(
+                &record_c,
+                Some(&bundle_c),
+                &keys,
+                containment_diff,
+                sample_op_id()
+            ),
             ReviewDecision::ReviewRequired
         );
 
@@ -571,7 +632,7 @@ mod tests {
         let record_e = sample_record_with_diff(eval_diff);
         let bundle_e = signed_bundle(&record_e, vec![passing_summary()], true, &key, VERIFIER_ID);
         assert_eq!(
-            router.decide(&record_e, Some(&bundle_e), &keys, eval_diff),
+            router.decide(&record_e, Some(&bundle_e), &keys, eval_diff, sample_op_id()),
             ReviewDecision::ReviewRequired
         );
     }
@@ -591,7 +652,230 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, &big_diff),
+            router.decide(&record, Some(&bundle), &keys, &big_diff, sample_op_id()),
+            ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn c_escaped_and_quoted_protected_paths_require_review() {
+        let (key, keys) = verifier_keys();
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        let escaped_workflow_diff = "diff --git \"a/\\056github/workflows/ci.yml\" \"b/\\056github/workflows/ci.yml\"\n--- \"a/\\056github/workflows/ci.yml\"\n+++ \"b/\\056github/workflows/ci.yml\"\n+name: pwn\n";
+        let record_w = sample_record_with_diff(escaped_workflow_diff);
+        let bundle_w = signed_bundle(&record_w, vec![passing_summary()], true, &key, VERIFIER_ID);
+        assert_eq!(
+            router.decide(
+                &record_w,
+                Some(&bundle_w),
+                &keys,
+                escaped_workflow_diff,
+                sample_op_id()
+            ),
+            ReviewDecision::ReviewRequired
+        );
+
+        let quoted_spaces_diff = "diff --git \"a/.github/workflows/evil job.yml\" \"b/.github/workflows/evil job.yml\"\n--- /dev/null\n+++ \"b/.github/workflows/evil job.yml\"\n+name: pwn\n";
+        let record_s = sample_record_with_diff(quoted_spaces_diff);
+        let bundle_s = signed_bundle(&record_s, vec![passing_summary()], true, &key, VERIFIER_ID);
+        assert_eq!(
+            router.decide(
+                &record_s,
+                Some(&bundle_s),
+                &keys,
+                quoted_spaces_diff,
+                sample_op_id()
+            ),
+            ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn redundant_slashes_and_dot_segments_in_protected_paths_require_review() {
+        let (key, keys) = verifier_keys();
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        let obfuscated_diff = "diff --git a/./arkhe-jules-kernel//src/./lib.rs b/./arkhe-jules-kernel//src/./lib.rs\n--- a/./arkhe-jules-kernel//src/./lib.rs\n+++ b/./arkhe-jules-kernel//src/./lib.rs\n+fn x() {}\n";
+        let record = sample_record_with_diff(obfuscated_diff);
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        assert_eq!(
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                obfuscated_diff,
+                sample_op_id()
+            ),
+            ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn rename_and_copy_headers_touching_protected_paths_require_review() {
+        let (key, keys) = verifier_keys();
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        let rename_diff =
+            "similarity index 100%\nrename from arkhe-jules-core/src/lib.rs\nrename to benign.rs\n";
+        let record_r = sample_record_with_diff(rename_diff);
+        let bundle_r = signed_bundle(&record_r, vec![passing_summary()], true, &key, VERIFIER_ID);
+        assert_eq!(
+            router.decide(
+                &record_r,
+                Some(&bundle_r),
+                &keys,
+                rename_diff,
+                sample_op_id()
+            ),
+            ReviewDecision::ReviewRequired
+        );
+
+        let copy_diff =
+            "similarity index 100%\ncopy from benign.rs\ncopy to arkhe-jules-daemon/src/service.rs\n";
+        let record_c = sample_record_with_diff(copy_diff);
+        let bundle_c = signed_bundle(&record_c, vec![passing_summary()], true, &key, VERIFIER_ID);
+        assert_eq!(
+            router.decide(&record_c, Some(&bundle_c), &keys, copy_diff, sample_op_id()),
+            ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn bundle_modified_paths_touching_protected_path_requires_review() {
+        let (key, keys) = verifier_keys();
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        let record = sample_record();
+        let mut bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        bundle.modified_paths = vec!["./arkhe-jules-verifier//src/./lib.rs".into()];
+        let payload = bundle.signing_payload().unwrap();
+        bundle.signature = key.sign(payload.as_bytes()).to_bytes().to_vec();
+
+        assert_eq!(
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            ReviewDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn newly_protected_crates_and_cargo_manifests_require_review() {
+        let (key, keys) = verifier_keys();
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        let protected_paths = [
+            "arkhe-jules/crates/arkhe-jules-safety-sidecar/src/lib.rs",
+            "arkhe-jules/crates/arkhe-jules-journal/src/lib.rs",
+            "arkhe-jules/crates/arkhe-jules-daemon/src/service.rs",
+            "arkhe-jules/crates/arkhe-jules-verifier/src/lib.rs",
+            "arkhe-jules/crates/arkhe-jules-core/src/lib.rs",
+            "arkhe-jules/Cargo.toml",
+            "arkhe-jules/Cargo.lock",
+        ];
+
+        for path in protected_paths {
+            let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n+x\n");
+            let record = sample_record_with_diff(&diff);
+            let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+            assert_eq!(
+                router.decide(&record, Some(&bundle), &keys, &diff, sample_op_id()),
+                ReviewDecision::ReviewRequired,
+                "path '{path}' must require review under default policy"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_id_mismatch_or_zero_expected_operation_id_auto_rejects() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        // Mismatched operation_id -> AutoReject
+        assert_eq!(
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                ContentHash::hash(b"op-other")
+            ),
+            ReviewDecision::AutoReject
+        );
+
+        // Zero expected_operation_id -> AutoReject (even if bundle also has ZERO)
+        let mut zero_op_bundle =
+            signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        zero_op_bundle.operation_id = ContentHash::ZERO;
+        let payload = zero_op_bundle.signing_payload().unwrap();
+        zero_op_bundle.signature = key.sign(payload.as_bytes()).to_bytes().to_vec();
+        assert_eq!(
+            router.decide(
+                &record,
+                Some(&zero_op_bundle),
+                &keys,
+                SAMPLE_DIFF,
+                ContentHash::ZERO
+            ),
+            ReviewDecision::AutoReject
+        );
+    }
+
+    #[test]
+    fn unparseable_non_empty_diff_and_symlink_markers_fail_closed_to_review_required() {
+        let (key, keys) = verifier_keys();
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            protected_path_patterns: vec![],
+            ..ReviewPolicy::default()
+        });
+
+        // Non-empty diff with no recognizable path headers -> ReviewRequired
+        let unparseable_diff = "+fn mystery_change() {}\n";
+        let record_u = sample_record_with_diff(unparseable_diff);
+        let bundle_u = signed_bundle(&record_u, vec![passing_summary()], true, &key, VERIFIER_ID);
+        assert_eq!(
+            router.decide(
+                &record_u,
+                Some(&bundle_u),
+                &keys,
+                unparseable_diff,
+                sample_op_id()
+            ),
+            ReviewDecision::ReviewRequired
+        );
+
+        // Symlink mode 120000 diff -> ReviewRequired even with empty protected_path_patterns
+        let symlink_diff = "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+target\n";
+        let record_l = sample_record_with_diff(symlink_diff);
+        let bundle_l = signed_bundle(&record_l, vec![passing_summary()], true, &key, VERIFIER_ID);
+        assert_eq!(
+            router.decide(
+                &record_l,
+                Some(&bundle_l),
+                &keys,
+                symlink_diff,
+                sample_op_id()
+            ),
             ReviewDecision::ReviewRequired
         );
     }
