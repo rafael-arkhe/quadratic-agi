@@ -29,15 +29,14 @@ pub struct RunSessionRequest {
     pub approvals: Vec<ApprovalSubmission>,
 }
 
-/// Request to promote an `AwaitingReview` operation to `Completed` using a verified
-/// `SignerRole::Approver` Ed25519 signature resolved from the pinned `TrustRootManifest`.
+/// Request to promote an `AwaitingReview` operation to `Completed` using a verified approver signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromoteRequest {
-    pub operation_id: ContentHash,
+    pub operation_id: String,
     pub approval: ApprovalSubmission,
 }
 
-/// Outcome of reconciling a single `InFlight` or `ManualReconciliationRequired` journal entry.
+/// Outcome for a single journal entry processed during `DaemonRequest::Reconcile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ReconcileOutcome {
@@ -70,9 +69,7 @@ pub enum ReconcileOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
     RunSession(RunSessionRequest),
-    /// Reconciles `InFlight` and `ManualReconciliationRequired` operations with persisted `session_name`.
     Reconcile,
-    /// Promotes an `AwaitingReview` operation to `Completed` after verifying an approver signature.
     Promote(PromoteRequest),
     /// Consulta estruturada de prontidão e liveness do daemon.
     Health,
@@ -94,12 +91,24 @@ pub struct HealthStatus {
 /// KMS key version and trust root digest for independent offline auditing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSessionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_status: Option<String>,
     pub review_decision: String,
     pub record: serde_json::Value,
     pub wer: WorkerExecutionRecord,
     pub mmr_root: ContentHash,
     pub kms_key_version: String,
     pub trust_root_digest: ContentHash,
+    #[serde(default)]
+    pub promoted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_approval_hash: Option<ContentHash>,
 }
 
 /// Top-level IPC response envelope.

@@ -1,8 +1,9 @@
 use arkhe_jules_worker::{SignedDigest, WorkerSigner, WorkerSignerError};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
-use reqwest::Client;
+use reqwest::{Certificate, Client, Identity};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Serialize)]
@@ -22,8 +23,72 @@ struct KmsPublicKeyResponse {
     verifying_key_hex: String,
 }
 
-/// External HTTP/TLS KMS/HSM client implementing `WorkerSigner`.
-/// Fails closed if the KMS endpoint is unreachable or returns malformed key/signature material.
+/// TLS and mTLS client authentication configuration for `HttpKmsSigner`.
+#[derive(Debug, Clone, Default)]
+pub struct KmsTlsConfig {
+    /// Optional PEM-encoded CA certificate to pin for the KMS server (disables system roots when set).
+    pub ca_cert_pem: Option<Vec<u8>>,
+    /// Optional PEM-encoded mTLS client identity (client certificate chain + private key).
+    pub client_identity_pem: Option<Vec<u8>>,
+}
+
+impl KmsTlsConfig {
+    /// Loads optional pinned CA certificate and mTLS client certificate/key PEM files from disk.
+    /// Fails closed if only one of `client_cert_path` / `client_key_path` is provided or if any file cannot be read.
+    pub fn from_files(
+        ca_cert_path: Option<&Path>,
+        client_cert_path: Option<&Path>,
+        client_key_path: Option<&Path>,
+    ) -> Result<Self, WorkerSignerError> {
+        let ca_cert_pem = match ca_cert_path {
+            Some(path) => Some(std::fs::read(path).map_err(|e| {
+                WorkerSignerError::BackendUnreachable(format!(
+                    "failed to read KMS CA certificate '{}': {e}",
+                    path.display()
+                ))
+            })?),
+            None => None,
+        };
+
+        let client_identity_pem = match (client_cert_path, client_key_path) {
+            (Some(cert_path), Some(key_path)) => {
+                let mut combined = std::fs::read(cert_path).map_err(|e| {
+                    WorkerSignerError::BackendUnreachable(format!(
+                        "failed to read KMS client certificate '{}': {e}",
+                        cert_path.display()
+                    ))
+                })?;
+                if !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                let key_bytes = std::fs::read(key_path).map_err(|e| {
+                    WorkerSignerError::BackendUnreachable(format!(
+                        "failed to read KMS client key '{}': {e}",
+                        key_path.display()
+                    ))
+                })?;
+                combined.extend_from_slice(&key_bytes);
+                Some(combined)
+            }
+            (None, None) => None,
+            _ => {
+                return Err(WorkerSignerError::BackendUnreachable(
+                    "both KMS client certificate and client private key must be provided for mTLS"
+                        .into(),
+                ));
+            }
+        };
+
+        Ok(Self {
+            ca_cert_pem,
+            client_identity_pem,
+        })
+    }
+}
+
+/// External HTTPS/mTLS KMS/HSM client implementing `WorkerSigner`.
+/// Fails closed on plaintext `http://` URLs, invalid mTLS certificates, unreachable KMS endpoints,
+/// or mismatched `key_version` responses.
 pub struct HttpKmsSigner {
     http: Client,
     endpoint: String,
@@ -37,56 +102,67 @@ impl HttpKmsSigner {
         key_version: impl Into<String>,
         bearer_token: Option<String>,
     ) -> Result<Self, WorkerSignerError> {
-        let raw_endpoint = endpoint.into();
-        let trimmed = raw_endpoint.trim().trim_end_matches('/');
-        let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
-            WorkerSignerError::BackendUnreachable(format!("invalid KMS endpoint URL: {e}"))
-        })?;
-        if parsed.scheme() != "https" || parsed.host_str().is_none() {
-            return Err(WorkerSignerError::BackendUnreachable(format!(
-                "KMS endpoint must use https:// (got '{}')",
-                parsed.scheme()
-            )));
-        }
-        Self::build(trimmed.to_string(), key_version.into(), bearer_token)
+        Self::new_with_tls(endpoint, key_version, bearer_token, KmsTlsConfig::default())
     }
 
-    /// Test-only constructor allowing plaintext HTTP exclusively for local loopback mock servers.
-    #[cfg(test)]
-    pub fn new_loopback_for_test(
+    pub fn new_with_tls(
         endpoint: impl Into<String>,
         key_version: impl Into<String>,
         bearer_token: Option<String>,
+        tls: KmsTlsConfig,
     ) -> Result<Self, WorkerSignerError> {
         let raw_endpoint = endpoint.into();
         let trimmed = raw_endpoint.trim().trim_end_matches('/');
-        let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
-            WorkerSignerError::BackendUnreachable(format!("invalid KMS endpoint URL: {e}"))
-        })?;
-        let is_loopback = matches!(
-            parsed.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        );
-        if parsed.scheme() != "http" || !is_loopback {
+        if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
+            return Err(WorkerSignerError::BackendUnreachable(format!(
+                "KMS endpoint must use https:// (plaintext HTTP is forbidden): '{trimmed}'"
+            )));
+        }
+
+        let key_version = key_version.into();
+        if key_version.trim().is_empty() {
             return Err(WorkerSignerError::BackendUnreachable(
-                "test loopback constructor requires http:// on a loopback host".into(),
+                "KMS key_version must be non-empty".into(),
             ));
         }
-        Self::build(trimmed.to_string(), key_version.into(), bearer_token)
-    }
 
-    fn build(
-        endpoint: String,
-        key_version: String,
-        bearer_token: Option<String>,
-    ) -> Result<Self, WorkerSignerError> {
-        let http = Client::builder()
+        let mut builder = Client::builder()
             .timeout(Duration::from_secs(15))
+            .https_only(true);
+
+        if let Some(ca_pem) = tls.ca_cert_pem {
+            let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|e| {
+                WorkerSignerError::BackendUnreachable(format!(
+                    "invalid KMS pinned CA certificate PEM: {e}"
+                ))
+            })?;
+            if certs.is_empty() {
+                return Err(WorkerSignerError::BackendUnreachable(
+                    "invalid KMS pinned CA certificate PEM: no certificates found".into(),
+                ));
+            }
+            builder = builder.tls_built_in_root_certs(false);
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+
+        if let Some(identity_pem) = tls.client_identity_pem {
+            let identity = Identity::from_pem(&identity_pem).map_err(|e| {
+                WorkerSignerError::BackendUnreachable(format!(
+                    "invalid KMS mTLS client identity PEM: {e}"
+                ))
+            })?;
+            builder = builder.identity(identity);
+        }
+
+        let http = builder
             .build()
             .map_err(|e| WorkerSignerError::BackendUnreachable(e.to_string()))?;
+
         Ok(Self {
             http,
-            endpoint,
+            endpoint: trimmed.to_string(),
             key_version,
             bearer_token,
         })
@@ -98,6 +174,32 @@ impl HttpKmsSigner {
         } else {
             req
         }
+    }
+
+    fn verify_sign_response(
+        &self,
+        resp: KmsSignResponse,
+    ) -> Result<SignedDigest, WorkerSignerError> {
+        if resp.key_version != self.key_version {
+            return Err(WorkerSignerError::SigningFailed(format!(
+                "KMS response key_version '{}' does not match pinned key_version '{}'",
+                resp.key_version, self.key_version
+            )));
+        }
+
+        let signature = hex::decode(&resp.signature_hex)
+            .map_err(|e| WorkerSignerError::InvalidSignature(e.to_string()))?;
+        if signature.len() != 64 {
+            return Err(WorkerSignerError::InvalidSignature(format!(
+                "expected 64-byte signature, got {} bytes",
+                signature.len()
+            )));
+        }
+
+        Ok(SignedDigest {
+            signature,
+            key_version: resp.key_version,
+        })
     }
 }
 
@@ -152,98 +254,78 @@ impl WorkerSigner for HttpKmsSigner {
             .await
             .map_err(|e| WorkerSignerError::InvalidSignature(e.to_string()))?;
 
-        if resp.key_version != self.key_version {
-            return Err(WorkerSignerError::SigningFailed(format!(
-                "KMS response key_version '{}' does not match configured '{}'",
-                resp.key_version, self.key_version
-            )));
-        }
-
-        let signature = hex::decode(&resp.signature_hex)
-            .map_err(|e| WorkerSignerError::InvalidSignature(e.to_string()))?;
-        if signature.len() != 64 {
-            return Err(WorkerSignerError::InvalidSignature(format!(
-                "expected 64-byte signature, got {} bytes",
-                signature.len()
-            )));
-        }
-
-        Ok(SignedDigest {
-            signature,
-            key_version: resp.key_version,
-        })
+        self.verify_sign_response(resp)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     #[test]
-    fn new_rejects_plaintext_http_and_accepts_https() {
-        let err = HttpKmsSigner::new("http://kms.example.internal", "v1", None);
-        assert!(matches!(err, Err(WorkerSignerError::BackendUnreachable(_))));
+    fn rejects_plaintext_http_endpoint() {
+        let err = match HttpKmsSigner::new("http://kms.internal:8443", "v1", None) {
+            Ok(_) => panic!("plaintext http:// endpoint must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, WorkerSignerError::BackendUnreachable(_)));
+        assert!(err.to_string().contains("https://"));
+    }
 
-        let err_loopback = HttpKmsSigner::new("http://127.0.0.1:8080", "v1", None);
+    #[test]
+    fn rejects_invalid_ca_and_mtls_client_identity_pems() {
+        let bad_ca = HttpKmsSigner::new_with_tls(
+            "https://kms.internal:8443",
+            "v1",
+            None,
+            KmsTlsConfig {
+                ca_cert_pem: Some(b"not-a-valid-ca-pem".to_vec()),
+                client_identity_pem: None,
+            },
+        );
         assert!(matches!(
-            err_loopback,
+            bad_ca,
             Err(WorkerSignerError::BackendUnreachable(_))
         ));
 
-        let ok = HttpKmsSigner::new("https://kms.example.internal/", "v1", None);
-        assert!(ok.is_ok());
-    }
-
-    async fn spawn_mock_kms_server(response_body: String) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    #[tokio::test]
-    async fn sign_digest_rejects_mismatched_key_version_and_accepts_matching() {
-        let fake_sig = hex::encode([0xabu8; 64]);
-
-        let mismatched_url = spawn_mock_kms_server(
-            serde_json::json!({
-                "signature_hex": fake_sig,
-                "key_version": "v2-unexpected",
-            })
-            .to_string(),
-        )
-        .await;
-        let signer = HttpKmsSigner::new_loopback_for_test(mismatched_url, "v1", None).unwrap();
-        let err = signer.sign_digest(b"digest-bytes").await;
-        assert!(
-            matches!(err, Err(WorkerSignerError::SigningFailed(ref msg)) if msg.contains("v2-unexpected")),
-            "expected SigningFailed on key_version mismatch, got {err:?}"
+        let bad_identity = HttpKmsSigner::new_with_tls(
+            "https://kms.internal:8443",
+            "v1",
+            None,
+            KmsTlsConfig {
+                ca_cert_pem: None,
+                client_identity_pem: Some(b"not-a-valid-client-identity".to_vec()),
+            },
         );
+        assert!(matches!(
+            bad_identity,
+            Err(WorkerSignerError::BackendUnreachable(_))
+        ));
+    }
 
-        let matching_url = spawn_mock_kms_server(
-            serde_json::json!({
-                "signature_hex": fake_sig,
-                "key_version": "v1",
+    #[test]
+    fn rejects_mismatched_key_version_in_sign_response() {
+        let signer = HttpKmsSigner::new("https://kms.internal:8443", "v1", None).unwrap();
+        let valid_sig_hex = hex::encode([0xABu8; 64]);
+
+        let err = signer
+            .verify_sign_response(KmsSignResponse {
+                signature_hex: valid_sig_hex.clone(),
+                key_version: "v2".into(),
             })
-            .to_string(),
-        )
-        .await;
-        let signer = HttpKmsSigner::new_loopback_for_test(matching_url, "v1", None).unwrap();
-        let signed = signer.sign_digest(b"digest-bytes").await.unwrap();
-        assert_eq!(signed.key_version, "v1");
-        assert_eq!(signed.signature, vec![0xabu8; 64]);
+            .unwrap_err();
+        assert!(matches!(err, WorkerSignerError::SigningFailed(_)));
+        assert!(err
+            .to_string()
+            .contains("does not match pinned key_version"));
+
+        let ok = signer
+            .verify_sign_response(KmsSignResponse {
+                signature_hex: valid_sig_hex,
+                key_version: "v1".into(),
+            })
+            .unwrap();
+        assert_eq!(ok.key_version, "v1");
+        assert_eq!(ok.signature.len(), 64);
     }
 }

@@ -13,7 +13,6 @@ on:
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
       - "arkhe/**"
-      - "crates/arkhe-mmr/**"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/golden-vectors.yml"
@@ -29,7 +28,6 @@ on:
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
       - "arkhe/**"
-      - "crates/arkhe-mmr/**"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/golden-vectors.yml"
@@ -93,6 +91,7 @@ jobs:
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-crypto --test unified_golden_vectors
+          cargo test --locked -p integration-tests --test golden_vectors
 
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance

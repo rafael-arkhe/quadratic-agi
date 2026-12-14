@@ -2,12 +2,8 @@
   "version": 1,
   "canonical_locale": "pt-BR",
   "mirror_locale": "en",
-  "mode": "warn",
+  "mode": "strict",
   "pairs": [
-    {
-      "canonical": "spec/mmr-profile-v1.md",
-      "mirror": "docs/en/spec/mmr-profile-v1.md"
-    },
     {
       "canonical": "spec/mmr-profile-v2.md",
       "mirror": "docs/en/spec/mmr-profile-v2.md"

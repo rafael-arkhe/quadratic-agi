@@ -1,7 +1,7 @@
-import pytest
-import sys
 import os
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../src')))
+import sys
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../src")))
 
 from ico_qkd import ICOQKDProtocol
 
@@ -25,8 +25,7 @@ def test_eve_detected():
     qkd.calibrate_threshold(alpha=0.01)
     tp_count = 0
     for _ in range(100):
-        result = qkd.run_session(has_eve=True,
-                                 eve_intercept_prob=0.30)
+        result = qkd.run_session(has_eve=True, eve_intercept_prob=0.30)
         if result.session_aborted:
             tp_count += 1
     tp_rate = tp_count / 100

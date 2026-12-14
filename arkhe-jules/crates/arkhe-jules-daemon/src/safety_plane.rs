@@ -1,9 +1,8 @@
-use arkhe_jules_core::{ContentHash, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES};
+use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{
-    targets_safety_plane_override, ContainmentGate, ContainmentRejection, IndependentSafetyPlane,
-    SafetyClearance,
+    targets_safety_plane_override, ContainmentRejection, IndependentSafetyPlane, SafetyClearance,
 };
-use serde::{Deserialize, Serialize};
+use arkhe_jules_safety_sidecar::{SidecarEvalRequest, SidecarEvalResponse};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -11,24 +10,9 @@ use std::time::Duration;
 
 pub const DEFAULT_SAFETY_PLANE_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SafetyPlaneRequest {
-    pub operation_id: ContentHash,
-    pub parameters_digest: ContentHash,
-    pub intent_type: WorkIntentType,
-    pub parameters_utf8: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SafetyPlaneResponse {
-    pub allowed: bool,
-    pub rejection_code: Option<String>,
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clearance: Option<SafetyClearance>,
-}
-
 /// Fail-closed Unix-socket IPC client for an out-of-process `IndependentSafetyPlane`.
+/// Speaks the length-prefixed `SidecarEvalRequest` / `SidecarEvalResponse` protocol
+/// with strict read/write timeouts and `MAX_IPC_FRAME_BYTES` bounds.
 #[derive(Debug, Clone)]
 pub struct UnixSocketSafetyPlane {
     socket_path: PathBuf,
@@ -88,7 +72,7 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
     fn verify_safety_plane(
         &self,
         intent: &WorkIntent,
-        _policy_digest: &ContentHash,
+        policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         if targets_safety_plane_override(intent) {
             return Err(ContainmentRejection::RejectedAuthorityViolation);
@@ -107,11 +91,9 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
             .set_write_timeout(Some(self.timeout))
             .map_err(|e| ContainmentRejection::SafetyPlaneUnavailable(e.to_string()))?;
 
-        let req = SafetyPlaneRequest {
-            operation_id: intent.operation_id(),
-            parameters_digest: intent.parameters_digest(),
-            intent_type: intent.intent_type.clone(),
-            parameters_utf8: String::from_utf8_lossy(&intent.parameters).into_owned(),
+        let req = SidecarEvalRequest {
+            intent: intent.clone(),
+            policy_digest: *policy_digest,
         };
         let encoded = serde_json::to_vec(&req)
             .map_err(|e| ContainmentRejection::SafetyPlaneUnavailable(e.to_string()))?;
@@ -120,36 +102,29 @@ impl IndependentSafetyPlane for UnixSocketSafetyPlane {
 
         let raw_resp =
             read_sync_frame(&mut stream).map_err(ContainmentRejection::SafetyPlaneUnavailable)?;
-        let resp: SafetyPlaneResponse = serde_json::from_slice(&raw_resp).map_err(|e| {
+        let resp: SidecarEvalResponse = serde_json::from_slice(&raw_resp).map_err(|e| {
             ContainmentRejection::SafetyPlaneUnavailable(format!(
                 "invalid safety plane response JSON: {e}"
             ))
         })?;
 
-        if resp.allowed {
-            resp.clearance
-                .ok_or(ContainmentRejection::MissingSafetyClearance)
-        } else if resp.rejection_code.as_deref()
-            == Some(ContainmentGate::REJECTED_AUTHORITY_VIOLATION)
-        {
-            Err(ContainmentRejection::RejectedAuthorityViolation)
-        } else {
-            Err(ContainmentRejection::SafetyPlaneUnavailable(
-                resp.reason
-                    .unwrap_or_else(|| "safety plane denied dispatch".to_string()),
-            ))
+        match resp {
+            SidecarEvalResponse::Cleared(clearance) => Ok(clearance),
+            SidecarEvalResponse::Rejected(_receipt) => {
+                Err(ContainmentRejection::RejectedAuthorityViolation)
+            }
         }
     }
 }
 
-/// Evaluates a single `SafetyPlaneRequest` over a Unix socket stream using the supplied
+/// Evaluates a single `SidecarEvalRequest` over a Unix socket stream using the supplied
 /// deterministic policy callback.
 pub fn serve_safety_plane_connection<F>(mut stream: UnixStream, evaluator: F) -> Result<(), String>
 where
-    F: FnOnce(&SafetyPlaneRequest) -> SafetyPlaneResponse,
+    F: FnOnce(&SidecarEvalRequest) -> SidecarEvalResponse,
 {
     let raw_req = read_sync_frame(&mut stream)?;
-    let req: SafetyPlaneRequest =
+    let req: SidecarEvalRequest =
         serde_json::from_slice(&raw_req).map_err(|e| format!("invalid request JSON: {e}"))?;
     let resp = evaluator(&req);
     let encoded = serde_json::to_vec(&resp).map_err(|e| format!("serialize response: {e}"))?;

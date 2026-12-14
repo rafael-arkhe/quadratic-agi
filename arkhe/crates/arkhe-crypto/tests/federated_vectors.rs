@@ -10,6 +10,7 @@ use arkhe_mmr::{
     empty_root, verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof,
     Mmr, PROFILE_ID,
 };
+use arkhe_verify_primitives::Fips204Context;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 use serde::Deserialize;
@@ -45,8 +46,16 @@ struct IndexManifestEntry {
 }
 
 #[derive(Deserialize)]
+struct Fips204ContextEntry {
+    id: String,
+    ascii: String,
+    fips204_context_hex: String,
+}
+
+#[derive(Deserialize)]
 struct VectorIndex {
     schema_version: u32,
+    fips204_contexts: Vec<Fips204ContextEntry>,
     manifests: Vec<IndexManifestEntry>,
 }
 
@@ -965,5 +974,85 @@ fn unified_index_and_all_domain_manifests_are_consistent_and_valid() {
             }
         }
         panic!("{report}");
+    }
+}
+
+#[test]
+fn fips204_registry_matches_index_and_spec() {
+    let root = repo_root();
+    let index_path = root.join("tests/vectors/index.json");
+    let index: VectorIndex = serde_json::from_str(
+        &fs::read_to_string(&index_path).expect("leitura de tests/vectors/index.json"),
+    )
+    .expect("parse de index.json");
+
+    assert_eq!(
+        index.fips204_contexts.len(),
+        Fips204Context::ALL.len(),
+        "tests/vectors/index.json deve listar exatamente os {} contextos de Fips204Context::ALL",
+        Fips204Context::ALL.len()
+    );
+
+    let spec_path = root.join("spec/fips-204-contexts-v1.md");
+    let spec = fs::read_to_string(&spec_path).expect("leitura de spec/fips-204-contexts-v1.md");
+
+    let mut spec_hex_rows = Vec::new();
+    for line in spec.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|')
+            || trimmed.starts_with("| Identificador")
+            || trimmed.starts_with("| :---")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        if cols.len() >= 6 {
+            let id_cell = cols[1].trim_matches('`').to_string();
+            let hex_cell = cols[4].trim_matches('`').trim_matches('"').to_string();
+            let len_cell: usize = cols[5]
+                .trim_matches('`')
+                .parse()
+                .expect("comprimento em bytes deve ser inteiro válido");
+            spec_hex_rows.push((id_cell, hex_cell, len_cell));
+        }
+    }
+
+    assert_eq!(
+        spec_hex_rows.len(),
+        Fips204Context::ALL.len(),
+        "spec/fips-204-contexts-v1.md deve listar exatamente {} linhas na tabela de contextos",
+        Fips204Context::ALL.len()
+    );
+
+    for (idx, ctx) in Fips204Context::ALL.iter().enumerate() {
+        let bytes = ctx.as_bytes();
+        let expected_ascii = std::str::from_utf8(bytes).expect("contexto ASCII válido");
+        let expected_hex = hex::encode(bytes);
+
+        let (spec_id, spec_hex, spec_len) = &spec_hex_rows[idx];
+        let entry = &index.fips204_contexts[idx];
+        let (spec_id, spec_hex, spec_len) = &spec_hex_rows[idx];
+        assert_eq!(
+            &entry.id, spec_id,
+            "id divergente em tests/vectors/index.json[{idx}]"
+        );
+        assert_eq!(
+            entry.ascii, expected_ascii,
+            "ascii divergente em tests/vectors/index.json[{idx}]"
+        );
+        assert_eq!(
+            entry.fips204_context_hex, expected_hex,
+            "hex divergente em tests/vectors/index.json[{idx}]"
+        );
+
+        assert_eq!(
+            spec_hex, &expected_hex,
+            "hex divergente em spec/fips-204-contexts-v1.md linha {idx}"
+        );
+        assert_eq!(
+            *spec_len,
+            bytes.len(),
+            "comprimento divergente em spec/fips-204-contexts-v1.md linha {idx}"
+        );
     }
 }

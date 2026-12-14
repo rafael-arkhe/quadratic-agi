@@ -1,4 +1,5 @@
 use arkhe_mmr::{verify_inclusion_proof, InclusionProof, Mmr, PROFILE_DIGEST_HEX, PROFILE_ID};
+use arkhe_verify_primitives::Fips204Context;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 use serde_json::Value;
@@ -10,26 +11,13 @@ fn decode_hex_32(hex_str: &str) -> [u8; 32] {
     bytes.try_into().expect("digest deve ter 32 bytes")
 }
 
-fn is_registered_fips204_context(ctx: &[u8]) -> bool {
-    matches!(
-        ctx,
-        b"" | b"arkhe-wormgraph-v1"
-            | b"arkhe-evidential-v2"
-            | b"arkhe-afir-v2"
-            | b"arkhe-rfc0002-v1"
-            | b"arkhe-c2pa-claim-v1"
-            | b"ARKHE_RBB_EVIDENCE_V3"
-            | b"ARKHE_RBB_ATTEST_V1"
-    )
-}
-
 fn verify_mldsa65_strict(
     pk: &[u8],
     msg: &[u8],
     sig: &[u8],
     ctx: &[u8],
 ) -> Result<(), &'static str> {
-    if ctx.len() > 255 || !is_registered_fips204_context(ctx) {
+    if ctx.len() > 255 || !Fips204Context::is_registered(ctx) {
         return Err("unregistered_context");
     }
     let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk.try_into().map_err(|_| "invalid_pk_len")?;

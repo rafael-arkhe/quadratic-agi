@@ -1,4 +1,4 @@
-//! SPIFFE/SPIRE workload identity validation and X.509 SAN URI extraction.
+//! SPIFFE/SPIRE workload identity validation and strict X.509-SVID SAN URI extraction.
 
 use crate::types::EvidentialError;
 

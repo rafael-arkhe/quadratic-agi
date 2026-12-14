@@ -17,6 +17,11 @@ pt_br_invariants_sha256 = "952512b145189b6ac3ea78d412484a26dfaccc3f6708334670284
 en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b9151243aca994"
 architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
+allowed_arkhe_core_revs = ["ec690651ded16889fccaf695d208d029caf635e6"]
+
+[constitutional_manifest.allowed_legacy_arkhe_core_revs]
+"rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
+"rafael-arkhe/arkhe-os" = ["df9ca646c9c6cdf0c76fc503962cade19ad17711"]
 
 [toolchain]
 rust_edition = "2021"
@@ -29,11 +34,13 @@ rusqlite = "0.32"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (p2p/)"
-min_rev = "6e50de0134395ed1e1eb2ce6e363742a9e167760"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/)"
+min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
 p2p_services_path = "p2p/services"
+p2p_contracts_path = "p2p/contracts"
+p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -127,9 +134,9 @@ min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
 
 [domain_crates.arkhe-mmr]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "crates/arkhe-mmr"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
+min_rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392"
 description = "Implementação normativa no_std AKG-MMR-v2"
 
 [domain_crates.arkhe-solana-billing]
@@ -158,3 +165,13 @@ canonical_path = "arkhe/crates/arkhe-rfc0002-attestation"
 min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 license = "MIT"
 description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"
+
+[domain_crates.arkhe-constitutional-enforcement]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe/crates/arkhe-constitutional-enforcement"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
+license = "MIT"
+deprecated = true
+delegates_to = "arkhe-core"
+sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
+description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"

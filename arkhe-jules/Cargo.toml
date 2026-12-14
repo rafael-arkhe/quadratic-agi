@@ -16,9 +16,7 @@ members = [
 ]
 
 [workspace.dependencies]
-arkhe-mmr = { path = "../crates/arkhe-mmr" }
-arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
-arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
 arkhe-jules-core = { path = "crates/arkhe-jules-core" }
 arkhe-jules-client = { path = "crates/arkhe-jules-client" }
 arkhe-jules-worker = { path = "crates/arkhe-jules-worker" }
@@ -28,6 +26,8 @@ arkhe-jules-router = { path = "crates/arkhe-jules-router" }
 arkhe-jules-wormgraph = { path = "crates/arkhe-jules-wormgraph" }
 arkhe-jules-safety-sidecar = { path = "crates/arkhe-jules-safety-sidecar" }
 arkhe-jules-verifier = { path = "crates/arkhe-jules-verifier" }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
+arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 
 blake3 = "1"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
@@ -45,8 +45,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
-opentelemetry_sdk = "0.33"
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
