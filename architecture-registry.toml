@@ -57,7 +57,7 @@ ovb_pqc_workspace = "crates"
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
 role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates L4 e primitivas P2P) e relayers/clientes off-chain Juno"
-min_rev = "48465fb52928807373518832fe1abcf26b158304"
+min_rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb"
 p2p_workspace = "arkhe-agi-p2p"
 
 [repositories.arkhe-os]
@@ -123,7 +123,7 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/quadratic-agi"
 canonical_path = "arkhe-agi-p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "48465fb52928807373518832fe1abcf26b158304"
+min_rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb"
 license = "MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
@@ -131,7 +131,7 @@ description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de g
 [domain_crates.arkhe-p2p-core]
 owner_repo = "rafael-arkhe/quadratic-agi"
 canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
-min_rev = "48465fb52928807373518832fe1abcf26b158304"
+min_rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb"
 license = "MIT"
 description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
 
