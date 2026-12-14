@@ -482,6 +482,178 @@ TAMPER_BUNDLE_SHA="$(git -C "$FIX13" rev-parse HEAD)"
 assert_fail "sealed-diff blocks modifying sealed T2.json.bundle" \
     "$DIFF_SCRIPT" --repo-root "$FIX13" --base-ref "$SEALED_T2_SHA" --head-ref "$TAMPER_BUNDLE_SHA"
 
+# 14. Superseded artifact verification (--superseded-by) and check_sealed_diff.sh T(n+1) supersession
+if command -v ssh-keygen >/dev/null 2>&1; then
+    FIX14="$TMP_ROOT/superseded_chain_repo"
+    mkdir -p "$FIX14/arkhe-t0" "$FIX14/arkhe-t3" "$FIX14/spec"
+    git -C "$FIX14" init -q
+    git -C "$FIX14" config user.name "T3 Chain Test"
+    git -C "$FIX14" config user.email "t3-chain@example.com"
+
+    ssh-keygen -q -t ed25519 -N "" -f "$TMP_ROOT/t0_sup_key"
+    ssh-keygen -q -t ed25519 -N "" -f "$TMP_ROOT/t3_sup_key"
+    printf 't3-chain@example.com namespaces="git" %s\n' "$(cat "$TMP_ROOT/t0_sup_key.pub")" > "$FIX14/arkhe-t0/allowed_signers"
+    printf 't3-chain@example.com namespaces="git" %s\n' "$(cat "$TMP_ROOT/t3_sup_key.pub")" > "$FIX14/arkhe-t3/allowed_signers"
+
+    # Commit 1 (unsigned): for negative unsigned-commit test
+    printf 'unsigned base\n' > "$FIX14/unsigned.txt"
+    git -C "$FIX14" add unsigned.txt
+    git -C "$FIX14" commit -q --no-gpg-sign -m "unsigned commit"
+    FIX14_UNSIGNED_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+
+    # Commit 2 (signed): T0 historical freeze commit
+    printf 'original english spec v1\n' > "$FIX14/spec/mmr-profile-v1.md"
+    printf 't0 readme\n' > "$FIX14/arkhe-t0/README.md"
+    git -C "$FIX14" add arkhe-t0/allowed_signers arkhe-t0/README.md spec/mmr-profile-v1.md
+    git -C "$FIX14" -c gpg.format=ssh -c "user.signingkey=$TMP_ROOT/t0_sup_key" commit -q -S -m "T0 signed freeze"
+    FIX14_T0_COMMIT="$(git -C "$FIX14" rev-parse HEAD)"
+
+    ORIG_SPEC_SHA="$(sha256_of "$FIX14/spec/mmr-profile-v1.md")"
+    T0_README_SHA="$(sha256_of "$FIX14/arkhe-t0/README.md")"
+
+    cat > "$FIX14/arkhe-t0/T0.json" <<EOF
+{
+  "schema_version": "arkhe-t0-v1",
+  "artifacts": [
+    { "path": "README.md", "sha256": "${T0_README_SHA}", "normative": false },
+    { "path": "../spec/mmr-profile-v1.md", "sha256": "${ORIG_SPEC_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "${FIX14_T0_COMMIT}",
+    "git_allowed_signers": "allowed_signers",
+    "sigstore_bundle": "T0.json.bundle",
+    "cosign_public_key": "cosign.pub"
+  }
+}
+EOF
+    printf '{"base64Signature":"placeholder"}\n' > "$FIX14/arkhe-t0/T0.json.bundle"
+    printf 'placeholder-pub\n' > "$FIX14/arkhe-t0/cosign.pub"
+
+    if command -v cosign >/dev/null 2>&1; then
+        mkdir -p "$TMP_ROOT/t0_cosign" "$TMP_ROOT/t3_cosign"
+        (cd "$TMP_ROOT/t0_cosign" && COSIGN_PASSWORD="" cosign generate-key-pair >/dev/null 2>&1)
+        (cd "$TMP_ROOT/t3_cosign" && COSIGN_PASSWORD="" cosign generate-key-pair >/dev/null 2>&1)
+        cp "$TMP_ROOT/t0_cosign/cosign.pub" "$FIX14/arkhe-t0/cosign.pub"
+        cp "$TMP_ROOT/t3_cosign/cosign.pub" "$FIX14/arkhe-t3/cosign.pub"
+        COSIGN_PASSWORD="" cosign sign-blob \
+            --key "$TMP_ROOT/t0_cosign/cosign.key" \
+            --bundle "$FIX14/arkhe-t0/T0.json.bundle" \
+            --tlog-upload=false --yes "$FIX14/arkhe-t0/T0.json" >/dev/null 2>&1
+    else
+        printf 'placeholder-pub\n' > "$FIX14/arkhe-t3/cosign.pub"
+    fi
+
+    git -C "$FIX14" add arkhe-t0/T0.json arkhe-t0/T0.json.bundle arkhe-t0/cosign.pub
+    git -C "$FIX14" commit -q --no-gpg-sign -m "anchor T0 manifest"
+    FIX14_BASE_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+
+    # Commit 4 (signed): translate spec/mmr-profile-v1.md to pt-BR and freeze T3
+    printf 'especificacao pt-BR v1\n' > "$FIX14/spec/mmr-profile-v1.md"
+    printf 't3 readme\n' > "$FIX14/arkhe-t3/README.md"
+    git -C "$FIX14" add spec/mmr-profile-v1.md arkhe-t3/README.md arkhe-t3/allowed_signers
+    git -C "$FIX14" -c gpg.format=ssh -c "user.signingkey=$TMP_ROOT/t3_sup_key" commit -q -S -m "T3 signed freeze"
+    FIX14_T3_COMMIT="$(git -C "$FIX14" rev-parse HEAD)"
+
+    PTBR_SPEC_SHA="$(sha256_of "$FIX14/spec/mmr-profile-v1.md")"
+    T3_README_SHA="$(sha256_of "$FIX14/arkhe-t3/README.md")"
+
+    cat > "$FIX14/arkhe-t3/T3.json" <<EOF
+{
+  "schema_version": "arkhe-t3-v1",
+  "supersedes_artifacts": [
+    {
+      "path": "../spec/mmr-profile-v1.md",
+      "predecessor_manifest": "../arkhe-t0/T0.json",
+      "predecessor_sha256": "${ORIG_SPEC_SHA}",
+      "new_sha256": "${PTBR_SPEC_SHA}"
+    }
+  ],
+  "artifacts": [
+    { "path": "README.md", "sha256": "${T3_README_SHA}", "normative": false },
+    { "path": "../spec/mmr-profile-v1.md", "sha256": "${PTBR_SPEC_SHA}", "normative": true }
+  ],
+  "signatures": {
+    "git_commit": "${FIX14_T3_COMMIT}",
+    "git_allowed_signers": "allowed_signers",
+    "sigstore_bundle": "T3.json.bundle",
+    "cosign_public_key": "cosign.pub"
+  }
+}
+EOF
+    if command -v cosign >/dev/null 2>&1; then
+        COSIGN_PASSWORD="" cosign sign-blob \
+            --key "$TMP_ROOT/t3_cosign/cosign.key" \
+            --bundle "$FIX14/arkhe-t3/T3.json.bundle" \
+            --tlog-upload=false --yes "$FIX14/arkhe-t3/T3.json" >/dev/null 2>&1
+    else
+        printf '{"base64Signature":"placeholder"}\n' > "$FIX14/arkhe-t3/T3.json.bundle"
+    fi
+
+    git -C "$FIX14" add arkhe-t3/T3.json arkhe-t3/T3.json.bundle arkhe-t3/cosign.pub
+    git -C "$FIX14" commit -q --no-gpg-sign -m "anchor T3 manifest"
+    FIX14_T3_HEAD_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+
+    # 14a. Isolated T0 fails after pt-BR translation; with --superseded-by T3 passes
+    assert_fail "isolated T0 fails when superseded artifact changed on disk" \
+        env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --hashes-only
+    assert_pass "T0 passes with --superseded-by ../arkhe-t3/T3.json (--hashes-only)" \
+        env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --superseded-by ../arkhe-t3/T3.json --hashes-only
+    assert_pass "T0 passes with ARKHE_SUPERSEDED_BY=../arkhe-t3/T3.json (--hashes-only)" \
+        env T0_DIR="$FIX14/arkhe-t0" ARKHE_SUPERSEDED_BY="../arkhe-t3/T3.json" "$VERIFY_SCRIPT" --hashes-only
+
+    # 14b. check_sealed_diff.sh allows modification backed by valid signed T3 in same PR
+    assert_pass "sealed-diff allows modifying sealed artifact backed by signed T(n+1) supersession" \
+        "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_BASE_SHA" --head-ref "$FIX14_T3_HEAD_SHA"
+
+    # 14c. Full cryptographic verification of superseded chain (when cosign is in PATH)
+    if command -v cosign >/dev/null 2>&1; then
+        assert_pass "full crypto T0 verification passes with signed --superseded-by ../arkhe-t3/T3.json" \
+            env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --superseded-by ../arkhe-t3/T3.json
+
+        # Tampered T3.json fails closed
+        cp "$FIX14/arkhe-t3/T3.json" "$FIX14/arkhe-t3/T3.json.bak"
+        jq '.schema_version = "arkhe-t3-tampered"' "$FIX14/arkhe-t3/T3.json.bak" > "$FIX14/arkhe-t3/T3.json"
+        assert_fail "tampered successor manifest fails closed in --superseded-by" \
+            env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --superseded-by ../arkhe-t3/T3.json
+
+        # Unsigned git commit in T3.json fails closed even with re-signed cosign bundle
+        jq --arg sha "$FIX14_UNSIGNED_SHA" '.signatures.git_commit = $sha' "$FIX14/arkhe-t3/T3.json.bak" > "$FIX14/arkhe-t3/T3.json"
+        COSIGN_PASSWORD="" cosign sign-blob \
+            --key "$TMP_ROOT/t3_cosign/cosign.key" \
+            --bundle "$FIX14/arkhe-t3/T3.json.bundle" \
+            --tlog-upload=false --yes "$FIX14/arkhe-t3/T3.json" >/dev/null 2>&1
+        assert_fail "successor manifest with unsigned git commit fails closed in --superseded-by" \
+            env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --superseded-by ../arkhe-t3/T3.json
+
+        # Restore valid T3.json and bundle
+        mv "$FIX14/arkhe-t3/T3.json.bak" "$FIX14/arkhe-t3/T3.json"
+        COSIGN_PASSWORD="" cosign sign-blob \
+            --key "$TMP_ROOT/t3_cosign/cosign.key" \
+            --bundle "$FIX14/arkhe-t3/T3.json.bundle" \
+            --tlog-upload=false --yes "$FIX14/arkhe-t3/T3.json" >/dev/null 2>&1
+    fi
+
+    # 14d. Negative: successor with unsigned git commit fails closed in check_sealed_diff.sh
+    jq --arg sha "$FIX14_UNSIGNED_SHA" '.signatures.git_commit = $sha' "$FIX14/arkhe-t3/T3.json" > "$FIX14/arkhe-t3/T3.json.tmp"
+    mv "$FIX14/arkhe-t3/T3.json.tmp" "$FIX14/arkhe-t3/T3.json"
+    git -C "$FIX14" add arkhe-t3/T3.json
+    git -C "$FIX14" commit -q --no-gpg-sign -m "unsigned T3 commit ref"
+    FIX14_BAD_SIG_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+    assert_fail "sealed-diff rejects supersession when T(n+1) references unsigned git commit" \
+        "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_BASE_SHA" --head-ref "$FIX14_BAD_SIG_SHA"
+
+    # 14e. Negative: modifying another non-superseded T0 artifact fails closed
+    git -C "$FIX14" checkout -q "$FIX14_T3_HEAD_SHA"
+    printf 'tampered t0 readme\n' >> "$FIX14/arkhe-t0/README.md"
+    assert_fail "T0 fails closed when non-superseded artifact is tampered even with --superseded-by" \
+        env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --superseded-by ../arkhe-t3/T3.json --hashes-only
+    git -C "$FIX14" add arkhe-t0/README.md
+    git -C "$FIX14" commit -q --no-gpg-sign -m "tamper non-superseded T0 artifact"
+    FIX14_EXTRA_EDIT_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+    assert_fail "sealed-diff rejects PR modifying non-superseded T0 artifact alongside valid T3" \
+        "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_BASE_SHA" --head-ref "$FIX14_EXTRA_EDIT_SHA"
+fi
+
 echo ""
 echo "Test summary: $PASS_COUNT passed, $FAIL_COUNT failed."
 if [ "$FAIL_COUNT" -ne 0 ]; then
