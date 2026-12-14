@@ -313,7 +313,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         .unwrap();
     assert_eq!(journal.get_status(&op_abort).unwrap(), Some(Status::Failed));
 
-    // 2. Mismatched lease_id rejected on all InFlight and reconciliation transitions.
+    // 2. Mismatched lease_id rejected on all Leased/InFlight and reconciliation transitions.
     let op_lease = ContentHash::hash(b"op-lease");
     journal.admit_operation(op_lease, params).unwrap();
     journal

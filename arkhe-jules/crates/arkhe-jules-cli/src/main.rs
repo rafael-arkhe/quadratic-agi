@@ -307,7 +307,7 @@ mod tests {
             other => panic!("expected RunSession, got {other:?}"),
         }
 
-        assert!(build_run_request(
+        let missing_sig = build_run_request(
             "owner/repo".into(),
             "main".into(),
             "fix bug".into(),
@@ -315,7 +315,19 @@ mod tests {
             Some("approver-1".into()),
             None,
         )
-        .is_err());
+        .unwrap_err();
+        assert!(missing_sig.to_string().contains("--approval-signer"));
+
+        let missing_signer = build_run_request(
+            "owner/repo".into(),
+            "main".into(),
+            "fix bug".into(),
+            None,
+            None,
+            Some(sig_hex),
+        )
+        .unwrap_err();
+        assert!(missing_signer.to_string().contains("--approval-signer"));
     }
 
     #[tokio::test]
