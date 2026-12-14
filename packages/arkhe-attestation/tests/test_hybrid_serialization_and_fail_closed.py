@@ -2,7 +2,6 @@ import json
 from dataclasses import replace
 
 import pytest
-
 from arkhe_attestation import (
     Attestation,
     GateDecision,
@@ -46,7 +45,9 @@ def test_native_exports_exact_13_functions():
         "evaluate_rfc0002_conformance",
     }
     exported = {
-        name for name in dir(_native) if not name.startswith("_") and callable(getattr(_native, name))
+        name
+        for name in dir(_native)
+        if not name.startswith("_") and callable(getattr(_native, name))
     }
     assert exported == expected
 

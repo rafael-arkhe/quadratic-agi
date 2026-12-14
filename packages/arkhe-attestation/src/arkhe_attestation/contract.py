@@ -1,7 +1,8 @@
-from dataclasses import dataclass, replace
 import hmac
 import json
-from typing import Any, Optional, Sequence, TypeVar
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Any, TypeVar
 
 try:
     from . import _native
@@ -82,17 +83,17 @@ class Attestation:
     counterexamples_executed: int = 0
     counterexamples_survived: int = 0
     counterexamples_equivalent: int = 0
-    record_hash: Optional[str] = None
-    signature_algorithm: Optional[str] = None
-    signer_public_key: Optional[bytes] = None
-    signature: Optional[bytes] = None
-    ed25519_public_key: Optional[bytes] = None
-    ed25519_signature: Optional[bytes] = None
-    mldsa65_public_key: Optional[bytes] = None
-    mldsa65_signature: Optional[bytes] = None
+    record_hash: str | None = None
+    signature_algorithm: str | None = None
+    signer_public_key: bytes | None = None
+    signature: bytes | None = None
+    ed25519_public_key: bytes | None = None
+    ed25519_signature: bytes | None = None
+    mldsa65_public_key: bytes | None = None
+    mldsa65_signature: bytes | None = None
 
     @property
-    def public_key(self) -> Optional[bytes]:
+    def public_key(self) -> bytes | None:
         return self.signer_public_key
 
     def compute_record_hash(self) -> str:
@@ -196,7 +197,7 @@ class Attestation:
     def with_ed25519_signature(
         self: _AttestationT,
         secret_key: bytes,
-        public_key: Optional[bytes] = None,
+        public_key: bytes | None = None,
     ) -> _AttestationT:
         pk = derive_ed25519_public_key(secret_key) if public_key is None else public_key
         digest = self.compute_digest()
@@ -289,12 +290,7 @@ class Attestation:
             "record_hash": self.record_hash,
             "signature_algorithm": self.signature_algorithm,
             "signer_public_key": (
-                self.signer_public_key.hex()
-                if self.signer_public_key is not None
-                else None
-            ),
-            "signature": (
-                self.signature.hex() if self.signature is not None else None
+                self.signer_public_key.hex() if self.signer_public_key is not None else None
             ),
         }
         for field_name in _HYBRID_BYTES_FIELDS:
@@ -352,7 +348,7 @@ class SignedAttestation:
         cls,
         attestation: Attestation,
         secret_key: bytes,
-        public_key: Optional[bytes] = None,
+        public_key: bytes | None = None,
     ) -> "SignedAttestation":
         pk = derive_ed25519_public_key(secret_key) if public_key is None else public_key
         return cls.sign(attestation, SIG_ALG_ED25519, pk, secret_key)
@@ -419,9 +415,7 @@ class SignedAttestation:
 
         extra = sorted(set(data.keys()) - envelope_allowed)
         if extra:
-            raise ValueError(
-                f"campos desconhecidos no envelope assinado: {', '.join(extra)}"
-            )
+            raise ValueError(f"campos desconhecidos no envelope assinado: {', '.join(extra)}")
 
         schema = data.get("schema")
         if schema is not None and schema != SIGNED_ATTESTATION_SCHEMA:
@@ -433,16 +427,12 @@ class SignedAttestation:
 
         att_missing = [f for f in _ATTESTATION_FIELDS if f not in att_data]
         if att_missing:
-            raise ValueError(
-                f"campos obrigatórios ausentes na atestação: {', '.join(att_missing)}"
-            )
+            raise ValueError(f"campos obrigatórios ausentes na atestação: {', '.join(att_missing)}")
 
         att_allowed = set(_ATTESTATION_FIELDS) | set(_HYBRID_BYTES_FIELDS)
         att_extra = sorted(set(att_data.keys()) - att_allowed)
         if att_extra:
-            raise ValueError(
-                f"campos desconhecidos na atestação: {', '.join(att_extra)}"
-            )
+            raise ValueError(f"campos desconhecidos na atestação: {', '.join(att_extra)}")
 
         hybrid_kwargs: dict[str, bytes] = {}
         for field_name in _HYBRID_BYTES_FIELDS:
@@ -450,15 +440,11 @@ class SignedAttestation:
             if raw_val is None:
                 continue
             if not isinstance(raw_val, str) or not raw_val.strip():
-                raise ValueError(
-                    f"campo '{field_name}' da atestação deve ser hex não vazio"
-                )
+                raise ValueError(f"campo '{field_name}' da atestação deve ser hex não vazio")
             try:
                 hybrid_kwargs[field_name] = bytes.fromhex(raw_val)
             except ValueError as exc:
-                raise ValueError(
-                    f"campo '{field_name}' inválido (hex): {exc}"
-                ) from exc
+                raise ValueError(f"campo '{field_name}' inválido (hex): {exc}") from exc
 
         algorithm = data["algorithm"]
         if not isinstance(algorithm, str) or not algorithm.strip():
@@ -516,7 +502,7 @@ def canonicalize_rfc0002_object(object_type: str, obj: dict) -> tuple[bytes, str
 
 def evaluate_rfc0002_conformance(
     case_input: dict,
-    trusted_keys: Optional[Sequence[bytes]] = None,
+    trusted_keys: Sequence[bytes] | None = None,
 ) -> str:
     keys = [bytes(k) for k in trusted_keys] if trusted_keys is not None else None
     return _require_native().evaluate_rfc0002_conformance(json.dumps(case_input), keys)
