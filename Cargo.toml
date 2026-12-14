@@ -6,6 +6,7 @@ members = [
     "arkhe/crates/arkhe-observability",
     "arkhe/crates/arkhe-evidence-client",
     "arkhe/crates/arkhe-evidence-service",
+    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/arkhe-verify",
     "arkhe/crates/arkhe-crypto",
     "arkhe/crates/arkhe-boot",
