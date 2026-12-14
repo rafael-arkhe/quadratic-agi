@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+default = []
+# Janela controlada de verificação dual para assinaturas RFC-0002 legadas com contexto vazio (&[]).
+# Remoção planejada após 2027-06-30T00:00:00Z. Nunca expõe assinatura com contexto vazio.
+legacy-empty-ctx-verify = []
+
 [dependencies]
 blake3 = "1.5"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
