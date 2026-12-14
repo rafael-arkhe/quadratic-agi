@@ -10,7 +10,7 @@ TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import verify_receipt
+import verify_receipt  # noqa: E402
 
 
 def test_seam_s3_no_arkhe_imports() -> None:
@@ -35,10 +35,7 @@ def test_keccak256_known_vector() -> None:
         verify_receipt.keccak256(b"").hex()
         == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
     )
-    assert (
-        verify_receipt.keccak256(b"chat(bytes)").hex()[:8]
-        == "5277e753"
-    )
+    assert verify_receipt.keccak256(b"chat(bytes)").hex()[:8] == "5277e753"
 
 
 def test_blake3_known_vector() -> None:
