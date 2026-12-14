@@ -157,9 +157,7 @@ def main() -> int:
         description="Gera ou valida o índice único de vetores federados."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--write", action="store_true", help="Gera/atualiza o índice em disco."
-    )
+    mode.add_argument("--write", action="store_true", help="Gera/atualiza o índice em disco.")
     mode.add_argument(
         "--check",
         action="store_true",
