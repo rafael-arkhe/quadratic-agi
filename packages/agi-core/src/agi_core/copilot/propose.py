@@ -18,17 +18,17 @@ from pathlib import Path
 from typing import Any
 
 from agi_core.copilot.schemas import (
-    HumanDecision,
-    N1Proposal,
-    OnChainReceipt,
-    ProposalOutcome,
     REASON_APPROVED,
     REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_SAFETY_VETO,
     REASON_SAFETY_VETO,
-    SafetyDecision,
     ZERO_ADDRESS,
     ZERO_BYTES32,
+    HumanDecision,
+    N1Proposal,
+    OnChainReceipt,
+    ProposalOutcome,
+    SafetyDecision,
     decode_reason_label,
     keccak256,
     keccak256_hex,
@@ -523,13 +523,14 @@ class ActionGateCopilotClient:
             )
             signature_hex = "0x" + signature.hex()
 
-            eval_calldata = encode_evaluate_calldata(
-                proposal, signature, self._evaluate_selector
-            )
+            eval_calldata = encode_evaluate_calldata(proposal, signature, self._evaluate_selector)
             call_raw = _json_rpc(
                 self.rpc_url,
                 "eth_call",
-                [{"from": self.sender_address, "to": self.gate_address, "data": eval_calldata}, "latest"],
+                [
+                    {"from": self.sender_address, "to": self.gate_address, "data": eval_calldata},
+                    "latest",
+                ],
                 timeout_secs=self.timeout_secs,
             )
             decoded = decode_gate_decision(str(call_raw))

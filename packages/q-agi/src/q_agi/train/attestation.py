@@ -7,8 +7,9 @@ Adaptado do VerifierAttestation do quadratic-agi:
   - mutants → counterexamples
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional, Sequence, Union
+
 from arkhe_attestation import Attestation, GateDecision, SignedAttestation, evaluate
 
 
@@ -26,14 +27,14 @@ class AssumptionAttestation(Attestation):
         counterexamples_executed=0,
         counterexamples_survived=0,
         counterexamples_equivalent=0,
-        record_hash: Optional[str] = None,
-        signature_algorithm: Optional[str] = None,
-        signer_public_key: Optional[bytes] = None,
-        signature: Optional[bytes] = None,
-        ed25519_public_key: Optional[bytes] = None,
-        ed25519_signature: Optional[bytes] = None,
-        mldsa65_public_key: Optional[bytes] = None,
-        mldsa65_signature: Optional[bytes] = None,
+        record_hash: str | None = None,
+        signature_algorithm: str | None = None,
+        signer_public_key: bytes | None = None,
+        signature: bytes | None = None,
+        ed25519_public_key: bytes | None = None,
+        ed25519_signature: bytes | None = None,
+        mldsa65_public_key: bytes | None = None,
+        mldsa65_signature: bytes | None = None,
     ):
         return cls(
             name=name,
@@ -57,15 +58,15 @@ class AssumptionAttestation(Attestation):
 
 
 def evaluate_attestation(
-    att: Union[AssumptionAttestation, SignedAttestation],
-    trusted_keys: Optional[Sequence[bytes]] = None,
+    att: AssumptionAttestation | SignedAttestation,
+    trusted_keys: Sequence[bytes] | None = None,
     *,
     trusted_ed25519_keys: Sequence[bytes] = (),
     trusted_mldsa65_keys: Sequence[bytes] = (),
-    ed25519_public_key: Optional[bytes] = None,
-    ed25519_signature: Optional[bytes] = None,
-    mldsa65_public_key: Optional[bytes] = None,
-    mldsa65_signature: Optional[bytes] = None,
+    ed25519_public_key: bytes | None = None,
+    ed25519_signature: bytes | None = None,
+    mldsa65_public_key: bytes | None = None,
+    mldsa65_signature: bytes | None = None,
 ) -> GateDecision:
     return evaluate(
         att,

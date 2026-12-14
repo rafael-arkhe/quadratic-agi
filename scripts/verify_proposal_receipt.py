@@ -107,9 +107,7 @@ def keccak256(data: bytes) -> bytes:
             b = [0] * 25
             for x in range(5):
                 for y in range(5):
-                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
-                        state[x + 5 * y], _KECCAK_ROT[x][y]
-                    )
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
             for x in range(5):
                 for y in range(5):
                     state[x + 5 * y] = b[x + 5 * y] ^ (
@@ -346,9 +344,7 @@ def verify_receipt(
     approved = bool(receipt.get("approved"))
     safety = receipt.get("safety_plane_decision") or {}
     if approved != (decision_code == APPROVED_CODE):
-        errors.append(
-            f"Inconsistência entre approved={approved} e decision_code={decision_code}"
-        )
+        errors.append(f"Inconsistência entre approved={approved} e decision_code={decision_code}")
     if approved and not bool(safety.get("approved")):
         errors.append("Recibo marcado como aprovado apesar de veto no SafetyPlane")
 
@@ -405,8 +401,16 @@ def verify_receipt(
                             ("model_name", str(receipt["model_name"]), decoded["model_name"]),
                             ("model_version", model_version, decoded["model_version"]),
                             ("policy_id", policy_id, decoded["policy_id"]),
-                            ("policy_version", str(receipt["policy_version"]), decoded["policy_version"]),
-                            ("evidence_coverage", int(receipt["evidence_coverage"]), decoded["evidence_coverage"]),
+                            (
+                                "policy_version",
+                                str(receipt["policy_version"]),
+                                decoded["policy_version"],
+                            ),
+                            (
+                                "evidence_coverage",
+                                int(receipt["evidence_coverage"]),
+                                decoded["evidence_coverage"],
+                            ),
                             ("risk_score", int(receipt["risk_score"]), decoded["risk_score"]),
                             (
                                 "safety_plane_decision.approved",

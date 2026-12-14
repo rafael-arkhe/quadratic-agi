@@ -98,9 +98,7 @@ def keccak256(data: bytes) -> bytes:
             b = [0] * 25
             for x in range(5):
                 for y in range(5):
-                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
-                        state[x + 5 * y], _KECCAK_ROT[x][y]
-                    )
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
             for x in range(5):
                 for y in range(5):
                     state[x + 5 * y] = b[x + 5 * y] ^ (
@@ -159,7 +157,9 @@ def normalize_bytes32(value: str, field_name: str = "bytes32") -> str:
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
     if len(cleaned) != 64:
-        raise ValueError(f"{field_name} inválido: esperados 64 caracteres hex, obtidos {len(cleaned)}")
+        raise ValueError(
+            f"{field_name} inválido: esperados 64 caracteres hex, obtidos {len(cleaned)}"
+        )
     bytes.fromhex(cleaned)
     return "0x" + cleaned
 
@@ -172,7 +172,9 @@ def normalize_address(value: str, field_name: str = "address") -> str:
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
     if len(cleaned) != 40:
-        raise ValueError(f"{field_name} inválido: esperados 40 caracteres hex, obtidos {len(cleaned)}")
+        raise ValueError(
+            f"{field_name} inválido: esperados 40 caracteres hex, obtidos {len(cleaned)}"
+        )
     bytes.fromhex(cleaned)
     return "0x" + cleaned
 
@@ -262,13 +264,17 @@ class N1Proposal:
                 f"evidence_coverage fora do intervalo [0, {MAX_BPS}]: {self.evidence_coverage}"
             )
 
-        object.__setattr__(self, "context_hash", normalize_bytes32(self.context_hash, "context_hash"))
+        object.__setattr__(
+            self, "context_hash", normalize_bytes32(self.context_hash, "context_hash")
+        )
         object.__setattr__(
             self,
             "evidence_refs",
             tuple(normalize_bytes32(ref, "evidence_ref") for ref in self.evidence_refs),
         )
-        object.__setattr__(self, "consent_scope", normalize_bytes32(self.consent_scope, "consent_scope"))
+        object.__setattr__(
+            self, "consent_scope", normalize_bytes32(self.consent_scope, "consent_scope")
+        )
         object.__setattr__(self, "pubkey", normalize_address(self.pubkey, "pubkey"))
         object.__setattr__(
             self, "signature_scheme", normalize_bytes32(self.signature_scheme, "signature_scheme")
@@ -372,11 +378,19 @@ class OnChainReceipt:
     signature: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "decision_code", normalize_bytes32(self.decision_code, "decision_code"))
-        object.__setattr__(self, "receipt_hash", normalize_bytes32(self.receipt_hash, "receipt_hash"))
+        object.__setattr__(
+            self, "decision_code", normalize_bytes32(self.decision_code, "decision_code")
+        )
+        object.__setattr__(
+            self, "receipt_hash", normalize_bytes32(self.receipt_hash, "receipt_hash")
+        )
         object.__setattr__(self, "policy_id", normalize_bytes32(self.policy_id, "policy_id"))
-        object.__setattr__(self, "context_hash", normalize_bytes32(self.context_hash, "context_hash"))
-        object.__setattr__(self, "gate_address", normalize_address(self.gate_address, "gate_address"))
+        object.__setattr__(
+            self, "context_hash", normalize_bytes32(self.context_hash, "context_hash")
+        )
+        object.__setattr__(
+            self, "gate_address", normalize_address(self.gate_address, "gate_address")
+        )
         object.__setattr__(self, "tx_hash", normalize_bytes32(self.tx_hash, "tx_hash"))
         object.__setattr__(
             self, "signing_digest", normalize_bytes32(self.signing_digest, "signing_digest")
@@ -459,7 +473,9 @@ class HumanDecision:
             raise ValueError("attendant_id não pode ser vazio")
         if not self.rationale_code.strip():
             raise ValueError("rationale_code não pode ser vazio")
-        object.__setattr__(self, "receipt_hash", normalize_bytes32(self.receipt_hash, "receipt_hash"))
+        object.__setattr__(
+            self, "receipt_hash", normalize_bytes32(self.receipt_hash, "receipt_hash")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -497,7 +513,9 @@ class ProposalOutcome:
 
     def __post_init__(self) -> None:
         # Invariante fail-closed: proposta rejeitada nunca chega ao atendente nem gera HumanDecision.
-        if not self.receipt.approved and (self.forwarded_to_attendant or self.human_decision is not None):
+        if not self.receipt.approved and (
+            self.forwarded_to_attendant or self.human_decision is not None
+        ):
             raise ValueError(
                 "Violação de invariante fail-closed: proposta rejeitada não pode ser encaminhada "
                 "ao atendente nem gerar HumanDecision"

@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from agi_core.copilot.mock_backend import (
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_VERSION,
@@ -37,9 +36,6 @@ from agi_core.copilot.propose import (
     private_key_to_address,
 )
 from agi_core.copilot.schemas import (
-    HumanDecision,
-    N1Proposal,
-    OnChainReceipt,
     REASON_APPROVED,
     REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
@@ -47,6 +43,9 @@ from agi_core.copilot.schemas import (
     REASON_REJECTED_POLICY_VIOLATION,
     REASON_REJECTED_SAFETY_VETO,
     ZERO_BYTES32,
+    HumanDecision,
+    N1Proposal,
+    OnChainReceipt,
     keccak256,
     keccak256_hex,
 )
@@ -55,9 +54,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
 # Chave privada determinística padrão da conta 0 do Anvil (uso exclusivo em testes locais).
-ANVIL_ACCOUNT0_PRIVATE_KEY = (
-    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-)
+ANVIL_ACCOUNT0_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 SAFETY_SIGNER_ADDRESS = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
 CHAIN_ID = 31337
@@ -223,9 +220,7 @@ class LocalAnvilActionGateNode:
         self.min_evidence_coverage = 7_500
         self.min_evidence_refs = 1
 
-        self.registered_models: set[tuple[str, str]] = {
-            (DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION)
-        }
+        self.registered_models: set[tuple[str, str]] = {(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION)}
         self.safety_allowed_actions: set[str] = {
             keccak256_hex(b"reset_session_token"),
             keccak256_hex(b"override_billing_tier"),
@@ -501,9 +496,7 @@ class LocalAnvilActionGateNode:
             with self._lock:
                 self._block_number += 1
                 block_num = self._block_number
-                tx_hash = keccak256_hex(
-                    f"anvil-tx:{block_num}:{decision['receipt_hash']}".encode("utf-8")
-                )
+                tx_hash = keccak256_hex(f"anvil-tx:{block_num}:{decision['receipt_hash']}".encode())
                 log_entry = {
                     "address": self.gate_address,
                     "blockNumber": hex(block_num),
@@ -556,7 +549,10 @@ class LocalAnvilActionGateNode:
                     for idx, expected in enumerate(topics_filter):
                         if expected is None:
                             continue
-                        if idx >= len(log["topics"]) or log["topics"][idx].lower() != str(expected).lower():
+                        if (
+                            idx >= len(log["topics"])
+                            or log["topics"][idx].lower() != str(expected).lower()
+                        ):
                             topic_ok = False
                             break
                     if topic_ok:
@@ -581,7 +577,11 @@ def anvil_rpc_url() -> str:
                 result = node.handle_rpc(req["method"], req.get("params") or [])
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
             except Exception as exc:
-                resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": str(exc)},
+                }
             body = json.dumps(resp).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -683,7 +683,9 @@ def test_rejected_and_indeterminate_proposals_never_reach_attendant(
     def attendant_should_not_be_called(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
         nonlocal attendant_calls
         attendant_calls += 1
-        raise AssertionError(f"Atendente não deveria receber proposta bloqueada: {prop.proposal_id}")
+        raise AssertionError(
+            f"Atendente não deveria receber proposta bloqueada: {prop.proposal_id}"
+        )
 
     cases = [
         ("rejected_safety_veto", REASON_REJECTED_SAFETY_VETO, None),
@@ -785,7 +787,9 @@ def test_isolated_verifier_validates_and_rejects_tampering(
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"Verificador falhou para recibo válido ({name}): {proc.stderr}"
+        assert proc.returncode == 0, (
+            f"Verificador falhou para recibo válido ({name}): {proc.stderr}"
+        )
         assert "agi_core.copilot_loaded=False" in proc.stdout
 
     # Testa adulterações: cada recibo adulterado deve falhar com código != 0.

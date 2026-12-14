@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 
 import pytest
-
 from quadratic_agi.policy import (
     DEFAULT_ALLOWED_COGNITIVE_ACTIONS,
     DEFAULT_BLOCKED_ANCHORS,

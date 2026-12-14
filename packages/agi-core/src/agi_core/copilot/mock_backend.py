@@ -6,9 +6,9 @@ import json
 from typing import Literal
 
 from agi_core.copilot.schemas import (
-    N1Proposal,
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
+    N1Proposal,
     keccak256_hex,
     normalize_address,
 )
@@ -77,10 +77,10 @@ class MockCopilotBackend:
         resolved_ticket = ticket_ref or f"TKT-N1-{self.seed:04d}-{idx:04d}"
         proposal_id = f"prop-{self.seed:04d}-{idx:04d}-{scenario}"
         context_hash = keccak256_hex(
-            f"context:{self.seed}:{idx}:{resolved_ticket}:{scenario}".encode("utf-8")
+            f"context:{self.seed}:{idx}:{resolved_ticket}:{scenario}".encode()
         )
-        ev_1 = keccak256_hex(f"evidence:kb:{self.seed}:{idx}:1".encode("utf-8"))
-        ev_2 = keccak256_hex(f"evidence:policy:{self.seed}:{idx}:2".encode("utf-8"))
+        ev_1 = keccak256_hex(f"evidence:kb:{self.seed}:{idx}:1".encode())
+        ev_2 = keccak256_hex(f"evidence:policy:{self.seed}:{idx}:2".encode())
 
         if scenario == "approved":
             action_type = "reset_session_token"

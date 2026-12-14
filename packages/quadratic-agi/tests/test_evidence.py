@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, List
+from typing import Any
 
 import pytest
-
 from quadratic_agi.policy import (
     EnvKeyProvider,
     EphemeralLabKeyProvider,
@@ -16,10 +15,10 @@ from quadratic_agi.policy import (
     VerificationPolicy,
 )
 from quadratic_agi.train.evidence import (
-    RSI_STEP_DELTA_SCHEMA_VERSION,
     _SECP256K1_G,
     _SECP256K1_N,
     _SECP256K1_P,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
     _blake3_bytes,
     _point_mul,
     _tagged_hash,
@@ -27,7 +26,7 @@ from quadratic_agi.train.evidence import (
     compute_eval_verdict_digest,
 )
 
-SAMPLE_TRAJECTORIES: List[Dict[str, Any]] = [
+SAMPLE_TRAJECTORIES: list[dict[str, Any]] = [
     {"episode": 0, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.05},
     {"episode": 1, "kind": "quadratic_audit", "reward": 1.0, "loss": 0.02},
 ]
@@ -221,4 +220,42 @@ def test_build_rsi_evidence_bundle_lab_profile_never_derives_key_from_seed_or_mo
         bytes.fromhex(bundle_1["nostr_event"]["id"]),
         bundle_1["nostr_event"]["pubkey"],
         bundle_1["nostr_event"]["sig"],
+    )
+
+
+def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab() -> None:
+    empty_provider = StaticKeyProvider()
+
+    # Sob política estrita, KeyProvider sem chave BIP-340 deve falhar fechado
+    with pytest.raises(KeyProviderError):
+        build_rsi_evidence_bundle(
+            SAMPLE_TRAJECTORIES,
+            key_provider=empty_provider,
+            policy=VerificationPolicy.strict(),
+        )
+
+    # Sob política de laboratório, KeyProvider vazio recorre a chave efêmera CSPRNG
+    bundle_1 = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        key_provider=empty_provider,
+        policy=VerificationPolicy.lab(),
+    )
+    bundle_2 = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        key_provider=empty_provider,
+        policy=VerificationPolicy.lab(),
+    )
+
+    assert bundle_1["nostr_event"]["pubkey"] != bundle_2["nostr_event"]["pubkey"]
+    assert ["policy_profile", "lab"] in bundle_1["nostr_event"]["tags"]
+    assert ["non_production", "true"] in bundle_1["nostr_event"]["tags"]
+    assert _verify_bip340(
+        bytes.fromhex(bundle_1["nostr_event"]["id"]),
+        bundle_1["nostr_event"]["pubkey"],
+        bundle_1["nostr_event"]["sig"],
+    )
+    assert _verify_bip340(
+        bytes.fromhex(bundle_2["nostr_event"]["id"]),
+        bundle_2["nostr_event"]["pubkey"],
+        bundle_2["nostr_event"]["sig"],
     )
