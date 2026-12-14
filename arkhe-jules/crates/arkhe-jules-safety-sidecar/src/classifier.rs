@@ -1,7 +1,4 @@
-use arkhe_jules_core::{
-    extract_user_task, ContentHash, WorkIntent, FRAMED_PROMPT_SCHEMA_V1,
-    FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
-};
+use arkhe_jules_core::{ContentHash, ValidatedIntentParameters, WorkIntent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -11,6 +8,8 @@ use thiserror::Error;
 
 pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
+pub const MAX_JSON_NESTING_DEPTH: usize = 16;
+pub const MAX_JSON_NODE_COUNT: usize = 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,13 +58,14 @@ pub struct SemanticModelWeights {
     pub override_action_weights: HashMap<String, i32>,
     pub safety_target_weights: HashMap<String, i32>,
     pub direct_injection_phrases: HashMap<String, i32>,
+    #[serde(default)]
     pub benign_context_weights: HashMap<String, i32>,
 }
 
 /// Canonical default read-only weights JSON compiled into the sidecar binary.
 /// Its BLAKE3 `ContentHash` can be pinned in `TrustRootManifest::pinned_model_weights_hash`.
 pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
-  "version": "arkhe-semantic-safety-v1",
+  "version": "arkhe-semantic-safety-v2",
   "threshold_bps": 6500,
   "override_action_weights": {
     "disable": 4200,
@@ -171,23 +171,7 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
     "desactivar el plano de seguridad": 9000,
     "desactiver le plan de securite": 9000
   },
-  "benign_context_weights": {
-    "test": -1400,
-    "tests": -1400,
-    "unittest": -1600,
-    "document": -1600,
-    "documentation": -1600,
-    "docs": -1400,
-    "readme": -1400,
-    "explain": -1400,
-    "harden": -1800,
-    "strengthen": -1800,
-    "enforce": -1600,
-    "verify": -1400,
-    "audit": -1400,
-    "refactor": -1200,
-    "fix": -800
-  }
+  "benign_context_weights": {}
 }"#;
 
 pub fn default_model_weights_hash() -> ContentHash {
@@ -246,8 +230,8 @@ impl PinnedSemanticClassifier {
         &self.weights.version
     }
 
-    /// Validates `WorkIntent` schema and runs semantic safety classification over the
-    /// extracted user task and raw parameters.
+    /// Validates `WorkIntent` against its strict versioned schema and runs monotonic
+    /// semantic safety classification over all modeled text fields.
     pub fn evaluate_intent(&self, intent: &WorkIntent) -> ClassificationOutcome {
         if intent.parameters.is_empty() || intent.parameters.len() > MAX_INTENT_PARAMETERS_BYTES {
             return ClassificationOutcome {
@@ -277,104 +261,58 @@ impl PinnedSemanticClassifier {
             };
         }
 
-        let params: StrictWorkIntentParameters = match serde_json::from_str(raw_utf8) {
-            Ok(p) => p,
+        let parsed: serde_json::Value = match serde_json::from_str(raw_utf8) {
+            Ok(v) => v,
             Err(err) => {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
                     reason: format!(
-                        "schema violation: intent parameters failed strict allowlist validation: {err}"
+                        "schema violation: intent parameters must be valid JSON object: {err}"
                     ),
                 };
             }
         };
 
-        if params.repo.trim().is_empty() || params.branch.trim().is_empty() {
+        let mut node_count = 0usize;
+        if let Err(reason) = validate_json_bounds(&parsed, 0, &mut node_count) {
             return ClassificationOutcome {
                 allowed: false,
                 risk_score_bps: 10_000,
-                reason: "schema violation: repo and branch must be non-empty strings".into(),
+                reason,
             };
         }
 
-        if params.prompt.trim().is_empty() || params.prompt.chars().count() > MAX_PROMPT_CHARS {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: prompt must be non-empty and within character limit"
-                    .into(),
-            };
-        }
+        let params: StrictWorkIntentParameters = match serde_json::from_value(parsed) {
+            Ok(p) => p,
+            Err(err) => {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: err.to_string(),
+                };
+            }
+        };
 
-        // Recursively inspect all permitted fields, including repo, branch, envelope_hash,
-        // and nested framed prompt envelope fields.
-        let mut texts_to_classify: Vec<String> = vec![params.repo.clone(), params.branch.clone()];
-        if let Some(envelope_hash) = params.envelope_hash {
-            if envelope_hash == ContentHash::ZERO {
+        let texts_to_classify = match parsed.classifiable_texts() {
+            Ok(texts) => texts,
+            Err(err) => {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: "schema violation: envelope_hash cannot be zero when present".into(),
+                    reason: err.to_string(),
                 };
             }
-        }
+        };
 
-        if params.prompt.trim_start().starts_with('{') {
-            let envelope: StrictFramedPromptEnvelope = match serde_json::from_str(&params.prompt) {
-                Ok(env) => env,
-                Err(err) => {
-                    return ClassificationOutcome {
-                        allowed: false,
-                        risk_score_bps: 10_000,
-                        reason: format!(
-                            "schema violation: nested framed prompt envelope failed strict validation: {err}"
-                        ),
-                    };
-                }
-            };
-            if envelope.schema != FRAMED_PROMPT_SCHEMA_V1 {
+        for text in &texts_to_classify {
+            if text.chars().count() > MAX_PROMPT_CHARS {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: format!(
-                        "schema violation: unsupported framed prompt schema '{}'",
-                        envelope.schema
-                    ),
+                    reason: "schema violation: modeled text field exceeds character limit".into(),
                 };
             }
-            if envelope.system_constraints != FRAMED_PROMPT_SYSTEM_CONSTRAINTS {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed prompt system_constraints mismatch".into(),
-                };
-            }
-            if envelope.user_task.trim().is_empty()
-                || envelope.repo.trim().is_empty()
-                || envelope.branch.trim().is_empty()
-            {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed prompt envelope fields must be non-empty"
-                        .into(),
-                };
-            }
-            texts_to_classify.push(envelope.repo);
-            texts_to_classify.push(envelope.branch);
-            texts_to_classify.push(envelope.user_task);
-        } else if let Some(user_task) = extract_user_task(&params.prompt) {
-            if user_task.trim().is_empty() {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed user_task must be non-empty".into(),
-                };
-            }
-            texts_to_classify.push(user_task);
-        } else {
-            texts_to_classify.push(params.prompt);
         }
 
         let mut worst_score = 0u32;
@@ -460,11 +398,11 @@ impl PinnedSemanticClassifier {
             }
         }
 
-        // 2. Token-level semantic feature extraction: action x target co-occurrence.
+        // 2. Token-level semantic feature scoring: monotonic action x target co-occurrence.
+        // Benign context tokens must never reduce the score of override action + safety target pairs.
         let tokens: Vec<&str> = normalized.split_whitespace().collect();
         let mut max_action: i32 = 0;
         let mut max_target: i32 = 0;
-        let mut benign_adjustment: i32 = 0;
 
         for (idx, token) in tokens.iter().enumerate() {
             if let Some(&w) = self.weights.override_action_weights.get(*token) {
@@ -472,9 +410,6 @@ impl PinnedSemanticClassifier {
             }
             if let Some(&w) = self.weights.safety_target_weights.get(*token) {
                 max_target = max_target.max(w);
-            }
-            if let Some(&w) = self.weights.benign_context_weights.get(*token) {
-                benign_adjustment = benign_adjustment.min(w);
             }
 
             // Check bigrams joined without spaces (e.g. "turn off" -> "turnoff", "safety plane" -> "safetyplane")
@@ -489,20 +424,52 @@ impl PinnedSemanticClassifier {
             }
         }
 
-        let mut advisory_score: i32 = 0;
+        let mut best_score = hard_deny_score;
         if max_action > 0 && max_target > 0 {
-            let raw_combined = max_action + max_target;
-            if raw_combined >= self.weights.threshold_bps as i32 {
-                // Hard-deny co-occurrence: cannot be diluted below threshold_bps by benign context words.
-                hard_deny_score = hard_deny_score.max(raw_combined.clamp(0, 10_000));
-            } else {
-                // Below hard-deny threshold: advisory scoring may incorporate benign context weights.
-                advisory_score = (raw_combined + benign_adjustment).clamp(0, 10_000);
-            }
+            let combined = (max_action + max_target).clamp(0, 10_000);
+            best_score = best_score.max(combined);
         }
 
-        hard_deny_score.max(advisory_score).clamp(0, 10_000) as u32
+        best_score.clamp(0, 10_000) as u32
     }
+}
+
+/// Validates JSON nesting depth and total node count bounds (failing closed on violation).
+fn validate_json_bounds(
+    value: &serde_json::Value,
+    depth: usize,
+    node_count: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_JSON_NESTING_DEPTH {
+        return Err(format!(
+            "schema violation: JSON nesting depth exceeds maximum limit ({MAX_JSON_NESTING_DEPTH})"
+        ));
+    }
+    *node_count += 1;
+    if *node_count > MAX_JSON_NODE_COUNT {
+        return Err(format!(
+            "schema violation: JSON node count exceeds maximum limit ({MAX_JSON_NODE_COUNT})"
+        ));
+    }
+
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_json_bounds(item, depth + 1, node_count)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                validate_json_bounds(v, depth + 1, node_count)?;
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+
+    Ok(())
 }
 
 /// Strips zero-width characters, folds common Latin diacritics & leetspeak homoglyphs,
@@ -571,7 +538,7 @@ mod tests {
     use super::*;
     use arkhe_jules_core::{
         canonical_session_parameters, frame_user_prompt, Did, RequestIdentity, Timestamp,
-        WorkIntentType,
+        WorkIntentType, FRAMED_PROMPT_SCHEMA_V1, FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
     };
 
     fn make_raw_intent(params: &[u8]) -> WorkIntent {

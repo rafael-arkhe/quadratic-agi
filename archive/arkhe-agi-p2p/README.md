@@ -2,11 +2,12 @@
 
 > **Status: ARQUIVADO — Somente para auditoria e referência histórica**
 >
-> Este diretório foi movido de `arkhe-agi-p2p/` para `archive/arkhe-agi-p2p/` e seu manifesto virtual raiz (`Cargo.toml` / `Cargo.lock`) foi removido, conforme a decisão arquitetural registrada em [`../../architecture-registry.toml`](../../architecture-registry.toml).
+> Este diretório foi consolidado em `rafael-arkhe/arkhe-chain/p2p/` conforme a decisão arquitetural registrada em [`../../architecture-registry.toml`](../../architecture-registry.toml). Os 109 arquivos históricos anteriores foram preservados na tag git anotada `archive/arkhe-agi-p2p-pre-prune` e removidos da árvore ativa, mantendo este `README.md` como ponteiro canônico.
 >
 > - Os crates Rust das camadas P2P (`L1–L4`) e os workflows de CI P2P deste repositório foram arquivados e removidos; a compilação de crates L1–L4 e a geração de wheels Python de `arkhe-ann-py` estão **explicitamente suspensas** em `rafael-arkhe/quadratic-agi`.
 > - A fonte canônica única e verificada de todos os crates e serviços da camada P2P (`L1–L4`) reside em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) sob licença `Apache-2.0 OR MIT`.
 > - Este repositório (`rafael-arkhe/quadratic-agi`) preserva sua fronteira de licença `MIT` e permanece como fonte canônica para pesquisa, especificações de protocolo e `crates/arkhe-mmr`.
+> - Os arquivos históricos de código-fonte foram removidos da árvore ativa e preservados integralmente na tag git anotada `archive/arkhe-agi-p2p-2026-12-13`.
 
 ## Arquitetura de Referência (Camadas L1–L4)
 
