@@ -68,9 +68,8 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
-min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
-p2p_workspace = "arkhe-agi-p2p"
+role = "Fonte canônica para pesquisa, especificações de protocolo e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
+min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 juno_offchain_components = [
     "anchor_relayer.py",
     "mcp-skill-registry-client",
@@ -142,10 +141,10 @@ layer = "orchestration"
 description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe-agi-p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
-license = "MIT"
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
+min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
 
@@ -162,13 +161,6 @@ owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
-
-[domain_crates.arkhe-p2p-core]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
-min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
-license = "MIT"
-description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
 
 [domain_crates.arkhe-solana-billing]
 owner_repo = "rafael-arkhe/arkhe-solana"
