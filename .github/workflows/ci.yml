@@ -11,6 +11,52 @@ permissions:
   contents: read
 
 jobs:
+  workspace-metadata-gate:
+    name: Workspace Metadata & Uniqueness Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validar cargo metadata --no-deps e unicidade de pacotes nos workspaces
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          workspaces = [
+              "arkhe",
+              "arkhe-jules",
+              "arkhe-linux/verify/arkhe-verify-host",
+          ]
+          for ws in workspaces:
+              proc = subprocess.run(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  cwd=ws,
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  print(f"::error::cargo metadata falhou no workspace {ws}:\n{proc.stderr}", file=sys.stderr)
+                  sys.exit(1)
+              data = json.loads(proc.stdout)
+              names = [pkg["name"] for pkg in data.get("packages", [])]
+              dupes = sorted({name for name in names if names.count(name) > 1})
+              if dupes:
+                  print(f"::error::Pacotes duplicados no workspace {ws}: {dupes}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"ok: workspace {ws} validado ({len(names)} pacotes únicos).")
+          PY
+
   telemetry-deps:
     name: Telemetry Dependency Contract Check
     runs-on: ubuntu-latest
@@ -39,6 +85,26 @@ jobs:
       - name: Run behavioral red-team regression unit tests
         run: python3 -m unittest tests/test_behavioral_redteam.py -v
 
+  agi-n1-m6-compliance:
+    name: AGI-N1 Stages 1-3 & M6 Compliance Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify M6 LGPD and Decreto 13.135/2026 compliance
+        run: python3 scripts/verify_m6_compliance.py --export-audit-trail /tmp/m6-audit-trail.json
+      - name: Run independent Stage 0-3 receipt verifier (without agi_core.copilot)
+        run: python3 scripts/verify_agi_n1_receipts.py
+      - name: Run AGI-N1 Stages 1-3 and M6 unit test suite
+        run: python3 -m unittest tests/test_agi_n1_stages_and_m6.py -v
+
   verify_golden_vectors:
     name: Verify Golden Vectors Reproducibility
     runs-on: ubuntu-latest
@@ -58,6 +124,12 @@ jobs:
       - name: Sync dev dependencies
         run: uv sync --frozen --only-group dev --no-install-workspace
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
       - name: Check unified domain vectors and index for drift
         run: uv run --offline --no-sync python scripts/sync_vectors.py --check
 
@@ -74,6 +146,18 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --no-cache-dir pyyaml
+      - name: Audit GitHub Actions workflow permissions
+        run: python3 scripts/check_workflow_permissions.py
+      - name: Run workflow permissions audit unit tests
+        run: python3 -m unittest tests/test_check_workflow_permissions.py -v
       - name: Install and run actionlint
         shell: bash
         run: |
@@ -81,6 +165,18 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash -o /tmp/download-actionlint.bash
           bash /tmp/download-actionlint.bash 1.7.7 /tmp
           /tmp/actionlint .github/workflows/ci.yml
+
+  cargo-manifests:
+    name: Cargo Manifest Path Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Cargo.toml path dependencies
+        run: python3 scripts/check_cargo_manifests.py
 
   build_and_test:
     name: Build and Test Unified Root Rust Workspace
@@ -91,6 +187,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify arkhe workspace members
+        run: python3 scripts/check_arkhe_workspace_members.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -98,6 +197,9 @@ jobs:
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify Cargo manifest matches Cargo.lock
+        run: cargo metadata --no-deps --locked --format-version 1 > /dev/null
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -115,6 +217,47 @@ jobs:
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-crypto --test unified_golden_vectors
+          cargo test --locked -p integration-tests --test golden_vectors
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+      - name: Run doctests
+        run: cargo test --doc
+
+  build_and_test_rfc0002_attestation:
+    name: Build and Test Standalone Crate (arkhe-rfc0002-attestation)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: arkhe/crates/arkhe-rfc0002-attestation
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: arkhe/crates/arkhe-rfc0002-attestation
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy checks
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build workspace
+        run: cargo build --locked --workspace
 
       - name: Run tests
         run: cargo test --locked --workspace
