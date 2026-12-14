@@ -1185,6 +1185,7 @@ impl DaemonService {
             verification_bundle.as_ref(),
             &self.keys,
             &executed.diff,
+            op_id,
         );
         if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
             tracing::warn!(
@@ -1891,6 +1892,7 @@ impl ReconcileRowContext {
                     verification_bundle.as_ref(),
                     &self.keys,
                     &executed.diff,
+                    op_id,
                 );
                 if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
                     review_decision = ReviewDecision::ReviewRequired;
