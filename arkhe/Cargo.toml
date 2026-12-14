@@ -19,6 +19,7 @@ license = "MIT"
 
 [workspace.dependencies]
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "01bc940e3c3498178a8454f2c2e189821b96d09d", default-features = false }
 arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
 arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }

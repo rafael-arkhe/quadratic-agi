@@ -7,10 +7,11 @@ license.workspace = true
 [features]
 default = []
 # Explicit local development simulator — NEVER enabled in production/release builds.
-local-dev-simulator = []
+local-dev-simulator = ["arkhe-tee/test-fixtures"]
 
 [dependencies]
 arkhe-mmr.workspace = true
+arkhe-tee.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
@@ -25,5 +26,6 @@ thiserror = "1.0"
 x509-cert = "0.2.5"
 
 [dev-dependencies]
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "01bc940e3c3498178a8454f2c2e189821b96d09d", default-features = false, features = ["test-fixtures"] }
 rand.workspace = true
 rcgen = "0.13"
