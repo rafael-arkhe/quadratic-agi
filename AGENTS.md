@@ -28,15 +28,16 @@ python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
 
-## Validação Local de Workflows (`.github/workflows/**`)
+## Validação Local de Workflows e Filtros de Caminhos Cargo (`.github/workflows/**`)
 
-Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+Workflow de CI: `.github/workflows/workflow-lint.yml` (job `workflow-lint`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
 
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**` ou `**/Cargo.toml`:
 
 ```bash
 python3 ../arkhe/tools/scripts/validate_workflows.py \
   --repo-root . \
+  --baseline .github/workflow-lint-baseline.json \
   --require-actionlint \
   --strict-files .github/workflows/<arquivo-modificado>.yml
 ```
@@ -66,20 +67,21 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.
 
-## Guardrails de Python (`ruff`) e `pre-commit`
+## Detecção Dinâmica de Crates Cargo Afetados (`cargo-affected-changes`)
 
-Workflows de CI:
-- Job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `[tool.ruff]` no `pyproject.toml`).
-- Job `guardrail-audit` em `.github/workflows/guardrail-audit.yml` (valida `.pre-commit-config.yaml`, a fixação por SHA de 40 caracteres e as referências de jobs em `AGENTS.md`).
+O workflow `.github/workflows/integration.yml` (jobs `changes` e `integration-gate`) utiliza a ação composta compartilhada `rafael-arkhe/arkhe/.github/actions/cargo-affected-changes` fixada por SHA de commit de 40 caracteres para resolver automaticamente dependências locais de `packages/arkhe-attestation/Cargo.toml` juntamente com os pacotes Python e testes de verificação cruzada.
 
-Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage. Execute localmente antes de abrir um pull request:
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de enviar alterações:
 
 ```bash
-pip install ruff==0.17.6 pre-commit
-ruff check <caminho.py>
-ruff format --check <caminho.py>
-python3 ../arkhe/tools/scripts/ruff_diff_check.py --base origin/main --head HEAD
-pre-commit validate-config
-pre-commit install
-pre-commit run ruff-check --files <caminho.py>
+python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
+  --manifest packages/arkhe-attestation/Cargo.toml \
+  --extra-path 'packages/quadratic-agi/**' \
+  --extra-path 'packages/q-agi/**' \
+  --extra-path 'packages/arkhe-attestation/**' \
+  --extra-path 'tools/cross_verification/**' \
+  --extra-path 'uv.lock' \
+  --extra-path '.github/workflows/integration.yml' \
+  --base-ref origin/HEAD \
+  --head-ref HEAD
 ```
