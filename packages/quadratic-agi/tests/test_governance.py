@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import blake3
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-import pytest
-
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
     GATE_LEASE_DOMAIN,
@@ -30,7 +29,6 @@ from quadratic_agi.governance import (
     _deterministic_fallback_decision,
     canonical_json_bytes,
     verify_gate_decision_lease,
-    verify_rsi_evidence,
 )
 
 
@@ -314,7 +312,12 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
-            "l4_gate": {"allowed": True, "action": "continue"},
+            "l4_gate": {
+                "allowed": True,
+                "action": "continue",
+                "reason": "nominal",
+                "error": None,
+            },
         },
     )
     client = CognitionBridgeClient(
@@ -356,7 +359,12 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
-            "l4_gate": {"allowed": True, "action": "continue"},
+            "l4_gate": {
+                "allowed": True,
+                "action": "continue",
+                "reason": "nominal",
+                "error": None,
+            },
         },
     )
     client = CognitionBridgeClient(
@@ -510,7 +518,12 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.5,
             "horizon": 2,
-            "l4_gate": {"allowed": True, "action": "continue"},
+            "l4_gate": {
+                "allowed": True,
+                "action": "continue",
+                "reason": "nominal",
+                "error": None,
+            },
         },
     )
     client = CognitionBridgeClient(
@@ -583,13 +596,18 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
     assert live_state == {"committed": False}
 
 
-def test_query_cognition_missing_l4_gate_fails_closed(tmp_path: Path) -> None:
-    runtime_dir = _write_stub_worker(
+def test_verify_and_gate_rejects_missing_or_invalid_l4_gate_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    coord, live_state = _make_coordinator()
+
+    missing_dir = _write_stub_worker(
         tmp_path / "missing_l4_gate",
         {
             "anchor": "NOMINAL_ACTIVE",
             "action": "MAINTAIN_STEADY_STATE",
-            "saturation": 0.2,
+            "saturation": 0.25,
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
@@ -599,11 +617,22 @@ def test_query_cognition_missing_l4_gate_fails_closed(tmp_path: Path) -> None:
         CognitionBridgeConfig(
             runtime_id="missing-l4-gate-test",
             python_bin=sys.executable,
-            runtime_dir=runtime_dir,
+            runtime_dir=missing_dir,
         )
     )
-    decision = client.query_cognition({"error_rate": 0.01})
+    decision = client.query_cognition({"cpu_usage": 20.0})
     assert decision.l4_gate_allowed is False
+
+    with pytest.raises(GovernanceLeaseError, match="Portão L4"):
+        client.verify_and_gate(
+            checkpoint_digest="4" * 64,
+            profile=MetacognitiveProfile(),
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
+            evidence_bundle={"steps": []},
+            rollback_coordinator=coord,
+            checkpoint_id="cp_safe",
+        )
+    assert live_state == {"committed": False}
 
 
 def test_verify_and_gate_fails_closed_without_rust_authority_and_rolls_back(
@@ -645,20 +674,12 @@ def test_verify_and_gate_fails_closed_without_rust_authority_and_rolls_back(
 def test_verify_and_gate_rejects_forged_ed25519_lease_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import time
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-    from quadratic_agi.governance import RustGovernanceAuthorityClient, verify_gate_decision_lease
-
     trusted_key = Ed25519PrivateKey.generate()
     attacker_key = Ed25519PrivateKey.generate()
     trusted_pub = trusted_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
     class _ForgingAuthorityClient(RustGovernanceAuthorityClient):
         def evaluate_gate(self, **kwargs):  # type: ignore[override]
-            import json
-            import blake3
-
             now = int(time.time())
             lease = {
                 "lease_id": "forged-lease-1",
@@ -731,13 +752,6 @@ def test_verify_and_gate_rejects_forged_ed25519_lease_and_rolls_back(
 
 
 def test_verify_gate_decision_lease_rejects_expired_and_mismatched_checkpoint() -> None:
-    import json
-    import time
-    import blake3
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-    from quadratic_agi.governance import verify_gate_decision_lease
-
     priv = Ed25519PrivateKey.generate()
     pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
@@ -803,3 +817,69 @@ def test_verify_gate_decision_lease_rejects_expired_and_mismatched_checkpoint() 
             now_unix=now,
         )
 
+
+def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+
+    pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "bridge_worker.py").write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "req = json.loads(sys.stdin.read())",
+                "assert req['op'] == 'verify_rsi_evidence'",
+                "assert 'SECRET_HOST_TOKEN' not in os.environ",
+                "resp = {",
+                "    'verified': True,",
+                "    'accumulator_hash': 'f' * 64,",
+                "    'winding_index': 3,",
+                "    'invariant_roots_count': 2,",
+                "}",
+                "sys.stdout.write(json.dumps(resp))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("SECRET_HOST_TOKEN", "must-not-leak")
+    monkeypatch.setenv("ARKHE_RUNTIME_DIR", str(tmp_path / "ipc_ok"))
+    monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+
+    verified = gov_mod.verify_rsi_evidence({"steps": []})
+    assert verified == {
+        "accumulator_hash": "f" * 64,
+        "winding_index": 3,
+        "invariant_roots_count": 2,
+    }
+
+
+def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+    monkeypatch.delenv("ARKHE_RUNTIME_DIR", raising=False)
+
+    with pytest.raises(
+        GovernanceLeaseError,
+        match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
+    ):
+        gov_mod.verify_rsi_evidence({"steps": []})
+
+    err_dir = _write_stub_worker(
+        tmp_path / "ipc_fail",
+        {"verified": False, "accumulator_hash": "0" * 64},
+        exit_code=1,
+    )
+    cfg = CognitionBridgeConfig(
+        runtime_id="ipc-fail",
+        python_bin=sys.executable,
+        runtime_dir=err_dir,
+    )
+    with pytest.raises(GovernanceLeaseError, match="Verificação RSI via bridge_worker IPC falhou"):
+        gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg)

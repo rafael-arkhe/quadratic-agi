@@ -46,7 +46,7 @@ class TaskGenerator:
             k5_max_solutions if k5_max_solutions is not None else bounded_batch_size
         )
         self._sol_cache: Dict[int, List[dict]] = {}
-        self._bounded_pool: Dict[int, List[dict]] = {}
+        self._bounded_pool: Dict[tuple[int, int, int], List[dict]] = {}
 
     def _get_solutions(
         self,
@@ -67,26 +67,35 @@ class TaskGenerator:
                 self._sol_cache[k] = sols
             return self._sol_cache[k]
 
-        if not HAS_BOOLCRYPT:
-            raise ValueError(
-                f"Busca para k={k} requer boolcrypt instalado (HAS_BOOLCRYPT=False)."
-            )
-        return self._sample_bounded_pool(k)
+        return self._sample_bounded_pool(
+            k, timeout=timeout, max_solutions=max_solutions
+        )
 
-    def _sample_bounded_pool(self, k: int) -> List[dict]:
-        pool = self._bounded_pool.get(k)
+    def _sample_bounded_pool(
+        self,
+        k: int,
+        *,
+        timeout: Optional[int] = None,
+        max_solutions: Optional[int] = None,
+    ) -> List[dict]:
+        effective_timeout = self.bounded_timeout if timeout is None else timeout
+        effective_max_solutions = (
+            self.bounded_batch_size if max_solutions is None else max_solutions
+        )
+        cache_key = (k, effective_timeout, effective_max_solutions)
+        pool = self._bounded_pool.get(cache_key)
         if not pool:
             sols, _ = enumerate_quadratic_h(
                 k,
-                timeout=self.bounded_timeout,
-                max_solutions=self.bounded_batch_size,
+                timeout=effective_timeout,
+                max_solutions=effective_max_solutions,
                 verbose=False,
             )
             if not sols:
                 raise RuntimeError(
                     f"Falha na amostragem CP-SAT limitada sob demanda para k={k}"
                 )
-            self._bounded_pool[k] = sols
+            self._bounded_pool[cache_key] = sols
             pool = sols
         return pool
 
