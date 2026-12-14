@@ -461,12 +461,19 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         })
     );
 
-    // Valid resume while already InFlight refreshes safety_clearance_hash.
+    // Duplicate resume while already InFlight is rejected as defense in depth.
+    assert_eq!(
+        journal.resume_reconciliation_lease(
+            &op_rec,
+            &params,
+            &lease_rec,
+            &policy_digest,
+            &clearance_3
+        ),
+        Err(ContainmentRejection::JournalInFlight)
+    );
     journal
-        .resume_reconciliation_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_3)
-        .unwrap();
-    journal
-        .verify_dispatch_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_3)
+        .verify_dispatch_lease(&op_rec, &params, &lease_rec, &policy_digest, &clearance_2)
         .unwrap();
 
     // 5. AwaitingReview and Failed states.
