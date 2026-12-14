@@ -5,6 +5,18 @@
   "htmlLangAllowedPlaceholders": [],
   "docsLanguageIgnoreGlobs": [
     "docs/en/**",
-    "spec/mmr-profile-v1.md"
+    "arkhe-t0/README.md",
+    "arkhe-t0/non-claims.md",
+    "arkhe-t0/T0.json",
+    "spec/arkhe-file-extensions-v1.md",
+    "spec/mmr-profile-v1.md",
+    "arkhe/docs/MATURITY-CRITERIA.md",
+    "arkhe-t1/README.md",
+    "arkhe-t1/T1.json",
+    "spec/mmr-profile-v2.md",
+    "arkhe-t2/README.md",
+    "arkhe-t2/T2.json",
+    "arkhe-t2/artifacts/arkhe_verify_invariants.wasm",
+    "arkhe-t2/artifacts/arkhe_verify_invariants.sha256.json"
   ]
 }
