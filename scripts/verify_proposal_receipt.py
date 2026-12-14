@@ -3,8 +3,8 @@
 
 Audita recibos JSON emitidos por `AgiN1ActionGate.sol` consultando diretamente o nó Anvil/EVM
 via JSON-RPC, re-derivando todos os hashes de forma autônoma em Python puro (stdlib apenas) e
-falhando fechado caso qualquer módulo do copiloto (`arkhe_runtime` ou `agi_core.copilot`)
-esteja presente em `sys.modules`.
+falhando fechado caso qualquer módulo do copiloto (`arkhe_runtime`, `agi_core` ou
+`agi_n1_copilot`) esteja presente em `sys.modules`.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import Any
 
 FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "arkhe_runtime",
-    "agi_core.copilot",
+    "agi_core",
     "agi_n1_copilot",
 )
 
@@ -211,9 +211,23 @@ def _encode_string(value: str) -> bytes:
     return _encode_uint256(len(raw)) + _pad32(raw)
 
 
+def _read_word(buf: bytes, idx: int) -> bytes:
+    start = idx * 32
+    end = start + 32
+    if end > len(buf):
+        raise ValueError(f"log ABI truncado na palavra {idx}")
+    return buf[start:end]
+
+
 def _decode_dynamic_bytes(buf: bytes, offset: int) -> bytes:
+    if offset + 32 > len(buf):
+        raise ValueError("log ABI truncado no cabeçalho dinâmico")
     length = int.from_bytes(buf[offset : offset + 32], "big")
-    return buf[offset + 32 : offset + 32 + length]
+    start = offset + 32
+    end = start + length
+    if end > len(buf):
+        raise ValueError("log ABI truncado no corpo dinâmico")
+    return buf[start:end]
 
 
 def _decode_string(buf: bytes, offset: int) -> str:
@@ -311,20 +325,20 @@ def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
     data_hex = str(log.get("data", ""))
     data = bytes.fromhex(data_hex.removeprefix("0x"))
 
-    off_model_name = int.from_bytes(data[0:32], "big")
-    off_model_version = int.from_bytes(data[32:64], "big")
-    policy_id = "0x" + data[64:96].hex()
-    off_policy_version = int.from_bytes(data[96:128], "big")
-    evidence_coverage = int.from_bytes(data[128:160], "big")
-    risk_score = int.from_bytes(data[160:192], "big")
-    off_safety = int.from_bytes(data[192:224], "big")
+    off_model_name = int.from_bytes(_read_word(data, 0), "big")
+    off_model_version = int.from_bytes(_read_word(data, 1), "big")
+    policy_id = "0x" + _read_word(data, 2).hex()
+    off_policy_version = int.from_bytes(_read_word(data, 3), "big")
+    evidence_coverage = int.from_bytes(_read_word(data, 4), "big")
+    risk_score = int.from_bytes(_read_word(data, 5), "big")
+    off_safety = int.from_bytes(_read_word(data, 6), "big")
 
     sd = data[off_safety:]
-    sd_approved = int.from_bytes(sd[0:32], "big") != 0
-    sd_reason_code = "0x" + sd[32:64].hex()
-    sd_veto_hash = "0x" + sd[64:96].hex()
-    sd_sig_offset = int.from_bytes(sd[96:128], "big")
-    sd_signer = "0x" + sd[128 + 12 : 160].hex()
+    sd_approved = int.from_bytes(_read_word(sd, 0), "big") != 0
+    sd_reason_code = "0x" + _read_word(sd, 1).hex()
+    sd_veto_hash = "0x" + _read_word(sd, 2).hex()
+    sd_sig_offset = int.from_bytes(_read_word(sd, 3), "big")
+    sd_signer = "0x" + _read_word(sd, 4)[12:32].hex()
     sd_sig = _decode_dynamic_bytes(sd, sd_sig_offset)
 
     return {
@@ -395,10 +409,20 @@ def verify_receipt(
     decision_code = _norm_hex32(str(receipt_data["decision_code"]))
     expected_receipt_hash = _norm_hex32(str(receipt_data["receipt_hash"]))
     model_version = str(receipt_data["model_version"])
+    sd = receipt_data["safety_plane_decision"]
 
-    if decision_code == REASON_APPROVED and model_version in MUTABLE_MODEL_ALIASES:
+    is_approved = decision_code == REASON_APPROVED
+    if "approved" in receipt_data and bool(receipt_data["approved"]) != is_approved:
+        errors.append(
+            f"inconsistência entre approved={bool(receipt_data['approved'])} e decision_code={decision_code}"
+        )
+    if is_approved and not bool(sd["approved"]):
+        errors.append("recibo marcado como aprovado apesar de veto no SafetyPlane")
+
+    normalized_model_version = model_version.strip().lower()
+    if is_approved and normalized_model_version in MUTABLE_MODEL_ALIASES:
         errors.append(f"model_version inválido ou alias mutável proibido: {model_version!r}")
-    elif model_version and model_version in MUTABLE_MODEL_ALIASES:
+    elif model_version and normalized_model_version in MUTABLE_MODEL_ALIASES:
         errors.append(f"model_version usa alias mutável proibido: {model_version!r}")
 
     # 1. Consulta chainId no nó Anvil
@@ -410,7 +434,6 @@ def verify_receipt(
         errors.append(f"chain_id divergente: recibo={chain_id}, nó={rpc_chain_id}")
 
     # 2. Re-derivação autônoma do receipt_hash a partir dos campos do recibo JSON
-    sd = receipt_data["safety_plane_decision"]
     rederived_hash = rederive_receipt_hash(
         chain_id=chain_id,
         gate_address=gate_address,
@@ -486,7 +509,9 @@ def verify_receipt(
             errors.append("divergência on-chain em safety_plane_decision.reason_code")
         if _norm_hex32(str(sd["veto_hash"])) != log_sd["veto_hash"]:
             errors.append("divergência on-chain em safety_plane_decision.veto_hash")
-        if _norm_address(str(sd["safety_signer"])) != log_sd["safety_signer"]:
+        if sd.get("safety_signer") is not None and (
+            _norm_address(str(sd["safety_signer"])) != log_sd["safety_signer"]
+        ):
             errors.append("divergência on-chain em safety_plane_decision.safety_signer")
 
     return {
@@ -498,7 +523,7 @@ def verify_receipt(
         "receipt_hash": expected_receipt_hash,
         "rederived_receipt_hash": rederived_hash,
         "decision_code": decision_code,
-        "approved": decision_code == REASON_APPROVED,
+        "approved": is_approved,
         "model_name": str(receipt_data["model_name"]),
         "model_version": model_version,
     }

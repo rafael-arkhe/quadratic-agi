@@ -622,6 +622,11 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
             print(
                 f"  ⚠ Verificação AGL INCOMPLETA ({indeterminados} indeterminados — não certificado)"
             )
+            if k >= 5 and not HAS_BOOLCRYPT:
+                print(
+                    "  Dica: instale o extra opcional para habilitar verificação AGL em k>=5: "
+                    'pip install "quadratic-agi[boolcrypt]"'
+                )
         elif not sols:
             print("  ⚠ Verificação AGL INCOMPLETA (nenhuma solução enumerada — não certificado)")
         else:
