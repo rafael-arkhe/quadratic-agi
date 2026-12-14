@@ -330,6 +330,10 @@ class SignedAttestation:
             raise ValueError("secret_key deve ser bytes não vazio")
 
         digest = attestation.compute_digest()
+        if attestation.record_hash is None or (
+            isinstance(attestation.record_hash, str) and not attestation.record_hash.strip()
+        ):
+            attestation = replace(attestation, record_hash=digest)
         if norm_alg == SIG_ALG_ED25519:
             signature = attestation.sign_ed25519(secret_key)
         else:
