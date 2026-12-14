@@ -87,7 +87,9 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
             fake_manifest = tmp_root / "constitutional_invariants.json"
-            fake_manifest.write_text('{"manifest_version":"1.0.0","invariants":[]}', encoding="utf-8")
+            fake_manifest.write_text(
+                '{"manifest_version":"1.0.0","invariants":[]}', encoding="utf-8"
+            )
 
             errors = check_architecture_registry.validate_repository(
                 tmp_root,

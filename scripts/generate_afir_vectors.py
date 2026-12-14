@@ -102,9 +102,7 @@ def generate_content() -> str:
     # Garante invariante normativa: todo vetor ML-DSA-65 possui fips204_context_hex.
     for vec in parsed.get("vectors", []):
         if "fips204_context_hex" not in vec:
-            raise ValueError(
-                f"Vetor {vec.get('id')} sem campo obrigatório fips204_context_hex"
-            )
+            raise ValueError(f"Vetor {vec.get('id')} sem campo obrigatório fips204_context_hex")
     return json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -113,9 +111,7 @@ def main() -> int:
         description="Gera ou valida o manifesto normativo AFiR ML-DSA-65."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--write", action="store_true", help="Gera/atualiza o manifesto em disco."
-    )
+    mode.add_argument("--write", action="store_true", help="Gera/atualiza o manifesto em disco.")
     mode.add_argument(
         "--check",
         action="store_true",

@@ -1,11 +1,12 @@
-from typing import Any, Optional
+from typing import Any
+
 from .tasks import Task
 
 _TRUE_LITERALS = frozenset({"true", "1"})
 _FALSE_LITERALS = frozenset({"false", "0"})
 
 
-def _parse_bool_strict(value: Any) -> Optional[bool]:
+def _parse_bool_strict(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, str):

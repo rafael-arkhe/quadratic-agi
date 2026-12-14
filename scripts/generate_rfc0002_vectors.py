@@ -89,21 +89,15 @@ def generate_content() -> str:
     for vec in parsed.get("vectors", []):
         vec["kind"] = "mldsa65_signature"
         if "fips204_context_hex" not in vec:
-            raise ValueError(
-                f"Vetor {vec.get('id')} sem campo obrigatório fips204_context_hex"
-            )
+            raise ValueError(f"Vetor {vec.get('id')} sem campo obrigatório fips204_context_hex")
     parsed["vectors"].extend(_migrated_rfc0002_appendix_vectors())
     return json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Gera ou valida o manifesto normativo RFC-0002."
-    )
+    parser = argparse.ArgumentParser(description="Gera ou valida o manifesto normativo RFC-0002.")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
-        "--write", action="store_true", help="Gera/atualiza o manifesto em disco."
-    )
+    mode.add_argument("--write", action="store_true", help="Gera/atualiza o manifesto em disco.")
     mode.add_argument(
         "--check",
         action="store_true",
