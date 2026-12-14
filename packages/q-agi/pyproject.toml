@@ -7,7 +7,7 @@ name = "q-agi"
 version = "0.2.0"
 description = "Atestação verificável de suposições sobre a ameaça quântica"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "arkhe-attestation>=0.1,<0.2",
     "cryptography>=42.0",

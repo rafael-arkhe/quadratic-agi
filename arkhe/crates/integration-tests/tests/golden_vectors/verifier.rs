@@ -10,6 +10,7 @@ use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
 };
+use arkhe_verify::Fips204Context;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier as PqcVerifier};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,9 @@ pub fn verify_ml_dsa_65_hex(payload_hex: &str, sig_hex: &str, pk_hex: &str, ctx_
     let Ok(ctx) = hex::decode(ctx_hex) else {
         return false;
     };
+    if ctx.len() > 255 || !Fips204Context::is_registered(&ctx) {
+        return false;
+    }
     let Ok(pk_vec) = hex::decode(pk_hex) else {
         return false;
     };

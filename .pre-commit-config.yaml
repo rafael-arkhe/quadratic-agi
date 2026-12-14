@@ -9,6 +9,12 @@ repos:
 
   - repo: local
     hooks:
+      - id: cargo-manifests
+        name: Verificador de caminhos em manifestos Cargo.toml
+        entry: python3 scripts/check_cargo_manifests.py
+        language: system
+        files: '(^|/)Cargo\.toml$'
+        pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
