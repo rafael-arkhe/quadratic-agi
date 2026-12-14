@@ -209,6 +209,46 @@ jobs:
       - name: Run doctests
         run: cargo test --doc
 
+  build_and_test_rfc0002_attestation:
+    name: Build and Test Standalone Crate (arkhe-rfc0002-attestation)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: arkhe/crates/arkhe-rfc0002-attestation
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: arkhe/crates/arkhe-rfc0002-attestation
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy checks
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build workspace
+        run: cargo build --locked --workspace
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+      - name: Run doctests
+        run: cargo test --doc
+
   verify-maturity:
     name: Verify Maturity Claims
     runs-on: ubuntu-latest

@@ -30,6 +30,10 @@ members = [
     # Verificador host Linux
     "arkhe-linux/verify/arkhe-verify-host",
 ]
+exclude = [
+    "arkhe/crates/arkhe-rfc0002-attestation",
+    "packages/arkhe-attestation",
+]
 
 [workspace.package]
 version = "0.1.0"

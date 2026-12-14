@@ -1,8 +1,8 @@
 [package]
 name = "arkhe-rfc0002-attestation"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
 
 [features]
 default = []
@@ -11,11 +11,13 @@ default = []
 legacy-empty-ctx-verify = []
 
 [dependencies]
-blake3.workspace = true
-ed25519-dalek.workspace = true
-fips204.workspace = true
-hex.workspace = true
-rand.workspace = true
+blake3 = "1.5"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+fips204 = "=0.4.6"
+hex = "0.4"
+rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2.workspace = true
+sha2 = "0.10"
+
+[workspace]

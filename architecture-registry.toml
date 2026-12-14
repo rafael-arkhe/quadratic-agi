@@ -238,7 +238,11 @@ ci_workflow = ".github/workflows/ci.yml"
 [workspaces."rafael-arkhe/quadratic-agi"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
-exceptions = []
+
+[[workspaces."rafael-arkhe/quadratic-agi".exceptions]]
+path = "arkhe/crates/arkhe-rfc0002-attestation"
+reason = "Crate independente de atestação RFC-0002 com Cargo.lock próprio desacoplado do workspace raiz"
+ci_workflow = ".github/workflows/ci.yml"
 
 [workspaces."rafael-arkhe/arkhe-chain"]
 root = "."
