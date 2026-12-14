@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import math
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
-
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
     CheckpointHandle,
@@ -241,7 +239,12 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
-            "l4_gate": {"allowed": True, "action": "continue", "reason": "ok", "error": None},
+            "l4_gate": {
+                "allowed": True,
+                "action": "continue",
+                "reason": "nominal",
+                "error": None,
+            },
         },
     )
     client = CognitionBridgeClient(
@@ -283,7 +286,12 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.05,
             "horizon": 1,
-            "l4_gate": {"allowed": True, "action": "continue", "reason": "ok", "error": None},
+            "l4_gate": {
+                "allowed": True,
+                "action": "continue",
+                "reason": "nominal",
+                "error": None,
+            },
         },
     )
     client = CognitionBridgeClient(
@@ -437,7 +445,12 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
             "goal": "MAINTAIN_STABILITY",
             "prediction_error": 0.5,
             "horizon": 2,
-            "l4_gate": {"allowed": True, "action": "continue", "reason": "ok", "error": None},
+            "l4_gate": {
+                "allowed": True,
+                "action": "continue",
+                "reason": "nominal",
+                "error": None,
+            },
         },
     )
     client = CognitionBridgeClient(
@@ -680,3 +693,74 @@ def test_verify_and_gate_rejects_divergent_claims_from_evidence_bundle(
             checkpoint_id="cp_safe",
         )
     assert live_state == {"committed": False}
+
+
+def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+    pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+
+    pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "bridge_worker.py").write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "req = json.loads(sys.stdin.read())",
+                "assert req['op'] == 'verify_rsi_evidence'",
+                f"assert req['trusted_pubkeys'] == [{pinned_key!r}]",
+                "assert 'SECRET_HOST_TOKEN' not in os.environ",
+                "resp = {",
+                "    'verified': True,",
+                "    'accumulator_hash': 'f' * 64,",
+                "    'winding_index': 3,",
+                "    'invariant_roots_count': 2,",
+                "}",
+                "sys.stdout.write(json.dumps(resp))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("SECRET_HOST_TOKEN", "must-not-leak")
+    monkeypatch.setenv("ARKHE_RUNTIME_DIR", str(tmp_path / "ipc_ok"))
+    monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
+
+    verified = gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pinned_key])
+    assert verified == {
+        "accumulator_hash": "f" * 64,
+        "winding_index": 3,
+        "invariant_roots_count": 2,
+    }
+
+
+def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+    monkeypatch.delenv("ARKHE_RUNTIME_DIR", raising=False)
+    pinned_key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+
+    with pytest.raises(
+        GovernanceLeaseError,
+        match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
+    ):
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pinned_key])
+
+    err_dir = _write_stub_worker(
+        tmp_path / "ipc_fail",
+        {"verified": False, "accumulator_hash": "0" * 64},
+        exit_code=1,
+    )
+    cfg = CognitionBridgeConfig(
+        runtime_id="ipc-fail",
+        python_bin=sys.executable,
+        runtime_dir=err_dir,
+        trusted_rsi_pubkeys=(pinned_key,),
+    )
+    with pytest.raises(GovernanceLeaseError, match="Verificação RSI via bridge_worker IPC falhou"):
+        gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg)

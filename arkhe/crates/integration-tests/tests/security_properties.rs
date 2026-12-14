@@ -2,6 +2,8 @@
 //! constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) reconectados ao crate adaptador
 //! `arkhe-constitutional-enforcement`.
 
+#![allow(deprecated)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,7 +28,9 @@ use arkhe_constitutional_enforcement::governance::{
     AuthorityOrigin, ConstitutionalEnvelope, GuardrailPolicyDelta, RsiUpdatePackage,
     RsiValidationEvidence,
 };
-use arkhe_constitutional_enforcement::registry::{ArkheInvariant, VerificationOutcome};
+use arkhe_constitutional_enforcement::registry::{
+    ArkheInvariant, ArkheInvariantL10nExt, VerificationOutcome,
+};
 use arkhe_constitutional_enforcement::rsi::{
     RsiMitigations, Update, ValidationEvidence, MIN_CONSTITUTIONAL_QUORUM,
 };

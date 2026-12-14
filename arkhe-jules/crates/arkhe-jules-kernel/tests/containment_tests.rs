@@ -2,7 +2,7 @@ use arkhe_jules_core::{
     CognitiveOperation, ContentHash, ContextEntry, ContextKind, Did, RequestIdentity,
     SelfCheckResult, Timestamp, WorkIntent, WorkIntentType, WorkerExecutionRecord,
 };
-use arkhe_jules_journal::{FileJournal, InMemoryJournal};
+use arkhe_jules_journal::{FileJournal, InMemoryJournal, LeaseToken};
 use arkhe_jules_kernel::{
     approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
     Binding, ContainmentGate, ContainmentRejection, DispatchPermit, Evidence,
@@ -106,7 +106,10 @@ impl JournalStore for StaticJournalStore {
         &self,
         _operation_id: &ContentHash,
         _parameters_digest: &ContentHash,
-        _lease_id: &str,
+        _lease: &LeaseToken,
+        _policy_digest: &ContentHash,
+        _safety_clearance_hash: &ContentHash,
+        _lease_expires_at: Timestamp,
     ) -> Result<(), ContainmentRejection> {
         Ok(())
     }
@@ -115,7 +118,9 @@ impl JournalStore for StaticJournalStore {
         &self,
         _operation_id: &ContentHash,
         _parameters_digest: &ContentHash,
-        _lease_id: &str,
+        _lease: &LeaseToken,
+        _policy_digest: &ContentHash,
+        _safety_clearance_hash: &ContentHash,
     ) -> Result<(), ContainmentRejection> {
         Ok(())
     }
@@ -177,6 +182,7 @@ impl Fixture {
             SignerRole::SafetyPlane,
             safety_plane_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"pinned-model-v1")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let approval_hash = approval_hash_for(&intent, &policy_digest);
@@ -510,7 +516,7 @@ fn rejects_journal_missing_conflict_mismatch_and_failed() {
         .admit_operation(fx.intent.operation_id(), fx.intent.parameters_digest())
         .unwrap();
     failed_journal
-        .mark_failed(fx.intent.operation_id())
+        .fail_admitted(fx.intent.operation_id(), "pre-dispatch failure")
         .unwrap();
     let gate_failed = ContainmentGate {
         policy_digest: fx.policy_digest,
@@ -1243,9 +1249,21 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
         other => panic!("expected Permit, got {other:?}"),
     };
 
-    // Once completed, gate rejects both dispatch and post-execution verification
+    // Once session is recorded and completed, gate rejects both dispatch and post-execution verification
     file_journal
-        .mark_completed(fx.intent.operation_id(), b"done".to_vec())
+        .record_session(
+            fx.intent.operation_id(),
+            permit.lease_token(),
+            "sessions/file-1",
+            None,
+        )
+        .unwrap();
+    file_journal
+        .mark_completed(
+            fx.intent.operation_id(),
+            permit.lease_token(),
+            b"done".to_vec(),
+        )
         .unwrap();
     assert_eq!(
         gate.authorize_dispatch(&fx.intent),
@@ -1269,8 +1287,19 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
             manual_intent.parameters_digest(),
         )
         .unwrap();
+    let manual_lease = LeaseToken::generate();
     file_journal
-        .mark_manual_reconciliation(manual_intent.operation_id())
+        .acquire_lease(
+            manual_intent.operation_id(),
+            manual_intent.parameters_digest(),
+            &manual_lease,
+            fx.policy_digest,
+            ContentHash::hash(b"manual-clearance"),
+            Timestamp::now().0 + 60,
+        )
+        .unwrap();
+    file_journal
+        .mark_manual_reconciliation(manual_intent.operation_id(), &manual_lease)
         .unwrap();
     assert_eq!(
         gate.authorize_dispatch(&manual_intent),
@@ -1686,26 +1715,51 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
     sqlite_journal
         .record_session(
             fx.intent.operation_id(),
-            permit.lease_id(),
+            permit.lease_token(),
             "sessions/rec-1",
             None,
         )
         .unwrap();
     sqlite_journal
-        .mark_manual_reconciliation(fx.intent.operation_id())
+        .mark_manual_reconciliation(fx.intent.operation_id(), permit.lease_token())
         .unwrap();
 
-    // Wrong lease_id fails closed with LeaseMismatch.
+    // Verify policy_digest and safety_clearance_hash were persisted in journal.
+    let persisted = sqlite_journal
+        .get_entry(&fx.intent.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.policy_digest, Some(fx.policy_digest));
     assert_eq!(
-        gate.authorize_reconciliation(&fx.intent, "wrong-lease-id"),
+        persisted.safety_clearance_hash,
+        Some(permit.safety_clearance_hash())
+    );
+
+    let fresh_clearance = fx.sign_safety_clearance(&fx.intent);
+
+    // Missing clearance fails closed.
+    assert_eq!(
+        gate.authorize_reconciliation(&fx.intent, permit.lease_token(), None),
+        GateDecision::Reject(ContainmentRejection::MissingSafetyClearance)
+    );
+
+    // Wrong lease token fails closed with LeaseMismatch.
+    let wrong_lease = LeaseToken::from_persisted("wrong-lease-id").unwrap();
+    assert_eq!(
+        gate.authorize_reconciliation(&fx.intent, &wrong_lease, Some(&fresh_clearance)),
         GateDecision::Reject(ContainmentRejection::LeaseMismatch)
     );
 
-    // Matching lease_id resumes to InFlight and passes verify_execution.
-    let recovered = match gate.authorize_reconciliation(&fx.intent, permit.lease_id()) {
+    // Matching lease token + valid clearance resumes to InFlight and passes verify_execution.
+    let recovered = match gate.authorize_reconciliation(
+        &fx.intent,
+        permit.lease_token(),
+        Some(&fresh_clearance),
+    ) {
         GateDecision::Permit(p) => p,
         other => panic!("expected recovered Permit, got {other:?}"),
     };
+    assert_eq!(recovered.evidence_refs(), &[fx.approval_hash]);
     assert!(matches!(
         gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
         GateDecision::Allow { .. }
@@ -1810,4 +1864,120 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
         pinned_gate.authorize_dispatch_with_clearance(&fx.intent, Some(&valid_clearance)),
         GateDecision::Permit(_)
     ));
+}
+
+#[test]
+fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinned_weights_and_policy_digest(
+) {
+    let fx = Fixture::new();
+    fx.insert_valid_approval();
+
+    // 1. Even if no SafetyPlane key is registered, authorize_dispatch MUST NOT bypass clearance.
+    let mut keys_without_safety_plane = TrustedKeyRegistry::new();
+    keys_without_safety_plane.register(
+        APPROVER_1,
+        SignerRole::Approver,
+        fx.approver1_key.verifying_key(),
+    );
+    keys_without_safety_plane
+        .set_pinned_model_weights_hash(Some(ContentHash::hash(b"pinned-model-v1")));
+    let empty_store = Arc::new(InMemoryEvidenceStore::new());
+    let gate_no_sp = ContainmentGate {
+        policy_digest: fx.policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: fx.policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: empty_store,
+        journal: fx.journal.clone(),
+        keys: keys_without_safety_plane,
+    };
+    assert_eq!(
+        gate_no_sp.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::MissingSafetyClearance)
+    );
+
+    // 2. Unpinned model_weights_hash fails closed in authorize_dispatch.
+    let mut gate_unpinned = fx.standard_gate();
+    gate_unpinned.keys.set_pinned_model_weights_hash(None);
+    assert_eq!(
+        gate_unpinned.authorize_dispatch(&fx.intent),
+        GateDecision::Reject(ContainmentRejection::MissingPinnedModelWeightsHash)
+    );
+
+    // 3. Issue a valid permit, record session, move to ManualReconciliationRequired.
+    let gate = fx.standard_gate();
+    let permit = fx.issue_permit(&gate);
+    fx.journal
+        .record_session(
+            fx.intent.operation_id(),
+            permit.lease_token(),
+            "sessions/rec-strict",
+            None,
+        )
+        .unwrap();
+    fx.journal
+        .mark_manual_reconciliation(fx.intent.operation_id(), permit.lease_token())
+        .unwrap();
+
+    // 4. authorize_reconciliation rejects unpinned model_weights_hash.
+    let fresh_clearance = fx.sign_safety_clearance(&fx.intent);
+    assert_eq!(
+        gate_unpinned.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            Some(&fresh_clearance),
+        ),
+        GateDecision::Reject(ContainmentRejection::MissingPinnedModelWeightsHash)
+    );
+
+    // 5. authorize_reconciliation rejects policy_digest mismatch against persisted journal policy_digest.
+    let new_policy_digest = ContentHash::hash(b"policy-v2-rotated");
+    let now = Timestamp::now();
+    let mut new_policy_clearance = SafetyClearance {
+        operation_id: fx.intent.operation_id(),
+        parameters_digest: fx.intent.parameters_digest(),
+        policy_digest: new_policy_digest,
+        model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
+        issued_at: now,
+        expires_at: Timestamp::from_secs(now.0 + 60),
+        signer_key_id: SAFETY_PLANE_1.into(),
+        signature: vec![],
+    };
+    let payload = new_policy_clearance.signing_payload().unwrap();
+    new_policy_clearance.signature = fx
+        .safety_plane_key
+        .sign(payload.as_bytes())
+        .to_bytes()
+        .to_vec();
+
+    let rotated_gate = ContainmentGate {
+        policy_digest: new_policy_digest,
+        policy: Box::new(TestPolicy {
+            digest: new_policy_digest,
+            pre_reqs: vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(fx.approval_hash),
+            }],
+            post_reqs: vec![],
+        }),
+        evidence: fx.store.clone(),
+        journal: fx.journal.clone(),
+        keys: fx.keys.clone(),
+    };
+    assert_eq!(
+        rotated_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            Some(&new_policy_clearance),
+        ),
+        GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
+            expected: fx.policy_digest,
+            found: new_policy_digest,
+        })
+    );
 }
