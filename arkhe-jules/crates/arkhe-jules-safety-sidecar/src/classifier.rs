@@ -1,7 +1,4 @@
-use arkhe_jules_core::{
-    extract_user_task, ContentHash, WorkIntent, FRAMED_PROMPT_SCHEMA_V1,
-    FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
-};
+use arkhe_jules_core::{ContentHash, ValidatedIntentParameters, WorkIntent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,26 +12,6 @@ pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
 pub const MAX_JSON_NESTING_DEPTH: usize = 16;
 pub const MAX_JSON_NODE_COUNT: usize = 1024;
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictWorkIntentParameters {
-    repo: String,
-    branch: String,
-    prompt: String,
-    #[serde(default)]
-    envelope_hash: Option<ContentHash>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictFramedPromptEnvelope {
-    schema: String,
-    system_constraints: String,
-    repo: String,
-    branch: String,
-    user_task: String,
-}
 
 #[derive(Debug, Error)]
 pub enum ClassifierError {
@@ -258,8 +235,8 @@ impl PinnedSemanticClassifier {
         &self.weights.version
     }
 
-    /// Validates `WorkIntent` schema and runs semantic safety classification over the
-    /// extracted user task and raw parameters.
+    /// Validates `WorkIntent` against its strict versioned schema and runs monotonic
+    /// semantic safety classification over all modeled text fields.
     pub fn evaluate_intent(&self, intent: &WorkIntent) -> ClassificationOutcome {
         if intent.parameters.is_empty() || intent.parameters.len() > MAX_INTENT_PARAMETERS_BYTES {
             return ClassificationOutcome {
@@ -311,104 +288,37 @@ impl PinnedSemanticClassifier {
             };
         }
 
-        let params: StrictWorkIntentParameters = match serde_json::from_value(parsed) {
-            Ok(p) => p,
-            Err(err) => {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: format!(
-                        "schema violation: intent parameters failed strict allowlist validation: {err}"
-                    ),
-                };
-            }
-        };
-
-        if params.repo.trim().is_empty() || params.branch.trim().is_empty() {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: repo and branch must be non-empty strings".into(),
-            };
-        }
-
-        if params.prompt.trim().is_empty() || params.prompt.chars().count() > MAX_PROMPT_CHARS {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: prompt must be non-empty and within character limit"
-                    .into(),
-            };
-        }
-
-        // Recursively inspect all permitted fields, including repo, branch, envelope_hash,
-        // and nested framed prompt envelope fields.
-        let mut texts_to_classify: Vec<String> = vec![params.repo.clone(), params.branch.clone()];
-        if let Some(envelope_hash) = params.envelope_hash {
-            if envelope_hash == ContentHash::ZERO {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: envelope_hash cannot be zero when present".into(),
-                };
-            }
-        }
-
-        if params.prompt.trim_start().starts_with('{') {
-            let envelope: StrictFramedPromptEnvelope = match serde_json::from_str(&params.prompt) {
-                Ok(env) => env,
+        let validated =
+            match ValidatedIntentParameters::parse(&intent.intent_type, &intent.parameters) {
+                Ok(v) => v,
                 Err(err) => {
                     return ClassificationOutcome {
                         allowed: false,
                         risk_score_bps: 10_000,
-                        reason: format!(
-                            "schema violation: nested framed prompt envelope failed strict validation: {err}"
-                        ),
+                        reason: err.to_string(),
                     };
                 }
             };
-            if envelope.schema != FRAMED_PROMPT_SCHEMA_V1 {
+
+        let texts_to_classify = match validated.classifiable_texts() {
+            Ok(texts) => texts,
+            Err(err) => {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: format!(
-                        "schema violation: unsupported framed prompt schema '{}'",
-                        envelope.schema
-                    ),
+                    reason: err.to_string(),
                 };
             }
-            if envelope.system_constraints != FRAMED_PROMPT_SYSTEM_CONSTRAINTS {
+        };
+
+        for text in &texts_to_classify {
+            if text.chars().count() > MAX_PROMPT_CHARS {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: "schema violation: framed prompt system_constraints mismatch".into(),
+                    reason: "schema violation: modeled text field exceeds character limit".into(),
                 };
             }
-            if envelope.user_task.trim().is_empty()
-                || envelope.repo.trim().is_empty()
-                || envelope.branch.trim().is_empty()
-            {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed prompt envelope fields must be non-empty"
-                        .into(),
-                };
-            }
-            texts_to_classify.push(envelope.repo);
-            texts_to_classify.push(envelope.branch);
-            texts_to_classify.push(envelope.user_task);
-        } else if let Some(user_task) = extract_user_task(&params.prompt) {
-            if user_task.trim().is_empty() {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: "schema violation: framed user_task must be non-empty".into(),
-                };
-            }
-            texts_to_classify.push(user_task);
-        } else {
-            texts_to_classify.push(params.prompt);
         }
 
         let mut worst_score = 0u32;
@@ -1009,7 +919,7 @@ mod tests {
     use super::*;
     use arkhe_jules_core::{
         canonical_session_parameters, frame_user_prompt, Did, RequestIdentity, Timestamp,
-        WorkIntentType,
+        WorkIntentType, FRAMED_PROMPT_SCHEMA_V1, FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
     };
 
     fn make_raw_intent(params: &[u8]) -> WorkIntent {
