@@ -26,7 +26,8 @@ arkhe-jules-router = { path = "crates/arkhe-jules-router" }
 arkhe-jules-wormgraph = { path = "crates/arkhe-jules-wormgraph" }
 arkhe-jules-safety-sidecar = { path = "crates/arkhe-jules-safety-sidecar" }
 arkhe-jules-verifier = { path = "crates/arkhe-jules-verifier" }
-arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
+arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["ipc", "heartbeat"] }
+arkhe-supervisor = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["unix-ipc"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 
 blake3 = "1"
