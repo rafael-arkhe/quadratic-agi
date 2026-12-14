@@ -59,8 +59,7 @@ def assert_no_copilot_modules_loaded() -> None:
         name
         for name in sys.modules
         if any(
-            name == prefix or name.startswith(prefix + ".")
-            for prefix in FORBIDDEN_MODULE_PREFIXES
+            name == prefix or name.startswith(prefix + ".") for prefix in FORBIDDEN_MODULE_PREFIXES
         )
     )
     if loaded:
@@ -129,9 +128,7 @@ def _keccak_f1600(state: list[int]) -> None:
         b = [0] * 25
         for x in range(5):
             for y in range(5):
-                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
-                    state[x + 5 * y], _KECCAK_ROT[x][y]
-                )
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
         for x in range(5):
             for y in range(5):
                 state[x + 5 * y] = b[x + 5 * y] ^ (
@@ -241,9 +238,7 @@ def _norm_address(value: str) -> str:
     return "0x" + clean
 
 
-def _json_rpc(
-    rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0
-) -> Any:
+def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
@@ -372,9 +367,7 @@ def verify_receipt(
     raw_json = json.dumps(receipt_data, sort_keys=True, separators=(",", ":"))
     pii_hit = _check_cleartext_pii(raw_json)
     if pii_hit is not None:
-        errors.append(
-            f"violação LGPD / Decreto 13.135/2026: PII em texto claro ({pii_hit})"
-        )
+        errors.append(f"violação LGPD / Decreto 13.135/2026: PII em texto claro ({pii_hit})")
 
     required_fields = (
         "model_name",
@@ -404,18 +397,14 @@ def verify_receipt(
     model_version = str(receipt_data["model_version"])
 
     if decision_code == REASON_APPROVED and model_version in MUTABLE_MODEL_ALIASES:
-        errors.append(
-            f"model_version inválido ou alias mutável proibido: {model_version!r}"
-        )
+        errors.append(f"model_version inválido ou alias mutável proibido: {model_version!r}")
     elif model_version and model_version in MUTABLE_MODEL_ALIASES:
         errors.append(f"model_version usa alias mutável proibido: {model_version!r}")
 
     # 1. Consulta chainId no nó Anvil
     rpc_chain_id_raw = _json_rpc(rpc_url, "eth_chainId", [], timeout_secs=timeout_secs)
     rpc_chain_id = (
-        int(rpc_chain_id_raw, 16)
-        if isinstance(rpc_chain_id_raw, str)
-        else int(rpc_chain_id_raw)
+        int(rpc_chain_id_raw, 16) if isinstance(rpc_chain_id_raw, str) else int(rpc_chain_id_raw)
     )
     if rpc_chain_id != chain_id:
         errors.append(f"chain_id divergente: recibo={chain_id}, nó={rpc_chain_id}")
@@ -453,9 +442,7 @@ def verify_receipt(
 
     tx_status = str(tx_receipt.get("status", "0x0")).lower()
     if tx_status != "0x1":
-        errors.append(
-            f"transação revertida ou sem sucesso on-chain (status={tx_status})"
-        )
+        errors.append(f"transação revertida ou sem sucesso on-chain (status={tx_status})")
 
     sealed_log_decoded: dict[str, Any] | None = None
     for log in tx_receipt.get("logs") or []:
@@ -533,20 +520,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         assert_no_copilot_modules_loaded()
     except VerifierIsolationError as exc:
-        print(
-            json.dumps({"ok": False, "errors": [str(exc)]}, indent=2), file=sys.stderr
-        )
+        print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2), file=sys.stderr)
         return 2
 
     parser = argparse.ArgumentParser(
         description="Verifica de forma independente um recibo JSON do AGI-N1 ActionGate contra um nó Anvil/EVM."
     )
-    parser.add_argument(
-        "--receipt", required=True, help="Caminho para o arquivo JSON do recibo."
-    )
-    parser.add_argument(
-        "--rpc-url", required=True, help="URL JSON-RPC do nó Anvil/EVM."
-    )
+    parser.add_argument("--receipt", required=True, help="Caminho para o arquivo JSON do recibo.")
+    parser.add_argument("--rpc-url", required=True, help="URL JSON-RPC do nó Anvil/EVM.")
     parser.add_argument(
         "--timeout-secs",
         type=float,
@@ -560,9 +541,7 @@ def main(argv: list[str] | None = None) -> int:
             args.receipt, rpc_url=args.rpc_url, timeout_secs=args.timeout_secs
         )
     except VerifierIsolationError as exc:
-        print(
-            json.dumps({"ok": False, "errors": [str(exc)]}, indent=2), file=sys.stderr
-        )
+        print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2), file=sys.stderr)
         return 2
     except (OSError, ValueError, RuntimeError, KeyError, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2))

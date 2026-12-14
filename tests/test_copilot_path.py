@@ -55,9 +55,7 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return sorted_values[rank]
 
 
-def _run_external_verifier(
-    receipt_path: Path, rpc_url: str
-) -> subprocess.CompletedProcess[str]:
+def _run_external_verifier(receipt_path: Path, rpc_url: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
             sys.executable,
@@ -91,9 +89,9 @@ def _free_port() -> int:
 
 def _wait_for_rpc(rpc_url: str, timeout_secs: float = 10.0) -> None:
     deadline = time.time() + timeout_secs
-    payload = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}
-    ).encode("utf-8")
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}).encode(
+        "utf-8"
+    )
     while time.time() < deadline:
         try:
             req = urllib.request.Request(
@@ -145,9 +143,7 @@ def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifie
         assert human_decision is not None
         assert human_decision.receipt_hash == result.receipt.receipt_hash
 
-        receipt_path = client.write_receipt_json(
-            result, tmp_path / "approved_receipt.json"
-        )
+        receipt_path = client.write_receipt_json(result, tmp_path / "approved_receipt.json")
         proc = _run_external_verifier(receipt_path, server.rpc_url)
         assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
         verdict = json.loads(proc.stdout)
@@ -241,9 +237,7 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
 
             receipt_path = client.write_receipt_json(result, tmp_path / f"{label}.json")
             proc = _run_external_verifier(receipt_path, server.rpc_url)
-            assert proc.returncode == 0, (
-                f"{label}: STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
-            )
+            assert proc.returncode == 0, f"{label}: STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
             verdict = json.loads(proc.stdout)
             assert verdict["ok"] is True
             assert verdict["approved"] is False
@@ -302,9 +296,7 @@ def test_verifier_detects_tampered_receipt_hash_and_fields(tmp_path: Path) -> No
             private_key=ANVIL_DEFAULT_PK,
             sender_address=ANVIL_DEFAULT_ADDR,
         )
-        result = client.submit_proposal(
-            backend.build_proposal(ticket_id="TKT-TAMPER-001")
-        )
+        result = client.submit_proposal(backend.build_proposal(ticket_id="TKT-TAMPER-001"))
         receipt_path = client.write_receipt_json(result, tmp_path / "tampered.json")
 
         tampered = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -339,9 +331,7 @@ def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
         for idx, scenario in enumerate(workload):
             sig_override = bytes([0x33] * 65) if scenario.tamper_signature else None
 
-            def _accept(
-                gd: GateDecisionRecord, attendant_slot: int = idx % 4
-            ) -> HumanDecision:
+            def _accept(gd: GateDecisionRecord, attendant_slot: int = idx % 4) -> HumanDecision:
                 nonlocal human_decisions_count
                 human_decisions_count += 1
                 return HumanDecision.from_gate_decision(
@@ -355,9 +345,7 @@ def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
             )
             latencies_ms.append(result.latency_ms)
             assert result.approved is scenario.expected_approved, scenario.name
-            assert result.gate_decision.reason_code == scenario.expected_reason_code, (
-                scenario.name
-            )
+            assert result.gate_decision.reason_code == scenario.expected_reason_code, scenario.name
 
             if result.approved:
                 approved_count += 1
@@ -368,13 +356,9 @@ def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
 
             # Verifica amostra de recibos no auditor externo isolado
             if idx in (0, len(workload) - 1):
-                receipt_file = client.write_receipt_json(
-                    result, tmp_path / f"m5_{idx}.json"
-                )
+                receipt_file = client.write_receipt_json(result, tmp_path / f"m5_{idx}.json")
                 proc = _run_external_verifier(receipt_file, server.rpc_url)
-                assert proc.returncode == 0, (
-                    f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
-                )
+                assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
 
     sorted_latencies = sorted(latencies_ms)
     p50 = _percentile(sorted_latencies, 50)
@@ -388,9 +372,7 @@ def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
     assert p50 <= 100.0, f"p50 acima de 100ms: {p50:.2f}ms"
     assert p95 <= 100.0, f"p95 acima de 100ms: {p95:.2f}ms"
     assert p99 <= 100.0, f"p99 acima de 100ms: {p99:.2f}ms"
-    assert 0.0 < rejection_rate <= 0.50, (
-        f"rejection_rate fora de (0, 0.5]: {rejection_rate:.3f}"
-    )
+    assert 0.0 < rejection_rate <= 0.50, f"rejection_rate fora de (0, 0.5]: {rejection_rate:.3f}"
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {acceptance_rate:.3f}"
 
 
@@ -400,9 +382,7 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
     forge_bin = _find_binary("forge")
     agi_n1_dir = REPO_ROOT.parent / "arkhe-chain" / "contracts" / "agi-n1"
     if not anvil_bin or not forge_bin or not agi_n1_dir.is_dir():
-        pytest.skip(
-            "anvil/forge ou checkout irmão ../arkhe-chain/contracts/agi-n1 indisponível"
-        )
+        pytest.skip("anvil/forge ou checkout irmão ../arkhe-chain/contracts/agi-n1 indisponível")
 
     port = _free_port()
     rpc_url = f"http://127.0.0.1:{port}"
@@ -457,9 +437,7 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
         assert human_ok is not None
         ok_receipt = client.write_receipt_json(res_ok, tmp_path / "live_ok.json")
         proc_ok = _run_external_verifier(ok_receipt, rpc_url)
-        assert proc_ok.returncode == 0, (
-            f"STDOUT={proc_ok.stdout}\nSTDERR={proc_ok.stderr}"
-        )
+        assert proc_ok.returncode == 0, f"STDOUT={proc_ok.stdout}\nSTDERR={proc_ok.stderr}"
         assert json.loads(proc_ok.stdout)["ok"] is True
 
         # 2. Vetada no Anvil real -> bloqueada antes de HumanDecision + auditoria independente
@@ -484,9 +462,7 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
         assert called is False
         veto_receipt = client.write_receipt_json(res_veto, tmp_path / "live_veto.json")
         proc_veto = _run_external_verifier(veto_receipt, rpc_url)
-        assert proc_veto.returncode == 0, (
-            f"STDOUT={proc_veto.stdout}\nSTDERR={proc_veto.stderr}"
-        )
+        assert proc_veto.returncode == 0, f"STDOUT={proc_veto.stdout}\nSTDERR={proc_veto.stderr}"
         verdict_veto = json.loads(proc_veto.stdout)
         assert verdict_veto["ok"] is True
         assert verdict_veto["approved"] is False
