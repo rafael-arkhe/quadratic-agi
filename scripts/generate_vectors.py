@@ -1,5 +1,9 @@
 """Gerador determinístico de referência para os golden vectors do Arkhe (golden-vectors-v2).
 
+AVISO DE DESCONTINUAÇÃO: `tests/golden_vectors.json` e este ponto de entrada estão em
+período de transição para consumidores legados. Utilize o ponto de entrada unificado
+`python3 scripts/sync_vectors.py --write|--check` e o índice v2 em `tests/vectors/index.json`.
+
 Cobre BLAKE3, GGUF (AKG-CBOR-v1), WormGraph MMR (AKG-MMR-v2), C2PA, recibos AFiR
 (perfis 0x01 e 0x03 com ML-DSA-65 / FIPS 204), decisões de colateral TEE e casos de
 conformidade RFC-0002 (Appendix B.1).
@@ -8,10 +12,10 @@ conformidade RFC-0002 (Appendix B.1).
 import argparse
 import difflib
 import json
-from pathlib import Path
 import struct
 import subprocess
 import sys
+from pathlib import Path
 
 try:
     import blake3 as _blake3_mod
@@ -24,8 +28,14 @@ PROFILE_ID = "AKG-MMR-v2"
 
 # --- Referência pura em Python do BLAKE3 (saída de 32 bytes, fallback sem dependência) ---
 _IV = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    0x6A09E667,
+    0xBB67AE85,
+    0x3C6EF372,
+    0xA54FF53A,
+    0x510E527F,
+    0x9B05688C,
+    0x1F83D9AB,
+    0x5BE0CD19,
 ]
 _MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
 _CHUNK_START = 1 << 0
@@ -63,10 +73,22 @@ def _round(state, m):
 
 def _compress(cv, block_words, counter, block_len, flags):
     state = [
-        cv[0], cv[1], cv[2], cv[3],
-        cv[4], cv[5], cv[6], cv[7],
-        _IV[0], _IV[1], _IV[2], _IV[3],
-        counter & _MASK32, (counter >> 32) & _MASK32, block_len, flags,
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        _IV[0],
+        _IV[1],
+        _IV[2],
+        _IV[3],
+        counter & _MASK32,
+        (counter >> 32) & _MASK32,
+        block_len,
+        flags,
     ]
     m = list(block_words)
     for r in range(7):
@@ -91,7 +113,7 @@ def _pure_blake3(data: bytes) -> bytes:
         offset = 0
         blocks_compressed = 0
         while True:
-            block = chunk_bytes[offset:offset + 64]
+            block = chunk_bytes[offset : offset + 64]
             is_first = blocks_compressed == 0
             is_last = offset + 64 >= len(chunk_bytes)
             flags = (_CHUNK_START if is_first else 0) | (_CHUNK_END if is_last else 0)
@@ -120,7 +142,7 @@ def _pure_blake3(data: bytes) -> bytes:
     chunk_counter = 0
     offset = 0
     while offset + 1024 < len(data):
-        cv = output_cv(chunk_output(data[offset:offset + 1024], chunk_counter))
+        cv = output_cv(chunk_output(data[offset : offset + 1024], chunk_counter))
         chunk_counter += 1
         total_chunks = chunk_counter
         while (total_chunks & 1) == 0:
@@ -184,8 +206,7 @@ def encode_canonical_cbor(value) -> bytes:
         return b"".join(parts)
     if isinstance(value, dict):
         encoded_entries = [
-            (encode_canonical_cbor(k), encode_canonical_cbor(v))
-            for k, v in value.items()
+            (encode_canonical_cbor(k), encode_canonical_cbor(v)) for k, v in value.items()
         ]
         encoded_entries.sort(key=lambda pair: pair[0])
         parts = [_encode_major_and_arg(5, len(encoded_entries))]
@@ -235,14 +256,15 @@ def perfect_tree_root(leaf_hashes: list[bytes]) -> bytes:
 
 def seq_leaves(size: int) -> list[str]:
     return [f"{i + 1:064x}" for i in range(size)]
+
+
 def mmr_peaks(leaves):
     n = len(leaves)
     if n == 0:
         return []
     hashed = [leaf_hash(bytes.fromhex(x)) for x in leaves]
     return [
-        perfect_tree_root(hashed[start : start + size])
-        for start, size, _ in mountain_layout(n)
+        perfect_tree_root(hashed[start : start + size]) for start, size, _ in mountain_layout(n)
     ]
 
 
@@ -276,8 +298,7 @@ def mmr_inclusion_proof(leaves, target_index):
     proof_directions = []
 
     level_hashes = [
-        leaf_hash(bytes.fromhex(leaves[i]))
-        for i in range(target_start, target_start + target_size)
+        leaf_hash(bytes.fromhex(leaves[i])) for i in range(target_start, target_start + target_size)
     ]
     current_pos = target_index - target_start
 
@@ -286,8 +307,7 @@ def mmr_inclusion_proof(leaves, target_index):
         proof_hashes.append(level_hashes[sibling_pos].hex())
         proof_directions.append("right" if current_pos % 2 == 0 else "left")
         level_hashes = [
-            node_hash(level_hashes[i], level_hashes[i + 1])
-            for i in range(0, len(level_hashes), 2)
+            node_hash(level_hashes[i], level_hashes[i + 1]) for i in range(0, len(level_hashes), 2)
         ]
         current_pos //= 2
 
@@ -325,9 +345,7 @@ def mmr_consistency_proof(
         cursor = old_size
         while cursor < new_end:
             step = cursor & -cursor
-            right_siblings.append(
-                perfect_tree_root(hashed[cursor : cursor + step]).hex()
-            )
+            right_siblings.append(perfect_tree_root(hashed[cursor : cursor + step]).hex())
             cursor += step
 
     return old_peaks, right_siblings, new_peaks
@@ -1066,6 +1084,15 @@ def render_golden_vectors() -> str:
     return json.dumps(generate_golden_vectors(), indent=2) + "\n"
 
 
+def _load_vector_index_module():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import generate_vector_index
+
+    return generate_vector_index
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Gerador determinístico e verificador de divergência para os golden vectors v2 do Arkhe."
@@ -1090,6 +1117,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     rendered = render_golden_vectors()
+    is_default_target = args.target.resolve() == DEFAULT_VECTORS_PATH.resolve()
 
     if args.check:
         if not args.target.exists():
@@ -1105,26 +1133,33 @@ def main(argv=None) -> int:
             )
             sys.stderr.writelines(diff)
             return 1
+        if is_default_target:
+            idx_mod = _load_vector_index_module()
+            if not idx_mod.INDEX_FILE.exists():
+                print(
+                    f"ERRO: índice federado ausente: {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}",
+                    file=sys.stderr,
+                )
+                return 1
+            expected_index = idx_mod.generate_content()
+            actual_index = idx_mod.INDEX_FILE.read_text(encoding="utf-8")
+            if actual_index != expected_index:
+                print(
+                    f"ERRO: divergência detectada em {idx_mod.INDEX_FILE.relative_to(REPO_ROOT)}. "
+                    "Execute `python3 scripts/generate_vectors.py --write` ou "
+                    "`python3 scripts/generate_vector_index.py --write`.",
+                    file=sys.stderr,
+                )
+                return 1
         return 0
 
     if args.write:
         args.target.parent.mkdir(parents=True, exist_ok=True)
         args.target.write_text(rendered, encoding="utf-8")
-        if args.target.resolve() == DEFAULT_VECTORS_PATH.resolve():
-            index_script = REPO_ROOT / "scripts" / "generate_vector_index.py"
-            if index_script.exists():
-                check = subprocess.run(
-                    [sys.executable, str(index_script), "--check"],
-                    capture_output=True,
-                    text=True,
-                )
-                if check.returncode != 0:
-                    print(
-                        "AVISO: tests/golden_vectors.json foi atualizado e tests/vectors/index.json "
-                        "ficou dessincronizado. Execute `python3 scripts/generate_vector_index.py --write` "
-                        "para atualizar o índice federado.",
-                        file=sys.stderr,
-                    )
+        if is_default_target:
+            idx_mod = _load_vector_index_module()
+            idx_mod.INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+            idx_mod.INDEX_FILE.write_text(idx_mod.generate_content(), encoding="utf-8")
         return 0
 
     sys.stdout.write(rendered)

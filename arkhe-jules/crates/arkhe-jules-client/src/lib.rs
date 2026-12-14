@@ -148,10 +148,9 @@ impl JulesClient {
         Err(JulesError::Timeout(max_polls))
     }
 
-    pub async fn extract_diff(
-        &self,
+    pub fn extract_diff_from_session_and_activities(
         session: &Session,
-        session_name: &str,
+        activities: &[Activity],
     ) -> Result<(String, &'static str), JulesError> {
         if let Some(outs) = &session.outputs {
             for o in outs {
@@ -164,8 +163,7 @@ impl JulesClient {
             }
         }
 
-        let activities = self.get_activities(session_name).await?;
-        for act in &activities {
+        for act in activities {
             if let Some(arts) = &act.artifacts {
                 for art in arts {
                     if let Artifact::ChangeSet { change_set } = art {
@@ -178,6 +176,19 @@ impl JulesClient {
             }
         }
         Err(JulesError::NoDiff)
+    }
+
+    pub async fn extract_diff(
+        &self,
+        session: &Session,
+        session_name: &str,
+    ) -> Result<(String, &'static str), JulesError> {
+        if let Ok(found) = Self::extract_diff_from_session_and_activities(session, &[]) {
+            return Ok(found);
+        }
+
+        let activities = self.get_activities(session_name).await?;
+        Self::extract_diff_from_session_and_activities(session, &activities)
     }
 
     pub async fn get_activities(&self, session_name: &str) -> Result<Vec<Activity>, JulesError> {
@@ -259,7 +270,7 @@ mod tests {
         canonical_session_parameters, ContentHash, Did, RequestIdentity, Timestamp, WorkIntent,
         WorkIntentType,
     };
-    use arkhe_jules_journal::InMemoryJournal;
+    use arkhe_jules_journal::SqliteJournal;
     use arkhe_jules_kernel::{
         approval_signing_payload, safety_clearance_evidence_hash, ContainmentGate, Evidence,
         EvidenceKindRequirement, GateDecision, GatePhase, InMemoryEvidenceStore, PolicyError,
@@ -267,9 +278,43 @@ mod tests {
         TrustedKeyRegistry,
     };
     use ed25519_dalek::{Signer, SigningKey};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    static CLIENT_TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempSqlitePath(PathBuf);
+
+    impl TempSqlitePath {
+        fn new(label: &str) -> Self {
+            let seq = CLIENT_TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "arkhe-jules-client-{label}-{}-{seq}.db",
+                std::process::id()
+            ));
+            Self::cleanup(&path);
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn cleanup(path: &Path) {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        }
+    }
+
+    impl Drop for TempSqlitePath {
+        fn drop(&mut self) {
+            Self::cleanup(&self.0);
+        }
+    }
 
     #[test]
     fn create_session_request_omits_automation_mode_by_default() {
@@ -338,7 +383,8 @@ mod tests {
         let op_id = intent.operation_id();
         let approval_hash = ContentHash::hash(b"client-test-approval");
 
-        let journal = Arc::new(InMemoryJournal::new());
+        let db = TempSqlitePath::new("permit");
+        let journal = Arc::new(SqliteJournal::open(db.path()).unwrap());
         journal
             .admit_operation(op_id, intent.parameters_digest())
             .unwrap();
@@ -352,6 +398,7 @@ mod tests {
             SignerRole::SafetyPlane,
             safety_key.verifying_key(),
         );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -553,14 +600,22 @@ mod tests {
         let op_id = intent.operation_id();
         let approval_hash = ContentHash::hash(b"client-framed-approval");
 
-        let journal = Arc::new(InMemoryJournal::new());
+        let db = TempSqlitePath::new("framed-permit");
+        let journal = Arc::new(SqliteJournal::open(db.path()).unwrap());
         journal
             .admit_operation(op_id, intent.parameters_digest())
             .unwrap();
 
         let approver = SigningKey::from_bytes(&[12u8; 32]);
+        let safety_key = SigningKey::from_bytes(&[23u8; 32]);
         let mut keys = TrustedKeyRegistry::new();
         keys.register("op", SignerRole::Approver, approver.verifying_key());
+        keys.register(
+            "safety-plane-1",
+            SignerRole::SafetyPlane,
+            safety_key.verifying_key(),
+        );
+        keys.set_pinned_model_weights_hash(Some(ContentHash::hash(b"client-test-weights")));
 
         let store = Arc::new(InMemoryEvidenceStore::new());
         let sig = approver.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
@@ -574,6 +629,26 @@ mod tests {
                     signature: sig.to_bytes().to_vec(),
                 }],
             },
+        );
+        let now = Timestamp::now();
+        let mut clearance = SafetyClearance {
+            operation_id: op_id,
+            parameters_digest: intent.parameters_digest(),
+            policy_digest,
+            model_weights_hash: ContentHash::hash(b"client-test-weights"),
+            issued_at: now,
+            expires_at: Timestamp::from_secs(now.0 + 60),
+            signer_key_id: "safety-plane-1".into(),
+            signature: vec![],
+        };
+        let clearance_payload = clearance.signing_payload().unwrap();
+        clearance.signature = safety_key
+            .sign(clearance_payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        store.insert(
+            safety_clearance_evidence_hash(&op_id, &intent.parameters_digest(), &policy_digest),
+            Evidence::SafetyClearance(clearance),
         );
 
         let gate = ContainmentGate {
@@ -673,5 +748,68 @@ mod tests {
             JulesClient::extract_vm_attestation(&unattested_session),
             None
         );
+    }
+
+    #[test]
+    fn extract_diff_from_session_and_activities_prefers_outputs_then_falls_back_to_activities() {
+        let session_with_output: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/1",
+            "state": "COMPLETED",
+            "outputs": [
+                {
+                    "changeSet": {
+                        "source": "sources/github/owner/repo",
+                        "gitPatch": {
+                            "unidiffPatch": "diff --git a/out.rs b/out.rs\n+output\n"
+                        }
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let activities_with_patch: Vec<Activity> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "sessions/1/activities/1",
+                "artifacts": [
+                    {
+                        "changeSet": {
+                            "source": "sources/github/owner/repo",
+                            "gitPatch": {
+                                "unidiffPatch": "diff --git a/act.rs b/act.rs\n+activity\n"
+                            }
+                        }
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+
+        let (diff, source) = JulesClient::extract_diff_from_session_and_activities(
+            &session_with_output,
+            &activities_with_patch,
+        )
+        .unwrap();
+        assert_eq!(diff, "diff --git a/out.rs b/out.rs\n+output\n");
+        assert_eq!(source, "session.outputs");
+
+        let session_without_output: Session = serde_json::from_value(serde_json::json!({
+            "name": "sessions/2",
+            "state": "COMPLETED"
+        }))
+        .unwrap();
+        let (fallback_diff, fallback_source) =
+            JulesClient::extract_diff_from_session_and_activities(
+                &session_without_output,
+                &activities_with_patch,
+            )
+            .unwrap();
+        assert_eq!(fallback_diff, "diff --git a/act.rs b/act.rs\n+activity\n");
+        assert_eq!(fallback_source, "activities.artifacts");
+
+        let err =
+            JulesClient::extract_diff_from_session_and_activities(&session_without_output, &[])
+                .unwrap_err();
+        assert!(matches!(err, JulesError::NoDiff));
     }
 }

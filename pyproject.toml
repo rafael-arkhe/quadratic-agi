@@ -13,5 +13,14 @@ addopts = "--import-mode=importlib"
 [dependency-groups]
 dev = [
     "blake3>=1.0.0",
+    "pytest>=8.0",
     "scipy>=1.15.3",
 ]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+ignore = ["E501"]

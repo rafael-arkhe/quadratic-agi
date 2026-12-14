@@ -13,7 +13,6 @@ Referências:
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional
 
 from .epistemic import Assumption, VerificationStatus
 from .verifier import AssumptionVerifier, Falsifier
@@ -26,7 +25,7 @@ class ExposureBucket:
     fraction: float
     exposure_type: str  # "structural" | "operational" | "none"
     source: str
-    falsifiers: List[str] = field(default_factory=list)
+    falsifiers: list[str] = field(default_factory=list)
     status: VerificationStatus = VerificationStatus.CONJECTURE
 
     def __post_init__(self) -> None:
@@ -54,65 +53,76 @@ class ExposureModel:
     validam consistência interna; análises on-chain externas permanecem
     explicitamente não executáveis localmente (estado PARTIAL/CONJECTURE).
     """
+
     total_supply: float = 19_900_000.0
 
-    glassnode: ExposureBucket = field(default_factory=lambda: ExposureBucket(
-        name="glassnode_2026",
-        btc=6_040_000.0,
-        fraction=0.302,
-        exposure_type="mixed",
-        source="Glassnode (Maio 2026)",
-        falsifiers=[
-            "glassnode_fraction_consistency",
-            "onchain_pubkey_scan",
-            "address_reuse_analysis",
-        ],
-    ))
-    chaincode: ExposureBucket = field(default_factory=lambda: ExposureBucket(
-        name="chaincode_2025",
-        btc=4_000_000.0,  # intervalo 20-50%, ponto médio
-        fraction=0.20,
-        exposure_type="mixed",
-        source="Chaincode Labs (Maio 2025)",
-        falsifiers=[
-            "chaincode_range_consistency",
-            "script_type_census",
-        ],
-    ))
-    coinshares: ExposureBucket = field(default_factory=lambda: ExposureBucket(
-        name="coinshares_2026",
-        btc=10_200.0,
-        fraction=0.0005,
-        exposure_type="structural_only",
-        source="CoinShares (Fev 2026)",
-        falsifiers=[
-            "coinshares_fraction_consistency",
-            "p2pk_utxo_scan",
-            "multisig_analysis",
-        ],
-    ))
+    glassnode: ExposureBucket = field(
+        default_factory=lambda: ExposureBucket(
+            name="glassnode_2026",
+            btc=6_040_000.0,
+            fraction=0.302,
+            exposure_type="mixed",
+            source="Glassnode (Maio 2026)",
+            falsifiers=[
+                "glassnode_fraction_consistency",
+                "onchain_pubkey_scan",
+                "address_reuse_analysis",
+            ],
+        )
+    )
+    chaincode: ExposureBucket = field(
+        default_factory=lambda: ExposureBucket(
+            name="chaincode_2025",
+            btc=6_965_000.0,  # intervalo 20-50%, ponto médio (35% de 19.9M BTC)
+            fraction=0.35,
+            exposure_type="mixed",
+            source="Chaincode Labs (Maio 2025)",
+            falsifiers=[
+                "chaincode_range_consistency",
+                "script_type_census",
+            ],
+        )
+    )
+    coinshares: ExposureBucket = field(
+        default_factory=lambda: ExposureBucket(
+            name="coinshares_2026",
+            btc=10_200.0,
+            fraction=0.0005,
+            exposure_type="structural_only",
+            source="CoinShares (Fev 2026)",
+            falsifiers=[
+                "coinshares_fraction_consistency",
+                "p2pk_utxo_scan",
+                "multisig_analysis",
+            ],
+        )
+    )
 
-    satoshi_patoshi: ExposureBucket = field(default_factory=lambda: ExposureBucket(
-        name="satoshi_patoshi_cluster",
-        btc=1_096_000.0,
-        fraction=0.055,
-        exposure_type="structural",
-        source="Arkham Intelligence (2026) via Patoshi Pattern",
-        falsifiers=[
-            "patoshi_supply_bounds",
-            "patoshi_signature_verification",
-            "nonce_pattern_reanalysis",
-            "spent_output_attribution",
-        ],
-    ))
-    satoshi_genesis: ExposureBucket = field(default_factory=lambda: ExposureBucket(
-        name="satoshi_genesis_50btc",
-        btc=50.0,
-        fraction=0.0000025,
-        exposure_type="structurally_unspendable",
-        source="Bitcoin protocol (2009)",
-        falsifiers=[],
-    ))
+    satoshi_patoshi: ExposureBucket = field(
+        default_factory=lambda: ExposureBucket(
+            name="satoshi_patoshi_cluster",
+            btc=1_096_000.0,
+            fraction=0.055,
+            exposure_type="structural",
+            source="Arkham Intelligence (2026) via Patoshi Pattern",
+            falsifiers=[
+                "patoshi_supply_bounds",
+                "patoshi_signature_verification",
+                "nonce_pattern_reanalysis",
+                "spent_output_attribution",
+            ],
+        )
+    )
+    satoshi_genesis: ExposureBucket = field(
+        default_factory=lambda: ExposureBucket(
+            name="satoshi_genesis_50btc",
+            btc=50.0,
+            fraction=0.0000025,
+            exposure_type="structurally_unspendable",
+            source="Bitcoin protocol (2009)",
+            falsifiers=[],
+        )
+    )
 
     structural_btc: float = 1_920_000.0
     operational_btc: float = 4_120_000.0
@@ -120,7 +130,7 @@ class ExposureModel:
     def __post_init__(self) -> None:
         self.verify()
 
-    def buckets(self) -> List[ExposureBucket]:
+    def buckets(self) -> list[ExposureBucket]:
         return [
             self.glassnode,
             self.chaincode,
@@ -129,12 +139,12 @@ class ExposureModel:
             self.satoshi_genesis,
         ]
 
-    def assumptions(self) -> List[Assumption]:
+    def assumptions(self) -> list[Assumption]:
         return [b.to_assumption() for b in self.buckets()]
 
     def build_verifier(
         self,
-        verifier: Optional[AssumptionVerifier] = None,
+        verifier: AssumptionVerifier | None = None,
         prefix: str = "",
     ) -> AssumptionVerifier:
         """Regista as suposições de exposição e falsificadores locais executáveis."""
@@ -147,53 +157,71 @@ class ExposureModel:
             v.declare_assumption(_key(bucket.name), bucket.falsifiers)
 
         if "glassnode_fraction_consistency" in self.glassnode.falsifiers:
-            v.register(Falsifier(
-                name="glassnode_fraction_consistency",
-                assumption=_key(self.glassnode.name),
-                fn=lambda: (
-                    self.total_supply > 0
-                    and 0 < self.glassnode.btc <= self.total_supply
-                    and abs((self.glassnode.btc / self.total_supply) - self.glassnode.fraction) < 0.005
-                    and abs((self.structural_btc + self.operational_btc) - self.glassnode.btc) < 1e-6
-                ),
-                description="Consistência entre BTC exposto, fracção da oferta e soma estrutural+operacional",
-            ))
+            v.register(
+                Falsifier(
+                    name="glassnode_fraction_consistency",
+                    assumption=_key(self.glassnode.name),
+                    fn=lambda: (
+                        self.total_supply > 0
+                        and 0 < self.glassnode.btc <= self.total_supply
+                        and abs((self.glassnode.btc / self.total_supply) - self.glassnode.fraction)
+                        < 0.005
+                        and abs((self.structural_btc + self.operational_btc) - self.glassnode.btc)
+                        < 1e-6
+                    ),
+                    description="Consistência entre BTC exposto, fracção da oferta e soma estrutural+operacional",
+                )
+            )
 
         if "chaincode_range_consistency" in self.chaincode.falsifiers:
-            v.register(Falsifier(
-                name="chaincode_range_consistency",
-                assumption=_key(self.chaincode.name),
-                fn=lambda: (
-                    self.total_supply > 0
-                    and 0.20 <= self.chaincode.fraction <= 0.50
-                    and abs((self.chaincode.btc / self.total_supply) - self.chaincode.fraction) < 0.005
-                ),
-                description="Consistência com o intervalo 20–50% da Chaincode Labs (2025)",
-            ))
+            v.register(
+                Falsifier(
+                    name="chaincode_range_consistency",
+                    assumption=_key(self.chaincode.name),
+                    fn=lambda: (
+                        self.total_supply > 0
+                        and 0.20 <= self.chaincode.fraction <= 0.50
+                        and abs((self.chaincode.btc / self.total_supply) - self.chaincode.fraction)
+                        < 0.005
+                    ),
+                    description="Consistência com o intervalo 20–50% da Chaincode Labs (2025)",
+                )
+            )
 
         if "coinshares_fraction_consistency" in self.coinshares.falsifiers:
-            v.register(Falsifier(
-                name="coinshares_fraction_consistency",
-                assumption=_key(self.coinshares.name),
-                fn=lambda: (
-                    self.total_supply > 0
-                    and 0 < self.coinshares.btc <= self.structural_btc
-                    and abs((self.coinshares.btc / self.total_supply) - self.coinshares.fraction) < 0.0005
-                ),
-                description="Consistência da estimativa CoinShares com oferta total e limite estrutural",
-            ))
+            v.register(
+                Falsifier(
+                    name="coinshares_fraction_consistency",
+                    assumption=_key(self.coinshares.name),
+                    fn=lambda: (
+                        self.total_supply > 0
+                        and 0 < self.coinshares.btc <= self.structural_btc
+                        and abs(
+                            (self.coinshares.btc / self.total_supply) - self.coinshares.fraction
+                        )
+                        < 0.0005
+                    ),
+                    description="Consistência da estimativa CoinShares com oferta total e limite estrutural",
+                )
+            )
 
         if "patoshi_supply_bounds" in self.satoshi_patoshi.falsifiers:
-            v.register(Falsifier(
-                name="patoshi_supply_bounds",
-                assumption=_key(self.satoshi_patoshi.name),
-                fn=lambda: (
-                    self.total_supply > 0
-                    and 0 < self.satoshi_patoshi.btc <= self.structural_btc
-                    and abs((self.satoshi_patoshi.btc / self.total_supply) - self.satoshi_patoshi.fraction) < 0.002
-                ),
-                description="Consistência do cluster Patoshi com exposição estrutural e fracção da oferta",
-            ))
+            v.register(
+                Falsifier(
+                    name="patoshi_supply_bounds",
+                    assumption=_key(self.satoshi_patoshi.name),
+                    fn=lambda: (
+                        self.total_supply > 0
+                        and 0 < self.satoshi_patoshi.btc <= self.structural_btc
+                        and abs(
+                            (self.satoshi_patoshi.btc / self.total_supply)
+                            - self.satoshi_patoshi.fraction
+                        )
+                        < 0.002
+                    ),
+                    description="Consistência do cluster Patoshi com exposição estrutural e fracção da oferta",
+                )
+            )
 
         return v
 

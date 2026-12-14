@@ -9,7 +9,8 @@ description = "Atestação verificável de suposições sobre a ameaça quântic
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "arkhe-attestation>=0.1,<0.2"
+    "arkhe-attestation>=0.1,<0.2",
+    "cryptography>=42.0",
 ]
 
 [project.optional-dependencies]
