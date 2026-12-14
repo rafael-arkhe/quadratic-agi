@@ -11,6 +11,7 @@ name = "arkhe-jules-safety-sidecar"
 path = "src/main.rs"
 
 [dependencies]
+arkhe-health = { workspace = true }
 arkhe-jules-core = { workspace = true }
 arkhe-jules-kernel = { workspace = true }
 anyhow = { workspace = true }

@@ -226,6 +226,7 @@ name = "arkhe-jules-safety-sidecar"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-health",
  "arkhe-jules-core",
  "arkhe-jules-kernel",
  "async-trait",
