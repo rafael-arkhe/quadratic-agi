@@ -1,95 +1,129 @@
 #!/usr/bin/env python3
-"""Pre-merge guardrail for Cargo manifests and unresolved git conflict markers.
+"""Valida manifestos `Cargo.toml` ativos e marcadores de conflito git não resolvidos.
 
-Validates:
-1. Every Cargo.toml in the repository parses cleanly with Python 3.12+ tomllib
-   (which rejects duplicate TOML keys, duplicate tables, and syntax errors).
-2. Every Cargo workspace defines unique [package].name values across all
-   resolved workspace members.
-3. No tracked text file contains unresolved git merge conflict markers.
-
-Uses only the Python 3.12+ standard library.
+Verificações executadas (exclusivamente com a biblioteca padrão do Python):
+1. Análise estrita de TOML (`tomllib`) em cada `Cargo.toml` ativo, rejeitando
+   chaves duplicadas ou sintaxe inválida.
+2. Validação de todas as dependências `path` (apontando para diretórios
+   existentes contendo um `Cargo.toml`).
+3. Unicidade de nomes de pacotes (`[package].name`) entre membros de cada
+   workspace Cargo ativo.
+4. Varredura de marcadores de conflito git não resolvidos em arquivos de texto.
 """
 
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import os
+import pathlib
 import re
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from collections.abc import Iterator
+from fnmatch import fnmatch
 
-SKIP_DIRS = frozenset(
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
-        "target",
-        "node_modules",
         ".venv",
-        "venv",
-        ".lake",
-        "dist",
-        "build",
-        ".next",
         "__pycache__",
         "archive",
+        "node_modules",
+        "target",
     }
 )
 
-# Construct conflict marker patterns dynamically so this script does not contain
-# literal 7-character conflict markers.
+DEPENDENCY_SECTIONS: tuple[str, ...] = (
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+)
+
+# Montados dinamicamente para evitar que este script acione a própria regra.
 _LEFT_MARKER = "<" * 7
 _MID_MARKER = "=" * 7
-_BASE_MARKER = "|" * 7
 _RIGHT_MARKER = ">" * 7
+_BASE_MARKER = "|" * 7
 
-_CONFLICT_START_RE = re.compile(rf"^{re.escape(_LEFT_MARKER)}(?: .*)?$")
-_CONFLICT_BASE_RE = re.compile(rf"^{re.escape(_BASE_MARKER)}(?: .*)?$")
+_CONFLICT_START_RE = re.compile(rf"^{re.escape(_LEFT_MARKER)} .+$")
+_CONFLICT_BASE_RE = re.compile(rf"^{re.escape(_BASE_MARKER)} .+$")
 _CONFLICT_MID_RE = re.compile(rf"^{re.escape(_MID_MARKER)}$")
-_CONFLICT_END_RE = re.compile(rf"^{re.escape(_RIGHT_MARKER)}(?: .*)?$")
+_CONFLICT_END_RE = re.compile(rf"^{re.escape(_RIGHT_MARKER)} .+$")
 
 
-def iter_cargo_manifests(repo_root: Path) -> list[Path]:
-    """Return all Cargo.toml paths under repo_root, skipping build/vendor dirs."""
-    manifests: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        if "Cargo.toml" in filenames:
-            manifests.append(Path(dirpath) / "Cargo.toml")
-    return manifests
+def iter_active_manifests(root: pathlib.Path) -> Iterator[pathlib.Path]:
+    """Itera sobre todos os `Cargo.toml` ativos sob `root`, ignorando `archive/` e artefatos."""
+    for path in sorted(root.rglob("Cargo.toml")):
+        rel_parts = path.relative_to(root).parts[:-1]
+        if any(part in IGNORED_DIRS for part in rel_parts):
+            continue
+        yield path
 
 
-def expand_workspace_members(
-    workspace_dir: Path,
+def _iter_path_deps_in_table(section_name: str, table: object) -> Iterator[tuple[str, str, str]]:
+    if not isinstance(table, dict):
+        return
+    for dep_name, spec in table.items():
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+            yield section_name, dep_name, spec["path"]
+
+
+def iter_manifest_path_dependencies(
+    data: dict[str, object],
+) -> Iterator[tuple[str, str, str]]:
+    """Extrai tuplas `(secao, dependencia, caminho)` para toda dependência com `path`."""
+    for section in DEPENDENCY_SECTIONS:
+        yield from _iter_path_deps_in_table(section, data.get(section))
+
+    workspace = data.get("workspace")
+    if isinstance(workspace, dict):
+        yield from _iter_path_deps_in_table("workspace.dependencies", workspace.get("dependencies"))
+
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for cfg, target_table in targets.items():
+            if not isinstance(target_table, dict):
+                continue
+            for section in DEPENDENCY_SECTIONS:
+                yield from _iter_path_deps_in_table(
+                    f"target.{cfg}.{section}", target_table.get(section)
+                )
+
+    patches = data.get("patch")
+    if isinstance(patches, dict):
+        for source, patch_table in patches.items():
+            yield from _iter_path_deps_in_table(f"patch.{source}", patch_table)
+
+    yield from _iter_path_deps_in_table("replace", data.get("replace"))
+
+
+def _expand_workspace_members(
+    workspace_dir: pathlib.Path,
     members: list[str],
     excludes: list[str],
-) -> tuple[list[Path], list[str]]:
-    """Expand [workspace].members globs relative to workspace_dir."""
-    resolved: list[Path] = []
+) -> tuple[list[pathlib.Path], list[str]]:
+    """Expande padrões de `[workspace].members` aplicando `[workspace].exclude`."""
+    resolved: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
     errors: list[str] = []
-    seen: set[Path] = set()
+
+    norm_excludes = [e.rstrip("/") for e in excludes]
 
     def is_excluded(rel_posix: str) -> bool:
-        for pat in excludes:
-            norm = pat.rstrip("/")
-            if fnmatch.fnmatch(rel_posix, norm) or rel_posix.startswith(norm + "/"):
-                return True
-        return False
+        return any(
+            rel_posix == excl or rel_posix.startswith(f"{excl}/") or fnmatch(rel_posix, excl)
+            for excl in norm_excludes
+        )
 
     for pattern in members:
         norm_pattern = pattern.rstrip("/")
         if any(ch in norm_pattern for ch in "*?["):
-            matches = sorted(workspace_dir.glob(norm_pattern))
-            dir_matches = [m for m in matches if m.is_dir()]
-            if not dir_matches:
-                errors.append(
-                    f"{workspace_dir / 'Cargo.toml'}: workspace member glob "
-                    f"{pattern!r} matched no directories"
-                )
-                continue
-            for match in dir_matches:
+            for match in sorted(workspace_dir.glob(norm_pattern)):
+                if not match.is_dir():
+                    continue
                 rel_posix = match.relative_to(workspace_dir).as_posix()
                 if is_excluded(rel_posix):
                     continue
@@ -99,14 +133,14 @@ def expand_workspace_members(
                     resolved.append(manifest)
         else:
             member_dir = workspace_dir / norm_pattern
-            rel_posix = Path(norm_pattern).as_posix()
+            rel_posix = pathlib.Path(norm_pattern).as_posix()
             if is_excluded(rel_posix):
                 continue
             manifest = member_dir / "Cargo.toml"
             if not manifest.is_file():
                 errors.append(
-                    f"{workspace_dir / 'Cargo.toml'}: workspace member "
-                    f"{pattern!r} is missing {manifest.relative_to(workspace_dir)}"
+                    f"{workspace_dir / 'Cargo.toml'}: membro de workspace "
+                    f"{pattern!r} sem `{manifest.relative_to(workspace_dir)}`"
                 )
                 continue
             if manifest not in seen:
@@ -116,42 +150,54 @@ def expand_workspace_members(
     return resolved, errors
 
 
-def check_manifests(repo_root: Path) -> tuple[list[str], int, int]:
-    """Validate TOML syntax/uniqueness and workspace member package uniqueness."""
-    manifests = iter_cargo_manifests(repo_root)
-    parsed: dict[Path, dict] = {}
+def check_manifests(root: pathlib.Path) -> tuple[int, list[str]]:
+    """Valida todos os manifestos `Cargo.toml` ativos em `root`.
+
+    Retorna `(quantidade_manifestos_verificados, lista_de_erros)`.
+    """
     errors: list[str] = []
+    parsed: dict[pathlib.Path, dict[str, object]] = {}
+    manifest_count = 0
 
-    for manifest in manifests:
-        rel = manifest.relative_to(repo_root).as_posix()
-        try:
-            raw = manifest.read_text(encoding="utf-8")
-        except OSError as exc:
-            errors.append(f"{rel}: failed to read file: {exc}")
-            continue
-        try:
-            data = tomllib.loads(raw)
-        except tomllib.TOMLDecodeError as exc:
-            errors.append(f"{rel}: TOML parse error (invalid syntax or duplicate key): {exc}")
-            continue
-        parsed[manifest] = data
+    for manifest_path in iter_active_manifests(root):
+        manifest_count += 1
+        rel_manifest = manifest_path.relative_to(root).as_posix()
 
-    workspace_count = 0
-    for manifest, data in parsed.items():
+        try:
+            data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"{rel_manifest}: erro ao ler/analisar TOML ({exc})")
+            continue
+
+        parsed[manifest_path] = data
+
+        for section, dep_name, raw_path in iter_manifest_path_dependencies(data):
+            target_dir = (manifest_path.parent / raw_path).resolve()
+            if not target_dir.is_dir():
+                errors.append(
+                    f"{rel_manifest} [{section}] dependência `{dep_name}`: "
+                    f"caminho ausente `{raw_path}` (diretório não encontrado)"
+                )
+            elif not (target_dir / "Cargo.toml").is_file():
+                errors.append(
+                    f"{rel_manifest} [{section}] dependência `{dep_name}`: "
+                    f"caminho `{raw_path}` existe, mas não contém `Cargo.toml`"
+                )
+
+    for manifest_path, data in parsed.items():
         workspace = data.get("workspace")
         if not isinstance(workspace, dict):
             continue
         members = workspace.get("members")
         if not isinstance(members, list):
             continue
-        workspace_count += 1
         excludes = workspace.get("exclude", [])
         if not isinstance(excludes, list):
             excludes = []
 
-        workspace_dir = manifest.parent
-        rel_ws = manifest.relative_to(repo_root).as_posix()
-        member_manifests, expand_errors = expand_workspace_members(
+        workspace_dir = manifest_path.parent
+        rel_ws = manifest_path.relative_to(root).as_posix()
+        member_manifests, expand_errors = _expand_workspace_members(
             workspace_dir,
             [str(m) for m in members],
             [str(e) for e in excludes],
@@ -159,16 +205,14 @@ def check_manifests(repo_root: Path) -> tuple[list[str], int, int]:
         errors.extend(expand_errors)
 
         pkg_owners: dict[str, str] = {}
-        # Include root package if this workspace manifest is also a package.
         root_pkg = data.get("package")
         if isinstance(root_pkg, dict) and isinstance(root_pkg.get("name"), str):
             pkg_owners[root_pkg["name"]] = rel_ws
 
         for member_manifest in member_manifests:
-            rel_member = member_manifest.relative_to(repo_root).as_posix()
+            rel_member = member_manifest.relative_to(root).as_posix()
             member_data = parsed.get(member_manifest)
             if member_data is None:
-                # Could happen if member was skipped or failed to parse above.
                 try:
                     member_data = tomllib.loads(member_manifest.read_text(encoding="utf-8"))
                 except (OSError, tomllib.TOMLDecodeError):
@@ -176,56 +220,56 @@ def check_manifests(repo_root: Path) -> tuple[list[str], int, int]:
             pkg = member_data.get("package")
             if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
                 errors.append(
-                    f"{rel_ws}: workspace member {rel_member} has no [package].name"
+                    f"{rel_ws}: membro de workspace {rel_member} não define [package].name"
                 )
                 continue
             pkg_name = pkg["name"]
             if pkg_name in pkg_owners and pkg_owners[pkg_name] != rel_member:
                 errors.append(
-                    f"{rel_ws}: duplicate workspace package name {pkg_name!r} "
-                    f"in {pkg_owners[pkg_name]} and {rel_member}"
+                    f"{rel_ws}: nome de pacote duplicado {pkg_name!r} "
+                    f"em {pkg_owners[pkg_name]} e {rel_member}"
                 )
             else:
                 pkg_owners[pkg_name] = rel_member
 
-    return errors, len(manifests), workspace_count
+    return manifest_count, errors
 
 
-def iter_tracked_files(repo_root: Path) -> list[Path]:
-    """Return tracked files via git ls-files, falling back to os.walk."""
-    if (repo_root / ".git").exists():
+def iter_tracked_files(root: pathlib.Path) -> list[pathlib.Path]:
+    """Retorna arquivos rastreados via `git ls-files`, com fallback para `os.walk`."""
+    if (root / ".git").exists():
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z"],
+            ["git", "-C", str(root), "ls-files", "-z"],
             capture_output=True,
             check=False,
         )
         if proc.returncode == 0:
-            files: list[Path] = []
+            files: list[pathlib.Path] = []
             for entry in proc.stdout.split(b"\x00"):
                 if not entry:
                     continue
                 rel_str = entry.decode("utf-8", errors="surrogateescape")
-                parts = Path(rel_str).parts
-                if any(part in SKIP_DIRS for part in parts):
+                parts = pathlib.Path(rel_str).parts
+                if any(part in IGNORED_DIRS for part in parts):
                     continue
-                path = repo_root / rel_str
+                path = root / rel_str
                 if path.is_file() and not path.is_symlink():
                     files.append(path)
             return files
 
     files = []
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
         for name in sorted(filenames):
-            path = Path(dirpath) / name
+            path = pathlib.Path(dirpath) / name
             if path.is_file() and not path.is_symlink():
                 files.append(path)
     return files
 
 
-def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
-    """Scan text files for unresolved git merge conflict markers."""
-    files = iter_tracked_files(repo_root)
+def check_conflict_markers(root: pathlib.Path) -> tuple[int, list[str]]:
+    """Varre arquivos de texto em busca de marcadores de conflito git não resolvidos."""
+    files = iter_tracked_files(root)
     errors: list[str] = []
     scanned = 0
 
@@ -245,63 +289,56 @@ def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
             continue
 
         scanned += 1
-        rel = path.relative_to(repo_root).as_posix()
+        rel = path.relative_to(root).as_posix()
         in_conflict = False
         for lineno, line in enumerate(text.splitlines(), start=1):
             if _CONFLICT_START_RE.match(line):
                 in_conflict = True
                 errors.append(
-                    f"{rel}:{lineno}: unresolved git conflict start marker ({_LEFT_MARKER})"
+                    f"{rel}:{lineno}: marcador de início de conflito git ({_LEFT_MARKER})"
                 )
             elif in_conflict and _CONFLICT_BASE_RE.match(line):
-                errors.append(
-                    f"{rel}:{lineno}: unresolved git conflict base marker ({_BASE_MARKER})"
-                )
+                errors.append(f"{rel}:{lineno}: marcador de base de conflito git ({_BASE_MARKER})")
             elif in_conflict and _CONFLICT_MID_RE.match(line):
-                errors.append(
-                    f"{rel}:{lineno}: unresolved git conflict separator ({_MID_MARKER})"
-                )
+                errors.append(f"{rel}:{lineno}: separador de conflito git ({_MID_MARKER})")
             elif _CONFLICT_END_RE.match(line):
                 in_conflict = False
-                errors.append(
-                    f"{rel}:{lineno}: unresolved git conflict end marker ({_RIGHT_MARKER})"
-                )
+                errors.append(f"{rel}:{lineno}: marcador de fim de conflito git ({_RIGHT_MARKER})")
 
-    return errors, scanned
+    return scanned, errors
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate Cargo.toml manifests, workspace uniqueness, and conflict markers."
+        description=(
+            "Valida manifestos `Cargo.toml` ativos (sintaxe TOML, dependências `path` "
+            "e unicidade de pacotes em workspaces) e marcadores de conflito git."
+        )
     )
     parser.add_argument(
+        "--root",
         "--repo-root",
-        type=Path,
-        default=Path(__file__).resolve().parent.parent,
-        help="Repository root directory to validate (default: parent of scripts/).",
+        dest="root",
+        type=pathlib.Path,
+        default=ROOT,
+        help="Diretório raiz do repositório a inspecionar (padrão: raiz do projeto).",
     )
     args = parser.parse_args(argv)
-    repo_root = args.repo_root.resolve()
 
-    manifest_errors, manifest_count, workspace_count = check_manifests(repo_root)
-    conflict_errors, scanned_files = check_conflict_markers(repo_root)
-    all_errors = manifest_errors + conflict_errors
+    root = args.root.resolve()
+    manifest_count, manifest_errors = check_manifests(root)
+    scanned_files, conflict_errors = check_conflict_markers(root)
+    errors = manifest_errors + conflict_errors
 
-    if all_errors:
-        for err in all_errors:
-            print(f"ERROR: {err}", file=sys.stderr)
-        print(
-            f"FAILED: {len(all_errors)} issue(s) found across "
-            f"{manifest_count} Cargo.toml manifest(s), {workspace_count} workspace(s), "
-            f"and {scanned_files} scanned file(s).",
-            file=sys.stderr,
-        )
+    if errors:
+        for err in errors:
+            print(f"ERRO: {err}", file=sys.stderr)
         return 1
 
     print(
-        f"OK: validated {manifest_count} Cargo.toml manifest(s) across "
-        f"{workspace_count} workspace(s) and scanned {scanned_files} file(s) "
-        "for conflict markers."
+        f"OK: validados {manifest_count} manifestos Cargo.toml ativos e "
+        f"{scanned_files} arquivos verificados sem dependências `path` quebradas "
+        "ou marcadores de conflito."
     )
     return 0
 

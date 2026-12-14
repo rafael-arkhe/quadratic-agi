@@ -9,8 +9,8 @@ repos:
 
   - repo: local
     hooks:
-      - id: check-cargo-manifests
-        name: Validador de manifestos Cargo.toml e marcadores de conflito
+      - id: cargo-manifests
+        name: Verificador de manifestos Cargo.toml e marcadores de conflito
         entry: python3 scripts/check_cargo_manifests.py
         language: system
         pass_filenames: false
@@ -18,6 +18,12 @@ repos:
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
         language: system
+        pass_filenames: false
+      - id: uv-lock-check
+        name: Verificar consistência de uv.lock
+        entry: uv lock --check
+        language: system
+        files: '(^|/)pyproject\.toml$|^uv\.lock$'
         pass_filenames: false
       - id: rustfmt-arkhe
         name: rustfmt (arkhe)
@@ -27,7 +33,7 @@ repos:
         pass_filenames: false
       - id: clippy-arkhe
         name: clippy (arkhe)
-        entry: bash -c 'cd arkhe && cargo clippy --workspace -- -D warnings'
+        entry: bash -c 'cd arkhe && cargo clippy --workspace --all-targets -- -D warnings'
         language: system
         files: '^arkhe/.*\.(rs|toml)$'
         pass_filenames: false
