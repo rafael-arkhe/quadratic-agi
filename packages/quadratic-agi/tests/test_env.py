@@ -1,5 +1,4 @@
 import pytest
-
 from quadratic_agi.env.tasks import Task, TaskGenerator
 from quadratic_agi.env.verifiers import verify
 
@@ -82,12 +81,8 @@ def test_task_generator_k5_non_agl_without_boolcrypt_forwards_bounds(monkeypatch
 
 
 def test_verify_strict_boolean_parsing():
-    task_true = Task(
-        id="agl_true", kind="agl_equiv", prompt="", payload={}, solution=True
-    )
-    task_false = Task(
-        id="agl_false", kind="agl_equiv", prompt="", payload={}, solution=False
-    )
+    task_true = Task(id="agl_true", kind="agl_equiv", prompt="", payload={}, solution=True)
+    task_false = Task(id="agl_false", kind="agl_equiv", prompt="", payload={}, solution=False)
 
     assert verify(task_true, "False") == 0.0
     assert verify(task_true, "0") == 0.0

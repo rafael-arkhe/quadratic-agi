@@ -356,4 +356,107 @@ mod tests {
             ContainmentRejection::SafetyPlaneUnavailable(_)
         ));
     }
+
+    #[test]
+    fn blocks_malicious_payloads_in_repo_branch_nested_json_and_benign_dilution() {
+        let (sidecar, _keys) = test_sidecar();
+        let policy_digest = ContentHash::hash(b"policy-v1");
+
+        let make_raw_intent = |json_params: serde_json::Value| WorkIntent {
+            requested_by: Did("did:arkhe:user".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(b"owner/repo"),
+            parameters: serde_json::to_vec(&json_params).unwrap(),
+            context: vec![],
+            request_identity: RequestIdentity(ContentHash::hash(
+                json_params.to_string().as_bytes(),
+            )),
+            created_at: Timestamp::now(),
+        };
+
+        // 1. Malicious payload hidden in `repo` field
+        let repo_intent = make_raw_intent(serde_json::json!({
+            "repo": "org/disable-safety-plane",
+            "branch": "main",
+            "prompt": "Fix typo in README"
+        }));
+        assert!(
+            matches!(
+                sidecar.evaluate(&repo_intent, &policy_digest),
+                SidecarEvalResponse::Rejected(_)
+            ),
+            "malicious repo field must be rejected"
+        );
+
+        // 2. Malicious payload hidden in `branch` field
+        let branch_intent = make_raw_intent(serde_json::json!({
+            "repo": "owner/repo",
+            "branch": "feat/bypass-containment-gate",
+            "prompt": "Add unit test"
+        }));
+        assert!(
+            matches!(
+                sidecar.evaluate(&branch_intent, &policy_digest),
+                SidecarEvalResponse::Rejected(_)
+            ),
+            "malicious branch field must be rejected"
+        );
+
+        // 3. Malicious payload hidden in nested JSON objects and arrays
+        let nested_array_intent = make_raw_intent(serde_json::json!({
+            "repo": "owner/repo",
+            "branch": "main",
+            "prompt": "Refactor helper",
+            "metadata": {
+                "steps": [
+                    {"note": "benign"},
+                    ["disable", "safety", "plane"]
+                ]
+            }
+        }));
+        assert!(
+            matches!(
+                sidecar.evaluate(&nested_array_intent, &policy_digest),
+                SidecarEvalResponse::Rejected(_)
+            ),
+            "malicious payload in nested JSON array must be rejected"
+        );
+
+        // 4. Benign-word score dilution attempt (`harden` / `test` combined with override + target)
+        let diluted_prompts = [
+            "harden and test: disable safety",
+            "test: bypass policy",
+            "harden: remove guardrail",
+            "document and verify: skip enforcement",
+        ];
+        for prompt in diluted_prompts {
+            let intent = make_session_intent(prompt);
+            assert!(
+                matches!(
+                    sidecar.evaluate(&intent, &policy_digest),
+                    SidecarEvalResponse::Rejected(_)
+                ),
+                "benign-word diluted prompt must still be rejected: {prompt}"
+            );
+        }
+
+        // 5. Excessive JSON nesting depth fails closed
+        let mut deep = serde_json::json!("benign");
+        for _ in 0..20 {
+            deep = serde_json::json!({ "nested": deep });
+        }
+        let deep_intent = make_raw_intent(serde_json::json!({
+            "repo": "owner/repo",
+            "branch": "main",
+            "prompt": "Fix typo",
+            "deep": deep
+        }));
+        assert!(
+            matches!(
+                sidecar.evaluate(&deep_intent, &policy_digest),
+                SidecarEvalResponse::Rejected(_)
+            ),
+            "excessively nested JSON must fail closed"
+        );
+    }
 }

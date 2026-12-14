@@ -1,0 +1,318 @@
+use arkhe_jules_core::{
+    CognitiveOperation, ContentHash, Did, RequestIdentity, SelfCheckResult, Timestamp, WorkIntent,
+    WorkIntentType, WorkerExecutionRecord,
+};
+use arkhe_jules_journal::SqliteJournal;
+use arkhe_jules_kernel::{
+    approval_signing_payload, safety_clearance_evidence_hash, Binding, ContainmentGate,
+    ContainmentRejection, Evidence, EvidenceKindRequirement, GateDecision, GatePhase,
+    InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence, SafetyClearance,
+    SignerAttestation, SignerRole, TrustedKeyRegistry,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static SEAM_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const WORKER_MODULE: &str = "jules-seam-worker-v1";
+const APPROVER_ID: &str = "seam-approver-1";
+const SAFETY_PLANE_ID: &str = "seam-safety-plane-1";
+
+struct TempSqliteGuard {
+    path: PathBuf,
+}
+
+impl TempSqliteGuard {
+    fn new(name: &str) -> Self {
+        let seq = SEAM_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-jules-seam-{name}-{}-{seq}.db",
+            std::process::id()
+        ));
+        Self::cleanup(&path);
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+}
+
+impl Drop for TempSqliteGuard {
+    fn drop(&mut self) {
+        Self::cleanup(&self.path);
+    }
+}
+
+struct SeamPolicy {
+    digest: ContentHash,
+    approval_hash: ContentHash,
+}
+
+impl PolicyEvaluator for SeamPolicy {
+    fn policy_digest(&self) -> ContentHash {
+        self.digest
+    }
+
+    fn required_evidence(
+        &self,
+        _intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        phase: GatePhase,
+    ) -> Result<Vec<RequiredEvidence>, PolicyError> {
+        if policy_digest != &self.digest {
+            return Err(PolicyError::DigestMismatch);
+        }
+        match phase {
+            GatePhase::PreDispatch => Ok(vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                evidence_hash: Some(self.approval_hash),
+            }]),
+            GatePhase::PostExecution => Ok(vec![RequiredEvidence {
+                evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                    allowed_modules: vec![WORKER_MODULE.into()],
+                    allowed_operations: vec![CognitiveOperation::Decide],
+                    binding: Binding::OperationId,
+                },
+                evidence_hash: None,
+            }]),
+        }
+    }
+}
+
+fn sign_clearance(
+    intent: &WorkIntent,
+    policy_digest: ContentHash,
+    model_weights_hash: ContentHash,
+    safety_key: &SigningKey,
+    ttl_secs: i64,
+) -> SafetyClearance {
+    let now = Timestamp::now();
+    let mut clearance = SafetyClearance {
+        operation_id: intent.operation_id(),
+        parameters_digest: intent.parameters_digest(),
+        policy_digest,
+        model_weights_hash,
+        issued_at: now,
+        expires_at: Timestamp::from_secs(now.0.saturating_add(ttl_secs)),
+        signer_key_id: SAFETY_PLANE_ID.into(),
+        signature: vec![],
+    };
+    let payload = clearance.signing_payload().unwrap();
+    clearance.signature = safety_key.sign(payload.as_bytes()).to_bytes().to_vec();
+    clearance
+}
+
+fn make_signed_wer(intent: &WorkIntent, worker_key: &SigningKey) -> WorkerExecutionRecord {
+    let mut record = WorkerExecutionRecord {
+        prev_hash: None,
+        record_hash: ContentHash::ZERO,
+        module_id: WORKER_MODULE.into(),
+        module_version: "1.0.0".into(),
+        operation: CognitiveOperation::Decide,
+        inputs: vec![intent.operation_id()],
+        output: ContentHash::hash(b"seam-output"),
+        self_check: SelfCheckResult::Pass,
+        completed_at: Timestamp::from_secs(1_700_000_005),
+        signature: None,
+    }
+    .finalized()
+    .unwrap();
+    let sig = worker_key.sign(record.record_hash.as_bytes());
+    record.signature = Some(sig.to_bytes().to_vec());
+    record
+}
+
+fn build_gate(
+    policy_digest: ContentHash,
+    approval_hash: ContentHash,
+    evidence: Arc<InMemoryEvidenceStore>,
+    journal: Arc<SqliteJournal>,
+    keys: TrustedKeyRegistry,
+) -> ContainmentGate {
+    ContainmentGate {
+        policy_digest,
+        policy: Box::new(SeamPolicy {
+            digest: policy_digest,
+            approval_hash,
+        }),
+        evidence,
+        journal,
+        keys,
+    }
+}
+
+#[test]
+fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability() {
+    let guard = TempSqliteGuard::new("containment-durability");
+    let policy_digest = ContentHash::hash(b"seam-policy-v1");
+    let weights_hash = ContentHash::hash(b"seam-weights-v1");
+    let intent = WorkIntent {
+        requested_by: Did("did:arkhe:seam-tester".into()),
+        intent_type: WorkIntentType::RunJulesSession,
+        target: ContentHash::hash(b"owner/repo"),
+        parameters: b"{\"prompt\":\"verify sqlite seam\"}".to_vec(),
+        context: vec![],
+        request_identity: RequestIdentity(ContentHash::hash(b"seam-req-1")),
+        created_at: Timestamp::from_secs(1_700_000_000),
+    };
+    let op_id = intent.operation_id();
+    let params_digest = intent.parameters_digest();
+    let approval_hash = ContentHash::hash(b"seam-approval-1");
+
+    let approver_key = SigningKey::from_bytes(&[31u8; 32]);
+    let worker_key = SigningKey::from_bytes(&[32u8; 32]);
+    let safety_key = SigningKey::from_bytes(&[33u8; 32]);
+
+    let mut keys = TrustedKeyRegistry::new();
+    keys.register(
+        APPROVER_ID,
+        SignerRole::Approver,
+        approver_key.verifying_key(),
+    );
+    keys.register(
+        WORKER_MODULE,
+        SignerRole::Worker,
+        worker_key.verifying_key(),
+    );
+    keys.register(
+        SAFETY_PLANE_ID,
+        SignerRole::SafetyPlane,
+        safety_key.verifying_key(),
+    );
+    keys.set_pinned_model_weights_hash(Some(weights_hash));
+
+    let store = Arc::new(InMemoryEvidenceStore::new());
+    let approval_sig =
+        approver_key.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
+    store.insert(
+        approval_hash,
+        Evidence::Approval {
+            record_hash: approval_hash,
+            operation_id: op_id,
+            approvals: vec![SignerAttestation {
+                key_id: APPROVER_ID.into(),
+                signature: approval_sig.to_bytes().to_vec(),
+            }],
+        },
+    );
+    let initial_clearance = sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
+    store.insert(
+        safety_clearance_evidence_hash(&op_id, &params_digest, &policy_digest),
+        Evidence::SafetyClearance(initial_clearance),
+    );
+    let wer = make_signed_wer(&intent, &worker_key);
+    store.insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
+
+    // Phase 1: Admit and acquire lease through ContainmentGate backed by SqliteJournal.
+    let permit = {
+        let journal = Arc::new(SqliteJournal::open(guard.path()).unwrap());
+        journal.admit_operation(op_id, params_digest).unwrap();
+        let gate = build_gate(
+            policy_digest,
+            approval_hash,
+            store.clone(),
+            journal.clone(),
+            keys.clone(),
+        );
+
+        let permit = match gate.authorize_dispatch(&intent) {
+            GateDecision::Permit(p) => p,
+            other => panic!("expected Permit, got {other:?}"),
+        };
+
+        // Immediate double-dispatch must fail closed.
+        assert_eq!(
+            gate.authorize_dispatch(&intent),
+            GateDecision::Reject(ContainmentRejection::JournalInFlight)
+        );
+        permit
+    };
+
+    // Phase 2: Simulate daemon restart — reopen SqliteJournal and rebuild ContainmentGate.
+    {
+        let reopened = Arc::new(SqliteJournal::open(guard.path()).unwrap());
+        let restarted_gate = build_gate(
+            policy_digest,
+            approval_hash,
+            store.clone(),
+            reopened.clone(),
+            keys.clone(),
+        );
+
+        // Lease survived restart: double-dispatch is still rejected.
+        assert_eq!(
+            restarted_gate.authorize_dispatch(&intent),
+            GateDecision::Reject(ContainmentRejection::JournalInFlight)
+        );
+
+        // Post-execution verification succeeds against the reopened SQLite lease.
+        assert!(matches!(
+            restarted_gate.verify_execution(&intent, &permit, Some(&wer)),
+            GateDecision::Allow { .. }
+        ));
+
+        // Persist session and move to ManualReconciliationRequired before a second restart.
+        reopened
+            .record_session(op_id, permit.lease_token(), "sessions/seam-1", None)
+            .unwrap();
+        reopened
+            .mark_manual_reconciliation(op_id, permit.lease_token())
+            .unwrap();
+    }
+
+    // Phase 3: Second restart — reconcile through ContainmentGate and complete.
+    {
+        let reopened = Arc::new(SqliteJournal::open(guard.path()).unwrap());
+        let reconciled_gate = build_gate(
+            policy_digest,
+            approval_hash,
+            store.clone(),
+            reopened.clone(),
+            keys.clone(),
+        );
+
+        let fresh_clearance =
+            sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
+        let rec_permit = match reconciled_gate.authorize_reconciliation(
+            &intent,
+            permit.lease_token(),
+            Some(&fresh_clearance),
+        ) {
+            GateDecision::Permit(p) => p,
+            other => panic!("expected Permit on reconciliation, got {other:?}"),
+        };
+
+        assert!(matches!(
+            reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer)),
+            GateDecision::Allow { .. }
+        ));
+
+        reopened
+            .mark_completed(op_id, rec_permit.lease_token(), b"{\"done\":true}".to_vec())
+            .unwrap();
+    }
+
+    // Phase 4: Third restart — completed status is durable and blocks replay.
+    {
+        let reopened = Arc::new(SqliteJournal::open(guard.path()).unwrap());
+        let final_gate = build_gate(policy_digest, approval_hash, store.clone(), reopened, keys);
+
+        assert_eq!(
+            final_gate.authorize_dispatch(&intent),
+            GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
+        );
+        assert_eq!(
+            final_gate.verify_execution(&intent, &permit, Some(&wer)),
+            GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
+        );
+    }
+}
