@@ -27,21 +27,24 @@ REFERÊNCIAS:
     DOI: 10.1007/s12095-023-00652-4
   - Carlet (2010): Boolean Functions for Cryptography and Coding Theory
 """
-import sys
-import json
-import time
+
 import argparse
+import json
+import sys
+import time
+from collections import Counter, defaultdict
 from itertools import combinations
-from collections import defaultdict, Counter
 
 try:
     from ortools.sat.python import cp_model
+
     HAS_ORTOOLS = True
 except ImportError:
     HAS_ORTOOLS = False
 
 try:
     from boolcrypt.equivalence import are_affine_equivalent
+
     HAS_BOOLCRYPT = True
 except ImportError:
     HAS_BOOLCRYPT = False
@@ -51,16 +54,16 @@ except ImportError:
 # 1. UTILIDADES F_2
 # =====================================================================
 
+
 def popcount(x):
-    return bin(x).count('1')
+    return bin(x).count("1")
 
 
 def span_of_diffs(S):
     if len(S) <= 1:
         return frozenset({0})
     Sl = list(S)
-    diffs = [Sl[i] ^ Sl[j] for i in range(len(Sl))
-             for j in range(i + 1, len(Sl))]
+    diffs = [Sl[i] ^ Sl[j] for i in range(len(Sl)) for j in range(i + 1, len(Sl))]
     basis = []
     for d in diffs:
         x = d
@@ -109,18 +112,19 @@ def find_xor_translation(X, Y):
 # 2. TABELA AGL — agrupada por tamanho
 # =====================================================================
 
+
 def _agl_generators(k):
     n = 1 << k
-    gens = [('t', t) for t in range(1, n)]
+    gens = [("t", t) for t in range(1, n)]
     for i in range(k):
         for j in range(k):
             if i != j:
-                gens.append(('m', i, j))
+                gens.append(("m", i, j))
     return gens
 
 
 def _apply_gen(mask, gen, k):
-    if gen[0] == 't':
+    if gen[0] == "t":
         t = gen[1]
         out = 0
         for x in range(1 << k):
@@ -143,8 +147,7 @@ def precompute_agl_canonical(k, verbose=True):
     gens = _agl_generators(k)
 
     if verbose:
-        print(f"    pré-computando tabela AGL({k},2) "
-              f"({total} máscaras, agrupadas por tamanho)...")
+        print(f"    pré-computando tabela AGL({k},2) ({total} máscaras, agrupadas por tamanho)...")
     t0 = time.time()
 
     by_size = defaultdict(list)
@@ -170,8 +173,9 @@ def precompute_agl_canonical(k, verbose=True):
                 canonical[m] = rep
 
     if verbose:
-        print(f"    tabela pronta em {time.time()-t0:.1f}s, "
-              f"{len(set(canonical.values()))} classes")
+        print(
+            f"    tabela pronta em {time.time() - t0:.1f}s, {len(set(canonical.values()))} classes"
+        )
     return canonical
 
 
@@ -195,6 +199,7 @@ def _set_to_bitmask(X, k):
 # 3. EQUIVALÊNCIA AGL
 # =====================================================================
 
+
 def is_agl_equivalent(X, Y, k):
     if len(X) != len(Y):
         return False
@@ -216,8 +221,8 @@ def is_agl_equivalent(X, Y, k):
 # 4. ENUMERAÇÃO CP-SAT (com bound derivativo)
 # =====================================================================
 
-def enumerate_quadratic_h(k, timeout=3600, max_solutions=1_000_000,
-                          verbose=True):
+
+def enumerate_quadratic_h(k, timeout=3600, max_solutions=1_000_000, verbose=True):
     """
     Enumera h quadráticas {0,±1}-valoradas via CP-SAT.
 
@@ -332,9 +337,7 @@ def enumerate_quadratic_h(k, timeout=3600, max_solutions=1_000_000,
             validation = model.Validate()
             if validation:
                 detail = f": {validation}"
-        raise RuntimeError(
-            f"CP-SAT falhou para k={k} com status {status_name}{detail}"
-        )
+        raise RuntimeError(f"CP-SAT falhou para k={k} com status {status_name}{detail}")
 
     # Interrompido por cap de soluções (status pode ser FEASIBLE) ou por
     # timeout (status UNKNOWN ou FEASIBLE). Apenas OPTIMAL sem cap é completo.
@@ -342,14 +345,17 @@ def enumerate_quadratic_h(k, timeout=3600, max_solutions=1_000_000,
     collector.timed_out = (status != cp_model.OPTIMAL) or capped
 
     if verbose:
-        print(f"  CP-SAT: {len(collector.solutions)} soluções "
-              f"({'timeout' if collector.timed_out else 'completo'})")
+        print(
+            f"  CP-SAT: {len(collector.solutions)} soluções "
+            f"({'timeout' if collector.timed_out else 'completo'})"
+        )
     return collector.solutions, collector.timed_out
 
 
 # =====================================================================
 # 5. CONVERSÃO h -> g
 # =====================================================================
+
 
 def h_to_g(sol, k):
     n = 1 << k
@@ -378,13 +384,10 @@ def h_to_g(sol, k):
 # 6. CLASSIFICAÇÃO DE FILMUS POR GRAFO
 # =====================================================================
 
+
 def classify_h_graph(sol, k):
     edges = sorted(
-        {
-            (min(i, j), max(i, j))
-            for (i, j), v in sol["aij"].items()
-            if v != 0 and i != j
-        }
+        {(min(i, j), max(i, j)) for (i, j), v in sol["aij"].items() if v != 0 and i != j}
     )
     if not edges:
         return "empty", []
@@ -401,6 +404,7 @@ def classify_h_graph(sol, k):
     vertices = sorted(adj.keys())
 
     for start in vertices:
+
         def dfs(curr, path, in_path):
             for nxt in sorted(adj[curr]):
                 if nxt < start:
@@ -433,6 +437,7 @@ def classify_h_graph(sol, k):
 # 7. ARF — REGRA DE DESEMPATE CORRIGIDA
 # =====================================================================
 
+
 def compute_arf_binary(sol, k):
     """
     Arf via forma binária B_ij = a_ij mod 2.
@@ -458,7 +463,7 @@ def compute_arf_binary(sol, k):
         return 0, None
 
     B = [[0] * k for _ in range(k)]
-    for (i, j) in aij_bin:
+    for i, j in aij_bin:
         B[i][j] = 1
         B[j][i] = 1
 
@@ -486,7 +491,7 @@ def compute_arf_binary(sol, k):
     zeros = 0
     for x in range(n):
         val = 0
-        for (i, j) in aij_bin:
+        for i, j in aij_bin:
             if ((x >> i) & 1) and ((x >> j) & 1):
                 val ^= 1
         if val == 0:
@@ -501,6 +506,7 @@ def compute_arf_binary(sol, k):
 # =====================================================================
 # 8. AUDITORIA PRINCIPAL
 # =====================================================================
+
 
 def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
     print(f"\n{'=' * 64}")
@@ -535,11 +541,7 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
         a = sol["a"]
         aij = sol["aij"]
         if any(
-            abs(a[i]) + sum(
-                abs(aij.get((min(i, j), max(i, j)), 0))
-                for j in range(k)
-                if j != i
-            ) > 4
+            abs(a[i]) + sum(abs(aij.get((min(i, j), max(i, j)), 0)) for j in range(k) if j != i) > 4
             for i in range(k)
         ):
             bound_violations += 1
@@ -573,14 +575,14 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
                 agl_error = str(e)
 
         if verbose and (idx + 1) % 1000 == 0:
-            print(f"    processadas {idx+1}/{len(sols)}", flush=True)
+            print(f"    processadas {idx + 1}/{len(sols)}", flush=True)
 
-    print(f"\n  Categorias:")
+    print("\n  Categorias:")
     for key, val in sorted(stats_cat.items()):
         print(f"    {key}: {val}")
 
     if arf_stats:
-        print(f"\n  Arf (rank, arf):")
+        print("\n  Arf (rank, arf):")
         for (r, a), c in sorted(
             arf_stats.items(),
             key=lambda item: (item[0][0], -1 if item[0][1] is None else item[0][1]),
@@ -599,7 +601,7 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
         agl_status = "incomplete"
     else:
         agl_status = "certified"
-    agl_certified = (agl_status == "certified")
+    agl_certified = agl_status == "certified"
 
     print(f"\n  ESCAPES COSET: {len(escapes_coset)}")
     if bound_violations:
@@ -620,14 +622,15 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
             print(
                 f"  ⚠ Verificação AGL INCOMPLETA ({indeterminados} indeterminados — não certificado)"
             )
+            if k >= 5 and not HAS_BOOLCRYPT:
+                print(
+                    '  Dica: instale o extra opcional para habilitar verificação AGL em k>=5: '
+                    'pip install "quadratic-agi[boolcrypt]"'
+                )
         elif not sols:
-            print(
-                "  ⚠ Verificação AGL INCOMPLETA (nenhuma solução enumerada — não certificado)"
-            )
+            print("  ⚠ Verificação AGL INCOMPLETA (nenhuma solução enumerada — não certificado)")
         else:
-            print(
-                "  ⚠ Verificação AGL INCOMPLETA (enumeração interrompida — não certificado)"
-            )
+            print("  ⚠ Verificação AGL INCOMPLETA (enumeração interrompida — não certificado)")
     else:
         print(f"  ESCAPES AGL: NÃO CALCULADO ({agl_error})")
         if agl_status == "bound_violation":
@@ -636,15 +639,16 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
             )
 
     if agl_computed and escapes_agl:
-        print(f"\n  FUGAS AGL por tipo de grafo:")
+        print("\n  FUGAS AGL por tipo de grafo:")
         esc_types = Counter(e[1] for e in escapes_agl)
         total_esc = len(escapes_agl)
         for t, cnt in esc_types.most_common(10):
             total_t = stats_cat.get(t, 0)
             pct_t = 100 * cnt / total_t if total_t > 0 else 0
             pct_e = 100 * cnt / total_esc
-            print(f"    {t:30s} {cnt:5d}/{total_t:5d} "
-                  f"({pct_t:.1f}% do tipo, {pct_e:.1f}% das fugas)")
+            print(
+                f"    {t:30s} {cnt:5d}/{total_t:5d} ({pct_t:.1f}% do tipo, {pct_e:.1f}% das fugas)"
+            )
 
     return {
         "k": k,
@@ -654,8 +658,7 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
         "timed_out": timed_out,
         "bound_violations": bound_violations,
         "categorias": dict(stats_cat),
-        "arf_stats": {f"rank{r}_arf{a}": v
-                      for (r, a), v in arf_stats.items()},
+        "arf_stats": {f"rank{r}_arf{a}": v for (r, a), v in arf_stats.items()},
         "escapes_coset": len(escapes_coset),
         "escapes_agl": len(escapes_agl) if agl_computed else None,
         "indeterminados": indeterminados,
@@ -668,6 +671,7 @@ def audit(k, timeout=3600, max_solutions=1_000_000, verbose=True):
 # =====================================================================
 # 9. REFERÊNCIA GILLOT–LANGEVIN
 # =====================================================================
+
 
 def gillot_langevin_reference():
     print("\n  [Gillot–Langevin 2023]")
@@ -698,8 +702,7 @@ if __name__ == "__main__":
 
     all_results = []
     for k in args.k:
-        result = audit(k, timeout=args.timeout,
-                       max_solutions=args.max_solutions)
+        result = audit(k, timeout=args.timeout, max_solutions=args.max_solutions)
         if result:
             all_results.append(result)
 
@@ -713,12 +716,11 @@ if __name__ == "__main__":
     print("=" * 64)
     for r in all_results:
         print(f"k = {r['k']}")
-        print(f"  Total: {r['total']}"
-              + (" (TIMEOUT)" if r['timed_out'] else ""))
+        print(f"  Total: {r['total']}" + (" (TIMEOUT)" if r["timed_out"] else ""))
         print(f"  Afins: {r['affine']}, Grau 2: {r['degree2']}")
         print(f"  Escapes coset: {r['escapes_coset']}")
-        if r['agl_computed']:
+        if r["agl_computed"]:
             print(f"  Escapes AGL: {r['escapes_agl']}")
             print(f"  Indeterminados: {r['indeterminados']}")
         else:
-            print(f"  Escapes AGL: NÃO CALCULADO")
+            print("  Escapes AGL: NÃO CALCULADO")

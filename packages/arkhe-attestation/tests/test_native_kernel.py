@@ -1,11 +1,10 @@
 from dataclasses import replace
 
 import pytest
-
 from arkhe_attestation import (
-    Attestation,
     SIG_ALG_ED25519,
     SIG_ALG_MLDSA65,
+    Attestation,
     SignedAttestation,
     _native,
     evaluate,
@@ -152,11 +151,14 @@ def test_attestation_mldsa65_sign_verify_and_forgery_rejection():
     assert att.verify_mldsa65(pk, sig, trusted_keys=[pk]) is True
     ed_pk, ed_sk = generate_ed25519_keypair()
     hybrid_att = att.sign_hybrid(ed_sk, ed_pk, sk, pk)
-    assert evaluate(
-        hybrid_att,
-        trusted_ed25519_keys=[ed_pk],
-        trusted_mldsa65_keys=[pk],
-    ).allowed is True
+    assert (
+        evaluate(
+            hybrid_att,
+            trusted_ed25519_keys=[ed_pk],
+            trusted_mldsa65_keys=[pk],
+        ).allowed
+        is True
+    )
     assert evaluate(att).allowed is False
     signed_att = att.with_mldsa65_signature(pk, sk)
     assert evaluate(signed_att, trusted_keys=[pk]).allowed is True
@@ -212,11 +214,14 @@ def test_hybrid_cbor_and_dict_roundtrip_preserves_fields_and_digest():
     assert decoded_cbor.mldsa65_signature == hybrid.mldsa65_signature
     assert decoded_cbor.record_hash == base_digest
     assert decoded_cbor.compute_digest() == base_digest
-    assert evaluate(
-        decoded_cbor,
-        trusted_ed25519_keys=[ed_pk],
-        trusted_mldsa65_keys=[pq_pk],
-    ).allowed is True
+    assert (
+        evaluate(
+            decoded_cbor,
+            trusted_ed25519_keys=[ed_pk],
+            trusted_mldsa65_keys=[pq_pk],
+        ).allowed
+        is True
+    )
 
     # Attestation.to_dict() preserves all 4 hybrid fields as hex
     att_dict = hybrid.to_dict()
@@ -237,11 +242,14 @@ def test_hybrid_cbor_and_dict_roundtrip_preserves_fields_and_digest():
     assert restored_env == envelope
     assert restored_env.attestation.compute_digest() == base_digest
     assert evaluate_signed(restored_env, trusted_keys=[pq_pk]).allowed is True
-    assert evaluate(
-        restored_env.attestation,
-        trusted_ed25519_keys=[ed_pk],
-        trusted_mldsa65_keys=[pq_pk],
-    ).allowed is True
+    assert (
+        evaluate(
+            restored_env.attestation,
+            trusted_ed25519_keys=[ed_pk],
+            trusted_mldsa65_keys=[pq_pk],
+        ).allowed
+        is True
+    )
 
     # Non-hybrid SignedAttestation remains backwards-compatible (omits hybrid keys)
     plain_env = SignedAttestation.sign_ed25519(base, ed_sk, ed_pk)
@@ -254,4 +262,3 @@ def test_hybrid_cbor_and_dict_roundtrip_preserves_fields_and_digest():
     ):
         assert field_name not in plain_dict["attestation"]
     assert SignedAttestation.from_dict(plain_dict) == plain_env
-

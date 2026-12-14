@@ -1,5 +1,5 @@
-from dataclasses import FrozenInstanceError
 import json
+from dataclasses import FrozenInstanceError
 
 import pytest
 from arkhe_attestation import (
@@ -8,19 +8,27 @@ from arkhe_attestation import (
 )
 from q_agi.cli import (
     build_attestation_from_verification,
-    main as cli_main,
     serialize_attestation_bundle,
 )
-from q_agi.core.epistemic import Assumption, VerificationStatus
-from q_agi.core.quantum_threat import (
-    Assumption as QuantumAssumption,
-    ShorResourceModel,
-    VerificationStatus as QuantumVerificationStatus,
+from q_agi.cli import (
+    main as cli_main,
 )
+from q_agi.core.epistemic import Assumption, VerificationStatus
 from q_agi.core.exposure import ExposureModel
 from q_agi.core.mitigations import (
     Assumption as MitigationAssumption,
+)
+from q_agi.core.mitigations import (
     VerificationStatus as MitigationVerificationStatus,
+)
+from q_agi.core.quantum_threat import (
+    Assumption as QuantumAssumption,
+)
+from q_agi.core.quantum_threat import (
+    ShorResourceModel,
+)
+from q_agi.core.quantum_threat import (
+    VerificationStatus as QuantumVerificationStatus,
 )
 from q_agi.core.verifier import AssumptionVerifier, Falsifier
 from q_agi.train.attestation import AssumptionAttestation, evaluate_attestation
@@ -151,18 +159,26 @@ def test_verifier_status_conjecture():
 
 def test_verifier_status_verified():
     v = AssumptionVerifier()
-    v.register(Falsifier(
-        name="f1", assumption="a1", fn=lambda: True,
-    ))
+    v.register(
+        Falsifier(
+            name="f1",
+            assumption="a1",
+            fn=lambda: True,
+        )
+    )
     v.run("a1")
     assert v.status("a1") == "verified"
 
 
 def test_verifier_status_falsified():
     v = AssumptionVerifier()
-    v.register(Falsifier(
-        name="f1", assumption="a1", fn=lambda: False,
-    ))
+    v.register(
+        Falsifier(
+            name="f1",
+            assumption="a1",
+            fn=lambda: False,
+        )
+    )
     v.run("a1")
     assert v.status("a1") == "falsified"
 
@@ -204,8 +220,12 @@ def test_verifier_uses_latest_result_per_distinct_falsifier():
 
 def test_gate_blocks_missing_falsifiers():
     att = AssumptionAttestation.from_domain(
-        name="x", assumption_count=4, falsifier_count=2,
-        status="verified", model_hash="h", tree_commit="t",
+        name="x",
+        assumption_count=4,
+        falsifier_count=2,
+        status="verified",
+        model_hash="h",
+        tree_commit="t",
         counterexamples_executed=2,
     )
     d = evaluate_attestation(att)
@@ -215,8 +235,12 @@ def test_gate_blocks_missing_falsifiers():
 
 def test_gate_blocks_partial():
     att = AssumptionAttestation.from_domain(
-        name="x", assumption_count=4, falsifier_count=4,
-        status="partial", model_hash="h", tree_commit="t",
+        name="x",
+        assumption_count=4,
+        falsifier_count=4,
+        status="partial",
+        model_hash="h",
+        tree_commit="t",
         counterexamples_executed=4,
     )
     d = evaluate_attestation(att)
@@ -228,8 +252,12 @@ def test_gate_allows_verified_with_hybrid_signatures():
     pq_pk, pq_sk = generate_mldsa65_keypair()
 
     base = AssumptionAttestation.from_domain(
-        name="x", assumption_count=4, falsifier_count=4,
-        status="verified", model_hash="h", tree_commit="t",
+        name="x",
+        assumption_count=4,
+        falsifier_count=4,
+        status="verified",
+        model_hash="h",
+        tree_commit="t",
         counterexamples_executed=4,
     )
     att = base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
@@ -253,8 +281,12 @@ def test_gate_allows_verified_with_hybrid_signatures():
 
 def test_assumption_attestation_is_frozen():
     att = AssumptionAttestation.from_domain(
-        name="x", assumption_count=4, falsifier_count=4,
-        status="verified", model_hash="h", tree_commit="t",
+        name="x",
+        assumption_count=4,
+        falsifier_count=4,
+        status="verified",
+        model_hash="h",
+        tree_commit="t",
         counterexamples_executed=4,
     )
     with pytest.raises(FrozenInstanceError):
@@ -265,12 +297,17 @@ def test_cli_verify_honors_model_and_emits_hybrid_rfc0002_attestation(tmp_path, 
     (_, _, _, _), signing_file, trusted_file = _write_key_files(tmp_path)
     att_file = tmp_path / "attestation.json"
 
-    rc_verify = cli_main([
-        "verify",
-        "--model", "threat",
-        "--signing-keys-file", str(signing_file),
-        "--attestation-out", str(att_file),
-    ])
+    rc_verify = cli_main(
+        [
+            "verify",
+            "--model",
+            "threat",
+            "--signing-keys-file",
+            str(signing_file),
+            "--attestation-out",
+            str(att_file),
+        ]
+    )
     assert rc_verify == 0
     verify_out = json.loads(capsys.readouterr().out)
     assert verify_out["logical_qubits"]["status"] == "partial"
@@ -294,11 +331,15 @@ def test_cli_verify_honors_model_and_emits_hybrid_rfc0002_attestation(tmp_path, 
     assert payload["counterexamples_executed"] > 0
 
     # Gate fails closed on partial status emitted by real verification
-    rc_gate = cli_main([
-        "gate",
-        "--attestation-file", str(att_file),
-        "--trusted-keys-file", str(trusted_file),
-    ])
+    rc_gate = cli_main(
+        [
+            "gate",
+            "--attestation-file",
+            str(att_file),
+            "--trusted-keys-file",
+            str(trusted_file),
+        ]
+    )
     assert rc_gate == 1
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is False
@@ -338,11 +379,15 @@ def test_cli_gate_allows_signed_verified_attestation(tmp_path, capsys):
     keys_file = tmp_path / "keys.json"
     keys_file.write_text(json.dumps([pk.hex()]), encoding="utf-8")
 
-    rc_gate = cli_main([
-        "gate",
-        "--attestation-file", str(att_file),
-        "--trusted-keys", str(keys_file),
-    ])
+    rc_gate = cli_main(
+        [
+            "gate",
+            "--attestation-file",
+            str(att_file),
+            "--trusted-keys",
+            str(keys_file),
+        ]
+    )
     assert rc_gate == 0
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is True
@@ -375,11 +420,15 @@ def test_cli_gate_allows_verified_hybrid_attestation_and_rejects_forgery(tmp_pat
     att_file.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
 
     # Valid hybrid attestation passes gate
-    rc = cli_main([
-        "gate",
-        "--attestation-file", str(att_file),
-        "--trusted-keys-file", str(trusted_file),
-    ])
+    rc = cli_main(
+        [
+            "gate",
+            "--attestation-file",
+            str(att_file),
+            "--trusted-keys-file",
+            str(trusted_file),
+        ]
+    )
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is True
@@ -397,11 +446,15 @@ def test_cli_gate_allows_verified_hybrid_attestation_and_rejects_forgery(tmp_pat
     bad_pq["mldsa65_signature_hex"] = raw_pq.hex()
     bad_pq_file = tmp_path / "bad_pq.json"
     bad_pq_file.write_text(json.dumps(bad_pq), encoding="utf-8")
-    rc_bad_pq = cli_main([
-        "gate",
-        "--attestation-file", str(bad_pq_file),
-        "--trusted-keys-file", str(trusted_file),
-    ])
+    rc_bad_pq = cli_main(
+        [
+            "gate",
+            "--attestation-file",
+            str(bad_pq_file),
+            "--trusted-keys-file",
+            str(trusted_file),
+        ]
+    )
     assert rc_bad_pq == 1
     out_bad_pq = json.loads(capsys.readouterr().out)
     assert out_bad_pq["allowed"] is False
@@ -414,11 +467,15 @@ def test_cli_gate_allows_verified_hybrid_attestation_and_rejects_forgery(tmp_pat
     bad_ed["ed25519_signature_hex"] = raw_ed.hex()
     bad_ed_file = tmp_path / "bad_ed.json"
     bad_ed_file.write_text(json.dumps(bad_ed), encoding="utf-8")
-    rc_bad_ed = cli_main([
-        "gate",
-        "--attestation-file", str(bad_ed_file),
-        "--trusted-keys-file", str(trusted_file),
-    ])
+    rc_bad_ed = cli_main(
+        [
+            "gate",
+            "--attestation-file",
+            str(bad_ed_file),
+            "--trusted-keys-file",
+            str(trusted_file),
+        ]
+    )
     assert rc_bad_ed == 1
     out_bad_ed = json.loads(capsys.readouterr().out)
     assert out_bad_ed["allowed"] is False
@@ -442,11 +499,15 @@ def test_cli_gate_rejects_tampered_attestation(tmp_path, capsys):
     bundle["counterexamples_executed"] += 1
     att_file.write_text(json.dumps(bundle), encoding="utf-8")
 
-    rc = cli_main([
-        "gate",
-        "--attestation-file", str(att_file),
-        "--trusted-keys-file", str(trusted_file),
-    ])
+    rc = cli_main(
+        [
+            "gate",
+            "--attestation-file",
+            str(att_file),
+            "--trusted-keys-file",
+            str(trusted_file),
+        ]
+    )
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["allowed"] is False

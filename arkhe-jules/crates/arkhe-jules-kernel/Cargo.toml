@@ -3,6 +3,10 @@ name = "arkhe-jules-kernel"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+test-utils = ["arkhe-jules-journal/test-utils"]
+
 [dependencies]
 arkhe-jules-core = { workspace = true }
 arkhe-jules-journal = { workspace = true }
@@ -12,3 +16,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+arkhe-jules-journal = { workspace = true, features = ["test-utils"] }
+arkhe-jules-kernel = { path = ".", features = ["test-utils"] }
