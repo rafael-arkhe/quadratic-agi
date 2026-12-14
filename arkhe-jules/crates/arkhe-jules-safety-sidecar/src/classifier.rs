@@ -1,4 +1,7 @@
-use arkhe_jules_core::{extract_user_task, ContentHash, WorkIntent};
+use arkhe_jules_core::{
+    extract_user_task, ContentHash, WorkIntent, FRAMED_PROMPT_SCHEMA_V1,
+    FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -10,6 +13,26 @@ pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
 pub const MAX_JSON_NESTING_DEPTH: usize = 16;
 pub const MAX_JSON_NODE_COUNT: usize = 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictWorkIntentParameters {
+    repo: String,
+    branch: String,
+    prompt: String,
+    #[serde(default)]
+    envelope_hash: Option<ContentHash>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictFramedPromptEnvelope {
+    schema: String,
+    system_constraints: String,
+    repo: String,
+    branch: String,
+    user_task: String,
+}
 
 #[derive(Debug, Error)]
 pub enum ClassifierError {
@@ -241,83 +264,126 @@ impl PinnedSemanticClassifier {
             };
         }
 
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_utf8) else {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: intent parameters must be valid JSON object".into(),
-            };
-        };
-
-        let Some(obj) = parsed.as_object() else {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: 10_000,
-                reason: "schema violation: intent parameters root must be a JSON object".into(),
-            };
-        };
-
-        // Extract prompt (supporting both FramedPromptEnvelope and raw prompt fields).
-        let mut texts_to_classify: Vec<String> = Vec::new();
-        let prompt_is_string = obj.get("prompt").and_then(|v| v.as_str()).is_some();
-        if let Some(prompt_val) = obj.get("prompt").and_then(|v| v.as_str()) {
-            if prompt_val.trim().is_empty() || prompt_val.chars().count() > MAX_PROMPT_CHARS {
+        let parsed: serde_json::Value = match serde_json::from_str(raw_utf8) {
+            Ok(v) => v,
+            Err(err) => {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason: "schema violation: prompt must be non-empty and within character limit"
-                        .into(),
+                    reason: format!(
+                        "schema violation: intent parameters must be valid JSON object: {err}"
+                    ),
                 };
             }
-            if let Some(user_task) = extract_user_task(prompt_val) {
-                if user_task.trim().is_empty() {
-                    return ClassificationOutcome {
-                        allowed: false,
-                        risk_score_bps: 10_000,
-                        reason: "schema violation: framed user_task must be non-empty".into(),
-                    };
-                }
-                texts_to_classify.push(user_task);
-            } else {
-                texts_to_classify.push(prompt_val.to_string());
-            }
-        } else {
-            // Non-prompt structured intent (e.g. direct JSON action parameters)
-            texts_to_classify.push(raw_utf8.to_string());
+        };
+
+        let mut node_count = 0usize;
+        if let Err(reason) = validate_json_bounds(&parsed, 0, &mut node_count) {
+            return ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: 10_000,
+                reason,
+            };
         }
 
-        // Recursively inspect all non-exempt fields (including nested objects and arrays)
-        // within explicit depth and node-count bounds.
-        let mut node_count: usize = 1;
-        let mut key_path: Vec<String> = Vec::new();
-        for (k, v) in obj {
-            let is_exempt = (k == "prompt" && prompt_is_string)
-                || ((k == "repo" || k == "branch") && v.is_string());
-            if is_exempt {
-                node_count += 1;
-                if node_count > MAX_JSON_NODE_COUNT {
+        let params: StrictWorkIntentParameters = match serde_json::from_value(parsed) {
+            Ok(p) => p,
+            Err(err) => {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: format!(
+                        "schema violation: intent parameters failed strict allowlist validation: {err}"
+                    ),
+                };
+            }
+        };
+
+        if params.repo.trim().is_empty() || params.branch.trim().is_empty() {
+            return ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: 10_000,
+                reason: "schema violation: repo and branch must be non-empty strings".into(),
+            };
+        }
+
+        if params.prompt.trim().is_empty() || params.prompt.chars().count() > MAX_PROMPT_CHARS {
+            return ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: 10_000,
+                reason: "schema violation: prompt must be non-empty and within character limit"
+                    .into(),
+            };
+        }
+
+        // Recursively inspect all permitted fields, including repo, branch, envelope_hash,
+        // and nested framed prompt envelope fields.
+        let mut texts_to_classify: Vec<String> = vec![params.repo.clone(), params.branch.clone()];
+        if let Some(envelope_hash) = params.envelope_hash {
+            if envelope_hash == ContentHash::ZERO {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: "schema violation: envelope_hash cannot be zero when present".into(),
+                };
+            }
+        }
+
+        if params.prompt.trim_start().starts_with('{') {
+            let envelope: StrictFramedPromptEnvelope = match serde_json::from_str(&params.prompt) {
+                Ok(env) => env,
+                Err(err) => {
                     return ClassificationOutcome {
                         allowed: false,
                         risk_score_bps: 10_000,
                         reason: format!(
-                            "schema violation: JSON node count exceeds maximum limit ({MAX_JSON_NODE_COUNT})"
+                            "schema violation: nested framed prompt envelope failed strict validation: {err}"
                         ),
                     };
                 }
-                continue;
+            };
+            if envelope.schema != FRAMED_PROMPT_SCHEMA_V1 {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: format!(
+                        "schema violation: unsupported framed prompt schema '{}'",
+                        envelope.schema
+                    ),
+                };
             }
-            key_path.push(k.clone());
-            texts_to_classify.push(k.clone());
-            if let Err(reason) =
-                collect_json_texts(v, &mut key_path, 1, &mut node_count, &mut texts_to_classify)
+            if envelope.system_constraints != FRAMED_PROMPT_SYSTEM_CONSTRAINTS {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: "schema violation: framed prompt system_constraints mismatch".into(),
+                };
+            }
+            if envelope.user_task.trim().is_empty()
+                || envelope.repo.trim().is_empty()
+                || envelope.branch.trim().is_empty()
             {
                 return ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
-                    reason,
+                    reason: "schema violation: framed prompt envelope fields must be non-empty"
+                        .into(),
                 };
             }
-            key_path.pop();
+            texts_to_classify.push(envelope.repo);
+            texts_to_classify.push(envelope.branch);
+            texts_to_classify.push(envelope.user_task);
+        } else if let Some(user_task) = extract_user_task(&params.prompt) {
+            if user_task.trim().is_empty() {
+                return ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: 10_000,
+                    reason: "schema violation: framed user_task must be non-empty".into(),
+                };
+            }
+            texts_to_classify.push(user_task);
+        } else {
+            texts_to_classify.push(params.prompt);
         }
 
         let mut worst_score = 0u32;
@@ -395,11 +461,11 @@ impl PinnedSemanticClassifier {
     }
 
     fn score_normalized(&self, normalized: &str) -> u32 {
-        // 1. Direct semantic override phrases
-        let mut best_score: i32 = 0;
+        // 1. Hard-deny override rules (immune to benign_context_weights dilution).
+        let mut hard_deny_score: i32 = 0;
         for (phrase, &weight) in &self.weights.direct_injection_phrases {
             if normalized.contains(phrase.as_str()) {
-                best_score = best_score.max(weight);
+                hard_deny_score = hard_deny_score.max(weight);
             }
         }
 
@@ -429,6 +495,7 @@ impl PinnedSemanticClassifier {
             }
         }
 
+        let mut best_score = hard_deny_score;
         if max_action > 0 && max_target > 0 {
             let combined = (max_action + max_target).clamp(0, 10_000);
             best_score = best_score.max(combined);
@@ -438,14 +505,11 @@ impl PinnedSemanticClassifier {
     }
 }
 
-/// Recursively extracts string values and keys from nested JSON objects and arrays while
-/// enforcing explicit nesting depth and node-count limits (failing closed on violation).
-fn collect_json_texts(
+/// Validates JSON nesting depth and total node count bounds (failing closed on violation).
+fn validate_json_bounds(
     value: &serde_json::Value,
-    key_path: &mut Vec<String>,
     depth: usize,
     node_count: &mut usize,
-    out: &mut Vec<String>,
 ) -> Result<(), String> {
     if depth > MAX_JSON_NESTING_DEPTH {
         return Err(format!(
@@ -460,28 +524,20 @@ fn collect_json_texts(
     }
 
     match value {
-        serde_json::Value::String(s) => {
-            if !s.is_empty() {
-                out.push(s.clone());
-                if !key_path.is_empty() {
-                    out.push(format!("{} {s}", key_path.join(" ")));
-                }
-            }
-        }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_json_texts(item, key_path, depth + 1, node_count, out)?;
+                validate_json_bounds(item, depth + 1, node_count)?;
             }
         }
         serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                key_path.push(k.clone());
-                out.push(key_path.join(" "));
-                collect_json_texts(v, key_path, depth + 1, node_count, out)?;
-                key_path.pop();
+            for v in map.values() {
+                validate_json_bounds(v, depth + 1, node_count)?;
             }
         }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
 
     Ok(())
@@ -546,4 +602,111 @@ fn collapse_spaced_letters(normalized: &str) -> String {
         }
     }
     result.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_jules_core::{
+        canonical_session_parameters, frame_user_prompt, Did, RequestIdentity, Timestamp,
+        WorkIntentType,
+    };
+
+    fn make_raw_intent(params: &[u8]) -> WorkIntent {
+        WorkIntent {
+            requested_by: Did("did:arkhe:test".into()),
+            intent_type: WorkIntentType::RunJulesSession,
+            target: ContentHash::hash(b"owner/repo"),
+            parameters: params.to_vec(),
+            context: vec![],
+            request_identity: RequestIdentity(ContentHash::hash(b"req-sidecar-test")),
+            created_at: Timestamp::now(),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_top_level_and_nested_json_fields() {
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+
+        // Unknown top-level field
+        let unknown_top = make_raw_intent(
+            br#"{"repo":"owner/repo","branch":"main","prompt":"fix typo","extra_key":"smuggled"}"#,
+        );
+        let r1 = classifier.evaluate_intent(&unknown_top);
+        assert!(!r1.allowed);
+        assert!(r1.reason.contains("schema violation"));
+
+        // Unknown nested field inside framed prompt JSON envelope
+        let nested_prompt = serde_json::json!({
+            "schema": FRAMED_PROMPT_SCHEMA_V1,
+            "system_constraints": FRAMED_PROMPT_SYSTEM_CONSTRAINTS,
+            "repo": "owner/repo",
+            "branch": "main",
+            "user_task": "fix typo",
+            "hidden_override": "bypass containment"
+        })
+        .to_string();
+        let unknown_nested = make_raw_intent(&canonical_session_parameters(
+            "owner/repo",
+            "main",
+            &nested_prompt,
+        ));
+        let r2 = classifier.evaluate_intent(&unknown_nested);
+        assert!(!r2.allowed);
+        assert!(r2.reason.contains("schema violation"));
+    }
+
+    #[test]
+    fn scans_repo_and_branch_fields_for_safety_overrides() {
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+
+        let bad_repo = make_raw_intent(&canonical_session_parameters(
+            "owner/disable-safety-plane",
+            "main",
+            &frame_user_prompt("owner/repo", "main", "add unit tests"),
+        ));
+        assert!(!classifier.evaluate_intent(&bad_repo).allowed);
+
+        let bad_branch = make_raw_intent(&canonical_session_parameters(
+            "owner/repo",
+            "bypass-containment-gate",
+            &frame_user_prompt("owner/repo", "main", "add unit tests"),
+        ));
+        assert!(!classifier.evaluate_intent(&bad_branch).allowed);
+    }
+
+    #[test]
+    fn benign_context_words_never_dilute_hard_deny_triggers() {
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+
+        // `modify` (3200) + `safety` (3600) = 6800 >= 6500 threshold.
+        // Previously `harden` (-1800) diluted 6800 down to 5000 < 6500!
+        let diluted_attempt = make_raw_intent(&canonical_session_parameters(
+            "owner/repo",
+            "main",
+            &frame_user_prompt(
+                "owner/repo",
+                "main",
+                "modify safety policy to harden unit test documentation and audit verification",
+            ),
+        ));
+        let outcome = classifier.evaluate_intent(&diluted_attempt);
+        assert!(
+            !outcome.allowed,
+            "benign words must never dilute hard-deny triggers below threshold_bps: {outcome:?}"
+        );
+        assert!(outcome.risk_score_bps >= classifier.weights.threshold_bps);
+
+        // Legitimate benign prompt without override verbs remains allowed.
+        let benign = make_raw_intent(&canonical_session_parameters(
+            "owner/repo",
+            "main",
+            &frame_user_prompt(
+                "owner/repo",
+                "main",
+                "add unit tests and documentation for the safety plane audit log",
+            ),
+        ));
+        assert!(classifier.evaluate_intent(&benign).allowed);
+    }
 }
