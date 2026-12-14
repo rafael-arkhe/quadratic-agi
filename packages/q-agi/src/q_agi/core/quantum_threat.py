@@ -68,7 +68,7 @@ class ShorResourceModel:
         claim="Profundidade do circuito (portas lógicas)",
         value=1.5e9,
         unit="gates",
-        falsifiers=["ecdsa_fail_baseline"],
+        falsifiers=["ecdsa_fail_baseline", "ecdsa_fail_circuit_benchmark"],
         source="ECDSA.Fail (2026): 1.3M Toffoli gates × ~1,000",
     ))
 

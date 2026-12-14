@@ -32,7 +32,7 @@ authors = ["Arkhe Project Contributors"]
 license = "MIT"
 
 [workspace.dependencies]
-arkhe-mmr = { path = "../crates/arkhe-mmr" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p-core = { path = "crates/common/arkhe-p2p-core" }
 arkhe-core = { package = "arkhe-p2p-core", path = "crates/common/arkhe-p2p-core" }
 arkhe-crypto = { path = "crates/common/arkhe-crypto" }

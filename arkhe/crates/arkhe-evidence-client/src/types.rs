@@ -7,9 +7,11 @@ use ed25519_dalek::{Signature as Ed25519Signature, Verifier as Ed25519Verifier, 
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier as MlDsaVerifier};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 use crate::mmr::{
-    verify_mmr_consistency, Blake3Mmr, MmrConsistencyProof, MmrInclusionProof, BLAKE3_LEN,
+    record_leaf_digest, verify_inclusion_proof_checked, verify_mmr_consistency, Blake3Mmr,
+    MmrConsistencyProof, MmrInclusionProof, BLAKE3_LEN,
 };
 
 pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
@@ -455,6 +457,125 @@ pub struct EvidentialReceipt {
     pub mmr_root_hex: String,
     pub inclusion_proof: MmrInclusionProof,
     pub checkpoint: SignedCheckpoint,
+}
+
+impl EvidentialReceipt {
+    /// Verifies record integrity, receipt-to-checkpoint consistency, and the
+    /// `AKG-MMR-v2` inclusion proof against the embedded checkpoint.
+    ///
+    /// Supports both single-record commits (`index + 1 == tree_size`, checking
+    /// `checkpoint.latest_record_hash_hex`) and group-commit batches
+    /// (`index + 1 < tree_size`).
+    pub fn verify_inclusion(&self) -> Result<(), EvidentialError> {
+        if self.record.timestamp == 0 {
+            return Err(EvidentialError::ChainIntegrity(
+                "enclave returned zero timestamp".to_string(),
+            ));
+        }
+
+        let expected_hash =
+            EvidentialRecord::compute_hash(&self.record.prev_hash, &self.record.payload);
+        if !bool::from(expected_hash.ct_eq(&self.record.hash)) {
+            return Err(EvidentialError::ChainIntegrity(
+                "receipt record hash does not match recomputed payload hash".to_string(),
+            ));
+        }
+
+        let expected_record_hash = EvidentialRecord::compute_record_hash(
+            self.record.index,
+            self.record.timestamp,
+            &self.record.prev_hash,
+            &self.record.payload,
+        );
+        if !bool::from(expected_record_hash.ct_eq(&self.record.record_hash)) {
+            return Err(EvidentialError::ChainIntegrity(
+                "receipt record_hash does not match recomputed domain-separated hash".to_string(),
+            ));
+        }
+
+        if self.tree_size != self.checkpoint.tree_size {
+            return Err(EvidentialError::ChainIntegrity(format!(
+                "receipt tree_size ({}) disagrees with checkpoint tree_size ({})",
+                self.tree_size, self.checkpoint.tree_size
+            )));
+        }
+
+        if self.mmr_root_hex != self.checkpoint.mmr_root_hex {
+            return Err(EvidentialError::ChainIntegrity(
+                "receipt mmr_root_hex disagrees with checkpoint mmr_root_hex".to_string(),
+            ));
+        }
+
+        if self.record.index >= self.checkpoint.tree_size {
+            return Err(EvidentialError::ChainIntegrity(format!(
+                "record index ({}) is out of bounds for checkpoint tree_size ({})",
+                self.record.index, self.checkpoint.tree_size
+            )));
+        }
+
+        if self.inclusion_proof.leaf_index != self.record.index {
+            return Err(EvidentialError::ChainIntegrity(format!(
+                "inclusion proof leaf_index ({}) disagrees with record index ({})",
+                self.inclusion_proof.leaf_index, self.record.index
+            )));
+        }
+
+        if self.inclusion_proof.total_leaves != self.checkpoint.tree_size {
+            return Err(EvidentialError::ChainIntegrity(format!(
+                "inclusion proof total_leaves ({}) disagrees with checkpoint tree_size ({})",
+                self.inclusion_proof.total_leaves, self.checkpoint.tree_size
+            )));
+        }
+
+        if self.record.index.checked_add(1) == Some(self.checkpoint.tree_size) {
+            let expected_latest_hex = hex::encode(self.record.hash);
+            if !bool::from(
+                expected_latest_hex
+                    .as_bytes()
+                    .ct_eq(self.checkpoint.latest_record_hash_hex.as_bytes()),
+            ) {
+                return Err(EvidentialError::ChainIntegrity(
+                    "latest record hash disagrees with checkpoint.latest_record_hash_hex"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let leaf_digest = record_leaf_digest(&self.record.mmr_leaf_bytes());
+        let expected_root = decode_32(&self.checkpoint.mmr_root_hex)?;
+        verify_inclusion_proof_checked(&leaf_digest, &self.inclusion_proof, &expected_root)
+            .map_err(|e| {
+                EvidentialError::ChainIntegrity(format!(
+                    "MMR inclusion proof verification failed: {e}"
+                ))
+            })?;
+
+        Ok(())
+    }
+
+    /// Full receipt verification against the submitted `expected_payload` and
+    /// pinned enclave trust policy [`PinnedEnclaveTrust`].
+    pub fn verify(
+        &self,
+        expected_payload: &[u8],
+        trust: &PinnedEnclaveTrust,
+    ) -> Result<(), EvidentialError> {
+        self.checkpoint.verify_pinned(trust)?;
+
+        if self.record.timestamp == 0 {
+            return Err(EvidentialError::ChainIntegrity(
+                "enclave returned zero timestamp".to_string(),
+            ));
+        }
+
+        if !bool::from(self.record.payload.as_slice().ct_eq(expected_payload)) {
+            return Err(EvidentialError::ChainIntegrity(
+                "receipt record payload does not match submitted payload".to_string(),
+            ));
+        }
+
+        self.verify_inclusion()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

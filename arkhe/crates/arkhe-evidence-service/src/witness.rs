@@ -53,6 +53,11 @@ impl InMemoryWitness {
     pub fn set_online(&self, online: bool) {
         self.online.store(online, Ordering::SeqCst);
     }
+
+    /// Retorna o último par `(tree_size, mmr_root_hex)` observado por esta testemunha.
+    pub fn last_seen(&self) -> Option<(u64, String)> {
+        self.last_seen.lock().unwrap().clone()
+    }
 }
 
 impl RemoteWitness for InMemoryWitness {

@@ -4,13 +4,11 @@ on:
   push:
     paths:
       - "arkhe-agi-p2p/**"
-      - "crates/arkhe-mmr/**"
       - "tests/golden_vectors.json"
       - ".github/workflows/p2p-ci.yml"
   pull_request:
     paths:
       - "arkhe-agi-p2p/**"
-      - "crates/arkhe-mmr/**"
       - "tests/golden_vectors.json"
       - ".github/workflows/p2p-ci.yml"
 
