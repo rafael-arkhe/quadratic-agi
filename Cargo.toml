@@ -53,13 +53,14 @@ arkhe-jules-safety-sidecar = { path = "arkhe-jules/crates/arkhe-jules-safety-sid
 arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
 
 # Dependências git canônicas fixadas
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "e3d39e2b85789d3a90e8b9cc1caf82db3882e392" }
-arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "e3d39e2b85789d3a90e8b9cc1caf82db3882e392" }
-arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "e3d39e2b85789d3a90e8b9cc1caf82db3882e392" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "e3d39e2b85789d3a90e8b9cc1caf82db3882e392" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 
 # Dependências externas unificadas
 anyhow = "1"
@@ -83,4 +84,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -30,7 +31,7 @@ def _sample_base_attestation() -> Attestation:
     return replace(base, record_hash=base.compute_digest())
 
 
-def test_native_exports_exact_13_functions():
+def test_native_exports_exact_functions():
     expected = {
         "encode_attestation_cbor",
         "decode_attestation_cbor",
@@ -45,6 +46,23 @@ def test_native_exports_exact_13_functions():
         "verify_mldsa65",
         "canonicalize_rfc0002_object",
         "evaluate_rfc0002_conformance",
+        "blake3_digest",
+        "blake3_hex",
+        "mmr_v2_empty_root",
+        "mmr_v2_leaf_hash",
+        "mmr_v2_node_hash",
+        "mmr_v2_bag_hash",
+        "mmr_v2_bag_peaks",
+        "mmr_v2_peaks",
+        "mmr_v2_root",
+        "mmr_v2_inclusion_proof",
+        "mmr_v2_verify_inclusion_proof",
+        "mmr_v2_consistency_proof",
+        "mmr_v2_verify_consistency_proof",
+        "mmr_v1_size",
+        "mmr_v1_build_root_and_proof",
+        "mmr_v1_verify_proof",
+        "mmr_v1_verify_proof_at",
     }
     exported = {
         name
@@ -259,3 +277,28 @@ def test_signed_attestation_sign_populates_missing_record_hash(initial_record_ha
     assert env.digest == expected_digest
     assert evaluate_signed(env, trusted_keys=[pk]) == GateDecision(allowed=True, reason="ok")
     assert evaluate(env, trusted_keys=[pk]) == GateDecision(allowed=True, reason="ok")
+
+
+def test_decode_attestation_cbor_no_duplicate_hybrid_json_keys():
+    base = _sample_base_attestation()
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    hybrid = base.sign_hybrid(ed_sk, ed_pk, pq_sk, pq_pk)
+
+    raw_json = _native.decode_attestation_cbor(hybrid.to_canonical_cbor())
+    seen_keys: list[str] = []
+
+    def _collect_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        seen_keys.extend(k for k, _ in pairs)
+        return dict(pairs)
+
+    parsed = json.loads(raw_json, object_pairs_hook=_collect_keys)
+    assert len(seen_keys) == len(set(seen_keys))
+    for field in (
+        "ed25519_public_key",
+        "ed25519_signature",
+        "mldsa65_public_key",
+        "mldsa65_signature",
+    ):
+        assert seen_keys.count(field) == 1
+        assert field in parsed

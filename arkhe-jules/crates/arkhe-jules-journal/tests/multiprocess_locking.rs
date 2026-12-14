@@ -34,6 +34,7 @@ fn multiprocess_worker_entry() {
     let extra_op = ContentHash::hash(extra_label.as_bytes());
     let policy = ContentHash::hash(b"mp-policy");
     let clearance = ContentHash::hash(b"mp-clearance");
+    let evidence = ContentHash::hash(b"mp-evidence");
     let expiry = i64::MAX / 2;
 
     let journal = FileJournal::open(&journal_path).expect("open file journal in worker");
@@ -44,7 +45,15 @@ fn multiprocess_worker_entry() {
         AdmissionResult::New => {
             let shared_lease = LeaseToken::generate();
             journal
-                .acquire_lease(op_id, params, &shared_lease, policy, clearance, expiry)
+                .acquire_lease(
+                    op_id,
+                    params,
+                    &shared_lease,
+                    policy,
+                    clearance,
+                    evidence,
+                    expiry,
+                )
                 .expect("acquire lease for shared op");
             journal
                 .record_session(op_id, &shared_lease, "sessions/shared", None)
@@ -64,7 +73,15 @@ fn multiprocess_worker_entry() {
     assert_eq!(extra_res, AdmissionResult::New);
     let extra_lease = LeaseToken::generate();
     journal
-        .acquire_lease(extra_op, params, &extra_lease, policy, clearance, expiry)
+        .acquire_lease(
+            extra_op,
+            params,
+            &extra_lease,
+            policy,
+            clearance,
+            evidence,
+            expiry,
+        )
         .expect("acquire lease for extra op");
     journal
         .record_session(

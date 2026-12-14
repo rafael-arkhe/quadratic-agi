@@ -199,14 +199,9 @@ impl TrustRootManifest {
             .verify_strict(digest.as_bytes(), &signature)
             .map_err(|_| TrustRootError::InvalidManifestSignature)?;
 
-        let pinned_weights = match self.pinned_model_weights_hash {
-            Some(hash) if hash != ContentHash::ZERO => hash,
-            _ => return Err(TrustRootError::MissingPinnedModelWeightsHash),
-        };
-
         let mut seen = HashSet::with_capacity(self.keys.len());
-        let mut registry = TrustedKeyRegistry::new();
-        registry.set_pinned_model_weights_hash(Some(pinned_weights));
+        let mut registry = TrustedKeyRegistry::try_new(self.pinned_model_weights_hash)
+            .map_err(|_| TrustRootError::ZeroPinnedModelWeightsHash)?;
         for entry in &self.keys {
             if !seen.insert(entry.key_id.as_str()) {
                 return Err(TrustRootError::DuplicateKeyId {

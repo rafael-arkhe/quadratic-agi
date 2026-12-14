@@ -5,6 +5,7 @@
 //! conformidade RFC-0002) reside em `arkhe-chain/kernel/arkhe-core/src/rfc0002.rs`.
 
 pub use arkhe_core::canonical::{decode_canonical, Cbor, DecodeError};
+pub use arkhe_core::rfc0002 as evidence;
 pub use arkhe_core::rfc0002::*;
 pub use arkhe_core::Digest32;
 
