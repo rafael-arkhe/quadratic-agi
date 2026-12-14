@@ -38,10 +38,12 @@ Sempre que `DEBIAN_SNAPSHOT` (em `Containerfile`) ou `BOOTC_VERSION` (em `Contai
    - `Containerfile`
    - `Containerfile.ci-toolchain`
    - `.github/workflows/arkheos-ci.yml`
-   - `.github/workflows/arkheos-ci-toolchain.yml`
+   - `.github/workflows/arkheos-ci-toolchain.yml` (publicação via push/dispatch)
+   - `.github/workflows/arkheos-ci-toolchain-pr.yml` (validação somente leitura em pull requests)
 2. **Atualizar `bootc` (se aplicável)**: ajuste `BOOTC_VERSION`, `BOOTC_SRC_SHA256` e `BOOTC_VENDOR_SHA256` em `Containerfile.ci-toolchain` com os hashes SHA-256 oficiais do release.
 3. **Construir e publicar no GHCR**:
-   - Acione o workflow `.github/workflows/arkheos-ci-toolchain.yml` (via push no branch padrão ou `workflow_dispatch`), ou construa e publique localmente com `podman build --timestamp ... --file Containerfile.ci-toolchain` seguido de `podman push --digestfile /tmp/toolchain.digest`.
+   - Pull requests que alteram `Containerfile.ci-toolchain` são validados automaticamente em modo somente leitura (`contents: read`) por `.github/workflows/arkheos-ci-toolchain-pr.yml`.
+   - Após o merge, acione o workflow de publicação `.github/workflows/arkheos-ci-toolchain.yml` (via push no branch padrão ou `workflow_dispatch`), ou construa e publique localmente com `podman build --timestamp ... --file Containerfile.ci-toolchain` seguido de `podman push --digestfile /tmp/toolchain.digest`.
 4. **Atualizar o digest imutável**: copie a referência `ghcr.io/arkhe-os/arkhe-ci-toolchain@sha256:<novo-digest>` emitida no resumo do workflow e atualize `TOOLCHAIN_IMAGE` em `.github/workflows/arkheos-ci.yml`.
 5. **Validar contratos localmente**:
 

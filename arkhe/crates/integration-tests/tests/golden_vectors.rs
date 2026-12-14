@@ -16,6 +16,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use arkhe_core::canonical::{decode_canonical, encode_value};
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
@@ -24,9 +25,18 @@ use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
 };
+use arkhe_rfc0002_attestation::evidence::{
+    canonicalize_rfc0002_object, evaluate_rfc0002_conformance, sign_ed25519,
+};
+use arkhe_tee::{
+    select_collateral_with_policy, CachedCollateral, CollateralPolicy, CollateralSource,
+    CollateralValidity, QuoteCollateralV3, TeeError,
+};
+use arkhe_verify::Fips204Context;
 use arkhe_wormgraph::WormGraph;
+use ed25519_dalek::SigningKey;
 use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier as PqcVerifier};
+use fips204::traits::{KeyGen, SerDes, Signer as PqcSigner, Verifier as PqcVerifier};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,6 +106,9 @@ fn verify_ml_dsa_65_hex(payload_hex: &str, sig_hex: &str, pk_hex: &str, ctx_hex:
     let Ok(ctx) = hex::decode(ctx_hex) else {
         return false;
     };
+    if ctx.len() > 255 || !Fips204Context::is_registered(&ctx) {
+        return false;
+    }
     let Ok(pk_vec) = hex::decode(pk_hex) else {
         return false;
     };
@@ -436,36 +449,50 @@ fn json_str_array(val: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// Evaluates the TEE collateral decision policy per invariant TEE-03 and
-/// fail-closed `StaleCache` defaults.
-fn evaluate_tee_collateral_decision(
-    pccs_available: bool,
-    cache_present: bool,
-    cache_age_secs: Option<u64>,
-    ttl_secs: u64,
-    policy: &str,
-) -> (
-    bool,
-    Option<&'static str>,
-    Option<bool>,
-    Option<&'static str>,
-) {
-    if pccs_available {
-        return (true, Some("Fresh"), Some(false), None);
+fn dummy_tee_collateral() -> QuoteCollateralV3 {
+    QuoteCollateralV3 {
+        pck_crl_issuer_chain: "issuer".into(),
+        root_ca_crl: vec![1],
+        pck_crl: vec![2],
+        tcb_info_issuer_chain: "tcb-issuer".into(),
+        tcb_info: "{}".into(),
+        tcb_info_signature: vec![3],
+        qe_identity_issuer_chain: "qe-issuer".into(),
+        qe_identity: "{}".into(),
+        qe_identity_signature: vec![4],
+        pck_certificate_chain: None,
     }
-    if !cache_present {
-        return (false, None, None, Some("NoCollateralAvailable"));
-    }
-    let age = cache_age_secs.expect("cache_present implies cache_age_secs");
-    if age <= ttl_secs {
-        // TEE-03: local cache is never Fresh and is always degraded.
-        return (true, Some("LocalCache"), Some(true), None);
-    }
-    match policy {
-        "FailClosedOnStale" => (false, None, None, Some("StaleCollateralRejected")),
-        "AllowStaleDegraded" => (true, Some("StaleCache"), Some(true), None),
-        other => panic!("unknown TEE policy: {other}"),
-    }
+}
+
+fn pccs_entry(fetched_at: u64) -> CachedCollateral {
+    CachedCollateral::new(
+        dummy_tee_collateral(),
+        fetched_at,
+        CollateralSource::Pccs {
+            url: "https://pccs.example".into(),
+        },
+    )
+}
+
+fn cache_entry(fetched_at: u64) -> CachedCollateral {
+    CachedCollateral::new(
+        dummy_tee_collateral(),
+        fetched_at,
+        CollateralSource::LocalCache {
+            path: PathBuf::from("/tmp/arkhe-tee-golden-v2.json"),
+        },
+    )
+}
+
+fn sign_rfc0002_verification_record(record: &mut serde_json::Value, seed: [u8; 32]) -> Vec<u8> {
+    let sk = SigningKey::from_bytes(&seed);
+    let pk = sk.verifying_key().to_bytes();
+    let (_, _, sig_msg) =
+        canonicalize_rfc0002_object("VerificationRecord", record).expect("valid RFC-0002 record");
+    let sig = sign_ed25519(&seed, &sig_msg).expect("Ed25519 signing must succeed");
+    record["verifier_pubkey_hex"] = serde_json::json!(hex::encode(pk));
+    record["signature_hex"] = serde_json::json!(hex::encode(sig));
+    pk.to_vec()
 }
 
 #[test]
@@ -481,6 +508,10 @@ fn run_all_39_golden_vectors() {
         39,
         "golden_vectors.json must contain all 39 normative v2 vectors"
     );
+
+    let native = NativeVerifier::new();
+    let wasm = WasmVerifier::new();
+    let verifiers: [(&str, &dyn ArkheVerifier); 2] = [("Native", &native), ("WASM", &wasm)];
 
     let mut blake3_checked = 0usize;
     let mut gguf_checked = 0usize;
@@ -737,7 +768,7 @@ fn run_all_39_golden_vectors() {
                     recomputed.extend_from_slice(&encode_value(receipt));
                     assert_eq!(hex::encode(&recomputed), payload_hex, "{} payload", v.id);
                     assert_eq!(
-                        blake3_hex(&recomputed),
+                        native.blake3_hash(&recomputed),
                         v.input["payload_blake3_hex"].as_str().unwrap(),
                         "{} payload_blake3_hex",
                         v.id
@@ -753,38 +784,80 @@ fn run_all_39_golden_vectors() {
                 afir_checked += 1;
             }
             "TEE Collateral Decision" => {
-                let pccs = v.input["pccs_available"].as_bool().unwrap();
+                let pccs_ok = v.input["pccs_available"].as_bool().unwrap();
                 let cache_present = v.input["cache_present"].as_bool().unwrap();
                 let cache_age = v.input["cache_age_secs"].as_u64();
-                let ttl_secs = v.input["ttl_secs"].as_u64().unwrap();
-                let policy = v.input["policy"].as_str().unwrap();
+                let ttl = Duration::from_secs(v.input["ttl_secs"].as_u64().unwrap());
+                let policy = match v.input["policy"].as_str().unwrap() {
+                    "FailClosedOnStale" => CollateralPolicy::FailClosedOnStale,
+                    "AllowStaleDegraded" => CollateralPolicy::AllowStaleDegraded,
+                    other => panic!("unknown TEE policy: {other}"),
+                };
 
-                let (accepted, validity, degraded, error) = evaluate_tee_collateral_decision(
-                    pccs,
-                    cache_present,
-                    cache_age,
-                    ttl_secs,
-                    policy,
-                );
-                assert_eq!(
-                    accepted,
-                    v.expected_output["accepted"].as_bool().unwrap(),
-                    "{} accepted",
-                    v.id
-                );
-                assert_eq!(
-                    validity,
-                    v.expected_output["validity"].as_str(),
-                    "{} validity",
-                    v.id
-                );
-                assert_eq!(
-                    degraded,
-                    v.expected_output["degraded"].as_bool(),
-                    "{} degraded",
-                    v.id
-                );
-                assert_eq!(error, v.expected_output["error"].as_str(), "{} error", v.id);
+                let now = 20_000_000_000u64;
+                let net = if pccs_ok {
+                    Ok(pccs_entry(now))
+                } else {
+                    Err("pccs offline".into())
+                };
+                let cache = if cache_present {
+                    let age = cache_age.expect("cache_present implies cache_age_secs");
+                    Some(cache_entry(now - age * 1_000_000))
+                } else {
+                    None
+                };
+
+                let result = select_collateral_with_policy(net, cache, ttl, now, policy);
+                let expected_accepted = v.expected_output["accepted"].as_bool().unwrap();
+                assert_eq!(result.is_ok(), expected_accepted, "{} accepted", v.id);
+
+                match result {
+                    Ok(decision) => {
+                        let validity_name = match decision.validity {
+                            CollateralValidity::Fresh => "Fresh",
+                            CollateralValidity::LocalCache => "LocalCache",
+                            CollateralValidity::StaleCache => "StaleCache",
+                        };
+                        assert_eq!(
+                            Some(validity_name),
+                            v.expected_output["validity"].as_str(),
+                            "{} validity",
+                            v.id
+                        );
+                        assert_eq!(
+                            Some(decision.degraded),
+                            v.expected_output["degraded"].as_bool(),
+                            "{} degraded",
+                            v.id
+                        );
+                        assert_eq!(None, v.expected_output["error"].as_str(), "{} error", v.id);
+                    }
+                    Err(err) => {
+                        let err_name = match err {
+                            TeeError::StaleCollateralRejected { .. } => "StaleCollateralRejected",
+                            TeeError::NoCollateralAvailable { .. } => "NoCollateralAvailable",
+                            other => panic!("unexpected TEE error on {}: {other:?}", v.id),
+                        };
+                        assert_eq!(
+                            Some(err_name),
+                            v.expected_output["error"].as_str(),
+                            "{} error",
+                            v.id
+                        );
+                        assert_eq!(
+                            None,
+                            v.expected_output["validity"].as_str(),
+                            "{} validity",
+                            v.id
+                        );
+                        assert_eq!(
+                            None,
+                            v.expected_output["degraded"].as_bool(),
+                            "{} degraded",
+                            v.id
+                        );
+                    }
+                }
                 tee_checked += 1;
             }
             "RFC-0002 Conformance" => {
@@ -845,45 +918,82 @@ fn run_all_39_golden_vectors() {
                         assert_eq!(decision, v.expected_output["decision"].as_str().unwrap());
                     }
                     "C04" => {
-                        let same = v.input["author"] == v.input["verifier"];
-                        let decision = if same { "REJECTED" } else { "VALID" };
+                        let mut vr = serde_json::json!({
+                            "intent_digest": "intent-c04",
+                            "verifier_principal": v.input["verifier"],
+                        });
+                        let pk = sign_rfc0002_verification_record(&mut vr, [0x04; 32]);
+                        let case_input = serde_json::json!({
+                            "author_principal": v.input["author"],
+                            "verification_record": vr,
+                        });
+                        let decision = evaluate_rfc0002_conformance(&case_input, &[pk])
+                            .expect("C04 production evaluation must succeed");
                         assert_eq!(decision, v.expected_output["decision"].as_str().unwrap());
                     }
                     "C07" => {
                         let verified_at = v.input["verified_at"].as_u64().unwrap();
                         let max_age = v.input["max_age_secs"].as_u64().unwrap();
                         let now = v.input["now"].as_u64().unwrap();
-                        let decision = if now > verified_at + max_age {
-                            "INSUFFICIENT"
-                        } else {
-                            "SUFFICIENT"
+                        let mut vr = serde_json::json!({
+                            "intent_digest": "intent-c07",
+                            "verifier_principal": "principal:verifier-c07",
+                            "issued_at": verified_at,
+                        });
+                        let pk = sign_rfc0002_verification_record(&mut vr, [0x07; 32]);
+                        let case_input = serde_json::json!({
+                            "verification_record": vr,
+                            "freshness_min_issued_at": now.saturating_sub(max_age),
+                            "expect_sufficiency_check": true,
+                        });
+                        let raw_decision = evaluate_rfc0002_conformance(&case_input, &[pk])
+                            .expect("C07 production evaluation must succeed");
+                        let decision = match raw_decision.as_str() {
+                            "RECORD_INSUFFICIENT" => "INSUFFICIENT",
+                            "EVIDENCE_SUFFICIENT" => "SUFFICIENT",
+                            other => {
+                                panic!("unexpected C07 decision from production crate: {other}")
+                            }
                         };
                         assert_eq!(decision, v.expected_output["decision"].as_str().unwrap());
                     }
                     "C16" => {
-                        let env = v.input["environment"].as_str().unwrap();
-                        let cls = v.input["evidence_class"].as_str().unwrap();
-                        let decision = if env == "production" && cls == "bootstrap" {
-                            "REJECTED"
-                        } else {
-                            "ALLOWED"
-                        };
+                        let case_input = serde_json::json!({
+                            "composition": {
+                                "mode": v.input["environment"],
+                                "evidence_tier": v.input["evidence_class"],
+                            }
+                        });
+                        let decision = evaluate_rfc0002_conformance(&case_input, &[])
+                            .expect("C16 production evaluation must succeed");
                         assert_eq!(decision, v.expected_output["decision"].as_str().unwrap());
                     }
                     "C20" => {
+                        assert!(
+                            v.input["resolution_rule"].is_null(),
+                            "C20 vector expects null resolution_rule"
+                        );
                         let records = v.input["records"].as_array().unwrap();
-                        let has_certified = records
-                            .iter()
-                            .any(|r| r["status"] == "CERTIFIED" && r["signature_valid"] == true);
-                        let has_falsified = records
-                            .iter()
-                            .any(|r| r["status"] == "FALSIFIED" && r["signature_valid"] == true);
-                        let has_rule = !v.input["resolution_rule"].is_null();
-                        let decision = if has_certified && has_falsified && !has_rule {
-                            "DISPUTED"
-                        } else {
-                            "RESOLVED"
-                        };
+                        let mut items = Vec::with_capacity(records.len());
+                        let mut trusted_keys = Vec::new();
+                        for (idx, r) in records.iter().enumerate() {
+                            let mut item = serde_json::json!({
+                                "intent_digest": "intent-c20",
+                                "verifier_principal": r["verifier"],
+                                "result": r["status"],
+                            });
+                            if r["signature_valid"].as_bool() == Some(true) {
+                                let seed = [0x20u8.wrapping_add(idx as u8); 32];
+                                let pk = sign_rfc0002_verification_record(&mut item, seed);
+                                trusted_keys.push(pk);
+                            }
+                            items.push(item);
+                        }
+                        let case_input = serde_json::json!({
+                            "evidence_items": items,
+                        });
+                        let decision = evaluate_rfc0002_conformance(&case_input, &trusted_keys)
+                            .expect("C20 production evaluation must succeed");
                         assert_eq!(decision, v.expected_output["decision"].as_str().unwrap());
                     }
                     "C21" => {
@@ -959,6 +1069,7 @@ fn run_all_39_golden_vectors() {
 
 #[test]
 fn c2pa_rejects_non_array_claim_generator_info() {
+    let native = NativeVerifier::new();
     let legacy_claim = serde_json::json!({
         "claim_generator_info": "arkhe-signer/1.0",
         "instanceID": "xmp:iid:legacy-001",
@@ -966,7 +1077,7 @@ fn c2pa_rejects_non_array_claim_generator_info() {
         "alg": "es256"
     });
     assert_eq!(
-        canonicalize_c2pa(&legacy_claim),
+        native.canonicalize_c2pa(&legacy_claim),
         "",
         "C2PA 2.3 requires claim_generator_info to be a non-empty array of objects"
     );

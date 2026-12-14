@@ -232,6 +232,17 @@ impl TrustedKeyRegistry {
         }
     }
 
+    pub fn set_pinned_model_weights_hash(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<(), ZeroModelWeightsHashError> {
+        if hash == ContentHash::ZERO {
+            return Err(ZeroModelWeightsHashError);
+        }
+        self.pinned_model_weights_hash = hash;
+        Ok(())
+    }
+
     pub fn pinned_model_weights_hash(&self) -> ContentHash {
         self.pinned_model_weights_hash
     }
@@ -434,8 +445,18 @@ mod tests {
             ZeroModelWeightsHashError
         );
 
+        let initial = ContentHash::hash(b"model-weights-v1");
+        let mut registry = TrustedKeyRegistry::try_new(initial).unwrap();
+        assert_eq!(registry.pinned_model_weights_hash(), initial);
+
+        assert_eq!(
+            registry.set_pinned_model_weights_hash(ContentHash::ZERO),
+            Err(ZeroModelWeightsHashError)
+        );
+        assert_eq!(registry.pinned_model_weights_hash(), initial);
+
         let valid = ContentHash::hash(b"model-weights-v2");
-        let registry = TrustedKeyRegistry::try_new(valid).unwrap();
+        registry.set_pinned_model_weights_hash(valid).unwrap();
         assert_eq!(registry.pinned_model_weights_hash(), valid);
     }
 }

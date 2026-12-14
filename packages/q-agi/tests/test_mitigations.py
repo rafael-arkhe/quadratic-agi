@@ -28,7 +28,6 @@ from q_agi.core.mitigations import (
     _tagged_hash,
     adoptable_mitigations,
     all_mitigations,
-    bip322_tagged_hash,
     compute_bip322_to_sign_sighash,
     compute_bip322_to_spend_txid,
     make_hourglass_v2,
