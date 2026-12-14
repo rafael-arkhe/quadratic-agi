@@ -2,6 +2,10 @@
   "schemaVersion": "1.0.0",
   "glossaryVersion": "1.0.0",
   "entries": [
+    "docs-language:archive/arkhe-agi-p2p/docs/TDX_HARDWARE_VALIDATION_CHECKLIST.md",
+    "docs-language:arkhe-git/rfcs/0002-verification-records-and-integration-protocol/wire-prerequisite-clarifications.md",
+    "docs-language:arkhe-jules/docs/MATURITY.md",
+    "docs-language:arkhe/docs/rfcs/RFC-ARKHE-E5-IFOLD-0002.md",
     "pt-pt-term:arkhe-t0/README.md:canónica",
     "pt-pt-term:arkhe-t0/README.md:ficheiro"
   ]

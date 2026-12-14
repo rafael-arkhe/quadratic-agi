@@ -4,7 +4,6 @@
   "htmlLangIgnoreGlobs": [],
   "htmlLangAllowedPlaceholders": [],
   "docsLanguageIgnoreGlobs": [
-    "docs/en/**",
-    "spec/mmr-profile-v1.md"
+    "docs/en/spec/mmr-profile-v1.md"
   ]
 }
