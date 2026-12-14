@@ -12,6 +12,7 @@ on:
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
+      - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -27,6 +28,7 @@ on:
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
       - "scripts/sync_vectors.py"
+      - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -69,9 +71,6 @@ jobs:
     name: Verify Native Rust Golden Vector Harness
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: arkhe
 
     steps:
       - name: Checkout code
@@ -84,13 +83,12 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: arkhe
 
       - name: Run unified vector test harness
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
           cargo test --locked -p arkhe-crypto --test unified_golden_vectors
+          cargo test --locked -p integration-tests --test golden_vectors
 
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance
@@ -108,12 +106,9 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: arkhe
 
       - name: Verify all domain manifests and index match unified generator
         run: python3 scripts/sync_vectors.py --check
 
       - name: Run Rust unified vector conformance tests
-        working-directory: arkhe
         run: cargo test --locked -p arkhe-crypto --test federated_vectors

@@ -9,8 +9,9 @@ import argparse
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*([A-Z/]+)\s*\|")
 
@@ -89,7 +90,9 @@ def run_crate_tests(workspace_dir: Path, crate_name: str) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify MATURITY.md THEOREM claims against CI and tests.")
+    parser = argparse.ArgumentParser(
+        description="Verify MATURITY.md THEOREM claims against CI and tests."
+    )
     parser.add_argument(
         "--maturity-file",
         type=Path,
@@ -127,9 +130,13 @@ def main() -> int:
     print(f"Verifying maturity claims in {args.maturity_file}:")
 
     for short_name, state in claims:
-        crate_name = short_name if short_name.startswith("arkhe-jules-") else f"arkhe-jules-{short_name}"
+        crate_name = (
+            short_name if short_name.startswith("arkhe-jules-") else f"arkhe-jules-{short_name}"
+        )
         if crate_name not in workspace_crates:
-            failures.append(f"{short_name} ({crate_name}): crate not found in {args.workspace_dir}/Cargo.toml")
+            failures.append(
+                f"{short_name} ({crate_name}): crate not found in {args.workspace_dir}/Cargo.toml"
+            )
             continue
 
         test_count = count_crate_tests(args.workspace_dir, crate_name)
@@ -140,7 +147,9 @@ def main() -> int:
             if not ci_ok:
                 crate_issues.extend(ci_errors)
             if test_count == 0:
-                crate_issues.append("marked THEOREM but has 0 tests (downgrade to LEMMA or add tests)")
+                crate_issues.append(
+                    "marked THEOREM but has 0 tests (downgrade to LEMMA or add tests)"
+                )
             elif not args.skip_test_run and not run_crate_tests(args.workspace_dir, crate_name):
                 crate_issues.append("marked THEOREM but `cargo test --locked` failed")
 

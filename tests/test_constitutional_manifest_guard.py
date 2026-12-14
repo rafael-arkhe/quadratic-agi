@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -19,15 +20,14 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
     def _clone_minimal_repo(self, target: Path) -> None:
         (target / "locales").mkdir(parents=True)
         (target / "docs").mkdir(parents=True)
-        (target / "arkhe").mkdir(parents=True)
-        (target / "arkhe-agi-p2p").mkdir(parents=True)
+        (target / ".github/workflows").mkdir(parents=True)
 
         shutil.copy2(ROOT / "architecture-registry.toml", target / "architecture-registry.toml")
         shutil.copy2(ROOT / "locales/pt-BR.json", target / "locales/pt-BR.json")
         shutil.copy2(ROOT / "locales/en-US.json", target / "locales/en-US.json")
         shutil.copy2(ROOT / "docs/ARCHITECTURE.md", target / "docs/ARCHITECTURE.md")
-        shutil.copy2(ROOT / "arkhe/Cargo.toml", target / "arkhe/Cargo.toml")
-        shutil.copy2(ROOT / "arkhe-agi-p2p/Cargo.toml", target / "arkhe-agi-p2p/Cargo.toml")
+        shutil.copy2(ROOT / "Cargo.toml", target / "Cargo.toml")
+        shutil.copy2(ROOT / ".github/workflows/ci.yml", target / ".github/workflows/ci.yml")
 
     def test_repository_passes_constitutional_manifest_guard(self) -> None:
         errors = check_architecture_registry.validate_repository(
@@ -39,11 +39,12 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
-            cargo_path = tmp_root / "arkhe/Cargo.toml"
+            cargo_path = tmp_root / "Cargo.toml"
             cargo_path.write_text(
-                cargo_path.read_text(encoding="utf-8").replace(
-                    "5ff0c474e7779d080bedf7e093ce04654840a993",
-                    "df9ca646c9c6cdf0c76fc503962cade19ad17711",
+                re.sub(
+                    r'(arkhe-core\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
+                    r"\g<1>df9ca646c9c6cdf0c76fc503962cade19ad17711\g<2>",
+                    cargo_path.read_text(encoding="utf-8"),
                 ),
                 encoding="utf-8",
             )
@@ -88,7 +89,9 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
             tmp_root = Path(tmp)
             self._clone_minimal_repo(tmp_root)
             fake_manifest = tmp_root / "constitutional_invariants.json"
-            fake_manifest.write_text('{"manifest_version":"1.0.0","invariants":[]}', encoding="utf-8")
+            fake_manifest.write_text(
+                '{"manifest_version":"1.0.0","invariants":[]}', encoding="utf-8"
+            )
 
             errors = check_architecture_registry.validate_repository(
                 tmp_root,
