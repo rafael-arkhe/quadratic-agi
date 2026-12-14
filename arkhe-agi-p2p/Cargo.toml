@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common/arkhe-p2p-core",
+    "crates/common/arkhe-crypto",
+    "crates/l4-governance/arkhe-ann-spec",
+    "crates/l4-governance/arkhe-openclaw",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+arkhe-crypto = { path = "crates/common/arkhe-crypto" }
+arkhe-ann-spec = { path = "crates/l4-governance/arkhe-ann-spec" }
+
+blake3 = "1.5"
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+fips204 = "=0.4.6"
+hex = "0.4"
+k256 = { version = "0.14", features = ["schnorr"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
