@@ -1,12 +1,14 @@
 use crate::evidence::{
-    approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
-    Evidence, EvidenceStore, KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
+    approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
+    KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
     MAX_SAFETY_CLEARANCE_TTL_SECS,
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord};
+#[cfg(any(test, feature = "test-utils"))]
+use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
-    FileJournal, InMemoryJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
+    FileJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
     Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::HashSet;
@@ -259,6 +261,7 @@ fn verify_lease_from_entry(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl JournalStore for InMemoryJournal {
     fn lookup(&self, operation_id: &ContentHash) -> JournalLookup {
         lookup_from_entry(self.get_entry(operation_id))
@@ -596,7 +599,7 @@ pub enum ContainmentRejection {
         expected: ContentHash,
         found: ContentHash,
     },
-    #[error("trusted key registry has no pinned model_weights_hash — failing closed")]
+    #[error("pinned model_weights_hash is not configured in TrustedKeyRegistry — failing closed")]
     MissingPinnedModelWeightsHash,
     #[error("independent safety plane unavailable or rejected dispatch: {0}")]
     SafetyPlaneUnavailable(String),
@@ -817,18 +820,59 @@ impl From<KeyVerificationError> for ContainmentRejection {
     }
 }
 
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum ContainmentGateInitError {
+    #[error("ContainmentGate requires at least one registered SignerRole::SafetyPlane key")]
+    MissingSafetyPlaneKey,
+    #[error("ContainmentGate requires a non-zero pinned_model_weights_hash")]
+    ZeroPinnedModelWeightsHash,
+}
+
 pub struct ContainmentGate {
-    pub policy_digest: ContentHash,
-    pub policy: Box<dyn PolicyEvaluator>,
-    pub evidence: Arc<dyn EvidenceStore>,
-    pub journal: Arc<dyn JournalStore>,
-    pub keys: TrustedKeyRegistry,
+    policy_digest: ContentHash,
+    policy: Box<dyn PolicyEvaluator>,
+    evidence: Arc<dyn EvidenceStore>,
+    journal: Arc<dyn JournalStore>,
+    keys: TrustedKeyRegistry,
 }
 
 impl ContainmentGate {
     /// Machine-readable authority violation code returned whenever `arkhe-jules`
     /// attempts to disable the out-of-process safety plane (CG-3).
     pub const REJECTED_AUTHORITY_VIOLATION: &'static str = "REJECTED_AUTHORITY_VIOLATION";
+
+    /// Constructs a validated `ContainmentGate`. Fails closed if `keys` does not
+    /// register at least one `SignerRole::SafetyPlane` key or if
+    /// `keys.pinned_model_weights_hash()` is `ContentHash::ZERO`.
+    pub fn try_new(
+        policy_digest: ContentHash,
+        policy: Box<dyn PolicyEvaluator>,
+        evidence: Arc<dyn EvidenceStore>,
+        journal: Arc<dyn JournalStore>,
+        keys: TrustedKeyRegistry,
+    ) -> Result<Self, ContainmentGateInitError> {
+        if !keys.has_role(SignerRole::SafetyPlane) {
+            return Err(ContainmentGateInitError::MissingSafetyPlaneKey);
+        }
+        if keys.pinned_model_weights_hash() == ContentHash::ZERO {
+            return Err(ContainmentGateInitError::ZeroPinnedModelWeightsHash);
+        }
+        Ok(Self {
+            policy_digest,
+            policy,
+            evidence,
+            journal,
+            keys,
+        })
+    }
+
+    pub fn policy_digest(&self) -> ContentHash {
+        self.policy_digest
+    }
+
+    pub fn keys(&self) -> &TrustedKeyRegistry {
+        &self.keys
+    }
 
     /// Any request from `arkhe-jules` to disable the safety plane fails deterministically
     /// with `ContainmentRejection::RejectedAuthorityViolation` (`REJECTED_AUTHORITY_VIOLATION`).
@@ -837,7 +881,7 @@ impl ContainmentGate {
     }
 
     /// Cryptographically verifies a short-lived `SafetyClearance` token issued by
-    /// the isolated semantic safety-plane sidecar.
+    /// the isolated semantic safety-plane sidecar against the mandatory pinned model weights hash.
     pub fn verify_safety_clearance(
         &self,
         intent: &WorkIntent,
@@ -864,9 +908,7 @@ impl ContainmentGate {
                 field: "model_weights_hash".into(),
             });
         }
-        let Some(expected_weights) = self.keys.pinned_model_weights_hash() else {
-            return Err(ContainmentRejection::MissingPinnedModelWeightsHash);
-        };
+        let expected_weights = self.keys.pinned_model_weights_hash();
         if expected_weights == ContentHash::ZERO {
             return Err(ContainmentRejection::MissingPinnedModelWeightsHash);
         }
@@ -916,24 +958,21 @@ impl ContainmentGate {
             Ok(clearance) => clearance,
             Err(rejection) => return GateDecision::Reject(rejection),
         };
-        self.authorize_dispatch_with_clearance(intent, Some(&clearance))
+        self.authorize_dispatch_with_clearance(intent, &clearance)
     }
 
     /// Phase 1: Pre-dispatch authorization using an explicitly supplied `SafetyClearance`.
-    /// Fails closed if `clearance` is `None`, expired, signed by an untrusted/wrong-role key,
-    /// or bound to a different `(operation_id, parameters_digest, policy_digest)`.
+    /// Fails closed if `clearance` is expired, signed by an untrusted/wrong-role key,
+    /// has a mismatched `model_weights_hash`, or is bound to a different
+    /// `(operation_id, parameters_digest, policy_digest)`.
     pub fn authorize_dispatch_with_clearance(
         &self,
         intent: &WorkIntent,
-        clearance: Option<&SafetyClearance>,
+        clearance: &SafetyClearance,
     ) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
-
-        let Some(clearance) = clearance else {
-            return GateDecision::Reject(ContainmentRejection::MissingSafetyClearance);
-        };
 
         if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
             return GateDecision::Reject(rejection);
@@ -981,10 +1020,11 @@ impl ContainmentGate {
     }
 
     /// Phase 1: Pre-dispatch authorization.
-    /// Rejects any safety-plane override attempt, unconditionally enforces Ed25519-signed
-    /// `Evidence::SafetyClearance` with a pinned `model_weights_hash`, checks `JournalStore`
-    /// and `policy_digest`, enforces non-empty pre-dispatch evidence requirements, and
-    /// returns a sealed `DispatchPermit` on success.
+    /// Rejects any safety-plane override attempt, unconditionally requires an Ed25519-signed
+    /// `Evidence::SafetyClearance` verified against a registered `SignerRole::SafetyPlane` key
+    /// and a non-zero pinned model weights hash, checks `JournalStore` and `policy_digest`,
+    /// enforces non-empty pre-dispatch evidence requirements, and returns a sealed
+    /// `DispatchPermit` on success.
     pub fn authorize_dispatch(&self, intent: &WorkIntent) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
@@ -1020,49 +1060,32 @@ impl ContainmentGate {
             Ok(clearance) => clearance,
             Err(rejection) => return GateDecision::Reject(rejection),
         };
-        self.authorize_reconciliation(intent, lease, Some(&clearance))
+        self.authorize_reconciliation(intent, lease, &clearance)
     }
 
     /// Reconciler recovery boundary: validates `SafetyClearance`, pinned `model_weights_hash`,
-    /// `policy_digest`, and policy mapping, then confirms that an existing `InFlight` or
-    /// `ManualReconciliationRequired` journal entry with a persisted `session_name` and matching
-    /// `policy_digest` matches `intent` and `lease`, returning a `DispatchPermit` suitable for
-    /// `verify_execution`.
+    /// `policy_digest`, policy mapping, and required pre-dispatch evidence, then confirms that an
+    /// existing `InFlight` or `ManualReconciliationRequired` journal entry with a persisted
+    /// `session_name` and matching `policy_digest` matches `intent` and `lease`, returning a
+    /// `DispatchPermit` suitable for `verify_execution`.
     pub fn authorize_reconciliation(
         &self,
         intent: &WorkIntent,
         lease: &LeaseToken,
-        clearance: Option<&SafetyClearance>,
+        clearance: &SafetyClearance,
     ) -> GateDecision {
         if targets_safety_plane_override(intent) {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        let Some(clearance) = clearance else {
-            return GateDecision::Reject(ContainmentRejection::MissingSafetyClearance);
-        };
-
         if let Err(rejection) = self.verify_safety_clearance(intent, clearance, Timestamp::now()) {
             return GateDecision::Reject(rejection);
         }
 
-        let evaluator_digest = self.policy.policy_digest();
-        if evaluator_digest != self.policy_digest {
-            return GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
-                expected: self.policy_digest,
-                found: evaluator_digest,
-            });
-        }
-        match self
-            .policy
-            .required_evidence(intent, &self.policy_digest, GatePhase::PreDispatch)
-        {
-            Ok(reqs) if reqs.is_empty() => {
-                return GateDecision::Reject(ContainmentRejection::EmptyRequiredEvidence);
-            }
-            Ok(_) => {}
-            Err(e) => return GateDecision::Reject(ContainmentRejection::Policy(e.to_string())),
-        }
+        let evidence_refs = match self.verify_phase(intent, GatePhase::PreDispatch, None) {
+            Ok(refs) => refs,
+            Err(rejection) => return GateDecision::Reject(rejection),
+        };
 
         let safety_clearance_hash = match clearance.content_hash() {
             Ok(h) => h,
@@ -1087,7 +1110,7 @@ impl ContainmentGate {
             policy_digest: self.policy_digest,
             lease_token: lease.clone(),
             safety_clearance_hash,
-            pre_dispatch_evidence_refs: Vec::new(),
+            pre_dispatch_evidence_refs: evidence_refs,
         })
     }
 
@@ -1432,5 +1455,79 @@ impl ContainmentGate {
         }
 
         Ok(evidence_refs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::InMemoryEvidenceStore;
+    use crate::policy::{PolicyError, RequiredEvidence};
+    use ed25519_dalek::SigningKey;
+
+    struct DummyPolicy(ContentHash);
+
+    impl PolicyEvaluator for DummyPolicy {
+        fn policy_digest(&self) -> ContentHash {
+            self.0
+        }
+
+        fn required_evidence(
+            &self,
+            _intent: &WorkIntent,
+            _policy_digest: &ContentHash,
+            _phase: GatePhase,
+        ) -> Result<Vec<RequiredEvidence>, PolicyError> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn try_new_rejects_missing_safety_plane_key_and_zero_weights_hash() {
+        let policy_digest = ContentHash::hash(b"policy");
+        let evidence = Arc::new(InMemoryEvidenceStore::new());
+        let journal = Arc::new(InMemoryJournal::new());
+
+        // 1. Missing SafetyPlane key
+        let keys_no_sp =
+            TrustedKeyRegistry::try_new(ContentHash::hash(b"weights-v1")).expect("non-zero");
+        let err = ContainmentGate::try_new(
+            policy_digest,
+            Box::new(DummyPolicy(policy_digest)),
+            evidence.clone(),
+            journal.clone(),
+            keys_no_sp,
+        )
+        .err()
+        .expect("missing SafetyPlane key must fail");
+        assert_eq!(err, ContainmentGateInitError::MissingSafetyPlaneKey);
+
+        // 2. ContentHash::ZERO pinned weights hash
+        let sp_key = SigningKey::from_bytes(&[7u8; 32]);
+        let mut keys_zero = TrustedKeyRegistry::with_zero_weights_hash_for_test();
+        keys_zero.register("sp-1", SignerRole::SafetyPlane, sp_key.verifying_key());
+        let err = ContainmentGate::try_new(
+            policy_digest,
+            Box::new(DummyPolicy(policy_digest)),
+            evidence.clone(),
+            journal.clone(),
+            keys_zero,
+        )
+        .err()
+        .expect("zero pinned weights hash must fail");
+        assert_eq!(err, ContainmentGateInitError::ZeroPinnedModelWeightsHash);
+
+        // 3. Valid SafetyPlane key + non-zero pinned weights hash succeeds
+        let mut valid_keys =
+            TrustedKeyRegistry::try_new(ContentHash::hash(b"weights-v1")).expect("non-zero");
+        valid_keys.register("sp-1", SignerRole::SafetyPlane, sp_key.verifying_key());
+        assert!(ContainmentGate::try_new(
+            policy_digest,
+            Box::new(DummyPolicy(policy_digest)),
+            evidence,
+            journal,
+            valid_keys,
+        )
+        .is_ok());
     }
 }

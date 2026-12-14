@@ -48,13 +48,45 @@ struct GoldenVectorSet {
     vectors: Vec<GoldenVector>,
 }
 
+pub trait ArkheVerifier {
+    fn blake3_hash(&self, data: &[u8]) -> String;
+    fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String;
+    fn mmr_root_only(&self, leaves: &[String]) -> String;
+    fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>);
+    #[allow(clippy::too_many_arguments)]
+    fn verify_mmr_proof(
+        &self,
+        profile: &str,
+        leaf_hex: &str,
+        leaf_index: u64,
+        total_leaves: u64,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool;
+    fn mmr_consistency(
+        &self,
+        leaves: &[String],
+        old_size: usize,
+    ) -> (String, String, Vec<String>, Vec<String>, Vec<String>);
+    #[allow(clippy::too_many_arguments)]
+    fn verify_mmr_consistency(
+        &self,
+        profile: &str,
+        old_size: u64,
+        new_size: u64,
+        old_root_hex: &str,
+        new_root_hex: &str,
+        old_peaks: &[String],
+        right_siblings: &[String],
+        new_peaks: &[String],
+    ) -> bool;
+    fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String;
+}
+
 fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
     let bytes = hex::decode(hex_str).ok()?;
     bytes.try_into().ok()
-}
-
-fn blake3_hex(data: &[u8]) -> String {
-    Digest32::blake3(b"", data).to_hex()
 }
 
 fn verify_ml_dsa_65_hex(payload_hex: &str, sig_hex: &str, pk_hex: &str, ctx_hex: &str) -> bool {
@@ -82,119 +114,306 @@ fn verify_ml_dsa_65_hex(payload_hex: &str, sig_hex: &str, pk_hex: &str, ctx_hex:
     pk.verify(&payload, &sig_arr, &ctx)
 }
 
-fn canonicalize_c2pa(claim: &serde_json::Value) -> String {
-    const REQUIRED_STRING_FIELDS: [&str; 3] = ["instanceID", "signature", "alg"];
-    let Some(obj) = claim.as_object() else {
-        return String::new();
-    };
-    let has_valid_generator_info = obj
-        .get("claim_generator_info")
-        .and_then(|v| v.as_array())
-        .is_some_and(|entries| {
-            !entries.is_empty()
-                && entries.iter().all(|entry| {
-                    entry.as_object().is_some_and(|map| {
-                        let has_name = map
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty());
-                        let version_valid = map
-                            .get("version")
-                            .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-                        has_name && version_valid
-                    })
-                })
-        });
-    let has_all_string_fields = REQUIRED_STRING_FIELDS.iter().all(|field| {
-        obj.get(*field)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty())
-    });
-    if !has_valid_generator_info || !has_all_string_fields {
-        return String::new();
+/// Native Rust verifier backed by canonical `arkhe-core` and `arkhe-mmr`.
+struct NativeVerifier;
+
+impl NativeVerifier {
+    fn new() -> Self {
+        Self
     }
-    hex::encode(encode_value(claim))
 }
 
-fn verify_mmr_proof(
-    profile: &str,
-    leaf_hex: &str,
-    leaf_index: u64,
-    total_leaves: u64,
-    hashes: &[String],
-    directions: &[String],
-    expected_root_hex: &str,
-) -> bool {
-    let Some(leaf) = decode_hex_32(leaf_hex) else {
-        return false;
-    };
-    let Some(expected_root) = decode_hex_32(expected_root_hex) else {
-        return false;
-    };
-    let Some(decoded_hashes) = hashes
-        .iter()
-        .map(|h| decode_hex_32(h))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let proof = InclusionProof {
-        profile: profile.to_string(),
-        leaf_index,
-        total_leaves,
-        hashes: decoded_hashes,
-        directions: directions.to_vec(),
-    };
-    verify_inclusion_proof(&leaf, &proof, &expected_root)
+impl ArkheVerifier for NativeVerifier {
+    fn blake3_hash(&self, data: &[u8]) -> String {
+        Digest32::blake3(b"", data).to_hex()
+    }
+
+    fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String {
+        hex::encode(encode_value(metadata))
+    }
+
+    fn mmr_root_only(&self, leaves: &[String]) -> String {
+        let mut mmr = Mmr::new();
+        for leaf in leaves {
+            mmr.append(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
+        }
+        hex::encode(mmr.root())
+    }
+
+    fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
+        let mut mmr = Mmr::new();
+        for leaf in leaves {
+            mmr.append(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
+        }
+        let root = hex::encode(mmr.root());
+        let proof = mmr.generate_proof(index).expect("valid target index");
+        assert_eq!(proof.profile, PROFILE_ID);
+        (root, proof.hashes_hex(), proof.directions)
+    }
+
+    fn verify_mmr_proof(
+        &self,
+        profile: &str,
+        leaf_hex: &str,
+        leaf_index: u64,
+        total_leaves: u64,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool {
+        let Some(leaf) = decode_hex_32(leaf_hex) else {
+            return false;
+        };
+        let Some(expected_root) = decode_hex_32(expected_root_hex) else {
+            return false;
+        };
+        let Some(decoded_hashes) = hashes
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let proof = InclusionProof {
+            profile: profile.to_string(),
+            leaf_index,
+            total_leaves,
+            hashes: decoded_hashes,
+            directions: directions.to_vec(),
+        };
+        verify_inclusion_proof(&leaf, &proof, &expected_root)
+    }
+
+    fn mmr_consistency(
+        &self,
+        leaves: &[String],
+        old_size: usize,
+    ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
+        let mut mmr = Mmr::new();
+        let mut old_root = mmr.root();
+        for (idx, leaf) in leaves.iter().enumerate() {
+            mmr.append(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
+            if idx + 1 == old_size {
+                old_root = mmr.root();
+            }
+        }
+        let new_root = mmr.root();
+        let proof = mmr
+            .generate_consistency_proof(old_size)
+            .expect("valid consistency range");
+        assert_eq!(proof.profile, PROFILE_ID);
+        (
+            hex::encode(old_root),
+            hex::encode(new_root),
+            proof.old_peaks_hex(),
+            proof.right_siblings_hex(),
+            proof.new_peaks_hex(),
+        )
+    }
+
+    fn verify_mmr_consistency(
+        &self,
+        profile: &str,
+        old_size: u64,
+        new_size: u64,
+        old_root_hex: &str,
+        new_root_hex: &str,
+        old_peaks: &[String],
+        right_siblings: &[String],
+        new_peaks: &[String],
+    ) -> bool {
+        let Some(old_root) = decode_hex_32(old_root_hex) else {
+            return false;
+        };
+        let Some(new_root) = decode_hex_32(new_root_hex) else {
+            return false;
+        };
+        let Some(old_peaks) = old_peaks
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let Some(right_siblings) = right_siblings
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let Some(new_peaks) = new_peaks
+            .iter()
+            .map(|h| decode_hex_32(h))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let proof = ConsistencyProof {
+            profile: profile.to_string(),
+            old_size,
+            new_size,
+            old_peaks,
+            right_siblings,
+            new_peaks,
+        };
+        verify_consistency_proof(&old_root, &new_root, &proof)
+    }
+
+    fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
+        const REQUIRED_STRING_FIELDS: [&str; 3] = ["instanceID", "signature", "alg"];
+        let Some(obj) = claim.as_object() else {
+            return String::new();
+        };
+        let has_valid_generator_info = obj
+            .get("claim_generator_info")
+            .and_then(|v| v.as_array())
+            .is_some_and(|entries| {
+                !entries.is_empty()
+                    && entries.iter().all(|entry| {
+                        entry.as_object().is_some_and(|map| {
+                            let has_name = map
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            let version_valid = map
+                                .get("version")
+                                .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+                            has_name && version_valid
+                        })
+                    })
+            });
+        let has_all_string_fields = REQUIRED_STRING_FIELDS.iter().all(|field| {
+            obj.get(*field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        });
+        if !has_valid_generator_info || !has_all_string_fields {
+            return String::new();
+        }
+        hex::encode(encode_value(claim))
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_mmr_consistency(
-    profile: &str,
-    old_size: u64,
-    new_size: u64,
-    old_root_hex: &str,
-    new_root_hex: &str,
-    old_peaks: &[String],
-    right_siblings: &[String],
-    new_peaks: &[String],
-) -> bool {
-    let Some(old_root) = decode_hex_32(old_root_hex) else {
-        return false;
-    };
-    let Some(new_root) = decode_hex_32(new_root_hex) else {
-        return false;
-    };
-    let Some(old_peaks) = old_peaks
-        .iter()
-        .map(|h| decode_hex_32(h))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let Some(right_siblings) = right_siblings
-        .iter()
-        .map(|h| decode_hex_32(h))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let Some(new_peaks) = new_peaks
-        .iter()
-        .map(|h| decode_hex_32(h))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let proof = ConsistencyProof {
-        profile: profile.to_string(),
-        old_size,
-        new_size,
-        old_peaks,
-        right_siblings,
-        new_peaks,
-    };
-    verify_consistency_proof(&old_root, &new_root, &proof)
+/// WASM-boundary verifier backed by `arkhe_mmr::wasm` JSON-boundary entrypoints.
+struct WasmVerifier;
+
+impl WasmVerifier {
+    fn new() -> Self {
+        Self
+    }
+}
+
+impl ArkheVerifier for WasmVerifier {
+    fn blake3_hash(&self, data: &[u8]) -> String {
+        Digest32::blake3(b"", data).to_hex()
+    }
+
+    fn canonicalize_gguf(&self, metadata: &serde_json::Value) -> String {
+        hex::encode(encode_value(metadata))
+    }
+
+    fn mmr_root_only(&self, leaves: &[String]) -> String {
+        let leaves_json = serde_json::to_string(leaves).unwrap();
+        arkhe_mmr::wasm::compute_mmr_root_json(&leaves_json).expect("valid leaves JSON")
+    }
+
+    fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
+        let leaves_json = serde_json::to_string(leaves).unwrap();
+        let out_json = arkhe_mmr::wasm::mmr_root_and_proof_json(&leaves_json, index)
+            .expect("valid WASM root and proof");
+        let parsed: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(parsed["profile"].as_str().unwrap(), PROFILE_ID);
+        let root = parsed["root_hash_hex"].as_str().unwrap().to_string();
+        let hashes = parsed["inclusion_proof_hashes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let dirs = parsed["inclusion_proof_directions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        (root, hashes, dirs)
+    }
+
+    fn verify_mmr_proof(
+        &self,
+        profile: &str,
+        leaf_hex: &str,
+        leaf_index: u64,
+        total_leaves: u64,
+        hashes: &[String],
+        directions: &[String],
+        expected_root_hex: &str,
+    ) -> bool {
+        let proof_json = serde_json::json!({
+            "profile": profile,
+            "leaf_index": leaf_index,
+            "total_leaves": total_leaves,
+            "hashes": hashes,
+            "directions": directions,
+        })
+        .to_string();
+        arkhe_mmr::wasm::verify_inclusion_proof_json(leaf_hex, &proof_json, expected_root_hex)
+    }
+
+    fn mmr_consistency(
+        &self,
+        leaves: &[String],
+        old_size: usize,
+    ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
+        let leaves_json = serde_json::to_string(leaves).unwrap();
+        let out_json = arkhe_mmr::wasm::mmr_consistency_proof_json(&leaves_json, old_size)
+            .expect("valid WASM consistency proof");
+        let parsed: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(parsed["profile"].as_str().unwrap(), PROFILE_ID);
+        let to_vec = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        (
+            parsed["old_root_hex"].as_str().unwrap().to_string(),
+            parsed["new_root_hex"].as_str().unwrap().to_string(),
+            to_vec("old_peaks"),
+            to_vec("right_siblings"),
+            to_vec("new_peaks"),
+        )
+    }
+
+    fn verify_mmr_consistency(
+        &self,
+        profile: &str,
+        old_size: u64,
+        new_size: u64,
+        old_root_hex: &str,
+        new_root_hex: &str,
+        old_peaks: &[String],
+        right_siblings: &[String],
+        new_peaks: &[String],
+    ) -> bool {
+        let proof_json = serde_json::json!({
+            "profile": profile,
+            "old_size": old_size,
+            "new_size": new_size,
+            "old_peaks": old_peaks,
+            "right_siblings": right_siblings,
+            "new_peaks": new_peaks,
+        })
+        .to_string();
+        arkhe_mmr::wasm::verify_consistency_proof_json(old_root_hex, new_root_hex, &proof_json)
+    }
+
+    fn canonicalize_c2pa(&self, claim: &serde_json::Value) -> String {
+        NativeVerifier::new().canonicalize_c2pa(claim)
+    }
 }
 
 fn load_golden_vectors() -> GoldenVectorSet {
@@ -280,42 +499,49 @@ fn run_all_39_golden_vectors() {
                 let data_hex = v.input["data_hex"].as_str().unwrap();
                 let data = hex::decode(data_hex).unwrap();
                 let expected = v.expected_output["hash_hex"].as_str().unwrap();
-                assert_eq!(blake3_hex(&data), expected, "BLAKE3 failed on {}", v.id);
+                for (name, verifier) in verifiers {
+                    assert_eq!(
+                        verifier.blake3_hash(&data),
+                        expected,
+                        "{name} BLAKE3 failed on {}",
+                        v.id
+                    );
+                }
                 blake3_checked += 1;
             }
             "GGUF Canonicalization" => {
                 let expected_cbor = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
                 let expected_hash = v.expected_output["canonical_hash_hex"].as_str().unwrap();
-                let cbor_bytes = encode_value(&v.input["metadata"]);
-                let actual_cbor = hex::encode(&cbor_bytes);
-                assert_eq!(
-                    actual_cbor, expected_cbor,
-                    "GGUF canonical CBOR failed on {}",
-                    v.id
-                );
-                decode_canonical(&cbor_bytes)
-                    .expect("GGUF canonical CBOR must decode under AKG-CBOR-v1");
-                assert_eq!(
-                    blake3_hex(&cbor_bytes),
-                    expected_hash,
-                    "GGUF canonical hash failed on {}",
-                    v.id
-                );
+                for (name, verifier) in verifiers {
+                    let actual_cbor = verifier.canonicalize_gguf(&v.input["metadata"]);
+                    assert_eq!(
+                        actual_cbor, expected_cbor,
+                        "{name} GGUF canonical CBOR failed on {}",
+                        v.id
+                    );
+                    let cbor_bytes = hex::decode(&actual_cbor).unwrap();
+                    decode_canonical(&cbor_bytes)
+                        .expect("GGUF canonical CBOR must decode under AKG-CBOR-v1");
+                    assert_eq!(
+                        verifier.blake3_hash(&cbor_bytes),
+                        expected_hash,
+                        "{name} GGUF canonical hash failed on {}",
+                        v.id
+                    );
+                }
                 gguf_checked += 1;
             }
             "WormGraph MMR Empty" => {
                 let leaves = json_str_array(&v.input["leaves"]);
                 let expected_root = v.expected_output["root_hash_hex"].as_str().unwrap();
-                let mut mmr = Mmr::new();
-                for leaf in &leaves {
-                    mmr.append(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
+                for (name, verifier) in verifiers {
+                    assert_eq!(
+                        verifier.mmr_root_only(&leaves),
+                        expected_root,
+                        "{name} empty MMR root failed on {}",
+                        v.id
+                    );
                 }
-                assert_eq!(
-                    hex::encode(mmr.root()),
-                    expected_root,
-                    "Empty MMR root failed on {}",
-                    v.id
-                );
                 mmr_empty_checked += 1;
             }
             "WormGraph MMR" => {
@@ -326,60 +552,58 @@ fn run_all_39_golden_vectors() {
                 let expected_hashes = json_str_array(&v.expected_output["inclusion_proof_hashes"]);
                 let expected_dirs =
                     json_str_array(&v.expected_output["inclusion_proof_directions"]);
-
-                let mut mmr = Mmr::new();
-                for leaf in &leaves {
-                    mmr.append(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
-                }
-                let actual_root = hex::encode(mmr.root());
-                let proof = mmr.generate_proof(index).expect("valid target index");
-                assert_eq!(proof.profile, PROFILE_ID);
-                let actual_hashes = proof.hashes_hex();
-                let actual_dirs = proof.directions;
-
-                assert_eq!(actual_root, expected_root, "MMR root failed on {}", v.id);
-                assert_eq!(
-                    actual_hashes, expected_hashes,
-                    "MMR proof hashes failed on {}",
-                    v.id
-                );
-                assert_eq!(
-                    actual_dirs, expected_dirs,
-                    "MMR proof directions failed on {}",
-                    v.id
-                );
-                assert!(
-                    verify_mmr_proof(
-                        profile,
-                        &leaves[index],
-                        index as u64,
-                        leaves.len() as u64,
-                        &actual_hashes,
-                        &actual_dirs,
-                        &actual_root,
-                    ),
-                    "MMR proof verification failed on {}",
-                    v.id
-                );
-
-                // Negative check: mutated leaf must fail closed.
                 let mut tampered_leaf =
                     decode_hex_32(&leaves[index]).expect("valid 32-byte leaf hex");
                 tampered_leaf[0] ^= 0x01;
                 let tampered_leaf_hex = hex::encode(tampered_leaf);
-                assert!(
-                    !verify_mmr_proof(
-                        profile,
-                        &tampered_leaf_hex,
-                        index as u64,
-                        leaves.len() as u64,
-                        &actual_hashes,
-                        &actual_dirs,
-                        &actual_root,
-                    ),
-                    "verifier accepted tampered leaf on {}",
-                    v.id
-                );
+
+                for (name, verifier) in verifiers {
+                    let (actual_root, actual_hashes, actual_dirs) =
+                        verifier.mmr_root(&leaves, index);
+                    assert_eq!(
+                        actual_root, expected_root,
+                        "{name} MMR root failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        actual_hashes, expected_hashes,
+                        "{name} MMR proof hashes failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        actual_dirs, expected_dirs,
+                        "{name} MMR proof directions failed on {}",
+                        v.id
+                    );
+                    assert!(
+                        verifier.verify_mmr_proof(
+                            profile,
+                            &leaves[index],
+                            index as u64,
+                            leaves.len() as u64,
+                            &actual_hashes,
+                            &actual_dirs,
+                            &actual_root,
+                        ),
+                        "{name} MMR proof verification failed on {}",
+                        v.id
+                    );
+
+                    // Negative check: mutated leaf must fail closed.
+                    assert!(
+                        !verifier.verify_mmr_proof(
+                            profile,
+                            &tampered_leaf_hex,
+                            index as u64,
+                            leaves.len() as u64,
+                            &actual_hashes,
+                            &actual_dirs,
+                            &actual_root,
+                        ),
+                        "{name} verifier accepted tampered leaf on {}",
+                        v.id
+                    );
+                }
                 mmr_inclusion_checked += 1;
             }
             "WormGraph MMR Consistency" => {
@@ -393,57 +617,49 @@ fn run_all_39_golden_vectors() {
                 let expected_right_sibs = json_str_array(&v.expected_output["right_siblings"]);
                 let expected_new_peaks = json_str_array(&v.expected_output["new_peaks"]);
 
-                let mut mmr = Mmr::new();
-                let mut old_root_bytes = mmr.root();
-                for (idx, leaf) in leaves.iter().enumerate() {
-                    mmr.append(decode_hex_32(leaf).expect("valid 32-byte leaf hex"));
-                    if idx + 1 == old_size as usize {
-                        old_root_bytes = mmr.root();
-                    }
+                for (name, verifier) in verifiers {
+                    let (old_root, new_root, old_peaks, right_sibs, new_peaks) =
+                        verifier.mmr_consistency(&leaves, old_size as usize);
+                    assert_eq!(
+                        old_root, expected_old_root,
+                        "{name} old_root failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        new_root, expected_new_root,
+                        "{name} new_root failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        old_peaks, expected_old_peaks,
+                        "{name} old_peaks failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        right_sibs, expected_right_sibs,
+                        "{name} right_siblings failed on {}",
+                        v.id
+                    );
+                    assert_eq!(
+                        new_peaks, expected_new_peaks,
+                        "{name} new_peaks failed on {}",
+                        v.id
+                    );
+                    assert!(
+                        verifier.verify_mmr_consistency(
+                            profile,
+                            old_size,
+                            new_size,
+                            &old_root,
+                            &new_root,
+                            &old_peaks,
+                            &right_sibs,
+                            &new_peaks,
+                        ),
+                        "{name} consistency verification failed on {}",
+                        v.id
+                    );
                 }
-                let new_root_bytes = mmr.root();
-                let proof = mmr
-                    .generate_consistency_proof(old_size as usize)
-                    .expect("valid consistency range");
-                assert_eq!(proof.profile, PROFILE_ID);
-
-                let old_root = hex::encode(old_root_bytes);
-                let new_root = hex::encode(new_root_bytes);
-                let old_peaks = proof.old_peaks_hex();
-                let right_sibs = proof.right_siblings_hex();
-                let new_peaks = proof.new_peaks_hex();
-
-                assert_eq!(old_root, expected_old_root, "old_root failed on {}", v.id);
-                assert_eq!(new_root, expected_new_root, "new_root failed on {}", v.id);
-                assert_eq!(
-                    old_peaks, expected_old_peaks,
-                    "old_peaks failed on {}",
-                    v.id
-                );
-                assert_eq!(
-                    right_sibs, expected_right_sibs,
-                    "right_siblings failed on {}",
-                    v.id
-                );
-                assert_eq!(
-                    new_peaks, expected_new_peaks,
-                    "new_peaks failed on {}",
-                    v.id
-                );
-                assert!(
-                    verify_mmr_consistency(
-                        profile,
-                        old_size,
-                        new_size,
-                        &old_root,
-                        &new_root,
-                        &old_peaks,
-                        &right_sibs,
-                        &new_peaks,
-                    ),
-                    "consistency verification failed on {}",
-                    v.id
-                );
                 mmr_consistency_checked += 1;
             }
             "WormGraph MMR Negative" => {
@@ -452,33 +668,35 @@ fn run_all_39_golden_vectors() {
                 let kind = v.input["kind"].as_str().unwrap();
                 let profile = v.input["profile"].as_str().unwrap();
 
-                let actual = match kind {
-                    "inclusion" => verify_mmr_proof(
-                        profile,
-                        v.input["leaf_hex"].as_str().unwrap(),
-                        v.input["leaf_index"].as_u64().unwrap(),
-                        v.input["total_leaves"].as_u64().unwrap(),
-                        &json_str_array(&v.input["hashes"]),
-                        &json_str_array(&v.input["directions"]),
-                        v.input["expected_root_hex"].as_str().unwrap(),
-                    ),
-                    "consistency" => verify_mmr_consistency(
-                        profile,
-                        v.input["old_size"].as_u64().unwrap(),
-                        v.input["new_size"].as_u64().unwrap(),
-                        v.input["old_root_hex"].as_str().unwrap(),
-                        v.input["new_root_hex"].as_str().unwrap(),
-                        &json_str_array(&v.input["old_peaks"]),
-                        &json_str_array(&v.input["right_siblings"]),
-                        &json_str_array(&v.input["new_peaks"]),
-                    ),
-                    other => panic!("unknown negative vector kind: {other}"),
-                };
-                assert!(
-                    !actual,
-                    "verifier erroneously accepted negative vector {}",
-                    v.id
-                );
+                for (name, verifier) in verifiers {
+                    let actual = match kind {
+                        "inclusion" => verifier.verify_mmr_proof(
+                            profile,
+                            v.input["leaf_hex"].as_str().unwrap(),
+                            v.input["leaf_index"].as_u64().unwrap(),
+                            v.input["total_leaves"].as_u64().unwrap(),
+                            &json_str_array(&v.input["hashes"]),
+                            &json_str_array(&v.input["directions"]),
+                            v.input["expected_root_hex"].as_str().unwrap(),
+                        ),
+                        "consistency" => verifier.verify_mmr_consistency(
+                            profile,
+                            v.input["old_size"].as_u64().unwrap(),
+                            v.input["new_size"].as_u64().unwrap(),
+                            v.input["old_root_hex"].as_str().unwrap(),
+                            v.input["new_root_hex"].as_str().unwrap(),
+                            &json_str_array(&v.input["old_peaks"]),
+                            &json_str_array(&v.input["right_siblings"]),
+                            &json_str_array(&v.input["new_peaks"]),
+                        ),
+                        other => panic!("unknown negative vector kind: {other}"),
+                    };
+                    assert!(
+                        !actual,
+                        "{name} verifier erroneously accepted negative vector {}",
+                        v.id
+                    );
+                }
                 mmr_negative_checked += 1;
             }
             "C2PA Manifest Parsing" => {
@@ -486,20 +704,22 @@ fn run_all_39_golden_vectors() {
                     .as_str()
                     .unwrap_or("");
                 let expected_hash = v.expected_output["claim_hash_hex"].as_str().unwrap_or("");
-                let result = canonicalize_c2pa(&v.input["claim_json"]);
-                if v.id == "C2PA-NEG-001" {
-                    assert_eq!(result, "", "C2PA negative test failed on {}", v.id);
-                } else {
-                    assert_eq!(result, expected, "C2PA failed on {}", v.id);
-                    let claim_bytes = hex::decode(&result).unwrap();
-                    decode_canonical(&claim_bytes)
-                        .expect("C2PA canonical CBOR must decode under AKG-CBOR-v1");
-                    assert_eq!(
-                        blake3_hex(&claim_bytes),
-                        expected_hash,
-                        "C2PA hash failed on {}",
-                        v.id
-                    );
+                for (name, verifier) in verifiers {
+                    let result = verifier.canonicalize_c2pa(&v.input["claim_json"]);
+                    if v.id == "C2PA-NEG-001" {
+                        assert_eq!(result, "", "{name} C2PA negative test failed on {}", v.id);
+                    } else {
+                        assert_eq!(result, expected, "{name} C2PA failed on {}", v.id);
+                        let claim_bytes = hex::decode(&result).unwrap();
+                        decode_canonical(&claim_bytes)
+                            .expect("C2PA canonical CBOR must decode under AKG-CBOR-v1");
+                        assert_eq!(
+                            verifier.blake3_hash(&claim_bytes),
+                            expected_hash,
+                            "{name} C2PA hash failed on {}",
+                            v.id
+                        );
+                    }
                 }
                 c2pa_checked += 1;
             }
