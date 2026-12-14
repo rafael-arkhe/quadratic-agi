@@ -19,7 +19,7 @@ use arkhe_jules_worker::{
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -104,9 +104,12 @@ pub struct JulesSessionExecutor {
 
 impl JulesSessionExecutor {
     pub fn new(api_key: String) -> Self {
-        Self {
-            client: JulesClient::new(api_key),
-        }
+        Self::with_client(JulesClient::new(api_key))
+    }
+
+    /// Cria um executor respaldado por um `JulesClient` já configurado (útil para testes ou URL base customizada).
+    pub fn with_client(client: JulesClient) -> Self {
+        Self { client }
     }
 
     pub fn with_base_url(api_key: String, base_url: impl Into<String>) -> Self {
@@ -282,6 +285,40 @@ impl Drop for ActiveOperationGuard {
     }
 }
 
+struct ReconcileOperationGuard {
+    reconciling: Arc<Mutex<HashSet<ContentHash>>>,
+    op_id: ContentHash,
+}
+
+impl Drop for ReconcileOperationGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .reconciling
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.op_id);
+    }
+}
+
+enum ReconcileClaim {
+    ActiveInDaemon,
+    AlreadyReconciling,
+    Claimed(ReconcileOperationGuard),
+}
+
+#[derive(Clone)]
+struct ReconcileTaskContext {
+    journal: Arc<SqliteJournal>,
+    keys: TrustedKeyRegistry,
+    trust_root_digest: ContentHash,
+    worker_signer: Arc<dyn WorkerSigner>,
+    diff_verifier: Option<Arc<dyn DiffVerifier>>,
+    executor: Arc<dyn SessionExecutor>,
+    review_policy: ReviewPolicy,
+    reconcile_poll_timeout: Duration,
+    reconcile_semaphore: Arc<Semaphore>,
+}
+
 #[derive(Debug, Error)]
 pub enum DaemonInitError {
     #[error("trust root verification failed: {0}")]
@@ -366,7 +403,8 @@ pub struct DaemonService {
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     active_operations: Arc<Mutex<HashSet<ContentHash>>>,
-    reconcile_lock: AsyncMutex<()>,
+    reconciling_operations: Arc<Mutex<HashSet<ContentHash>>>,
+    reconcile_semaphore: Arc<Semaphore>,
     heartbeat: Arc<arkhe_health::heartbeat::HeartbeatLease>,
 }
 
@@ -488,7 +526,8 @@ impl DaemonService {
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             active_operations: Arc::new(Mutex::new(HashSet::new())),
-            reconcile_lock: AsyncMutex::new(()),
+            reconciling_operations: Arc::new(Mutex::new(HashSet::new())),
+            reconcile_semaphore: Arc::new(Semaphore::new(DEFAULT_RECONCILE_CONCURRENCY)),
             heartbeat,
         })
     }
@@ -1198,7 +1237,6 @@ impl DaemonService {
             };
         }
         let _active_guard = ActiveRequestGuard::enter(&self.active_requests);
-        let _reconcile_guard = self.reconcile_lock.lock().await;
 
         let _ = self.journal.expire_stale_leases_now();
 
