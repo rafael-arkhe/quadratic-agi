@@ -64,9 +64,9 @@ ruff check .
 ruff format --check .
 ```
 
-## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)
+## Camada P2P Consolidada (`rafael-arkhe/arkhe-chain/p2p/`)
 
-Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Os artefatos históricos restantes permanecem somente para consulta em `archive/arkhe-agi-p2p/`, sem manifesto `Cargo.toml` raiz e sem workflows ativos de Cargo ou `maturin` neste repositório.
+Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Não há workspace P2P nem workflows ativos de Cargo ou `maturin` para P2P neste repositório; qualquer artefato histórico anterior deve ser consultado exclusivamente no histórico do Git.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 

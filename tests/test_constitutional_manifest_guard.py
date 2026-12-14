@@ -21,14 +21,12 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         (target / "locales").mkdir(parents=True)
         (target / "docs").mkdir(parents=True)
         (target / "arkhe").mkdir(parents=True)
-        (target / "arkhe-agi-p2p").mkdir(parents=True)
 
         shutil.copy2(ROOT / "architecture-registry.toml", target / "architecture-registry.toml")
         shutil.copy2(ROOT / "locales/pt-BR.json", target / "locales/pt-BR.json")
         shutil.copy2(ROOT / "locales/en-US.json", target / "locales/en-US.json")
         shutil.copy2(ROOT / "docs/ARCHITECTURE.md", target / "docs/ARCHITECTURE.md")
         shutil.copy2(ROOT / "arkhe/Cargo.toml", target / "arkhe/Cargo.toml")
-        shutil.copy2(ROOT / "arkhe-agi-p2p/Cargo.toml", target / "arkhe-agi-p2p/Cargo.toml")
 
     def test_repository_passes_constitutional_manifest_guard(self) -> None:
         errors = check_architecture_registry.validate_repository(
