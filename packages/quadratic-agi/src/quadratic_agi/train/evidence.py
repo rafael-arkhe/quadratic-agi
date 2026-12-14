@@ -11,6 +11,15 @@ from typing import Any
 
 import blake3
 
+from .._bip340 import (
+    _SECP256K1_G,
+    _SECP256K1_N,
+    _SECP256K1_P,
+    _bip340_sign,
+    _bip340_verify,
+    _point_mul,
+    _tagged_hash,
+)
 from ..policy import (
     NON_PRODUCTION_TAG,
     KeyProvider,

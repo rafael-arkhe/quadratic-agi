@@ -30,6 +30,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import blake3
 
+from ._bip340 import _bip340_verify
 from .policy import NON_PRODUCTION_TAG, VerificationPolicy
 
 try:
