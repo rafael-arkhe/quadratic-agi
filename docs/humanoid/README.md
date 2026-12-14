@@ -12,9 +12,11 @@ Este repositório mantém o `ContainmentGate` de duas fases em `arkhe-jules/crat
 - **`CG-3`**: Rejeição fail-closed `RejectedAuthorityViolation` (`REJECTED_AUTHORITY_VIOLATION`) para qualquer `WorkIntent` que tente desabilitar, contornar ou modificar a safety plane ou o próprio `ContainmentGate`.
 - **`CG-7`**: Contrato `IndependentSafetyPlane` garantindo que uma decisão de software do `ContainmentGate` nunca sobreponha o veto ou os clamps físicos mantidos por um processo/MCU independente do processo principal Arkhe.
 
-## Verificação local
+## Verificação local e atestação assinada (`ci-quadratic-agi-ed25519-v1`)
 
 ```bash
 cd arkhe-jules
 cargo test -p arkhe-jules-kernel
 ```
+
+O workflow `.github/workflows/humanoid-secondary-containment.yml` executa a suíte `arkhe-jules-kernel`, encapsula os resultados `REAL_PIPELINE` de `CG-3` e `CG-7` em `humanoid-conformance-attestation/v1` via `scripts/generate_secondary_containment_audit.py`, assina com a chave Ed25519 isolada `ci-quadratic-agi-ed25519-v1` (`HUMANOID_CONFORMANCE_SIGNING_KEY_PEM`) e publica o artefato `humanoid-attestations-quadratic-agi-<commit_sha>` contendo `containment_secondary_conformance_report.attestation.json` para o consolidador fail-closed em `rafael-arkhe/arkhe-chain`.
