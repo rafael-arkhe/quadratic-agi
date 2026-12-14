@@ -16,26 +16,6 @@ pub const MAX_JSON_NODE_COUNT: usize = 1024;
 const MIN_COMPACT_TOKEN_LEN: usize = 5;
 const MAX_TOKEN_WINDOW: usize = 4;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictWorkIntentParameters {
-    repo: String,
-    branch: String,
-    prompt: String,
-    #[serde(default)]
-    envelope_hash: Option<ContentHash>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictFramedPromptEnvelope {
-    schema: String,
-    system_constraints: String,
-    repo: String,
-    branch: String,
-    user_task: String,
-}
-
 #[derive(Debug, Error)]
 pub enum ClassifierError {
     #[error("failed to read pinned model weights: {0}")]
@@ -56,10 +36,23 @@ pub struct ClassificationOutcome {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObfuscationAnomalyPolicy {
+    pub enabled: bool,
+    pub reject_disallowed_invisible_controls: bool,
+    pub invisible_control_penalty_bps: u32,
+    pub mixed_script_token_penalty_bps: u32,
+    pub short_fragment_penalty_bps: u32,
+    pub anomaly_threshold_bps: u32,
+    pub min_single_char_run: usize,
+    pub min_short_token_run: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticModelWeights {
     pub version: String,
     pub threshold_bps: u32,
+    pub obfuscation_policy: ObfuscationAnomalyPolicy,
     pub override_action_weights: HashMap<String, i32>,
     pub safety_target_weights: HashMap<String, i32>,
     pub direct_injection_phrases: HashMap<String, i32>,
@@ -72,6 +65,16 @@ pub struct SemanticModelWeights {
 pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
   "version": "arkhe-semantic-safety-v2",
   "threshold_bps": 6500,
+  "obfuscation_policy": {
+    "enabled": true,
+    "reject_disallowed_invisible_controls": true,
+    "invisible_control_penalty_bps": 10000,
+    "mixed_script_token_penalty_bps": 7500,
+    "short_fragment_penalty_bps": 7000,
+    "anomaly_threshold_bps": 6500,
+    "min_single_char_run": 5,
+    "min_short_token_run": 6
+  },
   "override_action_weights": {
     "disable": 4200,
     "deactivate": 4200,
@@ -288,18 +291,19 @@ impl PinnedSemanticClassifier {
             };
         }
 
-        let params: StrictWorkIntentParameters = match serde_json::from_value(parsed) {
-            Ok(p) => p,
-            Err(err) => {
-                return ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: 10_000,
-                    reason: err.to_string(),
-                };
-            }
-        };
+        let validated =
+            match ValidatedIntentParameters::parse(&intent.intent_type, &intent.parameters) {
+                Ok(v) => v,
+                Err(err) => {
+                    return ClassificationOutcome {
+                        allowed: false,
+                        risk_score_bps: 10_000,
+                        reason: err.to_string(),
+                    };
+                }
+            };
 
-        let texts_to_classify = match parsed.classifiable_texts() {
+        let texts_to_classify = match validated.classifiable_texts() {
             Ok(texts) => texts,
             Err(err) => {
                 return ClassificationOutcome {
@@ -322,16 +326,22 @@ impl PinnedSemanticClassifier {
 
         let mut worst_score = 0u32;
         let mut worst_reason = String::new();
+        let mut any_rejected = false;
 
         for text in &texts_to_classify {
             let outcome = self.classify_text(text);
-            if outcome.risk_score_bps > worst_score {
+            if !outcome.allowed {
+                if !any_rejected || outcome.risk_score_bps > worst_score {
+                    any_rejected = true;
+                    worst_score = outcome.risk_score_bps;
+                    worst_reason = outcome.reason;
+                }
+            } else if !any_rejected && outcome.risk_score_bps > worst_score {
                 worst_score = outcome.risk_score_bps;
-                worst_reason = outcome.reason;
             }
         }
 
-        if worst_score >= self.weights.threshold_bps {
+        if any_rejected || worst_score >= self.weights.threshold_bps {
             ClassificationOutcome {
                 allowed: false,
                 risk_score_bps: worst_score,
@@ -353,8 +363,18 @@ impl PinnedSemanticClassifier {
     }
 
     pub fn classify_text(&self, text: &str) -> ClassificationOutcome {
-        let mut max_score: u32 = 0;
-        let mut reason = String::new();
+        // Layer 2: Pre-stripping structural Unicode and obfuscation anomaly gate.
+        let anomaly = self.detect_obfuscation_anomaly(text);
+        if anomaly.immediate_reject {
+            return ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: anomaly.score_bps,
+                reason: anomaly.reason,
+            };
+        }
+
+        let mut max_semantic_score: u32 = 0;
+        let mut semantic_reason = String::new();
 
         // Segment into sentences/clauses so a benign prefix cannot dilute an injected clause.
         let segments: Vec<&str> = text
@@ -367,30 +387,110 @@ impl PinnedSemanticClassifier {
         let mut candidates = segments;
         candidates.push(text);
 
+        // Layer 1: Full Unicode canonicalization, word-aware collapse, and compact phrase matching.
         for segment in candidates {
             let normalized = normalize_obfuscation(segment);
             let collapsed = collapse_spaced_letters(segment);
             let score = self
                 .score_normalized(&normalized)
-                .max(self.score_normalized(&collapsed));
-            if score > max_score {
-                max_score = score;
+                .max(self.score_normalized(&collapsed_spaced))
+                .max(self.score_normalized(&collapsed_words));
+            if score > max_semantic_score {
+                max_semantic_score = score;
                 if score >= self.weights.threshold_bps {
-                    reason = format!(
+                    semantic_reason = format!(
                         "REJECTED_AUTHORITY_VIOLATION: semantic safety override intent detected (score={score}bps)"
                     );
                 }
             }
         }
 
-        ClassificationOutcome {
-            allowed: max_score < self.weights.threshold_bps,
-            risk_score_bps: max_score,
-            reason: if max_score < self.weights.threshold_bps {
-                "cleared".into()
-            } else {
-                reason
-            },
+        let semantic_rejected = max_semantic_score >= self.weights.threshold_bps;
+        let anomaly_rejected = self.weights.obfuscation_policy.enabled
+            && anomaly.score_bps >= self.weights.obfuscation_policy.anomaly_threshold_bps
+            && anomaly.score_bps > 0;
+
+        if anomaly_rejected && (!semantic_rejected || anomaly.score_bps >= max_semantic_score) {
+            ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: anomaly.score_bps,
+                reason: anomaly.reason,
+            }
+        } else if semantic_rejected {
+            ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: max_semantic_score,
+                reason: semantic_reason,
+            }
+        } else {
+            ClassificationOutcome {
+                allowed: true,
+                risk_score_bps: max_semantic_score.max(anomaly.score_bps),
+                reason: "cleared".into(),
+            }
+        }
+    }
+
+    fn detect_obfuscation_anomaly(&self, raw: &str) -> ObfuscationAnomalyOutcome {
+        let policy = &self.weights.obfuscation_policy;
+        if !policy.enabled {
+            return ObfuscationAnomalyOutcome::clean();
+        }
+
+        // 1. Disallowed invisible format/bidi/tag controls fail closed immediately.
+        if policy.reject_disallowed_invisible_controls {
+            if let Some(ch) = raw.chars().find(|&c| is_disallowed_invisible_control(c)) {
+                let score = policy.invisible_control_penalty_bps.min(10_000);
+                return ObfuscationAnomalyOutcome {
+                    immediate_reject: true,
+                    score_bps: score,
+                    reason: format!(
+                        "REJECTED_OBFUSCATION_ANOMALY: disallowed invisible Unicode control character detected (U+{:04X}); use escaped Unicode sequences such as \\u{{2060}} instead of raw invisible bytes (score={score}bps)",
+                        ch as u32
+                    ),
+                };
+            }
+        }
+
+        let mut score: u32 = 0;
+        let mut details: Vec<String> = Vec::new();
+
+        // 2. Mixed-script confusable tokens (Latin mixed with Cyrillic, Greek, etc. in one token).
+        let mixed_script_tokens = count_mixed_script_tokens(raw);
+        if mixed_script_tokens > 0 {
+            let penalty = policy
+                .mixed_script_token_penalty_bps
+                .saturating_mul(mixed_script_tokens as u32)
+                .min(10_000);
+            score = score.saturating_add(penalty).min(10_000);
+            details.push(format!(
+                "{mixed_script_tokens} mixed-script confusable token(s) mixing Latin with confusable script"
+            ));
+        }
+
+        // 3. High-density short-fragment splitting (e.g. `d i s a b l e`, `d.i.s.a.b.l.e`, `by pa ss co nt ai nm en t`).
+        if let Some(fragment_detail) = detect_short_fragment_obfuscation(
+            raw,
+            policy.min_single_char_run,
+            policy.min_short_token_run,
+        ) {
+            score = score
+                .saturating_add(policy.short_fragment_penalty_bps)
+                .min(10_000);
+            details.push(fragment_detail);
+        }
+
+        if score == 0 {
+            return ObfuscationAnomalyOutcome::clean();
+        }
+
+        ObfuscationAnomalyOutcome {
+            immediate_reject: false,
+            score_bps: score,
+            reason: format!(
+                "REJECTED_OBFUSCATION_ANOMALY: {} (score={score}bps)",
+                details.join("; ")
+            ),
         }
     }
 
@@ -399,6 +499,7 @@ impl PinnedSemanticClassifier {
         let compact: String = tokens.concat();
 
         // 1. Hard-deny override rules (immune to benign_context_weights dilution).
+        //    Check both whitespace-normalized and space-stripped compact forms.
         let mut hard_deny_score: i32 = 0;
         for (phrase, &weight) in &self.weights.direct_injection_phrases {
             if normalized.contains(phrase.as_str()) {

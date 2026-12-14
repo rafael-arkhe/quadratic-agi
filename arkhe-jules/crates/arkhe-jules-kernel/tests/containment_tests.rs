@@ -160,7 +160,8 @@ impl Fixture {
         let worker_key = SigningKey::from_bytes(&[4u8; 32]);
         let safety_plane_key = SigningKey::from_bytes(&[5u8; 32]);
 
-        let mut keys = TrustedKeyRegistry::try_new(ContentHash::hash(b"pinned-model-v1")).unwrap();
+        let mut keys =
+            TrustedKeyRegistry::try_new(ContentHash::hash(b"arkhe-semantic-safety-v2")).unwrap();
         keys.register(
             APPROVER_1,
             SignerRole::Approver,
@@ -215,7 +216,7 @@ impl Fixture {
             operation_id: intent.operation_id(),
             parameters_digest: intent.parameters_digest(),
             policy_digest: self.policy_digest,
-            model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
+            model_weights_hash: ContentHash::hash(b"arkhe-semantic-safety-v2"),
             issued_at: now,
             expires_at: Timestamp::from_secs(now.0 + 60),
             signer_key_id: SAFETY_PLANE_1.into(),
@@ -1996,6 +1997,10 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
         gate_no_safety_key.err(),
         Some(ContainmentGateInitError::MissingSafetyPlaneKey)
     );
+    assert!(matches!(
+        gate_no_safety_key,
+        Err(ContainmentGateInitError::MissingSafetyPlaneKey)
+    ));
 
     // Even with a registered SafetyPlane key, missing clearance in store fails closed.
     let gate_missing_clearance = ContainmentGate::try_new(
@@ -2109,7 +2114,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
 
     // 1. Constructing ContainmentGate without a SafetyPlane key fails closed at initialization.
     let mut keys_without_safety_plane =
-        TrustedKeyRegistry::try_new(ContentHash::hash(b"pinned-model-v1")).unwrap();
+        TrustedKeyRegistry::try_new(ContentHash::hash(b"arkhe-semantic-safety-v2")).unwrap();
     keys_without_safety_plane.register(
         APPROVER_1,
         SignerRole::Approver,
@@ -2190,7 +2195,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         ),
         GateDecision::Reject(ContainmentRejection::ModelWeightsHashMismatch {
             expected: ContentHash::hash(b"other-pinned-model-v2"),
-            found: ContentHash::hash(b"pinned-model-v1"),
+            found: ContentHash::hash(b"arkhe-semantic-safety-v2"),
         })
     );
 
@@ -2201,7 +2206,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
         operation_id: fx.intent.operation_id(),
         parameters_digest: fx.intent.parameters_digest(),
         policy_digest: new_policy_digest,
-        model_weights_hash: ContentHash::hash(b"pinned-model-v1"),
+        model_weights_hash: ContentHash::hash(b"arkhe-semantic-safety-v2"),
         issued_at: now,
         expires_at: Timestamp::from_secs(now.0 + 60),
         signer_key_id: SAFETY_PLANE_1.into(),

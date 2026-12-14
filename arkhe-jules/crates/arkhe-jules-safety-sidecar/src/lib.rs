@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
 
-pub use classifier::{default_model_weights_hash, ClassificationOutcome, SemanticModelWeights};
+pub use classifier::{
+    default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
+    SemanticModelWeights,
+};
 pub use ipc::{
     bind_sidecar_unix_listener, run_sidecar_unix_server, UnixSafetyPlaneClient,
     DEFAULT_SIDECAR_TIMEOUT,

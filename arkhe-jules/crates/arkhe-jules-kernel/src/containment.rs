@@ -1095,7 +1095,7 @@ impl ContainmentGate {
             return GateDecision::Reject(ContainmentRejection::RejectedAuthorityViolation);
         }
 
-        let clearance_key = safety_clearance_evidence_hash(
+        let clearance_key = crate::evidence::safety_clearance_evidence_hash(
             &intent.operation_id(),
             &intent.parameters_digest(),
             &self.policy_digest,
