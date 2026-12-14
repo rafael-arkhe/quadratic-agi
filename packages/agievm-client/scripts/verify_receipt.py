@@ -92,9 +92,7 @@ def _parse_hex_bytes(value: str | bytes, field_name: str, expected_len: int | No
         raise TypeError(f"Campo '{field_name}' deve ser string hexadecimal ou bytes")
 
     if expected_len is not None and len(raw) != expected_len:
-        raise ValueError(
-            f"Campo '{field_name}' deve ter {expected_len} bytes (obtido {len(raw)})"
-        )
+        raise ValueError(f"Campo '{field_name}' deve ter {expected_len} bytes (obtido {len(raw)})")
     return raw
 
 
@@ -219,18 +217,14 @@ def verify_receipt_against_web3(
         )
 
     # 3. Resolução opcional via ModelRegistry + validação de endereço do modelo
-    model_address = Web3.to_checksum_address(
-        model_address_override or receipt["model_address"]
-    )
+    model_address = Web3.to_checksum_address(model_address_override or receipt["model_address"])
     registry_addr = model_registry_override or receipt.get("model_registry_address")
     if registry_addr:
         registry = w3.eth.contract(
             address=Web3.to_checksum_address(registry_addr),
             abi=MODEL_REGISTRY_ABI,
         )
-        resolved = Web3.to_checksum_address(
-            registry.functions.resolve(derived_model_id).call()
-        )
+        resolved = Web3.to_checksum_address(registry.functions.resolve(derived_model_id).call())
         if resolved != model_address:
             raise ValueError(
                 f"Divergência no ModelRegistry: resolve(model_id)={resolved} "

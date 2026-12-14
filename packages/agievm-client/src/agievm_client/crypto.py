@@ -163,11 +163,7 @@ def is_low_s_signature(signature: bytes) -> bool:
     if len(signature) != 65:
         return False
     r, s, v = unpack_signature(signature)
-    return (
-        1 <= r < SECP256K1_N
-        and 1 <= s <= SECP256K1_HALF_N
-        and v in (27, 28)
-    )
+    return 1 <= r < SECP256K1_N and 1 <= s <= SECP256K1_HALF_N and v in (27, 28)
 
 
 def make_malleable_high_s_signature(signature: bytes) -> bytes:

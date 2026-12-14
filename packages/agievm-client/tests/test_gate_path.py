@@ -44,9 +44,7 @@ SIGNER_PK = "0x" + f"{0xA11CE:064x}"
 OTHER_PK = "0x" + f"{0xB0B:064x}"
 
 GATE_ADDRESS = Web3.to_checksum_address("0x5FC8d32690cc91D4c39d9d3abcBD16989F875707")
-MODEL_REGISTRY_ADDRESS = Web3.to_checksum_address(
-    "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0"
-)
+MODEL_REGISTRY_ADDRESS = Web3.to_checksum_address("0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0")
 # Front door Arbitrum Sepolia / endereço determinístico de modelo para testes.
 MODEL_ADDRESS = Web3.to_checksum_address("0x3165ad0000000000000000000000000000000001")
 
@@ -119,7 +117,9 @@ class _MockArbitrumSepoliaRPC:
             )
             return "0x" + encoded.hex()
 
-        raise ValueError(f"Chamada eth_call não suportada: to={to_addr}, selector=0x{selector.hex()}")
+        raise ValueError(
+            f"Chamada eth_call não suportada: to={to_addr}, selector=0x{selector.hex()}"
+        )
 
     def __enter__(self) -> Self:
         rpc = self
@@ -562,7 +562,9 @@ def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
     assert VERIFY_RECEIPT_SCRIPT.is_file()
     imported = _collect_imported_modules(VERIFY_RECEIPT_SCRIPT)
     forbidden = [mod for mod in imported if mod.startswith("arkhe")]
-    assert forbidden == [], f"Importações proibidas 'arkhe*' encontradas em verify_receipt.py: {forbidden}"
+    assert forbidden == [], (
+        f"Importações proibidas 'arkhe*' encontradas em verify_receipt.py: {forbidden}"
+    )
 
     # Confirma também que nenhum módulo do pacote agievm_client importa arkhe*
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
