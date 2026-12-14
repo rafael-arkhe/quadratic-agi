@@ -1,0 +1,119 @@
+"""Testes unitários para o guarda de manifestos Cargo (`scripts/check_cargo_manifests.py`)."""
+
+from __future__ import annotations
+
+import io
+import pathlib
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+from scripts import check_cargo_manifests
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class TestCheckCargoManifests(unittest.TestCase):
+    def test_repository_manifests_pass(self) -> None:
+        manifest_count, errors = check_cargo_manifests.check_manifests(REPO_ROOT)
+        self.assertGreater(manifest_count, 0)
+        self.assertEqual(errors, [])
+
+    def test_detects_missing_workspace_dependency_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            manifest = root / "arkhe" / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(
+                '[workspace]\nmembers = []\n\n[workspace.dependencies]\narkhe-mmr = { path = "../crates/arkhe-mmr" }\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = check_cargo_manifests.main(["--root", str(root)])
+
+            self.assertEqual(code, 1)
+            output = stderr.getvalue()
+            self.assertIn("arkhe/Cargo.toml", output)
+            self.assertIn("arkhe-mmr", output)
+            self.assertIn("../crates/arkhe-mmr", output)
+
+    def test_detects_directory_without_cargo_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "crates" / "empty-dep").mkdir(parents=True)
+            manifest = root / "crates" / "app" / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(
+                '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nempty-dep = { path = "../empty-dep" }\n',
+                encoding="utf-8",
+            )
+
+            _, errors = check_cargo_manifests.check_manifests(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("crates/app/Cargo.toml", errors[0])
+            self.assertIn("empty-dep", errors[0])
+            self.assertIn("Cargo.toml", errors[0])
+
+    def test_detects_missing_path_in_target_and_patch_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            manifest = root / "Cargo.toml"
+            manifest.write_text(
+                """
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dev-dependencies]
+dev-missing = { path = "crates/dev-missing" }
+
+[target.'cfg(unix)'.dependencies]
+unix-missing = { path = "crates/unix-missing" }
+
+[patch.crates-io]
+patched-missing = { path = "crates/patched-missing" }
+""",
+                encoding="utf-8",
+            )
+
+            _, errors = check_cargo_manifests.check_manifests(root)
+            self.assertEqual(len(errors), 3)
+            joined = "\n".join(errors)
+            self.assertIn("dev-missing", joined)
+            self.assertIn("unix-missing", joined)
+            self.assertIn("patched-missing", joined)
+
+    def test_ignores_archive_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            archived = root / "archive" / "legacy" / "Cargo.toml"
+            archived.parent.mkdir(parents=True)
+            archived.write_text(
+                '[dependencies]\nbroken = { path = "../does-not-exist" }\n',
+                encoding="utf-8",
+            )
+
+            valid_dep = root / "crates" / "dep" / "Cargo.toml"
+            valid_dep.parent.mkdir(parents=True)
+            valid_dep.write_text(
+                '[package]\nname = "dep"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            valid_app = root / "crates" / "app" / "Cargo.toml"
+            valid_app.parent.mkdir(parents=True)
+            valid_app.write_text(
+                '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n',
+                encoding="utf-8",
+            )
+
+            manifest_count, errors = check_cargo_manifests.check_manifests(root)
+            self.assertEqual(manifest_count, 2)
+            self.assertEqual(errors, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

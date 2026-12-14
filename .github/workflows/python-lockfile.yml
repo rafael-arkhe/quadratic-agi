@@ -1,0 +1,53 @@
+name: Python Lockfile
+
+on:
+  push:
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
+    paths:
+      - "pyproject.toml"
+      - "packages/**/pyproject.toml"
+      - "tools/**/pyproject.toml"
+      - "causal-topological-blockchain/pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/python-lockfile.yml"
+  pull_request:
+    paths:
+      - "pyproject.toml"
+      - "packages/**/pyproject.toml"
+      - "tools/**/pyproject.toml"
+      - "causal-topological-blockchain/pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/python-lockfile.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check-uv-lock:
+    name: Verify uv.lock Consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Check uv.lock consistency
+        run: uv lock --check
+
+      - name: Dry-run locked dev dependency sync
+        run: uv sync --locked --only-group dev --no-install-workspace --dry-run

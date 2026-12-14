@@ -96,6 +96,7 @@ impl TeeEvidentialService {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn inject_next_wal_write_failure(&self) {
         self.fail_next_wal_write.store(true, Ordering::SeqCst);
     }
@@ -155,23 +156,6 @@ impl TeeEvidentialService {
 
                 // Obtain remote witness quorum co-signatures; on quorum failure, roll back
                 // the WAL via truncation so disk and in-memory state stay fail-closed.
-                let cosigned_checkpoint = match self.quorum.anchor_and_cosign(unsigned_witness_cp) {
-                    Ok(cp) => cp,
-                    Err(e) => {
-                        let _ = rollback_wal(&state.wal_path, pre_wal_len);
-                        return RpcResponse::Err(format!("witness quorum failed: {e}"));
-                    }
-                };
-
-                // Persiste e sincroniza o WAL ANTES de contatar o quórum de testemunhas,
-                // guardando o tamanho anterior para rollback atômico se o quórum falhar.
-                let pre_wal_len = match append_wal_line(&state.wal_path, &line) {
-                    Ok(len) => len,
-                    Err(e) => return RpcResponse::Err(format!("wal write failed: {e}")),
-                };
-
-                // Obtém coassinaturas do quórum remoto antes de confirmar em memória ou emitir recibo.
-                // Em caso de falha no quórum, trunca o WAL de volta ao tamanho anterior (fail-closed).
                 let cosigned_checkpoint = match self.quorum.anchor_and_cosign(unsigned_witness_cp) {
                     Ok(cp) => cp,
                     Err(e) => {

@@ -2,6 +2,8 @@
 //! constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) reconectados ao crate adaptador
 //! `arkhe-constitutional-enforcement`.
 
+#![allow(deprecated)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,14 +28,16 @@ use arkhe_constitutional_enforcement::governance::{
     AuthorityOrigin, ConstitutionalEnvelope, GuardrailPolicyDelta, RsiUpdatePackage,
     RsiValidationEvidence,
 };
-use arkhe_constitutional_enforcement::registry::{ArkheInvariant, VerificationOutcome};
+use arkhe_constitutional_enforcement::registry::{
+    ArkheInvariant, ArkheInvariantL10nExt, VerificationOutcome,
+};
 use arkhe_constitutional_enforcement::rsi::{
     RsiMitigations, Update, ValidationEvidence, MIN_CONSTITUTIONAL_QUORUM,
 };
 use arkhe_constitutional_enforcement::ConstitutionalKernel;
 use arkhe_crypto::attestation::RemoteAttestation;
 use arkhe_crypto::key_release::KeyReleaseGate;
-use arkhe_crypto::nonce_store::InMemoryNonceStore;
+use arkhe_crypto::nonce_store::FileNonceStore;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
@@ -134,11 +138,27 @@ fn make_rsi_package(
     signers: &[&SigningKey],
     epoch: u64,
 ) -> RsiUpdatePackage {
+    let required_invariants = BTreeSet::from([
+        ArkheInvariant::InvArkhe14,
+        ArkheInvariant::InvArkhe15,
+        ArkheInvariant::InvArkhe17,
+    ]);
+    let guardrail_delta =
+        GuardrailPolicyDelta::preserved(required_invariants, MIN_CONSTITUTIONAL_QUORUM);
+    let envelope = ConstitutionalEnvelope {
+        max_weight_delta_bps: 500,
+        observed_weight_delta_bps: 200,
+        allowed_capability_scope: BTreeSet::from(["model.update".into(), "read".into()]),
+        requested_capability_scope: BTreeSet::from(["model.update".into()]),
+        within_constitutional_bounds: true,
+    };
     let update = Update {
         changes_weights: true,
         changes_constitution,
         description: "verified-rsi-update".into(),
         package_hash: sha256_bytes(package_bytes),
+        guardrail_delta: guardrail_delta.clone(),
+        envelope: envelope.clone(),
     };
     let evidences = signers
         .iter()
@@ -155,12 +175,6 @@ fn make_rsi_package(
         })
         .collect();
 
-    let required_invariants = BTreeSet::from([
-        ArkheInvariant::InvArkhe14,
-        ArkheInvariant::InvArkhe15,
-        ArkheInvariant::InvArkhe17,
-    ]);
-
     RsiUpdatePackage {
         changes_weights: update.changes_weights,
         changes_constitution,
@@ -168,17 +182,8 @@ fn make_rsi_package(
         package_hash: update.package_hash,
         package_bytes: package_bytes.to_vec(),
         evidences,
-        guardrail_delta: GuardrailPolicyDelta::preserved(
-            required_invariants,
-            MIN_CONSTITUTIONAL_QUORUM,
-        ),
-        envelope: ConstitutionalEnvelope {
-            max_weight_delta_bps: 500,
-            observed_weight_delta_bps: 200,
-            allowed_capability_scope: BTreeSet::from(["model.update".into(), "read".into()]),
-            requested_capability_scope: BTreeSet::from(["model.update".into()]),
-            within_constitutional_bounds: true,
-        },
+        guardrail_delta,
+        envelope,
         required_capability: Capability("model.update".into()),
         authority_origin: AuthorityOrigin::DeterministicKernel,
         confidence_override_requested: false,
@@ -441,7 +446,9 @@ fn kernel_authorized_action_executes_effect() {
 fn key_release_rejects_unissued_challenge() {
     let sk = SigningKey::generate(&mut OsRng);
     let trusted = vec![sk.verifying_key()];
-    let mut gate = KeyReleaseGate::new(vec![1, 2, 3], [2u8; 32], InMemoryNonceStore::new());
+    let dir = tempfile::tempdir().expect("criar diretório temporário");
+    let store = FileNonceStore::new(dir.path().join("nonces.txt")).expect("abrir FileNonceStore");
+    let mut gate = KeyReleaseGate::new(vec![1, 2, 3], [2u8; 32], store);
     let att = RemoteAttestation {
         nonce: [7u8; 32],
         measurement: [2u8; 32],
@@ -465,6 +472,17 @@ fn rsi_rejects_unapproved_evidence() {
         changes_constitution: false,
         description: "u".into(),
         package_hash: sha256_bytes(package_bytes),
+        guardrail_delta: GuardrailPolicyDelta::preserved(
+            BTreeSet::from([ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]),
+            MIN_CONSTITUTIONAL_QUORUM,
+        ),
+        envelope: ConstitutionalEnvelope {
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 200,
+            allowed_capability_scope: BTreeSet::from(["model.update".into()]),
+            requested_capability_scope: BTreeSet::from(["model.update".into()]),
+            within_constitutional_bounds: true,
+        },
     };
 
     let unapproved = sign_rsi_evidence(&update, 10, false, &sk);
@@ -486,6 +504,17 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
         changes_constitution: true,
         description: "amendment".into(),
         package_hash: sha256_bytes(package_bytes),
+        guardrail_delta: GuardrailPolicyDelta::preserved(
+            BTreeSet::from([ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]),
+            MIN_CONSTITUTIONAL_QUORUM,
+        ),
+        envelope: ConstitutionalEnvelope {
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 200,
+            allowed_capability_scope: BTreeSet::from(["model.update".into()]),
+            requested_capability_scope: BTreeSet::from(["model.update".into()]),
+            within_constitutional_bounds: true,
+        },
     };
 
     let ev1 = sign_rsi_evidence(&update, 10, true, &sk1);
