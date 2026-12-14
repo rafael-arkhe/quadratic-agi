@@ -1,6 +1,6 @@
 # Arkhe MMR Profile v1 (AKG-MMR-v1) — SUPERSEDED
 
-Language: [Português (canonical)](../../../spec/mmr-profile-v1.md) | English (reference mirror)
+Language: [Português (referência)](../../pt-br/spec/mmr-profile-v1.md) | English (reference mirror)
 
 > **Status: SUPERSEDED.** This document is superseded by [`spec/mmr-profile-v2.md`](../../../spec/mmr-profile-v2.md) (**`AKG-MMR-v2`**), which freezes the single canonical specification for leaves, internal nodes, right-to-left peak bagging, O(log N) inclusion proofs, O(log N) M-to-N consistency proofs, and strict no-panic input validation across all native, mobile, and WASM stacks.
 >

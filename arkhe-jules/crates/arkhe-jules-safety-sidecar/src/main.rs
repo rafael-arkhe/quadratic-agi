@@ -2,11 +2,11 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    bind_sidecar_unix_listener, run_sidecar_unix_server, SafetyPlaneSidecar,
-    DEFAULT_CLEARANCE_TTL_SECS,
+    bind_sidecar_unix_listener, run_sidecar_unix_server, SafetyEpochLeaseVerifier,
+    SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_CLEARANCE_TTL_SECS,
 };
 use clap::Parser;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,6 +39,15 @@ struct SidecarCli {
     /// (ou variável ARKHE_SAFETY_DAEMON_SOCKET).
     #[arg(long)]
     safety_daemon_socket: Option<PathBuf>,
+    /// Caminho do barramento local em memória compartilhada para `SafetyEpochLease`.
+    #[arg(long)]
+    lease_path: Option<PathBuf>,
+    /// Identificador da chave pública Ed25519 do distribuidor de concessões.
+    #[arg(long)]
+    lease_key_id: Option<String>,
+    /// Chave pública Ed25519 (32 bytes hex) para verificar `SafetyEpochLease`.
+    #[arg(long)]
+    lease_verifying_key_hex: Option<String>,
 }
 
 fn decode_32_hex(input: &str, label: &str) -> Result<[u8; 32]> {
@@ -104,6 +113,32 @@ async fn main() -> Result<()> {
             daemon_socket,
             arkhe_jules_safety_sidecar::DEFAULT_SIDECAR_TIMEOUT,
         );
+    }
+    let lease_path = cli.lease_path.or_else(|| {
+        std::env::var("ARKHE_SAFETY_LEASE_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(lease_path) = lease_path {
+        let vk_hex = cli
+            .lease_verifying_key_hex
+            .or_else(|| std::env::var("ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX").ok())
+            .filter(|s| !s.trim().is_empty())
+            .context("--lease-verifying-key-hex ou ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX obrigatório com --lease-path")?;
+        let lease_key_id = cli
+            .lease_key_id
+            .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "lease-signer-v1".to_string());
+        let vk_bytes = decode_32_hex(&vk_hex, "lease_verifying_key_hex")?;
+        let vk = VerifyingKey::from_bytes(&vk_bytes)
+            .map_err(|e| anyhow::anyhow!("chave pública Ed25519 de lease inválida: {e}"))?;
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key(lease_key_id, vk)
+                .with_bus(SharedMemoryLeaseBus::new(lease_path)),
+        );
+        sidecar = sidecar.with_lease_verifier(verifier);
     }
     let sidecar = Arc::new(sidecar);
 
