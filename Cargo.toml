@@ -31,6 +31,7 @@ members = [
 ]
 exclude = [
     "arkhe/crates/arkhe-rfc0002-attestation",
+    "packages/arkhe-attestation",
 ]
 
 [workspace.package]
