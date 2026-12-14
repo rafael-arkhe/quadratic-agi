@@ -818,6 +818,14 @@ O argumento de inserção:
 
 - **Nuvem soberana** resolve jurisdição e localização (contrato)
 - **Arkhe** adiciona prova verificável de controle (criptografia)
+
+### 8.5 Marco M6: Conformidade Verificável com LGPD e Decreto nº 13.135/2026
+
+Para sair do nível conceitual e estabelecer controles auditáveis de conformidade regulatória no Brasil, o **Marco M6** vincula os recibos criptográficos do Estágio 0 (`SealedReceipt` em `arkhe-chain/contracts/agi-n1/ActionGate.sol`) e dos Estágios 1 a 3 às exigências da **LGPD (Lei nº 13.709/2018)** e do **Decreto nº 13.135/2026**:
+
+- **Matriz de rastreabilidade (`docs/compliance/m6/matriz-rastreabilidade-m6.json`)**: mapeia 100% dos controles da LGPD (Arts. 6º, 7º, 8º, 9º, 20, 37, 46 e 50) e do Decreto nº 13.135/2026 (governança de versões exatas de modelos com `pin`/`promote`/`resolve`, supervisão humana significativa com `HumanDecision`, gestão de risco fail-closed e verificação externa independente) aos campos dos recibos e testes automatizados em CI.
+- **Registro de base legal e finalidade (`docs/compliance/m6/registro-base-legal-finalidade.json`)**: formaliza finalidade, base legal, retenção e a regra constitucional de que dados pessoais brutos nunca entram on-chain (apenas hashes e metadados de `consent_scope`).
+- **Trilha de auditoria independente (`scripts/verify_m6_compliance.py` e `scripts/verify_agi_n1_receipts.py`)**: exporta e verifica a conformidade M6 e os recibos dos Estágios 0 a 3 sem importar `agi_core.copilot`.
 - **Juntos:** soberania de alegação contratual → propriedade mecanicamente verificável
 
 **Diferencial pós-quântico:** ML-DSA-65 por padrão alinha-se a soberania de longo prazo (resiliência a ataque quântico futuro). Matriz energética renovável do Brasil (~83%) é vantagem para compute de baixo carbono.
