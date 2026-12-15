@@ -117,15 +117,42 @@ def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code:
     return str(base_dir)
 
 
-def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Substitui `verify_rsi_evidence` para isolar a lógica da ponte cognitiva."""
-    monkeypatch.setattr(
-        gov_mod,
-        "verify_rsi_evidence",
-        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
-            "accumulator_hash": "a" * 64,
-            "winding_index": 1,
-            "invariant_roots_count": 1,
+def _sign_test_lease(
+    sk: Ed25519PrivateKey,
+    *,
+    runtime_id: str,
+    checkpoint_digest: str,
+    allowed: bool = True,
+    action: str = "continue",
+    lease_id: str = "gate-lease-1",
+    evidence_hash: str = "a" * 64,
+    ledger_entry_hash: str = "b" * 64,
+    ttl_secs: int = 300,
+) -> dict[str, Any]:
+    now = int(time.time())
+    expires_at = now + ttl_secs
+    payload = {
+        "action": action,
+        "allowed": allowed,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "expires_at": expires_at,
+        "issued_at": now,
+        "lease_id": lease_id,
+        "ledger_entry_hash": ledger_entry_hash,
+        "runtime_id": runtime_id,
+    }
+    digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical_json_bytes(payload)).digest()
+    sig_hex = sk.sign(digest).hex()
+    return {
+        "lease_id": lease_id,
+        "runtime_id": runtime_id,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "decision": {
+            "allowed": allowed,
+            "action": action,
+            "reason": "approved by test Rust authority",
         },
         "issued_at": now,
         "expires_at": expires_at,
@@ -136,6 +163,15 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fornece uma autoridade de teste assinada com Ed25519 real para isolar a lógica cognitiva."""
+    monkeypatch.setattr(
+        gov_mod,
+        "verify_rsi_evidence",
+        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
+            "accumulator_hash": "a" * 64,
+            "winding_index": 1,
+            "invariant_roots_count": 1,
+        },
+    )
     sk = Ed25519PrivateKey.generate()
     pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     seq = {"n": 0}
@@ -734,6 +770,7 @@ def test_cognition_bridge_config_from_env_and_gate_propagate_trusted_pubkeys(
             "invariant_roots_count": 1,
         }
 
+    _stub_rsi_evidence(monkeypatch)
     monkeypatch.setattr(gov_mod, "verify_rsi_evidence", _capture_verify)
 
     runtime_dir = _write_stub_worker(
@@ -753,12 +790,14 @@ def test_cognition_bridge_config_from_env_and_gate_propagate_trusted_pubkeys(
             },
         },
     )
+    receipt, eval_pub = _make_signed_receipt("4" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="allowlist-gate",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
             trusted_nostr_pubkeys=(valid_pk,),
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     res = client.verify_and_gate(
@@ -766,6 +805,7 @@ def test_cognition_bridge_config_from_env_and_gate_propagate_trusted_pubkeys(
         profile=MetacognitiveProfile(),
         constraint_outcomes={"safety": VerificationOutcome.PASS},
         evidence_bundle={"steps": []},
+        evaluation_receipt=receipt,
     )
     assert res.allowed is True
     assert seen_pubkeys == [(valid_pk,)]
@@ -798,11 +838,13 @@ def test_query_cognition_missing_or_non_mapping_l4_gate_fails_closed(
     payload.update(l4_gate_payload)
 
     runtime_dir = _write_stub_worker(tmp_path / "missing_l4_gate", payload)
+    receipt, eval_pub = _make_signed_receipt("4" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="missing-l4-gate-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
     decision = client.query_cognition({"cpu_usage": 20.0})
@@ -814,6 +856,7 @@ def test_query_cognition_missing_or_non_mapping_l4_gate_fails_closed(
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -1056,12 +1099,13 @@ def test_verify_and_gate_rejects_divergent_claims_from_evidence_bundle(
             "l4_gate": {"allowed": True, "action": "continue", "reason": "ok", "error": None},
         },
     )
-    receipt, eval_pub = _make_signed_receipt("4" * 64)
+    receipt, eval_pub = _make_signed_receipt("a" * 64)
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="claim-binding-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
+            trusted_evaluator_pubkeys=(eval_pub,),
         )
     )
 
@@ -1076,6 +1120,7 @@ def test_verify_and_gate_rejects_divergent_claims_from_evidence_bundle(
                 "steps": [],
                 "nostr_event": {"tags": [["checkpoint_digest", "b" * 64]]},
             },
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -1100,6 +1145,7 @@ def test_verify_and_gate_rejects_divergent_claims_from_evidence_bundle(
                     ]
                 },
             },
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -1121,6 +1167,7 @@ def test_verify_and_gate_rejects_divergent_claims_from_evidence_bundle(
                     ]
                 },
             },
+            evaluation_receipt=receipt,
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -1134,7 +1181,6 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
 
-    pk = "11" * 32
     pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -1183,7 +1229,6 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     trusted_pub = "a" * 64
     bundle = {"steps": [], "nostr_event": {"pubkey": trusted_pub}}
 
-    pk = "11" * 32
     with pytest.raises(
         GovernanceLeaseError,
         match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
@@ -1203,3 +1248,108 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     )
     with pytest.raises(GovernanceLeaseError, match="Verificação RSI via bridge_worker IPC falhou"):
         gov_mod.verify_rsi_evidence(bundle, bridge_config=cfg)
+
+
+def test_verify_and_gate_propagates_effective_receipt_claims_ignoring_forged_caller_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_rsi_evidence(monkeypatch)
+    runtime_dir = _write_stub_worker(
+        tmp_path / "effective_claims",
+        {
+            "anchor": "NOMINAL_ACTIVE",
+            "action": "MAINTAIN_STEADY_STATE",
+            "saturation": 0.2,
+            "goal": "MAINTAIN_STABILITY",
+            "prediction_error": 0.05,
+            "horizon": 1,
+            "l4_gate": {"allowed": True, "action": "continue", "reason": "ok", "error": None},
+        },
+    )
+    digest = "5" * 64
+    receipt, eval_pub = _make_signed_receipt(
+        digest,
+        ma="pass",
+        er="pass",
+        constraints={"safety": "pass", "invariants": "pass"},
+    )
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="effective-claims-test",
+            python_bin=sys.executable,
+            runtime_dir=runtime_dir,
+            policy=VerificationPolicy(require_evaluator_receipt=True),
+            trusted_evaluator_pubkeys=(eval_pub,),
+        )
+    )
+
+    captured: dict[str, dict[str, Any]] = {}
+    orig_verify_bindings = gov_mod._verify_evidence_claim_bindings
+    orig_evaluate_gate = client._authority_client.evaluate_gate
+
+    def _spy_verify_bindings(
+        *,
+        checkpoint_digest: str,
+        profile: MetacognitiveProfile,
+        constraint_outcomes: Any,
+        evidence_bundle: Any,
+    ) -> None:
+        captured["claim_bindings"] = {
+            "profile": profile,
+            "constraint_outcomes": dict(constraint_outcomes),
+        }
+        orig_verify_bindings(
+            checkpoint_digest=checkpoint_digest,
+            profile=profile,
+            constraint_outcomes=constraint_outcomes,
+            evidence_bundle=evidence_bundle,
+        )
+
+    def _spy_evaluate_gate(**kwargs: Any) -> Any:
+        captured["evaluate_gate"] = {
+            "profile": kwargs["profile"],
+            "constraint_outcomes": dict(kwargs["constraint_outcomes"]),
+        }
+        return orig_evaluate_gate(**kwargs)
+
+    monkeypatch.setattr(gov_mod, "_verify_evidence_claim_bindings", _spy_verify_bindings)
+    monkeypatch.setattr(client._authority_client, "evaluate_gate", _spy_evaluate_gate)
+
+    forged_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.FAIL,
+    )
+    forged_constraints = {"forged_constraint": VerificationOutcome.FAIL}
+    expected_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    expected_constraints = {
+        "safety": VerificationOutcome.PASS,
+        "invariants": VerificationOutcome.PASS,
+    }
+
+    result = client.verify_and_gate(
+        checkpoint_digest=digest,
+        profile=forged_profile,
+        constraint_outcomes=forged_constraints,
+        evidence_bundle={
+            "steps": [],
+            "nostr_event": {
+                "tags": [
+                    ["checkpoint_digest", digest],
+                    ["metacognitive_accuracy", "pass"],
+                    ["error_recovery", "pass"],
+                    ["constraint_outcome", "safety", "pass"],
+                    ["constraint_outcome", "invariants", "pass"],
+                ]
+            },
+        },
+        evaluation_receipt=receipt,
+    )
+
+    assert result.allowed is True
+    assert captured["claim_bindings"]["profile"] == expected_profile
+    assert captured["claim_bindings"]["constraint_outcomes"] == expected_constraints
+    assert captured["evaluate_gate"]["profile"] == expected_profile
+    assert captured["evaluate_gate"]["constraint_outcomes"] == expected_constraints
