@@ -1429,8 +1429,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_1 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_1,
+            lease_1.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_1, &lease_1, "sessions/crash-1", None)
+            .record_session(op_inflight_1, &proof_1, "sessions/crash-1", None)
             .unwrap();
 
         sqlite.admit_operation(op_inflight_2, params).unwrap();
@@ -1446,8 +1452,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_2 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_2,
+            lease_2.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_2, &lease_2, "sessions/crash-2", None)
+            .record_session(op_inflight_2, &proof_2, "sessions/crash-2", None)
             .unwrap();
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
@@ -1485,8 +1497,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_done = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_completed,
+            lease_done.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_completed, &lease_done, "sessions/done-1", None)
+            .record_session(op_completed, &proof_done, "sessions/done-1", None)
             .unwrap();
         sqlite
             .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())

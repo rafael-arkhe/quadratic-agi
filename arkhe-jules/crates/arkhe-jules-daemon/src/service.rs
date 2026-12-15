@@ -1578,11 +1578,23 @@ impl DaemonService {
             }
         };
 
+        let Some(promotion_proof) = permit.session_promotion_proof() else {
+            let reason = "dispatch permit missing sealed SessionPromotionProof".to_string();
+            let _ = self
+                .journal
+                .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &reason)
+                .await;
+            return DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: reason,
+            };
+        };
+
         if let Err(err) = self
             .journal
             .record_session(
                 op_id,
-                permit.lease_token(),
+                promotion_proof,
                 &created.session_name,
                 created.session_url.as_deref(),
             )
@@ -2569,7 +2581,7 @@ impl ReconcileRowContext {
                             reason,
                         };
                     }
-                }
+                };
 
                 let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
                     match verifier

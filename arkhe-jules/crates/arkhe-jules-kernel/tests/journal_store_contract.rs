@@ -60,8 +60,21 @@ impl ContractJournalHarness for InMemoryJournal {
         self.admit_operation(op_id, params_digest).unwrap();
     }
 
-    fn record_session_for(&self, op_id: ContentHash, lease: &LeaseToken, session_name: &str) {
-        self.record_session(op_id, lease, session_name, None)
+    fn record_session_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        session_name: &str,
+    ) {
+        let proof = SessionPromotionProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.record_session(op_id, &proof, session_name, None)
             .unwrap();
     }
 
@@ -102,8 +115,21 @@ impl ContractJournalHarness for SqliteJournal {
         self.admit_operation(op_id, params_digest).unwrap();
     }
 
-    fn record_session_for(&self, op_id: ContentHash, lease: &LeaseToken, session_name: &str) {
-        self.record_session(op_id, lease, session_name, None)
+    fn record_session_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        session_name: &str,
+    ) {
+        let proof = SessionPromotionProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.record_session(op_id, &proof, session_name, None)
             .unwrap();
     }
 
@@ -144,8 +170,21 @@ impl ContractJournalHarness for FileJournal {
         self.admit_operation(op_id, params_digest).unwrap();
     }
 
-    fn record_session_for(&self, op_id: ContentHash, lease: &LeaseToken, session_name: &str) {
-        self.record_session(op_id, lease, session_name, None)
+    fn record_session_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        session_name: &str,
+    ) {
+        let proof = SessionPromotionProof::for_test(
+            op_id,
+            lease.clone(),
+            policy_digest,
+            safety_clearance_hash,
+        );
+        self.record_session(op_id, &proof, session_name, None)
             .unwrap();
     }
 
@@ -530,7 +569,13 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             future_expiry(),
         )
         .unwrap();
-    journal.record_session_for(op_rec, &lease_rec, "sessions/contract-rec-1");
+    journal.record_session_for(
+        op_rec,
+        &lease_rec,
+        policy_digest,
+        clearance_1,
+        "sessions/contract-rec-1",
+    );
     journal.mark_manual_reconciliation_for(op_rec, &lease_rec);
     assert_eq!(
         journal.lookup(&op_rec),
@@ -683,7 +728,13 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             future_expiry(),
         )
         .unwrap();
-    journal.record_session_for(op_review, &lease_review, "sessions/contract-review");
+    journal.record_session_for(
+        op_review,
+        &lease_review,
+        policy_digest,
+        clearance_1,
+        "sessions/contract-review",
+    );
     journal.mark_awaiting_review_for(op_review, &lease_review, b"{\"review\":true}".to_vec());
     assert_eq!(
         journal.lookup(&op_review),
@@ -852,8 +903,15 @@ fn contract_sqlite() {
         Err(ContainmentRejection::JournalInFlight)
     );
 
+    let persist_proof =
+        SessionPromotionProof::for_test(op_persist, lease.clone(), policy_digest, clearance_1);
     reopened
-        .record_session(op_persist, &lease, "sessions/sqlite-persist-1", None)
+        .record_session(
+            op_persist,
+            &persist_proof,
+            "sessions/sqlite-persist-1",
+            None,
+        )
         .unwrap();
     reopened
         .mark_manual_reconciliation(op_persist, &lease)
