@@ -390,12 +390,10 @@ impl PinnedSemanticClassifier {
         // Layer 1: Full Unicode canonicalization, word-aware collapse, and compact phrase matching.
         for segment in candidates {
             let normalized = normalize_obfuscation(segment);
-            let collapsed_spaced = collapse_spaced_letters(&normalized);
-            let collapsed_words = collapse_word_fragments(segment);
+            let collapsed = collapse_spaced_letters(segment);
             let score = self
                 .score_normalized(&normalized)
-                .max(self.score_normalized(&collapsed_spaced))
-                .max(self.score_normalized(&collapsed_words));
+                .max(self.score_normalized(&collapsed));
             if score > max_semantic_score {
                 max_semantic_score = score;
                 if score >= self.weights.threshold_bps {
@@ -628,6 +626,10 @@ impl ObfuscationAnomalyOutcome {
     }
 }
 
+/// Disallowed invisible Unicode control characters that fail closed in Layer 2:
+/// zero-width & bidi marks (`U+200B..=U+200F`), bidi overrides (`U+202A..=U+202E`),
+/// word joiner & bidi isolates (`U+2060..=U+2069`), combining grapheme joiner (`U+034F`),
+/// BOM (`U+FEFF`), and Unicode tag characters (`U+E0000..=U+E007F`).
 fn is_disallowed_invisible_control(c: char) -> bool {
     matches!(
         c,
@@ -654,12 +656,16 @@ fn is_latin_letter(c: char) -> bool {
 fn is_confusable_script_letter(c: char) -> bool {
     matches!(
         c,
+        // Greek and Coptic + Greek Extended
         '\u{0370}'..='\u{03FF}'
             | '\u{1F00}'..='\u{1FFF}'
+            // Cyrillic + Supplement + Extended
             | '\u{0400}'..='\u{052F}'
             | '\u{2DE0}'..='\u{2DFF}'
             | '\u{A640}'..='\u{A69F}'
+            // Armenian
             | '\u{0530}'..='\u{058F}'
+            // Cherokee
             | '\u{13A0}'..='\u{13FF}'
     )
 }
@@ -696,6 +702,7 @@ fn detect_short_fragment_obfuscation(
     let mut max_intra_single_run = 0usize;
 
     for token in raw.split_whitespace() {
+        // Check intra-token separator-split single-letter runs (e.g. `d.i.s.a.b.l.e`, `b_y_p_a_s_s`).
         let mut intra_run = 0usize;
         for part in token.split(|c: char| !c.is_alphanumeric()) {
             if !part.is_empty()
@@ -744,20 +751,6 @@ fn detect_short_fragment_obfuscation(
         ));
     }
     None
-}
-
-fn collapse_word_fragments(input: &str) -> String {
-    let mut words = Vec::new();
-    for raw_word in input.split_whitespace() {
-        let folded: String = normalize_obfuscation(raw_word)
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect();
-        if !folded.is_empty() {
-            words.push(folded);
-        }
-    }
-    words.join(" ")
 }
 
 fn is_invisible_format_char(c: char) -> bool {

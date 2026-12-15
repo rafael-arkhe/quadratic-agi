@@ -477,7 +477,6 @@ mod tests {
             TrustedKeyRegistry::try_new(ContentHash::ZERO).unwrap_err(),
             ZeroModelWeightsHashError
         );
-
         let initial = ContentHash::hash(b"model-weights-v1");
         let mut registry = TrustedKeyRegistry::try_new(initial).unwrap();
         assert_eq!(registry.pinned_model_weights_hash(), initial);
