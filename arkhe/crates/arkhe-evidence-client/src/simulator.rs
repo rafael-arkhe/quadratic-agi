@@ -57,6 +57,8 @@ impl LocalDevSimulatorClient {
             enclave_measurement_hex: measurement_hex.clone(),
             report_data_hex,
             attestation_chain_sig_hex: hex::encode(att_sig.to_bytes()),
+            hardware_quote_bytes: None,
+            cert_chain_der_hex: vec![],
         };
 
         let witness_keys = vec![
@@ -84,6 +86,7 @@ impl LocalDevSimulatorClient {
             pinned_public_key_hex: pk_hex,
             trusted_witnesses,
             witness_quorum_threshold: 2,
+            pinned_vendor_root_certs_der_hex: vec![],
         };
 
         Self {

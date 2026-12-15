@@ -370,4 +370,20 @@ mod tests {
             ReconcileOutcome::AwaitingReview { .. }
         ));
     }
+
+    #[tokio::test]
+    async fn send_daemon_request_rejects_oversized_ipc_frame() {
+        let oversized_prompt = "a".repeat(MAX_IPC_FRAME_BYTES + 1);
+        let req = DaemonRequest::RunSession(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: oversized_prompt,
+            idempotency_key: None,
+            approvals: vec![],
+        });
+        let err = send_daemon_request(Path::new("/tmp/nonexistent-arkhe-jules.sock"), &req)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("fora do limite permitido"));
+    }
 }
