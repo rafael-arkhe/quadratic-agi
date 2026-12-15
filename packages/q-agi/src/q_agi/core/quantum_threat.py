@@ -16,6 +16,15 @@ from .epistemic import Assumption
 from .epistemic import VerificationStatus as VerificationStatus
 from .verifier import AssumptionVerifier, Falsifier
 
+__all__ = [
+    "Assumption",
+    "ECDSA_FAIL_2026_MAX_DEPTH",
+    "ECDSA_FAIL_2026_MIN_DEPTH",
+    "GOOGLE_2026_MAX_LOGICAL_QUBITS",
+    "ShorResourceModel",
+    "VerificationStatus",
+]
+
 # Limiares alinhados às referências documentadas:
 #   - Google Quantum AI (2026): <= 1,200 logical qubits para ECDLP-256
 #   - ECDSA.Fail (2026): 1.15B logical qubit-gates (1.3M Toffoli × ~1,000)
