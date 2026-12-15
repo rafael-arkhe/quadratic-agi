@@ -368,6 +368,7 @@ where
 
     drop(listener);
 
+    let drain_started = tokio::time::Instant::now();
     if !tasks.is_empty() {
         tracing::info!(
             active_tasks = tasks.len(),
@@ -388,6 +389,14 @@ where
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
+    }
+
+    let remaining_timeout = shutdown_timeout.saturating_sub(drain_started.elapsed());
+    if !service.shutdown_reconciler(remaining_timeout).await {
+        tracing::warn!(
+            timeout_secs = shutdown_timeout.as_secs(),
+            "reconciliation actor did not finish draining within shutdown timeout"
+        );
     }
 
     if let Some(err) = accept_err {

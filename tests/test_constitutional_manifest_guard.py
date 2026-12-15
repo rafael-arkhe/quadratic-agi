@@ -27,6 +27,7 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
         shutil.copy2(ROOT / "locales/en-US.json", target / "locales/en-US.json")
         shutil.copy2(ROOT / "docs/ARCHITECTURE.md", target / "docs/ARCHITECTURE.md")
         shutil.copy2(ROOT / "Cargo.toml", target / "Cargo.toml")
+        shutil.copy2(ROOT / "Cargo.lock", target / "Cargo.lock")
         shutil.copy2(ROOT / ".github/workflows/ci.yml", target / ".github/workflows/ci.yml")
 
     def test_repository_passes_constitutional_manifest_guard(self) -> None:
@@ -100,6 +101,81 @@ class ConstitutionalManifestGuardTests(unittest.TestCase):
                 manifest_override=fake_manifest,
             )
             self.assertTrue(any("Divergência de hash SHA-256" in e for e in errors))
+
+    def test_guard_rejects_duplicate_crate_in_single_lockfile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            lock_path = tmp_root / "Cargo.lock"
+            duplicate_block = (
+                "\n[[package]]\n"
+                'name = "arkhe-verify-primitives"\n'
+                'version = "0.1.0"\n'
+                'source = "git+https://github.com/rafael-arkhe/arkhe'
+                "?rev=2d1914b171e7f4c35577c5a613db581d6b3117a4"
+                '#2d1914b171e7f4c35577c5a613db581d6b3117a4"\n'
+            )
+            lock_path.write_text(
+                lock_path.read_text(encoding="utf-8") + duplicate_block, encoding="utf-8"
+            )
+
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
+            )
+            self.assertTrue(
+                any("duplicata proibida do crate 'arkhe-verify-primitives'" in e for e in errors)
+            )
+
+    def test_guard_rejects_cross_workspace_mmr_revision_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            secondary = tmp_root / "secondary-ws"
+            secondary.mkdir(parents=True)
+            (secondary / "Cargo.toml").write_text(
+                "[workspace]\n"
+                'resolver = "2"\n'
+                "members = []\n"
+                "[workspace.dependencies]\n"
+                'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
+                'rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }\n',
+                encoding="utf-8",
+            )
+            (secondary / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-mmr"\n'
+                'version = "0.1.0"\n'
+                'source = "git+https://github.com/rafael-arkhe/arkhe'
+                "?rev=137a0be12491696a2005e636ef8ae7aee22590bd"
+                '#137a0be12491696a2005e636ef8ae7aee22590bd"\n',
+                encoding="utf-8",
+            )
+
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
+            )
+            self.assertTrue(
+                any("Revisões divergentes de 'arkhe-mmr' entre workspaces" in e for e in errors)
+            )
+
+    def test_guard_rejects_dot_git_suffix_in_canonical_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            self._clone_minimal_repo(tmp_root)
+            cargo_path = tmp_root / "Cargo.toml"
+            cargo_path.write_text(
+                cargo_path.read_text(encoding="utf-8").replace(
+                    'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe"',
+                    'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git"',
+                ),
+                encoding="utf-8",
+            )
+
+            errors = check_architecture_registry.validate_repository(
+                tmp_root, "rafael-arkhe/quadratic-agi", tmp_root / "architecture-registry.toml"
+            )
+            self.assertTrue(any("sem sufixo '.git'" in e for e in errors))
 
 
 if __name__ == "__main__":

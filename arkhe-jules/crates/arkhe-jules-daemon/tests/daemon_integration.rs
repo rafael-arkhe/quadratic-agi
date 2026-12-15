@@ -48,6 +48,7 @@ struct MockKmsSigner {
     key: SigningKey,
     version: String,
     unreachable: AtomicBool,
+    sign_count: AtomicUsize,
 }
 
 impl MockKmsSigner {
@@ -56,11 +57,20 @@ impl MockKmsSigner {
             key: SigningKey::from_bytes(&seed),
             version: version.to_string(),
             unreachable: AtomicBool::new(false),
+            sign_count: AtomicUsize::new(0),
         }
     }
 
     fn set_unreachable(&self, value: bool) {
         self.unreachable.store(value, Ordering::SeqCst);
+    }
+
+    fn sign_calls(&self) -> usize {
+        self.sign_count.load(Ordering::SeqCst)
+    }
+
+    fn reset_sign_calls(&self) {
+        self.sign_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -85,6 +95,7 @@ impl WorkerSigner for MockKmsSigner {
                 "mock KMS unreachable".into(),
             ));
         }
+        self.sign_count.fetch_add(1, Ordering::SeqCst);
         let sig = self.key.sign(digest);
         Ok(SignedDigest {
             signature: sig.to_bytes().to_vec(),
@@ -1039,10 +1050,13 @@ async fn ambiguous_dispatch_and_post_dispatch_failures_transition_to_manual_reco
     assert_eq!(env.executor.polls(), 1);
     let post_op_hex = intent_post.operation_id().to_hex();
     let amb_op_hex = intent_amb.operation_id().to_hex();
-    assert!(outcomes.iter().any(|o| matches!(
-        o,
-        ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
-    )));
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
+        )),
+        "expected Completed for {post_op_hex}, got outcomes={outcomes:?}"
+    );
     assert!(outcomes.iter().any(|o| matches!(
         o,
         ReconcileOutcome::RequiresOperatorResolution { operation_id, .. } if *operation_id == amb_op_hex
@@ -1415,8 +1429,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_1 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_1,
+            lease_1.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_1, &lease_1, "sessions/crash-1", None)
+            .record_session(op_inflight_1, &proof_1, "sessions/crash-1", None)
             .unwrap();
 
         sqlite.admit_operation(op_inflight_2, params).unwrap();
@@ -1432,8 +1452,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_2 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_2,
+            lease_2.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_2, &lease_2, "sessions/crash-2", None)
+            .record_session(op_inflight_2, &proof_2, "sessions/crash-2", None)
             .unwrap();
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
@@ -1471,8 +1497,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_done = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_completed,
+            lease_done.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_completed, &lease_done, "sessions/done-1", None)
+            .record_session(op_completed, &proof_done, "sessions/done-1", None)
             .unwrap();
         sqlite
             .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())
@@ -1871,7 +1903,7 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
         DaemonInitError::TrustRoot(TrustRootError::ZeroPinnedModelWeightsHash)
     ));
 
-    // 3. Manifest omitting SignerRole::SafetyPlane key
+    // 2. Manifest omitting SignerRole::SafetyPlane key
     let keys_without_safety: Vec<TrustRootKeyEntry> = env
         .manifest
         .keys
@@ -2066,6 +2098,7 @@ struct DelayedPollExecutor {
     delays: Mutex<HashMap<String, Duration>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    poll_count: AtomicUsize,
 }
 
 impl DelayedPollExecutor {
@@ -2075,6 +2108,7 @@ impl DelayedPollExecutor {
             delays: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            poll_count: AtomicUsize::new(0),
         }
     }
 
@@ -2089,9 +2123,14 @@ impl DelayedPollExecutor {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
+    fn poll_calls(&self) -> usize {
+        self.poll_count.load(Ordering::SeqCst)
+    }
+
     fn reset_concurrency_metrics(&self) {
         self.in_flight.store(0, Ordering::SeqCst);
         self.max_in_flight.store(0, Ordering::SeqCst);
+        self.poll_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -2125,6 +2164,7 @@ impl SessionExecutor for DelayedPollExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        self.poll_count.fetch_add(1, Ordering::SeqCst);
         let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
         while active > prev_max {

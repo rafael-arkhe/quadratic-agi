@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, NoReturn, Protocol, runtime_checkable
 
 import blake3
 from cryptography.exceptions import InvalidSignature
@@ -1120,7 +1120,7 @@ def _verify_rsi_evidence_via_ipc(
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
             "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
-            "compile `rafael-arkhe/quadratic-agi/crates/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+            "compile `rafael-arkhe/arkhe-chain/governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
         )
 
     if isinstance(bundle, str):
@@ -1284,7 +1284,7 @@ def verify_rsi_evidence(
 
     raise GovernanceLeaseError(
         "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
-        "compile `rafael-arkhe/quadratic-agi/crates/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        "compile `rafael-arkhe/arkhe-chain/governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
     )
 
 
@@ -1447,7 +1447,7 @@ class CognitionBridgeClient:
     ) -> GateVerificationResult:
         """Executa o portão fail-closed: recibo do avaliador + perfil + restrições + RSI + `bridge_worker`."""
 
-        def _fail(reason: str) -> None:
+        def _fail(reason: str) -> NoReturn:
             if rollback_coordinator is not None and checkpoint_id:
                 try:
                     rollback_coordinator.rollback(checkpoint_id)
@@ -1543,13 +1543,15 @@ class CognitionBridgeClient:
                 verify_kwargs["policy"] = self.config.policy
             if "bridge_config" in verify_params:
                 verify_kwargs["bridge_config"] = self.config
-            verify_rsi_evidence(evidence_bundle, **verify_kwargs)
+            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
             _verify_evidence_claim_bindings(
                 checkpoint_digest=checkpoint_digest,
                 profile=profile,
                 constraint_outcomes=constraint_outcomes,
                 evidence_bundle=evidence_bundle,
             )
+            if self._authority_client is None:
+                _fail("Autoridade de governança Rust não configurada.")
             verified_lease = self._authority_client.evaluate_gate(
                 runtime_id=self.config.runtime_id,
                 checkpoint_digest=checkpoint_digest,
@@ -1585,7 +1587,7 @@ class CognitionBridgeClient:
         if not decision.l4_gate_allowed:
             _fail("Portão L4 da ponte cognitiva rejeitou ou interrompeu a decisão.")
 
-        if decision.anchor in self.config.blocked_anchors:
+        if self.config.blocked_anchors and decision.anchor in self.config.blocked_anchors:
             _fail(f"Âncora cognitiva bloqueada pelo portão de governança: {decision.anchor}")
 
         if decision.action in self.config.blocked_actions:
@@ -1618,7 +1620,10 @@ class CognitionBridgeClient:
         return GateVerificationResult(
             allowed=True,
             checkpoint_digest=checkpoint_digest,
-            accumulator_hash=str(verified_lease.get("evidence_hash", "")),
+            accumulator_hash=str(
+                verified_lease.get("evidence_hash")
+                or (verified.get("accumulator_hash", "") if isinstance(verified, Mapping) else "")
+            ),
             winding_index=len(steps) if isinstance(steps, Sequence) else 0,
             cognitive_decision=decision,
             lease_id=str(verified_lease["lease_id"]),
