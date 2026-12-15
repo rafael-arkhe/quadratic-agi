@@ -608,8 +608,62 @@ class ActionGateClient:
             signature_scheme=signature_scheme,
         )
 
+    def _check_safety_plane(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signature_scheme: bytes,
+        pubkey: bytes,
+    ) -> tuple[bool, bytes]:
+        """Executa o portão G1 (`SafetyPlane.evaluateAction`) em modo fail-closed."""
+        if self.safety_plane is None:
+            return True, ReasonCodes.APPROVED
+        signer_key = compute_signer_key(signature_scheme, pubkey)
+        try:
+            allowed, reason_code = self.safety_plane.evaluate_action(
+                proposal_hash, model_id, signer_key
+            )
+        except Exception:
+            return False, ReasonCodes.REJECTED_INDETERMINATE
+        return bool(allowed), bytes(reason_code)
+
+    @staticmethod
+    def _rejected_gate_result(reason_code: bytes) -> GateExecutionResult:
+        zero = b"\x00" * 32
+        return GateExecutionResult(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=zero,
+            chat_seed=zero,
+            reply_hash=zero,
+            reply=b"",
+        )
+
+    @staticmethod
+    def _rejected_typed_result(reason_code: bytes) -> TypedGateExecutionResult:
+        zero = b"\x00" * 32
+        return TypedGateExecutionResult(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=zero,
+            chat_seed=zero,
+            reply_hash=zero,
+            reply=b"",
+            skill_hash=zero,
+        )
+
     def execute_action_call(self, request: SignedActionRequest) -> GateExecutionResult:
-        """Executa `ActionGate.executeAction` (8 campos) via `eth_call`."""
+        """Executa `ActionGate.executeAction` (8 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_gate_result(safety_reason)
+
         fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_8_SIG)
         approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
             request.proposal_hash,
@@ -630,7 +684,16 @@ class ActionGateClient:
         )
 
     def execute_skill_action_call(self, request: SignedSkillActionRequest) -> GateExecutionResult:
-        """Executa `ActionGate.executeAction` skill-bound (10 campos) via `eth_call`."""
+        """Executa `ActionGate.executeAction` skill-bound (10 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_gate_result(safety_reason)
+
         fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_SKILL_SIG)
         approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = fn(
             request.proposal_hash,
@@ -655,7 +718,16 @@ class ActionGateClient:
     def execute_typed_action_call(
         self, request: SignedTypedActionRequest
     ) -> TypedGateExecutionResult:
-        """Executa `ActionGate.executeTypedAction` (11 campos) via `eth_call`."""
+        """Executa `ActionGate.executeTypedAction` (11 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_typed_result(safety_reason)
+
         req_tuple = (
             request.proposal_hash,
             request.model_id,
