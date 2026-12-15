@@ -1429,8 +1429,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_1 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_1,
+            lease_1.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_1, &lease_1, "sessions/crash-1", None)
+            .record_session(op_inflight_1, &proof_1, "sessions/crash-1", None)
             .unwrap();
 
         sqlite.admit_operation(op_inflight_2, params).unwrap();
@@ -1446,8 +1452,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_2 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_2,
+            lease_2.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_2, &lease_2, "sessions/crash-2", None)
+            .record_session(op_inflight_2, &proof_2, "sessions/crash-2", None)
             .unwrap();
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
@@ -1485,8 +1497,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_done = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_completed,
+            lease_done.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_completed, &lease_done, "sessions/done-1", None)
+            .record_session(op_completed, &proof_done, "sessions/done-1", None)
             .unwrap();
         sqlite
             .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())
@@ -1885,7 +1903,7 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
         DaemonInitError::TrustRoot(TrustRootError::ZeroPinnedModelWeightsHash)
     ));
 
-    // 3. Manifest omitting SignerRole::SafetyPlane key
+    // 2. Manifest omitting SignerRole::SafetyPlane key
     let keys_without_safety: Vec<TrustRootKeyEntry> = env
         .manifest
         .keys
@@ -2080,6 +2098,7 @@ struct DelayedPollExecutor {
     delays: Mutex<HashMap<String, Duration>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    poll_count: AtomicUsize,
 }
 
 impl DelayedPollExecutor {
@@ -2089,6 +2108,7 @@ impl DelayedPollExecutor {
             delays: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            poll_count: AtomicUsize::new(0),
         }
     }
 
@@ -2103,9 +2123,14 @@ impl DelayedPollExecutor {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
+    fn poll_calls(&self) -> usize {
+        self.poll_count.load(Ordering::SeqCst)
+    }
+
     fn reset_concurrency_metrics(&self) {
         self.in_flight.store(0, Ordering::SeqCst);
         self.max_in_flight.store(0, Ordering::SeqCst);
+        self.poll_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -2139,6 +2164,7 @@ impl SessionExecutor for DelayedPollExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        self.poll_count.fetch_add(1, Ordering::SeqCst);
         let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
         while active > prev_max {
