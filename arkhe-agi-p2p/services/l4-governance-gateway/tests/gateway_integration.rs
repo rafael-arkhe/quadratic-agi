@@ -94,7 +94,7 @@ fn test_gateway_blocks_replay_and_stale_watermark_across_restarts() {
     //    but must still be blocked by duplicate final_accumulator_hash / stale watermark
     let mut backdated = bundle;
     let new_created_at = backdated.nostr_event.created_at.saturating_sub(10);
-    let signing_key = SchnorrSigningKey::from_bytes(&TRUSTED_PRIVKEY_BYTES).unwrap();
+    let signing_key = SchnorrSigningKey::from_bytes((&TRUSTED_PRIVKEY_BYTES).into()).unwrap();
     let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let preimage = serde_json::to_string(&(
         0u8,

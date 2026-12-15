@@ -473,12 +473,23 @@ impl Default for CollateralPolicy {
 
 /// Configuration for [`TeeQuoteVerifier`].
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TeeVerifierConfig {
     pub tdx_verifier: TdxVerifier,
     pub measurement_allowlist: TdxMeasurementAllowlist,
     pub tcb_policy: TcbPolicy,
     pub collateral_policy: CollateralPolicy,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for TeeVerifierConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeVerifierConfig")
+            .field("measurement_allowlist", &self.measurement_allowlist)
+            .field("tcb_policy", &self.tcb_policy)
+            .field("collateral_policy", &self.collateral_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

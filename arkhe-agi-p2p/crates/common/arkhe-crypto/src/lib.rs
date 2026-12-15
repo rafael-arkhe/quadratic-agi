@@ -240,7 +240,7 @@ pub fn verify_bip340_schnorr(
     message: &[u8],
     signature_bytes: &[u8; BIP340_SIGNATURE_LEN],
 ) -> Result<(), CryptoError> {
-    let verifying_key = SchnorrVerifyingKey::from_bytes(xonly_pubkey)
+    let verifying_key = SchnorrVerifyingKey::from_bytes(xonly_pubkey.into())
         .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
     let signature = SchnorrSignature::try_from(signature_bytes.as_slice())
         .map_err(|e| CryptoError::InvalidSchnorrSignature(e.to_string()))?;
@@ -291,7 +291,7 @@ impl TrustRootRegistry {
         &mut self,
         key: [u8; BIP340_PUBLIC_KEY_LEN],
     ) -> Result<(), CryptoError> {
-        SchnorrVerifyingKey::from_bytes(&key)
+        SchnorrVerifyingKey::from_bytes((&key).into())
             .map_err(|e| CryptoError::InvalidSecp256k1Key(e.to_string()))?;
         if !self.secp256k1_xonly_keys.contains(&key) {
             self.secp256k1_xonly_keys.push(key);

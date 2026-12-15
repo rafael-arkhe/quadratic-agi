@@ -5,7 +5,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v1";
+const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
 
 /// Governance impact scope of a self-improvement proposal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,8 @@ pub enum GovernanceGateError {
         threshold: usize,
         total_signers: usize,
     },
+    #[error("Integridade da proposta violada: proposal_id diverge dos campos canônicos")]
+    InvalidProposalId,
     #[error("A proposta deve vincular um eval_verdict_hash canônico não nulo")]
     ZeroEvalVerdictHash,
     #[error("Execução bloqueada: veredito da proposta é {verdict:?}")]
@@ -73,6 +75,10 @@ pub enum GovernanceGateError {
     ProposalIdMismatch { signer_id: String },
     #[error("Atestado humano do signatário '{signer_id}' referencia eval_verdict_hash divergente")]
     EvalVerdictHashMismatch { signer_id: String },
+    #[error("Atestado humano do signatário '{signer_id}' referencia new_weights_cid divergente")]
+    NewWeightsCidMismatch { signer_id: String },
+    #[error("Atestado humano do signatário '{signer_id}' referencia description divergente")]
+    DescriptionMismatch { signer_id: String },
     #[error("Signatário humano '{signer_id}' não aprovou a proposta")]
     AttestationNotApproved { signer_id: String },
     #[error("Atestado humano duplicado para o signatário: {0}")]
@@ -86,17 +92,21 @@ struct HumanAttestationSigningPayload<'a> {
     signer_id: &'a str,
     proposal_id: &'a Digest32,
     eval_verdict_hash: &'a Digest32,
+    new_weights_cid: &'a str,
+    description: &'a str,
     approved: bool,
     signed_at: u64,
 }
 
-/// Cryptographically signed Ed25519 human quorum attestation bound to a proposal
-/// and its canonical evaluation evidence digest.
+/// Cryptographically signed Ed25519 human quorum attestation bound to a proposal,
+/// its canonical evaluation evidence digest, `new_weights_cid`, and `description`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanQuorumAttestation {
     pub signer_id: String,
     pub proposal_id: Digest32,
     pub eval_verdict_hash: Digest32,
+    pub new_weights_cid: String,
+    pub description: String,
     pub approved: bool,
     pub signed_at: u64,
     pub signature: Vec<u8>,
@@ -109,6 +119,8 @@ impl HumanQuorumAttestation {
             signer_id: &self.signer_id,
             proposal_id: &self.proposal_id,
             eval_verdict_hash: &self.eval_verdict_hash,
+            new_weights_cid: &self.new_weights_cid,
+            description: &self.description,
             approved: self.approved,
             signed_at: self.signed_at,
         };
@@ -117,7 +129,7 @@ impl HumanQuorumAttestation {
         Ok(arkhe_core::hash_domain(HUMAN_QUORUM_DOMAIN, &encoded))
     }
 
-    /// Creates a new Ed25519-signed human quorum attestation.
+    /// Creates a new Ed25519-signed human quorum attestation bound to `proposal`.
     pub fn new_signed(
         signer_id: String,
         proposal: &SelfImprovementProposal,
@@ -129,6 +141,8 @@ impl HumanQuorumAttestation {
             signer_id,
             proposal_id: proposal.proposal_id,
             eval_verdict_hash: proposal.eval_verdict_hash,
+            new_weights_cid: proposal.new_weights_cid.clone(),
+            description: proposal.description.clone(),
             approved,
             signed_at,
             signature: Vec::new(),
@@ -236,9 +250,10 @@ impl GovernanceExecutionGate {
         self.authorize_with_verdict(proposal, verdict, scope, attestations)
     }
 
-    /// Authorizes execution given an explicit `ProposalVerdict`, rejecting
-    /// `ApprovedByBft` for protected scopes and enforcing Ed25519 human quorum
-    /// verification for `RequiresHumanQuorum`.
+    /// Authorizes execution given an explicit `ProposalVerdict`, verifying
+    /// `proposal.verify_id()`, rejecting `ApprovedByBft` for protected scopes,
+    /// and enforcing Ed25519 human quorum verification bound to `new_weights_cid`
+    /// and `description` for `RequiresHumanQuorum`.
     pub fn authorize_with_verdict(
         &self,
         proposal: &SelfImprovementProposal,
@@ -246,6 +261,9 @@ impl GovernanceExecutionGate {
         scope: ProposalScope,
         attestations: &[HumanQuorumAttestation],
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        if !proposal.verify_id() {
+            return Err(GovernanceGateError::InvalidProposalId);
+        }
         if proposal.eval_verdict_hash == Digest32::ZERO {
             return Err(GovernanceGateError::ZeroEvalVerdictHash);
         }
@@ -315,6 +333,18 @@ impl GovernanceExecutionGate {
                 });
             }
 
+            if att.new_weights_cid != proposal.new_weights_cid {
+                return Err(GovernanceGateError::NewWeightsCidMismatch {
+                    signer_id: att.signer_id.clone(),
+                });
+            }
+
+            if att.description != proposal.description {
+                return Err(GovernanceGateError::DescriptionMismatch {
+                    signer_id: att.signer_id.clone(),
+                });
+            }
+
             if !att.approved {
                 return Err(GovernanceGateError::AttestationNotApproved {
                     signer_id: att.signer_id.clone(),
@@ -357,7 +387,6 @@ impl GovernanceExecutionGate {
             });
         }
 
-        verified_signers.sort();
         Ok(verified_signers)
     }
 }
@@ -373,7 +402,7 @@ mod tests {
         let mut keys = Vec::with_capacity(count);
         for i in 0..count {
             let mut seed = [0u8; 32];
-            seed[..8].copy_from_slice(&(i as u64 + 100).to_le_bytes());
+            seed[0] = (i as u8) + 100;
             let signing_key = SigningKey::from_bytes(&seed);
             let signer_id = format!("human_{}", i);
             registry.insert(signer_id.clone(), signing_key.verifying_key());
@@ -413,6 +442,102 @@ mod tests {
                 threshold: 4,
                 total_signers: 3,
             }
+        );
+    }
+
+    #[test]
+    fn test_authorize_with_verdict_rejects_tampered_proposal_id() {
+        let (signers, _) = make_human_signers(2);
+        let gate = GovernanceExecutionGate::new(signers, 1).unwrap();
+        let mut tampered = make_proposal();
+        tampered.new_weights_cid = "bafk2-malicious-weights".into();
+
+        assert!(!tampered.verify_id());
+        assert_eq!(
+            gate.authorize_with_verdict(
+                &tampered,
+                ProposalVerdict::ApprovedByBft,
+                ProposalScope::Standard,
+                &[],
+            )
+            .unwrap_err(),
+            GovernanceGateError::InvalidProposalId
+        );
+    }
+
+    #[test]
+    fn test_human_attestation_binds_new_weights_cid_and_description() {
+        let (signers, keys) = make_human_signers(2);
+        let gate = GovernanceExecutionGate::new(signers, 1).unwrap();
+        let proposal = make_proposal();
+
+        // Attestation with mismatched new_weights_cid is rejected
+        let mut bad_cid = HumanQuorumAttestation::new_signed(
+            keys[0].0.clone(),
+            &proposal,
+            true,
+            1770000010,
+            &keys[0].1,
+        )
+        .unwrap();
+        bad_cid.new_weights_cid = "bafk2-other-cid".into();
+        assert_eq!(
+            gate.authorize_execution(
+                &proposal,
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::ProtectedWeights,
+                &[bad_cid],
+            )
+            .unwrap_err(),
+            GovernanceGateError::NewWeightsCidMismatch {
+                signer_id: keys[0].0.clone(),
+            }
+        );
+
+        // Attestation with mismatched description is rejected
+        let mut bad_desc = HumanQuorumAttestation::new_signed(
+            keys[0].0.clone(),
+            &proposal,
+            true,
+            1770000010,
+            &keys[0].1,
+        )
+        .unwrap();
+        bad_desc.description = "Descrição adulterada".into();
+        assert_eq!(
+            gate.authorize_execution(
+                &proposal,
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::ProtectedWeights,
+                &[bad_desc],
+            )
+            .unwrap_err(),
+            GovernanceGateError::DescriptionMismatch {
+                signer_id: keys[0].0.clone(),
+            }
+        );
+
+        // Signing digest changes if new_weights_cid or description changes
+        let att_orig = HumanQuorumAttestation::new_signed(
+            keys[0].0.clone(),
+            &proposal,
+            true,
+            1770000010,
+            &keys[0].1,
+        )
+        .unwrap();
+        let mut att_mod_cid = att_orig.clone();
+        att_mod_cid.new_weights_cid = "bafk2-different".into();
+        assert_ne!(
+            att_orig.signing_digest().unwrap(),
+            att_mod_cid.signing_digest().unwrap()
+        );
+
+        let mut att_mod_desc = att_orig.clone();
+        att_mod_desc.description = "Outra descrição".into();
+        assert_ne!(
+            att_orig.signing_digest().unwrap(),
+            att_mod_desc.signing_digest().unwrap()
         );
     }
 

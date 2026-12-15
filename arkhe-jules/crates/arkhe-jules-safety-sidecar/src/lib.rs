@@ -14,13 +14,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
 
+pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
     SemanticModelWeights,
 };
 pub use ipc::{
-    bind_sidecar_unix_listener, run_sidecar_unix_server, UnixSafetyPlaneClient,
-    DEFAULT_SIDECAR_TIMEOUT,
+    bind_sidecar_unix_listener, build_sidecar_health_registry, run_sidecar_unix_server,
+    run_sidecar_unix_server_with_shutdown, UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT,
+    DEFAULT_SIDECAR_DRAIN_TIMEOUT, DEFAULT_SIDECAR_TIMEOUT,
 };
 pub use lease::{
     LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
@@ -29,6 +31,7 @@ pub use lease::{
 };
 
 pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
+pub const DEFAULT_MAX_CONCURRENT_EVALS: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
@@ -42,12 +45,25 @@ pub enum SidecarError {
     Timeout,
     #[error("invalid sidecar IPC frame length: {0}")]
     InvalidFrame(usize),
+    #[error("sidecar blocking evaluation task failed: {0}")]
+    BlockingTaskFailed(String),
 }
+
+/// Comando IPC de verificação de prontidão/saúde do sidecar (CG-7, somente UDS).
+pub type SidecarHealthCommand = HealthIpcRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarEvalRequest {
     pub intent: WorkIntent,
     pub policy_digest: ContentHash,
+}
+
+/// Requisição IPC aceita pelo sidecar via socket Unix (saúde ou avaliação).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SidecarIpcRequest {
+    Health(HealthIpcRequest),
+    Evaluate(SidecarEvalRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +128,11 @@ impl SafetyPlaneSidecar {
 
     pub fn model_weights_hash(&self) -> ContentHash {
         self.classifier.weights_hash()
+    }
+
+    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
+    pub fn is_classifier_ready(&self) -> bool {
+        self.classifier.weights_hash() != ContentHash([0u8; 32])
     }
 
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
@@ -196,6 +217,19 @@ impl SafetyPlaneSidecar {
                 .to_vec();
             SidecarEvalResponse::Rejected(receipt)
         }
+    }
+
+    /// Offloads synchronous evaluation onto Tokio's blocking thread pool so async workers
+    /// remain free for Unix socket I/O and timeouts.
+    pub async fn evaluate_blocking(
+        self: &Arc<Self>,
+        intent: WorkIntent,
+        policy_digest: ContentHash,
+    ) -> Result<SidecarEvalResponse, SidecarError> {
+        let sidecar = Arc::clone(self);
+        tokio::task::spawn_blocking(move || sidecar.evaluate(&intent, &policy_digest))
+            .await
+            .map_err(|err| SidecarError::BlockingTaskFailed(err.to_string()))
     }
 }
 
@@ -531,6 +565,74 @@ mod tests {
             err_offline,
             ContainmentRejection::SafetyPlaneUnavailable(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn unix_socket_sidecar_serves_health_command_ndjson_and_cleans_socket_on_shutdown() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let (sidecar, _keys) = test_sidecar();
+        let sidecar = Arc::new(sidecar);
+        let socket_path = std::env::temp_dir().join(format!(
+            "arkhe-safety-sidecar-health-{}-{}.sock",
+            std::process::id(),
+            Timestamp::now().0
+        ));
+
+        let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let (trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
+        let server_handle = tokio::spawn(async move {
+            run_sidecar_unix_server_with_shutdown(
+                listener,
+                sidecar,
+                shutdown,
+                Duration::from_secs(2),
+            )
+            .await
+        });
+
+        // 1. Cliente binário com prefixo de comprimento
+        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+        let health = client
+            .check_health()
+            .await
+            .expect("check_health deve retornar pronto");
+        assert!(health.ready);
+        assert_eq!(health.service, "arkhe-jules-safety-sidecar");
+        assert_eq!(
+            health.components.get("classifier"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+        assert_eq!(
+            health.components.get("lifecycle"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+
+        // 2. Sonda NDJSON compatível com arkhe-health-agent UnixProber
+        let stream = UnixStream::connect(&socket_path).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        write_half
+            .write_all(b"{\"command\":\"health\"}\n")
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let ndjson_resp: HealthIpcResponse = serde_json::from_str(line.trim()).unwrap();
+        assert!(ndjson_resp.ready);
+        assert_eq!(ndjson_resp.service, "arkhe-jules-safety-sidecar");
+
+        // 3. Encerramento gracioso e limpeza de socket verificada por inode
+        trigger.trigger();
+        let report = server_handle.await.unwrap().unwrap();
+        assert!(report.drained_cleanly);
+        assert_eq!(report.aborted_tasks, 0);
+        assert!(
+            !socket_path.exists(),
+            "arquivo de socket deve ser removido no encerramento gracioso"
+        );
     }
 
     #[test]
@@ -941,5 +1043,191 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&lease_path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_thread_uds_burst_does_not_starve_tokio_worker_poll_lag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let lease_key = SigningKey::from_bytes(&[0x93u8; 32]);
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let lease_path =
+            std::env::temp_dir().join(format!("arkhe-sidecar-lag-lease-{unique}.json"));
+        let socket_path = std::env::temp_dir().join(format!("arkhe-sidecar-lag-{unique}.sock"));
+        let _ = std::fs::remove_file(&lease_path);
+        let _ = std::fs::remove_file(&socket_path);
+
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        let now = Timestamp::now().0 as u64;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 500,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_hash_lag_test".into(),
+            evm_proof_hash: "cd".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("dist-lag-v1", &lease_key);
+        bus.write_lease(&lease).unwrap();
+
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("dist-lag-v1", lease_key.verifying_key())
+                .with_bus(bus),
+        );
+        let (base_sidecar, keys) = test_sidecar();
+        let sidecar = Arc::new(base_sidecar.with_lease_verifier(verifier));
+
+        let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar));
+
+        let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT);
+        let policy_digest = ContentHash::hash(b"policy-lag-v1");
+        let long_prompt = "Refactor the parser error handling in arkhe-jules-router and add unit tests covering UTF-8 normalization, schema validation, and deterministic receipt signing. ".repeat(4);
+
+        let concurrency: usize = 24;
+        let intents: Vec<WorkIntent> = (0..concurrency)
+            .map(|idx| make_session_intent(&format!("{long_prompt} Batch item {idx}.")))
+            .collect();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let running_timer = Arc::clone(&running);
+        let tick = Duration::from_millis(5);
+        let timer_handle = tokio::spawn(async move {
+            let mut max_lag = Duration::ZERO;
+            let mut ticks: usize = 0;
+            while running_timer.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                tokio::time::sleep(tick).await;
+                let elapsed = start.elapsed();
+                let lag = elapsed.saturating_sub(tick);
+                if lag > max_lag {
+                    max_lag = lag;
+                }
+                ticks += 1;
+            }
+            (max_lag, ticks)
+        });
+
+        let burst_start = Instant::now();
+        let mut handles = Vec::with_capacity(concurrency);
+        for intent in intents {
+            let client = client.clone();
+            handles.push(tokio::spawn(async move {
+                let req_start = Instant::now();
+                let res = client.evaluate_intent(&intent, &policy_digest).await;
+                (req_start.elapsed(), intent, res)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(concurrency);
+        for h in handles {
+            results.push(h.await.expect("client task panicked"));
+        }
+        let burst_elapsed = burst_start.elapsed();
+
+        running.store(false, Ordering::Relaxed);
+        let (max_lag, ticks) = timer_handle.await.expect("timer task panicked");
+
+        let mut latencies_us = Vec::with_capacity(concurrency);
+        for (elapsed, intent, res) in results {
+            let clearance = res.expect("benign concurrent UDS request should clear");
+            assert_eq!(clearance.operation_id, intent.operation_id());
+            let payload = clearance.signing_payload().unwrap();
+            keys.verify_strict(
+                &clearance.signer_key_id,
+                SignerRole::SafetyPlane,
+                payload.as_bytes(),
+                &clearance.signature,
+            )
+            .expect("concurrent clearance must have valid Ed25519 signature");
+            latencies_us.push(elapsed.as_micros() as u64);
+        }
+
+        latencies_us.sort_unstable();
+        let p50_us = latencies_us[latencies_us.len() / 2];
+        let p95_us = latencies_us[(latencies_us.len() * 95) / 100];
+        let p99_us = latencies_us[(latencies_us.len() * 99) / 100];
+        let throughput = (concurrency as f64) / burst_elapsed.as_secs_f64();
+        eprintln!(
+            "[current_thread_uds_burst] n={concurrency} total_ms={:.2} throughput={throughput:.1} req/s p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_worker_poll_lag_ms={:.2} ticks={ticks}",
+            burst_elapsed.as_secs_f64() * 1000.0,
+            p50_us as f64 / 1000.0,
+            p95_us as f64 / 1000.0,
+            p99_us as f64 / 1000.0,
+            max_lag.as_secs_f64() * 1000.0,
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(&lease_path);
+
+        assert!(
+            ticks >= 5,
+            "timer task was starved during concurrent burst (only {ticks} ticks observed)"
+        );
+        assert!(
+            max_lag < Duration::from_millis(250),
+            "Tokio current_thread worker poll lag too high ({max_lag:?}); sidecar evaluation is likely blocking the async worker thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn semaphore_permit_timeout_fails_closed_without_writing_frame() {
+        let (sidecar, _keys) = test_sidecar();
+        let sidecar = Arc::new(sidecar);
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let socket_path = std::env::temp_dir().join(format!("arkhe-sidecar-sem-{unique}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+
+        let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held_permit = semaphore.clone().acquire_owned().await.unwrap();
+
+        let server_handle = tokio::spawn(ipc::run_sidecar_unix_server_with_semaphore(
+            listener,
+            sidecar,
+            semaphore,
+            Duration::from_millis(50),
+        ));
+
+        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+        let policy_digest = ContentHash::hash(b"policy-sem-v1");
+        let intent = make_session_intent("Implement helper function in lib.rs");
+
+        let err = client
+            .evaluate_intent(&intent, &policy_digest)
+            .await
+            .expect_err("request must fail closed when semaphore permits are exhausted");
+        assert!(
+            matches!(err, ContainmentRejection::SafetyPlaneUnavailable(_)),
+            "expected SafetyPlaneUnavailable on permit timeout, got: {err:?}"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

@@ -27,9 +27,12 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c - <<'EOF'
-          326538748ad00c31a98315664feb2231d7f27cf80152e8f33805aef0963b9e95  architecture-registry.toml
-          914127421b400ac807ba648dbce041178f10df2ae9215f92cce5dbd3f37918bb  scripts/check_architecture_registry.py
+          28a71c1be256c967625637811b4dfa2ac094b7b9dee904d100f62daca6ae06ff  architecture-registry.toml
+          e304e3bbf8d0fc7bce4f6782e9ab128922120062e1ee8f3fe2ee7be68c3f04a1  scripts/check_architecture_registry.py
           EOF
 
       - name: Verificar registro arquitetural canônico, manifesto constitucional e ancestralidade de pinos Cargo
         run: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi --check-git-pin-ancestry
+
+      - name: Executar testes automatizados do guarda arquitetural e de duplicatas
+        run: python3 -m unittest tests/test_constitutional_manifest_guard.py -v

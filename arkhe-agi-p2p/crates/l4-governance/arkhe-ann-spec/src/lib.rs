@@ -7,9 +7,10 @@ pub mod rsi_evidence;
 pub use rsi_evidence::{
     compute_bundle_header_digest, compute_nostr_state_digest, compute_policy_digest,
     extract_step_metrics, verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds,
-    verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle, RsiEvidenceError, RsiNostrContent,
-    RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord, DEFAULT_MAX_GRAD_NORM_FP,
-    NOSTR_KIND_RSI_EVIDENCE, RSI_STEP_DELTA_SCHEMA_VERSION,
+    verify_rsi_evidence_bundle_with_policy, verify_signed_rsi_evidence_envelope, RsiEvidenceBundle,
+    RsiEvidenceError, RsiNostrContent, RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord,
+    RsiTrustRoots, SignedRsiEvidenceEnvelope, DEFAULT_MAX_GRAD_NORM_FP, NOSTR_KIND_RSI_EVIDENCE,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 
 /// Fixed-point scaling factor (10^6, micro-units) used for deterministic
@@ -908,7 +909,52 @@ mod tests {
             Err(AnnSpecError::ConvergenceViolation)
         );
 
-        // Weakened convergence_bounds rejected against node policy ceiling.
+        let mut state =
+            WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
+        state.wind_step(b"d1", &valid_metrics()).unwrap();
+
+        // 3. Tamper winding_index >= quasi_periodic_modulus: rejected directly and on deserialization.
+        let mut oob_index = state.clone();
+        oob_index.winding_index = oob_index.quasi_periodic_modulus;
+        assert_eq!(oob_index.validate(), Err(AnnSpecError::InvalidStep));
+        let oob_json = serde_json::to_string(&oob_index).unwrap();
+        assert!(serde_json::from_str::<WindingAccumulatorState>(&oob_json).is_err());
+
+        // 4. Tamper head accumulator_hash so it disagrees with invariant_roots.back().
+        let mut head_mismatch = state.clone();
+        head_mismatch.accumulator_hash = arkhe_core::hash_blake3(b"forged-head");
+        assert_eq!(head_mismatch.validate(), Err(AnnSpecError::InvalidStep));
+        let head_json = serde_json::to_string(&head_mismatch).unwrap();
+        assert!(serde_json::from_str::<WindingAccumulatorState>(&head_json).is_err());
+
+        // 5. Tamper genesis state with non-zero hashes or non-zero winding_index.
+        let genesis =
+            WindingAccumulatorState::try_new(10, 2, ConvergenceBounds::default()).unwrap();
+        let mut bad_genesis_hash = genesis.clone();
+        bad_genesis_hash.accumulator_hash = arkhe_core::hash_blake3(b"forged-genesis");
+        assert_eq!(bad_genesis_hash.validate(), Err(AnnSpecError::InvalidStep));
+        assert!(serde_json::from_str::<WindingAccumulatorState>(
+            &serde_json::to_string(&bad_genesis_hash).unwrap()
+        )
+        .is_err());
+
+        let mut bad_genesis_cp = genesis.clone();
+        bad_genesis_cp.checkpoint_root = arkhe_core::hash_blake3(b"forged-checkpoint");
+        assert_eq!(bad_genesis_cp.validate(), Err(AnnSpecError::InvalidStep));
+        assert!(serde_json::from_str::<WindingAccumulatorState>(
+            &serde_json::to_string(&bad_genesis_cp).unwrap()
+        )
+        .is_err());
+
+        let mut bad_genesis_idx = genesis;
+        bad_genesis_idx.winding_index = 1;
+        assert_eq!(bad_genesis_idx.validate(), Err(AnnSpecError::InvalidStep));
+        assert!(serde_json::from_str::<WindingAccumulatorState>(
+            &serde_json::to_string(&bad_genesis_idx).unwrap()
+        )
+        .is_err());
+
+        // 6. Weakened convergence_bounds rejected against node policy ceiling.
         let node_policy = ConvergenceBounds::try_new(
             50 * FIXED_POINT_SCALE,
             10_000,

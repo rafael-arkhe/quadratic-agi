@@ -98,6 +98,18 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
         RsiEvidenceError::UnsignedOrUnboundTelemetry(reason) => {
             AnnVerificationError::new_err(format!("[UnsignedOrUnboundTelemetry] {reason}"))
         }
+        RsiEvidenceError::MissingEvidenceEnvelope => AnnVerificationError::new_err(
+            "[MissingEvidenceEnvelope] missing_evidence_envelope",
+        ),
+        RsiEvidenceError::EnvelopeDigestMismatch => AnnVerificationError::new_err(
+            "[EnvelopeDigestMismatch] envelope_digest_mismatch",
+        ),
+        RsiEvidenceError::UntrustedKey => {
+            AnnVerificationError::new_err("[UntrustedKey] untrusted_key")
+        }
+        RsiEvidenceError::InvalidSignature => {
+            AnnVerificationError::new_err("[InvalidSignature] invalid_signature")
+        }
     }
 }
 
