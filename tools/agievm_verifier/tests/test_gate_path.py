@@ -14,11 +14,13 @@ from typing import Any
 
 import pytest
 from agievm_verifier.abi import (
+    ACTION_RECEIPT_ANCHORED_TOPIC,
     RECEIPT_ANCHORED_SIGNATURE,
     RECEIPT_ANCHORED_TOPIC,
     SELECTOR_CARD,
     SELECTOR_CHAT,
     SELECTOR_COMPUTE_MESSAGE_HASH,
+    SELECTOR_EVALUATE_ACTION,
     SELECTOR_EXECUTE_ACTION,
     SELECTOR_IS_ACTION_ALLOWED,
     SELECTOR_MODEL_REGISTRY,
@@ -59,6 +61,9 @@ from agievm_verifier.abi import (
     function_selector,
     hex_to_bytes,
     keccak256,
+    load_contract_abi,
+    selector_from_abi,
+    verify_pinned_abis,
 )
 from agievm_verifier.client import (
     ReceiptVerificationError,
@@ -934,3 +939,36 @@ def test_ast_zero_arkhe_and_web3_imports_in_verify_receipt_and_package() -> None
             if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
         }
         assert pkg_forbidden == set(), f"Imports proibidos em {py_file.name}: {pkg_forbidden}"
+
+
+@pytest.mark.parametrize(
+    ("contract_mode", "expected_selector"),
+    [
+        ("fake_stub", function_selector("isActionAllowed(bytes32,bytes32)")),
+        ("real_safety_plane", function_selector("evaluateAction(bytes32,bytes32,bytes32)")),
+    ],
+)
+def test_safety_plane_contract_selectors_fake_and_real(
+    contract_mode: str, expected_selector: bytes
+) -> None:
+    """Teste de contrato parametrizado (passo 3a) validando seletores fake e real no manifesto."""
+    verified = verify_pinned_abis()
+    assert len(verified) == 7
+    assert "SafetyPlane" in verified
+    assert ACTION_RECEIPT_ANCHORED_TOPIC == keccak256(
+        b"ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+    )
+
+    if contract_mode == "fake_stub":
+        assert SELECTOR_IS_ACTION_ALLOWED == expected_selector
+    else:
+        assert SELECTOR_EVALUATE_ACTION == expected_selector
+        assert selector_from_abi("SafetyPlane", "evaluateAction") == expected_selector
+        abi_entries = load_contract_abi("SafetyPlane")
+        eval_entries = [e for e in abi_entries if e.get("name") == "evaluateAction"]
+        assert len(eval_entries) == 1
+        assert [i["type"] for i in eval_entries[0]["inputs"]] == [
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ]

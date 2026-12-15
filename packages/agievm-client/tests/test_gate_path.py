@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
+import pytest
 from agievm_client import (
     ARBITRUM_SEPOLIA_CHAIN_ID,
     DEFAULT_GATE_VERSION,
@@ -16,6 +18,7 @@ from agievm_client import (
     LocalGateSimulator,
     ReasonCodes,
     compute_receipt_hash,
+    compute_signer_key,
     is_low_s_signature,
     load_abi,
     make_malleable_high_s_signature,
@@ -367,4 +370,90 @@ def test_agievm_client_has_zero_arkhe_imports_ast() -> None:
         pkg_forbidden = [mod for mod in pkg_imports if mod.startswith("arkhe")]
         assert pkg_forbidden == [], (
             f"Importações proibidas 'arkhe*' encontradas em {py_file.name}: {pkg_forbidden}"
+        )
+
+
+class _FakeSafetyPlaneStubContract:
+    """Fake de contrato compatível com `SafetyPlaneStub.isActionAllowed(bytes32,bytes32)`."""
+
+    def __init__(self, *, vetoed_proposals: set[bytes] | None = None) -> None:
+        self.vetoed_proposals = vetoed_proposals or set()
+
+    def evaluate(
+        self, proposal_hash: bytes, model_id: bytes, signer_key: bytes
+    ) -> tuple[bool, bytes]:
+        _ = (model_id, signer_key)
+        if proposal_hash in self.vetoed_proposals:
+            return False, ReasonCodes.REJECTED_SAFETY_PLANE
+        return True, ReasonCodes.APPROVED
+
+
+class _RealSafetyPlaneContract:
+    """Contrato espelho fiel de `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` (Stage 3)."""
+
+    def __init__(
+        self,
+        *,
+        vetoed_proposals: set[bytes] | None = None,
+        signed_vetos: set[bytes] | None = None,
+        unavailable: bool = False,
+    ) -> None:
+        self.vetoed_proposals = vetoed_proposals or set()
+        self.signed_vetos = signed_vetos or set()
+        self.unavailable = unavailable
+        self.abi = load_abi("SafetyPlane")
+
+    def evaluate(
+        self, proposal_hash: bytes, model_id: bytes, signer_key: bytes
+    ) -> tuple[bool, bytes]:
+        assert len(proposal_hash) == 32 and len(model_id) == 32 and len(signer_key) == 32
+        if self.unavailable:
+            return False, ReasonCodes.REJECTED_INDETERMINATE
+        if proposal_hash in self.signed_vetos:
+            return False, ReasonCodes.SAFETY_VETO
+        if proposal_hash in self.vetoed_proposals:
+            return False, ReasonCodes.REJECTED_SAFETY_PLANE
+        return True, ReasonCodes.APPROVED
+
+
+@pytest.mark.parametrize("impl_kind", ["fake_stub", "real_safety_plane"])
+def test_safety_plane_contract_parity_fake_and_real(impl_kind: str) -> None:
+    """Teste de contrato parametrizado (passo 3a) contra fake SafetyPlaneStub e SafetyPlane real."""
+    vetoed = {bytes(Web3.keccak(text="vetoed-proposal"))}
+    plane: Any = (
+        _FakeSafetyPlaneStubContract(vetoed_proposals=vetoed)
+        if impl_kind == "fake_stub"
+        else _RealSafetyPlaneContract(vetoed_proposals=vetoed)
+    )
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+
+    allowed, reason = plane.evaluate(PROPOSAL_HASH, MODEL_ID, signer_key)
+    assert allowed is True
+    assert reason == ReasonCodes.APPROVED
+
+    veto_proposal = next(iter(vetoed))
+    allowed_veto, reason_veto = plane.evaluate(veto_proposal, MODEL_ID, signer_key)
+    assert allowed_veto is False
+    assert reason_veto == ReasonCodes.REJECTED_SAFETY_PLANE
+
+    if impl_kind == "real_safety_plane":
+        # Confirma que a ABI canônica SafetyPlane expõe evaluateAction(bytes32,bytes32,bytes32).
+        fn_map = {e["name"]: e for e in plane.abi if e.get("type") == "function"}
+        assert "evaluateAction" in fn_map
+        assert [i["type"] for i in fn_map["evaluateAction"]["inputs"]] == [
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ]
+        assert [o["type"] for o in fn_map["evaluateAction"]["outputs"]] == ["bool", "bytes32"]
+        # Fail-closed em indisponibilidade e veto assinado não sobreponível.
+        indet_plane = _RealSafetyPlaneContract(unavailable=True)
+        assert indet_plane.evaluate(PROPOSAL_HASH, MODEL_ID, signer_key) == (
+            False,
+            ReasonCodes.REJECTED_INDETERMINATE,
+        )
+        signed_veto_plane = _RealSafetyPlaneContract(signed_vetos={PROPOSAL_HASH})
+        assert signed_veto_plane.evaluate(PROPOSAL_HASH, MODEL_ID, signer_key) == (
+            False,
+            ReasonCodes.SAFETY_VETO,
         )
