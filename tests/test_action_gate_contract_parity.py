@@ -8,9 +8,7 @@ verificando identidade bit-a-bit de seletores, digest, 14 campos de `SealedRecei
 from __future__ import annotations
 
 import json
-import threading
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
@@ -37,7 +35,7 @@ from tests.helpers.real_anvil import (
     RealAnvilEnvironment,
     start_real_anvil_environment,
 )
-from tests.test_copilot_path import LocalAnvilActionGateNode
+from tests.unit.fakes.anvil_double import LocalAnvilActionGateNode, serve_local_anvil_double
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any]) -> Any:
@@ -108,37 +106,6 @@ def _decode_14_field_gate_decision(raw_hex: str) -> dict[str, Any]:
     }
 
 
-def _serve_local_double(node: LocalAnvilActionGateNode) -> tuple[ThreadingHTTPServer, str]:
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
-            req_id = req.get("id", 1)
-            try:
-                result = node.handle_rpc(req["method"], req.get("params") or [])
-                resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
-            except Exception as exc:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32000, "message": str(exc)},
-                }
-            body = json.dumps(resp).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, f"http://127.0.0.1:{port}"
-
-
 @pytest.fixture(scope="module")
 def real_anvil_env() -> RealAnvilEnvironment:
     with start_real_anvil_environment() as env:
@@ -156,9 +123,10 @@ def parity_backends(real_anvil_env: RealAnvilEnvironment) -> dict[str, dict[str,
         safety_plane_address=real_anvil_env.safety_plane_address,
         safety_plane_unavailable=True,
     )
-    double_srv, double_url = _serve_local_double(double_node)
-    indet_srv, indet_url = _serve_local_double(indet_double_node)
-    try:
+    with (
+        serve_local_anvil_double(double_node) as (_, double_url),
+        serve_local_anvil_double(indet_double_node) as (_, indet_url),
+    ):
         yield {
             "real_anvil": {
                 "rpc_url": real_anvil_env.rpc_url,
@@ -173,11 +141,6 @@ def parity_backends(real_anvil_env: RealAnvilEnvironment) -> dict[str, dict[str,
                 "indeterminate_gate_address": real_anvil_env.indeterminate_gate_address,
             },
         }
-    finally:
-        double_srv.shutdown()
-        double_srv.server_close()
-        indet_srv.shutdown()
-        indet_srv.server_close()
 
 
 @pytest.mark.anvil_integration

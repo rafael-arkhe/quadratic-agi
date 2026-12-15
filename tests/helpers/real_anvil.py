@@ -260,7 +260,9 @@ def start_real_anvil_environment(
                     raise TimeoutError(f"Anvil não respondeu em {rpc_url} dentro de 10s")
                 time.sleep(0.05)
 
-        verifier_addr = _deploy(rpc_url, _load_bytecode(out_dir, "ECDSAVerifier.sol", "ECDSAVerifier"))
+        verifier_addr = _deploy(
+            rpc_url, _load_bytecode(out_dir, "ECDSAVerifier.sol", "ECDSAVerifier")
+        )
         model_registry_addr = _deploy(
             rpc_url, _load_bytecode(out_dir, "ModelRegistry.sol", "ModelRegistry")
         )
