@@ -50,11 +50,15 @@ from agi_core.copilot.schemas import (
     keccak256_hex,
 )
 
+from tests.helpers.real_anvil import (
+    ANVIL_ACCOUNT0_PRIVATE_KEY,
+    RealAnvilEnvironment,
+    start_real_anvil_environment,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
-# Chave privada determinística padrão da conta 0 do Anvil (uso exclusivo em testes locais).
-ANVIL_ACCOUNT0_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 SAFETY_SIGNER_ADDRESS = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
 CHAIN_ID = 31337
@@ -670,45 +674,11 @@ class LocalAnvilActionGateNode:
         raise ValueError(f"Método JSON-RPC não suportado: {method}")
 
 
-@pytest.fixture()
-def anvil_rpc_url() -> str:
-    """Inicializa um servidor HTTP JSON-RPC local compatível com Anvil em porta efêmera."""
-    node = LocalAnvilActionGateNode()
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
-            req = json.loads(raw.decode("utf-8"))
-            req_id = req.get("id", 1)
-            try:
-                result = node.handle_rpc(req["method"], req.get("params") or [])
-                resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
-            except Exception as exc:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32000, "message": str(exc)},
-                }
-            body = json.dumps(resp).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.shutdown()
-        server.server_close()
+@pytest.fixture(scope="module")
+def real_anvil_env() -> RealAnvilEnvironment:
+    """Inicializa Anvil real com bytecode canônico de `rafael-arkhe/arkhe-chain`."""
+    with start_real_anvil_environment() as env:
+        yield env
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -719,31 +689,37 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
 
 
 def test_abi_integrity_and_no_solidity_duplication() -> None:
-    """Confirma ABI JSON válida (`agievm-abi-v1`) e ausência de cópias `.sol` no repositório."""
+    """Confirma ABI JSON válida (`agi-n1-abi-v1`) e ausência de cópias `.sol` no repositório."""
     bundle = load_action_gate_abi()
-    assert bundle["schema_version"] == "agievm-abi-v1"
+    assert bundle["schema_version"] == "agi-n1-abi-v1"
     assert bundle["contract"] == "AgiN1ActionGate"
     assert "computeSigningDigest" in bundle["selectors"]
     assert "evaluate" in bundle["selectors"]
     assert "ReceiptSealed" in bundle["event_topics"]
+    assert "ReceiptComplianceSealed" in bundle["event_topics"]
+
+    legacy_stale_abi = REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json"
+    assert not legacy_stale_abi.exists(), f"ABI legado deve permanecer removido: {legacy_stale_abi}"
 
     forbidden_sol = [
         p
         for p in REPO_ROOT.rglob("*.sol")
-        if p.name in {"ActionGate.sol", "SafetyPlane.sol"} and "archive" not in p.parts
+        if p.name in {"ActionGate.sol", "SafetyPlane.sol", "AgiN1ActionGate.sol", "AgiN1SafetyPlane.sol"}
+        and "archive" not in p.parts
     ]
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
 
 
+@pytest.mark.anvil_integration
 def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
-    anvil_rpc_url: str,
+    real_anvil_env: RealAnvilEnvironment,
 ) -> None:
-    """Fluxo M3 aprovado: proposta assinada passa em G1->G4 e chega ao atendente N1."""
+    """Fluxo M3 aprovado em Anvil real: proposta assinada passa em G1->G4 e chega ao atendente N1."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=101)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=GATE_ADDRESS,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -767,6 +743,9 @@ def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
     assert outcome.receipt.decision_code == REASON_APPROVED
     assert outcome.receipt.decision_label == "APPROVED"
     assert outcome.receipt.model_version == DEFAULT_MODEL_VERSION
+    assert outcome.receipt.pii_commitment != ZERO_BYTES32
+    assert outcome.receipt.regulatory_trail_hash != ZERO_BYTES32
+    assert outcome.receipt.pinned_model_id != ZERO_BYTES32
     assert outcome.forwarded_to_attendant is True
     assert delivered == [proposal.proposal_id]
     assert outcome.human_decision is not None
@@ -774,15 +753,21 @@ def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
     assert outcome.human_decision.receipt_hash == outcome.receipt.receipt_hash
 
 
+@pytest.mark.anvil_integration
 def test_rejected_and_indeterminate_proposals_never_reach_attendant(
-    anvil_rpc_url: str,
+    real_anvil_env: RealAnvilEnvironment,
 ) -> None:
     """Nenhuma proposta rejeitada, `SAFETY_VETO` ou `REJECTED_INDETERMINATE` chega ao atendente."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=202)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=GATE_ADDRESS,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    indeterminate_client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.indeterminate_gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -796,16 +781,16 @@ def test_rejected_and_indeterminate_proposals_never_reach_attendant(
         )
 
     cases = [
-        ("rejected_safety_veto", REASON_REJECTED_SAFETY_VETO, None),
-        ("indeterminate", REASON_REJECTED_INDETERMINATE, None),
-        ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None),
-        ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None),
-        ("rejected_invalid_signature", REASON_REJECTED_INVALID_SIGNATURE, b"\x00" * 65),
+        ("rejected_safety_veto", REASON_REJECTED_SAFETY_VETO, None, client),
+        ("indeterminate", REASON_REJECTED_INDETERMINATE, None, indeterminate_client),
+        ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None, client),
+        ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None, client),
+        ("rejected_invalid_signature", REASON_REJECTED_INVALID_SIGNATURE, b"\x00" * 65, client),
     ]
 
-    for scenario, expected_code, bad_sig in cases:
+    for scenario, expected_code, bad_sig, target_client in cases:
         proposal = backend.generate_proposal(scenario)  # type: ignore[arg-type]
-        outcome = client.propose_and_deliver(
+        outcome = target_client.propose_and_deliver(
             proposal,
             attendant_callback=attendant_should_not_be_called,
             override_signature=bad_sig,
@@ -862,15 +847,16 @@ def test_lgpd_decreto_13135_blocks_plaintext_pii_and_mutable_aliases() -> None:
         )
 
 
+@pytest.mark.anvil_integration
 def test_isolated_verifier_validates_and_rejects_tampering(
-    anvil_rpc_url: str, tmp_path: Path
+    real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos válidos e adulterados."""
+    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais de Anvil."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=GATE_ADDRESS,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -889,7 +875,7 @@ def test_isolated_verifier_validates_and_rejects_tampering(
                 "--receipt",
                 str(receipt_file),
                 "--rpc-url",
-                anvil_rpc_url,
+                real_anvil_env.rpc_url,
             ],
             capture_output=True,
             text=True,
@@ -906,6 +892,8 @@ def test_isolated_verifier_validates_and_rejects_tampering(
         ("bad_risk", {"risk_score": approved_outcome.receipt.risk_score + 1}),
         ("bad_decision", {"approved": False}),
         ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
+        ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
+        ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
     ]
     for label, patch in tampered_cases:
         tampered = approved_outcome.receipt.to_dict()
@@ -919,7 +907,7 @@ def test_isolated_verifier_validates_and_rejects_tampering(
                 "--receipt",
                 str(tampered_file),
                 "--rpc-url",
-                anvil_rpc_url,
+                real_anvil_env.rpc_url,
             ],
             capture_output=True,
             text=True,
@@ -947,15 +935,21 @@ def test_isolated_verifier_validates_and_rejects_tampering(
     assert "AssertionError" in isolation_probe.stderr
 
 
+@pytest.mark.anvil_integration
 def test_m5_metrics_latency_rejection_and_acceptance_rate(
-    anvil_rpc_url: str, tmp_path: Path
+    real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Coleta métricas M5: p50/p95/p99 <= 100ms, 0% < rejeição < 50% e acceptance_rate > 0.5."""
+    """Coleta métricas M5 em Anvil real: p50/p95/p99 <= 100ms, 0% < rejeição < 50% e acceptance_rate > 0.5."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=505)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=GATE_ADDRESS,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    indeterminate_client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.indeterminate_gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -978,7 +972,8 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
         )
 
     for proposal in workload:
-        outcome = client.propose_and_deliver(proposal, attendant_callback=attendant)
+        target_client = indeterminate_client if proposal.scenario == "indeterminate" else client
+        outcome = target_client.propose_and_deliver(proposal, attendant_callback=attendant)
         outcomes.append(outcome)
 
     total = len(outcomes)
@@ -1014,7 +1009,7 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
     assert 0.0 < rejection_rate < 0.50, f"taxa de rejeição fora de (0%, 50%): {report}"
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {report}"
 
-    # Valida um recibo aprovado do lote M5 com o verificador isolado.
+    # Valida um recibo aprovado do lote M5 com o verificador isolado contra Anvil real.
     sample_receipt = tmp_path / "m5_sample_receipt.json"
     sample_receipt.write_text(
         json.dumps(approved[0].receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
@@ -1026,7 +1021,7 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
             "--receipt",
             str(sample_receipt),
             "--rpc-url",
-            anvil_rpc_url,
+            real_anvil_env.rpc_url,
         ],
         capture_output=True,
         text=True,

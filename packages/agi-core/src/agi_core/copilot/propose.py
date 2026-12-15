@@ -1,6 +1,6 @@
-"""Cliente JSON-RPC do copiloto AGI-N1 para `ActionGate` em Anvil.
+"""Cliente JSON-RPC do copiloto AGI-N1 para `AgiN1ActionGate` em Anvil.
 
-Consome exclusivamente o ABI JSON determinístico publicado no padrão `agievm-abi-v1`
+Consome exclusivamente o ABI JSON determinístico publicado no padrão `agi-n1-abi-v1`
 (sem duplicar contratos `.sol`), assina o digest da proposta em secp256k1 (low-s)
 e bloqueia em modo fail-closed qualquer proposta rejeitada, `REJECTED_INDETERMINATE`
 ou `SAFETY_VETO` antes de alcançar o atendente N1.
