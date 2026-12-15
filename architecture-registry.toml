@@ -142,8 +142,8 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+canonical_path = "governance/arkhe-openclaw"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"
@@ -238,7 +238,11 @@ ci_workflow = ".github/workflows/ci.yml"
 [workspaces."rafael-arkhe/quadratic-agi"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
-exceptions = []
+
+[[workspaces."rafael-arkhe/quadratic-agi".exceptions]]
+path = "arkhe/crates/arkhe-rfc0002-attestation"
+reason = "Crate independente de atestação RFC-0002 com Cargo.lock próprio desacoplado do workspace raiz"
+ci_workflow = ".github/workflows/ci.yml"
 
 [workspaces."rafael-arkhe/arkhe-chain"]
 root = "."
