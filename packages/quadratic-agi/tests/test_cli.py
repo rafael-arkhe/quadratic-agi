@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 import time
@@ -182,3 +183,15 @@ def test_cli_gate_approves_and_denies(
     err_deny = capsys.readouterr().err
     assert rc_deny == 1
     assert "NEGADO" in err_deny
+
+
+def test_verify_rsi_evidence_signature_and_package_import() -> None:
+    import quadratic_agi
+
+    assert quadratic_agi is not None
+    sig = inspect.signature(gov_mod.verify_rsi_evidence)
+    expected_kwonly = ("trusted_pubkeys", "bounds", "policy", "bridge_config")
+    for name in expected_kwonly:
+        assert name in sig.parameters
+        assert sig.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert sig.parameters[name].default is None

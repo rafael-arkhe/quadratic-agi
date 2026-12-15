@@ -1185,8 +1185,6 @@ def verify_rsi_evidence(
     *,
     trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
-    trusted_pubkeys: Sequence[str] | None = None,
-    bounds: Any = None,
     policy: VerificationPolicy | None = None,
     bridge_config: CognitionBridgeConfig | None = None,
 ) -> dict[str, Any]:
