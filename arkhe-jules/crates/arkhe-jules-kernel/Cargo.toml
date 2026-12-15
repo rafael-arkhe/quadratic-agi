@@ -5,7 +5,8 @@ edition = "2021"
 
 [features]
 default = []
-test-utils = ["arkhe-jules-journal/test-utils"]
+test-support = []
+test-utils = ["test-support", "arkhe-jules-journal/test-utils"]
 
 [dependencies]
 arkhe-jules-core = { workspace = true }
