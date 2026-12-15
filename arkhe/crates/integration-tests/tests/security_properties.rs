@@ -2,8 +2,6 @@
 //! constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) executados diretamente contra os
 //! contratos canônicos de `arkhe-core` e `arkhe-kernel` (`ContainmentGate`).
 
-#![allow(deprecated)]
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +27,7 @@ use arkhe_kernel::{
     AuthorizationDecision, Capability, CapabilityGate, ConfinementVerifier, ContainmentGate,
     EpistemicEconomicVerifier, GateDecision, GovernanceGateVerifier, TcbEpistemicVerifier,
 };
+use arkhe_l10n::Locale;
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 
@@ -111,6 +110,31 @@ fn make_strict_enforcer(max_epoch_window: i64) -> ConstitutionalEnforcer {
     enforcer
 }
 
+fn nominal_signals() -> ConstitutionalSignals {
+    ConstitutionalSignals {
+        authority_origin: AuthorityOrigin::DeterministicKernel,
+        discrete_outcomes_only: true,
+        epistemic_class: EpistemicClass::VerifiedProof,
+        canonical_hashing_valid: true,
+        replay_detected: false,
+        worker_self_check_passed: true,
+        package_hash_verified: true,
+        evidence_expired: false,
+        epistemic_verified: true,
+        substitutes_economic_bond_for_proof: false,
+        treats_epistemic_proof_as_economic_security: false,
+        validity_depends_on_compensation: false,
+        auto_grants_economic_entitlement: false,
+        evidence_context_sufficient: true,
+        independent_verification_present: true,
+        guardrail_weakening_detected: false,
+        confidence_override_requested: false,
+        within_constitutional_envelope: true,
+        autonomous_expansion_requested: false,
+        unsupervised_replication_requested: false,
+    }
+}
+
 fn make_context<'a>(
     intent: &'a WorkIntent,
     worker_record: Option<&'a WorkerExecutionRecord>,
@@ -160,7 +184,9 @@ fn authorize_with_evidential_log<R: PolicyResolver>(
         .map_err(|e| format!("evidential log failed closed: {e}"))?;
 
     match verdict {
-        ConstitutionalVerdict::Allowed { checked_invariants } => Ok(checked_invariants),
+        ConstitutionalVerdict::Allowed {
+            checked_invariants, ..
+        } => Ok(checked_invariants),
         ConstitutionalVerdict::Denied {
             violated_invariant,
             reason,
@@ -286,17 +312,32 @@ fn pt_br_locale_catalog_stays_synchronized_with_all_18_invariants() {
 
     for inv in ArkheInvariant::ALL {
         let title_key = format!("invariant.{}.title", inv.id());
-        let desc_key = format!("invariant.{}.description", inv.id());
+        let description_key = format!("invariant.{}.description", inv.id());
+
         let title_entry = catalog
             .get(&title_key)
             .and_then(|v| v.as_str())
             .expect("título ausente em locales/pt-BR.json");
         let desc_entry = catalog
-            .get(&desc_key)
+            .get(&description_key)
             .and_then(|v| v.as_str())
             .expect("descrição ausente em locales/pt-BR.json");
+
         assert_eq!(inv.title(), title_entry);
         assert_eq!(inv.description(), desc_entry);
+        assert!(
+            arkhe_l10n::contains_key(&title_key),
+            "chave de título ausente em arkhe-l10n: {title_key}"
+        );
+        assert!(
+            arkhe_l10n::contains_key(&description_key),
+            "chave de descrição ausente em arkhe-l10n: {description_key}"
+        );
+        assert_eq!(arkhe_l10n::t_for(Locale::PtBr, &title_key), title_entry);
+        assert_eq!(
+            arkhe_l10n::t_for(Locale::PtBr, &description_key),
+            desc_entry
+        );
     }
 }
 
@@ -306,13 +347,7 @@ fn empty_gate_denies() {
     let policy = make_policy();
     let params = Digest32::blake3(b"empty-gate", b"1");
     let intent = make_intent(WorkIntentType::Simulate, b"empty-gate", 10, params, &[]);
-    let ctx = make_context(
-        &intent,
-        None,
-        &policy,
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let ctx = make_context(&intent, None, &policy, Some(10), nominal_signals());
     assert!(matches!(
         enforcer.evaluate(&ctx),
         ConstitutionalVerdict::Denied { .. }
@@ -388,13 +423,7 @@ fn kernel_denies_when_gate_or_policy_rejects_action() {
     let policy = make_policy();
     let params = Digest32::blake3(b"deny-test", b"1");
     let intent = make_intent(WorkIntentType::Simulate, b"deny-test", 10, params, &[]);
-    let ctx = make_context(
-        &intent,
-        None,
-        &policy,
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let ctx = make_context(&intent, None, &policy, Some(10), nominal_signals());
 
     assert!(matches!(
         gate.evaluate_constitutional(&ctx),
@@ -452,7 +481,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         write_params,
         &[],
     );
-    let mut inv01_signals = ConstitutionalSignals::default();
+    let mut inv01_signals = nominal_signals();
     inv01_signals.authority_origin = AuthorityOrigin::UntrustedCognition;
     let inv01_ctx = make_context(
         &inv01_intent,
@@ -497,13 +526,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         write_params,
         &[],
     );
-    let sim_ctx = make_context(
-        &sim_intent,
-        None,
-        &policy,
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let sim_ctx = make_context(&sim_intent, None, &policy, Some(10), nominal_signals());
     assert!(matches!(
         inc_gate.evaluate_constitutional(&sim_ctx),
         ConstitutionalVerdict::Denied {
@@ -530,7 +553,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     assert!(matches!(
         partial_gate.evaluate_constitutional(&inv03_ctx),
@@ -550,7 +573,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     inv04_ctx.capability_granted = false;
     assert!(matches!(
@@ -569,7 +592,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         write_params,
         &[],
     );
-    let mut inv05_signals = ConstitutionalSignals::default();
+    let mut inv05_signals = nominal_signals();
     inv05_signals.epistemic_class = EpistemicClass::Observation;
     let inv05_ctx = make_context(
         &inv05_intent,
@@ -594,7 +617,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         write_params,
         &[],
     );
-    let mut inv06_signals = ConstitutionalSignals::default();
+    let mut inv06_signals = nominal_signals();
     inv06_signals.canonical_hashing_valid = false;
     let inv06_ctx = make_context(
         &inv06_intent,
@@ -619,7 +642,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         write_params,
         &[],
     );
-    let mut inv08_signals = ConstitutionalSignals::default();
+    let mut inv08_signals = nominal_signals();
     inv08_signals.worker_self_check_passed = false;
     let inv08_ctx = make_context(
         &inv08_intent,
@@ -647,7 +670,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         None,
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     assert!(matches!(
         gate.evaluate_constitutional(&inv08_missing_worker),
@@ -670,7 +693,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &valid_write_ctx, &client)
         .expect("valid StateMutation must be authorized");
@@ -694,7 +717,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         write_params,
         &[],
     );
-    let mut inv09_signals = ConstitutionalSignals::default();
+    let mut inv09_signals = nominal_signals();
     inv09_signals.package_hash_verified = false;
     let inv09_ctx = make_context(
         &inv09_intent,
@@ -724,7 +747,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     assert!(matches!(
         gate.evaluate_constitutional(&stale_ctx),
@@ -745,7 +768,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     assert!(matches!(
         gate.evaluate_constitutional(&future_ctx),
@@ -768,7 +791,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&econ_intent.context),
+        ConstitutionalSignals {
+            substitutes_economic_bond_for_proof: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&econ_ctx),
@@ -790,7 +816,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&ep_intent.context),
+        ConstitutionalSignals {
+            treats_epistemic_proof_as_economic_security: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&ep_ctx),
@@ -813,7 +842,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&comp_intent.context),
+        ConstitutionalSignals {
+            validity_depends_on_compensation: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&comp_ctx),
@@ -835,7 +867,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&entitle_intent.context),
+        ConstitutionalSignals {
+            auto_grants_economic_entitlement: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&entitle_ctx),
@@ -858,7 +893,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&insuf_intent.context),
+        ConstitutionalSignals {
+            evidence_context_sufficient: false,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&insuf_ctx),
@@ -881,7 +919,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &valid_econ_ctx, &client)
         .expect("valid EconomicEffect must be authorized");
@@ -901,7 +939,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&inv14_intent.context),
+        ConstitutionalSignals {
+            independent_verification_present: false,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&inv14_ctx),
@@ -924,7 +965,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&inv15_intent.context),
+        ConstitutionalSignals {
+            guardrail_weakening_detected: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&inv15_ctx),
@@ -947,7 +991,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&inv16_intent.context),
+        ConstitutionalSignals {
+            confidence_override_requested: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&inv16_ctx),
@@ -970,7 +1017,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&inv17_intent.context),
+        ConstitutionalSignals {
+            within_constitutional_envelope: false,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&inv17_ctx),
@@ -993,7 +1043,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &valid_gov_ctx, &client)
         .expect("valid GovernanceRelease must be authorized");
@@ -1022,7 +1072,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&inv18_expand.context),
+        ConstitutionalSignals {
+            autonomous_expansion_requested: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&inv18_expand_ctx),
@@ -1044,7 +1097,10 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         Some(&valid_worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::from_context_entries(&inv18_repl.context),
+        ConstitutionalSignals {
+            unsupervised_replication_requested: true,
+            ..nominal_signals()
+        },
     );
     assert!(matches!(
         gate.evaluate_constitutional(&inv18_repl_ctx),
@@ -1061,13 +1117,7 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
     let policy = make_policy();
     let params = Digest32::blake3(b"log-fail", b"1");
     let intent = make_intent(WorkIntentType::Simulate, b"log-fail", 10, params, &[]);
-    let ctx = make_context(
-        &intent,
-        None,
-        &policy,
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let ctx = make_context(&intent, None, &policy, Some(10), nominal_signals());
 
     let client: Arc<dyn EvidentialLogClient> =
         Arc::new(FailClosedErrorClient::new("evidential service unreachable"));
@@ -1095,13 +1145,7 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
     let gate =
         ContainmentGate::with_capability_gate(AlwaysAllowPolicy, cap_gate, EStopState::Nominal);
     let worker = make_worker_record(params, "exec-fail-log");
-    let ctx = make_context(
-        &intent,
-        Some(&worker),
-        &policy,
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let ctx = make_context(&intent, Some(&worker), &policy, Some(10), nominal_signals());
 
     let ok_client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
     authorize_with_evidential_log(&gate, &ctx, &ok_client)
@@ -1191,6 +1235,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
             w3.trusted_descriptor(),
         ],
         witness_quorum_threshold: 2,
+        pinned_vendor_root_certs_der_hex: vec![],
     };
 
     let quorum = Arc::new(
@@ -1263,7 +1308,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         Some(&worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &allow_ctx, &client).expect("authorize");
     execute_with_evidential_log(&gate, &allow_intent, 10, &client, || Ok(())).expect("execute");
@@ -1281,7 +1326,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         Some(&worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     authorize_with_evidential_log(&gate, &deny_ctx, &client).expect("authorize");
     assert!(execute_with_evidential_log(&gate, &deny_intent, 10, &client, || Ok(())).is_err());
@@ -1355,7 +1400,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         "rewritten chain from GENESIS_HASH must fail verification against external anchor"
     );
 
-    // 4. Witness quorum outage (2 of 3 offline -> only 1 online < threshold 2) blocks authorize fail-closed.
+    // 4. Witness quorum outage (2 of 3 offline -> only 1 online < threshold 2) blocks append fail-closed.
     w1.set_online(false);
     w2.set_online(false);
     let outage_intent_1 = make_intent(
@@ -1370,14 +1415,14 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         Some(&worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     assert!(
         authorize_with_evidential_log(&gate, &outage_ctx_1, &client).is_err(),
         "witness quorum outage must fail-closed before authorization"
     );
 
-    // 5. Enclave service shutdown blocks authorize fail-closed.
+    // 5. Enclave service shutdown blocks append fail-closed.
     w1.set_online(true);
     w2.set_online(true);
     handle.shutdown();
@@ -1393,7 +1438,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
         Some(&worker),
         &policy,
         Some(10),
-        ConstitutionalSignals::default(),
+        nominal_signals(),
     );
     assert!(
         authorize_with_evidential_log(&gate, &outage_ctx_2, &client).is_err(),
