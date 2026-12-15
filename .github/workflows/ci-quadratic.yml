@@ -5,11 +5,15 @@ on:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "scripts/**"
+      - "tests/test_anchor_relayer.py"
   pull_request:
     paths:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "scripts/**"
+      - "tests/test_anchor_relayer.py"
 
 permissions:
   contents: read
@@ -36,3 +40,5 @@ jobs:
       - run: pip install -e packages/arkhe-attestation
       - run: pip install -e "packages/quadratic-agi[dev]"
       - run: pytest packages/quadratic-agi/ -m "not very_slow"
+      - run: pytest packages/quadratic-agi/tests/test_anchor_relayer.py
+      - run: pytest tests/test_anchor_relayer.py

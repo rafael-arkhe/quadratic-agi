@@ -443,7 +443,10 @@ def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarati
         )
 
     validator_set_size = profile.get("validator_set_size")
-    if isinstance(validator_set_size, bool) or validator_set_size != DEFAULT_AXELAR_VALIDATOR_SET_SIZE:
+    if (
+        isinstance(validator_set_size, bool)
+        or validator_set_size != DEFAULT_AXELAR_VALIDATOR_SET_SIZE
+    ):
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
