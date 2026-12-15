@@ -1,38 +1,38 @@
-# arkhe-jules Maturity
+# Maturidade do `arkhe-jules`
 
-Date: 2026-10-21. State: IMPLEMENTATION CANDIDATE — NOT FROZEN.
+Data: 2026-10-21. Estado: CANDIDATO A IMPLEMENTAÇÃO — NÃO CONGELADO.
 
-Criteria:
-- THEOREM: `cargo build --locked --workspace` + `cargo nextest run` + `cargo clippy -D warnings` passed in CI.
-- LEMMA: compiled locally, tests pass locally, no CI.
-- INSPECTED: code written, read by human, NOT compiled.
-- CONJECTURE: code written, unreviewed.
-- PENDING: specified, not implemented.
+Critérios:
+- `THEOREM`: `cargo build --locked --workspace` + `cargo nextest run` + `cargo clippy -D warnings` aprovados no CI.
+- `LEMMA`: compilado localmente, testes aprovados localmente, sem CI.
+- `INSPECTED`: código escrito e revisado por humano, NÃO compilado.
+- `CONJECTURE`: código escrito, não revisado.
+- `PENDING`: especificado, não implementado.
 
-| Component | State | Note |
+| Componente | Estado | Observação |
 |:---|:---:|:---|
-| `core` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
-| `kernel` | THEOREM | Passed build/tests/clippy in CI (9 tests) |
-| `journal` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
-| `wormgraph` | THEOREM | Passed build/tests/clippy in CI (2 tests) |
-| `worker` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
-| `client` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
-| `router` | THEOREM | Passed build/tests/clippy in CI (8 tests) |
-| `cli` | THEOREM | Passed build/tests/clippy in CI (2 tests) |
-| `cost` | LEMMA | Compiles and passes clippy in CI; 0 unit tests |
-| Durable Journal (PostgreSQL) | PENDING | Migration exists; PG implementation does not |
-| E2E against real Jules | PENDING | Needs `JULES_API_KEY` |
-| Auto reconciler | PENDING | `ManualReconciliationRequired` defined, no process |
-| Independent MMR golden vector | PENDING | `MMR-PROFILE.md` not written |
-| Jules tests tied to diff | PENDING | No cryptographic link between tests and diff |
-| TEE attestation | N/A | Jules does not expose TEE (ADR-004) |
+| `core` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
+| `kernel` | `THEOREM` | Aprovado em build/testes/clippy no CI (9 testes) |
+| `journal` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
+| `wormgraph` | `THEOREM` | Aprovado em build/testes/clippy no CI (2 testes) |
+| `worker` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
+| `client` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
+| `router` | `THEOREM` | Aprovado em build/testes/clippy no CI (8 testes) |
+| `cli` | `THEOREM` | Aprovado em build/testes/clippy no CI (2 testes) |
+| `cost` | `LEMMA` | Compila e passa no clippy no CI; 0 testes unitários |
+| Journal Durável (PostgreSQL) | `PENDING` | Migração existe; implementação PG ainda não |
+| E2E contra Jules real | `PENDING` | Requer `JULES_API_KEY` |
+| Reconciliador automático | `PENDING` | `ManualReconciliationRequired` definido, sem processo ativo |
+| Vetor dourado MMR independente | `PENDING` | `MMR-PROFILE.md` ainda não escrito |
+| Testes Jules vinculados ao diff | `PENDING` | Sem vínculo criptográfico entre testes e diff |
+| Atestado TEE | `N/A` | Jules não expõe TEE (ADR-004) |
 
-| Item | State |
+| Item | Estado |
 |:---|:---:|
-| Binding value unknown before dispatch | PENDING |
-| Error paths leave pending | PENDING |
-| Session id not journaled before call returns | PENDING |
-| JournalConfirmation hard-coded status: New | PENDING |
-| Independent MMR golden vector | PENDING |
-| Jules tests tied to diff | PENDING |
-| Auto reconciler | PENDING |
+| Valor de vinculação desconhecido antes do despacho | `PENDING` |
+| Caminhos de erro permanecem pendentes | `PENDING` |
+| Identificador de sessão não registrado no journal antes do retorno da chamada | `PENDING` |
+| `JournalConfirmation` com status fixo `New` | `PENDING` |
+| Vetor dourado MMR independente | `PENDING` |
+| Testes Jules vinculados ao diff | `PENDING` |
+| Reconciliador automático | `PENDING` |

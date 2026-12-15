@@ -6,10 +6,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
-
-import tomllib
 
 REQUIRED_FIELDS = ("name", "reason", "deadline", "issue", "owner")
 
@@ -114,7 +113,7 @@ def load_and_validate_allowlist(
 
 def parse_today(raw: str | None) -> dt.date:
     if raw is None:
-        return dt.datetime.now(dt.timezone.utc).date()
+        return dt.datetime.now(dt.UTC).date()
     return dt.date.fromisoformat(raw)
 
 
