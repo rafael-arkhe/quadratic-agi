@@ -11,7 +11,6 @@ members = [
     "arkhe/crates/arkhe-crypto",
     "arkhe/crates/arkhe-boot",
     "arkhe/crates/arkhe-constitutional-enforcement",
-    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/integration-tests",
 
     # Crates de runtime de agentes (antes em arkhe-jules/)
