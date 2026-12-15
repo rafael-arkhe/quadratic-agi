@@ -214,10 +214,7 @@ jobs:
         run: cargo build --locked --workspace
 
       - name: Run unified vector verification suite
-        run: |
-          cargo test --locked -p arkhe-crypto --test federated_vectors
-          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
-          cargo test --locked -p integration-tests --test golden_vectors
+        run: bash scripts/verify_golden_vectors.sh
 
       - name: Run tests
         run: cargo test --locked --workspace
