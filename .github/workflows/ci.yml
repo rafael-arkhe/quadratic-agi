@@ -187,6 +187,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify arkhe workspace members
+        run: python3 scripts/check_arkhe_workspace_members.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -211,10 +214,7 @@ jobs:
         run: cargo build --locked --workspace
 
       - name: Run unified vector verification suite
-        run: |
-          cargo test --locked -p arkhe-crypto --test federated_vectors
-          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
-          cargo test --locked -p integration-tests --test golden_vectors
+        run: bash scripts/verify_golden_vectors.sh
 
       - name: Run tests
         run: cargo test --locked --workspace

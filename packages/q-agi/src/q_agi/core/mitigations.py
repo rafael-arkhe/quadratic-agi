@@ -46,6 +46,28 @@ from .epistemic import Assumption, VerificationStatus
 from .exposure import ExposureModel
 from .verifier import AssumptionVerifier, Falsifier
 
+__all__ = [
+    "Assumption",
+    "BLOCKS_PER_DAY",
+    "CoercionLevel",
+    "FalsifierRunner",
+    "FixtureFalsifierRunner",
+    "Mitigation",
+    "MitigationStatus",
+    "VerificationStatus",
+    "adoptable_mitigations",
+    "all_mitigations",
+    "bip322_tagged_hash",
+    "compute_bip322_to_sign_sighash",
+    "compute_bip322_to_spend_txid",
+    "make_hourglass_v2",
+    "make_pacts",
+    "make_quantum_agile",
+    "mitigation_report",
+    "register_mitigation_falsifiers",
+    "verify_mitigation",
+]
+
 
 class MitigationStatus(Enum):
     PROPOSED = "proposed"
@@ -782,37 +804,41 @@ def compute_bip322_to_sign_sighash(
     # P2WPKH: OP_0 PUSH20 <20-byte keyhash> -> BIP-143 SIGHASH_ALL (0x01)
     if len(script_pubkey) == 22 and script_pubkey[0] == 0x00 and script_pubkey[1] == 0x14:
         script_code = b"\x19\x76\xa9\x14" + script_pubkey[2:22] + b"\x88\xac"
-        preimage = b"".join([
-            n_version,
-            _sha256d(outpoint),                 # hashPrevouts
-            _sha256d(n_sequence),               # hashSequence
-            outpoint,                           # outpoint
-            script_code,                        # scriptCode (CompactSize 0x19 + P2PKH)
-            amount,                             # value of spent output (0)
-            n_sequence,                         # nSequence
-            _sha256d(txout_bytes),              # hashOutputs
-            n_locktime,                         # nLockTime
-            (1).to_bytes(4, "little"),          # nHashType = SIGHASH_ALL (0x01)
-        ])
+        preimage = b"".join(
+            [
+                n_version,
+                _sha256d(outpoint),  # hashPrevouts
+                _sha256d(n_sequence),  # hashSequence
+                outpoint,  # outpoint
+                script_code,  # scriptCode (CompactSize 0x19 + P2PKH)
+                amount,  # value of spent output (0)
+                n_sequence,  # nSequence
+                _sha256d(txout_bytes),  # hashOutputs
+                n_locktime,  # nLockTime
+                (1).to_bytes(4, "little"),  # nHashType = SIGHASH_ALL (0x01)
+            ]
+        )
         return _sha256d(preimage)
 
     # P2TR: OP_1 PUSH32 <32-byte x-only pubkey> -> BIP-341 TapSighash (SIGHASH_DEFAULT = 0x00)
     if len(script_pubkey) == 34 and script_pubkey[0] == 0x51 and script_pubkey[1] == 0x20:
-        sigmsg = b"".join([
-            b"\x00",                                                        # epoch = 0x00
-            b"\x00",                                                        # hash_type = SIGHASH_DEFAULT
-            n_version,                                                      # nVersion = 0
-            n_locktime,                                                     # nLockTime = 0
-            hashlib.sha256(outpoint).digest(),                              # sha_prevouts
-            hashlib.sha256(amount).digest(),                                # sha_amounts
-            hashlib.sha256(
-                _encode_compact_size(len(script_pubkey)) + script_pubkey
-            ).digest(),                                                     # sha_scriptpubkeys
-            hashlib.sha256(n_sequence).digest(),                            # sha_sequences
-            hashlib.sha256(txout_bytes).digest(),                           # sha_outputs
-            b"\x00",                                                        # spend_type = 0 (key-path, no annex)
-            (0).to_bytes(4, "little"),                                      # input_index = 0
-        ])
+        sigmsg = b"".join(
+            [
+                b"\x00",  # epoch = 0x00
+                b"\x00",  # hash_type = SIGHASH_DEFAULT
+                n_version,  # nVersion = 0
+                n_locktime,  # nLockTime = 0
+                hashlib.sha256(outpoint).digest(),  # sha_prevouts
+                hashlib.sha256(amount).digest(),  # sha_amounts
+                hashlib.sha256(
+                    _encode_compact_size(len(script_pubkey)) + script_pubkey
+                ).digest(),  # sha_scriptpubkeys
+                hashlib.sha256(n_sequence).digest(),  # sha_sequences
+                hashlib.sha256(txout_bytes).digest(),  # sha_outputs
+                b"\x00",  # spend_type = 0 (key-path, no annex)
+                (0).to_bytes(4, "little"),  # input_index = 0
+            ]
+        )
         return _tagged_hash(_BIP341_TAPSIGHASH_TAG, sigmsg)
 
     # P2PKH ou P2PK -> legado SIGHASH_ALL (0x01) double-SHA256
@@ -822,22 +848,23 @@ def compute_bip322_to_sign_sighash(
         and script_pubkey[23:] == b"\x88\xac"
     )
     is_p2pk = (
-        (len(script_pubkey) == 35 and script_pubkey[0] == 0x21 and script_pubkey[34] == 0xAC)
-        or (len(script_pubkey) == 67 and script_pubkey[0] == 0x41 and script_pubkey[66] == 0xAC)
-    )
+        len(script_pubkey) == 35 and script_pubkey[0] == 0x21 and script_pubkey[34] == 0xAC
+    ) or (len(script_pubkey) == 67 and script_pubkey[0] == 0x41 and script_pubkey[66] == 0xAC)
     if is_p2pkh or is_p2pk:
-        preimage = b"".join([
-            n_version,                                                      # nVersion = 0
-            b"\x01",                                                        # txin count = 1
-            outpoint,                                                       # prevout (txid internal + vout 0)
-            _encode_compact_size(len(script_pubkey)),                       # scriptCode len
-            script_pubkey,                                                  # scriptCode
-            n_sequence,                                                     # nSequence = 0
-            b"\x01",                                                        # txout count = 1
-            txout_bytes,                                                    # txout (value 0 + OP_RETURN)
-            n_locktime,                                                     # nLockTime = 0
-            (1).to_bytes(4, "little"),                                      # nHashType = SIGHASH_ALL (0x01)
-        ])
+        preimage = b"".join(
+            [
+                n_version,  # nVersion = 0
+                b"\x01",  # txin count = 1
+                outpoint,  # prevout (txid internal + vout 0)
+                _encode_compact_size(len(script_pubkey)),  # scriptCode len
+                script_pubkey,  # scriptCode
+                n_sequence,  # nSequence = 0
+                b"\x01",  # txout count = 1
+                txout_bytes,  # txout (value 0 + OP_RETURN)
+                n_locktime,  # nLockTime = 0
+                (1).to_bytes(4, "little"),  # nHashType = SIGHASH_ALL (0x01)
+            ]
+        )
         return _sha256d(preimage)
 
     raise ValueError("formato de script_pubkey não suportado para BIP-322")
