@@ -2,12 +2,15 @@ use arkhe_jules_core::{
     CognitiveOperation, ContentHash, Did, RequestIdentity, SelfCheckResult, Timestamp, WorkIntent,
     WorkIntentType, WorkerExecutionRecord,
 };
-use arkhe_jules_journal::{SqliteJournal, Status as JournalEntryStatus};
+use arkhe_jules_journal::{
+    ContentAddressedEvidenceStore, EvidenceStoreError, SqliteJournal, Status as JournalEntryStatus,
+};
 use arkhe_jules_kernel::{
-    approval_signing_payload, pre_dispatch_evidence_digest, safety_clearance_evidence_hash,
-    Binding, ContainmentGate, ContainmentRejection, Evidence, EvidenceKindRequirement,
-    GateDecision, GatePhase, InMemoryEvidenceStore, PolicyError, PolicyEvaluator, RequiredEvidence,
-    SafetyClearance, SignerAttestation, SignerRole, TrustedKeyRegistry,
+    approval_signing_payload, pre_dispatch_evidence_digest, put_evidence,
+    safety_clearance_evidence_hash, Binding, ContainmentGate, ContainmentRejection, Evidence,
+    EvidenceKindRequirement, EvidenceStore, GateDecision, GatePhase, InMemoryEvidenceStore,
+    PolicyError, PolicyEvaluator, RequiredEvidence, SafetyClearance, SignerAttestation, SignerRole,
+    TrustedKeyRegistry,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::path::{Path, PathBuf};
@@ -494,4 +497,141 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
             Some(arkhe_jules_journal::Status::ManualReconciliationRequired)
         );
     }
+}
+
+#[test]
+fn content_addressed_evidence_store_persists_across_sqlite_restart_and_fails_closed_on_tamper() {
+    let journal_guard = TempSqliteGuard::new("evidence-seam-journal");
+    let evidence_guard = TempSqliteGuard::new("evidence-seam-store");
+    let policy_digest = ContentHash::hash(b"seam-evidence-policy-v1");
+    let weights_hash = ContentHash::hash(b"seam-evidence-weights-v1");
+    let intent = WorkIntent {
+        requested_by: Did("did:arkhe:seam-evidence".into()),
+        intent_type: WorkIntentType::RunJulesSession,
+        target: ContentHash::hash(b"rafael-arkhe/quadratic-agi"),
+        parameters: b"{\"prompt\":\"verify sqlite content-addressed evidence store\"}".to_vec(),
+        context: vec![],
+        request_identity: RequestIdentity(ContentHash::hash(b"seam-evidence-restart-1")),
+        created_at: Timestamp::from_secs(1_700_000_000),
+    };
+    let op_id = intent.operation_id();
+    let approval_hash = ContentHash::hash(b"seam-evidence-approval-v1");
+
+    let approver_key = SigningKey::from_bytes(&[71u8; 32]);
+    let safety_key = SigningKey::from_bytes(&[72u8; 32]);
+    let worker_key = SigningKey::from_bytes(&[73u8; 32]);
+    let mut keys = TrustedKeyRegistry::try_new(weights_hash).unwrap();
+    keys.register(APPROVER_ID, SignerRole::Approver, approver_key.verifying_key());
+    keys.register(
+        SAFETY_PLANE_ID,
+        SignerRole::SafetyPlane,
+        safety_key.verifying_key(),
+    );
+    keys.register(WORKER_MODULE, SignerRole::Worker, worker_key.verifying_key());
+
+    let approval_sig =
+        approver_key.sign(approval_signing_payload(&approval_hash, &op_id).as_bytes());
+    let approval_ev = Evidence::Approval {
+        record_hash: approval_hash,
+        operation_id: op_id,
+        approvals: vec![SignerAttestation {
+            key_id: APPROVER_ID.into(),
+            signature: approval_sig.to_bytes().to_vec(),
+        }],
+    };
+    let clearance = sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
+    let clearance_key =
+        safety_clearance_evidence_hash(&op_id, &intent.parameters_digest(), &policy_digest);
+    let worker_record = make_signed_wer(&intent, &worker_key);
+    let worker_key_hash = worker_record.record_hash;
+
+    // Phase 1: Persist evidence into ContentAddressedEvidenceStore, dispatch, and crash into ManualReconciliationRequired.
+    let (permit, receipt_count) = {
+        let journal = Arc::new(SqliteJournal::open(journal_guard.path()).unwrap());
+        journal
+            .admit_operation(op_id, intent.parameters_digest())
+            .unwrap();
+        let evidence = Arc::new(ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap());
+        put_evidence(&evidence, approval_hash, &approval_ev).unwrap();
+        put_evidence(&evidence, clearance_key, &Evidence::SafetyClearance(clearance)).unwrap();
+        put_evidence(&evidence, worker_key_hash, &Evidence::WorkerExecution(worker_record)).unwrap();
+
+        let head = evidence.verify_integrity().unwrap();
+        let gate = ContainmentGate::try_new(
+            policy_digest,
+            Box::new(SeamPolicy {
+                digest: policy_digest,
+                approval_hash,
+            }),
+            evidence.clone(),
+            journal.clone(),
+            keys.clone(),
+        )
+        .unwrap();
+
+        let permit = match gate.authorize_dispatch(&intent) {
+            GateDecision::Permit(p) => p,
+            other => panic!("expected Permit with ContentAddressedEvidenceStore, got {other:?}"),
+        };
+        journal
+            .record_session(op_id, permit.lease_token(), "sessions/seam-ev-1", None)
+            .unwrap();
+        journal
+            .mark_manual_reconciliation(op_id, permit.lease_token())
+            .unwrap();
+        (permit, head.count)
+    };
+    assert_eq!(receipt_count, 3);
+
+    // Phase 2: Reopen both SQLite stores after simulated restart — reconciliation must succeed without re-inserting approval!
+    {
+        let reopened_journal = Arc::new(SqliteJournal::open(journal_guard.path()).unwrap());
+        let reopened_evidence =
+            Arc::new(ContentAddressedEvidenceStore::open(evidence_guard.path()).unwrap());
+        assert_eq!(reopened_evidence.verify_integrity().unwrap().count, 3);
+        assert!(reopened_evidence.get(&approval_hash).is_some());
+        assert!(reopened_evidence.get(&worker_key_hash).is_some());
+
+        let gate = ContainmentGate::try_new(
+            policy_digest,
+            Box::new(SeamPolicy {
+                digest: policy_digest,
+                approval_hash,
+            }),
+            reopened_evidence,
+            reopened_journal.clone(),
+            keys,
+        )
+        .unwrap();
+        let fresh_clearance =
+            sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
+        match gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance) {
+            GateDecision::Permit(resumed) => {
+                assert_eq!(resumed.lease_token(), permit.lease_token());
+            }
+            other => panic!("expected Permit after restart with persisted evidence, got {other:?}"),
+        }
+        assert_eq!(
+            reopened_journal.get_status(&op_id).unwrap(),
+            Some(JournalEntryStatus::InFlight)
+        );
+    }
+
+    // Phase 3: Tamper with persisted evidence row -> reopen must fail closed with IntegrityViolation.
+    {
+        let raw_conn = rusqlite::Connection::open(evidence_guard.path()).unwrap();
+        raw_conn
+            .execute_batch("DROP TRIGGER evidence_records_no_update;")
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE evidence_records SET payload = ?1 WHERE lookup_key = ?2",
+                rusqlite::params![b"corrupted-json".as_slice(), approval_hash.to_hex()],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        ContentAddressedEvidenceStore::open(evidence_guard.path()),
+        Err(EvidenceStoreError::IntegrityViolation { .. })
+    ));
 }

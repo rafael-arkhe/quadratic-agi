@@ -1,4 +1,7 @@
 use arkhe_jules_core::{cbor, ArkheError, ContentHash, Timestamp, WorkerExecutionRecord};
+pub use arkhe_jules_journal::{
+    ContentAddressedEvidenceStore, EvidenceChainHead, EvidenceReceipt, EvidenceStoreError,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -378,6 +381,25 @@ pub trait EvidenceStore: Send + Sync {
 impl<T: EvidenceStore + ?Sized> EvidenceStore for Arc<T> {
     fn get(&self, hash: &ContentHash) -> Option<Evidence> {
         (**self).get(hash)
+    }
+}
+
+/// Persists a typed `Evidence` record into a SQLite `ContentAddressedEvidenceStore`.
+pub fn put_evidence(
+    store: &ContentAddressedEvidenceStore,
+    lookup_key: ContentHash,
+    evidence: &Evidence,
+) -> Result<EvidenceReceipt, EvidenceStoreError> {
+    let bytes = evidence
+        .canonical_bytes()
+        .map_err(|err| EvidenceStoreError::Serialization(err.to_string()))?;
+    store.put_raw(lookup_key, &bytes)
+}
+
+impl EvidenceStore for ContentAddressedEvidenceStore {
+    fn get(&self, hash: &ContentHash) -> Option<Evidence> {
+        let bytes = self.get_raw(hash).ok()??;
+        Evidence::from_canonical_bytes(&bytes).ok()
     }
 }
 

@@ -11,8 +11,9 @@ pub use containment::{
     PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
 };
 pub use evidence::{
-    approval_signing_payload, evidence_chain_hash, safety_clearance_evidence_hash,
-    verification_signing_payload, Evidence, EvidenceStore, InMemoryEvidenceStore,
+    approval_signing_payload, evidence_chain_hash, put_evidence, safety_clearance_evidence_hash,
+    verification_signing_payload, ContentAddressedEvidenceStore, Evidence, EvidenceChainHead,
+    EvidenceReceipt, EvidenceStore, EvidenceStoreError, InMemoryEvidenceStore,
     KeyVerificationError, SafetyClearance, SafetyRejectionReceipt, SignerAttestation, SignerRole,
     TrustedKey, TrustedKeyRegistry, ZeroModelWeightsHashError, EVIDENCE_CHAIN_DOMAIN,
     EVIDENCE_CONTENT_DOMAIN, MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN,

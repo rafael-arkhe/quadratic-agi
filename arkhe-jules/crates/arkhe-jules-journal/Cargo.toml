@@ -9,6 +9,7 @@ test-utils = []
 
 [dependencies]
 arkhe-jules-core = { workspace = true }
+arkhe-jules-wormgraph = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
 rusqlite = { workspace = true }
