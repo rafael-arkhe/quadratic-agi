@@ -1,5 +1,21 @@
-"""Pacote mínimo `agi_core` restrito ao copiloto AGI-N1 (`agi_core.copilot`)."""
+"""Pacote canônico `agi_core` para AGI-N1 (Estágios 0–3) e conformidade regulatória Marco M6.
+
+IMPORTANTE: Este `__init__.py` propositalmente NÃO importa `agi_core.copilot`,
+preservando a invariante de que o verificador externo re-deriva todas as decisões
+com `assert 'agi_core.copilot' not in sys.modules`.
+"""
 
 from __future__ import annotations
 
-__all__ = ["copilot"]
+__all__ = [
+    "abi_client",
+    "compliance",
+    "copilot",
+    "episodic",
+    "model_registry",
+    "pii_guard",
+    "safety",
+    "schema",
+    "telemetry",
+    "verifier",
+]
