@@ -302,7 +302,6 @@ SELECTOR_LAST_NONCE: bytes = selector_from_abi("ActionGate", "lastNonce")
 
 # SafetyPlane (ISafetyPlane)
 SELECTOR_EVALUATE_ACTION: bytes = selector_from_abi("SafetyPlane", "evaluateAction")
-SELECTOR_IS_ACTION_ALLOWED: bytes = selector_from_abi("SafetyPlane", "isActionAllowed")
 SELECTOR_RECORD_SIGNED_SAFETY_VETO: bytes = selector_from_abi(
     "SafetyPlane", "recordSignedSafetyVeto"
 )
@@ -775,17 +774,26 @@ def decode_receipt_anchored_log(log: dict[str, Any]) -> ReceiptAnchoredEvent:
 
 
 # ---------------------------------------------------------------------------
-# SafetyPlaneStub e ECDSAVerifier
+# SafetyPlane (ISafetyPlane) e ISignatureVerifier
 # ---------------------------------------------------------------------------
 
 
-def encode_is_action_allowed(proposal_hash: bytes | str, model_id: bytes | str) -> bytes:
-    """Codifica calldata para `SafetyPlaneStub.isActionAllowed(bytes32,bytes32)`."""
-    return SELECTOR_IS_ACTION_ALLOWED + encode_bytes32(proposal_hash) + encode_bytes32(model_id)
+def encode_evaluate_action(
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    signer_key: bytes | str,
+) -> bytes:
+    """Codifica calldata para `ISafetyPlane.evaluateAction(bytes32,bytes32,bytes32)`."""
+    return (
+        SELECTOR_EVALUATE_ACTION
+        + encode_bytes32(proposal_hash)
+        + encode_bytes32(model_id)
+        + encode_bytes32(signer_key)
+    )
 
 
 def decode_bool_and_reason(data: bytes) -> tuple[bool, bytes]:
-    """Decodifica retorno `(bool, bytes32)` de `isActionAllowed` ou `verify`."""
+    """Decodifica retorno `(bool, bytes32)` de `evaluateAction` ou `verify`."""
     return decode_bool(data, 0), decode_bytes32(data, 32)
 
 

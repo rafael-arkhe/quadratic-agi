@@ -14,11 +14,15 @@ from agievm_client import (
     SECP256K1_HALF_N,
     SECP256K1_N,
     ActionGateClient,
+    ActionType,
     ChatAnswer,
     LocalGateSimulator,
     ReasonCodes,
+    SafetyPlaneClient,
     compute_receipt_hash,
     compute_signer_key,
+    compute_skill_bound_receipt_hash,
+    compute_typed_receipt_hash,
     is_low_s_signature,
     load_abi,
     make_malleable_high_s_signature,
@@ -486,3 +490,101 @@ def test_seam_action_gate_client_stage3_abi_bindings() -> None:
         "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
     )
     assert typed_fn is not None
+
+
+def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
+    """Valida assinatura S1 e codificação ABI de 10 campos, 11 campos e SafetyPlane.evaluateAction."""
+    safety_addr = Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3")
+    client = ActionGateClient(
+        Web3(),
+        GATE_ADDRESS,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        safety_plane_address=safety_addr,
+    )
+    skill_id = bytes(Web3.keccak(text="skill-swap-v1"))
+    skill_hash = bytes(Web3.keccak(text="sha256-skill-bundle-v1"))
+
+    # 10-field skill-bound executeAction
+    skill_req = client.sign_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=42,
+        prompt=PROMPT,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+    )
+    assert skill_req.is_skill_bound is True
+    assert is_low_s_signature(skill_req.signature)
+    skill_cd = client.encode_execute_action(skill_req)
+    assert skill_cd.startswith(
+        "0x"
+        + Web3.keccak(
+            text="executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
+        )[:4].hex()
+    )
+    skill_receipt_hash = compute_skill_bound_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=42,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+    )
+    assert len(skill_receipt_hash) == 32
+
+    # 11-field executeTypedAction
+    typed_req = client.sign_typed_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=43,
+        prompt=PROMPT,
+        action_type=ActionType.TOOL_CALL,
+        dapp_name="arkhe-dex",
+        skill_hash=skill_hash,
+    )
+    assert is_low_s_signature(typed_req.signature)
+    typed_cd = client.encode_execute_typed_action(typed_req)
+    assert typed_cd.startswith(
+        "0x"
+        + Web3.keccak(
+            text="executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
+        )[:4].hex()
+    )
+    typed_receipt_hash = compute_typed_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=43,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        action_type=ActionType.TOOL_CALL,
+        dapp_name="arkhe-dex",
+        skill_hash=skill_hash,
+    )
+    assert len(typed_receipt_hash) == 32
+
+    # SafetyPlaneClient.evaluateAction fail-closed sem provider RPC conectado
+    signer_key = compute_signer_key(typed_req.signature_scheme, typed_req.pubkey)
+    plane = SafetyPlaneClient(Web3(), safety_addr)
+    assert plane.encode_evaluate_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    ).startswith("0x" + Web3.keccak(text="evaluateAction(bytes32,bytes32,bytes32)")[:4].hex())
+    eval_res = client.evaluate_safety_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    )
+    assert eval_res.allowed is False
+    assert eval_res.reason_code == ReasonCodes.REJECTED_INDETERMINATE

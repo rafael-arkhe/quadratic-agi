@@ -22,7 +22,6 @@ from agievm_verifier.abi import (
     SELECTOR_COMPUTE_MESSAGE_HASH,
     SELECTOR_EVALUATE_ACTION,
     SELECTOR_EXECUTE_ACTION,
-    SELECTOR_IS_ACTION_ALLOWED,
     SELECTOR_MODEL_REGISTRY,
     SELECTOR_REPLAY,
     SELECTOR_RESOLVE,
@@ -49,9 +48,9 @@ from agievm_verifier.abi import (
     encode_card_return,
     encode_chat,
     encode_compute_message_hash,
+    encode_evaluate_action,
     encode_execute_action,
     encode_gate_result,
-    encode_is_action_allowed,
     encode_receipt_anchored_log,
     encode_replay,
     encode_resolve,
@@ -421,7 +420,7 @@ def test_stage0_selectors_and_event_topic_parity() -> None:
     assert SELECTOR_EXECUTE_ACTION == function_selector(
         "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
     )
-    assert SELECTOR_IS_ACTION_ALLOWED == function_selector("isActionAllowed(bytes32,bytes32)")
+    assert SELECTOR_EVALUATE_ACTION == function_selector("evaluateAction(bytes32,bytes32,bytes32)")
     assert SELECTOR_VERIFY == function_selector("verify(bytes32,bytes,bytes,bytes32)")
     assert RECEIPT_ANCHORED_TOPIC == keccak256(RECEIPT_ANCHORED_SIGNATURE.encode("utf-8"))
 
@@ -481,8 +480,9 @@ def test_canonical_abi_card_registry_gate_result_and_auxiliary_encoders() -> Non
     assert msg_hash_cd[:4] == SELECTOR_COMPUTE_MESSAGE_HASH
     assert (len(msg_hash_cd) - 4) % 32 == 0
 
-    allowed_cd = encode_is_action_allowed(PROPOSAL_HASH, MODEL_ID)
-    assert allowed_cd == SELECTOR_IS_ACTION_ALLOWED + PROPOSAL_HASH + MODEL_ID
+    signer_key = keccak256(ReasonCodes.SCHEME_ECDSA_SECP256K1 + derive_signer_address(SIGNER_PK))
+    eval_cd = encode_evaluate_action(PROPOSAL_HASH, MODEL_ID, signer_key)
+    assert eval_cd == SELECTOR_EVALUATE_ACTION + PROPOSAL_HASH + MODEL_ID + signer_key
 
     sig = sign_digest_low_s(SIGNER_PK, keccak256(b"msg"))
     pubkey = derive_signer_address(SIGNER_PK)
@@ -960,7 +960,7 @@ def test_safety_plane_contract_selectors_fake_and_real(
     )
 
     if contract_mode == "fake_stub":
-        assert SELECTOR_IS_ACTION_ALLOWED == expected_selector
+        assert selector_from_abi("SafetyPlane", "isActionAllowed") == expected_selector
     else:
         assert SELECTOR_EVALUATE_ACTION == expected_selector
         assert selector_from_abi("SafetyPlane", "evaluateAction") == expected_selector
