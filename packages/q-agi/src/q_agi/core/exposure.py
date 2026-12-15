@@ -17,6 +17,13 @@ from dataclasses import dataclass, field
 from .epistemic import Assumption, VerificationStatus
 from .verifier import AssumptionVerifier, Falsifier
 
+__all__ = [
+    "Assumption",
+    "ExposureBucket",
+    "ExposureModel",
+    "VerificationStatus",
+]
+
 
 @dataclass
 class ExposureBucket:
