@@ -324,6 +324,15 @@ jobs:
 
   adversarial-harness:
     name: Behavioral Adversarial Red-Teaming
+    # O workflow reutilizável declara escopos de escrita no job opcional attest-verdict,
+    # validados pelo GitHub Actions no startup. Excluir eventos de PR preserva privilégio
+    # mínimo (PRs já executam o job somente leitura behavioral-redteam acima).
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@59b605e2facd42cb8734771ab5a55bd38b0d46a9 # adversarial-harness-v1.0.0
     with:
       target_repo: quadratic-agi
