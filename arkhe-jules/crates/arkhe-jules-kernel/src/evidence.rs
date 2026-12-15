@@ -356,10 +356,12 @@ impl EvidenceStore for SqliteEvidenceStore {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub struct InMemoryEvidenceStore {
     inner: std::sync::Mutex<HashMap<ContentHash, Evidence>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryEvidenceStore {
     pub fn new() -> Self {
         Self {
@@ -372,12 +374,14 @@ impl InMemoryEvidenceStore {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Default for InMemoryEvidenceStore {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl EvidenceStore for InMemoryEvidenceStore {
     fn get(&self, hash: &ContentHash) -> Option<Evidence> {
         self.inner.lock().unwrap().get(hash).cloned()
