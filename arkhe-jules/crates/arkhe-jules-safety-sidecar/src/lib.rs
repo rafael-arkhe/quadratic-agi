@@ -940,6 +940,28 @@ mod tests {
             SidecarEvalResponse::Rejected(r) if r.reason.contains("local host E-stop")
         ));
 
+        // 8. Stripping local_estop_revoked or altering revocation_reason invalidates v2 signature
+        assert_eq!(SAFETY_EPOCH_LEASE_VERSION, 2);
+        let mut stripped = make_lease(105, 7, now, 30, false, true, "dist-v1", &lease_key);
+        assert!(stripped
+            .canonical_signing_bytes()
+            .starts_with(b"ARKHE:SAFETY:EPOCH_LEASE:v2\0"));
+        stripped.local_estop_revoked = false;
+        stripped.revocation_reason = None;
+        bus.write_lease(&stripped).unwrap();
+        assert!(matches!(
+            sidecar.evaluate(&benign, &policy_digest),
+            SidecarEvalResponse::Rejected(r) if r.reason.contains("invalid lease signature")
+        ));
+
+        let mut altered_reason = make_lease(106, 8, now, 30, false, false, "dist-v1", &lease_key);
+        altered_reason.revocation_reason = Some("forged_reason".into());
+        bus.write_lease(&altered_reason).unwrap();
+        assert!(matches!(
+            sidecar.evaluate(&benign, &policy_digest),
+            SidecarEvalResponse::Rejected(r) if r.reason.contains("invalid lease signature")
+        ));
+
         let _ = std::fs::remove_file(&lease_path);
     }
 }

@@ -312,8 +312,17 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     // 2. Mismatched lease_id rejected on all Leased/InFlight and reconciliation transitions.
     let op_lease = ContentHash::hash(b"op-lease");
     journal.admit_operation(op_lease, params).unwrap();
+    let pre_dispatch_evidence = ContentHash::hash(b"pre-dispatch-evidence");
     journal
-        .acquire_lease(op_lease, params, &lease_ok, policy, clearance, now + 300)
+        .acquire_lease(
+            op_lease,
+            params,
+            &lease_ok,
+            policy,
+            clearance,
+            pre_dispatch_evidence,
+            now + 300,
+        )
         .unwrap();
     assert!(matches!(
         journal.set_request_payload(op_lease, b"late-payload".to_vec()),
@@ -374,6 +383,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_1,
             policy,
             clearance,
+            pre_dispatch_evidence,
             now + 10,
         )
         .unwrap();
@@ -411,6 +421,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_recovered_2,
             policy,
             clearance,
+            pre_dispatch_evidence,
             now + 300,
         )
         .unwrap();
@@ -426,6 +437,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_2,
             policy,
             clearance,
+            pre_dispatch_evidence,
             now + 5,
         )
         .unwrap();

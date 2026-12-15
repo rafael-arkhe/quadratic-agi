@@ -6,12 +6,10 @@ members = [
     "arkhe/crates/arkhe-observability",
     "arkhe/crates/arkhe-evidence-client",
     "arkhe/crates/arkhe-evidence-service",
-    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/arkhe-verify",
     "arkhe/crates/arkhe-crypto",
     "arkhe/crates/arkhe-boot",
     "arkhe/crates/arkhe-constitutional-enforcement",
-    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/integration-tests",
 
     # Crates de runtime de agentes (antes em arkhe-jules/)
@@ -63,6 +61,7 @@ arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
+arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "dfc13f3308da2f2d35baa3dc3cf66ea1a90a4265" }
 
 # Dependências externas unificadas
 anyhow = "1"

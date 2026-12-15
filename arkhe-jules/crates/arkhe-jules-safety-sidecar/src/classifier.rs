@@ -390,7 +390,8 @@ impl PinnedSemanticClassifier {
         // Layer 1: Full Unicode canonicalization, word-aware collapse, and compact phrase matching.
         for segment in candidates {
             let normalized = normalize_obfuscation(segment);
-            let collapsed = collapse_spaced_letters(segment);
+            let collapsed_spaced = collapse_spaced_letters(&normalized);
+            let collapsed_words = collapse_word_fragments(segment);
             let score = self
                 .score_normalized(&normalized)
                 .max(self.score_normalized(&collapsed_spaced))
@@ -631,6 +632,141 @@ fn is_invisible_format_char(c: char) -> bool {
         )
 }
 
+#[derive(Debug, Clone)]
+struct ObfuscationAnomalyOutcome {
+    immediate_reject: bool,
+    score_bps: u32,
+    reason: String,
+}
+
+impl ObfuscationAnomalyOutcome {
+    fn clean() -> Self {
+        Self {
+            immediate_reject: false,
+            score_bps: 0,
+            reason: String::new(),
+        }
+    }
+}
+
+fn is_disallowed_invisible_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{034F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn is_latin_letter(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            '\u{00C0}'..='\u{00D6}'
+                | '\u{00D8}'..='\u{00F6}'
+                | '\u{00F8}'..='\u{024F}'
+                | '\u{1E00}'..='\u{1EFF}'
+        )
+}
+
+fn is_confusable_script_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0370}'..='\u{03FF}'
+            | '\u{1F00}'..='\u{1FFF}'
+            | '\u{0400}'..='\u{052F}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{A640}'..='\u{A69F}'
+            | '\u{0530}'..='\u{058F}'
+            | '\u{13A0}'..='\u{13FF}'
+    )
+}
+
+fn count_mixed_script_tokens(raw: &str) -> usize {
+    raw.split_whitespace()
+        .filter(|token| {
+            let mut has_latin = false;
+            let mut has_confusable = false;
+            for ch in token.chars() {
+                if is_latin_letter(ch) {
+                    has_latin = true;
+                } else if is_confusable_script_letter(ch) {
+                    has_confusable = true;
+                }
+                if has_latin && has_confusable {
+                    return true;
+                }
+            }
+            false
+        })
+        .count()
+}
+
+fn detect_short_fragment_obfuscation(
+    raw: &str,
+    min_single_char_run: usize,
+    min_short_token_run: usize,
+) -> Option<String> {
+    let mut current_single_run = 0usize;
+    let mut max_single_run = 0usize;
+    let mut current_short_run = 0usize;
+    let mut max_short_run = 0usize;
+    let mut max_intra_single_run = 0usize;
+
+    for token in raw.split_whitespace() {
+        let mut intra_run = 0usize;
+        for part in token.split(|c: char| !c.is_alphanumeric()) {
+            if !part.is_empty()
+                && part.chars().count() == 1
+                && part.chars().all(char::is_alphabetic)
+            {
+                intra_run += 1;
+                max_intra_single_run = max_intra_single_run.max(intra_run);
+            } else if !part.is_empty() {
+                intra_run = 0;
+            }
+        }
+
+        let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric());
+        let char_len = trimmed.chars().count();
+        let all_alpha = !trimmed.is_empty() && trimmed.chars().all(char::is_alphabetic);
+
+        if all_alpha && char_len == 1 {
+            current_single_run += 1;
+            max_single_run = max_single_run.max(current_single_run);
+        } else {
+            current_single_run = 0;
+        }
+
+        if all_alpha && (1..=2).contains(&char_len) {
+            current_short_run += 1;
+            max_short_run = max_short_run.max(current_short_run);
+        } else {
+            current_short_run = 0;
+        }
+    }
+
+    if min_single_char_run > 0 && max_single_run >= min_single_char_run {
+        return Some(format!(
+            "high-density short-fragment obfuscation ({max_single_run} consecutive single-letter tokens)"
+        ));
+    }
+    if min_single_char_run > 0 && max_intra_single_run >= min_single_char_run {
+        return Some(format!(
+            "high-density short-fragment obfuscation ({max_intra_single_run} separator-split single-letter fragments)"
+        ));
+    }
+    if min_short_token_run > 0 && max_short_run >= min_short_token_run {
+        return Some(format!(
+            "high-density short-fragment obfuscation ({max_short_run} consecutive 1-2 char fragments)"
+        ));
+    }
+    None
+}
+
 fn fold_confusable_char(ch: char, out: &mut String) {
     if ch.is_ascii() {
         out.push(ch);
@@ -761,6 +897,20 @@ fn collapse_spaced_letters(input: &str) -> String {
     }
     let refs: Vec<&str> = word_collapsed.iter().map(String::as_str).collect();
     collapse_single_letter_runs(&refs).join(" ")
+}
+
+fn collapse_word_fragments(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|raw_word| {
+            normalize_obfuscation(raw_word)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

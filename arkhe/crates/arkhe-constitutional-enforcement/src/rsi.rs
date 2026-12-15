@@ -198,8 +198,8 @@ impl RsiMitigations {
             changes_constitution: package.changes_constitution,
             description: package.description.clone(),
             package_hash: package.package_hash,
-            guardrail_delta_hash: Self::hash_guardrail_delta(&package.guardrail_delta),
-            envelope_hash: Self::hash_constitutional_envelope(&package.envelope),
+            guardrail_delta: package.guardrail_delta.clone(),
+            envelope: package.envelope.clone(),
         };
         Self::hash_update(&update)
     }
