@@ -17,10 +17,7 @@ pt_br_invariants_sha256 = "952512b145189b6ac3ea78d412484a26dfaccc3f6708334670284
 en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b9151243aca994"
 architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
-allowed_arkhe_core_revs = [
-    "ec690651ded16889fccaf695d208d029caf635e6",
-    "58f3f49e8d0868e556daf6ff34bad6a0312df88c",
-]
+allowed_arkhe_core_revs = ["ec690651ded16889fccaf695d208d029caf635e6"]
 
 [constitutional_manifest.allowed_legacy_arkhe_core_revs]
 "rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
@@ -145,8 +142,8 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
-min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+canonical_path = "governance/arkhe-openclaw"
+min_rev = "a5721f6286de6b89cf7c563653c09d34084c8bdf"
 license = "Apache-2.0 OR MIT"
 layer = "l4-governance"
 description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de governança L4 canônico"

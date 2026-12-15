@@ -15,7 +15,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
-    GATE_LEASE_DOMAIN,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
@@ -163,6 +162,15 @@ def _sign_test_lease(
 
 def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fornece uma autoridade de teste assinada com Ed25519 real para isolar a lógica cognitiva."""
+    monkeypatch.setattr(
+        gov_mod,
+        "verify_rsi_evidence",
+        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
+            "accumulator_hash": "a" * 64,
+            "winding_index": 1,
+            "invariant_roots_count": 1,
+        },
+    )
     sk = Ed25519PrivateKey.generate()
     pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     seq = {"n": 0}
@@ -1161,7 +1169,6 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
 
-    pk = "11" * 32
     pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -1210,7 +1217,6 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     trusted_pub = "a" * 64
     bundle = {"steps": [], "nostr_event": {"pubkey": trusted_pub}}
 
-    pk = "11" * 32
     with pytest.raises(
         GovernanceLeaseError,
         match="rafael-arkhe/arkhe-chain/governance/arkhe-ann-py",
