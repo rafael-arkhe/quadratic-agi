@@ -8,16 +8,13 @@ license = "MIT"
 default = []
 # Janela controlada de verificação dual para assinaturas RFC-0002 legadas com contexto vazio (&[]).
 # Remoção planejada após 2027-06-30T00:00:00Z. Nunca expõe assinatura com contexto vazio.
-legacy-empty-ctx-verify = []
+legacy-empty-ctx-verify = ["arkhe-core/legacy-empty-ctx-verify"]
 
 [dependencies]
-blake3 = "1.5"
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
-fips204 = "=0.4.6"
-hex = "0.4"
-rand = "0.8"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
+arkhe-core = { workspace = true, features = ["rfc0002-attestation"] }
 
-[workspace]
+[dev-dependencies]
+blake3.workspace = true
+fips204.workspace = true
+hex.workspace = true
+serde_json = "1.0"
