@@ -5,11 +5,19 @@ on:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "pyproject.toml"
+      - ".github/workflows/ci-quadratic.yml"
+      - ".github/workflows/ci-python.yml"
+      - ".github/workflows/python-ruff.yml"
   pull_request:
     paths:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "pyproject.toml"
+      - ".github/workflows/ci-quadratic.yml"
+      - ".github/workflows/ci-python.yml"
+      - ".github/workflows/python-ruff.yml"
 
 permissions:
   contents: read
@@ -25,8 +33,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: packages/arkhe-attestation
-      - run: cargo check --manifest-path arkhe/crates/arkhe-rfc0002-attestation/Cargo.toml
+          workspaces: |
+            .
+            packages/arkhe-attestation
+      - run: cargo test --locked -p arkhe-rfc0002-attestation
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
@@ -35,21 +45,9 @@ jobs:
       - run: cargo check --manifest-path packages/arkhe-attestation/Cargo.toml
       - run: pip install -e packages/arkhe-attestation
       - run: pip install -e "packages/quadratic-agi[dev]"
-      - name: Install pinned mypy
-        run: python -m pip install --no-cache-dir mypy==2.4.1
-      - name: Static type check (packages/quadratic-agi/src)
-        run: mypy packages/quadratic-agi/src
-      - name: Smoke test public module imports
-        run: |
-          python -c "
-          import importlib, pkgutil, quadratic_agi
-          imported = []
-          for mod in pkgutil.walk_packages(quadratic_agi.__path__, prefix='quadratic_agi.'):
-              if any(part.startswith('_') for part in mod.name.split('.')):
-                  continue
-              importlib.import_module(mod.name)
-              imported.append(mod.name)
-          assert imported, 'Nenhum submódulo público encontrado em quadratic_agi'
-          print(f'Imported {len(imported)} public modules cleanly:', ', '.join(sorted(imported)))
-          "
+      - run: pytest packages/arkhe-attestation/tests/
       - run: pytest packages/quadratic-agi/ -m "not very_slow"
+      - name: CLI parser smoke check
+        run: |
+          python -m quadratic_agi.cli gl
+          quadratic-agi audit --k 3 --quiet

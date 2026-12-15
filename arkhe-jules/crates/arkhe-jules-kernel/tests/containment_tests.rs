@@ -1909,10 +1909,17 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
 
     // 6. Pinned model_weights_hash mismatch -> rejected.
     let expected_hash = ContentHash::hash(b"expected-weights-v2");
-    let mut mismatched_keys = fx.keys.clone();
-    mismatched_keys
-        .set_pinned_model_weights_hash(expected_hash)
-        .unwrap();
+    let mut mismatched_keys = TrustedKeyRegistry::try_new(expected_hash).unwrap();
+    mismatched_keys.register(
+        APPROVER_1,
+        SignerRole::Approver,
+        fx.approver1_key.verifying_key(),
+    );
+    mismatched_keys.register(
+        SAFETY_PLANE_1,
+        SignerRole::SafetyPlane,
+        fx.safety_plane_key.verifying_key(),
+    );
     let mismatched_gate = ContainmentGate::try_new(
         fx.policy_digest,
         Box::new(TestPolicy {
@@ -1991,16 +1998,12 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
         }),
         store_without_clearance.clone(),
         fx.journal.clone(),
-        no_safety_keys,
+        no_safety_keys.clone(),
     );
     assert_eq!(
         gate_no_safety_key.err(),
         Some(ContainmentGateInitError::MissingSafetyPlaneKey)
     );
-    assert!(matches!(
-        gate_no_safety_key,
-        Err(ContainmentGateInitError::MissingSafetyPlaneKey)
-    ));
 
     // Even with a registered SafetyPlane key, missing clearance in store fails closed.
     let gate_missing_clearance = ContainmentGate::try_new(
@@ -2022,6 +2025,28 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
         gate_missing_clearance.authorize_dispatch(&fx.intent),
         GateDecision::Reject(ContainmentRejection::MissingSafetyClearance)
     );
+    // With clearance present but no SafetyPlane key registered (and weights hash pinned), fails closed.
+    let mut no_safety_key_pinned = no_safety_keys;
+    no_safety_key_pinned
+        .set_pinned_model_weights_hash(ContentHash::hash(b"pinned-model-v1"))
+        .unwrap();
+    assert!(matches!(
+        ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(TestPolicy {
+                digest: fx.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                    evidence_hash: Some(fx.approval_hash),
+                }],
+                post_reqs: vec![],
+            }),
+            fx.store.clone(),
+            fx.journal.clone(),
+            no_safety_key_pinned,
+        ),
+        Err(ContainmentGateInitError::MissingSafetyPlaneKey)
+    ));
 }
 
 #[test]

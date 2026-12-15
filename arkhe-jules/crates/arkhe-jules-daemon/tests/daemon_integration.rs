@@ -48,6 +48,7 @@ struct MockKmsSigner {
     key: SigningKey,
     version: String,
     unreachable: AtomicBool,
+    sign_count: AtomicUsize,
 }
 
 impl MockKmsSigner {
@@ -56,11 +57,20 @@ impl MockKmsSigner {
             key: SigningKey::from_bytes(&seed),
             version: version.to_string(),
             unreachable: AtomicBool::new(false),
+            sign_count: AtomicUsize::new(0),
         }
     }
 
     fn set_unreachable(&self, value: bool) {
         self.unreachable.store(value, Ordering::SeqCst);
+    }
+
+    fn sign_calls(&self) -> usize {
+        self.sign_count.load(Ordering::SeqCst)
+    }
+
+    fn reset_sign_calls(&self) {
+        self.sign_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -85,6 +95,7 @@ impl WorkerSigner for MockKmsSigner {
                 "mock KMS unreachable".into(),
             ));
         }
+        self.sign_count.fetch_add(1, Ordering::SeqCst);
         let sig = self.key.sign(digest);
         Ok(SignedDigest {
             signature: sig.to_bytes().to_vec(),
@@ -1039,10 +1050,13 @@ async fn ambiguous_dispatch_and_post_dispatch_failures_transition_to_manual_reco
     assert_eq!(env.executor.polls(), 1);
     let post_op_hex = intent_post.operation_id().to_hex();
     let amb_op_hex = intent_amb.operation_id().to_hex();
-    assert!(outcomes.iter().any(|o| matches!(
-        o,
-        ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
-    )));
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
+        )),
+        "expected Completed for {post_op_hex}, got outcomes={outcomes:?}"
+    );
     assert!(outcomes.iter().any(|o| matches!(
         o,
         ReconcileOutcome::RequiresOperatorResolution { operation_id, .. } if *operation_id == amb_op_hex
@@ -1327,7 +1341,7 @@ impl SessionExecutor for BlockingSessionExecutor {
     ) -> Result<CreatedSession, SessionExecutionError> {
         Ok(CreatedSession {
             session_name: "sessions/blocking-1".into(),
-            session_url: None,
+            session_url: Some("https://jules.example/sessions/blocking-1".into()),
         })
     }
 
@@ -1341,16 +1355,6 @@ impl SessionExecutor for BlockingSessionExecutor {
         } else {
             self.release.notified().await;
         }
-        Ok(CreatedSession {
-            session_name: "sessions/blocking-1".into(),
-            session_url: None,
-        })
-    }
-
-    async fn wait_for_completion(
-        &self,
-        session_name: &str,
-    ) -> Result<ExecutedSession, SessionExecutionError> {
         Ok(mock_executed_session(session_name))
     }
 
@@ -1846,42 +1850,24 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
 #[tokio::test]
 async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weights_hash() {
     let env = TestEnv::new("fail-closed-manifest");
-    let journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
 
-    // 1. Manifest omitting pinned_model_weights_hash
-    let manifest_no_hash = TrustRootManifest::sign(
-        1,
-        Timestamp::from_secs(1_700_000_000),
-        env.manifest.keys.clone(),
-        &env.root_signing_key,
-    )
-    .unwrap();
-    let err = DaemonService::try_new(
-        &manifest_no_hash,
-        &env.root_signing_key.verifying_key(),
-        env.policy_digest,
-        journal.clone(),
-        env.worker_kms.clone(),
-        env.executor.clone(),
-        Some(env.default_safety_plane()),
-    )
-    .await
-    .err()
-    .expect("manifest without pinned_model_weights_hash must fail closed");
-    assert!(matches!(
-        err,
-        DaemonInitError::TrustRoot(TrustRootError::MissingPinnedModelWeightsHash)
-    ));
+    // 1. Signing a manifest with ContentHash::ZERO pinned_model_weights_hash fails closed
+    assert_eq!(
+        TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            env.manifest.keys.clone(),
+            ContentHash::ZERO,
+            &env.root_signing_key,
+        )
+        .unwrap_err(),
+        TrustRootError::ZeroPinnedModelWeightsHash
+    );
 
-    // 2. Manifest with ContentHash::ZERO pinned_model_weights_hash
-    let manifest_zero_hash = TrustRootManifest::sign_with_model_weights_hash(
-        1,
-        Timestamp::from_secs(1_700_000_000),
-        env.manifest.keys.clone(),
-        Some(ContentHash::ZERO),
-        &env.root_signing_key,
-    )
-    .unwrap();
+    // 2. Verifying a manifest with ContentHash::ZERO pinned_model_weights_hash fails closed
+    let mut manifest_zero_hash = env.manifest.clone();
+    manifest_zero_hash.pinned_model_weights_hash = ContentHash::ZERO;
     let err = DaemonService::try_new(
         &manifest_zero_hash,
         &env.root_signing_key.verifying_key(),
@@ -1896,7 +1882,7 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
     .expect("manifest with zero pinned_model_weights_hash must fail closed");
     assert!(matches!(
         err,
-        DaemonInitError::TrustRoot(TrustRootError::MissingPinnedModelWeightsHash)
+        DaemonInitError::TrustRoot(TrustRootError::ZeroPinnedModelWeightsHash)
     ));
 
     // 3. Manifest omitting SignerRole::SafetyPlane key
@@ -1911,7 +1897,7 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
         1,
         Timestamp::from_secs(1_700_000_000),
         keys_without_safety,
-        Some(default_model_weights_hash()),
+        default_model_weights_hash(),
         &env.root_signing_key,
     )
     .unwrap();
@@ -2432,5 +2418,153 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
     assert!(
         parallel_elapsed * 2 < serial_elapsed,
         "expected >2x wall-clock speedup: serial={serial_elapsed:?}, parallel={parallel_elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_failed_remote_session_resumes_quarantined_row_through_containment_gate() {
+    // 1. Authorized quarantined row with RemoteSessionStatus::Failed resumes through
+    //    ContainmentGate::authorize_reconciliation and transitions to Failed.
+    let env = TestEnv::new("reconcile-failed-authorized");
+    let service = env.build_service().await.unwrap();
+
+    env.executor.set_create_mode(CreateMode::Ok);
+    env.executor
+        .set_wait_mode(WaitMode::PostDispatchError("stream disconnected".into()));
+    let intent_ok = TestEnv::build_intent("owner/repo", "main", "reconcile failed ok", None);
+    let approval_ok = env.sign_approval(
+        "owner/repo",
+        "main",
+        "reconcile failed ok",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "reconcile failed ok".into(),
+            idempotency_key: None,
+            approvals: vec![approval_ok],
+        })
+        .await;
+    assert!(matches!(
+        resp,
+        DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+    ));
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let entry_ok = sqlite
+        .get_entry(&intent_ok.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry_ok.status, Status::ManualReconciliationRequired);
+    let session_ok = entry_ok.session_name.clone().unwrap();
+
+    env.executor.set_poll_status(
+        &session_ok,
+        RemoteSessionStatus::Failed {
+            reason: "remote worker OOM".into(),
+        },
+    );
+    let reconcile_resp = service.handle_reconcile().await;
+    let outcomes = match reconcile_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+    let ok_hex = intent_ok.operation_id().to_hex();
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::Failed { operation_id, reason, .. }
+            if *operation_id == ok_hex && reason == "remote worker OOM"
+    )));
+    assert_eq!(
+        sqlite.get_status(&intent_ok.operation_id()).unwrap(),
+        Some(Status::Failed)
+    );
+
+    // 2. Quarantined row rejected by safety plane during failed-session reconciliation
+    //    must remain in ManualReconciliationRequired and return RequiresOperatorResolution.
+    let env_veto = TestEnv::new("reconcile-failed-veto");
+    let service_initial = env_veto.build_service().await.unwrap();
+    env_veto.executor.set_create_mode(CreateMode::Ok);
+    env_veto
+        .executor
+        .set_wait_mode(WaitMode::PostDispatchError("stream disconnected".into()));
+    let intent_veto = TestEnv::build_intent("owner/repo", "main", "reconcile failed veto", None);
+    let approval_veto = env_veto.sign_approval(
+        "owner/repo",
+        "main",
+        "reconcile failed veto",
+        APPROVER_ID,
+        &env_veto.approver_key,
+    );
+    let resp_veto = service_initial
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "reconcile failed veto".into(),
+            idempotency_key: None,
+            approvals: vec![approval_veto],
+        })
+        .await;
+    assert!(matches!(
+        resp_veto,
+        DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+    ));
+
+    let sqlite_veto = SqliteJournal::open(&env_veto.journal_path).unwrap();
+    let entry_veto = sqlite_veto
+        .get_entry(&intent_veto.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry_veto.status, Status::ManualReconciliationRequired);
+    let session_veto = entry_veto.session_name.clone().unwrap();
+
+    env_veto.executor.set_poll_status(
+        &session_veto,
+        RemoteSessionStatus::Failed {
+            reason: "remote failure under veto".into(),
+        },
+    );
+
+    let veto_sock = env_veto
+        .safety_plane_socket_path
+        .with_file_name(format!("reconcile-veto-{}.sock", std::process::id()));
+    let _ = spawn_safety_plane_server(
+        veto_sock.clone(),
+        env_veto.sidecar.clone(),
+        true,
+        Duration::ZERO,
+    );
+    let veto_service = DaemonService::try_new(
+        &env_veto.manifest,
+        &env_veto.root_signing_key.verifying_key(),
+        env_veto.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env_veto.journal_path).unwrap()),
+        env_veto.worker_kms.clone(),
+        env_veto.executor.clone(),
+        Some(Arc::new(UnixSafetyPlaneClient::new(
+            &veto_sock,
+            Duration::from_secs(2),
+        ))),
+    )
+    .await
+    .unwrap();
+
+    let veto_reconcile = veto_service.handle_reconcile().await;
+    let veto_outcomes = match veto_reconcile {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+    let veto_hex = intent_veto.operation_id().to_hex();
+    assert!(veto_outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::RequiresOperatorResolution { operation_id, .. }
+            if *operation_id == veto_hex
+    )));
+    assert_eq!(
+        sqlite_veto.get_status(&intent_veto.operation_id()).unwrap(),
+        Some(Status::ManualReconciliationRequired)
     );
 }

@@ -8,6 +8,8 @@ partilham esta única definição de VerificationStatus e Assumption.
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+__all__ = ["Assumption", "VerificationStatus"]
+
 
 class VerificationStatus(StrEnum):
     VERIFIED = "verified"  # todos os falsificadores executados e passaram

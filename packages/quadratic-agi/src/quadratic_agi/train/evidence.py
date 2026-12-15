@@ -12,19 +12,15 @@ from typing import Any
 import blake3
 
 from .._bip340 import (
-    _SECP256K1_G as _SECP256K1_G,
+    _SECP256K1_G,
+    _bip340_sign,
+    _point_mul,
 )
 from .._bip340 import (
     _SECP256K1_N as _SECP256K1_N,
 )
 from .._bip340 import (
     _SECP256K1_P as _SECP256K1_P,
-)
-from .._bip340 import (
-    _bip340_sign as _bip340_sign,
-)
-from .._bip340 import (
-    _point_mul as _point_mul,
 )
 from .._bip340 import (
     _tagged_hash as _tagged_hash,

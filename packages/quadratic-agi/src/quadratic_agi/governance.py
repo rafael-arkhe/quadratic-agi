@@ -824,6 +824,14 @@ class CognitionBridgeConfig:
         trusted_rsi_pubkeys = tuple(
             entry.strip().lower() for entry in raw_rsi_pubkeys.split(",") if entry.strip()
         )
+        raw_eval_pubkeys = os.environ.get("ARKHE_TRUSTED_EVALUATOR_PUBKEYS", "").strip()
+        trusted_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_eval_pubkeys.split(",") if entry.strip()
+        )
+        raw_revoked_eval_pubkeys = os.environ.get("ARKHE_REVOKED_EVALUATOR_PUBKEYS", "").strip()
+        revoked_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_revoked_eval_pubkeys.split(",") if entry.strip()
+        )
 
         return cls(
             runtime_id=runtime_id,
@@ -836,6 +844,8 @@ class CognitionBridgeConfig:
             max_prediction_error=max_prediction_error,
             trusted_nostr_pubkeys=trusted_nostr_pubkeys,
             trusted_rsi_pubkeys=trusted_rsi_pubkeys,
+            trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
+            revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
         )
 
 
@@ -1108,7 +1118,7 @@ def _verify_rsi_evidence_via_ipc(
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
             "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
-            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+            "compile `rafael-arkhe/arkhe-chain/governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
         )
 
     if isinstance(bundle, str):
@@ -1272,7 +1282,7 @@ def verify_rsi_evidence(
 
     raise GovernanceLeaseError(
         "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
-        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        "compile `rafael-arkhe/arkhe-chain/governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
     )
 
 
@@ -1531,7 +1541,7 @@ class CognitionBridgeClient:
                 verify_kwargs["policy"] = self.config.policy
             if "bridge_config" in verify_params:
                 verify_kwargs["bridge_config"] = self.config
-            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
+            verify_rsi_evidence(evidence_bundle, **verify_kwargs)
             _verify_evidence_claim_bindings(
                 checkpoint_digest=checkpoint_digest,
                 profile=profile,
