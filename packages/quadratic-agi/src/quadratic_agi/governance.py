@@ -27,7 +27,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -228,7 +228,7 @@ def verify_evaluation_receipt(
     }
 
 
-class VerificationOutcome(str, Enum):
+class VerificationOutcome(StrEnum):
     """Resultado de verificação metacognitiva ou teleológica."""
 
     PASS = "pass"
@@ -1120,7 +1120,7 @@ def _verify_rsi_evidence_via_ipc(
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
             "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
-            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+            "compile `rafael-arkhe/quadratic-agi/crates/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
         )
 
     if isinstance(bundle, str):
@@ -1284,7 +1284,7 @@ def verify_rsi_evidence(
 
     raise GovernanceLeaseError(
         "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
-        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        "compile `rafael-arkhe/quadratic-agi/crates/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
     )
 
 
@@ -1543,7 +1543,7 @@ class CognitionBridgeClient:
                 verify_kwargs["policy"] = self.config.policy
             if "bridge_config" in verify_params:
                 verify_kwargs["bridge_config"] = self.config
-            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
+            verify_rsi_evidence(evidence_bundle, **verify_kwargs)
             _verify_evidence_claim_bindings(
                 checkpoint_digest=checkpoint_digest,
                 profile=profile,

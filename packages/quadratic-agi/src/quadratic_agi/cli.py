@@ -7,7 +7,6 @@ Uso:
     quadratic-agi audit --k 4 --json results.json
     quadratic-agi gate --bundle evidence.json --checkpoint-digest <hex>
     quadratic-agi gl
-    quadratic-agi gate --bundle evidence.json --checkpoint-digest <hex> [--policy strict|lab]
 """
 
 import argparse
