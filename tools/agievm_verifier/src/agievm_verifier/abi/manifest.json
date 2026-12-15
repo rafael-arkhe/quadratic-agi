@@ -1,0 +1,42 @@
+{
+  "contracts": {
+    "ActionGate": {
+      "abi_sha256": "b19299d4a116ec0577b12c144fa9c0f498e25c77220f3604df0510f55dcb138c",
+      "file": "ActionGate.json",
+      "file_sha256": "2a72e8d8fd1519aedb675f53aef96e1c4c7166aeb4f22d34d91d1e42b96d29cc"
+    },
+    "AegisPolicyRegistry": {
+      "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
+      "file": "AegisPolicyRegistry.json",
+      "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
+    },
+    "AgiN1GateFacade": {
+      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
+      "file": "AgiN1GateFacade.json",
+      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+    },
+    "IChatModel": {
+      "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
+      "file": "IChatModel.json",
+      "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
+    },
+    "ModelRegistry": {
+      "abi_sha256": "21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc",
+      "file": "ModelRegistry.json",
+      "file_sha256": "ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a"
+    },
+    "SafetyPlane": {
+      "abi_sha256": "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
+      "file": "SafetyPlane.json",
+      "file_sha256": "a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4"
+    },
+    "WavsSgxTeeVerifier": {
+      "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+      "file": "WavsSgxTeeVerifier.json",
+      "file_sha256": "0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27"
+    }
+  },
+  "evm_version": "cancun",
+  "schema_version": "agievm-abi-v1",
+  "solc_version": "0.8.28"
+}
