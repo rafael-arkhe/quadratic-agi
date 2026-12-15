@@ -395,7 +395,7 @@ def _decode_safety_decision(buf: bytes) -> SafetyDecision:
 
 
 def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
-    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate` (`struct GateDecision`)."""
+    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate` (`struct GateDecision`, 14 campos)."""
     cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
     data = bytes.fromhex(cleaned)
     root_offset = _read_uint(data, 0)
@@ -417,6 +417,10 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     safety_decision = _decode_safety_decision(rec_buf[safety_offset:])
     decision_code = _read_bytes32(rec_buf, 8)
     receipt_hash = _read_bytes32(rec_buf, 9)
+    consent_scope = _read_bytes32(rec_buf, 10)
+    pii_commitment = _read_bytes32(rec_buf, 11)
+    regulatory_trail_hash = _read_bytes32(rec_buf, 12)
+    pinned_model_id = _read_bytes32(rec_buf, 13)
 
     return {
         "approved": approved,
@@ -431,6 +435,10 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
         "safety_plane_decision": safety_decision,
         "decision_code": decision_code,
         "receipt_hash": receipt_hash,
+        "consent_scope": consent_scope,
+        "pii_commitment": pii_commitment,
+        "regulatory_trail_hash": regulatory_trail_hash,
+        "pinned_model_id": pinned_model_id,
     }
 
 
@@ -516,6 +524,10 @@ class ActionGateCopilotClient:
             action_type=proposal.action_type,
             signing_digest=signing_digest,
             signature=signature_hex,
+            consent_scope=proposal.consent_scope,
+            pii_commitment=ZERO_BYTES32,
+            regulatory_trail_hash=ZERO_BYTES32,
+            pinned_model_id=ZERO_BYTES32,
         )
 
     def submit_proposal(
@@ -582,6 +594,16 @@ class ActionGateCopilotClient:
                 [tx_hash],
                 timeout_secs=self.timeout_secs,
             )
+            if tx_receipt is None:
+                poll_deadline = time.monotonic() + min(self.timeout_secs, 2.0)
+                while tx_receipt is None and time.monotonic() < poll_deadline:
+                    time.sleep(0.005)
+                    tx_receipt = _json_rpc(
+                        self.rpc_url,
+                        "eth_getTransactionReceipt",
+                        [tx_hash],
+                        timeout_secs=self.timeout_secs,
+                    )
             if not isinstance(tx_receipt, dict) or tx_receipt.get("status") != "0x1":
                 return self._fail_closed_indeterminate_receipt(
                     proposal,
@@ -642,6 +664,10 @@ class ActionGateCopilotClient:
                 action_type=proposal.action_type,
                 signing_digest=signing_digest,
                 signature=signature_hex,
+                consent_scope=decoded["consent_scope"],
+                pii_commitment=decoded["pii_commitment"],
+                regulatory_trail_hash=decoded["regulatory_trail_hash"],
+                pinned_model_id=decoded["pinned_model_id"],
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
