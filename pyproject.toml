@@ -17,6 +17,9 @@ members = [
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
+markers = [
+    "anvil_integration: testes de integração AGI-N1 contra bytecode real de arkhe-chain em Anvil (requer Foundry).",
+]
 
 [dependency-groups]
 dev = [
