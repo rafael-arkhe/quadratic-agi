@@ -175,6 +175,7 @@ class AnchorRelayerConfig:
     juno_contract_address: str
     relayer_address: str
     trust_declaration: Mapping[str, Any]
+    juno_chain_id: str = DEFAULT_CHAIN_ID
     feepay_wallet_limit: int = DEFAULT_FEEPAY_WALLET_LIMIT
     auto_normalize_low_s: bool = True
     require_zero_fee_feepay: bool = True

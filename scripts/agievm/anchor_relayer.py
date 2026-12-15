@@ -8,8 +8,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
-from arkhe_juno_relayer import (
+_RELAYER_SRC = Path(__file__).resolve().parents[2] / "packages" / "arkhe-juno-relayer" / "src"
+if _RELAYER_SRC.is_dir() and str(_RELAYER_SRC) not in sys.path:
+    sys.path.insert(0, str(_RELAYER_SRC))
+
+from arkhe_juno_relayer import (  # noqa: E402
+    CANONICAL_REJECTION_CODES,
     COMPACT_SIGNATURE_LENGTH,
     DEFAULT_BROADCAST_MODE,
     DEFAULT_CHAIN_ID,
@@ -21,6 +27,7 @@ from arkhe_juno_relayer import (
     DEFAULT_TIMEOUT_SECONDS,
     FAIL_CLOSED_REJECTION_CODES,
     FEEPAY_ZERO_FEE,
+    RECEIPT_ANCHORED_TOPIC0,
     REJECTED_AXELAR_NOT_CONFIGURED,
     REJECTED_DUPLICATE_RECEIPT,
     REJECTED_HIGH_S_SIGNATURE,
@@ -43,14 +50,15 @@ from arkhe_juno_relayer import (
     is_low_s,
     is_sponsor_exhausted,
     run_cli,
+    validate_trust_declaration,
 )
-from arkhe_juno_relayer import (
+from arkhe_juno_relayer import (  # noqa: E402
     JunoAnchorRelayer as _ArkheJunoAnchorRelayer,
 )
-from arkhe_juno_relayer import (
+from arkhe_juno_relayer import (  # noqa: E402
     anchor_receipt as _arkhe_anchor_receipt,
 )
-from arkhe_juno_relayer import (
+from arkhe_juno_relayer import (  # noqa: E402
     normalize_low_s as _arkhe_normalize_low_s,
 )
 
@@ -142,6 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "CANONICAL_REJECTION_CODES",
     "COMPACT_SIGNATURE_LENGTH",
     "DEFAULT_BROADCAST_MODE",
     "DEFAULT_CHAIN_ID",
@@ -153,6 +162,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "FAIL_CLOSED_REJECTION_CODES",
     "FEEPAY_ZERO_FEE",
+    "RECEIPT_ANCHORED_TOPIC0",
     "REJECTED_AXELAR_NOT_CONFIGURED",
     "REJECTED_DUPLICATE_RECEIPT",
     "REJECTED_HIGH_S_SIGNATURE",
@@ -178,6 +188,7 @@ __all__ = [
     "is_sponsor_exhausted",
     "main",
     "normalize_low_s",
+    "validate_trust_declaration",
 ]
 
 if __name__ == "__main__":

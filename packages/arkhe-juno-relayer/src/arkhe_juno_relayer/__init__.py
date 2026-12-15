@@ -113,6 +113,7 @@ from .watcher import (
 )
 
 __version__ = "0.1.0"
+_extract_rejection_code = extract_rejection_reason_code
 
 __all__ = [
     "__version__",
