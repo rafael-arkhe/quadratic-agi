@@ -18,21 +18,19 @@ AGI_CORE_SRC = REPO_ROOT / "packages" / "agi-core" / "src"
 if str(AGI_CORE_SRC) not in sys.path:
     sys.path.insert(0, str(AGI_CORE_SRC))
 
-from agi_core.copilot import (
+from agi_core.copilot import (  # noqa: E402
     AdaptiveMode,
     AdaptiveN1Orchestrator,
     CaseInput,
     LocalModelVersionRegistry,
 )
-from agi_core.schema import ConsentScopeRecord
+from agi_core.schema import ConsentScopeRecord  # noqa: E402
 
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_agi_n1_compliance.py"
 NOW_EPOCH = 1_800_000_000
 
 
-def _build_orchestrator() -> tuple[
-    AdaptiveN1Orchestrator, dict[str, ConsentScopeRecord]
-]:
+def _build_orchestrator() -> tuple[AdaptiveN1Orchestrator, dict[str, ConsentScopeRecord]]:
     registry = LocalModelVersionRegistry()
     registry.register("arkhe-copilot-n1", "1.1.0")
     registry.register("arkhe-copilot-n1", "1.2.0")

@@ -9,9 +9,8 @@ import argparse
 import re
 import subprocess
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*([A-Z/]+)\s*\|")
 
