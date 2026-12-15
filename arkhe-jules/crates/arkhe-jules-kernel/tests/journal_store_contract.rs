@@ -1,5 +1,8 @@
 use arkhe_jules_core::{ContentHash, Timestamp};
-use arkhe_jules_journal::{FileJournal, InMemoryJournal, JournalError, LeaseToken, SqliteJournal};
+use arkhe_jules_journal::{
+    FileJournal, InMemoryJournal, JournalEntry, JournalError, LeaseToken, SessionPromotionProof,
+    SqliteJournal,
+};
 use arkhe_jules_kernel::{ContainmentRejection, JournalLookup, JournalStatus, JournalStore};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,11 +44,21 @@ impl Drop for TempFileGuard {
 
 trait ContractJournalHarness: JournalStore {
     fn admit(&self, op_id: ContentHash, params_digest: ContentHash);
-    fn record_session_for(&self, op_id: ContentHash, lease: &LeaseToken, session_name: &str);
+    fn get_entry_for(&self, op_id: &ContentHash) -> Option<JournalEntry>;
+    fn record_session_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        session_name: &str,
+    );
     fn try_record_session_for(
         &self,
         op_id: ContentHash,
         lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
         session_name: &str,
     ) -> Result<(), JournalError>;
     fn lease_expires_at_for(&self, op_id: &ContentHash) -> Option<i64>;
@@ -60,6 +73,10 @@ impl ContractJournalHarness for InMemoryJournal {
         self.admit_operation(op_id, params_digest).unwrap();
     }
 
+    fn get_entry_for(&self, op_id: &ContentHash) -> Option<JournalEntry> {
+        self.get_entry(op_id).unwrap()
+    }
+
     fn record_session_for(
         &self,
         op_id: ContentHash,
@@ -68,6 +85,24 @@ impl ContractJournalHarness for InMemoryJournal {
         safety_clearance_hash: ContentHash,
         session_name: &str,
     ) {
+        self.try_record_session_for(
+            op_id,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+            session_name,
+        )
+        .unwrap();
+    }
+
+    fn try_record_session_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        session_name: &str,
+    ) -> Result<(), JournalError> {
         let proof = SessionPromotionProof::for_test(
             op_id,
             lease.clone(),
@@ -75,16 +110,6 @@ impl ContractJournalHarness for InMemoryJournal {
             safety_clearance_hash,
         );
         self.record_session(op_id, &proof, session_name, None)
-            .unwrap();
-    }
-
-    fn try_record_session_for(
-        &self,
-        op_id: ContentHash,
-        lease: &LeaseToken,
-        session_name: &str,
-    ) -> Result<(), JournalError> {
-        self.record_session(op_id, lease, session_name, None)
     }
 
     fn lease_expires_at_for(&self, op_id: &ContentHash) -> Option<i64> {
@@ -115,6 +140,10 @@ impl ContractJournalHarness for SqliteJournal {
         self.admit_operation(op_id, params_digest).unwrap();
     }
 
+    fn get_entry_for(&self, op_id: &ContentHash) -> Option<JournalEntry> {
+        self.get_entry(op_id).unwrap()
+    }
+
     fn record_session_for(
         &self,
         op_id: ContentHash,
@@ -123,6 +152,24 @@ impl ContractJournalHarness for SqliteJournal {
         safety_clearance_hash: ContentHash,
         session_name: &str,
     ) {
+        self.try_record_session_for(
+            op_id,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+            session_name,
+        )
+        .unwrap();
+    }
+
+    fn try_record_session_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        session_name: &str,
+    ) -> Result<(), JournalError> {
         let proof = SessionPromotionProof::for_test(
             op_id,
             lease.clone(),
@@ -130,16 +177,6 @@ impl ContractJournalHarness for SqliteJournal {
             safety_clearance_hash,
         );
         self.record_session(op_id, &proof, session_name, None)
-            .unwrap();
-    }
-
-    fn try_record_session_for(
-        &self,
-        op_id: ContentHash,
-        lease: &LeaseToken,
-        session_name: &str,
-    ) -> Result<(), JournalError> {
-        self.record_session(op_id, lease, session_name, None)
     }
 
     fn lease_expires_at_for(&self, op_id: &ContentHash) -> Option<i64> {
@@ -170,6 +207,10 @@ impl ContractJournalHarness for FileJournal {
         self.admit_operation(op_id, params_digest).unwrap();
     }
 
+    fn get_entry_for(&self, op_id: &ContentHash) -> Option<JournalEntry> {
+        self.get_entry(op_id).unwrap()
+    }
+
     fn record_session_for(
         &self,
         op_id: ContentHash,
@@ -178,6 +219,24 @@ impl ContractJournalHarness for FileJournal {
         safety_clearance_hash: ContentHash,
         session_name: &str,
     ) {
+        self.try_record_session_for(
+            op_id,
+            lease,
+            policy_digest,
+            safety_clearance_hash,
+            session_name,
+        )
+        .unwrap();
+    }
+
+    fn try_record_session_for(
+        &self,
+        op_id: ContentHash,
+        lease: &LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+        session_name: &str,
+    ) -> Result<(), JournalError> {
         let proof = SessionPromotionProof::for_test(
             op_id,
             lease.clone(),
@@ -185,16 +244,6 @@ impl ContractJournalHarness for FileJournal {
             safety_clearance_hash,
         );
         self.record_session(op_id, &proof, session_name, None)
-            .unwrap();
-    }
-
-    fn try_record_session_for(
-        &self,
-        op_id: ContentHash,
-        lease: &LeaseToken,
-        session_name: &str,
-    ) -> Result<(), JournalError> {
-        self.record_session(op_id, lease, session_name, None)
     }
 
     fn lease_expires_at_for(&self, op_id: &ContentHash) -> Option<i64> {
@@ -448,8 +497,18 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
 
     // Record session transitions Leased -> InFlight (JournalStatus::Pending) and clears lease_expires_at.
     assert!(journal.lease_expires_at_for(&op_happy).is_some());
-    journal.record_session_for(op_happy, &lease_1, "sessions/contract-1");
+    journal.record_session_for(
+        op_happy,
+        &lease_1,
+        policy_digest,
+        clearance_1,
+        "sessions/contract-1",
+    );
     assert_eq!(journal.lease_expires_at_for(&op_happy), None);
+    assert_eq!(
+        journal.get_entry_for(&op_happy).unwrap().lease_expires_at,
+        None
+    );
     assert_eq!(
         journal.lookup(&op_happy),
         JournalLookup::Admitted {
@@ -514,7 +573,7 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         Err(ContainmentRejection::JournalAlreadyCompleted)
     );
 
-    // 3. Expired lease rejection on verify_dispatch_lease.
+    // 3. Expired lease rejection on verify_dispatch_lease AND record_session (cannot promote expired lease).
     let op_expired = ContentHash::hash(b"contract-op-expired");
     let lease_expired = LeaseToken::generate();
     journal.admit(op_expired, params);
@@ -529,6 +588,24 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             past_expiry(),
         )
         .unwrap();
+    assert!(matches!(
+        journal.try_record_session_for(
+            op_expired,
+            &lease_expired,
+            policy_digest,
+            clearance_1,
+            "sessions/expired-bypass",
+        ),
+        Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_expired
+    ));
+    assert_eq!(
+        journal.lookup(&op_expired),
+        JournalLookup::Admitted {
+            operation_id: op_expired,
+            parameters_digest: params,
+            status: JournalStatus::Leased,
+        }
+    );
     assert_eq!(
         journal.verify_dispatch_lease(
             &op_expired,
@@ -539,19 +616,6 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
             &evidence_digest,
         ),
         Err(ContainmentRejection::LeaseExpired)
-    );
-    // Expired lease cannot be promoted to InFlight via record_session.
-    assert!(matches!(
-        journal.try_record_session_for(op_expired, &lease_expired, "sessions/expired-bypass"),
-        Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_expired
-    ));
-    assert_eq!(
-        journal.lookup(&op_expired),
-        JournalLookup::Admitted {
-            operation_id: op_expired,
-            parameters_digest: params,
-            status: JournalStatus::Leased,
-        }
     );
 
     // 4. Reconciliation lease resume from ManualReconciliationRequired and InFlight.
@@ -771,6 +835,10 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         )
         .unwrap();
     journal.mark_failed_for(op_failed, &lease_failed);
+    assert_eq!(
+        journal.get_entry_for(&op_failed).unwrap().lease_expires_at,
+        None
+    );
     assert_eq!(
         journal.lookup(&op_failed),
         JournalLookup::Admitted {

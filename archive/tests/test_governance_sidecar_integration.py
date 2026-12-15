@@ -39,7 +39,10 @@ from quadratic_agi.train.rlvr import train_rlvr
 from quadratic_agi.train.self_play import run_self_play
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SIDECAR_BIN = REPO_ROOT / "arkhe-agi-p2p" / "target" / "debug" / "governance-sidecar"
+P2P_WORKSPACE = Path(
+    os.environ.get("ARKHE_CHAIN_P2P_DIR", str(REPO_ROOT.parent / "arkhe-chain" / "p2p"))
+)
+SIDECAR_BIN = P2P_WORKSPACE / "target" / "debug" / "governance-sidecar"
 HUMAN_QUORUM_SIG_DOMAIN = b"ARKHE:GOVERNANCE:HUMAN_QUORUM_SIG:v1:"
 
 
@@ -63,7 +66,7 @@ def _ensure_sidecar_binary() -> Path:
     if not SIDECAR_BIN.exists():
         subprocess.run(
             ["cargo", "build", "--bin", "governance-sidecar"],
-            cwd=REPO_ROOT / "arkhe-agi-p2p",
+            cwd=P2P_WORKSPACE,
             check=True,
         )
     assert SIDECAR_BIN.exists(), f"Sidecar binary not found at {SIDECAR_BIN}"

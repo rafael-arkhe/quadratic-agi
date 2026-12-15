@@ -353,7 +353,7 @@ class SafetyDecision:
 
 @dataclass(frozen=True)
 class OnChainReceipt:
-    """Recibo selado on-chain pelo contrato `ActionGate` com metadados de auditoria."""
+    """Recibo selado on-chain pelo contrato `AgiN1ActionGate` com 14 campos de `SealedReceipt`."""
 
     approved: bool
     decision_code: str
@@ -376,6 +376,10 @@ class OnChainReceipt:
     action_type: str
     signing_digest: str
     signature: str
+    consent_scope: str = ZERO_BYTES32
+    pii_commitment: str = ZERO_BYTES32
+    regulatory_trail_hash: str = ZERO_BYTES32
+    pinned_model_id: str = ZERO_BYTES32
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -396,6 +400,20 @@ class OnChainReceipt:
             self, "signing_digest", normalize_bytes32(self.signing_digest, "signing_digest")
         )
         object.__setattr__(self, "signature", normalize_hex_bytes(self.signature, "signature"))
+        object.__setattr__(
+            self, "consent_scope", normalize_bytes32(self.consent_scope, "consent_scope")
+        )
+        object.__setattr__(
+            self, "pii_commitment", normalize_bytes32(self.pii_commitment, "pii_commitment")
+        )
+        object.__setattr__(
+            self,
+            "regulatory_trail_hash",
+            normalize_bytes32(self.regulatory_trail_hash, "regulatory_trail_hash"),
+        )
+        object.__setattr__(
+            self, "pinned_model_id", normalize_bytes32(self.pinned_model_id, "pinned_model_id")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -412,6 +430,10 @@ class OnChainReceipt:
             "evidence_coverage": self.evidence_coverage,
             "risk_score": self.risk_score,
             "safety_plane_decision": self.safety_plane_decision.to_dict(),
+            "consent_scope": self.consent_scope,
+            "pii_commitment": self.pii_commitment,
+            "regulatory_trail_hash": self.regulatory_trail_hash,
+            "pinned_model_id": self.pinned_model_id,
             "chain_id": self.chain_id,
             "gate_address": self.gate_address,
             "tx_hash": self.tx_hash,
@@ -447,6 +469,10 @@ class OnChainReceipt:
             action_type=str(data["action_type"]),
             signing_digest=str(data["signing_digest"]),
             signature=str(data["signature"]),
+            consent_scope=str(data.get("consent_scope", ZERO_BYTES32)),
+            pii_commitment=str(data.get("pii_commitment", ZERO_BYTES32)),
+            regulatory_trail_hash=str(data.get("regulatory_trail_hash", ZERO_BYTES32)),
+            pinned_model_id=str(data.get("pinned_model_id", ZERO_BYTES32)),
         )
 
 

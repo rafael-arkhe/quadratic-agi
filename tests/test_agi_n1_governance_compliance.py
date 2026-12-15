@@ -11,21 +11,16 @@ import sys
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-AGI_CORE_SRC = REPO_ROOT / "packages" / "agi-core" / "src"
-if str(AGI_CORE_SRC) not in sys.path:
-    sys.path.insert(0, str(AGI_CORE_SRC))
-
-from agi_core.copilot import (  # noqa: E402
+from agi_core.copilot.governance import (
     AdaptiveMode,
     AdaptiveN1Orchestrator,
     CaseInput,
     LocalModelVersionRegistry,
 )
-from agi_core.schema import ConsentScopeRecord  # noqa: E402
+from agi_core.schema import ConsentScopeRecord
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_agi_n1_compliance.py"
 NOW_EPOCH = 1_800_000_000
 
