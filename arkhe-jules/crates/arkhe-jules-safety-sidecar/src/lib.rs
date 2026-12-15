@@ -19,7 +19,8 @@ pub use classifier::{
     SemanticModelWeights,
 };
 pub use ipc::{
-    bind_sidecar_unix_listener, run_sidecar_unix_server, UnixSafetyPlaneClient,
+    bind_sidecar_unix_listener, build_health_registry, run_sidecar_unix_server,
+    run_sidecar_unix_server_with_shutdown, UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT,
     DEFAULT_SIDECAR_TIMEOUT,
 };
 pub use lease::{
@@ -48,6 +49,15 @@ pub enum SidecarError {
 pub struct SidecarEvalRequest {
     pub intent: WorkIntent,
     pub policy_digest: ContentHash,
+}
+
+/// Backward-compatible IPC request envelope accepting either an `arkhe-health` probe
+/// (`{"command":"health"}`) or a legacy `SidecarEvalRequest` frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SidecarIpcRequest {
+    Health(arkhe_health::ipc::HealthIpcRequest),
+    Eval(SidecarEvalRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +122,11 @@ impl SafetyPlaneSidecar {
 
     pub fn model_weights_hash(&self) -> ContentHash {
         self.classifier.weights_hash()
+    }
+
+    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
+    pub fn is_classifier_ready(&self) -> bool {
+        self.classifier.weights_hash() != ContentHash([0u8; 32])
     }
 
     /// Evaluates `intent` using schema validation + pinned semantic classifier and

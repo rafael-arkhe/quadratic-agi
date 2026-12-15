@@ -48,6 +48,7 @@ struct MockKmsSigner {
     key: SigningKey,
     version: String,
     unreachable: AtomicBool,
+    sign_count: AtomicUsize,
 }
 
 impl MockKmsSigner {
@@ -56,11 +57,20 @@ impl MockKmsSigner {
             key: SigningKey::from_bytes(&seed),
             version: version.to_string(),
             unreachable: AtomicBool::new(false),
+            sign_count: AtomicUsize::new(0),
         }
     }
 
     fn set_unreachable(&self, value: bool) {
         self.unreachable.store(value, Ordering::SeqCst);
+    }
+
+    fn sign_calls(&self) -> usize {
+        self.sign_count.load(Ordering::SeqCst)
+    }
+
+    fn reset_sign_calls(&self) {
+        self.sign_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -85,6 +95,7 @@ impl WorkerSigner for MockKmsSigner {
                 "mock KMS unreachable".into(),
             ));
         }
+        self.sign_count.fetch_add(1, Ordering::SeqCst);
         let sig = self.key.sign(digest);
         Ok(SignedDigest {
             signature: sig.to_bytes().to_vec(),
@@ -1039,10 +1050,13 @@ async fn ambiguous_dispatch_and_post_dispatch_failures_transition_to_manual_reco
     assert_eq!(env.executor.polls(), 1);
     let post_op_hex = intent_post.operation_id().to_hex();
     let amb_op_hex = intent_amb.operation_id().to_hex();
-    assert!(outcomes.iter().any(|o| matches!(
-        o,
-        ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
-    )));
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
+        )),
+        "expected Completed for {post_op_hex}, got outcomes={outcomes:?}"
+    );
     assert!(outcomes.iter().any(|o| matches!(
         o,
         ReconcileOutcome::RequiresOperatorResolution { operation_id, .. } if *operation_id == amb_op_hex

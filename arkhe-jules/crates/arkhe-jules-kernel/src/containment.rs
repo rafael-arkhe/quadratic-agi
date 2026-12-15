@@ -1,6 +1,6 @@
 use crate::evidence::{
-    approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
-    Evidence, EvidenceStore, KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
+    approval_signing_payload, verification_signing_payload, Evidence, EvidenceStore,
+    KeyVerificationError, SafetyClearance, SignerRole, TrustedKeyRegistry,
     MAX_SAFETY_CLEARANCE_TTL_SECS,
 };
 use crate::policy::{Binding, EvidenceKindRequirement, GatePhase, PolicyEvaluator};
