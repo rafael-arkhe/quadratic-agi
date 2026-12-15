@@ -17,10 +17,5 @@ Protótipos históricos de ambiente acoplado a sidecar Unix, políticas RLVR e s
 - `tests/test_containment.py`, `tests/test_governance_wiring.py`, `tests/test_rlvr.py`, `tests/test_rlvr_grpo.py`
 - `archive/tests/test_governance_sidecar_integration.py`
 
-### `archive/arkhe-agi-p2p/`
-Serviços P2P e servidor MCP descontinuados cuja funcionalidade de runtime foi consolidada em `arkhe-chain`:
-- `services/omninode`
-- `services/hyperspace-node`
-- `services/governance-sidecar`
-- `services/l4-governance-gateway`
-- `packages/mcp-server`
+### Camada P2P (removida do arquivo local)
+A implementação canônica das camadas L1–L4, crates Rust e serviços P2P foi consolidada em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) conforme `architecture-registry.toml`. Os artefatos históricos anteriormente arquivados neste repositório foram removidos da árvore ativa e permanecem disponíveis no histórico do Git.
