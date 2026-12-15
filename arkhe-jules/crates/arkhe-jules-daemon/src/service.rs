@@ -8,10 +8,10 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_journal::{AdmissionResult, JournalEntry, JournalError, LeaseToken, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, safety_clearance_evidence_hash, targets_safety_plane_override,
-    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, Evidence,
-    GateDecision, InMemoryEvidenceStore, SignerAttestation, SignerRole, TrustRootError,
-    TrustRootManifest, TrustedKeyRegistry,
+    approval_signing_payload, put_evidence, targets_safety_plane_override,
+    ContentAddressedEvidenceStore, ContainmentGate, ContainmentGateInitError, ContainmentRejection,
+    DispatchPermit, Evidence, EvidenceStoreError, GateDecision, SignerAttestation, SignerRole,
+    TrustRootError, TrustRootManifest, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_safety_sidecar::AsyncSafetyPlane;
@@ -304,6 +304,8 @@ pub enum DaemonInitError {
     Kms(#[from] WorkerSignerError),
     #[error("journal initialization or startup quarantine failed: {0}")]
     Journal(#[from] JournalError),
+    #[error("evidence store initialization failed: {0}")]
+    EvidenceStore(#[from] EvidenceStoreError),
     #[error("trust root manifest does not register a Worker key for '{module_id}'")]
     MissingWorkerKey { module_id: String },
     #[error("KMS verifying key does not match the Worker key registered for '{module_id}'")]
@@ -369,6 +371,7 @@ pub fn derive_request_identity(
 pub struct DaemonService {
     policy_digest: ContentHash,
     journal: Arc<AsyncSqliteJournal>,
+    evidence_store: Arc<ContentAddressedEvidenceStore>,
     journal_mode: String,
     startup_quarantined_count: usize,
     shutting_down: AtomicBool,
@@ -446,6 +449,12 @@ impl DaemonService {
             }
         }
 
+        let mut evidence_path = journal.path().as_os_str().to_os_string();
+        evidence_path.push(".evidence.db");
+        let evidence_store = Arc::new(ContentAddressedEvidenceStore::open(
+            std::path::PathBuf::from(evidence_path),
+        )?);
+
         let journal_mode = journal.journal_mode().await?.to_ascii_lowercase();
         let expired_leases = journal.expire_stale_leases_now().await?;
         if !expired_leases.is_empty() {
@@ -502,6 +511,7 @@ impl DaemonService {
         Ok(Self {
             policy_digest,
             journal,
+            evidence_store,
             journal_mode,
             startup_quarantined_count,
             shutting_down: AtomicBool::new(false),
@@ -835,17 +845,24 @@ impl DaemonService {
             };
         }
 
-        let store = Arc::new(InMemoryEvidenceStore::new());
+        let store = Arc::clone(&self.evidence_store);
         if !attestations.is_empty() {
             let approval_hash = approval_evidence_hash(&op_id, &params_digest, &self.policy_digest);
-            store.insert(
+            if let Err(err) = put_evidence(
+                &store,
                 approval_hash,
-                Evidence::Approval {
+                &Evidence::Approval {
                     record_hash: approval_hash,
                     operation_id: op_id,
                     approvals: attestations,
                 },
-            );
+            ) {
+                let _ = self.journal.fail_admitted(op_id, &err.to_string()).await;
+                return DaemonResponse::Error {
+                    code: "evidence_store_error".into(),
+                    message: err.to_string(),
+                };
+            }
         }
 
         // Phase 1a: Deterministic override check BEFORE safety-plane IPC.
@@ -877,10 +894,27 @@ impl DaemonService {
                 return DaemonResponse::Error { code, message: msg };
             }
         };
-        store.insert(
-            safety_clearance_evidence_hash(&op_id, &params_digest, &self.policy_digest),
-            Evidence::SafetyClearance(clearance.clone()),
-        );
+        let clearance_key = match clearance.content_hash() {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = self.journal.fail_admitted(op_id, &err.to_string()).await;
+                return DaemonResponse::Error {
+                    code: "evidence_store_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+        if let Err(err) = put_evidence(
+            &store,
+            clearance_key,
+            &Evidence::SafetyClearance(clearance.clone()),
+        ) {
+            let _ = self.journal.fail_admitted(op_id, &err.to_string()).await;
+            return DaemonResponse::Error {
+                code: "evidence_store_error".into(),
+                message: err.to_string(),
+            };
+        }
 
         // Phase 1c: Authorize dispatch with clearance on the dedicated SQLite writer actor thread.
         let policy_digest = self.policy_digest;
@@ -1055,7 +1089,7 @@ impl DaemonService {
         branch: &str,
         intent: &WorkIntent,
         permit: &DispatchPermit,
-        store: &Arc<InMemoryEvidenceStore>,
+        store: &Arc<ContentAddressedEvidenceStore>,
         executed: ExecutedSession,
     ) -> DaemonResponse {
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
@@ -1111,10 +1145,24 @@ impl DaemonService {
             }
         };
 
-        store.insert(
+        if let Err(err) = put_evidence(
+            store,
             signed_wer.record.record_hash,
-            Evidence::WorkerExecution(signed_wer.record.clone()),
-        );
+            &Evidence::WorkerExecution(signed_wer.record.clone()),
+        ) {
+            let _ = self
+                .journal
+                .mark_manual_reconciliation_with_reason(
+                    op_id,
+                    permit.lease_token(),
+                    &err.to_string(),
+                )
+                .await;
+            return DaemonResponse::Error {
+                code: "evidence_store_error".into(),
+                message: err.to_string(),
+            };
+        }
 
         // Phase 2a: Post-execution verification against the sealed DispatchPermit on the writer actor.
         let store_for_gate = store.clone();
@@ -1325,6 +1373,7 @@ impl DaemonService {
     fn reconcile_row_context(&self) -> ReconcileRowContext {
         ReconcileRowContext {
             journal: Arc::clone(&self.journal),
+            evidence_store: Arc::clone(&self.evidence_store),
             keys: self.keys.clone(),
             trust_root_digest: self.trust_root_digest,
             worker_signer: Arc::clone(&self.worker_signer),
@@ -1595,6 +1644,7 @@ impl DaemonService {
 #[derive(Clone)]
 struct ReconcileRowContext {
     journal: Arc<AsyncSqliteJournal>,
+    evidence_store: Arc<ContentAddressedEvidenceStore>,
     keys: TrustedKeyRegistry,
     trust_root_digest: ContentHash,
     worker_signer: Arc<dyn WorkerSigner>,
@@ -1615,17 +1665,19 @@ impl ReconcileRowContext {
         intent: &WorkIntent,
         lease_token: &LeaseToken,
         extra_evidence: Option<(ContentHash, Evidence)>,
-    ) -> Result<(DispatchPermit, Arc<InMemoryEvidenceStore>), String> {
-        let store = Arc::new(InMemoryEvidenceStore::new());
+    ) -> Result<(DispatchPermit, Arc<ContentAddressedEvidenceStore>), String> {
+        let store = Arc::clone(&self.evidence_store);
         if let Some((hash, ev)) = extra_evidence {
-            store.insert(hash, ev);
+            put_evidence(&store, hash, &ev)
+                .map_err(|err| format!("evidence store error during reconciliation: {err}"))?;
         }
         if !stored_req.approvals.is_empty() {
             let approval_hash =
                 approval_evidence_hash(&op_id, &parameters_digest, &stored_req.policy_digest);
-            store.insert(
+            put_evidence(
+                &store,
                 approval_hash,
-                Evidence::Approval {
+                &Evidence::Approval {
                     record_hash: approval_hash,
                     operation_id: op_id,
                     approvals: stored_req
@@ -1637,7 +1689,8 @@ impl ReconcileRowContext {
                         })
                         .collect(),
                 },
-            );
+            )
+            .map_err(|err| format!("evidence store error during reconciliation: {err}"))?;
         }
         if targets_safety_plane_override(intent) {
             return Err(format!(
@@ -1650,10 +1703,15 @@ impl ReconcileRowContext {
             .evaluate_intent(intent, &stored_req.policy_digest)
             .await
             .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
-        store.insert(
-            safety_clearance_evidence_hash(&op_id, &parameters_digest, &stored_req.policy_digest),
-            Evidence::SafetyClearance(clearance.clone()),
-        );
+        let clearance_key = clearance
+            .content_hash()
+            .map_err(|err| format!("reconciliation clearance hash error: {err}"))?;
+        put_evidence(
+            &store,
+            clearance_key,
+            &Evidence::SafetyClearance(clearance.clone()),
+        )
+        .map_err(|err| format!("evidence store error during reconciliation: {err}"))?;
 
         let policy_digest = stored_req.policy_digest;
         let store_for_gate = store.clone();
