@@ -331,7 +331,11 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     ));
     assert!(matches!(
         journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
-        Err(JournalError::InvalidTransition { .. })
+        Err(JournalError::InvalidTransition {
+            from: Status::Leased,
+            to: Status::Completed,
+            ..
+        })
     ));
     assert!(matches!(
         journal.mark_failed(op_lease, &lease_bad),

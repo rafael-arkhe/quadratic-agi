@@ -1922,10 +1922,17 @@ fn containment_gate_requires_valid_ed25519_signed_safety_clearance() {
 
     // 6. Pinned model_weights_hash mismatch -> rejected.
     let expected_hash = ContentHash::hash(b"expected-weights-v2");
-    let mut mismatched_keys = fx.keys.clone();
-    mismatched_keys
-        .set_pinned_model_weights_hash(expected_hash)
-        .unwrap();
+    let mut mismatched_keys = TrustedKeyRegistry::try_new(expected_hash).unwrap();
+    mismatched_keys.register(
+        APPROVER_1,
+        SignerRole::Approver,
+        fx.approver1_key.verifying_key(),
+    );
+    mismatched_keys.register(
+        SAFETY_PLANE_1,
+        SignerRole::SafetyPlane,
+        fx.safety_plane_key.verifying_key(),
+    );
     let mismatched_gate = ContainmentGate::try_new(
         fx.policy_digest,
         Box::new(TestPolicy {

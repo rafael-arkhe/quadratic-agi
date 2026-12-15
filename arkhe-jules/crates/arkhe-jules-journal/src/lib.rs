@@ -607,12 +607,14 @@ fn resume_for_reconciliation_in_map(
     }
     match entry.status {
         Status::InFlight => {
+            entry.lease_expires_at = None;
             entry.policy_digest = Some(policy_digest);
             entry.safety_clearance_hash = Some(safety_clearance_hash);
             Ok(())
         }
         Status::ManualReconciliationRequired => {
             entry.status = Status::InFlight;
+            entry.lease_expires_at = None;
             entry.policy_digest = Some(policy_digest);
             entry.safety_clearance_hash = Some(safety_clearance_hash);
             Ok(())
@@ -868,6 +870,23 @@ impl InMemoryJournal {
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
+        self.record_session_at(
+            operation_id,
+            proof,
+            session_name,
+            session_url,
+            Utc::now().timestamp(),
+        )
+    }
+
+    pub(crate) fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        proof: &SessionPromotionProof,
+        session_name: &str,
+        session_url: Option<&str>,
+        now_unix_secs: i64,
+    ) -> Result<(), JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
         record_session_in_map(
             &mut g,
@@ -875,7 +894,7 @@ impl InMemoryJournal {
             proof,
             session_name.to_owned(),
             session_url.map(ToOwned::to_owned),
-            Utc::now().timestamp(),
+            now_unix_secs,
         )
     }
 
@@ -1297,7 +1316,23 @@ impl FileJournal {
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
-        let now = Utc::now().timestamp();
+        self.record_session_at(
+            operation_id,
+            proof,
+            session_name,
+            session_url,
+            Utc::now().timestamp(),
+        )
+    }
+
+    pub(crate) fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        proof: &SessionPromotionProof,
+        session_name: &str,
+        session_url: Option<&str>,
+        now_unix_secs: i64,
+    ) -> Result<(), JournalError> {
         self.with_locked_write(|map| {
             record_session_in_map(
                 map,
@@ -1305,7 +1340,7 @@ impl FileJournal {
                 proof,
                 session_name.to_owned(),
                 session_url.map(ToOwned::to_owned),
-                now,
+                now_unix_secs,
             )?;
             Ok(((), true))
         })
@@ -2216,12 +2251,14 @@ mod tests {
     fn in_memory_and_file_journal_record_session_reject_expired_lease_and_clear_expiry() {
         let params = ContentHash::hash(b"params-exp");
         let op_exp = ContentHash::hash(b"op-exp");
+        let op_none = ContentHash::hash(b"op-none-exp");
         let op_ok = ContentHash::hash(b"op-ok");
         let lease_exp = test_lease("lease-exp");
+        let lease_none = test_lease("lease-none-exp");
         let lease_ok = test_lease("lease-ok");
         let past_exp = Utc::now().timestamp() - 10;
 
-        // InMemoryJournal
+        // InMemoryJournal: expired (< now, == now, > now), missing expiry, and valid lease.
         let mem = InMemoryJournal::new();
         mem.admit_operation(op_exp, params).unwrap();
         mem.acquire_lease(
@@ -2239,7 +2276,35 @@ mod tests {
             mem.record_session(op_exp, &proof_exp, "sessions/exp", None),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
         ));
+        assert!(matches!(
+            mem.record_session_at(op_exp, &proof_exp, "sessions/exp-eq", None, past_exp),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
+        ));
         assert_eq!(mem.get_status(&op_exp).unwrap(), Some(Status::Leased));
+
+        // Missing lease_expires_at on a Leased entry must fail closed with LeaseExpired.
+        mem.admit_operation(op_none, params).unwrap();
+        mem.acquire_lease(
+            op_none,
+            params,
+            &lease_none,
+            test_policy(),
+            test_clearance(),
+            test_evidence_digest(),
+            future_expiry(),
+        )
+        .unwrap();
+        mem.inner
+            .lock()
+            .unwrap()
+            .get_mut(&op_none)
+            .unwrap()
+            .lease_expires_at = None;
+        let proof_none = test_promo_proof(op_none, &lease_none);
+        assert!(matches!(
+            mem.record_session_at(op_none, &proof_none, "sessions/none-exp", None, 1_000),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_none
+        ));
 
         mem.admit_operation(op_ok, params).unwrap();
         mem.acquire_lease(
@@ -2277,6 +2342,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             fj.record_session(op_exp, &proof_exp, "sessions/exp", None),
+            Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
+        ));
+        assert!(matches!(
+            fj.record_session_at(op_exp, &proof_exp, "sessions/exp-eq", None, past_exp),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
         ));
         fj.admit_operation(op_ok, params).unwrap();

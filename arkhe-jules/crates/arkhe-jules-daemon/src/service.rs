@@ -6,7 +6,7 @@ use arkhe_jules_core::{
     HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
     RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
 };
-use arkhe_jules_journal::{AdmissionResult, JournalEntry, JournalError, Status};
+use arkhe_jules_journal::{AdmissionResult, JournalEntry, JournalError, LeaseToken, Status};
 use arkhe_jules_kernel::{
     approval_signing_payload, safety_clearance_evidence_hash, targets_safety_plane_override,
     ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, Evidence,
@@ -877,6 +877,10 @@ impl DaemonService {
                 return DaemonResponse::Error { code, message: msg };
             }
         };
+        store.insert(
+            safety_clearance_evidence_hash(&op_id, &params_digest, &self.policy_digest),
+            Evidence::SafetyClearance(clearance.clone()),
+        );
 
         // Phase 1c: Authorize dispatch with clearance on the dedicated SQLite writer actor thread.
         let policy_digest = self.policy_digest;
@@ -1230,6 +1234,7 @@ impl DaemonService {
             verification_bundle.as_ref(),
             &self.keys,
             &executed.diff,
+            op_id,
         );
         if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
             tracing::warn!(
@@ -1615,6 +1620,93 @@ struct ReconcileRowContext {
 }
 
 impl ReconcileRowContext {
+    async fn authorize_reconciliation_row(
+        &self,
+        op_id: ContentHash,
+        parameters_digest: ContentHash,
+        stored_req: &StoredDaemonRequest,
+        intent: &WorkIntent,
+        lease_token: &LeaseToken,
+        extra_evidence: Option<(ContentHash, Evidence)>,
+    ) -> Result<(DispatchPermit, Arc<InMemoryEvidenceStore>), String> {
+        let store = Arc::new(InMemoryEvidenceStore::new());
+        if let Some((hash, ev)) = extra_evidence {
+            store.insert(hash, ev);
+        }
+        if !stored_req.approvals.is_empty() {
+            let approval_hash =
+                approval_evidence_hash(&op_id, &parameters_digest, &stored_req.policy_digest);
+            store.insert(
+                approval_hash,
+                Evidence::Approval {
+                    record_hash: approval_hash,
+                    operation_id: op_id,
+                    approvals: stored_req
+                        .approvals
+                        .iter()
+                        .map(|a| SignerAttestation {
+                            key_id: a.key_id.clone(),
+                            signature: a.signature.clone(),
+                        })
+                        .collect(),
+                },
+            );
+        }
+        if targets_safety_plane_override(intent) {
+            return Err(format!(
+                "reconciliation safety plane rejected: {}",
+                ContainmentRejection::RejectedAuthorityViolation
+            ));
+        }
+        let clearance = self
+            .safety_plane
+            .evaluate_intent(intent, &stored_req.policy_digest)
+            .await
+            .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
+        store.insert(
+            safety_clearance_evidence_hash(&op_id, &parameters_digest, &stored_req.policy_digest),
+            Evidence::SafetyClearance(clearance.clone()),
+        );
+
+        let policy_digest = stored_req.policy_digest;
+        let store_for_gate = store.clone();
+        let keys_for_gate = self.keys.clone();
+        let intent_for_gate = intent.clone();
+        let lease_for_gate = lease_token.clone();
+        let gate_res = self
+            .journal
+            .run_with_writer(move |journal| {
+                let gate = ContainmentGate::try_new(
+                    policy_digest,
+                    Box::new(JulesPolicy::new(policy_digest)),
+                    store_for_gate,
+                    journal.clone(),
+                    keys_for_gate,
+                )?;
+                Ok::<_, ContainmentGateInitError>(gate.authorize_reconciliation(
+                    &intent_for_gate,
+                    &lease_for_gate,
+                    &clearance,
+                ))
+            })
+            .await
+            .map_err(|err| format!("journal error during reconciliation authorization: {err}"))?;
+
+        let decision = gate_res.map_err(|err| {
+            format!("containment gate initialization failed during reconcile: {err}")
+        })?;
+
+        match decision {
+            GateDecision::Permit(permit) => Ok((permit, store)),
+            GateDecision::Reject(r) => {
+                Err(format!("reconciliation lease authorization rejected: {r}"))
+            }
+            GateDecision::Allow { .. } => {
+                Err("unexpected Allow during reconciliation lease recovery".into())
+            }
+        }
+    }
+
     async fn reconcile_row(self, row: JournalEntry) -> Result<ReconcileOutcome, JournalError> {
         let op_id = row.operation_id;
         let op_hex = op_id.to_hex();
@@ -1657,11 +1749,20 @@ impl ReconcileRowContext {
             });
         };
 
-        let Some(lease_token) = row.lease_token() else {
+        let Some(lease_id) = row.lease_id.clone() else {
             return Ok(ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted lease_id; operator resolution required".into(),
             });
+        };
+        let lease_token = match LeaseToken::from_persisted(&lease_id) {
+            Ok(token) => token,
+            Err(err) => {
+                return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: format!("invalid persisted lease_id: {err}"),
+                });
+            }
         };
 
         let Some(req_bytes) = row.request_payload.as_deref() else {
@@ -1718,107 +1819,25 @@ impl ReconcileRowContext {
                 state,
             }),
             RemoteSessionStatus::Failed { reason } => {
-                let store = Arc::new(InMemoryEvidenceStore::new());
-                if !stored_req.approvals.is_empty() {
-                    let approval_hash = approval_evidence_hash(
-                        &op_id,
-                        &row.parameters_digest,
-                        &stored_req.policy_digest,
-                    );
-                    store.insert(
-                        approval_hash,
-                        Evidence::Approval {
-                            record_hash: approval_hash,
-                            operation_id: op_id,
-                            approvals: stored_req
-                                .approvals
-                                .iter()
-                                .map(|a| SignerAttestation {
-                                    key_id: a.key_id.clone(),
-                                    signature: a.signature.clone(),
-                                })
-                                .collect(),
-                        },
-                    );
-                }
-
-                if targets_safety_plane_override(&intent) {
-                    return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                        operation_id: op_hex,
-                        reason: format!(
-                            "reconciliation safety plane rejected: {}",
-                            ContainmentRejection::RejectedAuthorityViolation
-                        ),
-                    });
-                }
-                let clearance = match self
-                    .safety_plane
-                    .evaluate_intent(&intent, &stored_req.policy_digest)
+                let (permit, _store) = match self
+                    .authorize_reconciliation_row(
+                        op_id,
+                        row.parameters_digest,
+                        &stored_req,
+                        &intent,
+                        &lease_token,
+                        None,
+                    )
                     .await
                 {
-                    Ok(clearance) => clearance,
-                    Err(r) => {
+                    Ok(v) => v,
+                    Err(err_reason) => {
                         return Ok(ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
-                            reason: format!("reconciliation safety plane rejected: {r}"),
+                            reason: err_reason,
                         });
                     }
                 };
-                store.insert(
-                    safety_clearance_evidence_hash(
-                        &op_id,
-                        &row.parameters_digest,
-                        &stored_req.policy_digest,
-                    ),
-                    Evidence::SafetyClearance(clearance.clone()),
-                );
-
-                let policy_digest = stored_req.policy_digest;
-                let keys_for_gate = self.keys.clone();
-                let intent_for_gate = intent.clone();
-                let lease_for_gate = lease_token.clone();
-                let permit_decision = self
-                    .journal
-                    .run_with_writer(move |journal| {
-                        let gate = ContainmentGate::try_new(
-                            policy_digest,
-                            Box::new(JulesPolicy::new(policy_digest)),
-                            store,
-                            journal.clone(),
-                            keys_for_gate,
-                        )?;
-                        Ok::<GateDecision, ContainmentGateInitError>(gate.authorize_reconciliation(
-                            &intent_for_gate,
-                            &lease_for_gate,
-                            &clearance,
-                        ))
-                    })
-                    .await?;
-
-                let permit = match permit_decision {
-                    Ok(GateDecision::Permit(p)) => p,
-                    Ok(GateDecision::Reject(r)) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                            operation_id: op_hex,
-                            reason: format!("reconciliation lease authorization rejected: {r}"),
-                        });
-                    }
-                    Ok(GateDecision::Allow { .. }) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                            operation_id: op_hex,
-                            reason: "unexpected Allow during reconciliation lease recovery".into(),
-                        });
-                    }
-                    Err(err) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                            operation_id: op_hex,
-                            reason: format!(
-                                "containment gate initialization failed during reconcile: {err}"
-                            ),
-                        });
-                    }
-                };
-
                 let Some(commit_proof) = permit.reconciliation_commit_proof() else {
                     return Ok(ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
@@ -1826,7 +1845,6 @@ impl ReconcileRowContext {
                             .into(),
                     });
                 };
-
                 if let Err(err) = self
                     .journal
                     .reconcile_to_failed(op_id, commit_proof, &reason)
@@ -1883,70 +1901,43 @@ impl ReconcileRowContext {
                     }
                 };
 
-                let store = Arc::new(InMemoryEvidenceStore::new());
-                store.insert(
-                    signed_wer.record.record_hash,
-                    Evidence::WorkerExecution(signed_wer.record.clone()),
-                );
-                if !stored_req.approvals.is_empty() {
-                    let approval_hash = approval_evidence_hash(
-                        &op_id,
-                        &row.parameters_digest,
-                        &stored_req.policy_digest,
-                    );
-                    store.insert(
-                        approval_hash,
-                        Evidence::Approval {
-                            record_hash: approval_hash,
-                            operation_id: op_id,
-                            approvals: stored_req
-                                .approvals
-                                .iter()
-                                .map(|a| SignerAttestation {
-                                    key_id: a.key_id.clone(),
-                                    signature: a.signature.clone(),
-                                })
-                                .collect(),
-                        },
-                    );
-                }
-                if targets_safety_plane_override(&intent) {
-                    return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                        operation_id: op_hex,
-                        reason: format!(
-                            "reconciliation safety plane rejected: {}",
-                            ContainmentRejection::RejectedAuthorityViolation
-                        ),
-                    });
-                }
-                let clearance = match self
-                    .safety_plane
-                    .evaluate_intent(&intent, &stored_req.policy_digest)
+                let (permit, store) = match self
+                    .authorize_reconciliation_row(
+                        op_id,
+                        row.parameters_digest,
+                        &stored_req,
+                        &intent,
+                        &lease_token,
+                        Some((
+                            signed_wer.record.record_hash,
+                            Evidence::WorkerExecution(signed_wer.record.clone()),
+                        )),
+                    )
                     .await
                 {
-                    Ok(clearance) => clearance,
-                    Err(r) => {
+                    Ok(v) => v,
+                    Err(reason) => {
                         return Ok(ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
-                            reason: format!("reconciliation safety plane rejected: {r}"),
+                            reason,
                         });
                     }
                 };
-                store.insert(
-                    safety_clearance_evidence_hash(
-                        &op_id,
-                        &row.parameters_digest,
-                        &stored_req.policy_digest,
-                    ),
-                    Evidence::SafetyClearance(clearance.clone()),
-                );
+
+                let Some(reconcile_proof) = permit.reconciliation_commit_proof() else {
+                    return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: "reconciliation permit missing sealed ReconciliationCommitProof"
+                            .into(),
+                    });
+                };
 
                 let policy_digest = stored_req.policy_digest;
                 let keys_for_gate = self.keys.clone();
                 let intent_for_gate = intent.clone();
-                let lease_for_gate = lease_token.clone();
+                let permit_for_gate = permit.clone();
                 let wer_for_gate = signed_wer.record.clone();
-                let gate_outcome = self
+                let verify_decision = match self
                     .journal
                     .run_with_writer(move |journal| {
                         let gate = ContainmentGate::try_new(
@@ -1956,45 +1947,16 @@ impl ReconcileRowContext {
                             journal.clone(),
                             keys_for_gate,
                         )?;
-                        let permit_decision = gate.authorize_reconciliation(
+                        Ok::<GateDecision, ContainmentGateInitError>(gate.verify_execution(
                             &intent_for_gate,
-                            &lease_for_gate,
-                            &clearance,
-                        );
-                        let permit = match permit_decision {
-                            GateDecision::Permit(p) => p,
-                            other => return Ok((other, None)),
-                        };
-                        let verify_decision =
-                            gate.verify_execution(&intent_for_gate, &permit, Some(&wer_for_gate));
-                        Ok::<(GateDecision, Option<GateDecision>), ContainmentGateInitError>((
-                            GateDecision::Permit(permit),
-                            Some(verify_decision),
+                            &permit_for_gate,
+                            Some(&wer_for_gate),
                         ))
                     })
-                    .await?;
-
-                let (permit, verify_decision) = match gate_outcome {
-                    Ok((GateDecision::Permit(p), Some(v))) => (p, v),
-                    Ok((GateDecision::Reject(r), _)) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                            operation_id: op_hex,
-                            reason: format!("reconciliation lease authorization rejected: {r}"),
-                        });
-                    }
-                    Ok((GateDecision::Allow { .. }, _)) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                            operation_id: op_hex,
-                            reason: "unexpected Allow during reconciliation lease recovery".into(),
-                        });
-                    }
-                    Ok((GateDecision::Permit(_), None)) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                            operation_id: op_hex,
-                            reason: "missing post-execution verification decision".into(),
-                        });
-                    }
-                    Err(err) => {
+                    .await
+                {
+                    Ok(Ok(decision)) => decision,
+                    Ok(Err(err)) => {
                         return Ok(ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
                             reason: format!(
@@ -2002,13 +1964,14 @@ impl ReconcileRowContext {
                             ),
                         });
                     }
-                };
-                let Some(reconcile_proof) = permit.reconciliation_commit_proof() else {
-                    return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                        operation_id: op_hex,
-                        reason: "reconciliation permit missing sealed ReconciliationCommitProof"
-                            .into(),
-                    });
+                    Err(err) => {
+                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: format!(
+                                "journal error during reconciliation verify_execution: {err}"
+                            ),
+                        });
+                    }
                 };
 
                 let commit_proof = match verify_decision {
@@ -2074,6 +2037,7 @@ impl ReconcileRowContext {
                     verification_bundle.as_ref(),
                     &self.keys,
                     &executed.diff,
+                    op_id,
                 );
                 if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
                     review_decision = ReviewDecision::ReviewRequired;

@@ -792,13 +792,29 @@ impl SqliteJournal {
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
+        self.record_session_at(
+            operation_id,
+            proof,
+            session_name,
+            session_url,
+            now_unix_secs(),
+        )
+    }
+
+    pub(crate) fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        proof: &SessionPromotionProof,
+        session_name: &str,
+        session_url: Option<&str>,
+        now: i64,
+    ) -> Result<(), JournalError> {
         if proof.operation_id() != operation_id {
             return Err(JournalError::LeaseMismatch { operation_id });
         }
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let op_hex = operation_id.to_hex();
-        let now = now_unix_secs();
 
         let row =
             load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
@@ -1347,7 +1363,7 @@ impl SqliteJournal {
             Status::InFlight | Status::ManualReconciliationRequired => {
                 tx.execute(
                     "UPDATE operations \
-                     SET status = ?2, policy_digest = ?3, safety_clearance_hash = ?4, updated_at = ?5 \
+                     SET status = ?2, lease_expires_at = NULL, policy_digest = ?3, safety_clearance_hash = ?4, updated_at = ?5 \
                      WHERE operation_id = ?1 AND lease_id = ?6",
                     params![
                         op_hex,
