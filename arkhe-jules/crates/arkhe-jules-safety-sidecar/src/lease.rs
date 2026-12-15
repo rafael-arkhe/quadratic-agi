@@ -407,3 +407,50 @@ fn current_unix_nanos() -> u128 {
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_state_mutex_fails_closed_with_unavailable() {
+        let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let verifier = SafetyEpochLeaseVerifier::with_single_key(
+            "dist-poison-v1",
+            signing_key.verifying_key(),
+        );
+
+        let now = current_unix_secs();
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 100,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_hash_poison".into(),
+            evm_proof_hash: "ef".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 60,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("dist-poison-v1", &signing_key);
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = verifier.state.lock().unwrap();
+            panic!("intentional poison for fail-closed test");
+        }));
+
+        let err = verifier
+            .verify_lease_at(&lease, now, Instant::now())
+            .expect_err("poisoned mutex must fail closed");
+        assert!(
+            matches!(err, SafetyLeaseError::Unavailable(_)),
+            "expected SafetyLeaseError::Unavailable on poisoned mutex, got: {err:?}"
+        );
+    }
+}

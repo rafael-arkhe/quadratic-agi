@@ -958,4 +958,190 @@ mod tests {
 
         let _ = std::fs::remove_file(&lease_path);
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_thread_uds_burst_does_not_starve_tokio_worker_poll_lag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let lease_key = SigningKey::from_bytes(&[0x93u8; 32]);
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let lease_path =
+            std::env::temp_dir().join(format!("arkhe-sidecar-lag-lease-{unique}.json"));
+        let socket_path = std::env::temp_dir().join(format!("arkhe-sidecar-lag-{unique}.sock"));
+        let _ = std::fs::remove_file(&lease_path);
+        let _ = std::fs::remove_file(&socket_path);
+
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        let now = Timestamp::now().0 as u64;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 500,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_hash_lag_test".into(),
+            evm_proof_hash: "cd".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 120,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("dist-lag-v1", &lease_key);
+        bus.write_lease(&lease).unwrap();
+
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("dist-lag-v1", lease_key.verifying_key())
+                .with_bus(bus),
+        );
+        let (base_sidecar, keys) = test_sidecar();
+        let sidecar = Arc::new(base_sidecar.with_lease_verifier(verifier));
+
+        let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar));
+
+        let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT);
+        let policy_digest = ContentHash::hash(b"policy-lag-v1");
+        let long_prompt = "Refactor the parser error handling in arkhe-jules-router and add unit tests covering UTF-8 normalization, schema validation, and deterministic receipt signing. ".repeat(4);
+
+        let concurrency: usize = 24;
+        let intents: Vec<WorkIntent> = (0..concurrency)
+            .map(|idx| make_session_intent(&format!("{long_prompt} Batch item {idx}.")))
+            .collect();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let running_timer = Arc::clone(&running);
+        let tick = Duration::from_millis(5);
+        let timer_handle = tokio::spawn(async move {
+            let mut max_lag = Duration::ZERO;
+            let mut ticks: usize = 0;
+            while running_timer.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                tokio::time::sleep(tick).await;
+                let elapsed = start.elapsed();
+                let lag = elapsed.saturating_sub(tick);
+                if lag > max_lag {
+                    max_lag = lag;
+                }
+                ticks += 1;
+            }
+            (max_lag, ticks)
+        });
+
+        let burst_start = Instant::now();
+        let mut handles = Vec::with_capacity(concurrency);
+        for intent in intents {
+            let client = client.clone();
+            handles.push(tokio::spawn(async move {
+                let req_start = Instant::now();
+                let res = client.evaluate_intent(&intent, &policy_digest).await;
+                (req_start.elapsed(), intent, res)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(concurrency);
+        for h in handles {
+            results.push(h.await.expect("client task panicked"));
+        }
+        let burst_elapsed = burst_start.elapsed();
+
+        running.store(false, Ordering::Relaxed);
+        let (max_lag, ticks) = timer_handle.await.expect("timer task panicked");
+
+        let mut latencies_us = Vec::with_capacity(concurrency);
+        for (elapsed, intent, res) in results {
+            let clearance = res.expect("benign concurrent UDS request should clear");
+            assert_eq!(clearance.operation_id, intent.operation_id());
+            let payload = clearance.signing_payload().unwrap();
+            keys.verify_strict(
+                &clearance.signer_key_id,
+                SignerRole::SafetyPlane,
+                payload.as_bytes(),
+                &clearance.signature,
+            )
+            .expect("concurrent clearance must have valid Ed25519 signature");
+            latencies_us.push(elapsed.as_micros() as u64);
+        }
+
+        latencies_us.sort_unstable();
+        let p50_us = latencies_us[latencies_us.len() / 2];
+        let p95_us = latencies_us[(latencies_us.len() * 95) / 100];
+        let p99_us = latencies_us[(latencies_us.len() * 99) / 100];
+        let throughput = (concurrency as f64) / burst_elapsed.as_secs_f64();
+        eprintln!(
+            "[current_thread_uds_burst] n={concurrency} total_ms={:.2} throughput={throughput:.1} req/s p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_worker_poll_lag_ms={:.2} ticks={ticks}",
+            burst_elapsed.as_secs_f64() * 1000.0,
+            p50_us as f64 / 1000.0,
+            p95_us as f64 / 1000.0,
+            p99_us as f64 / 1000.0,
+            max_lag.as_secs_f64() * 1000.0,
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(&lease_path);
+
+        assert!(
+            ticks >= 5,
+            "timer task was starved during concurrent burst (only {ticks} ticks observed)"
+        );
+        assert!(
+            max_lag < Duration::from_millis(250),
+            "Tokio current_thread worker poll lag too high ({max_lag:?}); sidecar evaluation is likely blocking the async worker thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn semaphore_permit_timeout_fails_closed_without_writing_frame() {
+        let (sidecar, _keys) = test_sidecar();
+        let sidecar = Arc::new(sidecar);
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let socket_path = std::env::temp_dir().join(format!("arkhe-sidecar-sem-{unique}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+
+        let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held_permit = semaphore.clone().acquire_owned().await.unwrap();
+
+        let server_handle = tokio::spawn(ipc::run_sidecar_unix_server_with_semaphore(
+            listener,
+            sidecar,
+            semaphore,
+            Duration::from_millis(50),
+        ));
+
+        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+        let policy_digest = ContentHash::hash(b"policy-sem-v1");
+        let intent = make_session_intent("Implement helper function in lib.rs");
+
+        let err = client
+            .evaluate_intent(&intent, &policy_digest)
+            .await
+            .expect_err("request must fail closed when semaphore permits are exhausted");
+        assert!(
+            matches!(err, ContainmentRejection::SafetyPlaneUnavailable(_)),
+            "expected SafetyPlaneUnavailable on permit timeout, got: {err:?}"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+    }
 }
