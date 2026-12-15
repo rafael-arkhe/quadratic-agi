@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agi-core"
+version = "0.1.0"
+description = "Núcleo canônico AGI-N1 (Estágios 0 a 3 e conformidade Marco M6) em layout src único"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+governance = [
+    "cryptography>=42.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["agi_core", "agi_core.*"]
+
+[tool.setuptools.package-data]
+"agi_core" = ["abi/*.json"]
+"agi_core.copilot" = ["abi/*.json"]

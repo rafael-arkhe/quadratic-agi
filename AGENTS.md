@@ -46,27 +46,35 @@ python3 ../arkhe/tools/scripts/validate_workflows.py \
 
 Todos os workflows do GitHub Actions devem declarar `permissions: { contents: read }` no nível superior e restringir escopos de escrita apenas a jobs dedicados que não executam em `pull_request`.
 
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente antes de abrir um pull request:
+Execute a auditoria determinística de permissões diretamente na raiz do repositório antes de abrir um pull request (requer apenas Python 3 e PyYAML):
+
+```bash
+python3 scripts/check_workflow_permissions.py
+python3 -m unittest tests/test_check_workflow_permissions.py -v
+```
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), você também pode executar o guarda centralizado:
 
 ```bash
 python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 ```
 
-Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
+Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
 ## Guardrails de Python (Ruff em toda a árvore)
 
-Workflow de CI: jobs `lint` e `test` em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]` e `[tool.ruff.lint]`, mirando Python 3.10).
+Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` e `.github/workflows/ci-quadratic.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
 
 ```bash
-pip install ruff==0.17.6
+pip install ruff==0.17.6 mypy==2.4.1
 ruff check .
 ruff format --check .
+mypy packages/quadratic-agi/src
 ```
 
-## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)
+## Camada P2P Consolidada (`rafael-arkhe/arkhe-chain/p2p/`)
 
-Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Os artefatos históricos restantes permanecem somente para consulta em `archive/arkhe-agi-p2p/`, sem manifesto `Cargo.toml` raiz e sem workflows ativos de Cargo ou `maturin` neste repositório.
+Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Não há workspace P2P nem workflows ativos de Cargo ou `maturin` para P2P neste repositório; qualquer artefato histórico anterior deve ser consultado exclusivamente no histórico do Git.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
@@ -76,22 +84,3 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Verificação de integridade SHA-256 para instaladores e binários:** Não execute scripts remotos via pipe não verificado (`curl ... | sh`) nem compile dependências a partir de `git clone` sem commit SHA fixado. Todo artefato baixado em etapas de shell deve apontar para uma versão ou commit fixado e ter seu resumo `SHA-256` validado com `sha256sum -c -` antes da execução.
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.
-
-## Detecção Dinâmica de Crates Cargo Afetados (`cargo-affected-changes`)
-
-O workflow `.github/workflows/integration.yml` (jobs `changes` e `integration-gate`) utiliza a ação composta compartilhada `rafael-arkhe/arkhe/.github/actions/cargo-affected-changes` fixada por SHA de commit de 40 caracteres para resolver automaticamente dependências locais de `packages/arkhe-attestation/Cargo.toml` juntamente com os pacotes Python e testes de verificação cruzada.
-
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de enviar alterações:
-
-```bash
-python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
-  --manifest packages/arkhe-attestation/Cargo.toml \
-  --extra-path 'packages/quadratic-agi/**' \
-  --extra-path 'packages/q-agi/**' \
-  --extra-path 'packages/arkhe-attestation/**' \
-  --extra-path 'tools/cross_verification/**' \
-  --extra-path 'uv.lock' \
-  --extra-path '.github/workflows/integration.yml' \
-  --base-ref origin/HEAD \
-  --head-ref HEAD
-```

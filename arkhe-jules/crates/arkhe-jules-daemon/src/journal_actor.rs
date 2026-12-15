@@ -1,8 +1,9 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
-    AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport, SqliteJournal,
-    SqliteJournalReader, Status,
+    AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport,
+    ReconciliationCommitProof, SessionPromotionProof, SqliteJournal, SqliteJournalReader, Status,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,12 +59,13 @@ enum WriteCommand {
         lease: LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     RecordSession {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: SessionPromotionProof,
         session_name: String,
         session_url: Option<String>,
         reply: oneshot::Sender<Result<(), JournalError>>,
@@ -105,6 +107,21 @@ enum WriteCommand {
     ExpireStaleLeasesNow {
         reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
     },
+    ExpireStaleAdmittedExcluding {
+        now_unix_secs: i64,
+        max_age_secs: i64,
+        exclude: HashSet<ContentHash>,
+        reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
+    },
+    ExpireStaleAdmittedNow {
+        max_age_secs: i64,
+        reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
+    },
+    QuarantineInFlightForStartup {
+        operation_id: ContentHash,
+        reason: String,
+        reply: oneshot::Sender<Result<bool, JournalError>>,
+    },
     ReclaimExpiredPreSessionLease {
         operation_id: ContentHash,
         now_unix: i64,
@@ -114,19 +131,19 @@ enum WriteCommand {
     },
     ReconcileToAwaitingReview {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToCompleted {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToFailed {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -259,6 +276,7 @@ impl AsyncSqliteJournal {
                             lease,
                             policy_digest,
                             safety_clearance_hash,
+                            pre_dispatch_evidence_digest,
                             lease_expires_at,
                             reply,
                         } => {
@@ -268,19 +286,20 @@ impl AsyncSqliteJournal {
                                 &lease,
                                 policy_digest,
                                 safety_clearance_hash,
+                                pre_dispatch_evidence_digest,
                                 lease_expires_at,
                             ));
                         }
                         WriteCommand::RecordSession {
                             operation_id,
-                            lease,
+                            proof,
                             session_name,
                             session_url,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.record_session(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 &session_name,
                                 session_url.as_deref(),
                             ));
@@ -353,6 +372,35 @@ impl AsyncSqliteJournal {
                         WriteCommand::ExpireStaleLeasesNow { reply } => {
                             let _ = reply.send(writer_journal.expire_stale_leases_now());
                         }
+                        WriteCommand::ExpireStaleAdmittedExcluding {
+                            now_unix_secs,
+                            max_age_secs,
+                            exclude,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.expire_stale_admitted_excluding(
+                                now_unix_secs,
+                                max_age_secs,
+                                &exclude,
+                            ));
+                        }
+                        WriteCommand::ExpireStaleAdmittedNow {
+                            max_age_secs,
+                            reply,
+                        } => {
+                            let _ =
+                                reply.send(writer_journal.expire_stale_admitted_now(max_age_secs));
+                        }
+                        WriteCommand::QuarantineInFlightForStartup {
+                            operation_id,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                writer_journal
+                                    .quarantine_in_flight_for_startup(operation_id, &reason),
+                            );
+                        }
                         WriteCommand::ReclaimExpiredPreSessionLease {
                             operation_id,
                             now_unix,
@@ -369,37 +417,37 @@ impl AsyncSqliteJournal {
                         }
                         WriteCommand::ReconcileToAwaitingReview {
                             operation_id,
-                            lease,
+                            proof,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_awaiting_review(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 response,
                             ));
                         }
                         WriteCommand::ReconcileToCompleted {
                             operation_id,
-                            lease,
+                            proof,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_completed(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 response,
                             ));
                         }
                         WriteCommand::ReconcileToFailed {
                             operation_id,
-                            lease,
+                            proof,
                             reason,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_failed(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 &reason,
                             ));
                         }
@@ -624,6 +672,7 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn acquire_lease(
         &self,
         operation_id: ContentHash,
@@ -631,6 +680,7 @@ impl AsyncSqliteJournal {
         lease: &LeaseToken,
         policy_digest: ContentHash,
         safety_clearance_hash: ContentHash,
+        pre_dispatch_evidence_digest: ContentHash,
         lease_expires_at: i64,
     ) -> Result<(), JournalError> {
         let lease = lease.clone();
@@ -640,6 +690,7 @@ impl AsyncSqliteJournal {
             lease,
             policy_digest,
             safety_clearance_hash,
+            pre_dispatch_evidence_digest,
             lease_expires_at,
             reply,
         })
@@ -649,16 +700,16 @@ impl AsyncSqliteJournal {
     pub async fn record_session(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &SessionPromotionProof,
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         let session_name = session_name.to_owned();
         let session_url = session_url.map(ToOwned::to_owned);
         self.send_write(|reply| WriteCommand::RecordSession {
             operation_id,
-            lease,
+            proof,
             session_name,
             session_url,
             reply,
@@ -765,6 +816,46 @@ impl AsyncSqliteJournal {
             .await
     }
 
+    pub async fn expire_stale_admitted_excluding(
+        &self,
+        now_unix_secs: i64,
+        max_age_secs: i64,
+        exclude: HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.send_write(|reply| WriteCommand::ExpireStaleAdmittedExcluding {
+            now_unix_secs,
+            max_age_secs,
+            exclude,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn expire_stale_admitted_now(
+        &self,
+        max_age_secs: i64,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.send_write(|reply| WriteCommand::ExpireStaleAdmittedNow {
+            max_age_secs,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn quarantine_in_flight_for_startup(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<bool, JournalError> {
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::QuarantineInFlightForStartup {
+            operation_id,
+            reason,
+            reply,
+        })
+        .await
+    }
+
     pub async fn reclaim_expired_pre_session_lease(
         &self,
         operation_id: ContentHash,
@@ -786,13 +877,13 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_awaiting_review(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::ReconcileToAwaitingReview {
             operation_id,
-            lease,
+            proof,
             response,
             reply,
         })
@@ -802,13 +893,13 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_completed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::ReconcileToCompleted {
             operation_id,
-            lease,
+            proof,
             response,
             reply,
         })
@@ -818,14 +909,14 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_failed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         reason: &str,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::ReconcileToFailed {
             operation_id,
-            lease,
+            proof,
             reason,
             reply,
         })

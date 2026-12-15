@@ -1,0 +1,169 @@
+{
+  "schema_version": "1.0.0",
+  "milestone": "M6",
+  "title": "Matriz de Rastreabilidade Regulatória AGI-N1 (LGPD + Decreto 13.135/2026)",
+  "stage0_receipt_binding": {
+    "contract": "rafael-arkhe/arkhe-chain/contracts/agi-n1/ActionGate.sol",
+    "struct": "SealedReceipt",
+    "required_fields": [
+      "model_name",
+      "model_version",
+      "policy_id",
+      "policy_version",
+      "context_hash",
+      "evidence_coverage",
+      "risk_score",
+      "safety_plane_decision",
+      "decision_code",
+      "receipt_hash"
+    ]
+  },
+  "controls": [
+    {
+      "control_id": "LGPD-ART6-FINALIDADE-MINIMIZACAO",
+      "framework": "LGPD",
+      "legal_reference": "Lei 13.709/2018, Art. 6º, I, II e III",
+      "requirement": "Tratamento restrito a finalidades legítimas, explícitas e com minimização de dados (nenhum dado pessoal bruto on-chain).",
+      "stage_scope": ["Estagio-0", "Estagio-1", "Estagio-3"],
+      "evidence_artifacts": [
+        "docs/compliance/m6/registro-base-legal-finalidade.json",
+        "arkhe-chain/contracts/agi-n1/SafetyPlane.sol#containsRawPiiPattern",
+        "arkhe-chain/contracts/agi-n1/N1EpisodeAnchor.sol"
+      ],
+      "receipt_fields": ["context_hash", "safety_plane_decision.veto_hash", "receipt_hash"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+      "status": "implemented"
+    },
+    {
+      "control_id": "LGPD-ART7-BASE-LEGAL-CONSENTIMENTO",
+      "framework": "LGPD",
+      "legal_reference": "Lei 13.709/2018, Arts. 7º e 8º",
+      "requirement": "Exigência de base legal documentada e validação obrigatória de consent_scope ativo, não expirado e compatível.",
+      "stage_scope": ["Estagio-0", "Estagio-3"],
+      "evidence_artifacts": [
+        "docs/compliance/m6/registro-base-legal-finalidade.json",
+        "arkhe-chain/contracts/agi-n1/SafetyPlane.sol#registerConsentScope",
+        "packages/agi-core/src/agi_core/safety.py"
+      ],
+      "receipt_fields": ["policy_id", "policy_version", "safety_plane_decision.reason_code"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+      "status": "implemented"
+    },
+    {
+      "control_id": "LGPD-ART9-TRANSPARENCIA",
+      "framework": "LGPD",
+      "legal_reference": "Lei 13.709/2018, Art. 9º",
+      "requirement": "Acesso claro à versão exata do modelo, política aplicada e escopo de consentimento vinculados ao recibo.",
+      "stage_scope": ["Estagio-0", "Estagio-3"],
+      "evidence_artifacts": [
+        "arkhe-chain/contracts/agi-n1/ActionGate.sol",
+        "arkhe-chain/contracts/agi-n1/ModelVersionRegistry.sol"
+      ],
+      "receipt_fields": ["model_name", "model_version", "policy_id", "policy_version"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_m6_compliance_matrix_and_audit_export",
+      "status": "implemented"
+    },
+    {
+      "control_id": "LGPD-ART20-REVISAO-HUMANA",
+      "framework": "LGPD",
+      "legal_reference": "Lei 13.709/2018, Art. 20",
+      "requirement": "Garantia de revisão humana de decisões automatizadas com registro auditável de HumanDecision e sem autoridade final do copiloto.",
+      "stage_scope": ["Estagio-1", "Estagio-2"],
+      "evidence_artifacts": [
+        "arkhe-chain/contracts/agi-n1/N1EpisodeAnchor.sol",
+        "packages/agi-core/src/agi_core/copilot/orchestrator.py"
+      ],
+      "receipt_fields": ["receipt_hash", "decision_code"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage2_adaptive_modes_escalation_and_aht_reduction",
+      "status": "implemented"
+    },
+    {
+      "control_id": "LGPD-ART37-REGISTRO-OPERACOES",
+      "framework": "LGPD",
+      "legal_reference": "Lei 13.709/2018, Art. 37",
+      "requirement": "Manutenção de registro imutável das operações de tratamento em trilha MMR ancorada on-chain e exportável.",
+      "stage_scope": ["Estagio-0", "Estagio-1"],
+      "evidence_artifacts": [
+        "arkhe-chain/contracts/agi-n1/N1EpisodeAnchor.sol",
+        "packages/agi-core/src/agi_core/compliance.py"
+      ],
+      "receipt_fields": ["receipt_hash", "context_hash", "decision_code"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_m6_compliance_matrix_and_audit_export",
+      "status": "implemented"
+    },
+    {
+      "control_id": "LGPD-ART46-SEGURANCA-FAIL-CLOSED",
+      "framework": "LGPD",
+      "legal_reference": "Lei 13.709/2018, Arts. 46 e 50",
+      "requirement": "Medidas técnicas fail-closed contra vazamento de PII e indisponibilidade de dependências de segurança ou consentimento.",
+      "stage_scope": ["Estagio-0", "Estagio-1", "Estagio-3"],
+      "evidence_artifacts": [
+        "arkhe-chain/contracts/agi-n1/ActionGate.sol",
+        "arkhe-chain/contracts/agi-n1/SafetyPlane.sol",
+        "packages/agi-core/src/agi_core/safety.py"
+      ],
+      "receipt_fields": ["decision_code", "safety_plane_decision.approved", "safety_plane_decision.veto_hash"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+      "status": "implemented"
+    },
+    {
+      "control_id": "DEC13135-GOV-MODELO-EXATO",
+      "framework": "Decreto 13.135/2026",
+      "legal_reference": "Decreto nº 13.135/2026 — Governança e Versionamento de Modelos de IA",
+      "requirement": "Identificação inequívoca de versão de modelo (sem aliases mutáveis) e ciclo auditável pin/promote/resolve preservando replay histórico.",
+      "stage_scope": ["Estagio-0", "Estagio-3"],
+      "evidence_artifacts": [
+        "arkhe-chain/contracts/agi-n1/ModelVersionRegistry.sol",
+        "packages/agi-core/src/agi_core/model_registry.py"
+      ],
+      "receipt_fields": ["model_name", "model_version"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_model_registry_pin_promote_resolve",
+      "status": "implemented"
+    },
+    {
+      "control_id": "DEC13135-SUPERVISAO-HUMANA",
+      "framework": "Decreto 13.135/2026",
+      "legal_reference": "Decreto nº 13.135/2026 — Supervisão Humana Significativa",
+      "requirement": "O copiloto nunca executa o efeito final da ação; escalonamento humano calibrado entre 15% e 30% e decisão humana assinada ancorada on-chain.",
+      "stage_scope": ["Estagio-1", "Estagio-2"],
+      "evidence_artifacts": [
+        "arkhe-chain/contracts/agi-n1/N1EpisodeAnchor.sol",
+        "packages/agi-core/src/agi_core/copilot/orchestrator.py",
+        "packages/agi-core/src/agi_core/telemetry.py"
+      ],
+      "receipt_fields": ["decision_code", "risk_score", "evidence_coverage"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage2_adaptive_modes_escalation_and_aht_reduction",
+      "status": "implemented"
+    },
+    {
+      "control_id": "DEC13135-AUDITORIA-INDEPENDENTE",
+      "framework": "Decreto 13.135/2026",
+      "legal_reference": "Decreto nº 13.135/2026 — Auditabilidade e Verificação Externa Independente",
+      "requirement": "Trilha de auditoria exportável e verificador externo independente capaz de re-derivar decisões dos Estágios 0 a 3 sem importar agi_core.copilot.",
+      "stage_scope": ["Estagio-0", "Estagio-1", "Estagio-2", "Estagio-3"],
+      "evidence_artifacts": [
+        "packages/agi-core/src/agi_core/verifier.py",
+        "scripts/verify_agi_n1_receipts.py",
+        "scripts/verify_m6_compliance.py"
+      ],
+      "receipt_fields": ["receipt_hash", "decision_code", "policy_id", "model_version"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_independent_verifier_without_importing_copilot",
+      "status": "implemented"
+    },
+    {
+      "control_id": "DEC13135-GESTAO-RISCO-CONTENCAO",
+      "framework": "Decreto 13.135/2026",
+      "legal_reference": "Decreto nº 13.135/2026 — Gestão de Risco e Contenção Fail-Closed",
+      "requirement": "Plano de segurança independente não sobrescrevível com veto assinado verificável (SAFETY_VETO) e falha fechada (REJECTED_INDETERMINATE) diante de indisponibilidade.",
+      "stage_scope": ["Estagio-0", "Estagio-1", "Estagio-3"],
+      "evidence_artifacts": [
+        "arkhe-chain/contracts/agi-n1/ActionGate.sol",
+        "arkhe-chain/contracts/agi-n1/SafetyPlane.sol",
+        "packages/agi-core/src/agi_core/safety.py"
+      ],
+      "receipt_fields": ["risk_score", "safety_plane_decision.approved", "safety_plane_decision.veto_hash", "decision_code"],
+      "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
+      "status": "implemented"
+    }
+  ]
+}

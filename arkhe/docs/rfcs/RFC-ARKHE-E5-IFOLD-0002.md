@@ -1,20 +1,23 @@
 # RFC-ARKHE-E5-IFOLD-0002
-## Interfold E3 Evidence Producer — Research Specification v0.2
 
-**Status:** Research Note
-**Maturity:** Experimental
-**Implementation status:** NOT SCHEDULED
-**Arkhe roadmap:** E5 — Compute Evidence
-**Normative language:** MUST, MUST NOT, SHOULD, SHOULD NOT, MAY
-**Supersedes:** research draft v0.1
+Idioma: Português (canônico — sincronizado a partir de `rafael-arkhe/arkhe-os/docs/rfcs/RFC-ARKHE-E5-IFOLD-0002.md`)
+
+## Produtor de Evidência Interfold E3 — Especificação de Pesquisa v0.2
+
+**Status:** Nota de Pesquisa
+**Maturidade:** Experimental
+**Status de implementação:** NÃO AGENDADO
+**Roadmap Arkhe:** E5 — Evidência de Computação
+**Linguagem normativa:** MUST, MUST NOT, SHOULD, SHOULD NOT, MAY
+**Substitui:** rascunho de pesquisa v0.1
 
 ---
 
-## 1. Purpose
+## 1. Finalidade
 
-`InterfoldE3EvidenceProducer` defines how Arkhe could, in a future E5 implementation, ingest evidence from an Interfold E3 without making Interfold part of P0 or treating the network as an authoritative trust root.
+`InterfoldE3EvidenceProducer` define como o Arkhe poderia, em uma futura implementação E5, ingerir evidências de um Interfold E3 sem tornar o Interfold parte do P0 nem tratar a rede como uma raiz de confiança autoritativa.
 
-The producer converts:
+O produtor converte:
 
 \[
 ExternalInterfoldEvidence
@@ -22,7 +25,7 @@ ExternalInterfoldEvidence
 EvidenceBundle
 \]
 
-while preserving exact protocol evidence and separating:
+preservando a evidência exata do protocolo e separando:
 
 \[
 ObservedFact
@@ -30,157 +33,157 @@ ObservedFact
 TrustDecision
 \]
 
-The producer MUST NOT modify the Arkhe P0 kernel.
+O produtor MUST NOT modificar o kernel P0 do Arkhe.
 
 ---
 
-## 2. Non-goals
+## 2. Não-objetivos
 
-The producer MUST NOT claim that:
+O produtor MUST NOT afirmar que:
 
-- an Interfold E3 is inherently trustworthy;
-- mainnet deployment implies security maturity;
-- a registered program is automatically trusted;
-- an on-chain accepted proof has also been independently verified off-chain;
-- distinct Ethereum addresses represent distinct economic actors;
-- the current Interfold implementation or governance is immutable;
-- RISC Zero and OpenVM evidence have interchangeable identity fields;
-- a failed E3 represents a successful execution.
+- um Interfold E3 é inerentemente confiável;
+- a implantação em mainnet implica maturidade de segurança;
+- um programa registrado é automaticamente confiável;
+- uma prova aceita on-chain também foi verificada de forma independente off-chain;
+- endereços Ethereum distintos representam atores econômicos distintos;
+- a implementação ou governança atual do Interfold é imutável;
+- evidências RISC Zero e OpenVM possuem campos de identidade intercambiáveis;
+- um E3 com falha representa uma execução bem-sucedida.
 
-Interfold evidence SHOULD initially carry:
+Evidências Interfold SHOULD inicialmente carregar:
 
 `TrustTier::Experimental`.
 
 ---
 
-# 3. Core acceptance rule
+# 3. Regra central de aceitação
 
-An execution MAY be classified as successful evidence only if all policy-required checks succeed.
+Uma execução MAY ser classificada como evidência bem-sucedida apenas se todas as verificações exigidas pela política forem bem-sucedidas.
 
-### IF-E3-001 — E3 identity
+### IF-E3-001 — Identidade E3
 
-The producer MUST bind evidence to a unique tuple containing at least:
+O produtor MUST vincular a evidência a uma tupla única contendo ao menos:
 
 `chain_id + interfold_contract + e3_id`.
 
-Mutation of any component MUST invalidate the binding.
+A mutação de qualquer componente MUST invalidar o vínculo.
 
-### IF-E3-002 — Raw-first preservation
+### IF-E3-002 — Preservação raw-first
 
-The producer MUST preserve exact externally obtained evidence before semantic normalization.
+O produtor MUST preservar a evidência exata obtida externamente antes da normalização semântica.
 
-For every security-relevant raw object:
+Para cada objeto bruto relevante para segurança:
 
 \[
 RawEvidenceDigest = H(ExactBytes)
 \]
 
-Re-serialized or normalized representations MUST NOT replace raw evidence.
+Representações resserializadas ou normalizadas MUST NOT substituir a evidência bruta.
 
-### IF-E3-003 — Unknown security-critical identity
+### IF-E3-003 — Identidade crítica de segurança desconhecida
 
-An unknown verifier, implementation, proof system, program identity, or crypto configuration MUST fail closed whenever the active policy requires that identity to be known.
+Um verificador, implementação, sistema de provas, identidade de programa ou configuração criptográfica desconhecida MUST falhar de forma fechada (*fail closed*) sempre que a política ativa exigir que essa identidade seja conhecida.
 
 ---
 
-# 4. Chain evidence provenance
+# 4. Proveniência de evidência on-chain
 
-This is a new first-class requirement in v0.2.
+Este é um novo requisito de primeira classe na v0.2.
 
-### IF-CHAIN-001 — RPC provenance
+### IF-CHAIN-001 — Proveniência de RPC
 
-Every chain-derived fact MUST record how it was obtained.
+Todo fato derivado de cadeia MUST registrar como foi obtido.
 
-Minimum metadata:
+Metadados mínimos:
 
-| Field | Type | Purpose |
+| Campo | Tipo | Finalidade |
 |---|---|---|
-| `rpc_evidence_mode` | enum | trust model used for chain reads |
-| `observed_block_number` | u64 | block queried |
-| `observed_block_hash` | bytes32 | canonical block reference |
+| `rpc_evidence_mode` | enum | modelo de confiança usado para leituras da cadeia |
+| `observed_block_number` | u64 | bloco consultado |
+| `observed_block_hash` | bytes32 | referência canônica do bloco |
 | `finality_status` | enum | observed/finalized/etc. |
-| `rpc_sources` | list | providers consulted, if applicable |
+| `rpc_sources` | list | provedores consultados, se aplicável |
 
-### IF-CHAIN-002 — Evidence modes
+### IF-CHAIN-002 — Modos de evidência
 
-A policy MUST explicitly choose one chain verification profile, such as:
+Uma política MUST escolher explicitamente um perfil de verificação de cadeia, como:
 
 `SingleRPC`
 `RPCQuorum`
 `StateProofAnchored`
 `LightClientVerified`
 
-The RFC does **not** mandate one today.
+Esta RFC **não** impõe um único perfil hoje.
 
-### IF-CHAIN-003 — Historical state
+### IF-CHAIN-003 — Estado histórico
 
-If verification requires contract state at an historical block, the producer MUST either obtain an authenticated historical state result or declare that the evidence depends on an archive-capable RPC provider.
+Se a verificação exigir o estado do contrato em um bloco histórico, o produtor MUST obter um resultado de estado histórico autenticado ou declarar que a evidência depende de um provedor RPC com suporte a arquivo (*archive*).
 
-It MUST NOT silently substitute current state for historical state.
+Ele MUST NOT substituir silenciosamente o estado histórico pelo estado atual.
 
-### IF-CHAIN-004 — State proof profile
+### IF-CHAIN-004 — Perfil de prova de estado
 
-If the selected policy uses Ethereum state proofs, security-relevant state MUST be checked against the corresponding authenticated block state root.
+Se a política selecionada utilizar provas de estado Ethereum, o estado relevante para segurança MUST ser verificado contra a raiz de estado autenticada do bloco correspondente.
 
-A forged RPC response inconsistent with the trusted finalized header MUST fail.
+Uma resposta RPC forjada inconsistente com o cabeçalho finalizado confiável MUST falhar.
 
 ---
 
-# 5. Ethereum finality
+# 5. Finalidade Ethereum
 
 ### IF-FIN-001
 
-The producer MUST distinguish:
+O produtor MUST distinguir:
 
 `Observed`
 
-from:
+de:
 
 `Finalized`.
 
 ### IF-FIN-002
 
-Insufficient finality SHOULD normally produce:
+Finalidade insuficiente SHOULD normalmente produzir:
 
 `PendingFinality`
 
-rather than evidence invalidity.
+em vez de invalidade de evidência.
 
 ### IF-FIN-003
 
-The applied finality rule MUST be recorded through `PolicyRef`.
+A regra de finalidade aplicada MUST ser registrada por meio de `PolicyRef`.
 
-No fixed number of confirmations is normative in this research RFC.
+Nenhum número fixo de confirmações é normativo nesta RFC de pesquisa.
 
 ---
 
-# 6. Dual verifier model
+# 6. Modelo de verificador duplo
 
-This is the largest correction from v0.1.
+Esta é a maior correção em relação à v0.1.
 
-There are two distinct verification identities.
+Existem duas identidades de verificação distintas.
 
-## 6.1 Protocol verifier
+## 6.1 Verificador de protocolo
 
-The protocol-level ciphertext verifier associated with the E3.
+O verificador de texto cifrado em nível de protocolo associado ao E3.
 
 ### IF-VER-001
 
-The producer MUST record the protocol verifier identity bound to the E3 at request time.
+O produtor MUST registrar a identidade do verificador de protocolo vinculada ao E3 no momento da requisição.
 
-Required data SHOULD include:
+Os dados exigidos SHOULD incluir:
 
-- verifier address;
-- code hash or implementation identity;
-- proof-system discriminator;
-- configuration block;
-- verifier-specific identity fields.
+- endereço do verificador;
+- hash de código ou identidade da implementação;
+- discriminador do sistema de provas;
+- bloco de configuração;
+- campos de identidade específicos do verificador.
 
 ### IF-VER-002
 
-A later global protocol-verifier change MUST NOT by itself invalidate an existing E3 whose historical binding remains valid.
+Uma alteração posterior do verificador global de protocolo MUST NOT, por si só, invalidar um E3 existente cujo vínculo histórico permaneça válido.
 
-Formally:
+Formalmente:
 
 \[
 GlobalVerifierChanged
@@ -192,35 +195,35 @@ NotInvalidByChangeAlone
 
 ---
 
-## 6.2 Program receipt verifier
+## 6.2 Verificador de recibo do programa
 
-The E3 program can have its own receipt/proof verifier.
+O programa E3 pode ter seu próprio verificador de recibo/prova.
 
 ### IF-VER-003
 
-The producer MUST independently record the program-level verifier identity.
+O produtor MUST registrar de forma independente a identidade do verificador em nível de programa.
 
 ### IF-VER-004
 
-For an accepted ciphertext output, the relevant identity is the program verifier effective **at the block at which that output was accepted**, not merely its current identity.
+Para uma saída cifrada aceita, a identidade relevante é o verificador de programa efetivo **no bloco em que essa saída foi aceita**, e não apenas sua identidade atual.
 
 ### IF-VER-005
 
-A program verifier changed after successful acceptance MUST NOT retroactively invalidate that accepted output.
+Um verificador de programa alterado após uma aceitação bem-sucedida MUST NOT invalidar retroativamente essa saída aceita.
 
 ### IF-VER-006
 
-If the evidence claims a verifier identity different from the identity actually effective for that program at acceptance time, verification MUST fail.
+Se a evidência alegar uma identidade de verificador diferente da identidade efetivamente vigente para aquele programa no momento da aceitação, a verificação MUST falhar.
 
 ---
 
-# 7. Proof-system discrimination
+# 7. Discriminação de sistemas de provas
 
 ### IF-PROOF-001
 
-`ProofSystem` MUST be an explicitly discriminated union.
+`ProofSystem` MUST ser uma união explicitamente discriminada.
 
-Conceptually:
+Conceitualmente:
 
 ```text
 ProofSystem =
@@ -243,59 +246,59 @@ ProofSystem =
 
 ### IF-PROOF-002
 
-OpenVM-only fields MUST NOT be required from RISC Zero evidence.
+Campos exclusivos de OpenVM MUST NOT ser exigidos de evidências RISC Zero.
 
 ### IF-PROOF-003
 
-RISC Zero evidence MUST NOT be interpreted through the OpenVM verification profile.
+Evidências RISC Zero MUST NOT ser interpretadas por meio do perfil de verificação OpenVM.
 
 ### IF-PROOF-004
 
-Unknown proof systems MUST fail under policies requiring independently recognized execution evidence.
+Sistemas de provas desconhecidos MUST falhar sob políticas que exijam evidência de execução reconhecida de forma independente.
 
 ---
 
-# 8. Verification strength
+# 8. Força da verificação
 
-On-chain acceptance and independent proof verification are different facts.
+Aceitação on-chain e verificação independente da prova são fatos distintos.
 
 ### IF-PROOF-005
 
-The producer MUST report a verification mode.
+O produtor MUST reportar um modo de verificação.
 
-At minimum:
+No mínimo:
 
 `ChainAccepted`
 
-or
+ou
 
 `IndependentlyVerified`.
 
 ### IF-PROOF-006
 
-`ChainAccepted` means only that the relevant on-chain path accepted the proof/output under its then-current implementation and state.
+`ChainAccepted` significa apenas que o caminho on-chain relevante aceitou a prova/saída sob sua implementação e estado então vigentes.
 
-It MUST NOT be represented as independently cryptographically re-verified.
+Isso MUST NOT ser apresentado como reverificado criptograficamente de forma independente.
 
 ### IF-PROOF-007
 
-`IndependentlyVerified` MAY only be emitted when Arkhe or an approved verifier has actually re-run the corresponding proof verification independently.
+`IndependentlyVerified` MAY ser emitido apenas quando o Arkhe ou um verificador aprovado tiver efetivamente reexecutado a verificação da prova correspondente de forma independente.
 
-The policy MUST declare which mode is sufficient.
+A política MUST declarar qual modo é suficiente.
 
 ---
 
-# 9. Program identity and adapters
+# 9. Identidade de programa e adaptadores
 
-A generic Interfold adapter is insufficient for program semantics.
+Um adaptador Interfold genérico é insuficiente para a semântica do programa.
 
 ### IF-PROG-001
 
-The producer MUST identify the exact E3 program contract.
+O produtor MUST identificar o contrato exato do programa E3.
 
 ### IF-PROG-002
 
-Program registration and Arkhe trust approval MUST be separate facts:
+O registro do programa e a aprovação de confiança do Arkhe MUST ser fatos separados:
 
 \[
 RegisteredProgram
@@ -305,134 +308,134 @@ ArkheTrustedProgram
 
 ### IF-PROG-003
 
-Every program whose semantic state is interpreted by Arkhe SHOULD have a versioned Arkhe program adapter.
+Todo programa cujo estado semântico seja interpretado pelo Arkhe SHOULD possuir um adaptador de programa Arkhe versionado.
 
-Example concept:
+Exemplo conceitual:
 
 `InterfoldProgramAdapter::CRISP_vX`
 
 ### IF-PROG-004
 
-A program adapter MUST be bound to an allowlisted combination such as:
+Um adaptador de programa MUST estar vinculado a uma combinação em lista de permissão (*allowlist*) como:
 
 `chain + program address + code hash + adapter version`.
 
-Ad-hoc runtime inspection MUST NOT substitute for that binding in a production trust profile.
+Inspeção ad-hoc em tempo de execução MUST NOT substituir esse vínculo em um perfil de confiança de produção.
 
 ---
 
-# 10. Input-root binding
+# 10. Vínculo de raiz de entrada (Input-root binding)
 
-This becomes a mandatory program-semantic invariant.
+Isto se torna um invariante obrigatório de semântica de programa.
 
 ### IF-ROOT-001
 
-Where an execution claim depends upon specific submitted inputs, the producer MUST bind:
+Quando uma alegação de execução depender de entradas submetidas específicas, o produtor MUST vincular:
 
-- the input root committed in execution/proof evidence;
-- the canonical input-tree root maintained by the program.
+- a raiz de entrada comprometida na evidência de execução/prova;
+- a raiz canônica da árvore de entradas mantida pelo programa.
 
 ### IF-ROOT-002
 
-The generic Interfold protocol verifier's acceptance MUST NOT be interpreted as proof that this program-level root comparison occurred.
+A aceitação pelo verificador genérico do protocolo Interfold MUST NOT ser interpretada como prova de que essa comparação de raiz em nível de programa ocorreu.
 
 ### IF-ROOT-003
 
-A program MAY satisfy input-root binding only if its Arkhe program adapter is allowlisted as enforcing the required comparison.
+Um programa MAY satisfazer o vínculo de raiz de entrada apenas se seu adaptador de programa Arkhe estiver na lista de permissão como aplicador da comparação exigida.
 
 ### IF-ROOT-004
 
-If the relevant program does not objectively enforce the required root binding:
+Se o programa relevante não aplicar objetivamente o vínculo de raiz exigido:
 
 `VerificationDecision = Reject`
 
-for profiles asserting provenance of the computation.
+para perfis que afirmam proveniência da computação.
 
 ### IF-ROOT-005
 
-Because generic Interfold events may not reconstruct all submitted inputs, the producer MUST NOT claim input reconstruction unless the program-specific adapter has evidence sufficient to do so.
+Como eventos genéricos do Interfold podem não reconstruir todas as entradas submetidas, o produtor MUST NOT alegar reconstrução de entradas a menos que o adaptador específico do programa possua evidência suficiente para fazê-lo.
 
 ---
 
-# 11. Committee, roster and aggregator
+# 11. Comitê, roster e agregador
 
-These are separate concepts.
+Estes são conceitos separados.
 
 ### IF-COM-001
 
-The producer MUST preserve the committee size and identities.
+O produtor MUST preservar o tamanho e as identidades do comitê.
 
 ### IF-COM-002
 
-The producer MUST separately preserve the DKG roster size and identities.
+O produtor MUST preservar separadamente o tamanho e as identidades do roster DKG.
 
 ### IF-COM-003
 
-Threshold MUST be interpreted relative to the roster defined by that deployment/profile, not automatically against total committee size.
+O limiar (*threshold*) MUST ser interpretado em relação ao roster definido por aquela implantação/perfil, e não automaticamente em relação ao tamanho total do comitê.
 
 ### IF-COM-004
 
-The producer MUST NOT state “10 of 19” when the relevant decryption structure is a roster of 14 requiring 10 shares.
+O produtor MUST NOT afirmar “10 de 19” quando a estrutura de decifragem relevante for um roster de 14 exigindo 10 parcelas (*shares*).
 
-Observed profile metadata may be represented as:
+Metadados de perfil observados podem ser representados como:
 
 `committee_n = 19`
 `roster_h = 14`
 `threshold_required = 10`
 
-but these values MUST be versioned observations, not timeless Arkhe constants.
+mas esses valores MUST ser observações versionadas, e não constantes atemporais do Arkhe.
 
 ### IF-COM-005
 
-The active aggregator responsible for forming/selecting the roster MUST be recorded when recoverable.
+O agregador ativo responsável por formar/selecionar o roster MUST ser registrado quando recuperável.
 
 ### IF-COM-006
 
-Signed readiness reports used in roster formation SHOULD be preserved or referenced as raw evidence where available.
+Relatórios assinados de prontidão (*readiness reports*) usados na formação do roster SHOULD ser preservados ou referenciados como evidência bruta quando disponíveis.
 
 ### IF-COM-007
 
-The resulting roster MUST be bound to the E3.
+O roster resultante MUST estar vinculado ao E3.
 
-Mutation of roster membership MUST invalidate corresponding evidence.
+A mutação dos membros do roster MUST invalidar a evidência correspondente.
 
 ---
 
-# 12. Sortition and randomness
+# 12. Sorteio e aleatoriedade
 
 ### IF-SORT-001
 
-The producer MUST record the actual randomness-provider identity for the relevant deployment.
+O produtor MUST registrar a identidade real do provedor de aleatoriedade para a implantação relevante.
 
 ### IF-SORT-002
 
-Arkhe MUST NOT globally infer:
+O Arkhe MUST NOT inferir globalmente:
 
 `InterfoldRandomness = ChainlinkVRF`.
 
 ### IF-SORT-003
 
-If a deployment is proven to use Chainlink VRF, that fact MAY be normalized as:
+Se for comprovado que uma implantação utiliza Chainlink VRF, esse fato MAY ser normalizado como:
 
 `RandomnessProvider::ChainlinkVRF`.
 
 ### IF-SORT-004
 
-For deployments where the provider cannot be established, the fact MUST remain `Unknown`.
+Para implantações em que o provedor não possa ser estabelecido, o fato MUST permanecer `Unknown`.
 
-Policy determines acceptance.
+A política determina a aceitação.
 
 ---
 
-# 13. Raw protocol state machine
+# 13. Máquina de estados bruta do protocolo
 
-Arkhe must preserve protocol state, not invent one.
+O Arkhe deve preservar o estado do protocolo, não inventar um.
 
 ### IF-STATE-001
 
-The raw Interfold E3 state MUST preserve the protocol enum numeric value.
+O estado bruto do Interfold E3 MUST preservar o valor numérico do enum do protocolo.
 
-The currently observed vocabulary may include:
+O vocabulário observado atualmente pode incluir:
 
 `None`
 `Requested`
@@ -442,104 +445,104 @@ The currently observed vocabulary may include:
 `Complete`
 `Failed`
 
-but the numeric mapping MUST be bound to the implementation ABI/version from which it was interpreted.
+mas o mapeamento numérico MUST estar vinculado à ABI/versão de implementação a partir da qual foi interpretado.
 
 ### IF-STATE-002
 
-The producer MUST preserve raw `FailureReason` numeric values.
+O produtor MUST preservar os valores numéricos brutos de `FailureReason`.
 
 ### IF-STATE-003
 
-Human-readable Arkhe lifecycle labels MAY be derived separately.
+Rótulos legíveis de ciclo de vida do Arkhe MAY ser derivados separadamente.
 
-For example:
+Por exemplo:
 
 ```text
 ArkheDerivedPhase::WaitingForInputs
 ArkheDerivedPhase::Computing
 ```
 
-but MUST NOT be presented as native Interfold states.
+mas MUST NOT ser apresentados como estados nativos do Interfold.
 
 ### IF-STATE-004
 
-Unknown enum values MUST remain representable as unknown raw values and MUST NOT be silently assigned known semantics.
+Valores desconhecidos de enum MUST permanecer representáveis como valores brutos desconhecidos e MUST NOT receber silenciosamente semântica conhecida.
 
 ---
 
-# 14. Failure evidence
+# 14. Evidência de falha
 
 ### IF-FAIL-001
 
-`Failed` E3s MUST NOT produce successful execution evidence.
+E3s em estado `Failed` MUST NOT produzir evidência de execução bem-sucedida.
 
 ### IF-FAIL-002
 
-Failed E3s MAY produce `FailureEvidence`.
+E3s que falharam MAY produzir `FailureEvidence`.
 
 ### IF-FAIL-003
 
-Failure evidence MUST retain:
+A evidência de falha MUST reter:
 
-- raw failure code;
-- protocol version/ABI;
-- failure block;
-- relevant transaction/event;
-- derived human-readable interpretation, if known.
+- código bruto de falha;
+- versão/ABI do protocolo;
+- bloco da falha;
+- transação/evento relevante;
+- interpretação legível derivada, se conhecida.
 
 ---
 
-# 15. Proxy and implementation identity
+# 15. Identidade de proxy e implementação
 
 ### IF-IMPL-001
 
-The producer SHOULD record implementation identity at:
+O produtor SHOULD registrar a identidade da implementação em:
 
-1. request;
-2. ciphertext acceptance;
-3. plaintext/decryption publication.
+1. requisição;
+2. aceitação do texto cifrado;
+3. publicação do texto plano/decifragem.
 
 ### IF-IMPL-002
 
-Implementation changes MUST be recorded as findings.
+Alterações de implementação MUST ser registradas como achados (*findings*).
 
 ### IF-IMPL-003
 
-If an implementation observed at a security-critical phase is outside the active allowlist:
+Se uma implementação observada em uma fase crítica de segurança estiver fora da lista de permissão ativa:
 
 `PolicyDecision = Reject`.
 
 ### IF-IMPL-004
 
-A mere implementation change MUST NOT have universally hard-coded semantics; the active policy decides whether that transition is accepted.
+Uma simples mudança de implementação MUST NOT possuir semântica fixa universal; a política ativa decide se essa transição é aceita.
 
 ---
 
-# 16. Mock-verifier policy
+# 16. Política para verificadores mock
 
-Allowlisting is primary.
+A lista de permissão (*allowlist*) é primária.
 
 ### IF-MOCK-001
 
-Production-like policies MUST maintain explicit accepted verifier identities.
+Políticas semelhantes à produção MUST manter identidades explícitas de verificadores aceitos.
 
-These MAY bind:
+Estas MAY vincular:
 
 `address + code hash + proof-system identity + image ID`.
 
 ### IF-MOCK-002
 
-Known mock identities MUST also be denied as defense-in-depth.
+Identidades mock conhecidas MUST também ser negadas como defesa em profundidade.
 
 ### IF-MOCK-003
 
-A release manifest claiming `mocks=false` MUST NOT override contradictory on-chain verifier identity.
+Um manifesto de release alegando `mocks=false` MUST NOT sobrescrever uma identidade contraditória de verificador on-chain.
 
 ### IF-MOCK-004
 
-A verifier with unknown code/identity MUST NOT become trusted merely because it is not on the mock denylist.
+Um verificador com código/identidade desconhecida MUST NOT se tornar confiável apenas por não estar na lista de negação (*denylist*) de mocks.
 
-Therefore:
+Portanto:
 
 \[
 Allowlist
@@ -547,15 +550,15 @@ Allowlist
 Denylist
 \]
 
-for trust establishment.
+para o estabelecimento de confiança.
 
 ---
 
-# 17. Verification result model
+# 17. Modelo de resultado de verificação
 
-v0.1's single enum is replaced with orthogonal dimensions.
+O enum único da v0.1 é substituído por dimensões ortogonais.
 
-Conceptually:
+Conceitualmente:
 
 ```text
 VerificationAssessment {
@@ -567,36 +570,36 @@ VerificationAssessment {
 }
 ```
 
-Possible dimensions:
+Dimensões possíveis:
 
-### Protocol validity
+### Validade de protocolo
 
 `Valid`
 `Invalid`
 `Unknown`
 
-### Finality
+### Finalidade
 
 `Finalized`
 `Pending`
 `Reorged`
 `Unknown`
 
-### Policy
+### Política
 
 `Allowed`
 `Rejected`
 `Unsupported`
 
-### Proof verification
+### Verificação de prova
 
 `ChainAccepted`
 `IndependentlyVerified`
 `NotPerformed`
 
-### Findings
+### Achados (Findings)
 
-Multiple findings MAY coexist:
+Múltiplos achados MAY coexistir:
 
 - `MockVerifier`
 - `InputRootMismatch`
@@ -609,124 +612,124 @@ Multiple findings MAY coexist:
 
 ### IF-RESULT-001
 
-The final decision MUST be deterministically derived from these dimensions under a versioned `PolicyRef`.
+A decisão final MUST ser derivada deterministicamente a partir dessas dimensões sob um `PolicyRef` versionado.
 
 ---
 
-# 18. Field model
+# 18. Modelo de campos
 
-A future implementation SHOULD use a schema broadly equivalent to:
+Uma implementação futura SHOULD utilizar um esquema amplamente equivalente a:
 
-| Group | Representative fields | Source |
+| Grupo | Campos representativos | Origem |
 |---|---|---|
-| E3 identity | chain ID, contract, E3 ID | chain |
-| block context | request/accept/final blocks | chain |
-| implementation | proxy + implementation identity | historical state |
-| protocol verifier | address, code hash, config | E3 state |
-| program verifier | effective verifier at acceptance | program historical state |
-| proof system | RISC0/OpenVM/... | verifier/program |
-| program | address, code hash, registration | chain/program registry |
-| input binding | proof input root, program tree root | proof + program state |
-| committee | identities/hash | protocol |
-| roster | identities/hash | protocol |
-| aggregator | identity/readiness evidence | roster formation |
-| randomness | provider + seed/reference | sortition |
-| DKG | proofs/anchors/config IDs | protocol |
-| compute | ciphertext output/proof | compute publication |
-| decryption | plaintext output/proof | protocol |
-| DA | availability reference/result | DA subsystem |
-| economics | bond/fee/collateral parameters | deployment state |
-| state | raw E3 enum + failure reason | protocol |
-| RPC provenance | source/profile/proofs | verifier infrastructure |
+| Identidade E3 | chain ID, contrato, E3 ID | cadeia |
+| Contexto de bloco | blocos de requisição/aceitação/finalização | cadeia |
+| Implementação | proxy + identidade da implementação | estado histórico |
+| Verificador de protocolo | endereço, hash de código, configuração | estado E3 |
+| Verificador de programa | verificador efetivo na aceitação | estado histórico do programa |
+| Sistema de provas | RISC0/OpenVM/... | verificador/programa |
+| Programa | endereço, hash de código, registro | cadeia/registro de programas |
+| Vínculo de entrada | raiz de entrada da prova, raiz da árvore do programa | prova + estado do programa |
+| Comitê | identidades/hash | protocolo |
+| Roster | identidades/hash | protocolo |
+| Agregador | identidade/evidência de prontidão | formação do roster |
+| Aleatoriedade | provedor + semente/referência | sorteio |
+| DKG | provas/âncoras/IDs de configuração | protocolo |
+| Computação | saída cifrada/prova | publicação da computação |
+| Decifragem | saída em texto plano/prova | protocolo |
+| DA | referência/resultado de disponibilidade | subsistema de DA |
+| Economia | parâmetros de caução/taxa/colateral | estado da implantação |
+| Estado | enum E3 bruto + motivo de falha | protocolo |
+| Proveniência RPC | origem/perfil/provas | infraestrutura do verificador |
 
 ---
 
-# 19. Test environments
+# 19. Ambientes de teste
 
-The corpus MUST distinguish three categories.
+O corpus MUST distinguir três categorias.
 
-### A. Real-chain fixtures
+### A. Fixtures de cadeia real
 
-Captured from actual deployments.
+Capturadas de implantações reais.
 
-These MAY establish real historical evidence.
+Estas MAY estabelecer evidência histórica real.
 
-### B. Deterministic local fork fixtures
+### B. Fixtures determinísticas de fork local
 
-Required for mutations involving historical contract state, verifier changes, implementation upgrades and forged chain observations.
+Necessárias para mutações envolvendo estado histórico de contrato, trocas de verificador, atualizações de implementação e observações de cadeia forjadas.
 
-### C. Synthetic byte-level fixtures
+### C. Fixtures sintéticas em nível de bytes
 
-Suitable for parser/hash/proof-envelope mutation tests only.
+Adequadas apenas para testes de mutação de parser/hash/envelope de prova.
 
 ### IF-TEST-001
 
-Synthetic or mock-verifier fixtures MUST NOT be labeled `VerifiedProductionEvidence`.
+Fixtures sintéticas ou de verificador mock MUST NOT ser rotuladas como `VerifiedProductionEvidence`.
 
 ---
 
-# 20. Required negative vectors
+# 20. Vetores negativos obrigatórios
 
-The following become normative minimum cases:
+Os casos a seguir tornam-se mínimos normativos:
 
-| ID | Mutation | Required result |
+| ID | Mutação | Resultado exigido |
 |---|---|---|
-| TV-001 | wrong `chain_id` | Reject |
-| TV-002 | wrong E3 ID | Reject |
-| TV-003 | wrong Interfold contract | Reject |
-| TV-004 | protocol verifier mismatch | Reject |
-| TV-005 | known mock protocol verifier | Reject |
-| TV-006 | unknown protocol verifier under strict policy | Reject |
-| TV-007 | program verifier mismatch at acceptance block | Reject |
-| TV-008 | program verifier changed **after** acceptance | Accept if historical binding valid |
-| TV-009 | protocol global verifier changed after request | Accept if E3 binding valid |
-| TV-010 | wrong proof-system discriminator | Reject |
-| TV-011 | wrong RISC0 image ID | Reject |
-| TV-012 | wrong OpenVM identity commitments | Reject |
-| TV-013 | proof input root mismatch | Reject |
-| TV-014 | on-chain program input root mismatch | Reject |
-| TV-015 | program lacks allowlisted root-binding behavior | Reject |
-| TV-016 | wrong committee | Reject |
-| TV-017 | wrong DKG roster | Reject |
-| TV-018 | wrong threshold metadata | Reject |
-| TV-019 | wrong aggregator/roster evidence | Reject/PolicyFailure |
-| TV-020 | E3 Failed presented as success | Reject |
-| TV-021 | failed E3 represented as FailureEvidence | Accept as failure evidence |
-| TV-022 | insufficient finality | PendingFinality |
-| TV-023 | finalized-chain RPC response forged | Reject under authenticated-chain profile |
-| TV-024 | implementation outside allowlist | Reject |
-| TV-025 | manifest says non-mock while chain shows mock | Reject |
-| TV-026 | historical state replaced with current state | Reject |
-| TV-027 | raw evidence changed after normalization | Reject |
-| TV-028 | proof accepted on-chain but not independently reverified | `ChainAccepted`, never `IndependentlyVerified` |
+| TV-001 | `chain_id` incorreto | Reject |
+| TV-002 | E3 ID incorreto | Reject |
+| TV-003 | contrato Interfold incorreto | Reject |
+| TV-004 | divergência no verificador de protocolo | Reject |
+| TV-005 | verificador de protocolo mock conhecido | Reject |
+| TV-006 | verificador de protocolo desconhecido sob política estrita | Reject |
+| TV-007 | divergência no verificador de programa no bloco de aceitação | Reject |
+| TV-008 | verificador de programa alterado **após** a aceitação | Aceitar se o vínculo histórico for válido |
+| TV-009 | verificador global de protocolo alterado após a requisição | Aceitar se o vínculo do E3 for válido |
+| TV-010 | discriminador de sistema de provas incorreto | Reject |
+| TV-011 | image ID RISC0 incorreto | Reject |
+| TV-012 | compromissos de identidade OpenVM incorretos | Reject |
+| TV-013 | divergência na raiz de entrada da prova | Reject |
+| TV-014 | divergência na raiz de entrada do programa on-chain | Reject |
+| TV-015 | programa sem comportamento de vínculo de raiz em lista de permissão | Reject |
+| TV-016 | comitê incorreto | Reject |
+| TV-017 | roster DKG incorreto | Reject |
+| TV-018 | metadados de threshold incorretos | Reject |
+| TV-019 | evidência incorreta de agregador/roster | Reject/PolicyFailure |
+| TV-020 | E3 Failed apresentado como sucesso | Reject |
+| TV-021 | E3 com falha representado como FailureEvidence | Aceitar como evidência de falha |
+| TV-022 | finalidade insuficiente | PendingFinality |
+| TV-023 | resposta RPC de cadeia finalizada forjada | Rejeitar sob perfil de cadeia autenticada |
+| TV-024 | implementação fora da lista de permissão | Reject |
+| TV-025 | manifesto indica não-mock enquanto a cadeia mostra mock | Reject |
+| TV-026 | estado histórico substituído pelo estado atual | Reject |
+| TV-027 | evidência bruta alterada após normalização | Reject |
+| TV-028 | prova aceita on-chain mas não reverificada de forma independente | `ChainAccepted`, nunca `IndependentlyVerified` |
 
 ---
 
-# 21. Positive vectors
+# 21. Vetores positivos
 
-Minimum positive corpus:
+Corpus positivo mínimo:
 
-`PV-001` — historically valid E3 under recognized RISC Zero deployment.
+`PV-001` — E3 historicamente válido sob implantação RISC Zero reconhecida.
 
-`PV-002` — future recognized OpenVM E3.
+`PV-002` — futuro E3 OpenVM reconhecido.
 
-`PV-003` — protocol verifier globally changed after request while E3-bound verifier remained valid.
+`PV-003` — verificador de protocolo alterado globalmente após a requisição enquanto o verificador vinculado ao E3 permaneceu válido.
 
-`PV-004` — program verifier changed after already accepted output.
+`PV-004` — verificador de programa alterado após saída já aceita.
 
-`PV-005` — otherwise valid evidence awaiting finality.
+`PV-005` — evidência válida sob os demais aspectos aguardando finalidade.
 
-`PV-006` — failed E3 represented correctly as failure evidence.
+`PV-006` — E3 com falha representado corretamente como evidência de falha.
 
-`PV-007` — same evidence independently reverified, promoting only its proof-verification dimension from `ChainAccepted` to `IndependentlyVerified`.
+`PV-007` — mesma evidência reverificada de forma independente, promovendo apenas sua dimensão de verificação de prova de `ChainAccepted` para `IndependentlyVerified`.
 
 ---
 
-# 22. Requirements-to-vector traceability
+# 22. Rastreabilidade de requisitos para vetores
 
-A normative RFC should eventually ship a machine-readable matrix, for example:
+Uma RFC normativa deve eventualmente fornecer uma matriz legível por máquina, por exemplo:
 
-| Requirement | Positive | Negative |
+| Requisito | Positivo | Negativo |
 |---|---|---|
 | IF-VER-001 | PV-001 | TV-004 |
 | IF-VER-004 | PV-004 | TV-007 |
@@ -738,15 +741,15 @@ A normative RFC should eventually ship a machine-readable matrix, for example:
 | IF-CHAIN-004 | — | TV-023 |
 | IF-FAIL-002 | PV-006 | TV-020 |
 
-A future implementation SHOULD fail CI if a normative MUST lacks corresponding coverage.
+Uma implementação futura SHOULD falhar no CI caso um MUST normativo não possua cobertura correspondente.
 
 ---
 
-# 23. Producer identity
+# 23. Identidade do produtor
 
-The adapter itself MUST be version-bound.
+O próprio adaptador MUST ser vinculado à versão.
 
-Conceptually:
+Conceitualmente:
 
 ```text
 ProducerContract {
@@ -762,36 +765,36 @@ ProducerContract {
 
 ### IF-PRODUCER-001
 
-Historical evidence MUST be evaluated under an explicit producer and policy version.
+Evidências históricas MUST ser avaliadas sob uma versão explícita de produtor e de política.
 
-A later Arkhe release MUST NOT silently reinterpret old evidence.
+Uma versão posterior do Arkhe MUST NOT reinterpretar silenciosamente evidências antigas.
 
 ---
 
-# 24. Mainnet observations are not protocol constants
+# 24. Observações de mainnet não são constantes de protocolo
 
-Any observed values such as:
+Quaisquer valores observados como:
 
-- committee minimum;
-- roster size;
+- mínimo do comitê;
+- tamanho do roster;
 - threshold;
-- FOLD bond;
-- sUSDS collateral;
-- fee token;
-- verifier implementation;
-- registered program set;
+- caução FOLD;
+- colateral sUSDS;
+- token de taxa;
+- implementação do verificador;
+- conjunto de programas registrados;
 
-MUST carry observational context such as:
+MUST carregar contexto observacional como:
 
 `network + block_number/hash + deployment/version`.
 
-They MUST NOT become permanent constants of the generic producer.
+Eles MUST NOT se tornar constantes permanentes do produtor genérico.
 
 ---
 
-# 25. Trust classification
+# 25. Classificação de confiança
 
-Initial proposed classification:
+Classificação inicial proposta:
 
 ```text
 ProducerKind: InterfoldE3
@@ -801,13 +804,13 @@ ImplementationStatus: NotImplemented
 ProductDependency: None
 ```
 
-Promotion MUST be a separate policy decision.
+A promoção MUST ser uma decisão de política separada.
 
 ---
 
-# 26. Security gate for a future implementation
+# 26. Gate de segurança para uma implementação futura
 
-A future implementation would need at least:
+Uma implementação futura precisaria de ao menos:
 
 \[
 RawEvidenceBinding
@@ -857,9 +860,9 @@ NegativeVectorsPass
 CrossImplementationParity
 \]
 
-before the producer itself could be considered ready.
+antes que o próprio produtor pudesse ser considerado pronto.
 
-Even then:
+Mesmo assim:
 
 \[
 ProducerReady
@@ -869,15 +872,15 @@ SourceProductionTrusted
 
 ---
 
-# 27. Disposition
+# 27. Disposição
 
-I agree with the strongest recommendation in your audit:
+Concordo com a recomendação mais forte da sua auditoria:
 
-> **Archive this RFC; do not implement it now.**
+> **Arquive esta RFC; não a implemente agora.**
 
-Its value today is to prevent future rediscovery and to ensure that if Interfold becomes commercially or technically relevant, Arkhe already has a precise map of the trust boundary.
+Seu valor hoje é evitar redescobertas futuras e garantir que, caso o Interfold se torne comercial ou tecnicamente relevante, o Arkhe já disponha de um mapa preciso da fronteira de confiança.
 
-It should not enter the critical path of:
+Ela não deve entrar no caminho crítico de:
 
 \[
 P0
@@ -891,9 +894,9 @@ EvidenceBundle
 C2PA
 \]
 
-Nor should the Arkhe marketing proposition expand today to “prove how it was processed.”
+Tampouco a proposição de marketing do Arkhe deve expandir-se hoje para “provar como foi processado”.
 
-The immediate product story should remain:
+A narrativa imediata de produto deve permanecer:
 
 \[
 \boxed{
@@ -905,9 +908,9 @@ PortableProof
 }
 \]
 
-while Interfold remains an **E5 research candidate**, not a dependency or headline capability.
+enquanto o Interfold permanece um **candidato de pesquisa E5**, e não uma dependência ou capacidade principal.
 
-This v0.2 is substantially stronger than v0.1 because it no longer treats “Interfold verification” as one monolithic truth. It explicitly models the trust chain:
+Esta v0.2 é substancialmente mais forte do que a v0.1 porque deixa de tratar a “verificação Interfold” como uma verdade monolítica única. Ela modela explicitamente a cadeia de confiança:
 
 \[
 ChainObservation
@@ -929,4 +932,4 @@ Finality
 ArkhePolicyDecision
 \]
 
-That is the level at which an Arkhe evidence producer should eventually operate.
+Esse é o nível em que um produtor de evidências do Arkhe deverá eventualmente operar.

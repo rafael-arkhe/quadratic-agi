@@ -1,0 +1,20 @@
+[package]
+name = "arkhe-openclaw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arkhe-ann-spec.workspace = true
+arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
+arkhe-crypto.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+k256.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

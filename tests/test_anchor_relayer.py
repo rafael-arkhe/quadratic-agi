@@ -1,0 +1,946 @@
+"""Testes unitários (pytest) para o relayer fail-closed Arkhe–Juno (`x/feepay`, v1.3)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from agievm.anchor_relayer import (  # noqa: E402
+    DEFAULT_CHAIN_ID,
+    FEEPAY_ZERO_FEE,
+    RECEIPT_ANCHORED_TOPIC0,
+    REJECTED_AXELAR_NOT_CONFIGURED,
+    REJECTED_DUPLICATE_RECEIPT,
+    REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_INVALID_SIGNATURE,
+    REJECTED_RATE_LIMIT_EXCEEDED,
+    REJECTED_SPONSOR_EXHAUSTED,
+    REJECTED_UNAUTHORIZED_RELAYER,
+    REJECTED_UNKNOWN_EMITTER,
+    SECP256K1_N,
+    SECP256K1_N_DIV_2,
+    AnchorReceiptPayload,
+    JunoAnchorRelayer,
+    JunoRelayerConfig,
+    anchor_receipt,
+    build_anchor_receipt_msg,
+    build_junod_execute_cmd,
+    classify_fail_closed_rejection,
+    compute_anchor_receipt_digest,
+    is_low_s,
+    is_sponsor_exhausted,
+    main,
+    normalize_low_s,
+    validate_trust_declaration,
+)
+
+SAMPLE_EMITTER_ADDRESS = "02" + "11" * 32
+SAMPLE_SIGNATURE = base64.b64encode(b"\x22" * 64).decode("ascii")
+
+
+def _make_sig_bytes(r: int, s: int) -> bytes:
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def _make_config(*, max_retries: int = 3, normalize_signature: bool = True) -> JunoRelayerConfig:
+    return JunoRelayerConfig(
+        contract_address="juno1receiptanchorcontract0000000000000000000000000",
+        from_key="arkhe-relayer",
+        chain_id="uni-7",
+        node="https://rpc.uni.junonetwork.io:443",
+        max_retries=max_retries,
+        retry_backoff_seconds=0.1,
+        timeout_seconds=10.0,
+        normalize_signature=normalize_signature,
+    )
+
+
+def _completed(
+    returncode: int = 0,
+    stdout: str = "",
+    stderr: str = "",
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=["junod"],
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+def test_build_anchor_receipt_msg_and_command_use_v12_schema_and_zero_ujuno_feepay() -> None:
+    cfg = _make_config()
+    msg = build_anchor_receipt_msg(
+        source_chain="arkhe-mainnet",
+        receipt_hash="0xabc123def456",
+        timestamp=1735689600,
+        emitter_address=SAMPLE_EMITTER_ADDRESS,
+        signature=SAMPLE_SIGNATURE,
+    )
+    assert msg == {
+        "anchor_receipt": {
+            "source_chain": "arkhe-mainnet",
+            "receipt_hash": "0xabc123def456",
+            "timestamp": 1735689600,
+            "emitter_address": SAMPLE_EMITTER_ADDRESS,
+            "signature": SAMPLE_SIGNATURE,
+        }
+    }
+
+    cmd = build_junod_execute_cmd(cfg, msg)
+    assert cmd[:5] == [
+        "junod",
+        "tx",
+        "wasm",
+        "execute",
+        cfg.contract_address,
+    ]
+    assert json.loads(cmd[5]) == msg
+    fees_idx = cmd.index("--fees")
+    assert cmd[fees_idx + 1] == FEEPAY_ZERO_FEE == "0ujuno"
+
+    expected_digest = hashlib.sha256(b"arkhe-mainnet:0xabc123def456:1735689600").digest()
+    assert (
+        compute_anchor_receipt_digest(
+            source_chain="arkhe-mainnet",
+            receipt_hash="0xabc123def456",
+            timestamp=1735689600,
+        )
+        == expected_digest
+    )
+
+
+def test_anchor_receipt_success_returns_true_with_v12_payload_and_zero_ujuno_fee() -> None:
+    cfg = _make_config()
+    runner = MagicMock(
+        return_value=_completed(
+            returncode=0,
+            stdout=json.dumps({"code": 0, "txhash": "ABCDEF1234567890", "raw_log": ""}),
+        )
+    )
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    ok = relayer.anchor_receipt(
+        source_chain="arkhe-l1",
+        receipt_hash="sha256:deadbeef",
+        timestamp=1760000000,
+        emitter_address=SAMPLE_EMITTER_ADDRESS,
+        signature=SAMPLE_SIGNATURE,
+    )
+
+    assert ok is True
+    assert runner.call_count == 1
+    sleep_mock.assert_not_called()
+
+    invoked_cmd, invoked_timeout = runner.call_args.args
+    assert invoked_timeout == cfg.timeout_seconds
+    fees_idx = invoked_cmd.index("--fees")
+    assert invoked_cmd[fees_idx + 1] == "0ujuno"
+    assert json.loads(invoked_cmd[5]) == {
+        "anchor_receipt": {
+            "source_chain": "arkhe-l1",
+            "receipt_hash": "sha256:deadbeef",
+            "timestamp": 1760000000,
+            "emitter_address": SAMPLE_EMITTER_ADDRESS,
+            "signature": SAMPLE_SIGNATURE,
+        }
+    }
+
+
+def test_transient_rpc_error_retries_and_succeeds() -> None:
+    cfg = _make_config(max_retries=3)
+    runner = MagicMock(
+        side_effect=[
+            _completed(returncode=1, stderr="Post https://rpc.uni.junonetwork.io:443: EOF"),
+            subprocess.TimeoutExpired(cmd=["junod"], timeout=10.0),
+            _completed(
+                returncode=0,
+                stdout=json.dumps({"code": 0, "txhash": "RETRY_SUCCESS_HASH"}),
+            ),
+        ]
+    )
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    ok = relayer.anchor_receipt(
+        source_chain="arkhe-l1",
+        receipt_hash="sha256:retry01",
+        timestamp=1760000001,
+        emitter_address=SAMPLE_EMITTER_ADDRESS,
+        signature=SAMPLE_SIGNATURE,
+    )
+
+    assert ok is True
+    assert runner.call_count == 3
+    assert sleep_mock.call_count == 2
+
+
+def test_transient_errors_exhausting_retries_return_false_cleanly() -> None:
+    cfg = _make_config(max_retries=2)
+    runner = MagicMock(
+        side_effect=[
+            _completed(returncode=1, stderr="503 Service Unavailable"),
+            ConnectionError("temporary RPC reset"),
+            _completed(
+                returncode=0,
+                stdout=json.dumps({"code": 32, "raw_log": "account sequence mismatch"}),
+            ),
+        ]
+    )
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    ok = relayer.anchor_receipt(
+        source_chain="arkhe-l1",
+        receipt_hash="sha256:exhausted01",
+        timestamp=1760000002,
+        emitter_address=SAMPLE_EMITTER_ADDRESS,
+        signature=SAMPLE_SIGNATURE,
+    )
+
+    assert ok is False
+    assert runner.call_count == 3  # 1 tentativa inicial + 2 retries
+    assert sleep_mock.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("missing_case", "emitter_address", "signature"),
+    [
+        ("missing_emitter_address", None, SAMPLE_SIGNATURE),
+        ("empty_emitter_address", "", SAMPLE_SIGNATURE),
+        ("whitespace_emitter_address", "   ", SAMPLE_SIGNATURE),
+        ("missing_signature", SAMPLE_EMITTER_ADDRESS, None),
+        ("empty_signature", SAMPLE_EMITTER_ADDRESS, ""),
+        ("whitespace_signature", SAMPLE_EMITTER_ADDRESS, "  \t "),
+        ("both_missing", None, None),
+    ],
+)
+def test_missing_or_empty_emitter_or_signature_fails_closed_before_broadcast(
+    caplog: pytest.LogCaptureFixture,
+    missing_case: str,
+    emitter_address: str | None,
+    signature: str | None,
+) -> None:
+    _ = missing_case
+    cfg = _make_config(max_retries=3)
+    runner = MagicMock()
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    with caplog.at_level(logging.ERROR):
+        ok = relayer.anchor_receipt(
+            source_chain="arkhe-l1",
+            receipt_hash="sha256:missing-fields",
+            timestamp=1760000010,
+            emitter_address=emitter_address,
+            signature=signature,
+        )
+
+    assert ok is False
+    assert runner.call_count == 0
+    sleep_mock.assert_not_called()
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("error_case", "expected_code", "side_effect"),
+    [
+        (
+            "stderr_sponsor_exhausted_mixed_case",
+            REJECTED_SPONSOR_EXHAUSTED,
+            [_completed(returncode=1, stderr="RPC error: Sponsor Exhausted for contract")],
+        ),
+        (
+            "json_raw_log_sponsor_exhausted",
+            REJECTED_SPONSOR_EXHAUSTED,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message; x/feepay: SPONSOR EXHAUSTED",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_sponsor_exhausted",
+            REJECTED_SPONSOR_EXHAUSTED,
+            [RuntimeError("broadcast failed: sponsor exhausted")],
+        ),
+        (
+            "stderr_out_of_gas_mixed_case",
+            REJECTED_SPONSOR_EXHAUSTED,
+            [_completed(returncode=1, stderr="Error: Out Of Gas in location: WriteFlat")],
+        ),
+        (
+            "json_raw_log_out_of_gas",
+            REJECTED_SPONSOR_EXHAUSTED,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 11,
+                            "raw_log": "out of gas in location: ReadPerByte; gasWanted: 200000",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_out_of_gas",
+            REJECTED_SPONSOR_EXHAUSTED,
+            [RuntimeError("tx rejected: OUT OF GAS")],
+        ),
+        (
+            "stderr_unknown_emitter",
+            REJECTED_UNKNOWN_EMITTER,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_UNKNOWN_EMITTER",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_unknown_emitter",
+            REJECTED_UNKNOWN_EMITTER,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_UNKNOWN_EMITTER",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_unknown_emitter",
+            REJECTED_UNKNOWN_EMITTER,
+            [RuntimeError("contract rejected: REJECTED_UNKNOWN_EMITTER")],
+        ),
+        (
+            "stderr_invalid_signature",
+            REJECTED_INVALID_SIGNATURE,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_INVALID_SIGNATURE",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_invalid_signature",
+            REJECTED_INVALID_SIGNATURE,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_INVALID_SIGNATURE",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_invalid_signature",
+            REJECTED_INVALID_SIGNATURE,
+            [RuntimeError("contract rejected: REJECTED_INVALID_SIGNATURE")],
+        ),
+        (
+            "stderr_unauthorized_relayer",
+            REJECTED_UNAUTHORIZED_RELAYER,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_UNAUTHORIZED_RELAYER",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_unauthorized_relayer",
+            REJECTED_UNAUTHORIZED_RELAYER,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_UNAUTHORIZED_RELAYER",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_unauthorized_relayer",
+            REJECTED_UNAUTHORIZED_RELAYER,
+            [RuntimeError("contract rejected: REJECTED_UNAUTHORIZED_RELAYER")],
+        ),
+        (
+            "stderr_high_s_signature",
+            REJECTED_HIGH_S_SIGNATURE,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_HIGH_S_SIGNATURE",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_high_s_signature",
+            REJECTED_HIGH_S_SIGNATURE,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_HIGH_S_SIGNATURE",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_high_s_signature",
+            REJECTED_HIGH_S_SIGNATURE,
+            [RuntimeError("contract rejected: REJECTED_HIGH_S_SIGNATURE")],
+        ),
+        (
+            "stderr_rate_limit_exceeded",
+            REJECTED_RATE_LIMIT_EXCEEDED,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_RATE_LIMIT_EXCEEDED",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_rate_limit_exceeded",
+            REJECTED_RATE_LIMIT_EXCEEDED,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_RATE_LIMIT_EXCEEDED",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_rate_limit_exceeded",
+            REJECTED_RATE_LIMIT_EXCEEDED,
+            [RuntimeError("contract rejected: REJECTED_RATE_LIMIT_EXCEEDED")],
+        ),
+        (
+            "stderr_duplicate_receipt",
+            REJECTED_DUPLICATE_RECEIPT,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_DUPLICATE_RECEIPT",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_duplicate_receipt",
+            REJECTED_DUPLICATE_RECEIPT,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_DUPLICATE_RECEIPT",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_duplicate_receipt",
+            REJECTED_DUPLICATE_RECEIPT,
+            [RuntimeError("contract rejected: REJECTED_DUPLICATE_RECEIPT")],
+        ),
+        (
+            "stderr_axelar_not_configured",
+            REJECTED_AXELAR_NOT_CONFIGURED,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_AXELAR_NOT_CONFIGURED",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_axelar_not_configured",
+            REJECTED_AXELAR_NOT_CONFIGURED,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_AXELAR_NOT_CONFIGURED",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_axelar_not_configured",
+            REJECTED_AXELAR_NOT_CONFIGURED,
+            [RuntimeError("contract rejected: REJECTED_AXELAR_NOT_CONFIGURED")],
+        ),
+    ],
+)
+def test_fail_closed_rejections_return_false_immediately_without_retrying(
+    caplog: pytest.LogCaptureFixture,
+    error_case: str,
+    expected_code: str,
+    side_effect: list[object],
+) -> None:
+    _ = error_case
+    cfg = _make_config(max_retries=3)
+    runner = MagicMock(side_effect=side_effect)
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    with caplog.at_level(logging.ERROR):
+        ok = relayer.anchor_receipt(
+            source_chain="arkhe-l1",
+            receipt_hash="sha256:failclosed",
+            timestamp=1760000011,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=SAMPLE_SIGNATURE,
+        )
+
+    assert ok is False
+    assert runner.call_count == 1
+    sleep_mock.assert_not_called()
+    assert any(
+        record.levelno >= logging.ERROR and expected_code in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_default_subprocess_runner_and_cli_main_integration() -> None:
+    mock_proc = _completed(
+        returncode=0,
+        stdout=json.dumps({"code": 0, "txhash": "CLI_TX_HASH"}),
+    )
+    with patch("agievm.anchor_relayer.subprocess.run", return_value=mock_proc) as run_mock:
+        exit_code = main(
+            [
+                "--contract",
+                "juno1contract",
+                "--from-key",
+                "relayer",
+                "--source-chain",
+                "arkhe",
+                "--receipt-hash",
+                "0x1234",
+                "--timestamp",
+                "1760000100",
+                "--emitter-address",
+                SAMPLE_EMITTER_ADDRESS,
+                "--signature",
+                SAMPLE_SIGNATURE,
+                "--retry-backoff-seconds",
+                "0",
+            ]
+        )
+
+    assert exit_code == 0
+    assert run_mock.call_count == 1
+    cmd = run_mock.call_args.args[0]
+    assert "--fees" in cmd
+    assert cmd[cmd.index("--fees") + 1] == "0ujuno"
+    assert json.loads(cmd[5]) == {
+        "anchor_receipt": {
+            "source_chain": "arkhe",
+            "receipt_hash": "0x1234",
+            "timestamp": 1760000100,
+            "emitter_address": SAMPLE_EMITTER_ADDRESS,
+            "signature": SAMPLE_SIGNATURE,
+        }
+    }
+
+
+def test_cli_main_fails_closed_when_signature_is_empty() -> None:
+    with patch("agievm.anchor_relayer.subprocess.run") as run_mock:
+        exit_code = main(
+            [
+                "--contract",
+                "juno1contract",
+                "--from-key",
+                "relayer",
+                "--source-chain",
+                "arkhe",
+                "--receipt-hash",
+                "0x1234",
+                "--timestamp",
+                "1760000100",
+                "--emitter-address",
+                SAMPLE_EMITTER_ADDRESS,
+                "--signature",
+                "",
+                "--retry-backoff-seconds",
+                "0",
+            ]
+        )
+
+    assert exit_code == 1
+    run_mock.assert_not_called()
+
+
+def test_high_level_anchor_receipt_helper_and_validation() -> None:
+    runner = MagicMock(return_value=_completed(returncode=0, stdout='{"code": 0}'))
+    assert (
+        anchor_receipt(
+            contract_address="juno1contract",
+            from_key="relayer",
+            source_chain="arkhe",
+            receipt_hash="0xfeedface",
+            timestamp=1760000200,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=SAMPLE_SIGNATURE,
+            runner=runner,
+            sleep_fn=lambda _: None,
+        )
+        is True
+    )
+    assert runner.call_count == 1
+
+    assert is_sponsor_exhausted("Sponsor Exhausted") is True
+    assert is_sponsor_exhausted("OUT OF GAS") is True
+    assert is_sponsor_exhausted("connection timed out") is False
+    assert classify_fail_closed_rejection("REJECTED_UNKNOWN_EMITTER") == REJECTED_UNKNOWN_EMITTER
+    assert (
+        classify_fail_closed_rejection("REJECTED_INVALID_SIGNATURE") == REJECTED_INVALID_SIGNATURE
+    )
+    assert (
+        classify_fail_closed_rejection("REJECTED_UNAUTHORIZED_RELAYER")
+        == REJECTED_UNAUTHORIZED_RELAYER
+    )
+    assert classify_fail_closed_rejection("REJECTED_HIGH_S_SIGNATURE") == REJECTED_HIGH_S_SIGNATURE
+    assert (
+        classify_fail_closed_rejection("REJECTED_RATE_LIMIT_EXCEEDED")
+        == REJECTED_RATE_LIMIT_EXCEEDED
+    )
+    assert (
+        classify_fail_closed_rejection("x/feepay: sponsor exhausted") == REJECTED_SPONSOR_EXHAUSTED
+    )
+    assert classify_fail_closed_rejection("connection timed out") is None
+
+    with pytest.raises(ValueError):
+        AnchorReceiptPayload(
+            source_chain="",
+            receipt_hash="0x1",
+            timestamp=1,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=SAMPLE_SIGNATURE,
+        )
+    with pytest.raises(ValueError):
+        AnchorReceiptPayload(
+            source_chain="arkhe",
+            receipt_hash="   ",
+            timestamp=1,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=SAMPLE_SIGNATURE,
+        )
+    with pytest.raises(ValueError):
+        AnchorReceiptPayload(
+            source_chain="arkhe",
+            receipt_hash="0x1",
+            timestamp=-1,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=SAMPLE_SIGNATURE,
+        )
+    with pytest.raises(ValueError):
+        AnchorReceiptPayload(
+            source_chain="arkhe",
+            receipt_hash="0x1",
+            timestamp=True,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=SAMPLE_SIGNATURE,
+        )
+    with pytest.raises(ValueError):
+        AnchorReceiptPayload(
+            source_chain="arkhe",
+            receipt_hash="0x1",
+            timestamp=1,
+            emitter_address="",
+            signature=SAMPLE_SIGNATURE,
+        )
+    with pytest.raises(ValueError):
+        AnchorReceiptPayload(
+            source_chain="arkhe",
+            receipt_hash="0x1",
+            timestamp=1,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature="  ",
+        )
+    with pytest.raises(ValueError):
+        JunoRelayerConfig(contract_address="juno1c", from_key="k", max_retries=-1)
+
+
+def test_is_low_s_and_normalize_low_s_helpers() -> None:
+    assert SECP256K1_N == 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    assert SECP256K1_N_DIV_2 == 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+    assert SECP256K1_N_DIV_2 == SECP256K1_N // 2
+
+    r_val = 0x123456789ABCDEF0
+    low_boundary = _make_sig_bytes(r_val, SECP256K1_N_DIV_2)
+    low_one = _make_sig_bytes(r_val, 1)
+    high_boundary = _make_sig_bytes(r_val, SECP256K1_N_DIV_2 + 1)
+    high_max = _make_sig_bytes(r_val, SECP256K1_N - 1)
+    zero_s = _make_sig_bytes(r_val, 0)
+    overflow_s = _make_sig_bytes(r_val, SECP256K1_N)
+
+    assert is_low_s(low_boundary) is True
+    assert is_low_s(low_one) is True
+    assert is_low_s(high_boundary) is False
+    assert is_low_s(high_max) is False
+    assert is_low_s(zero_s) is False
+    assert is_low_s(overflow_s) is False
+    assert is_low_s(_make_sig_bytes(0, 1)) is False
+    assert is_low_s(_make_sig_bytes(SECP256K1_N, 1)) is False
+    assert is_low_s(b"\x11" * 63) is False
+    assert is_low_s(b"\x11" * 65) is False
+
+    assert normalize_low_s(low_boundary) == low_boundary
+    assert normalize_low_s(low_boundary, normalize=False) == low_boundary
+
+    normalized_boundary = normalize_low_s(high_boundary)
+    assert normalized_boundary[:32] == high_boundary[:32]
+    assert int.from_bytes(normalized_boundary[32:], "big") == SECP256K1_N_DIV_2
+    assert is_low_s(normalized_boundary) is True
+
+    normalized_max = normalize_low_s(high_max)
+    assert normalized_max == low_one
+    assert is_low_s(normalized_max) is True
+
+    with pytest.raises(ValueError, match=REJECTED_HIGH_S_SIGNATURE):
+        normalize_low_s(high_boundary, normalize=False)
+
+    zero_r = _make_sig_bytes(0, 1)
+    overflow_r = _make_sig_bytes(SECP256K1_N, 1)
+    for bad_sig in (
+        b"",
+        b"\x11" * 32,
+        b"\x11" * 63,
+        b"\x11" * 65,
+        zero_s,
+        overflow_s,
+        zero_r,
+        overflow_r,
+    ):
+        with pytest.raises(ValueError):
+            normalize_low_s(bad_sig)
+
+
+def test_high_s_signature_is_normalized_to_low_s_before_broadcast(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    r_val = int.from_bytes(b"\xab" * 32, "big")
+    high_s = SECP256K1_N_DIV_2 + 42
+    expected_low_s = SECP256K1_N - high_s
+    high_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, high_s)).decode("ascii")
+    expected_low_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, expected_low_s)).decode("ascii")
+
+    cfg = _make_config()
+    runner = MagicMock(
+        return_value=_completed(
+            returncode=0,
+            stdout=json.dumps({"code": 0, "txhash": "LOW_S_NORMALIZED_TX"}),
+        )
+    )
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    with caplog.at_level(logging.INFO):
+        ok = relayer.anchor_receipt(
+            source_chain="arkhe-l1",
+            receipt_hash="sha256:high-s-normalize",
+            timestamp=1760000300,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=high_sig_b64,
+        )
+
+    assert ok is True
+    assert runner.call_count == 1
+    sleep_mock.assert_not_called()
+
+    invoked_cmd = runner.call_args.args[0]
+    sent_msg = json.loads(invoked_cmd[5])
+    sent_sig_b64 = sent_msg["anchor_receipt"]["signature"]
+    assert sent_sig_b64 == expected_low_sig_b64
+    assert is_low_s(base64.b64decode(sent_sig_b64, validate=True)) is True
+
+
+def test_high_s_signature_fails_closed_before_rpc_when_normalization_disabled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    r_val = int.from_bytes(b"\xcd" * 32, "big")
+    high_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, SECP256K1_N_DIV_2 + 1)).decode("ascii")
+
+    cfg = _make_config(normalize_signature=False)
+    runner = MagicMock()
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    with caplog.at_level(logging.ERROR):
+        ok = relayer.anchor_receipt(
+            source_chain="arkhe-l1",
+            receipt_hash="sha256:high-s-strict",
+            timestamp=1760000301,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=high_sig_b64,
+        )
+
+    assert ok is False
+    assert runner.call_count == 0
+    sleep_mock.assert_not_called()
+    assert any(
+        record.levelno >= logging.ERROR and REJECTED_HIGH_S_SIGNATURE in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_case", "bad_signature"),
+    [
+        ("invalid_base64", "not-valid-base64!!!"),
+        ("short_32_bytes", base64.b64encode(b"\x22" * 32).decode("ascii")),
+        ("short_63_bytes", base64.b64encode(b"\x22" * 63).decode("ascii")),
+        ("long_65_bytes", base64.b64encode(b"\x22" * 65).decode("ascii")),
+        ("zero_s", base64.b64encode(_make_sig_bytes(1, 0)).decode("ascii")),
+        (
+            "s_ge_n",
+            base64.b64encode(_make_sig_bytes(1, SECP256K1_N)).decode("ascii"),
+        ),
+        ("zero_r", base64.b64encode(_make_sig_bytes(0, 1)).decode("ascii")),
+        (
+            "r_ge_n",
+            base64.b64encode(_make_sig_bytes(SECP256K1_N, 1)).decode("ascii"),
+        ),
+    ],
+)
+def test_malformed_signature_fails_closed_before_rpc(
+    caplog: pytest.LogCaptureFixture,
+    bad_case: str,
+    bad_signature: str,
+) -> None:
+    _ = bad_case
+    cfg = _make_config(max_retries=3)
+    runner = MagicMock()
+    sleep_mock = MagicMock()
+    relayer = JunoAnchorRelayer(cfg, runner=runner, sleep_fn=sleep_mock)
+
+    with caplog.at_level(logging.ERROR):
+        ok = relayer.anchor_receipt(
+            source_chain="arkhe-l1",
+            receipt_hash="sha256:malformed-sig",
+            timestamp=1760000302,
+            emitter_address=SAMPLE_EMITTER_ADDRESS,
+            signature=bad_signature,
+        )
+
+    assert ok is False
+    assert runner.call_count == 0
+    sleep_mock.assert_not_called()
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+def test_cli_main_strict_low_s_rejects_high_s_before_subprocess() -> None:
+    r_val = int.from_bytes(b"\xef" * 32, "big")
+    high_sig_b64 = base64.b64encode(_make_sig_bytes(r_val, SECP256K1_N_DIV_2 + 5)).decode("ascii")
+
+    with patch("agievm.anchor_relayer.subprocess.run") as run_mock:
+        exit_code = main(
+            [
+                "--contract",
+                "juno1contract",
+                "--from-key",
+                "relayer",
+                "--source-chain",
+                "arkhe",
+                "--receipt-hash",
+                "0x1234",
+                "--timestamp",
+                "1760000303",
+                "--emitter-address",
+                SAMPLE_EMITTER_ADDRESS,
+                "--signature",
+                high_sig_b64,
+                "--strict-low-s",
+                "--retry-backoff-seconds",
+                "0",
+            ]
+        )
+
+    assert exit_code == 1
+    run_mock.assert_not_called()
+
+
+def test_canonical_defaults_topic0_and_script_shims_delegate_consistently() -> None:
+    import anchor_relayer as root_script_shim  # noqa: E402
+
+    expected_topic0 = "0x9abe0d28dfaef3bc523ecadacf2e1259334157d7b30a9d68e486d56e6e2c5b82"
+    assert DEFAULT_CHAIN_ID == "uni-7"
+    assert JunoRelayerConfig(contract_address="juno1c", from_key="k").chain_id == "uni-7"
+    assert RECEIPT_ANCHORED_TOPIC0 == expected_topic0
+    assert root_script_shim.RECEIPT_ANCHORED_TOPIC0 == expected_topic0
+    assert root_script_shim.DEFAULT_CHAIN_ID == "uni-7"
+    assert (
+        classify_fail_closed_rejection("REJECTED_DUPLICATE_RECEIPT") == REJECTED_DUPLICATE_RECEIPT
+    )
+    assert (
+        classify_fail_closed_rejection("REJECTED_AXELAR_NOT_CONFIGURED")
+        == REJECTED_AXELAR_NOT_CONFIGURED
+    )
+
+    canonical_manifest = {
+        "schema_version": "1.0.0",
+        "contract": "contracts/cosmwasm/receipt-anchor",
+        "target_network": {
+            "testnet_chain_id": "uni-7",
+            "mainnet_chain_id": "juno-1",
+            "feepay_wallet_limit": 100,
+        },
+        "axelar_gmp_profile": {
+            "status": "inactive_until_governance_activation",
+            "validator_set_size": 50,
+            "voting_mechanism": "quadratic_voting",
+            "threshold": {"numerator": 2, "denominator": 3},
+        },
+    }
+    assert validate_trust_declaration(canonical_manifest).valid is True
+    assert root_script_shim.validate_trust_declaration(canonical_manifest).valid is True
