@@ -1,6 +1,8 @@
 pub mod sqlite;
 
-pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal, SqliteJournalReader};
+pub use sqlite::{
+    JournalEvent, LegacyImportReport, SqliteEvidenceStore, SqliteJournal, SqliteJournalReader,
+};
 
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
@@ -2068,13 +2070,14 @@ mod tests {
         let params = ContentHash::hash(b"params-lease-exp");
         let policy = ContentHash::hash(b"policy-lease-exp");
         let clearance = ContentHash::hash(b"clearance-lease-exp");
+        let evidence = ContentHash::hash(b"evidence-lease-exp");
 
         // InMemoryJournal: expired (== now and < now), missing expiry, and valid lease.
         let mem = InMemoryJournal::new();
         let op_exp = ContentHash::hash(b"mem-op-exp");
         let lease_exp = LeaseToken::generate();
         mem.admit_operation(op_exp, params).unwrap();
-        mem.acquire_lease(op_exp, params, &lease_exp, policy, clearance, 1_000)
+        mem.acquire_lease(op_exp, params, &lease_exp, policy, clearance, evidence, 1_000)
             .unwrap();
 
         assert!(matches!(
@@ -2093,7 +2096,7 @@ mod tests {
         let op_none = ContentHash::hash(b"mem-op-none-exp");
         let lease_none = LeaseToken::generate();
         mem.admit_operation(op_none, params).unwrap();
-        mem.acquire_lease(op_none, params, &lease_none, policy, clearance, 2_000)
+        mem.acquire_lease(op_none, params, &lease_none, policy, clearance, evidence, 2_000)
             .unwrap();
         mem.inner
             .lock()
@@ -2124,7 +2127,7 @@ mod tests {
         let op_file = ContentHash::hash(b"file-op-exp");
         let lease_file = LeaseToken::generate();
         file.admit_operation(op_file, params).unwrap();
-        file.acquire_lease(op_file, params, &lease_file, policy, clearance, 1_500)
+        file.acquire_lease(op_file, params, &lease_file, policy, clearance, evidence, 1_500)
             .unwrap();
         assert!(matches!(
             file.record_session_at(op_file, &lease_file, "sessions/file-exp", None, 1_500),
@@ -2151,6 +2154,7 @@ mod tests {
         let params = ContentHash::hash(b"params-legacy-policy");
         let policy = ContentHash::hash(b"policy-caller");
         let clearance = ContentHash::hash(b"clearance-caller");
+        let evidence = ContentHash::hash(b"evidence-caller");
         let lease = LeaseToken::from_persisted("lease-legacy-none").unwrap();
 
         // InMemoryJournal legacy row with policy_digest: None.
@@ -2167,6 +2171,7 @@ mod tests {
                 lease_expires_at: None,
                 policy_digest: None,
                 safety_clearance_hash: None,
+                pre_dispatch_evidence_digest: None,
                 session_name: Some("sessions/legacy-mem".into()),
                 session_url: None,
                 failure_reason: None,
@@ -2174,7 +2179,7 @@ mod tests {
             },
         );
         assert!(matches!(
-            mem.resume_for_reconciliation(op_mem, params, &lease, policy, clearance),
+            mem.resume_for_reconciliation(op_mem, params, &lease, policy, clearance, evidence),
             Err(JournalError::PolicyDigestMismatch {
                 operation_id,
                 expected,
@@ -2203,6 +2208,7 @@ mod tests {
                 lease_expires_at: None,
                 policy_digest: None,
                 safety_clearance_hash: None,
+                pre_dispatch_evidence_digest: None,
                 session_name: Some("sessions/legacy-file".into()),
                 session_url: None,
                 failure_reason: None,
@@ -2213,7 +2219,7 @@ mod tests {
 
         let file = FileJournal::open(&path).unwrap();
         assert!(matches!(
-            file.resume_for_reconciliation(op_file, params, &lease, policy, clearance),
+            file.resume_for_reconciliation(op_file, params, &lease, policy, clearance, evidence),
             Err(JournalError::PolicyDigestMismatch {
                 operation_id,
                 expected,
