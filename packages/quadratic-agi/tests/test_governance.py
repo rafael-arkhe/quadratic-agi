@@ -15,7 +15,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
-    GATE_LEASE_DOMAIN,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
@@ -1220,7 +1219,7 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
 
     with pytest.raises(
         GovernanceLeaseError,
-        match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
+        match="rafael-arkhe/quadratic-agi/crates/arkhe-ann-py",
     ):
         gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pinned_key])
 
