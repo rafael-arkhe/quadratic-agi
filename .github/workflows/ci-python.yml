@@ -45,6 +45,9 @@ jobs:
           - name: agievm-verifier
             package: tools/agievm_verifier
             tests: tools/agievm_verifier/tests/
+          - name: agi-core-copilot
+            package: packages/agi-core[governance]
+            tests: tests/test_copilot_path.py tests/test_agi_n1_governance_compliance.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,11 +59,22 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install package and test dependencies
+        env:
+          PACKAGE_TARGET: ${{ matrix.package }}
         run: |
           pip install pytest
-          pip install -e "${{ matrix.package }}"
+          pip install -e "$PACKAGE_TARGET"
       - name: Run pytest
-        run: pytest "${{ matrix.tests }}" -v
+        env:
+          TEST_TARGETS: ${{ matrix.tests }}
+        run: |
+          read -r -a test_paths <<< "$TEST_TARGETS"
+          pytest "${test_paths[@]}" -v
+      - name: Run isolated AGI-N1 receipt verifiers
+        if: matrix.name == 'agi-core-copilot'
+        run: |
+          python3 scripts/verify_proposal_receipt.py --help
+          python3 scripts/verify_agi_n1_receipts.py
 
   package-gates:
     name: Python package gates (${{ matrix.name }})
