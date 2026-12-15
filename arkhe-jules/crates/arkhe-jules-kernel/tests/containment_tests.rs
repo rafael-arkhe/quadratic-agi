@@ -2014,8 +2014,8 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
         no_safety_keys.clone(),
     );
     assert_eq!(
-        gate_no_safety_key.err(),
-        Some(ContainmentGateInitError::MissingSafetyPlaneKey)
+        gate_no_safety_key.as_ref().err(),
+        Some(&ContainmentGateInitError::MissingSafetyPlaneKey)
     );
 
     // Even with a registered SafetyPlane key, missing clearance in store fails closed.
@@ -2064,19 +2064,19 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
 
 #[test]
 fn verify_safety_clearance_fails_closed_when_pinned_model_weights_hash_is_none_or_zero() {
-    // Attempting to construct or update TrustedKeyRegistry with ContentHash::ZERO fails closed.
+    // TrustedKeyRegistry enforces non-zero pinned_model_weights_hash at construction and update.
     assert_eq!(
         TrustedKeyRegistry::try_new(ContentHash::ZERO).unwrap_err(),
         ZeroModelWeightsHashError
     );
 
-    let initial = ContentHash::hash(b"pinned-model-v1");
-    let mut keys = TrustedKeyRegistry::try_new(initial).unwrap();
+    let valid = ContentHash::hash(b"pinned-model-v1");
+    let mut keys = TrustedKeyRegistry::try_new(valid).unwrap();
     assert_eq!(
         keys.set_pinned_model_weights_hash(ContentHash::ZERO),
         Err(ZeroModelWeightsHashError)
     );
-    assert_eq!(keys.pinned_model_weights_hash(), initial);
+    assert_eq!(keys.pinned_model_weights_hash(), valid);
 }
 
 #[test]
@@ -2098,9 +2098,9 @@ fn trust_root_manifest_requires_safety_plane_key_and_nonzero_pinned_weights_hash
         kms_key_version: None,
     };
 
-    // 1. Setting pinned_model_weights_hash to ContentHash::ZERO fails closed.
+    // 1. Setting pinned_model_weights_hash to ContentHash::ZERO fails closed at signing.
     assert_eq!(
-        TrustRootManifest::sign(
+        TrustRootManifest::sign_with_model_weights_hash(
             1,
             Timestamp::from_secs(1_700_000_000),
             vec![worker_entry.clone(), safety_entry.clone()],

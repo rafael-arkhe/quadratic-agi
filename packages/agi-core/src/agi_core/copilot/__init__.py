@@ -1,6 +1,13 @@
-"""Submódulo do copiloto AGI-N1 (Estágio 0) com separação estrita entre proposta e verificação."""
+"""Subpacote isolado do copiloto AGI-N1 (Estágios 0 a 3) com separação estrita entre proposta e verificação.
+
+O verificador externo independente nunca importa este subpacote
+(`assert 'agi_core.copilot' not in sys.modules`).
+"""
 
 from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from agi_core.copilot.mock_backend import MockCopilotBackend
 from agi_core.copilot.propose import ActionGateCopilotClient, load_action_gate_abi
@@ -12,13 +19,55 @@ from agi_core.copilot.schemas import (
     SafetyDecision,
 )
 
+if TYPE_CHECKING:
+    from agi_core.copilot.orchestrator import (
+        AdaptiveMode,
+        CopilotProposal,
+        N1AdaptiveOrchestrator,
+        N1TicketRequest,
+    )
+    from agi_core.copilot.simulation import Stage2SimulationResult, run_stage2_simulation
+
+_STAGE2_EXPORTS: dict[str, tuple[str, str]] = {
+    "AdaptiveMode": ("agi_core.copilot.orchestrator", "AdaptiveMode"),
+    "CopilotProposal": ("agi_core.copilot.orchestrator", "CopilotProposal"),
+    "N1AdaptiveOrchestrator": ("agi_core.copilot.orchestrator", "N1AdaptiveOrchestrator"),
+    "N1TicketRequest": ("agi_core.copilot.orchestrator", "N1TicketRequest"),
+    "Stage2SimulationResult": ("agi_core.copilot.simulation", "Stage2SimulationResult"),
+    "run_stage2_simulation": ("agi_core.copilot.simulation", "run_stage2_simulation"),
+}
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {"governance", "orchestrator", "propose", "simulation"}
+)
+
 __all__ = [
     "ActionGateCopilotClient",
+    "AdaptiveMode",
+    "CopilotProposal",
     "HumanDecision",
     "MockCopilotBackend",
+    "N1AdaptiveOrchestrator",
     "N1Proposal",
+    "N1TicketRequest",
     "OnChainReceipt",
     "ProposalOutcome",
     "SafetyDecision",
+    "Stage2SimulationResult",
+    "governance",
     "load_action_gate_abi",
+    "orchestrator",
+    "propose",
+    "run_stage2_simulation",
+    "simulation",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _STAGE2_EXPORTS:
+        module_name, attr_name = _STAGE2_EXPORTS[name]
+        module = import_module(module_name)
+        return getattr(module, attr_name)
+    if name in _LAZY_SUBMODULES:
+        return import_module(f"agi_core.copilot.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

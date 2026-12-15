@@ -171,8 +171,8 @@ uv run pytest packages/ tests/ tools/ causal-topological-blockchain/tests/
 # Arkhe Core Kernel
 cd arkhe && cargo test --workspace
 
-# Arkhe AGI-P2P (L1-L4 Stack)
-cd rafael-arkhe/arkhe-chain/p2p/ && cargo test --workspace
+# Arkhe AGI-P2P (camadas L1–L4 no repositório canônico rafael-arkhe/arkhe-chain)
+cd ../arkhe-chain/p2p && cargo test --workspace
 
 # Arkhe Jules Kernel & CLI
 cd arkhe-jules && cargo test --workspace
