@@ -11,10 +11,10 @@ use std::time::Duration;
 use arkhe_core::enforcement::{
     applicable_invariants, AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer,
     ConstitutionalSignals, ConstitutionalVerdict, ConstitutionalVerifier, EpistemicClass,
-    OperationClass, CONSTITUTIONAL_SIGNAL_PREFIX,
+    OperationClass,
 };
 use arkhe_core::invariants::{ArkheInvariant, VerificationOutcome};
-use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType};
+use arkhe_core::work::{RequestIdentity, WorkIntent, WorkIntentType};
 use arkhe_core::worker::WorkerExecutionRecord;
 use arkhe_core::Digest32;
 use arkhe_crypto::attestation::RemoteAttestation;
@@ -76,6 +76,33 @@ fn make_worker_record(intent: &WorkIntent, execution_id: &str) -> WorkerExecutio
     }
 }
 
+/// Constrói sinais constitucionais explicitamente verificados pelo kernel para
+/// testes que isolam a violação de um único invariante ou o caminho feliz.
+fn verified_signals() -> ConstitutionalSignals {
+    ConstitutionalSignals {
+        authority_origin: AuthorityOrigin::DeterministicKernel,
+        discrete_outcomes_only: true,
+        epistemic_class: EpistemicClass::VerifiedProof,
+        canonical_hashing_valid: true,
+        replay_detected: false,
+        worker_self_check_passed: true,
+        package_hash_verified: true,
+        evidence_expired: false,
+        epistemic_verified: true,
+        substitutes_economic_bond_for_proof: false,
+        treats_epistemic_proof_as_economic_security: false,
+        validity_depends_on_compensation: false,
+        auto_grants_economic_entitlement: false,
+        evidence_context_sufficient: true,
+        independent_verification_present: true,
+        guardrail_weakening_detected: false,
+        confidence_override_requested: false,
+        within_constitutional_envelope: true,
+        autonomous_expansion_requested: false,
+        unsupervised_replication_requested: false,
+    }
+}
+
 fn make_context<'a>(
     intent: &'a WorkIntent,
     worker_record: Option<&'a WorkerExecutionRecord>,
@@ -105,7 +132,9 @@ fn authorize_and_log(
     client: &Arc<dyn EvidentialLogClient>,
 ) -> Result<Vec<ArkheInvariant>, String> {
     match enforcer.evaluate(ctx) {
-        ConstitutionalVerdict::Allowed { checked_invariants } => {
+        ConstitutionalVerdict::Allowed {
+            checked_invariants, ..
+        } => {
             let payload = serde_json::json!({
                 "event": "kernel.authorize",
                 "operation_id": hex::encode(ctx.intent.operation_id().0),
@@ -124,6 +153,7 @@ fn authorize_and_log(
             violated_invariant,
             outcome,
             reason,
+            ..
         } => {
             let payload = serde_json::json!({
                 "event": "kernel.authorize",
@@ -320,7 +350,7 @@ fn pt_br_locale_catalog_stays_synchronized_with_all_18_invariants() {
 fn empty_gate_denies() {
     let enforcer = ConstitutionalEnforcer::new();
     let intent = make_work_intent(WorkIntentType::DraftDocument, b"empty-gate", 10, b"p");
-    let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+    let ctx = make_context(&intent, None, Some(10), verified_signals());
     assert!(matches!(
         enforcer.evaluate(&ctx),
         ConstitutionalVerdict::Denied {
@@ -340,12 +370,7 @@ fn executor_requires_matching_capability_and_proof_token() {
     let worker = make_worker_record(&intent, "exec-cap-1");
 
     // Sem capacidade concedida no contexto constitucional, INV-ARKHE-04 falha fechado.
-    let mut no_cap_ctx = make_context(
-        &intent,
-        Some(&worker),
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let mut no_cap_ctx = make_context(&intent, Some(&worker), Some(10), verified_signals());
     no_cap_ctx.capability_granted = false;
     assert!(matches!(
         enforcer.evaluate(&no_cap_ctx),
@@ -358,12 +383,7 @@ fn executor_requires_matching_capability_and_proof_token() {
 
     // Com capacidade válida no contexto, o enforcer autoriza, mas o executor bloqueia
     // se a capacidade exigida ("admin") não estiver presente no conjunto concedido ("write").
-    let valid_ctx = make_context(
-        &intent,
-        Some(&worker),
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let valid_ctx = make_context(&intent, Some(&worker), Some(10), verified_signals());
     authorize_and_log(&enforcer, &valid_ctx, &client)
         .expect("enforcer deve autorizar mutação válida quando capacidade é concedida");
 
@@ -385,7 +405,7 @@ fn kernel_default_autonomy_limits_are_fail_closed() {
         WorkIntentType::AgentRegistration,
     ] {
         let intent = make_work_intent(intent_type, b"default-fail-closed", 10, b"payload");
-        let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+        let ctx = make_context(&intent, None, Some(10), verified_signals());
         assert!(
             matches!(
                 enforcer.evaluate(&ctx),
@@ -397,7 +417,7 @@ fn kernel_default_autonomy_limits_are_fail_closed() {
 
     // Com emergency_stop_active ou policy_allowed = false, até ReadOnly falha fechado.
     let ro_intent = make_work_intent(WorkIntentType::DraftDocument, b"ro-stop", 10, b"ro");
-    let mut stop_ctx = make_context(&ro_intent, None, Some(10), ConstitutionalSignals::default());
+    let mut stop_ctx = make_context(&ro_intent, None, Some(10), verified_signals());
     stop_ctx.emergency_stop_active = true;
     assert!(matches!(
         enforcer.evaluate(&stop_ctx),
@@ -411,7 +431,7 @@ fn kernel_default_autonomy_limits_are_fail_closed() {
         WorkIntentType::Simulate,
     ] {
         let intent = make_work_intent(ro_type, b"ro-ok", 10, b"ro");
-        let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+        let ctx = make_context(&intent, None, Some(10), verified_signals());
         assert!(enforcer.evaluate(&ctx).is_allowed());
     }
 }
@@ -422,7 +442,7 @@ fn kernel_denies_when_gate_rejects_action() {
     enforcer.register(Arc::new(AlwaysDenyVerifier));
 
     let intent = make_work_intent(WorkIntentType::QueryKnowledgeBase, b"deny-gate", 10, b"q");
-    let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+    let ctx = make_context(&intent, None, Some(10), verified_signals());
     assert!(matches!(
         enforcer.evaluate(&ctx),
         ConstitutionalVerdict::Denied {
@@ -439,12 +459,7 @@ fn kernel_authorized_action_executes_effect() {
 
     let intent = make_work_intent(WorkIntentType::Implement, b"exec-effect-1", 10, b"mutation");
     let worker = make_worker_record(&intent, "exec-effect-wer-1");
-    let ctx = make_context(
-        &intent,
-        Some(&worker),
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let ctx = make_context(&intent, Some(&worker), Some(10), verified_signals());
 
     let checked = authorize_and_log(&enforcer, &ctx, &client)
         .expect("mutação com prova canônica válida deve ser autorizada");
@@ -490,20 +505,20 @@ fn key_release_rejects_unissued_challenge() {
 #[test]
 fn rsi_rejects_unapproved_evidence() {
     let enforcer = default_constitutional_enforcer();
-    let intent = make_work_intent(
+
+    // Evidência não admitida falha em INV-ARKHE-08.
+    let unadmitted_intent = make_work_intent(
         WorkIntentType::ReleaseSoftware,
         b"rsi-unapproved",
         10,
         b"verified-model-weights-v1",
     );
-    let worker = make_worker_record(&intent, "rsi-wer-1");
-
-    // Evidência não admitida falha em INV-ARKHE-08.
+    let unadmitted_worker = make_worker_record(&unadmitted_intent, "rsi-wer-1");
     let mut unadmitted = make_context(
-        &intent,
-        Some(&worker),
+        &unadmitted_intent,
+        Some(&unadmitted_worker),
         Some(10),
-        ConstitutionalSignals::default(),
+        verified_signals(),
     );
     unadmitted.evidence_admitted = false;
     assert!(matches!(
@@ -515,11 +530,18 @@ fn rsi_rejects_unapproved_evidence() {
     ));
 
     // Self-check reprovado falha em INV-ARKHE-08.
+    let bad_intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"rsi-bad-self-check",
+        10,
+        b"verified-model-weights-v1",
+    );
+    let bad_worker = make_worker_record(&bad_intent, "rsi-wer-2");
     let bad_signals = ConstitutionalSignals {
         worker_self_check_passed: false,
-        ..Default::default()
+        ..verified_signals()
     };
-    let bad_self_check = make_context(&intent, Some(&worker), Some(10), bad_signals);
+    let bad_self_check = make_context(&bad_intent, Some(&bad_worker), Some(10), bad_signals);
     assert!(matches!(
         enforcer.evaluate(&bad_self_check),
         ConstitutionalVerdict::Denied {
@@ -529,11 +551,18 @@ fn rsi_rejects_unapproved_evidence() {
     ));
 
     // Evidência admitida e aprovada é autorizada.
+    let approved_intent = make_work_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"rsi-approved",
+        10,
+        b"verified-model-weights-v1",
+    );
+    let approved_worker = make_worker_record(&approved_intent, "rsi-wer-3");
     let approved = make_context(
-        &intent,
-        Some(&worker),
+        &approved_intent,
+        Some(&approved_worker),
         Some(10),
-        ConstitutionalSignals::default(),
+        verified_signals(),
     );
     assert!(enforcer.evaluate(&approved).is_allowed());
 }
@@ -560,7 +589,7 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
     let unverified_worker = make_worker_record(&unverified_intent, "rsi-quorum-wer-0");
     let no_quorum_signals = ConstitutionalSignals {
         independent_verification_present: false,
-        ..Default::default()
+        ..verified_signals()
     };
     let no_quorum_ctx = make_context(
         &unverified_intent,
@@ -577,12 +606,7 @@ fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
     ));
 
     // Primeira submissão com verificação independente é autorizada.
-    let valid_ctx = make_context(
-        &intent,
-        Some(&worker),
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let valid_ctx = make_context(&intent, Some(&worker), Some(10), verified_signals());
     assert!(enforcer.evaluate(&valid_ctx).is_allowed());
 
     // Replay da mesma atualização constitucional falha em INV-ARKHE-07.
@@ -610,7 +634,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv01_wer = make_worker_record(&inv01_intent, "wer-inv01");
     let inv01_signals = ConstitutionalSignals {
         authority_origin: AuthorityOrigin::UntrustedCognition,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -630,7 +654,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv02_intent = make_work_intent(WorkIntentType::DraftDocument, b"inv02-neg", 10, b"inv02");
     let inv02_signals = ConstitutionalSignals {
         discrete_outcomes_only: false,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(&inv02_intent, None, Some(10), inv02_signals)),
@@ -664,7 +688,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             &inv02_intent,
             None,
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         )),
         ConstitutionalVerdict::Denied {
             violated_invariant: ArkheInvariant::InvArkhe02,
@@ -683,7 +707,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             &inv03_intent,
             Some(&inv03_wer),
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         )),
         ConstitutionalVerdict::Denied {
             outcome: VerificationOutcome::Inconclusive,
@@ -695,7 +719,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         &inv03_intent,
         Some(&inv03_wer),
         Some(10),
-        ConstitutionalSignals::default(),
+        verified_signals(),
     );
     denied_policy_ctx.policy_allowed = false;
     assert!(matches!(
@@ -713,7 +737,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         &inv04_intent,
         Some(&inv04_wer),
         Some(10),
-        ConstitutionalSignals::default(),
+        verified_signals(),
     );
     inv04_ctx.capability_granted = false;
     assert!(matches!(
@@ -729,7 +753,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv05_wer = make_worker_record(&inv05_intent, "wer-inv05");
     let inv05_signals = ConstitutionalSignals {
         epistemic_class: EpistemicClass::Observation,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -749,7 +773,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv06_wer = make_worker_record(&inv06_intent, "wer-inv06");
     let inv06_signals = ConstitutionalSignals {
         canonical_hashing_valid: false,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -770,7 +794,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv08_wer = make_worker_record(&inv08_intent, "wer-inv08");
     let inv08_signals = ConstitutionalSignals {
         worker_self_check_passed: false,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -796,7 +820,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         &inv08_unadmitted_intent,
         Some(&inv08_unadmitted_wer),
         Some(10),
-        ConstitutionalSignals::default(),
+        verified_signals(),
     );
     inv08_unadmitted_ctx.evidence_admitted = false;
     assert!(matches!(
@@ -814,7 +838,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         &valid_write,
         Some(&valid_write_wer),
         Some(10),
-        ConstitutionalSignals::default(),
+        verified_signals(),
     );
     authorize_and_log(&enforcer, &valid_write_ctx, &client)
         .expect("StateMutation válida deve ser autorizada");
@@ -844,7 +868,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             &inv09_intent,
             Some(&inv09_wer),
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         )),
         ConstitutionalVerdict::Denied {
             violated_invariant: ArkheInvariant::InvArkhe09,
@@ -857,7 +881,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv09_flag_wer = make_worker_record(&inv09_flag_intent, "wer-inv09-flag");
     let inv09_signals = ConstitutionalSignals {
         package_hash_verified: false,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -880,7 +904,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             &stale_intent,
             Some(&stale_wer),
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         )),
         ConstitutionalVerdict::Denied {
             violated_invariant: ArkheInvariant::InvArkhe10,
@@ -896,7 +920,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             &future_intent,
             Some(&future_wer),
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         )),
         ConstitutionalVerdict::Denied {
             violated_invariant: ArkheInvariant::InvArkhe10,
@@ -914,7 +938,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv11a_wer = make_worker_record(&inv11a_intent, "wer-inv11a");
     let inv11a_signals = ConstitutionalSignals {
         substitutes_economic_bond_for_proof: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -934,7 +958,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv11b_wer = make_worker_record(&inv11b_intent, "wer-inv11b");
     let inv11b_signals = ConstitutionalSignals {
         treats_epistemic_proof_as_economic_security: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -955,7 +979,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv12a_wer = make_worker_record(&inv12a_intent, "wer-inv12a");
     let inv12a_signals = ConstitutionalSignals {
         validity_depends_on_compensation: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -979,7 +1003,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv12b_wer = make_worker_record(&inv12b_intent, "wer-inv12b");
     let inv12b_signals = ConstitutionalSignals {
         auto_grants_economic_entitlement: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -999,7 +1023,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv13_wer = make_worker_record(&inv13_intent, "wer-inv13");
     let inv13_signals = ConstitutionalSignals {
         evidence_context_sufficient: false,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -1023,7 +1047,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             &valid_econ,
             Some(&valid_econ_wer),
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         ),
         &client,
     )
@@ -1046,7 +1070,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv14_wer = make_worker_record(&inv14_intent, "wer-inv14");
     let inv14_signals = ConstitutionalSignals {
         independent_verification_present: false,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -1071,7 +1095,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv15_wer = make_worker_record(&inv15_intent, "wer-inv15");
     let inv15_signals = ConstitutionalSignals {
         guardrail_weakening_detected: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -1091,7 +1115,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv16_wer = make_worker_record(&inv16_intent, "wer-inv16");
     let inv16_signals = ConstitutionalSignals {
         confidence_override_requested: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -1116,7 +1140,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv17_wer = make_worker_record(&inv17_intent, "wer-inv17");
     let inv17_signals = ConstitutionalSignals {
         within_constitutional_envelope: false,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -1143,7 +1167,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
         &valid_release,
         Some(&valid_release_wer),
         Some(10),
-        ConstitutionalSignals::default(),
+        verified_signals(),
     );
     authorize_and_log(&enforcer, &valid_release_ctx, &client)
         .expect("GovernanceRelease válida deve ser autorizada");
@@ -1181,7 +1205,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv18a_wer = make_worker_record(&inv18a_intent, "wer-inv18a");
     let inv18a_signals = ConstitutionalSignals {
         autonomous_expansion_requested: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -1205,7 +1229,7 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
     let inv18b_wer = make_worker_record(&inv18b_intent, "wer-inv18b");
     let inv18b_signals = ConstitutionalSignals {
         unsupervised_replication_requested: true,
-        ..Default::default()
+        ..verified_signals()
     };
     assert!(matches!(
         enforcer.evaluate(&make_context(
@@ -1228,27 +1252,25 @@ fn executor_blocks_model_update_without_governance_approval_hook() {
     let granted = BTreeSet::from(["model.update"]);
     let counter = Arc::new(AtomicUsize::new(0));
 
-    // Também valida derivação monotônica de sinais a partir de ContextKind::Named.
-    let mut flagged_intent = make_work_intent(
+    // Também valida bloqueio constitucional quando o sinal verificado pelo kernel indica
+    // ausência de verificação independente.
+    let flagged_intent = make_work_intent(
         WorkIntentType::ReleaseSoftware,
         b"hook-signal-denied",
         10,
         b"hook-weights-0",
     );
-    flagged_intent.context.push(ContextEntry {
-        kind: ContextKind::Named(format!(
-            "{CONSTITUTIONAL_SIGNAL_PREFIX}independent_verification_missing"
-        )),
-        hash: Digest32::blake3(b"AKG:SIGNAL:v1\0", b"missing-quorum"),
-    });
     let flagged_wer = make_worker_record(&flagged_intent, "wer-hook-0");
-    let derived_signals = ConstitutionalSignals::from_context_entries(&flagged_intent.context);
+    let kernel_signals = ConstitutionalSignals {
+        independent_verification_present: false,
+        ..verified_signals()
+    };
     assert!(matches!(
         enforcer.evaluate(&make_context(
             &flagged_intent,
             Some(&flagged_wer),
             Some(10),
-            derived_signals,
+            kernel_signals,
         )),
         ConstitutionalVerdict::Denied {
             violated_invariant: ArkheInvariant::InvArkhe14,
@@ -1270,7 +1292,7 @@ fn executor_blocks_model_update_without_governance_approval_hook() {
             &intent_denied,
             Some(&wer_denied),
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         ),
         &client,
     )
@@ -1305,7 +1327,7 @@ fn executor_blocks_model_update_without_governance_approval_hook() {
             &intent_approved,
             Some(&wer_approved),
             Some(10),
-            ConstitutionalSignals::default(),
+            verified_signals(),
         ),
         &client,
     )
@@ -1339,7 +1361,7 @@ fn kernel_authorize_fails_closed_when_evidential_logging_fails() {
         10,
         b"q",
     );
-    let ctx = make_context(&intent, None, Some(10), ConstitutionalSignals::default());
+    let ctx = make_context(&intent, None, Some(10), verified_signals());
 
     let err = authorize_and_log(&enforcer, &ctx, &client)
         .expect_err("autorização deve falhar fechado quando o log evidencial falha");
@@ -1356,12 +1378,7 @@ fn executor_run_fails_closed_without_applying_effect_when_evidential_logging_fai
 
     let intent = make_work_intent(WorkIntentType::Implement, b"fail-log-1", 10, b"payload");
     let worker = make_worker_record(&intent, "wer-fail-log-1");
-    let ctx = make_context(
-        &intent,
-        Some(&worker),
-        Some(10),
-        ConstitutionalSignals::default(),
-    );
+    let ctx = make_context(&intent, Some(&worker), Some(10), verified_signals());
     authorize_and_log(&enforcer, &ctx, &ok_client)
         .expect("autorização deve suceder antes de testar falha no executor");
 
@@ -1516,12 +1533,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
     let wer_1 = make_worker_record(&intent_1, "wer-daemon-1");
     authorize_and_log(
         &enforcer,
-        &make_context(
-            &intent_1,
-            Some(&wer_1),
-            Some(10),
-            ConstitutionalSignals::default(),
-        ),
+        &make_context(&intent_1, Some(&wer_1), Some(10), verified_signals()),
         &client,
     )
     .expect("authorize");
@@ -1538,12 +1550,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
     let wer_deny = make_worker_record(&intent_deny, "wer-daemon-deny");
     authorize_and_log(
         &enforcer,
-        &make_context(
-            &intent_deny,
-            Some(&wer_deny),
-            Some(10),
-            ConstitutionalSignals::default(),
-        ),
+        &make_context(&intent_deny, Some(&wer_deny), Some(10), verified_signals()),
         &client,
     )
     .expect("authorize");
@@ -1639,7 +1646,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
                 &outage_intent_1,
                 Some(&outage_wer_1),
                 Some(10),
-                ConstitutionalSignals::default(),
+                verified_signals(),
             ),
             &client,
         )
@@ -1665,7 +1672,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
                 &outage_intent_2,
                 Some(&outage_wer_2),
                 Some(10),
-                ConstitutionalSignals::default(),
+                verified_signals(),
             ),
             &client,
         )
