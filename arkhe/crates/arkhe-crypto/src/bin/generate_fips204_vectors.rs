@@ -15,7 +15,6 @@ use serde::Serialize;
 const CTX_WORMGRAPH_V1: &[u8] = b"arkhe-wormgraph-v1";
 const CTX_EVIDENTIAL_V2: &[u8] = b"arkhe-evidential-v2";
 const CTX_EVIDENTIAL_V3: &[u8] = b"arkhe-evidential-v3";
-const CTX_HYBRID_PQC_V1: &[u8] = b"arkhe-hybrid-pqc-v1";
 const CTX_AFIR_V2: &[u8] = b"arkhe-afir-v2";
 const CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
 const CTX_C2PA_CLAIM_V1: &[u8] = b"arkhe-c2pa-claim-v1";
@@ -23,6 +22,8 @@ const CTX_RBB_EVIDENCE_V3: &[u8] = b"ARKHE_RBB_EVIDENCE_V3";
 const CTX_RBB_ATTEST_V1: &[u8] = b"ARKHE_RBB_ATTEST_V1";
 const CTX_CHAIN_MLDSA65_V1: &[u8] = b"AKG:CHAIN:MLDSA65:v1";
 const CTX_RECEIPT_ENVELOPE_V1: &[u8] = b"arkhe-receipt-envelope-v1";
+const CTX_HYBRID_PQC_V1: &[u8] = b"arkhe-hybrid-pqc-v1";
+const CTX_PQC_MLDSA87_V1: &[u8] = b"arkhe-pqc-mldsa87-v1";
 
 #[derive(Serialize)]
 struct ContextEntry {
@@ -106,13 +107,6 @@ fn active_contexts() -> Vec<ContextEntry> {
             length_bytes: CTX_EVIDENTIAL_V3.len(),
         },
         ContextEntry {
-            id: "hybrid-pqc-v1",
-            source: "arkhe-crypto-pqc/src/signature.rs",
-            ascii: "arkhe-hybrid-pqc-v1",
-            fips204_context_hex: hex::encode(CTX_HYBRID_PQC_V1),
-            length_bytes: CTX_HYBRID_PQC_V1.len(),
-        },
-        ContextEntry {
             id: "afir-v2",
             source: "arkhe-afir/src/signer.rs",
             ascii: "arkhe-afir-v2",
@@ -160,6 +154,20 @@ fn active_contexts() -> Vec<ContextEntry> {
             ascii: "arkhe-receipt-envelope-v1",
             fips204_context_hex: hex::encode(CTX_RECEIPT_ENVELOPE_V1),
             length_bytes: CTX_RECEIPT_ENVELOPE_V1.len(),
+        },
+        ContextEntry {
+            id: "hybrid-pqc-v1",
+            source: "arkhe-crypto-pqc/src/signature.rs",
+            ascii: "arkhe-hybrid-pqc-v1",
+            fips204_context_hex: hex::encode(CTX_HYBRID_PQC_V1),
+            length_bytes: CTX_HYBRID_PQC_V1.len(),
+        },
+        ContextEntry {
+            id: "pqc-mldsa87-v1",
+            source: "arkhe-verify-primitives/src/signature.rs",
+            ascii: "arkhe-pqc-mldsa87-v1",
+            fips204_context_hex: hex::encode(CTX_PQC_MLDSA87_V1),
+            length_bytes: CTX_PQC_MLDSA87_V1.len(),
         },
     ]
 }

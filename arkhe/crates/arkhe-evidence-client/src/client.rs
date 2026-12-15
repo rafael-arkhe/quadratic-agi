@@ -426,7 +426,7 @@ impl EvidentialLogClient for MtlsEvidentialLogClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-dev-simulator", debug_assertions))]
 mod tests {
     use super::*;
     use crate::simulator::LocalDevSimulatorClient;
