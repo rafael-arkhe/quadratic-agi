@@ -51,6 +51,23 @@ pub enum JournalLookup {
     Error(String),
 }
 
+/// Durable journal store contract enforced by `ContainmentGate`.
+///
+/// Every implementation must explicitly enforce `acquire_dispatch_lease` and
+/// `verify_dispatch_lease` (no fail-open defaults):
+///
+/// ```compile_fail
+/// use arkhe_jules_core::ContentHash;
+/// use arkhe_jules_kernel::{JournalLookup, JournalStore};
+///
+/// struct IncompleteStore;
+///
+/// impl JournalStore for IncompleteStore {
+///     fn lookup(&self, _operation_id: &ContentHash) -> JournalLookup {
+///         JournalLookup::Missing
+///     }
+/// }
+/// ```
 pub trait JournalStore: Send + Sync {
     fn lookup(&self, operation_id: &ContentHash) -> JournalLookup;
 

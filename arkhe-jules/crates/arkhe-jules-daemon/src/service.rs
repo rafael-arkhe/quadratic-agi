@@ -2333,13 +2333,13 @@ impl ReconcileRowContext {
             };
         };
 
-        let Some(lease_id_raw) = row.lease_id.clone() else {
+        let Some(lease_id_raw) = row.lease_id.as_deref() else {
             return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted lease_id; operator resolution required".into(),
             };
         };
-        let lease_token = match LeaseToken::from_persisted(&lease_id_raw) {
+        let lease_token = match LeaseToken::from_persisted(lease_id_raw) {
             Ok(token) => token,
             Err(err) => {
                 return ReconcileOutcome::RequiresOperatorResolution {
