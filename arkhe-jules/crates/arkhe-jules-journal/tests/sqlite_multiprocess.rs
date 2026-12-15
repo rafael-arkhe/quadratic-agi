@@ -359,6 +359,10 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         ReconciliationCommitProof::for_test(op_lease, lease_bad.clone(), policy, clearance);
     let rec_ok = ReconciliationCommitProof::for_test(op_lease, lease_ok.clone(), policy, clearance);
     assert!(matches!(
+        journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
+        Err(JournalError::LeaseMismatch { .. })
+    ));
+    assert!(matches!(
         journal.reconcile_to_completed(op_lease, &rec_bad, b"done".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));

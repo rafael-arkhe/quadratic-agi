@@ -380,7 +380,9 @@ impl JournalEntry {
 struct Entry {
     parameters_digest: ContentHash,
     status: Status,
+    #[serde(default)]
     conflicted: bool,
+    #[serde(default)]
     response: Option<Vec<u8>>,
     #[serde(default)]
     lease_id: Option<String>,
@@ -640,6 +642,61 @@ fn record_session_in_map(
     if let Some(url) = mutation.session_url {
         entry.session_url = Some(url);
     }
+    Ok(())
+}
+
+fn reconcile_transition_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    target: Status,
+    response: Option<Vec<u8>>,
+    failure_reason: Option<&str>,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    if entry.conflicted
+        || !matches!(
+            entry.status,
+            Status::InFlight | Status::ManualReconciliationRequired
+        )
+    {
+        return Err(JournalError::InvalidTransition {
+            operation_id,
+            from: entry.status,
+            to: target,
+        });
+    }
+    if entry.session_name.is_none() {
+        return Err(JournalError::MissingSessionName { operation_id });
+    }
+    entry.status = target;
+    if let Some(resp) = response {
+        entry.response = Some(resp);
+    }
+    if let Some(reason) = failure_reason {
+        entry.failure_reason = Some(reason.to_owned());
+    }
+    Ok(())
+}
+
+fn promote_to_completed_in_map(
+    map: &mut HashMap<ContentHash, Entry>,
+    operation_id: ContentHash,
+    response: Vec<u8>,
+) -> Result<(), JournalError> {
+    let entry = map
+        .get_mut(&operation_id)
+        .ok_or(JournalError::OperationNotFound { operation_id })?;
+    if entry.conflicted || entry.status != Status::AwaitingReview {
+        return Err(JournalError::InvalidTransition {
+            operation_id,
+            from: entry.status,
+            to: Status::Completed,
+        });
+    }
+    entry.status = Status::Completed;
+    entry.response = Some(response);
     Ok(())
 }
 
@@ -935,6 +992,54 @@ impl InMemoryJournal {
 
     pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
         self.expire_stale_leases(Utc::now().timestamp())
+    }
+
+    pub fn reconcile_to_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        reconcile_transition_in_map(
+            &mut g,
+            operation_id,
+            Status::AwaitingReview,
+            Some(response),
+            None,
+        )
+    }
+
+    pub fn reconcile_to_completed(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        reconcile_transition_in_map(
+            &mut g,
+            operation_id,
+            Status::Completed,
+            Some(response),
+            None,
+        )
+    }
+
+    pub fn reconcile_to_failed(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        reconcile_transition_in_map(&mut g, operation_id, Status::Failed, None, Some(reason))
+    }
+
+    pub fn promote_to_completed(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
+        promote_to_completed_in_map(&mut g, operation_id, response)
     }
 }
 
@@ -1405,6 +1510,62 @@ impl FileJournal {
                 safety_clearance_hash,
                 pre_dispatch_evidence_digest,
             )?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn reconcile_to_awaiting_review(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        self.with_locked_write(|map| {
+            reconcile_transition_in_map(
+                map,
+                operation_id,
+                Status::AwaitingReview,
+                Some(response),
+                None,
+            )?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn reconcile_to_completed(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        self.with_locked_write(|map| {
+            reconcile_transition_in_map(
+                map,
+                operation_id,
+                Status::Completed,
+                Some(response),
+                None,
+            )?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn reconcile_to_failed(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        self.with_locked_write(|map| {
+            reconcile_transition_in_map(map, operation_id, Status::Failed, None, Some(reason))?;
+            Ok(((), true))
+        })
+    }
+
+    pub fn promote_to_completed(
+        &self,
+        operation_id: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        self.with_locked_write(|map| {
+            promote_to_completed_in_map(map, operation_id, response)?;
             Ok(((), true))
         })
     }
@@ -2130,6 +2291,207 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn file_journal_promote_to_completed_enforces_awaiting_review() {
+        let path = unique_temp_path("promote");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+
+        let journal = FileJournal::open(&path).unwrap();
+        let op = ContentHash::hash(b"op-promote");
+        let params = ContentHash::hash(b"params-promote");
+        let lease = test_lease("lease-1");
+        journal.admit_operation(op, params).unwrap();
+        journal
+            .acquire_lease(
+                op,
+                params,
+                &lease,
+                test_policy(),
+                test_clearance(),
+                test_evidence_digest(),
+                future_expiry(),
+            )
+            .unwrap();
+        let proof =
+            SessionPromotionProof::for_test(op, lease.clone(), test_policy(), test_clearance());
+        journal
+            .record_session(op, &proof, "sessions/promote-1", None)
+            .unwrap();
+
+        // Cannot promote while InFlight.
+        let err = journal
+            .promote_to_completed(op, b"bad".to_vec())
+            .unwrap_err();
+        assert!(matches!(err, JournalError::InvalidTransition { .. }));
+
+        // Move to AwaitingReview with response payload.
+        let payload = br#"{"status":"awaiting"}"#.to_vec();
+        journal
+            .mark_awaiting_review(op, &lease, payload.clone())
+            .unwrap();
+        assert_eq!(
+            journal.get_status(&op).unwrap(),
+            Some(Status::AwaitingReview)
+        );
+
+        // Promote to Completed with updated response payload.
+        let promoted_payload = br#"{"status":"completed"}"#.to_vec();
+        journal
+            .promote_to_completed(op, promoted_payload.clone())
+            .unwrap();
+        assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Completed));
+        assert_eq!(journal.get_response(&op).unwrap(), Some(promoted_payload));
+
+        // Cannot promote a second time from Completed.
+        let err2 = journal
+            .promote_to_completed(op, b"again".to_vec())
+            .unwrap_err();
+        assert!(matches!(err2, JournalError::InvalidTransition { .. }));
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn file_journal_reconcile_transitions_and_request_payload_persistence() {
+        let path = unique_temp_path("reconcile-transitions");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+
+        let journal = FileJournal::open(&path).unwrap();
+        let op_no_session = ContentHash::hash(b"op-no-session");
+        let op_review = ContentHash::hash(b"op-review");
+        let op_complete = ContentHash::hash(b"op-complete");
+        let op_fail = ContentHash::hash(b"op-fail");
+        let params = ContentHash::hash(b"params-rec");
+
+        for (op, maybe_session) in [
+            (op_no_session, None),
+            (op_review, Some("sessions/rev-1")),
+            (op_complete, Some("sessions/comp-1")),
+            (op_fail, Some("sessions/fail-1")),
+        ] {
+            let lease = test_lease("lease-rec");
+            journal.admit_operation(op, params).unwrap();
+            journal
+                .set_request_payload(op, br#"{"repo":"o/r"}"#.to_vec())
+                .unwrap();
+            journal
+                .acquire_lease(
+                    op,
+                    params,
+                    &lease,
+                    test_policy(),
+                    test_clearance(),
+                    test_evidence_digest(),
+                    future_expiry(),
+                )
+                .unwrap();
+            if let Some(sname) = maybe_session {
+                let url = format!("https://jules/{sname}");
+                let proof = SessionPromotionProof::for_test(
+                    op,
+                    lease.clone(),
+                    test_policy(),
+                    test_clearance(),
+                );
+                journal
+                    .record_session(op, &proof, sname, Some(&url))
+                    .unwrap();
+            }
+            journal.mark_manual_reconciliation(op, &lease).unwrap();
+        }
+
+        // Reconcile without session_name must fail closed with MissingSessionName.
+        assert!(matches!(
+            journal.reconcile_to_completed(op_no_session, b"ok".to_vec()),
+            Err(JournalError::MissingSessionName { .. })
+        ));
+        assert!(matches!(
+            journal.reconcile_to_awaiting_review(op_no_session, b"ok".to_vec()),
+            Err(JournalError::MissingSessionName { .. })
+        ));
+        assert!(matches!(
+            journal.reconcile_to_failed(op_no_session, "remote failed"),
+            Err(JournalError::MissingSessionName { .. })
+        ));
+
+        // Reopen journal from disk to confirm request_payload and session_name persisted.
+        drop(journal);
+        let journal = FileJournal::open(&path).unwrap();
+        let reconcilable = journal.list_reconcilable().unwrap();
+        assert_eq!(reconcilable.len(), 4);
+        assert!(reconcilable
+            .iter()
+            .all(|e| e.request_payload.as_deref() == Some(br#"{"repo":"o/r"}"#.as_slice())));
+
+        journal
+            .reconcile_to_awaiting_review(op_review, b"review-resp".to_vec())
+            .unwrap();
+        assert_eq!(
+            journal.get_status(&op_review).unwrap(),
+            Some(Status::AwaitingReview)
+        );
+
+        journal
+            .reconcile_to_completed(op_complete, b"complete-resp".to_vec())
+            .unwrap();
+        assert_eq!(
+            journal.get_status(&op_complete).unwrap(),
+            Some(Status::Completed)
+        );
+
+        journal
+            .reconcile_to_failed(op_fail, "remote session failed")
+            .unwrap();
+        assert_eq!(journal.get_status(&op_fail).unwrap(), Some(Status::Failed));
+        assert_eq!(
+            journal
+                .get_entry(&op_fail)
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .as_deref(),
+            Some("remote session failed")
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn file_journal_deserializes_legacy_json_without_optional_fields() {
+        let path = unique_temp_path("legacy-json-compat");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
+
+        let op = ContentHash::hash(b"legacy-op-compat");
+        let params = ContentHash::hash(b"legacy-params-compat");
+        let legacy_json = serde_json::json!({
+            op.to_hex(): {
+                "parameters_digest": params,
+                "status": "Completed",
+                "response": [123, 125]
+            }
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let journal = FileJournal::open(&path).unwrap();
+        let entry = journal.get_entry(&op).unwrap().unwrap();
+        assert_eq!(entry.status, Status::Completed);
+        assert!(!entry.conflicted);
+        assert!(entry.lease_id.is_none());
+        assert!(entry.session_name.is_none());
+        assert!(entry.session_url.is_none());
+        assert!(entry.failure_reason.is_none());
+        assert!(entry.request_payload.is_none());
+        assert_eq!(journal.get_response(&op).unwrap(), Some(b"{}".to_vec()));
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
     }
 
     #[test]
