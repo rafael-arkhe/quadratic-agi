@@ -7,37 +7,53 @@ import json
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 from agievm_verifier.abi import (
+    ACTION_RECEIPT_ANCHORED_TOPIC,
+    ACTION_RECEIPT_V2_ANCHORED_TOPIC,
     RECEIPT_ANCHORED_SIGNATURE,
     RECEIPT_ANCHORED_TOPIC,
     SELECTOR_CARD,
     SELECTOR_CHAT,
     SELECTOR_COMPUTE_MESSAGE_HASH,
+    SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH,
+    SELECTOR_EVALUATE_ACTION,
     SELECTOR_EXECUTE_ACTION,
-    SELECTOR_IS_ACTION_ALLOWED,
+    SELECTOR_EXECUTE_REQUEST_V2,
     SELECTOR_MODEL_REGISTRY,
     SELECTOR_REPLAY,
     SELECTOR_RESOLVE,
     SELECTOR_SET_MODEL,
     SELECTOR_VERIFY,
+    ActionReceiptAnchoredEvent,
+    ActionReceiptV2AnchoredEvent,
     Answer,
     GateResult,
     ReasonCodes,
     ReceiptAnchoredEvent,
+    WormGraphReceiptAnchoredEvent,
     bytes_to_hex,
     compute_message_hash_local,
     compute_receipt_hash,
+    compute_receipt_hash_v2,
+    compute_skill_bound_receipt_hash,
+    compute_typed_receipt_hash,
+    decode_action_receipt_anchored_log,
+    decode_action_receipt_v2_anchored_log,
     decode_answer,
     decode_card,
     decode_execute_action_calldata,
     decode_gate_result,
     decode_receipt_anchored_log,
     decode_resolve,
+    decode_wormgraph_receipt_log,
+    encode_action_receipt_anchored_log,
+    encode_action_receipt_v2_anchored_log,
     encode_address,
     encode_answer,
     encode_bytes32,
@@ -46,23 +62,37 @@ from agievm_verifier.abi import (
     encode_card_return,
     encode_chat,
     encode_compute_message_hash,
+    encode_evaluate_action,
     encode_execute_action,
     encode_gate_result,
-    encode_is_action_allowed,
     encode_receipt_anchored_log,
     encode_replay,
     encode_resolve,
     encode_set_model,
     encode_uint256,
     encode_verify,
+    encode_wormgraph_receipt_log,
     function_selector,
     hex_to_bytes,
     keccak256,
+    load_contract_abi,
+    selector_from_abi,
+    verify_pinned_abis,
 )
 from agievm_verifier.client import (
     ReceiptVerificationError,
-    build_signed_action_request,
+    verify_offline_mmr_bundle,
     verify_stage0_receipt,
+    verify_stage1_receipts,
+    verify_stage3_receipt,
+)
+from agievm_verifier.mmr import (
+    ZERO_BYTES32,
+    bag_mmr_peaks,
+    blake3_hash,
+    compute_wormgraph_mmr_root,
+    hash_mmr_leaf,
+    hash_mmr_node,
 )
 from agievm_verifier.rpc import JsonRpcClient
 from agievm_verifier.signing import (
@@ -73,6 +103,61 @@ from agievm_verifier.signing import (
     sign_digest_low_s,
     verify_ecdsa_signature,
 )
+
+
+@dataclass(frozen=True)
+class _TestSignedRequest:
+    message_hash: bytes
+    signature: bytes
+    pubkey: bytes
+    signature_scheme: bytes
+    calldata: bytes
+
+
+def build_signed_action_request(
+    *,
+    chain_id: int,
+    gate_address: str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    prompt: bytes,
+    private_key: bytes | str,
+    signature_scheme: bytes | str = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+) -> _TestSignedRequest:
+    """Helper local de teste (S1 permanece exclusivo em `packages/agievm-client`)."""
+    digest = compute_message_hash_local(
+        chain_id=chain_id,
+        gate_address=gate_address,
+        gate_version=gate_version,
+        policy_id=policy_id,
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=nonce,
+        prompt=prompt,
+    )
+    signature = sign_digest_low_s(private_key, digest)
+    pubkey = derive_signer_address(private_key)
+    scheme_bytes = hex_to_bytes(signature_scheme, expected_len=32)
+    calldata = encode_execute_action(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=nonce,
+        prompt=prompt,
+        signature=signature,
+        pubkey=pubkey,
+        signature_scheme=scheme_bytes,
+    )
+    return _TestSignedRequest(
+        message_hash=digest,
+        signature=signature,
+        pubkey=pubkey,
+        signature_scheme=scheme_bytes,
+        calldata=calldata,
+    )
+
 
 VERIFIER_ROOT = Path(__file__).resolve().parents[1]
 VERIFY_RECEIPT_SCRIPT = VERIFIER_ROOT / "verify_receipt.py"
@@ -249,11 +334,13 @@ class MockJsonRpcServer:
         models: dict[bytes, str],
         replay_handler: Any,
         card_text: str = "mock-chatevm-stage0",
+        logs: list[dict[str, Any]] | None = None,
     ) -> None:
         self.tx_receipts = tx_receipts
         self.models = models
         self.replay_handler = replay_handler
         self.card_text = card_text
+        self.logs = logs or []
         self.requests: list[dict[str, Any]] = []
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -313,6 +400,8 @@ class MockJsonRpcServer:
             return hex(CHAIN_ID)
         if method == "eth_getTransactionReceipt":
             return self.tx_receipts.get(params[0])
+        if method == "eth_getLogs":
+            return list(self.logs)
         if method == "eth_call":
             call_obj = params[0]
             to = call_obj["to"].lower()
@@ -361,7 +450,7 @@ def test_stage0_selectors_and_event_topic_parity() -> None:
     assert SELECTOR_EXECUTE_ACTION == function_selector(
         "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
     )
-    assert SELECTOR_IS_ACTION_ALLOWED == function_selector("isActionAllowed(bytes32,bytes32)")
+    assert SELECTOR_EVALUATE_ACTION == function_selector("evaluateAction(bytes32,bytes32,bytes32)")
     assert SELECTOR_VERIFY == function_selector("verify(bytes32,bytes,bytes,bytes32)")
     assert RECEIPT_ANCHORED_TOPIC == keccak256(RECEIPT_ANCHORED_SIGNATURE.encode("utf-8"))
 
@@ -421,8 +510,9 @@ def test_canonical_abi_card_registry_gate_result_and_auxiliary_encoders() -> Non
     assert msg_hash_cd[:4] == SELECTOR_COMPUTE_MESSAGE_HASH
     assert (len(msg_hash_cd) - 4) % 32 == 0
 
-    allowed_cd = encode_is_action_allowed(PROPOSAL_HASH, MODEL_ID)
-    assert allowed_cd == SELECTOR_IS_ACTION_ALLOWED + PROPOSAL_HASH + MODEL_ID
+    signer_key = keccak256(ReasonCodes.SCHEME_ECDSA_SECP256K1 + derive_signer_address(SIGNER_PK))
+    eval_cd = encode_evaluate_action(PROPOSAL_HASH, MODEL_ID, signer_key)
+    assert eval_cd == SELECTOR_EVALUATE_ACTION + PROPOSAL_HASH + MODEL_ID + signer_key
 
     sig = sign_digest_low_s(SIGNER_PK, keccak256(b"msg"))
     pubkey = derive_signer_address(SIGNER_PK)
@@ -871,7 +961,7 @@ def test_ast_zero_arkhe_and_web3_imports_in_verify_receipt_and_package() -> None
     }
     assert forbidden == set(), f"Imports proibidos em verify_receipt.py: {forbidden}"
 
-    for py_file in sorted(SRC_DIR.glob("*.py")):
+    for py_file in sorted(SRC_DIR.rglob("*.py")):
         pkg_imports = _collect_imported_roots(py_file)
         pkg_forbidden = {
             mod
@@ -879,3 +969,553 @@ def test_ast_zero_arkhe_and_web3_imports_in_verify_receipt_and_package() -> None
             if mod == "arkhe" or mod.startswith("arkhe_") or mod == "web3"
         }
         assert pkg_forbidden == set(), f"Imports proibidos em {py_file.name}: {pkg_forbidden}"
+
+
+@pytest.mark.parametrize(
+    ("contract_mode", "expected_selector"),
+    [
+        ("fake_stub", function_selector("isActionAllowed(bytes32,bytes32)")),
+        ("real_safety_plane", function_selector("evaluateAction(bytes32,bytes32,bytes32)")),
+    ],
+)
+def test_safety_plane_contract_selectors_fake_and_real(
+    contract_mode: str, expected_selector: bytes
+) -> None:
+    """Teste de contrato parametrizado (passo 3a) validando seletores fake e real no manifesto."""
+    verified = verify_pinned_abis()
+    assert len(verified) == 7
+    assert "SafetyPlane" in verified
+    assert ACTION_RECEIPT_ANCHORED_TOPIC == keccak256(
+        b"ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+    )
+
+    if contract_mode == "fake_stub":
+        assert selector_from_abi("SafetyPlane", "isActionAllowed") == expected_selector
+    else:
+        assert SELECTOR_EVALUATE_ACTION == expected_selector
+        assert selector_from_abi("SafetyPlane", "evaluateAction") == expected_selector
+        abi_entries = load_contract_abi("SafetyPlane")
+        eval_entries = [e for e in abi_entries if e.get("name") == "evaluateAction"]
+        assert len(eval_entries) == 1
+        assert [i["type"] for i in eval_entries[0]["inputs"]] == [
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ]
+
+
+def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
+    """Teste de costura (passo 3b) garantindo derivação dos seletores Stage 0 + V2 via manifesto."""
+    assert selector_from_abi("SafetyPlane", "evaluateAction") == function_selector(
+        "evaluateAction(bytes32,bytes32,bytes32)"
+    )
+    assert selector_from_abi(
+        "ActionGate",
+        "executeAction",
+        input_types=(
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes",
+            "bytes",
+            "bytes",
+            "bytes32",
+        ),
+    ) == function_selector("executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")
+    assert selector_from_abi("ActionGate", "executeRequestV2") == SELECTOR_EXECUTE_REQUEST_V2
+    assert (
+        selector_from_abi("ActionGate", "computeRequestV2MessageHash")
+        == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
+    )
+    assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Verificação S3 dos modos stage1, stage3 e offline-mmr
+# ---------------------------------------------------------------------------
+
+
+def test_s3_mode_stage1_wormgraph_chain_mmr_and_cli(tmp_path: Path) -> None:
+    anchor_addr = "0x000000000000000000000000000000000000a1c0"
+    r1_hash = keccak256(b"wg-receipt-1")
+    r2_hash = keccak256(b"wg-receipt-2")
+    r3_hash = keccak256(b"wg-receipt-3")
+    seed_3 = keccak256(b"wg-seed-3")
+
+    mmr_1 = compute_wormgraph_mmr_root([r1_hash])
+    mmr_2 = compute_wormgraph_mmr_root([r1_hash, r2_hash])
+    mmr_3 = compute_wormgraph_mmr_root([r1_hash, r2_hash, r3_hash])
+
+    events = [
+        WormGraphReceiptAnchoredEvent(
+            receipt_hash=r1_hash,
+            parent_hash=ZERO_BYTES32,
+            model_id=MODEL_ID,
+            chat_seed=keccak256(b"wg-seed-1"),
+            sequence=1,
+            mmr_root=mmr_1,
+            emitter=anchor_addr,
+            block_number=10,
+            tx_hash=bytes_to_hex(keccak256(b"tx-wg-1")),
+        ),
+        WormGraphReceiptAnchoredEvent(
+            receipt_hash=r2_hash,
+            parent_hash=r1_hash,
+            model_id=MODEL_ID,
+            chat_seed=keccak256(b"wg-seed-2"),
+            sequence=2,
+            mmr_root=mmr_2,
+            emitter=anchor_addr,
+            block_number=11,
+            tx_hash=bytes_to_hex(keccak256(b"tx-wg-2")),
+        ),
+        WormGraphReceiptAnchoredEvent(
+            receipt_hash=r3_hash,
+            parent_hash=r2_hash,
+            model_id=MODEL_ID,
+            chat_seed=seed_3,
+            sequence=3,
+            mmr_root=mmr_3,
+            emitter=anchor_addr,
+            block_number=12,
+            tx_hash=bytes_to_hex(keccak256(b"tx-wg-3")),
+        ),
+    ]
+    encoded_logs = [encode_wormgraph_receipt_log(ev, anchor_addr) for ev in events]
+    assert decode_wormgraph_receipt_log(encoded_logs[-1]).mmr_root == mmr_3
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={},
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+        logs=encoded_logs,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+        res = verify_stage1_receipts(
+            client,
+            anchor_address=anchor_addr,
+            model_address=MOCK_MODEL_ADDR,
+            prompt=PROMPT,
+            expected_reply_hash=keccak256(DEFAULT_REPLY),
+        )
+        assert len(res.receipts) == 3
+        assert res.latest_mmr_root == mmr_3
+        assert res.replay_answer is not None
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage1",
+                "--rpc-url",
+                rpc_server.url,
+                "--anchor-address",
+                anchor_addr,
+                "--model-address",
+                MOCK_MODEL_ADDR,
+                "--prompt",
+                PROMPT.decode("utf-8"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        cli_out = json.loads(proc.stdout)
+        assert cli_out["verified"] is True
+        assert cli_out["mode"] == "stage1"
+        assert cli_out["receipt_count"] == 3
+        assert cli_out["latest_mmr_root"] == bytes_to_hex(mmr_3)
+
+    # Adulteração no mmrRoot deve falhar
+    tampered_event = WormGraphReceiptAnchoredEvent(
+        receipt_hash=r2_hash,
+        parent_hash=r1_hash,
+        model_id=MODEL_ID,
+        chat_seed=keccak256(b"wg-seed-2"),
+        sequence=2,
+        mmr_root=keccak256(b"tampered-mmr"),
+        emitter=anchor_addr,
+    )
+    tampered_logs = [encoded_logs[0], encode_wormgraph_receipt_log(tampered_event, anchor_addr)]
+    with MockJsonRpcServer(
+        tx_receipts={},
+        models={},
+        replay_handler=replay_ok,
+        logs=tampered_logs,
+    ) as bad_rpc:
+        with pytest.raises(ReceiptVerificationError, match="mmrRoot inválido"):
+            verify_stage1_receipts(JsonRpcClient(bad_rpc.url), anchor_address=anchor_addr)
+
+
+def test_s3_mode_stage3_skill_bound_and_typed_actions_and_cli(tmp_path: Path) -> None:
+    skill_id = keccak256(b"skill-defi-swap-v1")
+    skill_hash = keccak256(b"skill-bytecode-hash-v1")
+    chat_seed = keccak256(b"stage3-seed-001")
+    reply_hash = keccak256(DEFAULT_REPLY)
+
+    # 1. Variante skill-bound (10 campos) -> emite ReceiptAnchored
+    sb_receipt_hash = compute_skill_bound_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=11,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    sb_event = ReceiptAnchoredEvent(
+        receipt_hash=sb_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        emitter=GATE_ADDR,
+    )
+    tx_sb = bytes_to_hex(keccak256(b"tx-stage3-sb"))
+
+    # 2. Variante tipada (11 campos) -> emite ActionReceiptAnchored com string dappName
+    typed_receipt_hash = compute_typed_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=12,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        action_type=3,
+        dapp_name="uniswap-v4-router",
+        skill_hash=skill_hash,
+    )
+    typed_event = ActionReceiptAnchoredEvent(
+        receipt_hash=typed_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        action_type=3,
+        dapp_name="uniswap-v4-router",
+        skill_hash=skill_hash,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        emitter=GATE_ADDR,
+    )
+    typed_log = encode_action_receipt_anchored_log(typed_event, GATE_ADDR)
+    decoded_typed = decode_action_receipt_anchored_log(typed_log)
+    assert decoded_typed.dapp_name == "uniswap-v4-router"
+    assert decoded_typed.action_type == 3
+    assert decoded_typed.skill_hash == skill_hash
+    tx_typed = bytes_to_hex(keccak256(b"tx-stage3-typed"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_sb: {
+                "transactionHash": tx_sb,
+                "blockNumber": "0x20",
+                "status": "0x1",
+                "logs": [encode_receipt_anchored_log(sb_event, GATE_ADDR)],
+            },
+            tx_typed: {
+                "transactionHash": tx_typed,
+                "blockNumber": "0x21",
+                "status": "0x1",
+                "logs": [typed_log],
+            },
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+
+        res_sb = verify_stage3_receipt(
+            client,
+            tx_hash=tx_sb,
+            prompt=PROMPT,
+            nonce=11,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+        )
+        assert res_sb.variant == "skill-bound-10"
+        assert res_sb.computed_receipt_hash == sb_receipt_hash
+
+        res_typed = verify_stage3_receipt(
+            client,
+            tx_hash=tx_typed,
+            prompt=PROMPT,
+            nonce=12,
+        )
+        assert res_typed.variant == "typed-11"
+        assert res_typed.computed_receipt_hash == typed_receipt_hash
+
+        # CLI --mode stage3 para recibo tipado
+        receipt_file = tmp_path / "stage3_typed.json"
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_typed,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "nonce": 12,
+                    "skill_hash": bytes_to_hex(skill_hash),
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage3",
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        cli_out = json.loads(proc.stdout)
+        assert cli_out["verified"] is True
+        assert cli_out["mode"] == "stage3"
+        assert cli_out["variant"] == "typed-11"
+        assert cli_out["dapp_name"] == "uniswap-v4-router"
+
+
+def test_s3_mode_stage3_v2_receipt_and_tamper_rejection(tmp_path: Path) -> None:
+    """Valida verificação S3 de `ActionReceiptV2Anchored` (15 campos) e rejeição de adulteração."""
+    chat_seed = keccak256(b"v2-seed-1")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    capability_flags = (1 << 0) | (1 << 1) | (1 << 3)
+    skill_id = keccak256(b"juno.swap.v1")
+    skill_hash = keccak256(b"skill-manifest-v1")
+    proof_scheme_id = keccak256(b"PROOF_SCHEME_BN254_GROTH16_TEE_V1")
+    proof_digest = keccak256(b"dual-factor-proof-digest-v1")
+
+    v2_receipt_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=21,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=capability_flags,
+        action_type=1,
+        dapp_name="juno.swap.v1",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+    )
+    v2_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=v2_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=21,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=capability_flags,
+        action_type=1,
+        dapp_name="juno.swap.v1",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+        emitter=GATE_ADDR,
+    )
+    v2_log = encode_action_receipt_v2_anchored_log(v2_event, GATE_ADDR)
+    decoded_v2 = decode_action_receipt_v2_anchored_log(v2_log)
+    assert decoded_v2.capability_flags == capability_flags
+    assert decoded_v2.dapp_name == "juno.swap.v1"
+    assert decoded_v2.proof_digest == proof_digest
+
+    tampered_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=v2_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=21,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=capability_flags,
+        action_type=1,
+        dapp_name="juno.swap.v1",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=b"\xee" * 32,
+        emitter=GATE_ADDR,
+    )
+    tampered_log = encode_action_receipt_v2_anchored_log(tampered_event, GATE_ADDR)
+
+    tx_v2 = bytes_to_hex(keccak256(b"tx-stage3-v2"))
+    tx_v2_bad = bytes_to_hex(keccak256(b"tx-stage3-v2-bad"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_v2: {
+                "transactionHash": tx_v2,
+                "blockNumber": "0x22",
+                "status": "0x1",
+                "logs": [v2_log],
+            },
+            tx_v2_bad: {
+                "transactionHash": tx_v2_bad,
+                "blockNumber": "0x23",
+                "status": "0x1",
+                "logs": [tampered_log],
+            },
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+        res_v2 = verify_stage3_receipt(client, tx_hash=tx_v2, prompt=PROMPT)
+        assert res_v2.variant == "v2-15"
+        assert res_v2.computed_receipt_hash == v2_receipt_hash
+
+        with pytest.raises(ReceiptVerificationError, match="receiptHash V2 rederivado"):
+            verify_stage3_receipt(client, tx_hash=tx_v2_bad, prompt=PROMPT)
+
+        receipt_file = tmp_path / "stage3_v2.json"
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_v2,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "nonce": 21,
+                    "skill_id": bytes_to_hex(skill_id),
+                    "skill_hash": bytes_to_hex(skill_hash),
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage3",
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        cli_out = json.loads(proc.stdout)
+        assert cli_out["verified"] is True
+        assert cli_out["mode"] == "stage3"
+        assert cli_out["variant"] == "v2-15"
+        assert cli_out["capability_flags"] == capability_flags
+        assert cli_out["proof_digest"] == bytes_to_hex(proof_digest)
+
+
+def test_s3_mode_offline_mmr_blake3_vectors_and_cli(tmp_path: Path) -> None:
+    # Vetor oficial BLAKE3-256 para entrada vazia
+    assert blake3_hash(b"").hex() == (
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    )
+
+    chat_seed = keccak256(b"offline-seed-1")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    receipt_hash = compute_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=5,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+
+    # Constrói árvore AKG-MMR-v2 com 3 folhas: pico 0 (altura 1 = h(leaf0, leaf1)), pico 1 (altura 0 = leaf2)
+    leaf0 = hash_mmr_leaf(receipt_hash)
+    leaf1 = hash_mmr_leaf(keccak256(b"other-leaf-1"))
+    leaf2 = hash_mmr_leaf(keccak256(b"other-leaf-2"))
+    peak0 = hash_mmr_node(leaf0, leaf1)
+    peak1 = leaf2
+    onchain_root = bag_mmr_peaks([peak0, peak1])
+
+    bundle = {
+        "onchain_root": bytes_to_hex(onchain_root),
+        "receipt": {
+            "receipt_hash": bytes_to_hex(receipt_hash),
+            "proposal_hash": bytes_to_hex(PROPOSAL_HASH),
+            "model_id": bytes_to_hex(MODEL_ID),
+            "nonce": 5,
+            "chat_seed": bytes_to_hex(chat_seed),
+            "reply_hash": bytes_to_hex(reply_hash),
+            "gate_version": bytes_to_hex(GATE_VERSION),
+            "policy_id": bytes_to_hex(POLICY_ID),
+            "signature_scheme": bytes_to_hex(ReasonCodes.SCHEME_ECDSA_SECP256K1),
+        },
+        "mmr_proof": {
+            "leaf_digest": bytes_to_hex(receipt_hash),
+            "siblings": [{"hash": bytes_to_hex(leaf1), "side": "right"}],
+            "peaks": [bytes_to_hex(peak0), bytes_to_hex(peak1)],
+            "peak_index": 0,
+        },
+    }
+
+    res = verify_offline_mmr_bundle(bundle)
+    assert res.verified is True
+    assert res.onchain_root == bytes_to_hex(onchain_root)
+
+    bundle_file = tmp_path / "offline_bundle.json"
+    bundle_file.write_text(json.dumps(bundle), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_RECEIPT_SCRIPT),
+            "--mode",
+            "offline-mmr",
+            "--bundle",
+            str(bundle_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_out = json.loads(proc.stdout)
+    assert cli_out["verified"] is True
+    assert cli_out["mode"] == "offline-mmr"
+
+    # Adulteração na raiz on-chain deve falhar
+    bad_bundle = dict(bundle)
+    bad_bundle["onchain_root"] = bytes_to_hex(keccak256(b"wrong-root"))
+    with pytest.raises(ReceiptVerificationError, match="mmr_root_mismatch"):
+        verify_offline_mmr_bundle(bad_bundle)
