@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-DEFAULT_COMPLIANCE_DIR = Path(__file__).resolve().parents[3] / "docs" / "compliance" / "m6"
+DEFAULT_COMPLIANCE_DIR = Path(__file__).resolve().parents[4] / "docs" / "compliance" / "m6"
 
 REQUIRED_FRAMEWORKS: frozenset[str] = frozenset({"LGPD", "Decreto 13.135/2026"})
 REQUIRED_STAGE0_RECEIPT_FIELDS: tuple[str, ...] = (

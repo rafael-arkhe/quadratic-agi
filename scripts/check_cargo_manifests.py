@@ -11,9 +11,8 @@ from __future__ import annotations
 import argparse
 import pathlib
 import sys
-from collections.abc import Iterator
-
 import tomllib
+from collections.abc import Iterator
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -80,6 +79,99 @@ def iter_manifest_path_dependencies(
     yield from _iter_path_deps_in_table("replace", data.get("replace"))
 
 
+def _normalize_workspace_entry(entry: str) -> str:
+    return pathlib.PurePosixPath(entry.replace("\\", "/")).as_posix()
+
+
+def _has_glob_magic(pattern: str) -> bool:
+    return any(char in pattern for char in ("*", "?", "["))
+
+
+def _check_workspace_section(
+    manifest_path: pathlib.Path,
+    rel_manifest: str,
+    data: dict[str, object],
+) -> list[str]:
+    workspace = data.get("workspace")
+    if not isinstance(workspace, dict):
+        return []
+
+    errors: list[str] = []
+    raw_members = workspace.get("members")
+    raw_exclude = workspace.get("exclude")
+
+    members = (
+        [m for m in raw_members if isinstance(m, str)] if isinstance(raw_members, list) else []
+    )
+    excludes = (
+        [e for e in raw_exclude if isinstance(e, str)] if isinstance(raw_exclude, list) else []
+    )
+
+    seen_members: set[str] = set()
+    reported_duplicates: set[str] = set()
+    normalized_members: list[tuple[str, str]] = []
+    for raw_member in members:
+        norm = _normalize_workspace_entry(raw_member)
+        normalized_members.append((raw_member, norm))
+        if norm in seen_members and norm not in reported_duplicates:
+            reported_duplicates.add(norm)
+            errors.append(f"{rel_manifest} [workspace.members]: membro duplicado `{raw_member}`")
+        seen_members.add(norm)
+
+    normalized_excludes = {_normalize_workspace_entry(e) for e in excludes}
+    excluded_dirs: set[pathlib.Path] = set()
+    for raw_excl in excludes:
+        if _has_glob_magic(raw_excl):
+            for matched in manifest_path.parent.glob(raw_excl):
+                if matched.is_dir():
+                    excluded_dirs.add(matched.resolve())
+        else:
+            excluded_dirs.add((manifest_path.parent / raw_excl).resolve())
+
+    reported_overlaps: set[str] = set()
+    resolved_member_dirs: list[tuple[str, pathlib.Path]] = []
+    seen_member_dirs: set[pathlib.Path] = set()
+
+    for raw_member, norm in normalized_members:
+        if norm in normalized_excludes and norm not in reported_overlaps:
+            reported_overlaps.add(norm)
+            errors.append(
+                f"{rel_manifest} [workspace]: membro `{raw_member}` também aparece em `exclude`"
+            )
+
+        if _has_glob_magic(raw_member):
+            for matched in sorted(manifest_path.parent.glob(raw_member)):
+                if not matched.is_dir():
+                    continue
+                resolved = matched.resolve()
+                if resolved in excluded_dirs or resolved in seen_member_dirs:
+                    continue
+                seen_member_dirs.add(resolved)
+                resolved_member_dirs.append((raw_member, resolved))
+        else:
+            resolved = (manifest_path.parent / raw_member).resolve()
+            if resolved not in seen_member_dirs:
+                seen_member_dirs.add(resolved)
+                resolved_member_dirs.append((raw_member, resolved))
+
+    manifest_resolved = manifest_path.resolve()
+    for raw_member, member_dir in resolved_member_dirs:
+        member_manifest = member_dir / "Cargo.toml"
+        if not member_manifest.is_file() or member_manifest.resolve() == manifest_resolved:
+            continue
+        try:
+            member_data = tomllib.loads(member_manifest.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if isinstance(member_data.get("workspace"), dict):
+            errors.append(
+                f"{rel_manifest} [workspace.members]: membro `{raw_member}` declara "
+                f"`[workspace]` aninhado em `{raw_member}/Cargo.toml`"
+            )
+
+    return errors
+
+
 def check_manifests(root: pathlib.Path) -> tuple[int, list[str]]:
     """Valida todos os manifestos `Cargo.toml` ativos em `root`.
 
@@ -97,6 +189,8 @@ def check_manifests(root: pathlib.Path) -> tuple[int, list[str]]:
         except (OSError, tomllib.TOMLDecodeError) as exc:
             errors.append(f"{rel_manifest}: erro ao ler/analisar TOML ({exc})")
             continue
+
+        errors.extend(_check_workspace_section(manifest_path, rel_manifest, data))
 
         for section, dep_name, raw_path in iter_manifest_path_dependencies(data):
             target_dir = (manifest_path.parent / raw_path).resolve()
