@@ -260,6 +260,16 @@ path = "arkhe/crates/arkhe-rfc0002-attestation"
 reason = "Crate independente de atestação RFC-0002 com Cargo.lock próprio desacoplado do workspace raiz"
 ci_workflow = ".github/workflows/ci.yml"
 
+[[workspaces."rafael-arkhe/quadratic-agi".exceptions]]
+path = "crates/arkhe-ann-spec"
+reason = "Crate independente arkhe-ann-spec (MIT) com Cargo.lock próprio validado em ci-ann-spec.yml"
+ci_workflow = ".github/workflows/ci-ann-spec.yml"
+
+[[workspaces."rafael-arkhe/quadratic-agi".exceptions]]
+path = "crates/arkhe-ann-py"
+reason = "Bindings PyO3 arkhe-ann-py (MIT) com Cargo.lock próprio construídos via maturin em ci-ann-spec.yml"
+ci_workflow = ".github/workflows/ci-ann-spec.yml"
+
 [workspaces."rafael-arkhe/arkhe-chain"]
 root = "."
 ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
@@ -354,6 +364,15 @@ wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge", target_removal_version = "0.3.0-wave2" },
+]
+
+[deprecated_duplicates.arkhe-ann-spec]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-agi-p2p/crates/l4-governance/arkhe-ann-spec"
+wave = 2
+target_removal_version = "0.3.0-wave2"
+legacy_paths = [
+    { repo = "rafael-arkhe/quadratic-agi", path = "crates/arkhe-ann-spec", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-boot]
