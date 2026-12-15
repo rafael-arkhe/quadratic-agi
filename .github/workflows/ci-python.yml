@@ -72,7 +72,7 @@ jobs:
           TEST_TARGETS: ${{ matrix.tests }}
         run: |
           read -r -a test_paths <<< "$TEST_TARGETS"
-          pytest "${test_paths[@]}" -v
+          pytest -m "not anvil_integration" "${test_paths[@]}" -v
       - name: Run isolated AGI-N1 receipt verifiers
         if: matrix.name == 'agi-core-copilot'
         run: |
@@ -135,3 +135,29 @@ jobs:
         run: ${{ matrix.pytest_cmd }}
       - name: Run CLI and collection smoke gate
         run: ${{ matrix.smoke_cmd }}
+
+  copilot-unit:
+    name: Tier 1 — Copilot & AGI-N1 Unit Tests (no Foundry)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python CI (with pip cache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install agi-core and test dependencies
+        run: |
+          python -m pip install --no-cache-dir pytest
+          python -m pip install --no-cache-dir -e packages/agi-core
+      - name: Run Tier 1 unit tests (not anvil_integration)
+        run: |
+          PYTHONPATH="packages/agi-core/src:." pytest -m "not anvil_integration" \
+            tests/test_copilot_path.py \
+            tests/unit/ \
+            -v
+          pytest tests/test_agi_n1_stages_and_m6.py -v
