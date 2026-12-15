@@ -65,4 +65,34 @@ mod tests {
             std::slice::from_ref(&pq_pk)
         ));
     }
+
+    #[test]
+    fn mldsa65_uses_rfc0002_v1_context_and_rejects_empty_context() {
+        use fips204::ml_dsa_65;
+        use fips204::traits::{SerDes, Signer, Verifier};
+
+        assert_eq!(FIPS204_CTX_RFC0002_V1, b"arkhe-rfc0002-v1");
+
+        let (pk, sk) = generate_mldsa65_keypair().unwrap();
+        let msg = b"arkhe-rfc0002-context-check";
+        let sig = sign_mldsa65(&sk, msg).unwrap();
+
+        assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
+
+        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
+        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let empty_ctx_sig = raw_sk.try_sign(msg, &[]).unwrap();
+        assert!(!verify_mldsa65(
+            &pk,
+            msg,
+            &empty_ctx_sig,
+            std::slice::from_ref(&pk)
+        ));
+
+        let pk_arr: [u8; MLDSA65_PUBLIC_KEY_LEN] = pk.as_slice().try_into().unwrap();
+        let raw_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).unwrap();
+        let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
+        assert!(raw_pk.verify(msg, &sig_arr, b"arkhe-rfc0002-v1"));
+        assert!(!raw_pk.verify(msg, &sig_arr, &[]));
+    }
 }

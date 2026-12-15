@@ -6,6 +6,7 @@ exclude-dependencies = ["boolcrypt"]
 
 [tool.uv.workspace]
 members = [
+    "packages/agi-core",
     "packages/agievm-client",
     "packages/arkhe-attestation",
     "packages/q-agi",
@@ -17,6 +18,9 @@ members = [
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
+markers = [
+    "anvil_integration: testes de integração AGI-N1 contra bytecode real de arkhe-chain em Anvil (requer Foundry).",
+]
 
 [dependency-groups]
 dev = [

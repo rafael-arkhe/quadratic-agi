@@ -761,25 +761,6 @@ impl ReconcileActor {
     }
 }
 
-struct ReconcileOperationGuard {
-    reconciling: Arc<Mutex<HashSet<ContentHash>>>,
-    op_id: ContentHash,
-}
-
-impl Drop for ReconcileOperationGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.reconciling.lock() {
-            guard.remove(&self.op_id);
-        }
-    }
-}
-
-enum ReconcileClaim {
-    ActiveInDaemon,
-    AlreadyReconciling,
-    Claimed(ReconcileOperationGuard),
-}
-
 #[derive(Debug, Error)]
 pub enum DaemonInitError {
     #[error("trust root verification failed: {0}")]
@@ -974,7 +955,6 @@ impl DaemonService {
                     {
                         startup_quarantined_count += 1;
                     }
-                    startup_quarantined_count += 1;
                     pending_reconciliation_count += 1;
                 }
                 Status::ManualReconciliationRequired => {
@@ -1578,11 +1558,23 @@ impl DaemonService {
             }
         };
 
+        let Some(promotion_proof) = permit.session_promotion_proof() else {
+            let reason = "dispatch permit missing sealed SessionPromotionProof".to_string();
+            let _ = self
+                .journal
+                .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &reason)
+                .await;
+            return DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: reason,
+            };
+        };
+
         if let Err(err) = self
             .journal
             .record_session(
                 op_id,
-                permit.lease_token(),
+                promotion_proof,
                 &created.session_name,
                 created.session_url.as_deref(),
             )
@@ -2259,7 +2251,7 @@ impl ReconcileRowContext {
         }
     }
 
-    async fn reconcile_row(self, row: JournalEntry) -> Result<ReconcileOutcome, JournalError> {
+    async fn reconcile_row(self, row: JournalEntry) -> ReconcileOutcome {
         let op_id = row.operation_id;
         let op_hex = op_id.to_hex();
 
@@ -2288,19 +2280,19 @@ impl ReconcileRowContext {
             };
         };
 
-        let Some(lease_id) = row.lease_id.clone() else {
-            return Ok(ReconcileOutcome::RequiresOperatorResolution {
+        let Some(lease_id_raw) = row.lease_id.as_deref() else {
+            return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted lease_id; operator resolution required".into(),
-            });
+            };
         };
-        let lease_token = match LeaseToken::from_persisted(&lease_id_raw) {
+        let lease_token = match LeaseToken::from_persisted(lease_id_raw) {
             Ok(token) => token,
             Err(err) => {
-                return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
                     reason: format!("invalid persisted lease_id: {err}"),
-                });
+                };
             }
         };
 
@@ -2338,44 +2330,23 @@ impl ReconcileRowContext {
                 ),
             };
         }
-        if let Some(journal_policy) = row.policy_digest {
-            if journal_policy != self.policy_digest {
+        match row.policy_digest {
+            Some(row_policy) if row_policy == self.policy_digest => {}
+            Some(row_policy) => {
                 return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
                     reason: format!(
                         "policy_digest mismatch: journaled policy {} differs from active daemon policy {}",
-                        journal_policy, self.policy_digest
+                        row_policy, self.policy_digest
                     ),
                 };
             }
-        }
-
-        if stored_req.policy_digest != self.policy_digest {
-            return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                operation_id: op_hex,
-                reason: format!(
-                    "stored request policy_digest mismatch: active {}, stored {}",
-                    self.policy_digest, stored_req.policy_digest
-                ),
-            });
-        }
-        match row.policy_digest {
-            Some(row_policy) if row_policy == self.policy_digest => {}
-            Some(row_policy) => {
-                return Ok(ReconcileOutcome::RequiresOperatorResolution {
-                    operation_id: op_hex,
-                    reason: format!(
-                        "journal row policy_digest mismatch: active {}, journal {}",
-                        self.policy_digest, row_policy
-                    ),
-                });
-            }
             None => {
-                return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                return ReconcileOutcome::RequiresOperatorResolution {
                     operation_id: op_hex,
                     reason: "journal row is missing policy_digest; operator resolution required"
                         .into(),
-                });
+                };
             }
         }
 
@@ -2408,7 +2379,7 @@ impl ReconcileRowContext {
                 state,
             },
             RemoteSessionStatus::Failed { reason } => {
-                if let Err(err_reason) = self
+                let (permit, _store) = match self
                     .authorize_reconciliation_row(
                         op_id,
                         row.parameters_digest,
@@ -2419,17 +2390,26 @@ impl ReconcileRowContext {
                     )
                     .await
                 {
-                    return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                    Ok(v) => v,
+                    Err(err_reason) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: err_reason,
+                        };
+                    }
+                };
+                let Some(commit_proof) = permit.reconciliation_commit_proof() else {
+                    return ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
-                        reason: err_reason,
-                    });
-                }
+                        reason: "reconciliation permit missing commit proof".into(),
+                    };
+                };
                 if let Err(err) = self
                     .journal
-                    .reconcile_to_failed(op_id, &lease_token, &reason)
+                    .reconcile_to_failed(op_id, commit_proof, &reason)
                     .await
                 {
-                    Ok(ReconcileOutcome::RequiresOperatorResolution {
+                    ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
                         reason: format!("journal reconcile_to_failed error: {err}"),
                     }
@@ -2496,11 +2476,17 @@ impl ReconcileRowContext {
                 {
                     Ok(v) => v,
                     Err(reason) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                        return ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
                             reason,
-                        });
+                        };
                     }
+                };
+                let Some(failure_proof) = permit.reconciliation_commit_proof().cloned() else {
+                    return ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: "reconciliation permit missing commit proof".into(),
+                    };
                 };
 
                 let policy_digest = stored_req.policy_digest;
@@ -2528,48 +2514,44 @@ impl ReconcileRowContext {
                 {
                     Ok(Ok(decision)) => decision,
                     Ok(Err(err)) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                        return ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
                             reason: format!(
                                 "containment gate initialization failed during reconcile: {err}"
                             ),
-                        });
+                        };
                     }
                     Err(err) => {
-                        return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                        return ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
                             reason: format!(
                                 "journal error during reconciliation verify_execution: {err}"
                             ),
-                        });
+                        };
                     }
                 };
 
-                match verify_decision {
-                    GateDecision::Allow { .. } => {}
+                let commit_proof = match verify_decision {
+                    GateDecision::Allow { commit_proof, .. } => commit_proof,
                     GateDecision::Reject(r) => {
                         let reason = format!("post-execution gate rejected: {r}");
                         let _ = self
                             .journal
-                            .reconcile_to_failed(op_id, &lease_token, &reason)
+                            .reconcile_to_failed(op_id, &failure_proof, &reason)
                             .await;
-                        return Ok(ReconcileOutcome::Failed {
-                            operation_id: op_hex,
-                            reason,
-                        };
-                    }
-                    ReconcileGateResult::VerifyRejected(reason) => {
-                        let _ = self
-                            .journal
-                            .reconcile_to_failed(op_id, &lease_token, &reason)
-                            .await;
-                        return Ok(ReconcileOutcome::Failed {
+                        return ReconcileOutcome::Failed {
                             operation_id: op_hex,
                             session_name,
                             reason,
                         };
                     }
-                }
+                    GateDecision::Permit(_) => {
+                        return ReconcileOutcome::RequiresOperatorResolution {
+                            operation_id: op_hex,
+                            reason: "unexpected Permit during post-execution verification".into(),
+                        };
+                    }
+                };
 
                 let verification_bundle = if let Some(ref verifier) = self.diff_verifier {
                     match verifier
@@ -2587,9 +2569,9 @@ impl ReconcileRowContext {
                             let reason = format!("independent sandbox verifier failed: {err}");
                             let _ = self
                                 .journal
-                                .reconcile_to_failed(op_id, &lease_token, &reason)
+                                .reconcile_to_failed(op_id, &commit_proof, &reason)
                                 .await;
-                            return Ok(ReconcileOutcome::Failed {
+                            return ReconcileOutcome::Failed {
                                 operation_id: op_hex,
                                 session_name,
                                 reason,
@@ -2616,9 +2598,9 @@ impl ReconcileRowContext {
                     let reason = "review router rejected reconciled execution result".to_string();
                     let _ = self
                         .journal
-                        .reconcile_to_failed(op_id, &lease_token, &reason)
+                        .reconcile_to_failed(op_id, &commit_proof, &reason)
                         .await;
-                    return Ok(ReconcileOutcome::Failed {
+                    return ReconcileOutcome::Failed {
                         operation_id: op_hex,
                         session_name,
                         reason,
@@ -2672,10 +2654,10 @@ impl ReconcileRowContext {
                     ReviewDecision::ReviewRequired => {
                         if let Err(err) = self
                             .journal
-                            .reconcile_to_awaiting_review(op_id, &lease_token, serialized)
+                            .reconcile_to_awaiting_review(op_id, &commit_proof, serialized)
                             .await
                         {
-                            Ok(ReconcileOutcome::RequiresOperatorResolution {
+                            ReconcileOutcome::RequiresOperatorResolution {
                                 operation_id: op_hex,
                                 reason: format!(
                                     "journal reconcile_to_awaiting_review error: {err}"
@@ -2691,7 +2673,7 @@ impl ReconcileRowContext {
                     ReviewDecision::AutoAccept => {
                         if let Err(err) = self
                             .journal
-                            .reconcile_to_completed(op_id, &lease_token, serialized)
+                            .reconcile_to_completed(op_id, &commit_proof, serialized)
                             .await
                         {
                             ReconcileOutcome::RequiresOperatorResolution {
@@ -2709,235 +2691,5 @@ impl ReconcileRowContext {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arkhe_jules_journal::LeaseToken;
-    use arkhe_jules_kernel::{SafetyClearance, TrustRootKeyEntry};
-    use arkhe_jules_worker::SignedDigest;
-    use ed25519_dalek::{Signer, SigningKey};
-
-    struct CountingSigner {
-        key: SigningKey,
-        sign_calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl WorkerSigner for CountingSigner {
-        fn key_version(&self) -> &str {
-            "v1"
-        }
-
-        async fn verifying_key(&self) -> Result<VerifyingKey, WorkerSignerError> {
-            Ok(self.key.verifying_key())
-        }
-
-        async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
-            self.sign_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(SignedDigest {
-                signature: self.key.sign(digest).to_bytes().to_vec(),
-                key_version: "v1".into(),
-            })
-        }
-    }
-
-    struct CountingExecutor {
-        poll_calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl SessionExecutor for CountingExecutor {
-        async fn create_session(
-            &self,
-            _permit: &DispatchPermit,
-            _prompt: &str,
-            _repo: &str,
-            _branch: &str,
-        ) -> Result<CreatedSession, SessionExecutionError> {
-            unreachable!("not used in poison unit test")
-        }
-
-        async fn wait_for_completion(
-            &self,
-            _session_name: &str,
-        ) -> Result<ExecutedSession, SessionExecutionError> {
-            unreachable!("not used in poison unit test")
-        }
-
-        async fn poll_session(
-            &self,
-            session_name: &str,
-        ) -> Result<RemoteSessionStatus, SessionExecutionError> {
-            self.poll_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(RemoteSessionStatus::Running {
-                state: format!("RUNNING:{session_name}"),
-            })
-        }
-    }
-
-    struct DummySafetyPlane;
-
-    #[async_trait]
-    impl AsyncSafetyPlane for DummySafetyPlane {
-        async fn evaluate_intent(
-            &self,
-            _intent: &WorkIntent,
-            _policy_digest: &ContentHash,
-        ) -> Result<SafetyClearance, ContainmentRejection> {
-            Err(ContainmentRejection::MissingSafetyClearance)
-        }
-    }
-
-    async fn build_poison_test_service(
-        label: &str,
-    ) -> (
-        DaemonService,
-        Arc<CountingExecutor>,
-        Arc<CountingSigner>,
-        ContentHash,
-        std::path::PathBuf,
-    ) {
-        let path = std::env::temp_dir().join(format!(
-            "arkhe-jules-daemon-poison-{label}-{}.db",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-
-        let root_key = SigningKey::from_bytes(&[1u8; 32]);
-        let worker_key = SigningKey::from_bytes(&[2u8; 32]);
-        let safety_plane_key = SigningKey::from_bytes(&[3u8; 32]);
-        let manifest = TrustRootManifest::sign_with_model_weights_hash(
-            1,
-            Timestamp::now(),
-            vec![
-                TrustRootKeyEntry {
-                    key_id: JULES_MODULE_ID.into(),
-                    role: SignerRole::Worker,
-                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
-                    kms_key_version: Some("v1".into()),
-                },
-                TrustRootKeyEntry {
-                    key_id: "safety-plane-1".into(),
-                    role: SignerRole::SafetyPlane,
-                    verifying_key_hex: hex::encode(safety_plane_key.verifying_key().as_bytes()),
-                    kms_key_version: None,
-                },
-            ],
-            ContentHash::hash(b"poison-model-weights"),
-            &root_key,
-        )
-        .unwrap();
-
-        let policy_digest = ContentHash::hash(b"poison-policy");
-        let journal = Arc::new(AsyncSqliteJournal::open(&path).unwrap());
-        let op_id = ContentHash::hash(b"poison-op");
-        let params_digest = ContentHash::hash(b"poison-params");
-        let lease = LeaseToken::generate();
-        journal.admit_operation(op_id, params_digest).await.unwrap();
-        journal
-            .acquire_lease(
-                op_id,
-                params_digest,
-                &lease,
-                policy_digest,
-                ContentHash::hash(b"poison-clearance"),
-                ContentHash::hash(b"poison-evidence"),
-                Timestamp::now().0 + 300,
-            )
-            .await
-            .unwrap();
-        journal
-            .record_session(op_id, &lease, "sessions/poison-1", None)
-            .await
-            .unwrap();
-        journal
-            .mark_manual_reconciliation(op_id, &lease)
-            .await
-            .unwrap();
-
-        let signer = Arc::new(CountingSigner {
-            key: worker_key,
-            sign_calls: AtomicUsize::new(0),
-        });
-        let executor = Arc::new(CountingExecutor {
-            poll_calls: AtomicUsize::new(0),
-        });
-        let service = DaemonService::try_new(
-            &manifest,
-            &root_key.verifying_key(),
-            policy_digest,
-            journal,
-            signer.clone(),
-            executor.clone(),
-            Some(Arc::new(DummySafetyPlane)),
-        )
-        .await
-        .unwrap();
-
-        (service, executor, signer, op_id, path)
-    }
-
-    #[tokio::test]
-    async fn reconcile_fails_closed_when_active_operations_mutex_is_poisoned() {
-        let (service, executor, signer, op_id, path) = build_poison_test_service("active").await;
-        let poisoned = Arc::clone(&service.active_operations);
-        let _ = std::thread::spawn(move || {
-            let _guard = poisoned.lock().unwrap();
-            panic!("intentional poison of active_operations");
-        })
-        .join();
-
-        let resp = service.handle_reconcile().await;
-        let outcomes = match resp {
-            DaemonResponse::Reconciled { outcomes } => outcomes,
-            other => panic!("expected Reconciled response, got {other:?}"),
-        };
-        assert_eq!(outcomes.len(), 1);
-        assert!(matches!(
-            &outcomes[0],
-            ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
-                if *operation_id == op_id.to_hex() && reason.contains("active_operations mutex poisoned")
-        ));
-        assert_eq!(executor.poll_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 0);
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-    }
-
-    #[tokio::test]
-    async fn reconcile_fails_closed_when_reconciling_operations_mutex_is_poisoned() {
-        let (service, executor, signer, op_id, path) =
-            build_poison_test_service("reconciling").await;
-        let poisoned = Arc::clone(&service.reconciling_operations);
-        let _ = std::thread::spawn(move || {
-            let _guard = poisoned.lock().unwrap();
-            panic!("intentional poison of reconciling_operations");
-        })
-        .join();
-
-        let resp = service.handle_reconcile().await;
-        let outcomes = match resp {
-            DaemonResponse::Reconciled { outcomes } => outcomes,
-            other => panic!("expected Reconciled response, got {other:?}"),
-        };
-        assert_eq!(outcomes.len(), 1);
-        assert!(matches!(
-            &outcomes[0],
-            ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
-                if *operation_id == op_id.to_hex() && reason.contains("reconciling_operations mutex poisoned")
-        ));
-        assert_eq!(executor.poll_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 0);
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

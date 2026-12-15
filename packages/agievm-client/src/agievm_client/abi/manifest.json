@@ -1,43 +1,42 @@
 {
   "contracts": {
     "ActionGate": {
+      "abi_sha256": "b19299d4a116ec0577b12c144fa9c0f498e25c77220f3604df0510f55dcb138c",
       "file": "ActionGate.json",
-      "keccak256": "0x3dc2379c64eb11451fcdea0f9f1cc493057dfc89b37ae6dadaabe811871a018c",
-      "sha256": "b19299d4a116ec0577b12c144fa9c0f498e25c77220f3604df0510f55dcb138c"
+      "file_sha256": "2a72e8d8fd1519aedb675f53aef96e1c4c7166aeb4f22d34d91d1e42b96d29cc"
     },
-    "ECDSAVerifier": {
-      "file": "ECDSAVerifier.json",
-      "keccak256": "0x4c6fc11d9e0148736ef3a1a0b7ab5f90a5000166cc57464c5701192e3848a9b8",
-      "sha256": "36b190d2b7aaf7f2f68d54488f0bc9d24dd3afd00ed924f858a322dd29793174"
+    "AegisPolicyRegistry": {
+      "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
+      "file": "AegisPolicyRegistry.json",
+      "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
+    },
+    "AgiN1GateFacade": {
+      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
+      "file": "AgiN1GateFacade.json",
+      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
     },
     "IChatModel": {
+      "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
-      "keccak256": "0xd74ac2b444044f882e7ab7fa45377d3f886cad0979f7ccef78c3bb8d881b0cce",
-      "sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b"
-    },
-    "ISignatureVerifier": {
-      "file": "ISignatureVerifier.json",
-      "keccak256": "0x5b4417736d075fd56bc364fb8dc894b7182d41f1ff97a1bce1b6826559acdfef",
-      "sha256": "dd29ee0a42bab4a7c7b658f3858561be49a55dec92a4cdf90f69fa29c7275701"
-    },
-    "MockChatModel": {
-      "file": "MockChatModel.json",
-      "keccak256": "0x8b6734917d45a371cfacdc005f7bc32edad58987c39340b261857674f0e4558a",
-      "sha256": "aff0a6d1a7dccde398a8031d1b9d2230224622d83030359d5655814d6486a570"
+      "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
     "ModelRegistry": {
+      "abi_sha256": "21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc",
       "file": "ModelRegistry.json",
-      "keccak256": "0x4b7dedf1fea69575f6acca003d3f67beb9b95dabcabd592e74ce97e283cdf8f4",
-      "sha256": "9c7c72b5bbe24c1a962d408305bf683a878b634d4c8f1111e3f34abf59f373a0"
+      "file_sha256": "ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a"
     },
-    "SafetyPlaneStub": {
-      "file": "SafetyPlaneStub.json",
-      "keccak256": "0x653ba5ab8c0b0e746b48c600eb7d8a879bfb947e8390c5e83af403eda0234a9f",
-      "sha256": "3993dd25d974dab1d7773e791900074a4f7f1e7522b997969a6192022b2e512b"
+    "SafetyPlane": {
+      "abi_sha256": "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
+      "file": "SafetyPlane.json",
+      "file_sha256": "a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4"
+    },
+    "WavsSgxTeeVerifier": {
+      "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+      "file": "WavsSgxTeeVerifier.json",
+      "file_sha256": "0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27"
     }
   },
-  "solc_version": "0.8.28",
-  "source_commit": "3b5d19c6a7d49ac83b39b2ca7a0771b10012eb11",
-  "source_path": "contracts/agievm",
-  "source_repo": "rafael-arkhe/arkhe-chain"
+  "evm_version": "cancun",
+  "schema_version": "agievm-abi-v1",
+  "solc_version": "0.8.28"
 }

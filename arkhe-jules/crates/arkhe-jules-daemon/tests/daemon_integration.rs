@@ -1429,8 +1429,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_1 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_1,
+            lease_1.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_1, &lease_1, "sessions/crash-1", None)
+            .record_session(op_inflight_1, &proof_1, "sessions/crash-1", None)
             .unwrap();
 
         sqlite.admit_operation(op_inflight_2, params).unwrap();
@@ -1446,8 +1452,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_2 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_2,
+            lease_2.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_2, &lease_2, "sessions/crash-2", None)
+            .record_session(op_inflight_2, &proof_2, "sessions/crash-2", None)
             .unwrap();
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
@@ -1485,8 +1497,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_done = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_completed,
+            lease_done.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_completed, &lease_done, "sessions/done-1", None)
+            .record_session(op_completed, &proof_done, "sessions/done-1", None)
             .unwrap();
         sqlite
             .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())
@@ -2426,6 +2444,143 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
     assert!(
         parallel_elapsed * 2 < serial_elapsed,
         "expected >2x wall-clock speedup: serial={serial_elapsed:?}, parallel={parallel_elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_remote_failed_authorizes_manual_reconciliation_or_quarantines_legacy_row() {
+    let env = TestEnv::new("reconcile-failed-gate");
+    let service = env.build_service().await.unwrap();
+
+    // 1. Authorized ManualReconciliationRequired row whose remote session Failed transitions
+    //    through ContainmentGate::authorize_reconciliation and commits to Failed.
+    env.executor.set_create_mode(CreateMode::Ok);
+    env.executor
+        .set_wait_mode(WaitMode::PostDispatchError("stream dropped".into()));
+    let intent_ok =
+        TestEnv::build_intent("owner/repo", "main", "reconcile failed authorized", None);
+    let approval_ok = env.sign_approval(
+        "owner/repo",
+        "main",
+        "reconcile failed authorized",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "reconcile failed authorized".into(),
+            idempotency_key: None,
+            approvals: vec![approval_ok],
+        })
+        .await;
+    assert!(matches!(
+        resp,
+        DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+    ));
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let entry_ok = sqlite
+        .get_entry(&intent_ok.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry_ok.status, Status::ManualReconciliationRequired);
+    let session_ok = entry_ok.session_name.clone().unwrap();
+    env.executor.set_poll_status(
+        &session_ok,
+        RemoteSessionStatus::Failed {
+            reason: "remote sandbox OOM".into(),
+        },
+    );
+
+    // 2. Legacy imported row whose policy_digest is NULL must fail closed and stay
+    //    ManualReconciliationRequired.
+    let intent_legacy =
+        TestEnv::build_intent("owner/repo", "main", "reconcile failed legacy", None);
+    let approval_legacy = env.sign_approval(
+        "owner/repo",
+        "main",
+        "reconcile failed legacy",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let session_legacy = "sessions/legacy-failed-1".to_string();
+    let stored_legacy_req = serde_json::json!({
+        "repo": "owner/repo",
+        "branch": "main",
+        "prompt": "reconcile failed legacy",
+        "parameters_bytes": intent_legacy.parameters,
+        "request_identity": intent_legacy.request_identity,
+        "policy_digest": env.policy_digest,
+        "created_at_secs": intent_legacy.created_at.0,
+        "approvals": [{
+            "key_id": approval_legacy.key_id,
+            "signature": hex::decode(&approval_legacy.signature_hex).unwrap(),
+        }],
+    });
+    let legacy_json_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-daemon-legacy-failed-{}.json",
+        std::process::id()
+    ));
+    let legacy_json = serde_json::json!({
+        intent_legacy.operation_id().to_hex(): {
+            "parameters_digest": intent_legacy.parameters_digest(),
+            "status": "ManualReconciliationRequired",
+            "conflicted": false,
+            "response": null,
+            "lease_id": "lease-legacy-failed",
+            "lease_expires_at": null,
+            "policy_digest": null,
+            "safety_clearance_hash": null,
+            "session_name": session_legacy,
+            "session_url": null,
+            "failure_reason": "legacy crash",
+            "request_payload": serde_json::to_vec(&stored_legacy_req).unwrap()
+        }
+    });
+    std::fs::write(&legacy_json_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    let import_report = sqlite.import_legacy_json_file(&legacy_json_path).unwrap();
+    assert_eq!(import_report.imported, 1);
+    if let Some(backup) = import_report.backup_path {
+        let _ = std::fs::remove_file(backup);
+    }
+    let _ = std::fs::remove_file(&legacy_json_path);
+
+    env.executor.set_poll_status(
+        &session_legacy,
+        RemoteSessionStatus::Failed {
+            reason: "remote failed on legacy row".into(),
+        },
+    );
+
+    let reconcile_resp = service.handle_reconcile().await;
+    let outcomes = match reconcile_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+
+    let ok_hex = intent_ok.operation_id().to_hex();
+    let legacy_hex = intent_legacy.operation_id().to_hex();
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::Failed { operation_id, .. } if *operation_id == ok_hex
+    )));
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
+            if *operation_id == legacy_hex
+                && (reason.contains("policy_digest")
+                    || reason.contains("reconciliation lease authorization rejected"))
+    )));
+
+    assert_eq!(
+        sqlite.get_status(&intent_ok.operation_id()).unwrap(),
+        Some(Status::Failed)
+    );
+    assert_eq!(
+        sqlite.get_status(&intent_legacy.operation_id()).unwrap(),
+        Some(Status::ManualReconciliationRequired)
     );
 }
 

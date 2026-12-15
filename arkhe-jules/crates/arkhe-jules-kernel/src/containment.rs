@@ -8,8 +8,9 @@ use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
-    FileJournal, JournalEntry, JournalError, LeaseToken, SqliteJournal,
-    Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
+    __containment_internal::{mint_reconciliation_commit_proof, mint_session_promotion_proof},
+    FileJournal, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
+    SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -190,6 +191,11 @@ fn map_journal_lease_error(err: JournalError) -> ContainmentRejection {
         JournalError::PolicyDigestMismatch {
             expected, found, ..
         } => ContainmentRejection::PolicyDigestMismatch { expected, found },
+        JournalError::SafetyClearanceMismatch { .. } => {
+            ContainmentRejection::SafetyClearanceMismatch {
+                field: "safety_clearance_hash".into(),
+            }
+        }
         JournalError::PreDispatchEvidenceDigestMismatch {
             expected, found, ..
         } => ContainmentRejection::PreDispatchEvidenceDigestMismatch { expected, found },
@@ -274,7 +280,7 @@ fn verify_lease_from_entry(
         JournalEntryStatus::Leased => {
             if entry
                 .lease_expires_at
-                .is_some_and(|exp| Timestamp::now().0 > exp)
+                .is_none_or(|exp| exp <= Timestamp::now().0)
             {
                 return Err(ContainmentRejection::LeaseExpired);
             }
@@ -517,6 +523,8 @@ pub struct DispatchPermit {
     lease_token: LeaseToken,
     safety_clearance_hash: ContentHash,
     pre_dispatch_evidence_refs: Vec<ContentHash>,
+    session_promotion_proof: Option<Box<SessionPromotionProof>>,
+    reconciliation_commit_proof: Option<Box<ReconciliationCommitProof>>,
 }
 
 impl DispatchPermit {
@@ -547,6 +555,20 @@ impl DispatchPermit {
     pub fn evidence_refs(&self) -> &[ContentHash] {
         &self.pre_dispatch_evidence_refs
     }
+
+    /// Returns the sealed `SessionPromotionProof` issued by
+    /// `ContainmentGate::authorize_dispatch_with_clearance`, if this permit
+    /// originated from pre-dispatch authorization.
+    pub fn session_promotion_proof(&self) -> Option<&SessionPromotionProof> {
+        self.session_promotion_proof.as_deref()
+    }
+
+    /// Returns the sealed `ReconciliationCommitProof` issued by
+    /// `ContainmentGate::authorize_reconciliation`, if this permit
+    /// originated from reconciliation authorization.
+    pub fn reconciliation_commit_proof(&self) -> Option<&ReconciliationCommitProof> {
+        self.reconciliation_commit_proof.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -555,6 +577,7 @@ pub enum GateDecision {
     Allow {
         evidence_refs: Vec<ContentHash>,
         policy_digest: ContentHash,
+        commit_proof: ReconciliationCommitProof,
     },
     Reject(ContainmentRejection),
 }
@@ -1074,6 +1097,13 @@ impl ContainmentGate {
             return GateDecision::Reject(rejection);
         }
 
+        let session_promotion_proof = mint_session_promotion_proof(
+            op_id,
+            lease_token.clone(),
+            self.policy_digest,
+            safety_clearance_hash,
+        );
+
         GateDecision::Permit(DispatchPermit {
             operation_id: op_id,
             parameters_digest: params_digest,
@@ -1081,6 +1111,8 @@ impl ContainmentGate {
             lease_token,
             safety_clearance_hash,
             pre_dispatch_evidence_refs: evidence_refs,
+            session_promotion_proof: Some(Box::new(session_promotion_proof)),
+            reconciliation_commit_proof: None,
         })
     }
 
@@ -1172,6 +1204,13 @@ impl ContainmentGate {
             return GateDecision::Reject(rejection);
         }
 
+        let reconciliation_commit_proof = mint_reconciliation_commit_proof(
+            op_id,
+            lease.clone(),
+            self.policy_digest,
+            safety_clearance_hash,
+        );
+
         GateDecision::Permit(DispatchPermit {
             operation_id: op_id,
             parameters_digest: params_digest,
@@ -1179,6 +1218,8 @@ impl ContainmentGate {
             lease_token: lease.clone(),
             safety_clearance_hash,
             pre_dispatch_evidence_refs: evidence_refs,
+            session_promotion_proof: None,
+            reconciliation_commit_proof: Some(Box::new(reconciliation_commit_proof)),
         })
     }
 
@@ -1219,10 +1260,17 @@ impl ContainmentGate {
 
         let mut evidence_refs = permit.pre_dispatch_evidence_refs.clone();
         evidence_refs.extend(post_refs);
+        let commit_proof = mint_reconciliation_commit_proof(
+            permit.operation_id,
+            permit.lease_token.clone(),
+            self.policy_digest,
+            permit.safety_clearance_hash,
+        );
 
         GateDecision::Allow {
             evidence_refs,
             policy_digest: self.policy_digest,
+            commit_proof,
         }
     }
 

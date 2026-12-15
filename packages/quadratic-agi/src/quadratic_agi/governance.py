@@ -1544,8 +1544,8 @@ class CognitionBridgeClient:
             verify_rsi_evidence(evidence_bundle, **verify_kwargs)
             _verify_evidence_claim_bindings(
                 checkpoint_digest=checkpoint_digest,
-                profile=profile,
-                constraint_outcomes=constraint_outcomes,
+                profile=effective_profile,
+                constraint_outcomes=effective_constraints,
                 evidence_bundle=evidence_bundle,
             )
             if self._authority_client is None:
@@ -1553,8 +1553,8 @@ class CognitionBridgeClient:
             verified_lease = self._authority_client.evaluate_gate(
                 runtime_id=self.config.runtime_id,
                 checkpoint_digest=checkpoint_digest,
-                profile=profile,
-                constraint_outcomes=constraint_outcomes,
+                profile=effective_profile,
+                constraint_outcomes=effective_constraints,
                 evidence_bundle=evidence_bundle,
             )
         except GovernanceError as exc:
