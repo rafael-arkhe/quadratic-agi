@@ -19,12 +19,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from ._abi_loader import (
+    EXPECTED_ABI_SCHEMA_VERSION,
+    EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT,
+    AbiLoadError,
+    load_aegis_policy_registry_abi,
+)
+
 JUNO_MAINNET_CHAIN_ID = "juno-1"
 JUNO_SKILL_REGISTRY_CODE_ID = 5145
 JUNO_SKILL_REGISTRY_NAME = "skill-registry"
 DEFAULT_MCP_DISCOVERY_TOOL = "juno_query_skill_registry"
-EXPECTED_ABI_SCHEMA_VERSION = "agievm-abi-v1"
-EXPECTED_CONTRACT_NAME = "AegisPolicyRegistry"
+EXPECTED_CONTRACT_NAME = EXPECTED_AEGIS_POLICY_REGISTRY_CONTRACT
 
 # Constantes de rodada Keccak-f[1600] (FIPS 202 / padrão Ethereum Keccak-256 com padding 0x01).
 _KECCAK_RC: tuple[int, ...] = (
@@ -327,76 +333,24 @@ class PinnedSkillRegistryAbi:
 def load_pinned_skill_registry_abi(
     source: str | Path | Mapping[str, Any],
 ) -> PinnedSkillRegistryAbi:
-    """Carrega e valida o artefato JSON `PinnedSkillRegistry.json` exportado por `arkhe-chain`."""
-    if isinstance(source, (str, Path)):
-        path = Path(source)
-        if not path.is_file():
-            raise JunoSkillMcpError(f"Arquivo de ABI não encontrado: {path}")
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise JunoSkillMcpError(f"Falha ao ler JSON de ABI em {path}: {exc}") from exc
-    elif isinstance(source, Mapping):
-        payload = dict(source)
-    else:
-        raise JunoSkillMcpError(f"Origem de ABI inválida: {type(source).__name__}")
-
-    schema_version = str(payload.get("schema_version", ""))
-    if schema_version != EXPECTED_ABI_SCHEMA_VERSION:
-        raise JunoSkillMcpError(
-            f"schema_version incompatível: esperado {EXPECTED_ABI_SCHEMA_VERSION!r}, recebido {schema_version!r}"
+    """Carrega e valida o artefato JSON `AegisPolicyRegistry.json` exportado por `arkhe-chain`."""
+    try:
+        validated = load_aegis_policy_registry_abi(
+            source,
+            expected_contract=EXPECTED_CONTRACT_NAME,
+            expected_schema_version=EXPECTED_ABI_SCHEMA_VERSION,
         )
-
-    contract = str(payload.get("contract", ""))
-    if contract != EXPECTED_CONTRACT_NAME:
-        raise JunoSkillMcpError(
-            f"Contrato ABI incompatível: esperado {EXPECTED_CONTRACT_NAME!r}, recebido {contract!r}"
-        )
-
-    abi_entries = payload.get("abi")
-    if not isinstance(abi_entries, list) or not abi_entries:
-        raise JunoSkillMcpError("Campo `abi` ausente ou vazio em PinnedSkillRegistry.json.")
-
-    canonical_abi = json.dumps(abi_entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    computed_sha256 = hashlib.sha256(canonical_abi).hexdigest()
-    declared_sha256 = str(payload.get("abi_sha256", "")).strip().lower()
-    if declared_sha256 != computed_sha256:
-        raise JunoSkillMcpError(
-            f"Integridade de ABI violada: abi_sha256 declarado ({declared_sha256}) != calculado ({computed_sha256})."
-        )
-
-    verify_fn = None
-    for entry in abi_entries:
-        if (
-            isinstance(entry, Mapping)
-            and entry.get("type") == "function"
-            and entry.get("name") == "verifySkill"
-        ):
-            inputs = entry.get("inputs", [])
-            outputs = entry.get("outputs", [])
-            input_types = [
-                str(item.get("type", "")) for item in inputs if isinstance(item, Mapping)
-            ]
-            output_types = [
-                str(item.get("type", "")) for item in outputs if isinstance(item, Mapping)
-            ]
-            if input_types == ["bytes32", "bytes32"] and output_types == ["bool", "bytes32"]:
-                verify_fn = entry
-                break
-
-    if verify_fn is None:
-        raise JunoSkillMcpError(
-            "Função obrigatória `verifySkill(bytes32,bytes32) returns (bool,bytes32)` ausente na ABI."
-        )
+    except AbiLoadError as exc:
+        raise JunoSkillMcpError(str(exc)) from exc
 
     selector = "0x" + keccak256_bytes(b"verifySkill(bytes32,bytes32)")[:4].hex()
     return PinnedSkillRegistryAbi(
-        contract=contract,
-        schema_version=schema_version,
-        solc_version=str(payload.get("solc_version", "")),
-        evm_version=str(payload.get("evm_version", "")),
-        abi_sha256=computed_sha256,
-        abi=tuple(abi_entries),
+        contract=validated.contract,
+        schema_version=validated.schema_version,
+        solc_version=validated.solc_version,
+        evm_version=validated.evm_version,
+        abi_sha256=validated.abi_sha256,
+        abi=validated.abi,
         verify_skill_selector=selector,
     )
 

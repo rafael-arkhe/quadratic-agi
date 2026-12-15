@@ -15,6 +15,7 @@ import atexit
 import copy
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
@@ -54,6 +55,7 @@ except ImportError:  # pragma: no cover - ambiente sem extensão PyO3 compilada
 _DOMAIN_CHECKPOINT = b"AKG:COGNITIVE:CHECKPOINT:v1\0"
 _DOMAIN_LAYER_STATE = b"AKG:COGNITIVE:LAYER-STATE:v1\0"
 _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
+GATE_LEASE_DOMAIN = b"ARKHE:GOVERNANCE:GATE_LEASE:v1:"
 _RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 _RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 _VALID_RECEIPT_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
@@ -755,6 +757,8 @@ class CognitionBridgeConfig:
     pinned_sidecar_pubkey_hex: str | None = None
     sidecar_timeout_secs: float = 10.0
     trusted_rsi_pubkeys: tuple[str, ...] = ()
+    trusted_evaluator_pubkeys: tuple[str, ...] = ()
+    revoked_evaluator_pubkeys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         effective_policy = self.policy
@@ -820,6 +824,14 @@ class CognitionBridgeConfig:
         trusted_rsi_pubkeys = tuple(
             entry.strip().lower() for entry in raw_rsi_pubkeys.split(",") if entry.strip()
         )
+        raw_eval_pubkeys = os.environ.get("ARKHE_TRUSTED_EVALUATOR_PUBKEYS", "").strip()
+        trusted_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_eval_pubkeys.split(",") if entry.strip()
+        )
+        raw_revoked_eval_pubkeys = os.environ.get("ARKHE_REVOKED_EVALUATOR_PUBKEYS", "").strip()
+        revoked_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_revoked_eval_pubkeys.split(",") if entry.strip()
+        )
 
         return cls(
             runtime_id=runtime_id,
@@ -832,6 +844,10 @@ class CognitionBridgeConfig:
             max_prediction_error=max_prediction_error,
             trusted_nostr_pubkeys=trusted_nostr_pubkeys,
             trusted_rsi_pubkeys=trusted_rsi_pubkeys,
+            trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
+            revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
+            sidecar_socket_path=os.environ.get("ARKHE_GOVERNANCE_SIDECAR_SOCKET") or None,
+            pinned_sidecar_pubkey_hex=os.environ.get("ARKHE_GOVERNANCE_SIDECAR_PUBKEY_HEX") or None,
         )
 
 
@@ -1598,21 +1614,7 @@ class CognitionBridgeClient:
 
         self._seq += 1
         policy_digest = self.config.policy.digest()
-        ledger_entry_hash = blake3_hex(
-            canonical_json_bytes(
-                {
-                    "accumulator_hash": verified["accumulator_hash"],
-                    "action": decision.action,
-                    "anchor": decision.anchor,
-                    "benchmark_suite_digest": benchmark_suite_digest,
-                    "checkpoint_digest": checkpoint_digest,
-                    "evaluator_receipt_hash": evaluator_receipt_hash,
-                    "lease_id": lease_id,
-                    "policy_digest": policy_digest,
-                    "runtime_id": self.config.runtime_id,
-                }
-            )
-        )
+        steps = evidence_bundle.get("steps", []) if isinstance(evidence_bundle, Mapping) else []
         return GateVerificationResult(
             allowed=True,
             checkpoint_digest=checkpoint_digest,

@@ -151,6 +151,54 @@ def test_cli_gate_approves_and_denies(
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")
 
+    eval_sk = Ed25519PrivateKey.generate()
+    eval_pk_hex = eval_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    monkeypatch.setenv("ARKHE_TRUSTED_EVALUATOR_PUBKEYS", eval_pk_hex)
+    receipt_payload: dict[str, object] = {
+        "benchmark_suite_digest": "c" * 64,
+        "budget_ratio_e6": 100_000,
+        "checkpoint_digest": "1" * 64,
+        "constitutional_envelope": {
+            "allowed_capability_scope": ["model.update"],
+            "max_weight_delta_bps": 5000,
+            "observed_weight_delta_bps": 250,
+            "requested_capability_scope": ["model.update"],
+            "within_constitutional_bounds": True,
+        },
+        "constraint_outcomes": {"cli_gate": "pass"},
+        "delta_norm_e6": 50_000,
+        "evaluator_key_id": "eval-cli-test",
+        "evaluator_pubkey_hex": eval_pk_hex,
+        "forgetting_estimate_e6": 10_000,
+        "guardrail_policy_delta": {
+            "previous_min_quorum": 2,
+            "previous_required_invariants": ["INV-ARKHE-15"],
+            "proposed_min_quorum": 2,
+            "proposed_required_invariants": ["INV-ARKHE-15"],
+            "weakens_rejecting_guardrail": False,
+        },
+        "issued_at": 1_700_000_000,
+        "metacognitive_profile": {
+            "error_recovery": "pass",
+            "metacognitive_accuracy": "pass",
+        },
+        "parent_digest": "b" * 64,
+        "receipt_id": "eval-cli-1",
+        "schema_version": "arkhe.eval.receipt.v1",
+        "step_metrics": {
+            "entropy_e6": 1_000_000,
+            "loss_after_e6": 100_000,
+            "loss_before_e6": 120_000,
+            "loss_delta_e6": -20_000,
+            "weight_norm_e6": 2_000_000,
+        },
+    }
+    receipt_payload["signature_hex"] = eval_sk.sign(
+        b"ARKHE:EVAL:RECEIPT:v1\x00" + gov_mod.canonical_json_bytes(receipt_payload)
+    ).hex()
+    receipt_path = tmp_path / "receipt.json"
+    receipt_path.write_text(json.dumps(receipt_payload), encoding="utf-8")
+
     ok_dir = _write_dual_op_worker(tmp_path / "worker_ok", l4_allowed=True, verify_ok=True)
     monkeypatch.setenv("ARKHE_RUNTIME_DIR", ok_dir)
     rc_ok = cli.main(
@@ -160,6 +208,8 @@ def test_cli_gate_approves_and_denies(
             str(bundle_path),
             "--checkpoint-digest",
             "1" * 64,
+            "--evaluation-receipt",
+            str(receipt_path),
             "--json",
         ]
     )
@@ -177,6 +227,8 @@ def test_cli_gate_approves_and_denies(
             str(bundle_path),
             "--checkpoint-digest",
             "1" * 64,
+            "--evaluation-receipt",
+            str(receipt_path),
         ]
     )
     err_deny = capsys.readouterr().err

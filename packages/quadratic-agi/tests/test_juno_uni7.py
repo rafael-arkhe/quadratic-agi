@@ -25,6 +25,8 @@ from quadratic_agi.juno_uni7 import (
 AGENT_REGISTRY_ADDR = "juno1agentregistryuni7pilot000000000000000000000000"
 TASK_LEDGER_ADDR = "juno1taskledgeruni7pilot00000000000000000000000000"
 ESCROW_ADDR = "juno1escrowuni7pilot000000000000000000000000000000"
+TASK_LEDGER_CODE_ID = 71
+ESCROW_CODE_ID = 72
 UNI7_REST_URL = "https://api.uni.junonetwork.io"
 
 
@@ -80,6 +82,8 @@ def _make_config(**overrides: Any) -> JunoUni7Config:
         "agent_registry_address": AGENT_REGISTRY_ADDR,
         "task_ledger_address": TASK_LEDGER_ADDR,
         "escrow_address": ESCROW_ADDR,
+        "task_ledger_code_id": TASK_LEDGER_CODE_ID,
+        "escrow_code_id": ESCROW_CODE_ID,
     }
     params.update(overrides)
     return JunoUni7Config(**params)
@@ -120,7 +124,11 @@ def test_queries_agent_registry_task_ledger_and_escrow_on_uni7() -> None:
 
     transport = MockJunoTransport(
         network="uni-7",
-        contract_code_ids={AGENT_REGISTRY_ADDR: 69},
+        contract_code_ids={
+            AGENT_REGISTRY_ADDR: 69,
+            TASK_LEDGER_ADDR: TASK_LEDGER_CODE_ID,
+            ESCROW_ADDR: ESCROW_CODE_ID,
+        },
         smart_responses={
             (AGENT_REGISTRY_ADDR, agent_query): {
                 "agent": {
@@ -249,6 +257,101 @@ def test_fails_closed_on_malformed_or_missing_contract_config() -> None:
 
     with pytest.raises(JunoQueryError):
         reader.query_escrow("escrow-1")
+
+
+def test_fails_closed_on_missing_or_non_boolean_active_field() -> None:
+    """Falha fechada quando `active` está ausente ou não é booleano em `agent-registry`."""
+    agent_missing_query = json.dumps(
+        {"get_agent": {"agent_id": "agent-no-active"}}, sort_keys=True, separators=(",", ":")
+    )
+    agent_str_query = json.dumps(
+        {"get_agent": {"agent_id": "agent-str-active"}}, sort_keys=True, separators=(",", ":")
+    )
+    agent_int_query = json.dumps(
+        {"get_agent": {"agent_id": "agent-int-active"}}, sort_keys=True, separators=(",", ":")
+    )
+    transport = MockJunoTransport(
+        network="uni-7",
+        contract_code_ids={AGENT_REGISTRY_ADDR: 69},
+        smart_responses={
+            (AGENT_REGISTRY_ADDR, agent_missing_query): {
+                "agent_id": "agent-no-active",
+                "trust_score": 800_000,
+                "last_verified_at": 1765600000,
+            },
+            (AGENT_REGISTRY_ADDR, agent_str_query): {
+                "agent_id": "agent-str-active",
+                "trust_score": 800_000,
+                "last_verified_at": 1765600000,
+                "active": "true",
+            },
+            (AGENT_REGISTRY_ADDR, agent_int_query): {
+                "agent_id": "agent-int-active",
+                "trust_score": 800_000,
+                "last_verified_at": 1765600000,
+                "active": 1,
+            },
+        },
+    )
+    reader = JunoUni7Reader(_make_config(), transport=transport)
+
+    for bad_id in ("agent-no-active", "agent-str-active", "agent-int-active"):
+        with pytest.raises(JunoQueryError, match="active"):
+            reader.query_agent_record(bad_id)
+
+
+def test_fails_closed_on_missing_or_mismatched_task_ledger_and_escrow_code_id() -> None:
+    """Verifica `code_id` em `task-ledger` e `escrow` antes de executar consultas smart."""
+    task_query = json.dumps(
+        {"get_task": {"task_id": "task-42"}}, sort_keys=True, separators=(",", ":")
+    )
+    escrow_query = json.dumps(
+        {"get_escrow": {"escrow_id": "escrow-99"}}, sort_keys=True, separators=(",", ":")
+    )
+
+    # Configuração sem code_id falha fechada antes de qualquer chamada de rede.
+    no_code_id_transport = MockJunoTransport(network="uni-7")
+    no_code_id_reader = JunoUni7Reader(
+        _make_config(task_ledger_code_id=None, escrow_code_id=None),
+        transport=no_code_id_transport,
+    )
+    with pytest.raises(JunoCodeIdMismatchError, match="task_ledger_code_id"):
+        no_code_id_reader.query_task_ledger("task-42")
+    with pytest.raises(JunoCodeIdMismatchError, match="escrow_code_id"):
+        no_code_id_reader.query_escrow("escrow-99")
+    assert no_code_id_transport.calls == []
+
+    # code_id inválido na configuração é rejeitado em __post_init__.
+    with pytest.raises(JunoCodeIdMismatchError):
+        _make_config(task_ledger_code_id=0)
+    with pytest.raises(JunoCodeIdMismatchError):
+        _make_config(escrow_code_id=True)  # type: ignore[arg-type]
+
+    # Divergência de code_id remoto em task-ledger e escrow bloqueia antes de /smart/.
+    mismatch_transport = MockJunoTransport(
+        network="uni-7",
+        contract_code_ids={
+            AGENT_REGISTRY_ADDR: 69,
+            TASK_LEDGER_ADDR: 999,
+            ESCROW_ADDR: 888,
+        },
+        smart_responses={
+            (TASK_LEDGER_ADDR, task_query): {"task_id": "task-42", "status": "OPEN"},
+            (ESCROW_ADDR, escrow_query): {
+                "escrow_id": "escrow-99",
+                "status": "LOCKED",
+                "amount": 100,
+                "denom": "ujunox",
+            },
+        },
+    )
+    mismatch_reader = JunoUni7Reader(_make_config(), transport=mismatch_transport)
+
+    with pytest.raises(JunoCodeIdMismatchError):
+        mismatch_reader.query_task_ledger("task-42")
+    with pytest.raises(JunoCodeIdMismatchError):
+        mismatch_reader.query_escrow("escrow-99")
+    assert all("/smart/" not in call for call in mismatch_transport.calls)
 
 
 def test_governance_ipc_isolation_strips_juno_urls_and_credentials(

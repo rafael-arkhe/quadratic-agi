@@ -98,6 +98,12 @@ def main(argv=None):
         help="Objetivo externo opcional enviado à ponte cognitiva",
     )
     p_gate.add_argument(
+        "--evaluation-receipt",
+        type=str,
+        default=None,
+        help="Caminho opcional para o arquivo JSON do recibo assinado do avaliador isolado",
+    )
+    p_gate.add_argument(
         "--json",
         action="store_true",
         dest="json_output",
@@ -138,6 +144,25 @@ def main(argv=None):
             )
             return 1
 
+        raw_receipt: dict | None = None
+        if args.evaluation_receipt:
+            receipt_path = Path(args.evaluation_receipt)
+            try:
+                parsed_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(
+                    f"[ERRO] Não foi possível ler o recibo de avaliação '{receipt_path}': {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            if not isinstance(parsed_receipt, dict):
+                print(
+                    f"[ERRO] Recibo de avaliação '{receipt_path}' deve ser um objeto JSON.",
+                    file=sys.stderr,
+                )
+                return 1
+            raw_receipt = parsed_receipt
+
         config = CognitionBridgeConfig.from_env(runtime_id=args.runtime_id)
         client = CognitionBridgeClient(config)
         try:
@@ -146,6 +171,7 @@ def main(argv=None):
                 profile=MetacognitiveProfile(),
                 constraint_outcomes={"cli_gate": VerificationOutcome.PASS},
                 evidence_bundle=raw_bundle,
+                evaluation_receipt=raw_receipt,
                 external_goal=args.external_goal,
             )
         except GovernanceError as exc:

@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._abi_loader import AbiLoadError, load_aegis_policy_registry_abi
+
 JUNO_MAINNET_CHAIN_ID = "juno-1"
 JUNO_SKILL_REGISTRY_CODE_ID = 5145
 DEFAULT_JUNO_LCD_URL = "https://rest.cosmos.directory/juno"
@@ -230,33 +232,15 @@ class AegisPolicyRegistryAbi:
     """Carregador e codificador determinístico para a ABI exportada `AegisPolicyRegistry.json`."""
 
     def __init__(self, payload: Mapping[str, Any]) -> None:
-        if payload.get("contract") != "AegisPolicyRegistry":
-            raise McpDiscoveryError(
-                f"ABI incompatível: esperado contrato 'AegisPolicyRegistry', obtido {payload.get('contract')!r}."
-            )
-        abi = payload.get("abi")
-        if not isinstance(abi, list) or not abi:
-            raise McpDiscoveryError("Campo 'abi' ausente ou vazio em AegisPolicyRegistry.json.")
+        try:
+            validated = load_aegis_policy_registry_abi(payload)
+        except AbiLoadError as exc:
+            raise McpDiscoveryError(str(exc)) from exc
 
-        expected_sha256 = payload.get("abi_sha256")
-        if not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
-            raise McpDiscoveryError("Campo 'abi_sha256' inválido em AegisPolicyRegistry.json.")
-        computed_sha256 = hashlib.sha256(
-            json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        if computed_sha256 != expected_sha256:
-            raise McpDiscoveryError(
-                f"Falha de integridade em AegisPolicyRegistry.json: esperado {expected_sha256}, obtido {computed_sha256}."
-            )
-
-        self.schema_version = str(payload.get("schema_version", ""))
-        self.abi_sha256 = expected_sha256
-        self.abi = abi
-        self._verify_skill_entry = self._find_function(
-            "verifySkill",
-            expected_inputs=("bytes32", "bytes32"),
-            expected_outputs=("bool", "bytes32"),
-        )
+        self.schema_version = validated.schema_version
+        self.abi_sha256 = validated.abi_sha256
+        self.abi = list(validated.abi)
+        self._verify_skill_entry = validated.verify_skill_entry
         self.verify_skill_selector = "0x" + keccak256(b"verifySkill(bytes32,bytes32)")[:4].hex()
 
     @classmethod

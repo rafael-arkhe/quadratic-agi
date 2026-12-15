@@ -1,4 +1,4 @@
-"""Testes unitários e de integração do cliente MCP Juno (`juno-1`, `codeId 5145`) e verificação de ABI `PinnedSkillRegistry`."""
+"""Testes unitários e de integração do cliente MCP Juno (`juno-1`, `codeId 5145`) e verificação de ABI `AegisPolicyRegistry`."""
 
 from __future__ import annotations
 
@@ -41,12 +41,16 @@ _MINIMAL_PINNED_SKILL_REGISTRY_ABI: list[dict[str, Any]] = [
 ]
 
 
-def _make_abi_artifact(abi: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def _make_abi_artifact(
+    abi: list[dict[str, Any]] | None = None,
+    *,
+    contract: str = "AegisPolicyRegistry",
+) -> dict[str, Any]:
     entries = _MINIMAL_PINNED_SKILL_REGISTRY_ABI if abi is None else abi
     canonical = json.dumps(entries, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return {
         "schema_version": "agievm-abi-v1",
-        "contract": "PinnedSkillRegistry",
+        "contract": contract,
         "solc_version": "0.8.28",
         "evm_version": "cancun",
         "abi_sha256": hashlib.sha256(canonical).hexdigest(),
@@ -132,18 +136,28 @@ def test_keccak256_and_reason_codes_match_solidity_constants() -> None:
 
 def test_load_pinned_skill_registry_abi_validates_integrity_and_real_export(tmp_path: Path) -> None:
     """Valida carregamento determinístico da ABI, seletor `0x373d8e40` e rejeição de adulteração."""
-    abi_file = tmp_path / "PinnedSkillRegistry.json"
+    abi_file = tmp_path / "AegisPolicyRegistry.json"
     abi_file.write_text(json.dumps(_make_abi_artifact()), encoding="utf-8")
 
     loaded = load_pinned_skill_registry_abi(abi_file)
-    assert loaded.contract == "PinnedSkillRegistry"
+    assert loaded.contract == "AegisPolicyRegistry"
     assert loaded.verify_skill_selector == "0x373d8e40"
+
+    # Nome de contrato incompatível deve falhar fechado.
+    with pytest.raises(JunoSkillMcpError, match="Contrato ABI incompatível"):
+        load_pinned_skill_registry_abi(_make_abi_artifact(contract="PinnedSkillRegistry"))
 
     # Adulteração de `abi_sha256` deve falhar fechado.
     tampered = _make_abi_artifact()
     tampered["abi_sha256"] = "0" * 64
     with pytest.raises(JunoSkillMcpError, match="Integridade de ABI violada"):
         load_pinned_skill_registry_abi(tampered)
+
+    # Valida a fixture canônica de `AegisPolicyRegistry.json` do pacote.
+    fixture_abi = Path(__file__).resolve().parent / "fixtures" / "AegisPolicyRegistry.json"
+    fixture_loaded = load_pinned_skill_registry_abi(fixture_abi)
+    assert fixture_loaded.contract == "AegisPolicyRegistry"
+    assert fixture_loaded.verify_skill_selector == "0x373d8e40"
 
     # Quando `arkhe-chain` estiver presente lado a lado no workspace, valida também o JSON real exportado.
     sibling_abi = (
@@ -152,11 +166,11 @@ def test_load_pinned_skill_registry_abi_validates_integrity_and_real_export(tmp_
         / "contracts"
         / "agievm"
         / "abi"
-        / "PinnedSkillRegistry.json"
+        / "AegisPolicyRegistry.json"
     )
     if sibling_abi.is_file():
         real_loaded = load_pinned_skill_registry_abi(sibling_abi)
-        assert real_loaded.contract == "PinnedSkillRegistry"
+        assert real_loaded.contract == "AegisPolicyRegistry"
         assert real_loaded.verify_skill_selector == "0x373d8e40"
 
 

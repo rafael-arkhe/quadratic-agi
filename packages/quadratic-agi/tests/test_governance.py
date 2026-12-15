@@ -117,15 +117,42 @@ def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code:
     return str(base_dir)
 
 
-def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Substitui `verify_rsi_evidence` para isolar a lógica da ponte cognitiva."""
-    monkeypatch.setattr(
-        gov_mod,
-        "verify_rsi_evidence",
-        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
-            "accumulator_hash": "a" * 64,
-            "winding_index": 1,
-            "invariant_roots_count": 1,
+def _sign_test_lease(
+    sk: Ed25519PrivateKey,
+    *,
+    runtime_id: str,
+    checkpoint_digest: str,
+    allowed: bool = True,
+    action: str = "continue",
+    lease_id: str = "gate-lease-1",
+    evidence_hash: str = "a" * 64,
+    ledger_entry_hash: str = "b" * 64,
+    ttl_secs: int = 300,
+) -> dict[str, Any]:
+    now = int(time.time())
+    expires_at = now + ttl_secs
+    payload = {
+        "action": action,
+        "allowed": allowed,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "expires_at": expires_at,
+        "issued_at": now,
+        "lease_id": lease_id,
+        "ledger_entry_hash": ledger_entry_hash,
+        "runtime_id": runtime_id,
+    }
+    digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical_json_bytes(payload)).digest()
+    sig_hex = sk.sign(digest).hex()
+    return {
+        "lease_id": lease_id,
+        "runtime_id": runtime_id,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "decision": {
+            "allowed": allowed,
+            "action": action,
+            "reason": "approved by test Rust authority",
         },
         "issued_at": now,
         "expires_at": expires_at,
@@ -136,6 +163,15 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fornece uma autoridade de teste assinada com Ed25519 real para isolar a lógica cognitiva."""
+    monkeypatch.setattr(
+        gov_mod,
+        "verify_rsi_evidence",
+        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
+            "accumulator_hash": "a" * 64,
+            "winding_index": 1,
+            "invariant_roots_count": 1,
+        },
+    )
     sk = Ed25519PrivateKey.generate()
     pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     seq = {"n": 0}
@@ -162,6 +198,11 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     ) -> None:
         if authority_client is None:
             authority_client = RustGovernanceAuthorityClient("/tmp/test-sidecar.sock", pk_hex)
+        if policy is None and (config is None or not config.trusted_evaluator_pubkeys):
+            from dataclasses import replace as _dc_replace
+
+            base_policy = config.policy if config is not None else VerificationPolicy.strict()
+            policy = _dc_replace(base_policy, require_evaluator_receipt=False)
         orig_init(self, config, policy=policy, authority_client=authority_client)
 
     monkeypatch.setattr(CognitionBridgeClient, "__init__", _patched_init)
@@ -716,6 +757,7 @@ def test_verify_rsi_evidence_delegates_with_mandatory_policy_allowlist(
 def test_cognition_bridge_config_from_env_and_gate_propagate_trusted_pubkeys(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    _stub_rsi_evidence(monkeypatch)
     valid_pk = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
     monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", valid_pk)
 

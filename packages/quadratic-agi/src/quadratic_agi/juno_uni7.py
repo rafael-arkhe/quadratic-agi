@@ -322,7 +322,11 @@ class JunoUni7Reader:
         last_verified_at = _parse_non_negative_int(
             record.get("last_verified_at"), "last_verified_at"
         )
-        active = bool(record.get("active", True))
+        active = record.get("active")
+        if not isinstance(active, bool):
+            raise JunoQueryError(
+                f"Campo 'active' ausente ou não booleano para agent_id={agent_id!r}: {active!r}."
+            )
 
         return AgentTrustRecord(
             agent_id=str(record.get("agent_id", agent_id)),
@@ -335,15 +339,18 @@ class JunoUni7Reader:
         )
 
     def query_task_ledger(self, task_id: str) -> TaskLedgerRecord:
-        """Consulta estado de tarefa no contrato `task-ledger` em `uni-7`."""
+        """Consulta estado de tarefa no contrato `task-ledger` em `uni-7` após verificar `code_id`."""
         if not self.config.task_ledger_address:
             raise JunoQueryError("task_ledger_address não configurado no JunoUni7Config.")
+        if self.config.task_ledger_code_id is None:
+            raise JunoCodeIdMismatchError("task_ledger_code_id não configurado no JunoUni7Config.")
         if not isinstance(task_id, str) or not task_id.strip():
             raise JunoQueryError("task_id deve ser uma string não vazia.")
 
         data = self.query_contract_smart(
             self.config.task_ledger_address,
             {"get_task": {"task_id": task_id}},
+            expected_code_id=self.config.task_ledger_code_id,
         )
         record = data.get("task") if isinstance(data.get("task"), Mapping) else data
 
@@ -365,15 +372,18 @@ class JunoUni7Reader:
         )
 
     def query_escrow(self, escrow_id: str) -> EscrowRecord:
-        """Consulta estado de custódia no contrato `escrow` em `uni-7`."""
+        """Consulta estado de custódia no contrato `escrow` em `uni-7` após verificar `code_id`."""
         if not self.config.escrow_address:
             raise JunoQueryError("escrow_address não configurado no JunoUni7Config.")
+        if self.config.escrow_code_id is None:
+            raise JunoCodeIdMismatchError("escrow_code_id não configurado no JunoUni7Config.")
         if not isinstance(escrow_id, str) or not escrow_id.strip():
             raise JunoQueryError("escrow_id deve ser uma string não vazia.")
 
         data = self.query_contract_smart(
             self.config.escrow_address,
             {"get_escrow": {"escrow_id": escrow_id}},
+            expected_code_id=self.config.escrow_code_id,
         )
         record = data.get("escrow") if isinstance(data.get("escrow"), Mapping) else data
 
