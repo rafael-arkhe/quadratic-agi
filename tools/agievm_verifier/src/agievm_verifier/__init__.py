@@ -68,8 +68,6 @@ from .abi import (
 from .client import (
     ReceiptVerificationError,
     ReceiptVerificationResult,
-    SignedActionRequest,
-    build_signed_action_request,
     extract_receipt_anchored_event,
     verify_stage0_receipt,
 )
@@ -122,8 +120,6 @@ __all__ = [
     "ReceiptAnchoredEvent",
     "ReceiptVerificationError",
     "ReceiptVerificationResult",
-    "SignedActionRequest",
-    "build_signed_action_request",
     "bytes_to_hex",
     "canonical_abi_type",
     "canonical_signature",

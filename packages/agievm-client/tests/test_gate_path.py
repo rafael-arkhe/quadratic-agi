@@ -3,13 +3,7 @@
 from __future__ import annotations
 
 import ast
-import http.server
-import json
-import subprocess
-import sys
-import threading
 from pathlib import Path
-from typing import Any, Self
 
 from agievm_client import (
     ARBITRUM_SEPOLIA_CHAIN_ID,
@@ -32,12 +26,9 @@ from agievm_client import (
     verify_ecdsa_signature,
     verify_pinned_abis,
 )
-from eth_abi import decode as abi_decode
-from eth_abi import encode as abi_encode
 from web3 import Web3
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-VERIFY_RECEIPT_SCRIPT = PACKAGE_ROOT / "scripts" / "verify_receipt.py"
 SRC_ROOT = PACKAGE_ROOT / "src" / "agievm_client"
 
 SIGNER_PK = "0x" + f"{0xA11CE:064x}"
@@ -80,98 +71,6 @@ def _build_client() -> ActionGateClient:
         gate_version=DEFAULT_GATE_VERSION,
         policy_id=DEFAULT_POLICY_ID,
     )
-
-
-class _MockArbitrumSepoliaRPC:
-    """Servidor JSON-RPC HTTP local simulando `IChatModel.replay` e `ModelRegistry.resolve`."""
-
-    REPLAY_SELECTOR = bytes(Web3.keccak(text="replay(bytes,bytes32)"))[:4]
-    RESOLVE_SELECTOR = bytes(Web3.keccak(text="resolve(bytes32)"))[:4]
-
-    def __init__(self, *, reply_override: bytes | None = None) -> None:
-        self.reply_override = reply_override
-        self.replay_calls: list[tuple[bytes, bytes]] = []
-        self._server: http.server.ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
-        self.url: str = ""
-
-    def _handle_eth_call(self, call_obj: dict[str, Any]) -> str:
-        to_addr = Web3.to_checksum_address(call_obj["to"])
-        data_hex = call_obj.get("data") or call_obj.get("input") or "0x"
-        calldata = bytes.fromhex(data_hex.removeprefix("0x"))
-        selector = calldata[:4]
-        payload = calldata[4:]
-
-        if to_addr == MODEL_REGISTRY_ADDRESS and selector == self.RESOLVE_SELECTOR:
-            (requested_model_id,) = abi_decode(["bytes32"], payload)
-            resolved = MODEL_ADDRESS if requested_model_id == MODEL_ID else "0x" + "00" * 20
-            return "0x" + abi_encode(["address"], [resolved]).hex()
-
-        if to_addr == MODEL_ADDRESS and selector == self.REPLAY_SELECTOR:
-            prompt, seed = abi_decode(["bytes", "bytes32"], payload)
-            self.replay_calls.append((bytes(prompt), bytes(seed)))
-            reply = self.reply_override if self.reply_override is not None else DEFAULT_REPLY
-            encoded = abi_encode(
-                ["(bytes,bytes,bytes32)"],
-                [(bytes(prompt), reply, bytes(seed))],
-            )
-            return "0x" + encoded.hex()
-
-        raise ValueError(
-            f"Chamada eth_call não suportada: to={to_addr}, selector=0x{selector.hex()}"
-        )
-
-    def __enter__(self) -> Self:
-        rpc = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                req = json.loads(self.rfile.read(length).decode("utf-8"))
-                method = req.get("method")
-                req_id = req.get("id", 1)
-
-                try:
-                    if method == "eth_chainId":
-                        result = hex(ARBITRUM_SEPOLIA_CHAIN_ID)
-                    elif method == "eth_call":
-                        result = rpc._handle_eth_call(req["params"][0])
-                    else:
-                        raise ValueError(f"Método RPC não suportado: {method}")
-                    body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode(
-                        "utf-8"
-                    )
-                except (KeyError, TypeError, ValueError) as exc:
-                    body = json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32000, "message": str(exc)},
-                        }
-                    ).encode("utf-8")
-
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = self._server.server_address[1]
-        self.url = f"http://127.0.0.1:{port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
 
 
 def test_pinned_abis_match_arkhe_chain_hashes() -> None:
@@ -449,103 +348,6 @@ def test_s2_unsupported_scheme_and_replay_nonce_never_call_chat() -> None:
     assert sim.chat_call_count == 0
 
 
-def test_s3_verify_receipt_cli_rederives_seed_model_id_and_checks_replay(
-    tmp_path: Path,
-) -> None:
-    client = _build_client()
-    sim = _build_simulator()
-
-    request = client.sign_action(
-        private_key=SIGNER_PK,
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=1,
-        prompt=PROMPT,
-    )
-    result = sim.execute_action(
-        proposal_hash=request.proposal_hash,
-        model_id=request.model_id,
-        nonce=request.nonce,
-        prompt=request.prompt,
-        signature=request.signature,
-        pubkey=request.pubkey,
-        signature_scheme=request.signature_scheme,
-    )
-    receipt = client.build_receipt(
-        request=request,
-        result=result,
-        model_address=MODEL_ADDRESS,
-        model_name=MODEL_NAME,
-        seed_salt=SEED_SALT,
-        model_registry_address=MODEL_REGISTRY_ADDRESS,
-    )
-
-    receipt_path = tmp_path / "stage0_receipt.json"
-    receipt_path.write_text(json.dumps(receipt.to_dict(), indent=2), encoding="utf-8")
-
-    with _MockArbitrumSepoliaRPC() as rpc:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(VERIFY_RECEIPT_SCRIPT),
-                "--receipt",
-                str(receipt_path),
-                "--rpc-url",
-                rpc.url,
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-        parsed = json.loads(proc.stdout)
-        assert parsed["valid"] is True
-        assert parsed["model_id"] == "0x" + MODEL_ID.hex()
-        assert parsed["chat_seed"] == "0x" + result.chat_seed.hex()
-        assert parsed["receipt_hash"] == "0x" + result.receipt_hash.hex()
-        assert len(rpc.replay_calls) == 1
-        assert rpc.replay_calls[0] == (PROMPT, result.chat_seed)
-
-        # Recibo adulterado em chat_seed deve falhar com código de saída diferente de zero
-        tampered = receipt.to_dict()
-        tampered["chat_seed"] = "0x" + ("ff" * 32)
-        tampered_path = tmp_path / "tampered_receipt.json"
-        tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
-
-        bad_proc = subprocess.run(
-            [
-                sys.executable,
-                str(VERIFY_RECEIPT_SCRIPT),
-                "--receipt",
-                str(tampered_path),
-                "--rpc-url",
-                rpc.url,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert bad_proc.returncode != 0
-
-    # Divergência na resposta on-chain de replay() também deve falhar
-    with _MockArbitrumSepoliaRPC(reply_override=b"resposta-adulterada") as bad_rpc:
-        mismatch_proc = subprocess.run(
-            [
-                sys.executable,
-                str(VERIFY_RECEIPT_SCRIPT),
-                "--receipt",
-                str(receipt_path),
-                "--rpc-url",
-                bad_rpc.url,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert mismatch_proc.returncode != 0
-
-
 def _collect_imported_modules(file_path: Path) -> list[str]:
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     imports: list[str] = []
@@ -558,15 +360,8 @@ def _collect_imported_modules(file_path: Path) -> list[str]:
     return imports
 
 
-def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
-    assert VERIFY_RECEIPT_SCRIPT.is_file()
-    imported = _collect_imported_modules(VERIFY_RECEIPT_SCRIPT)
-    forbidden = [mod for mod in imported if mod.startswith("arkhe")]
-    assert forbidden == [], (
-        f"Importações proibidas 'arkhe*' encontradas em verify_receipt.py: {forbidden}"
-    )
-
-    # Confirma também que nenhum módulo do pacote agievm_client importa arkhe*
+def test_agievm_client_has_zero_arkhe_imports_ast() -> None:
+    assert not (PACKAGE_ROOT / "scripts" / "verify_receipt.py").exists()
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
         pkg_imports = _collect_imported_modules(py_file)
         pkg_forbidden = [mod for mod in pkg_imports if mod.startswith("arkhe")]

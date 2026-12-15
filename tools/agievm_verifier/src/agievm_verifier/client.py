@@ -1,4 +1,4 @@
-"""Cliente S1/S3 do AGIEVM Stage 0 sobre JSON-RPC puro."""
+"""Cliente verificador S3 (zero-web3) do AGIEVM sobre JSON-RPC puro."""
 
 from __future__ import annotations
 
@@ -8,43 +8,28 @@ from typing import Any
 from .abi import (
     SELECTOR_MODEL_REGISTRY,
     Answer,
-    ReasonCodes,
     ReceiptAnchoredEvent,
     bytes_to_hex,
-    compute_message_hash_local,
     compute_receipt_hash,
     decode_address,
     decode_answer,
     decode_receipt_anchored_log,
     decode_resolve,
-    encode_execute_action,
     encode_replay,
     encode_resolve,
     hex_to_bytes,
     keccak256,
 )
 from .rpc import JsonRpcClient
-from .signing import derive_signer_address, sign_digest_low_s
 
 
 class ReceiptVerificationError(ValueError):
-    """Erro levantado quando a verificação S3 de um recibo Stage 0 falha."""
-
-
-@dataclass(frozen=True)
-class SignedActionRequest:
-    """Requisição S1 pronta para envio ao contrato `ActionGate.executeAction`."""
-
-    message_hash: bytes
-    signature: bytes
-    pubkey: bytes
-    signature_scheme: bytes
-    calldata: bytes
+    """Erro levantado quando a verificação S3 de um recibo AGIEVM falha."""
 
 
 @dataclass(frozen=True)
 class ReceiptVerificationResult:
-    """Resultado consolidado da verificação S3 de um recibo Stage 0."""
+    """Resultado consolidado da verificação S3 de um recibo AGIEVM."""
 
     tx_hash: str
     gate_address: str
@@ -53,51 +38,6 @@ class ReceiptVerificationResult:
     replay_answer: Answer
     computed_reply_hash: bytes
     computed_receipt_hash: bytes | None
-
-
-def build_signed_action_request(
-    *,
-    chain_id: int,
-    gate_address: str,
-    gate_version: bytes | str,
-    policy_id: bytes | str,
-    proposal_hash: bytes | str,
-    model_id: bytes | str,
-    nonce: int,
-    prompt: bytes,
-    private_key: bytes | str,
-    signature_scheme: bytes | str = ReasonCodes.SCHEME_ECDSA_SECP256K1,
-) -> SignedActionRequest:
-    """Constrói e assina (S1) uma chamada `ActionGate.executeAction` com low-s estrito."""
-    digest = compute_message_hash_local(
-        chain_id=chain_id,
-        gate_address=gate_address,
-        gate_version=gate_version,
-        policy_id=policy_id,
-        proposal_hash=proposal_hash,
-        model_id=model_id,
-        nonce=nonce,
-        prompt=prompt,
-    )
-    signature = sign_digest_low_s(private_key, digest)
-    pubkey = derive_signer_address(private_key)
-    scheme_bytes = hex_to_bytes(signature_scheme, expected_len=32)
-    calldata = encode_execute_action(
-        proposal_hash=proposal_hash,
-        model_id=model_id,
-        nonce=nonce,
-        prompt=prompt,
-        signature=signature,
-        pubkey=pubkey,
-        signature_scheme=scheme_bytes,
-    )
-    return SignedActionRequest(
-        message_hash=digest,
-        signature=signature,
-        pubkey=pubkey,
-        signature_scheme=scheme_bytes,
-        calldata=calldata,
-    )
 
 
 def extract_receipt_anchored_event(

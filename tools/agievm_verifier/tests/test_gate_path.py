@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,6 @@ from agievm_verifier.abi import (
 )
 from agievm_verifier.client import (
     ReceiptVerificationError,
-    build_signed_action_request,
     verify_stage0_receipt,
 )
 from agievm_verifier.rpc import JsonRpcClient
@@ -73,6 +73,61 @@ from agievm_verifier.signing import (
     sign_digest_low_s,
     verify_ecdsa_signature,
 )
+
+
+@dataclass(frozen=True)
+class _TestSignedRequest:
+    message_hash: bytes
+    signature: bytes
+    pubkey: bytes
+    signature_scheme: bytes
+    calldata: bytes
+
+
+def build_signed_action_request(
+    *,
+    chain_id: int,
+    gate_address: str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    prompt: bytes,
+    private_key: bytes | str,
+    signature_scheme: bytes | str = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+) -> _TestSignedRequest:
+    """Helper local de teste (S1 permanece exclusivo em `packages/agievm-client`)."""
+    digest = compute_message_hash_local(
+        chain_id=chain_id,
+        gate_address=gate_address,
+        gate_version=gate_version,
+        policy_id=policy_id,
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=nonce,
+        prompt=prompt,
+    )
+    signature = sign_digest_low_s(private_key, digest)
+    pubkey = derive_signer_address(private_key)
+    scheme_bytes = hex_to_bytes(signature_scheme, expected_len=32)
+    calldata = encode_execute_action(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=nonce,
+        prompt=prompt,
+        signature=signature,
+        pubkey=pubkey,
+        signature_scheme=scheme_bytes,
+    )
+    return _TestSignedRequest(
+        message_hash=digest,
+        signature=signature,
+        pubkey=pubkey,
+        signature_scheme=scheme_bytes,
+        calldata=calldata,
+    )
+
 
 VERIFIER_ROOT = Path(__file__).resolve().parents[1]
 VERIFY_RECEIPT_SCRIPT = VERIFIER_ROOT / "verify_receipt.py"

@@ -130,82 +130,6 @@ class TypedGateExecutionResult:
     skill_hash: bytes
 
 
-@dataclass(frozen=True)
-class Stage0Receipt:
-    """Recibo S3 serializável em JSON para auditoria externa via `verify_receipt.py`."""
-
-    chain_id: int
-    gate_address: str
-    model_address: str
-    proposal_hash: bytes
-    model_id: bytes
-    nonce: int
-    prompt: bytes
-    reply: bytes
-    chat_seed: bytes
-    reply_hash: bytes
-    receipt_hash: bytes
-    gate_version: bytes
-    policy_id: bytes
-    signature_scheme: bytes
-    model_name: str | None = None
-    seed_salt: bytes | None = None
-    model_registry_address: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "chain_id": self.chain_id,
-            "gate_address": Web3.to_checksum_address(self.gate_address),
-            "model_address": Web3.to_checksum_address(self.model_address),
-            "proposal_hash": _to_hex(self.proposal_hash),
-            "model_id": _to_hex(self.model_id),
-            "nonce": self.nonce,
-            "prompt": _to_hex(self.prompt),
-            "reply": _to_hex(self.reply),
-            "chat_seed": _to_hex(self.chat_seed),
-            "reply_hash": _to_hex(self.reply_hash),
-            "receipt_hash": _to_hex(self.receipt_hash),
-            "gate_version": _to_hex(self.gate_version),
-            "policy_id": _to_hex(self.policy_id),
-            "signature_scheme": _to_hex(self.signature_scheme),
-        }
-        if self.model_name is not None:
-            payload["model_name"] = self.model_name
-        if self.seed_salt is not None:
-            payload["seed_salt"] = _to_hex(self.seed_salt)
-        if self.model_registry_address is not None:
-            payload["model_registry_address"] = Web3.to_checksum_address(
-                self.model_registry_address
-            )
-        return payload
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Stage0Receipt:
-        return cls(
-            chain_id=int(data["chain_id"]),
-            gate_address=Web3.to_checksum_address(data["gate_address"]),
-            model_address=Web3.to_checksum_address(data["model_address"]),
-            proposal_hash=_from_hex(data["proposal_hash"]),
-            model_id=_from_hex(data["model_id"]),
-            nonce=int(data["nonce"]),
-            prompt=_from_hex(data["prompt"]),
-            reply=_from_hex(data["reply"]),
-            chat_seed=_from_hex(data["chat_seed"]),
-            reply_hash=_from_hex(data["reply_hash"]),
-            receipt_hash=_from_hex(data["receipt_hash"]),
-            gate_version=_from_hex(data["gate_version"]),
-            policy_id=_from_hex(data["policy_id"]),
-            signature_scheme=_from_hex(data["signature_scheme"]),
-            model_name=data.get("model_name"),
-            seed_salt=_from_hex(data["seed_salt"]) if data.get("seed_salt") else None,
-            model_registry_address=(
-                Web3.to_checksum_address(data["model_registry_address"])
-                if data.get("model_registry_address")
-                else None
-            ),
-        )
-
-
 class ChatModelClient:
     """Adaptador `web3.py` para a interface canônica `IChatModel` do whitepaper ChatEVM."""
 
@@ -346,38 +270,6 @@ class ActionGateClient:
             chat_seed=bytes(chat_seed),
             reply_hash=bytes(reply_hash),
             reply=bytes(reply),
-        )
-
-    def build_receipt(
-        self,
-        *,
-        request: SignedActionRequest,
-        result: GateExecutionResult,
-        model_address: str,
-        model_name: str | None = None,
-        seed_salt: bytes | None = None,
-        model_registry_address: str | None = None,
-    ) -> Stage0Receipt:
-        if not result.approved:
-            raise ValueError("Não é possível construir recibo S3 a partir de execução rejeitada")
-        return Stage0Receipt(
-            chain_id=self.chain_id,
-            gate_address=self.gate_address,
-            model_address=Web3.to_checksum_address(model_address),
-            proposal_hash=request.proposal_hash,
-            model_id=request.model_id,
-            nonce=request.nonce,
-            prompt=request.prompt,
-            reply=result.reply,
-            chat_seed=result.chat_seed,
-            reply_hash=result.reply_hash,
-            receipt_hash=result.receipt_hash,
-            gate_version=self.gate_version,
-            policy_id=self.policy_id,
-            signature_scheme=request.signature_scheme,
-            model_name=model_name,
-            seed_salt=seed_salt,
-            model_registry_address=model_registry_address,
         )
 
 

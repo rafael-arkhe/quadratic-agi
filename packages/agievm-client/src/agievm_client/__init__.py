@@ -17,7 +17,6 @@ from agievm_client.client import (
     SafetyEvaluation,
     SignedActionRequest,
     SignedTypedActionRequest,
-    Stage0Receipt,
     TypedGateExecutionResult,
 )
 from agievm_client.constants import (
@@ -67,7 +66,6 @@ __all__ = [
     "SafetyEvaluation",
     "SignedActionRequest",
     "SignedTypedActionRequest",
-    "Stage0Receipt",
     "TypedGateExecutionResult",
     "canonical_abi_hashes",
     "compute_message_hash",
