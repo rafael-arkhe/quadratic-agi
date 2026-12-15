@@ -88,6 +88,8 @@ class JunoUni7Config:
     task_ledger_address: str | None = None
     escrow_address: str | None = None
     timeout_secs: float = 10.0
+    task_ledger_code_id: int | None = None
+    escrow_code_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.chain_id != EXPECTED_CHAIN_ID:
@@ -104,6 +106,25 @@ class JunoUni7Config:
             raise JunoCodeIdMismatchError(
                 f"agent-registry exige code_id={EXPECTED_AGENT_REGISTRY_CODE_ID}; "
                 f"recebido: {self.agent_registry_code_id!r}."
+            )
+
+        if self.task_ledger_code_id is not None and (
+            isinstance(self.task_ledger_code_id, bool)
+            or not isinstance(self.task_ledger_code_id, int)
+            or self.task_ledger_code_id <= 0
+        ):
+            raise JunoCodeIdMismatchError(
+                f"task-ledger exige code_id inteiro positivo; "
+                f"recebido: {self.task_ledger_code_id!r}."
+            )
+
+        if self.escrow_code_id is not None and (
+            isinstance(self.escrow_code_id, bool)
+            or not isinstance(self.escrow_code_id, int)
+            or self.escrow_code_id <= 0
+        ):
+            raise JunoCodeIdMismatchError(
+                f"escrow exige code_id inteiro positivo; recebido: {self.escrow_code_id!r}."
             )
 
         parsed = urlparse(self.rest_url)

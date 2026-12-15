@@ -1,9 +1,9 @@
-"""Cliente MCP e de descoberta Juno (`juno-1`, `codeId 5145`) com verificação contra `PinnedSkillRegistry`.
+"""Cliente MCP e de descoberta Juno (`juno-1`, `codeId 5145`) com verificação contra `AegisPolicyRegistry`.
 
 Este módulo implementa a fronteira off-chain do Pilar 1 da integração Arkhe–Juno:
 - Consulta o registro `skill-registry` (`codeId 5145`) na mainnet Juno (`juno-1`) via MCP.
 - Calcula `skillId` (`keccak256`) e `skillHash` (`SHA-256`) canônicos de forma determinística.
-- Carrega e valida a integridade SHA-256 da ABI exportada `PinnedSkillRegistry.json` de `arkhe-chain`.
+- Carrega e valida a integridade SHA-256 da ABI exportada `AegisPolicyRegistry.json` de `arkhe-chain`.
 - Codifica chamadas `verifySkill(bytes32,bytes32)` e decodifica veredictos fail-closed
   (`APPROVED`, `REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL`, `REJECTED_SKILL_HASH_MISMATCH`).
 """
@@ -24,7 +24,7 @@ JUNO_SKILL_REGISTRY_CODE_ID = 5145
 JUNO_SKILL_REGISTRY_NAME = "skill-registry"
 DEFAULT_MCP_DISCOVERY_TOOL = "juno_query_skill_registry"
 EXPECTED_ABI_SCHEMA_VERSION = "agievm-abi-v1"
-EXPECTED_CONTRACT_NAME = "PinnedSkillRegistry"
+EXPECTED_CONTRACT_NAME = "AegisPolicyRegistry"
 
 # Constantes de rodada Keccak-f[1600] (FIPS 202 / padrão Ethereum Keccak-256 com padding 0x01).
 _KECCAK_RC: tuple[int, ...] = (
