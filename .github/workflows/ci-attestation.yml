@@ -38,6 +38,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: packages/arkhe-attestation/pyproject.toml
+      - name: Run Rust attestation crate tests
+        run: |
+          cargo test --locked -p arkhe-rfc0002-attestation
+          cargo check --manifest-path packages/arkhe-attestation/Cargo.toml
       - name: Install maturin and pytest
         run: pip install "maturin>=1.4,<2.0" pytest
       - name: Build and install PyO3 package
