@@ -15,10 +15,9 @@ from typing import Any
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
 
 REQUIRED_CONTRACTS: tuple[str, ...] = (
-    "AgiN1ActionGate",
-    "AgiN1SafetyPlane",
-    "AgiN1Stage3SafetyPlane",
-    "ModelVersionRegistry",
+    "AgiN1GateFacade",
+    "SafetyPlane",
+    "ModelRegistry",
     "N1EpisodeAnchor",
 )
 
@@ -79,16 +78,30 @@ class AgiN1ABIRegistry:
                 raise ValueError(f"Contrato obrigatório ausente no manifesto de ABI: {name}")
 
         for name, meta in contracts_meta.items():
-            abi_file = self.abi_dir / str(meta["abi_file"])
+            file_rel = str(meta.get("file") or meta.get("abi_file", ""))
+            abi_file = self.abi_dir / file_rel
             if not abi_file.is_file():
                 raise FileNotFoundError(f"Arquivo ABI ausente para {name}: {abi_file}")
-            raw_abi = json.loads(abi_file.read_text(encoding="utf-8"))
+            parsed = json.loads(abi_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw_abi = parsed.get("abi")
+                if not isinstance(raw_abi, list):
+                    raise TypeError(f"Envelope ABI inválido para {name}: campo 'abi' ausente")
+            elif isinstance(parsed, list):
+                raw_abi = parsed
+            else:
+                raise TypeError(f"Formato ABI inválido para {name}")
             canonical = json.dumps(raw_abi, separators=(",", ":"), sort_keys=True)
             actual_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            expected_sha256 = str(meta["sha256"])
+            expected_sha256 = str(meta.get("abi_sha256") or meta.get("sha256", ""))
             if actual_sha256 != expected_sha256:
                 raise ValueError(
                     f"Divergência SHA-256 no ABI '{name}': esperado={expected_sha256}, obtido={actual_sha256}"
+                )
+            if isinstance(parsed, dict) and parsed.get("abi_sha256") != actual_sha256:
+                raise ValueError(
+                    f"Divergência SHA-256 interna no envelope '{name}': "
+                    f"envelope={parsed.get('abi_sha256')}, calculado={actual_sha256}"
                 )
             self._contracts[name] = PublishedContractABI(
                 name=name,
@@ -110,16 +123,21 @@ class AgiN1ABIRegistry:
 
     def verify_stage_contracts(self) -> dict[str, str]:
         """Valida que todos os ABIs exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
-        self.get("AgiN1ActionGate").require_functions("evaluate", "computeSigningDigest")
-        self.get("AgiN1Stage3SafetyPlane").require_functions(
-            "evaluate",
+        self.get("AgiN1GateFacade").require_functions(
+            "evaluateProposal",
+            "evaluateProposalWithCompliance",
+            "computeSigningDigest",
+        )
+        self.get("SafetyPlane").require_functions(
+            "evaluateAction",
+            "evaluateCompliance",
             "registerConsentScope",
             "revokeConsentScope",
             "containsRawPiiPattern",
         )
-        self.get("ModelVersionRegistry").require_functions(
-            "registerModel",
-            "pin",
+        self.get("ModelRegistry").require_functions(
+            "registerModelVersion",
+            "pinModelVersion",
             "promote",
             "resolve",
             "resolvePinned",

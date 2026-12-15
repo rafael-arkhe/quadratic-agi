@@ -126,10 +126,11 @@ def keccak256_hex(data: bytes) -> str:
 
 
 APPROVED_CODE = keccak256_hex(b"APPROVED")
+ZERO_BYTES32 = "0x" + ("00" * 32)
 RECEIPT_SEALED_SIGNATURE = (
-    "ReceiptSealed("
-    "bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
-    "(bool,bytes32,bytes32,bytes,address))"
+    "AgiN1ReceiptSealed("
+    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
+    "bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
 )
 RECEIPT_SEALED_TOPIC0 = keccak256_hex(RECEIPT_SEALED_SIGNATURE.encode("utf-8"))
 
@@ -192,12 +193,14 @@ def _abi_encode_fields(fields: list[tuple[bool, bytes]]) -> bytes:
 
 
 def rederive_receipt_hash(receipt: dict[str, Any]) -> str:
-    """Re-deriva `receiptHash` exatamente conforme `AgiN1ActionGate._finalize`."""
+    """Re-deriva `receiptHash` exatamente conforme `AgiN1GateFacade._sealAndEmit`."""
     safety = receipt["safety_plane_decision"]
     encoded = _abi_encode_fields(
         [
             (False, _enc_uint(int(receipt["chain_id"]))),
             (False, _enc_address(str(receipt["gate_address"]))),
+            (False, _enc_bytes32(str(receipt.get("proposal_hash", ZERO_BYTES32)))),
+            (False, _enc_bytes32(str(receipt.get("model_id", ZERO_BYTES32)))),
             (True, _enc_string(str(receipt["model_name"]))),
             (True, _enc_string(str(receipt["model_version"]))),
             (False, _enc_bytes32(str(receipt["policy_id"]))),
@@ -209,6 +212,10 @@ def rederive_receipt_hash(receipt: dict[str, Any]) -> str:
             (False, _enc_bytes32(str(safety["reason_code"]))),
             (False, _enc_bytes32(str(safety["veto_hash"]))),
             (False, _enc_bytes32(str(receipt["decision_code"]))),
+            (False, _enc_bytes32(str(receipt.get("consent_scope", ZERO_BYTES32)))),
+            (False, _enc_bytes32(str(receipt.get("pii_commitment", ZERO_BYTES32)))),
+            (False, _enc_bytes32(str(receipt.get("regulatory_trail_hash", ZERO_BYTES32)))),
+            (False, _enc_bytes32(str(receipt.get("pinned_model_id", ZERO_BYTES32)))),
         ]
     )
     return keccak256_hex(encoded)
@@ -246,27 +253,33 @@ def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
 
 
 def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
-    """Decodifica um log `ReceiptSealed` retornado por `eth_getLogs`."""
+    """Decodifica um log `AgiN1ReceiptSealed` retornado por `eth_getLogs`."""
     topics = [str(t).lower() for t in (log.get("topics") or [])]
     if len(topics) < 4 or topics[0] != RECEIPT_SEALED_TOPIC0:
-        raise ValueError("Log não corresponde ao evento ReceiptSealed")
+        raise ValueError("Log não corresponde ao evento AgiN1ReceiptSealed")
 
     raw_data = str(log.get("data", "0x"))
     buf = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
 
-    model_name = _read_dynamic_bytes(buf, _read_uint(buf, 0)).decode("utf-8")
-    model_version = _read_dynamic_bytes(buf, _read_uint(buf, 1)).decode("utf-8")
-    policy_id = _read_bytes32(buf, 2)
-    policy_version = _read_dynamic_bytes(buf, _read_uint(buf, 3)).decode("utf-8")
-    evidence_coverage = _read_uint(buf, 4)
-    risk_score = _read_uint(buf, 5)
-    safety_buf = buf[_read_uint(buf, 6) :]
-    safety_sig = _read_dynamic_bytes(safety_buf, _read_uint(safety_buf, 3))
+    model_id = _read_bytes32(buf, 0)
+    model_name = _read_dynamic_bytes(buf, _read_uint(buf, 1)).decode("utf-8")
+    model_version = _read_dynamic_bytes(buf, _read_uint(buf, 2)).decode("utf-8")
+    policy_id = _read_bytes32(buf, 3)
+    policy_version = _read_dynamic_bytes(buf, _read_uint(buf, 4)).decode("utf-8")
+    evidence_coverage = _read_uint(buf, 5)
+    risk_score = _read_uint(buf, 6)
+    safety_reason_code = _read_bytes32(buf, 7)
+    safety_veto_hash = _read_bytes32(buf, 8)
+    consent_scope = _read_bytes32(buf, 9)
+    pii_commitment = _read_bytes32(buf, 10)
+    regulatory_trail_hash = _read_bytes32(buf, 11)
+    pinned_model_id = _read_bytes32(buf, 12)
 
     return {
         "receipt_hash": topics[1],
-        "context_hash": topics[2],
+        "proposal_hash": topics[2],
         "decision_code": topics[3],
+        "model_id": model_id,
         "model_name": model_name,
         "model_version": model_version,
         "policy_id": policy_id,
@@ -274,12 +287,14 @@ def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
         "evidence_coverage": evidence_coverage,
         "risk_score": risk_score,
         "safety_plane_decision": {
-            "approved": _read_uint(safety_buf, 0) != 0,
-            "reason_code": _read_bytes32(safety_buf, 1),
-            "veto_hash": _read_bytes32(safety_buf, 2),
-            "signature": "0x" + safety_sig.hex(),
-            "safety_signer": _read_address(safety_buf, 4),
+            "approved": safety_reason_code == APPROVED_CODE and safety_veto_hash == ZERO_BYTES32,
+            "reason_code": safety_reason_code,
+            "veto_hash": safety_veto_hash,
         },
+        "consent_scope": consent_scope,
+        "pii_commitment": pii_commitment,
+        "regulatory_trail_hash": regulatory_trail_hash,
+        "pinned_model_id": pinned_model_id,
     }
 
 
@@ -327,9 +342,19 @@ def verify_receipt(
 
     try:
         declared_hash = _norm_bytes32(str(receipt["receipt_hash"]), "receipt_hash")
+        proposal_hash = _norm_bytes32(str(receipt.get("proposal_hash", ZERO_BYTES32)), "proposal_hash")
+        model_id = _norm_bytes32(str(receipt.get("model_id", ZERO_BYTES32)), "model_id")
         decision_code = _norm_bytes32(str(receipt["decision_code"]), "decision_code")
-        context_hash = _norm_bytes32(str(receipt["context_hash"]), "context_hash")
+        _norm_bytes32(str(receipt["context_hash"]), "context_hash")
         policy_id = _norm_bytes32(str(receipt["policy_id"]), "policy_id")
+        consent_scope = _norm_bytes32(str(receipt.get("consent_scope", ZERO_BYTES32)), "consent_scope")
+        pii_commitment = _norm_bytes32(str(receipt.get("pii_commitment", ZERO_BYTES32)), "pii_commitment")
+        regulatory_trail_hash = _norm_bytes32(
+            str(receipt.get("regulatory_trail_hash", ZERO_BYTES32)), "regulatory_trail_hash"
+        )
+        pinned_model_id = _norm_bytes32(
+            str(receipt.get("pinned_model_id", ZERO_BYTES32)), "pinned_model_id"
+        )
         gate_address = _norm_address(str(receipt["gate_address"]), "gate_address")
         tx_hash = _norm_bytes32(str(receipt["tx_hash"]), "tx_hash")
     except Exception as exc:
@@ -376,7 +401,7 @@ def verify_receipt(
                             "topics": [
                                 RECEIPT_SEALED_TOPIC0,
                                 declared_hash,
-                                context_hash,
+                                proposal_hash,
                                 decision_code,
                             ],
                         }
@@ -384,7 +409,7 @@ def verify_receipt(
                     timeout_secs=timeout_secs,
                 )
                 if not isinstance(logs, list) or not logs:
-                    errors.append("Evento on-chain ReceiptSealed não encontrado para o recibo")
+                    errors.append("Evento on-chain AgiN1ReceiptSealed não encontrado para o recibo")
                 else:
                     matched_log = None
                     for entry in logs:
@@ -393,11 +418,13 @@ def verify_receipt(
                             break
                     if matched_log is None:
                         errors.append(
-                            f"Log ReceiptSealed não corresponde ao tx_hash declarado ({tx_hash})"
+                            f"Log AgiN1ReceiptSealed não corresponde ao tx_hash declarado ({tx_hash})"
                         )
                     else:
                         decoded = decode_receipt_sealed_log(matched_log)
                         comparisons = (
+                            ("proposal_hash", proposal_hash, decoded["proposal_hash"]),
+                            ("model_id", model_id, decoded["model_id"]),
                             ("model_name", str(receipt["model_name"]), decoded["model_name"]),
                             ("model_version", model_version, decoded["model_version"]),
                             ("policy_id", policy_id, decoded["policy_id"]),
@@ -427,6 +454,14 @@ def verify_receipt(
                                 _norm_bytes32(str(safety["veto_hash"]), "safety.veto_hash"),
                                 decoded["safety_plane_decision"]["veto_hash"],
                             ),
+                            ("consent_scope", consent_scope, decoded["consent_scope"]),
+                            ("pii_commitment", pii_commitment, decoded["pii_commitment"]),
+                            (
+                                "regulatory_trail_hash",
+                                regulatory_trail_hash,
+                                decoded["regulatory_trail_hash"],
+                            ),
+                            ("pinned_model_id", pinned_model_id, decoded["pinned_model_id"]),
                         )
                         for field_name, local_val, onchain_val in comparisons:
                             if local_val != onchain_val:
