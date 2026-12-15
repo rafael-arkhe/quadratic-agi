@@ -179,7 +179,7 @@ def precompute_agl_canonical(k, verbose=True):
     return canonical
 
 
-_AGL_TABLE = {}
+_AGL_TABLE: dict[int, dict[int, int]] = {}
 
 
 def _get_agl_table(k):

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agievm-client"
-version = "0.1.0"
-description = "Cliente Python puro S1/S3 e verificador de recibos AGIEVM Stage 0 sem dependências Rust ou arkhe"
+version = "0.2.0"
+description = "Adaptador Python S1 (web3.py) para submissão ao ActionGate e SafetyPlane AGIEVM Stage 3 sem dependências Rust ou arkhe"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
