@@ -381,9 +381,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-mmr 0.2.0",
  "blake3",
+ "der 0.7.10",
  "ed25519-dalek",
  "fips204",
  "hex",
+ "p256 0.13.2",
  "rand 0.8.8",
  "rcgen",
  "rustls",
@@ -391,8 +393,10 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "thiserror 1.0.69",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -705,10 +709,9 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.1.0"
-source = "git+https://www.github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
+source = "git+https://www.github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
 dependencies = [
  "fips204",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -719,6 +722,7 @@ dependencies = [
  "blake3",
  "fips204",
  "hex",
+ "serde",
  "serde_json",
 ]
 
@@ -897,7 +901,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
-source = "git+https://www.github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
+source = "git+https://www.github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",

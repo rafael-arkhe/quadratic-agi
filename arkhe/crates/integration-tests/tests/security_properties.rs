@@ -1476,6 +1476,7 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
             w3.trusted_descriptor(),
         ],
         witness_quorum_threshold: 2,
+        pinned_vendor_root_certs_der_hex: vec![],
     };
 
     let quorum = Arc::new(

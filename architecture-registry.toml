@@ -156,22 +156,26 @@ description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de g
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
 min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+allowed_revs = [
+    "04dacb30b9c805eff2fb01d84e96df1aac0ff392",
+    "137a0be12491696a2005e636ef8ae7aee22590bd",
+]
 license = "MIT OR Apache-2.0"
 layer = "evidence"
 description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
-
-[domain_crates.arkhe-p2p-core]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core"
-min_rev = "0eb7901bf245793b88a04729596aa9d41ecec6eb"
-license = "MIT"
-description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace arkhe-agi-p2p, desambiguadas de arkhe-core"
 
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
+
+[domain_crates.arkhe-p2p-core]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "p2p/crates/common/arkhe-p2p-core"
+min_rev = "ef7e7c7cfd808c3c23be018875486e1493f81fb0"
+license = "Apache-2.0 OR MIT"
+description = "Primitivas P2P canônicas (Digest32, hash_blake3 e serialização canônica) do workspace p2p/, desambiguadas de arkhe-core"
 
 [domain_crates.arkhe-solana-billing]
 owner_repo = "rafael-arkhe/arkhe-solana"
@@ -467,6 +471,15 @@ wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-p2p", target_removal_version = "0.3.0-wave2" },
+]
+
+[deprecated_duplicates.arkhe-p2p-core]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "p2p/crates/common/arkhe-p2p-core"
+wave = 2
+target_removal_version = "0.3.0-wave2"
+legacy_paths = [
+    { repo = "rafael-arkhe/quadratic-agi", path = "arkhe-agi-p2p/crates/common/arkhe-p2p-core", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-pea]
