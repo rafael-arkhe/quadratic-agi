@@ -76,6 +76,105 @@ def compute_message_hash(
     return bytes(Web3.keccak(encoded))
 
 
+def compute_skill_bound_message_hash(
+    *,
+    chain_id: int,
+    gate_address: str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    prompt: bytes,
+    skill_id: bytes | str,
+    skill_hash: bytes | str,
+) -> bytes:
+    """Calcula o digest separado por domínio de `ActionGate.computeMessageHash` (10 campos com skill)."""
+    if chain_id < 0:
+        raise ValueError("chain_id deve ser não negativo")
+    if nonce < 0:
+        raise ValueError("nonce deve ser não negativo")
+
+    encoded = abi_encode(
+        [
+            "uint256",
+            "address",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ],
+        [
+            chain_id,
+            Web3.to_checksum_address(gate_address),
+            _as_bytes32(gate_version, "gate_version"),
+            _as_bytes32(policy_id, "policy_id"),
+            _as_bytes32(proposal_hash, "proposal_hash"),
+            _as_bytes32(model_id, "model_id"),
+            nonce,
+            bytes(Web3.keccak(prompt)),
+            _as_bytes32(skill_id, "skill_id"),
+            _as_bytes32(skill_hash, "skill_hash"),
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
+def compute_typed_message_hash(
+    *,
+    chain_id: int,
+    gate_address: str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    prompt: bytes,
+    action_type: int,
+    dapp_name: str,
+    skill_hash: bytes | str,
+) -> bytes:
+    """Calcula o digest separado por domínio de `ActionGate.computeTypedMessageHash`."""
+    if chain_id < 0:
+        raise ValueError("chain_id deve ser não negativo")
+    if nonce < 0:
+        raise ValueError("nonce deve ser não negativo")
+
+    encoded = abi_encode(
+        [
+            "uint256",
+            "address",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "uint8",
+            "bytes32",
+            "bytes32",
+        ],
+        [
+            chain_id,
+            Web3.to_checksum_address(gate_address),
+            _as_bytes32(gate_version, "gate_version"),
+            _as_bytes32(policy_id, "policy_id"),
+            _as_bytes32(proposal_hash, "proposal_hash"),
+            _as_bytes32(model_id, "model_id"),
+            nonce,
+            bytes(Web3.keccak(prompt)),
+            int(action_type),
+            bytes(Web3.keccak(dapp_name.encode("utf-8"))),
+            _as_bytes32(skill_hash, "skill_hash"),
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
 def compute_receipt_hash(
     *,
     proposal_hash: bytes | str,
@@ -87,7 +186,7 @@ def compute_receipt_hash(
     policy_id: bytes | str,
     signature_scheme: bytes | str,
 ) -> bytes:
-    """Calcula o `receiptHash` ancorado em `ActionGate.executeAction`."""
+    """Calcula o `receiptHash` de 8 campos ancorado em `ActionGate.executeAction`."""
     encoded = abi_encode(
         [
             "bytes32",
@@ -108,6 +207,120 @@ def compute_receipt_hash(
             _as_bytes32(gate_version, "gate_version"),
             _as_bytes32(policy_id, "policy_id"),
             _as_bytes32(signature_scheme, "signature_scheme"),
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
+def compute_skill_bound_receipt_hash(
+    *,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    chat_seed: bytes | str,
+    reply_hash: bytes | str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    signature_scheme: bytes | str,
+    skill_id: bytes | str,
+    skill_hash: bytes | str,
+) -> bytes:
+    """Calcula o `receiptHash` de 10 campos (skill-bound) de `ActionGate.executeAction`."""
+    encoded = abi_encode(
+        [
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ],
+        [
+            _as_bytes32(proposal_hash, "proposal_hash"),
+            _as_bytes32(model_id, "model_id"),
+            nonce,
+            _as_bytes32(chat_seed, "chat_seed"),
+            _as_bytes32(reply_hash, "reply_hash"),
+            _as_bytes32(gate_version, "gate_version"),
+            _as_bytes32(policy_id, "policy_id"),
+            _as_bytes32(signature_scheme, "signature_scheme"),
+            _as_bytes32(skill_id, "skill_id"),
+            _as_bytes32(skill_hash, "skill_hash"),
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
+def compute_typed_receipt_hash(
+    *,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    chat_seed: bytes | str,
+    reply_hash: bytes | str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    signature_scheme: bytes | str,
+    action_type: int,
+    dapp_name: str,
+    skill_hash: bytes | str,
+) -> bytes:
+    """Calcula o `receiptHash` de 11 campos de `ActionGate.executeTypedAction`."""
+    encoded = abi_encode(
+        [
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "uint8",
+            "bytes32",
+            "bytes32",
+        ],
+        [
+            _as_bytes32(proposal_hash, "proposal_hash"),
+            _as_bytes32(model_id, "model_id"),
+            nonce,
+            _as_bytes32(chat_seed, "chat_seed"),
+            _as_bytes32(reply_hash, "reply_hash"),
+            _as_bytes32(gate_version, "gate_version"),
+            _as_bytes32(policy_id, "policy_id"),
+            _as_bytes32(signature_scheme, "signature_scheme"),
+            int(action_type),
+            bytes(Web3.keccak(dapp_name.encode("utf-8"))),
+            _as_bytes32(skill_hash, "skill_hash"),
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
+def compute_signed_veto_digest(
+    *,
+    chain_id: int,
+    safety_plane_address: str,
+    proposal_hash: bytes | str,
+    reason_code: bytes | str = ReasonCodes.SAFETY_VETO,
+) -> bytes:
+    """Calcula o digest separado por domínio de `SafetyPlane.computeSignedVetoDigest`."""
+    if chain_id < 0:
+        raise ValueError("chain_id deve ser não negativo")
+    reason_bytes = _as_bytes32(reason_code, "reason_code")
+    effective_reason = ReasonCodes.SAFETY_VETO if reason_bytes == b"\x00" * 32 else reason_bytes
+    encoded = abi_encode(
+        ["string", "uint256", "address", "bytes32", "bytes32"],
+        [
+            "SAFETY_VETO",
+            chain_id,
+            Web3.to_checksum_address(safety_plane_address),
+            _as_bytes32(proposal_hash, "proposal_hash"),
+            effective_reason,
         ],
     )
     return bytes(Web3.keccak(encoded))
