@@ -2280,13 +2280,13 @@ impl ReconcileRowContext {
             };
         };
 
-        let Some(lease_id_raw) = row.lease_id.clone() else {
+        let Some(lease_id_raw) = row.lease_id.as_deref() else {
             return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted lease_id; operator resolution required".into(),
             };
         };
-        let lease_token = match LeaseToken::from_persisted(&lease_id_raw) {
+        let lease_token = match LeaseToken::from_persisted(lease_id_raw) {
             Ok(token) => token,
             Err(err) => {
                 return ReconcileOutcome::RequiresOperatorResolution {
@@ -2401,8 +2401,7 @@ impl ReconcileRowContext {
                 let Some(commit_proof) = permit.reconciliation_commit_proof() else {
                     return ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
-                        reason: "reconciliation permit missing sealed ReconciliationCommitProof"
-                            .into(),
+                        reason: "reconciliation permit missing commit proof".into(),
                     };
                 };
                 if let Err(err) = self
@@ -2483,11 +2482,10 @@ impl ReconcileRowContext {
                         };
                     }
                 };
-                let Some(reconcile_proof) = permit.reconciliation_commit_proof() else {
+                let Some(failure_proof) = permit.reconciliation_commit_proof().cloned() else {
                     return ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
-                        reason: "reconciliation permit missing sealed ReconciliationCommitProof"
-                            .into(),
+                        reason: "reconciliation permit missing commit proof".into(),
                     };
                 };
 
@@ -2539,7 +2537,7 @@ impl ReconcileRowContext {
                         let reason = format!("post-execution gate rejected: {r}");
                         let _ = self
                             .journal
-                            .reconcile_to_failed(op_id, reconcile_proof, &reason)
+                            .reconcile_to_failed(op_id, &failure_proof, &reason)
                             .await;
                         return ReconcileOutcome::Failed {
                             operation_id: op_hex,
@@ -2548,15 +2546,9 @@ impl ReconcileRowContext {
                         };
                     }
                     GateDecision::Permit(_) => {
-                        let reason = "unexpected Permit during verify_execution".to_string();
-                        let _ = self
-                            .journal
-                            .reconcile_to_failed(op_id, reconcile_proof, &reason)
-                            .await;
-                        return ReconcileOutcome::Failed {
+                        return ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
-                            session_name,
-                            reason,
+                            reason: "unexpected Permit during post-execution verification".into(),
                         };
                     }
                 };
