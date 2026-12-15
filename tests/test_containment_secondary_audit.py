@@ -37,6 +37,20 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
             self.assertTrue(
                 all(inv["verification_mode"] == "REAL_PIPELINE" for inv in report["invariants"])
             )
+            self.assertEqual(
+                report["specification"]["document_path"],
+                "rafael-arkhe/arkhe-chain/docs/humanoid/architecture-spec-v1.md",
+            )
+            self.assertEqual(
+                report["specification"]["document_status"],
+                "CANONICAL_EXTERNAL_REF",
+            )
+            self.assertTrue(
+                all(
+                    "--manifest-path Cargo.toml" in inv["evidence"]["command"]
+                    for inv in report["invariants"]
+                )
+            )
             self.assertIn("runner_environment", report)
 
     def test_fails_closed_when_containment_tests_fail(self) -> None:
