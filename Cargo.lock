@@ -429,7 +429,7 @@ version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=5dd52cdace026a7575441c230d2ba6ade2d5b3da#5dd52cdace026a7575441c230d2ba6ade2d5b3da"
 dependencies = [
  "arkhe-core",
- "arkhe-tee",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
  "arkhe-verify-core",
  "blake3",
  "ed25519-dalek",
@@ -667,6 +667,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-rfc0002-attestation"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "fips204",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "arkhe-safety-core"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=5dd52cdace026a7575441c230d2ba6ade2d5b3da#5dd52cdace026a7575441c230d2ba6ade2d5b3da"
@@ -729,6 +743,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-tee"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
+dependencies = [
+ "blake3",
+ "chrono",
+ "dcap-qvl",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-telemetry"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=7e7bd10cf9052acaa17bca9fcac039c250f9e66f#7e7bd10cf9052acaa17bca9fcac039c250f9e66f"
@@ -763,7 +794,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-spdx-eval",
- "arkhe-tee",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=04dacb30b9c805eff2fb01d84e96df1aac0ff392)",
  "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
@@ -3239,6 +3270,8 @@ dependencies = [
  "arkhe-evidence-service",
  "arkhe-governance",
  "arkhe-mmr",
+ "arkhe-rfc0002-attestation",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-verify",
  "arkhe-verify-core",
  "arkhe-wormgraph",
