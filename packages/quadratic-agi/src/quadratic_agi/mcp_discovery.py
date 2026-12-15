@@ -249,7 +249,12 @@ class AegisPolicyRegistryAbi:
                 f"Falha de integridade em AegisPolicyRegistry.json: esperado {expected_sha256}, obtido {computed_sha256}."
             )
 
-        self.schema_version = str(payload.get("schema_version", ""))
+        schema_version = str(payload.get("schema_version", ""))
+        if schema_version != "agievm-abi-v1":
+            raise McpDiscoveryError(
+                f"schema_version incompatível em AegisPolicyRegistry.json: esperado 'agievm-abi-v1', obtido {schema_version!r}."
+            )
+        self.schema_version = schema_version
         self.abi_sha256 = expected_sha256
         self.abi = abi
         self._verify_skill_entry = self._find_function(
@@ -334,6 +339,9 @@ class AegisPolicyRegistryAbi:
         allowed = allowed_word == 1
         reason_code = "0x" + raw[32:64].hex()
         reason_name = REASON_CODE_NAMES.get(reason_code, "UNKNOWN_REASON_CODE")
+        if allowed and reason_code != REASON_CODE_APPROVED:
+            # Defesa em profundidade fail-closed: aprovação exige reasonCode canônico APPROVED.
+            allowed = False
         return SkillPinStatus(
             allowed=allowed,
             reason_code=reason_code,
@@ -535,12 +543,19 @@ class AegisSkillPinVerifier:
         norm_id = _normalize_bytes32(skill_id, "skill_id")
         norm_hash = _normalize_bytes32(skill_hash, "skill_hash")
         calldata = self.abi.encode_verify_skill(norm_id, norm_hash)
-        result = self._rpc_call(
-            self.evm_rpc_url,
-            "eth_call",
-            [{"to": self.registry_address, "data": calldata}, "latest"],
-            self.timeout_secs,
-        )
+        try:
+            result = self._rpc_call(
+                self.evm_rpc_url,
+                "eth_call",
+                [{"to": self.registry_address, "data": calldata}, "latest"],
+                self.timeout_secs,
+            )
+        except McpDiscoveryError:
+            raise
+        except Exception as exc:
+            raise McpDiscoveryError(
+                f"Falha fail-closed na chamada RPC eth_call para '{self.registry_address}': {exc}"
+            ) from exc
         return self.abi.decode_verify_skill_result(
             str(result),
             skill_id=norm_id,

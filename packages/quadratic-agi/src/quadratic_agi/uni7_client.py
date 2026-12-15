@@ -12,15 +12,20 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from .governance import GovernanceError
+from .mcp_discovery import JsonRpcFn, keccak256, keccak256_hex
 
 PINNED_JUNO_CHAIN_ID = "uni-7"
 PINNED_AGENT_REGISTRY_CODE_ID = 69
 FORBIDDEN_JUNO_CHAIN_IDS = frozenset({"juno-1"})
+EXPECTED_ABI_SCHEMA_VERSION = "agievm-abi-v1"
+UNI7_SOURCE_CHAIN_ID = keccak256_hex(PINNED_JUNO_CHAIN_ID)
+UNI7_BRIDGE_DOMAIN_TAG = keccak256_hex("ARKHE_UNI7_MODEL_PROMOTION_BRIDGE_V1")
 
 TRUST_FIXED_POINT_SCALE = 1_000_000
 SECONDS_PER_DAY = 86_400
@@ -91,6 +96,11 @@ class Uni7ClientConfig:
     task_ledger_escrow_address: str
     chain_id: str = PINNED_JUNO_CHAIN_ID
     agent_registry_code_id: int = PINNED_AGENT_REGISTRY_CODE_ID
+    task_ledger_escrow_code_id: int | None = None
+    task_ledger_address: str | None = None
+    task_ledger_code_id: int | None = None
+    escrow_address: str | None = None
+    escrow_code_id: int | None = None
     metacognitive_gate_address: str | None = None
     rest_endpoint: str = "https://lcd.uni.junonetwork.io"
     timeout_secs: float = 5.0
@@ -147,6 +157,36 @@ class Uni7EscrowRecord:
     slashed: bool
     active: bool
     chain_id: str = PINNED_JUNO_CHAIN_ID
+
+
+@dataclass(frozen=True)
+class Uni7TaskLedgerRecord:
+    """Registro de tarefa lido do contrato `task-ledger` na Juno `uni-7`."""
+
+    task_id: str
+    status: str
+    assignee: str | None
+    escrow_id: str | None
+    active: bool
+    code_id: int
+    chain_id: str = PINNED_JUNO_CHAIN_ID
+    raw: Mapping[str, Any] = None  # type: ignore[assignment]
+
+
+@dataclass(frozen=True)
+class Uni7EscrowDetailRecord:
+    """Registro de custódia lido do contrato `escrow` na Juno `uni-7`."""
+
+    escrow_id: str
+    status: str
+    amount: int
+    denom: str
+    payer: str | None
+    payee: str | None
+    active: bool
+    code_id: int
+    chain_id: str = PINNED_JUNO_CHAIN_ID
+    raw: Mapping[str, Any] = None  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)
@@ -325,3 +365,87 @@ class Uni7ReadOnlyClient:
             lambda_per_day=lambda_per_day,
             observed_at=observed_at,
         )
+
+    def verify_chain_id(self) -> str:
+        """Verifica `node_info.network == 'uni-7'` (implementado no passo de wiring)."""
+        raise NotImplementedError("verify_chain_id será implementado no Commit 4.")
+
+    def verify_contract_code_id(self, contract_address: str, expected_code_id: int) -> int:
+        """Verifica `contract_info.code_id == expected_code_id` em `uni-7`."""
+        raise NotImplementedError("verify_contract_code_id será implementado no Commit 4.")
+
+    def query_task_ledger(self, task_id: str) -> Uni7TaskLedgerRecord:
+        """Consulta estado de tarefa no contrato `task-ledger` em `uni-7` com validação de `code_id`."""
+        raise NotImplementedError("query_task_ledger será implementado no Commit 4.")
+
+    def query_escrow(self, escrow_id: str) -> Uni7EscrowDetailRecord:
+        """Consulta estado de custódia no contrato `escrow` em `uni-7` com validação de `code_id`."""
+        raise NotImplementedError("query_escrow será implementado no Commit 4.")
+
+
+@dataclass(frozen=True)
+class Uni7PromotionPayload:
+    """Payload canônico `Uni7BridgeReceiver.PromotionPayload` para promoção cross-chain `uni-7`."""
+
+    source_contract_hash: str
+    target_chain_id: int
+    target_bridge_receiver: str
+    bridge_nonce: int
+    proposal_id: str
+    model_name: str
+    model_version: str
+    new_model_address: str
+    model_hash_before: str
+    model_hash_after: str
+    proof_hash: str
+    mandate_expires_at: int
+    daodao_mandate_active: bool
+    agents_dao_mandate_active: bool
+    pin_version: bool
+    source_chain_id: str = UNI7_SOURCE_CHAIN_ID
+
+    def compute_message_hash(self) -> str:
+        """Calcula o hash canônico compatível com `Uni7BridgeReceiver.computeMessageHash`."""
+        raise NotImplementedError("compute_message_hash será implementado no Commit 4.")
+
+
+class ActionGateAbi:
+    """Carregador e codificador ABI determinístico para `ActionGate.json`."""
+
+    def __init__(self, payload: Mapping[str, Any]) -> None:
+        self.payload = payload
+
+    @classmethod
+    def from_file(cls, abi_path: str | Path) -> ActionGateAbi:
+        raise NotImplementedError("ActionGateAbi.from_file será implementado no Commit 4.")
+
+
+class Uni7BridgeReceiverAbi:
+    """Carregador e codificador ABI determinístico para `Uni7BridgeReceiver`."""
+
+    def __init__(self, payload: Mapping[str, Any]) -> None:
+        self.payload = payload
+
+    @classmethod
+    def from_file(cls, abi_path: str | Path) -> Uni7BridgeReceiverAbi:
+        raise NotImplementedError("Uni7BridgeReceiverAbi.from_file será implementado no Commit 4.")
+
+
+class Uni7EvmAdapter:
+    """Adaptador EVM orientado por ABI (`ActionGate.json` e `Uni7BridgeReceiver`) para a ponte `uni-7`."""
+
+    def __init__(
+        self,
+        *,
+        action_gate_abi: ActionGateAbi | None = None,
+        bridge_receiver_abi: Uni7BridgeReceiverAbi | None = None,
+        evm_rpc_url: str | None = None,
+        timeout_secs: float = 10.0,
+        rpc_call: JsonRpcFn | None = None,
+    ) -> None:
+        self.action_gate_abi = action_gate_abi
+        self.bridge_receiver_abi = bridge_receiver_abi
+        self.evm_rpc_url = evm_rpc_url
+        self.timeout_secs = timeout_secs
+        self._rpc_call = rpc_call
+
