@@ -16,9 +16,16 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
+import shutil
+import socket
 import subprocess
 import sys
 import threading
+import time
+import urllib.request
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -31,9 +38,12 @@ from agi_core.copilot.mock_backend import (
 )
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
+    encode_compute_signing_digest_calldata,
+    encode_evaluate_calldata,
     encode_tuple,
     load_action_gate_abi,
     private_key_to_address,
+    sign_digest_secp256k1,
 )
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
@@ -562,6 +572,280 @@ class LocalAnvilActionGateNode:
         raise ValueError(f"Método JSON-RPC não suportado: {method}")
 
 
+@dataclass(frozen=True)
+class RealAnvilDeployment:
+    """Instância real do processo `anvil` com contratos AGI-N1 implantados via `DeployLocal.s.sol`."""
+
+    rpc_url: str
+    verifier_address: str
+    version_registry_address: str
+    safety_plane_address: str
+    gate_address: str
+    indeterminate_gate_address: str
+
+
+def _find_foundry_bin(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path.home() / ".foundry" / "bin" / name
+    if candidate.is_file():
+        return str(candidate)
+    raise RuntimeError(
+        f"Binário Foundry obrigatório não encontrado no PATH ou ~/.foundry/bin: {name}"
+    )
+
+
+def _find_arkhe_chain_agi_n1_dir() -> Path:
+    env_dir = os.environ.get("ARKHE_CHAIN_DIR")
+    candidates = [
+        Path(env_dir) / "contracts" / "agi-n1" if env_dir else None,
+        REPO_ROOT.parent / "arkhe-chain" / "contracts" / "agi-n1",
+    ]
+    for candidate in candidates:
+        if candidate is not None and (candidate / "script" / "DeployLocal.s.sol").is_file():
+            return candidate
+    raise RuntimeError(
+        "Diretório arkhe-chain/contracts/agi-n1 não encontrado; defina ARKHE_CHAIN_DIR."
+    )
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _rpc_call(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        rpc_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    if "error" in body and body["error"] is not None:
+        raise RuntimeError(f"Erro JSON-RPC em {method}: {body['error']}")
+    return body.get("result")
+
+
+def _send_and_wait_tx(
+    rpc_url: str,
+    *,
+    sender: str,
+    to: str | None,
+    data: str,
+    gas: str = "0x5b8d80",
+) -> dict[str, Any]:
+    tx: dict[str, Any] = {"from": sender, "data": data, "gas": gas}
+    if to is not None:
+        tx["to"] = to
+    tx_hash = _rpc_call(rpc_url, "eth_sendTransaction", [tx])
+    receipt = _rpc_call(rpc_url, "eth_getTransactionReceipt", [tx_hash])
+    if not isinstance(receipt, dict) or receipt.get("status") != "0x1":
+        raise RuntimeError(f"Transação falhou no Anvil real: tx_hash={tx_hash}, receipt={receipt}")
+    return receipt
+
+
+def _fn_selector(signature: str) -> bytes:
+    return keccak256(signature.encode("utf-8"))[:4]
+
+
+def _start_real_anvil_deployment() -> tuple[subprocess.Popen[str], RealAnvilDeployment]:
+    anvil_bin = _find_foundry_bin("anvil")
+    forge_bin = _find_foundry_bin("forge")
+    agi_n1_dir = _find_arkhe_chain_agi_n1_dir()
+    port = _free_tcp_port()
+    rpc_url = f"http://127.0.0.1:{port}"
+
+    proc = subprocess.Popen(
+        [
+            anvil_bin,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--chain-id",
+            str(CHAIN_ID),
+            "--silent",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            stderr_text = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"Processo anvil encerrou inesperadamente: {stderr_text}")
+        try:
+            chain_id_hex = _rpc_call(rpc_url, "eth_chainId", [], timeout_secs=1.0)
+            if int(str(chain_id_hex), 16) == CHAIN_ID:
+                break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        proc.terminate()
+        raise RuntimeError(f"Timeout aguardando Anvil real em {rpc_url}")
+
+    deploy = subprocess.run(
+        [
+            forge_bin,
+            "script",
+            "script/DeployLocal.s.sol:DeployLocal",
+            "--rpc-url",
+            rpc_url,
+            "--broadcast",
+        ],
+        cwd=agi_n1_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if deploy.returncode != 0:
+        proc.terminate()
+        raise RuntimeError(
+            f"Falha ao implantar DeployLocal.s.sol no Anvil real:\nSTDOUT:\n{deploy.stdout}\nSTDERR:\n{deploy.stderr}"
+        )
+
+    combined_out = f"{deploy.stdout}\n{deploy.stderr}"
+    addr_patterns = {
+        "verifier": r"verifier:\s+contract ECDSAVerifier\s+(0x[0-9a-fA-F]{40})",
+        "version_registry": r"versionRegistry:\s+contract ModelVersionRegistry\s+(0x[0-9a-fA-F]{40})",
+        "safety_plane": r"safetyPlane:\s+contract AgiN1SafetyPlane\s+(0x[0-9a-fA-F]{40})",
+        "gate": r"gate:\s+contract AgiN1ActionGate\s+(0x[0-9a-fA-F]{40})",
+    }
+    addrs: dict[str, str] = {}
+    for key, pat in addr_patterns.items():
+        match = re.search(pat, combined_out)
+        if not match:
+            proc.terminate()
+            raise RuntimeError(f"Endereço {key} não encontrado na saída de DeployLocal.s.sol")
+        addrs[key] = match.group(1).lower()
+
+    admin_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+
+    # Registra e promove o modelo padrão do copiloto N1 no ModelVersionRegistry real.
+    reg_calldata = (
+        "0x"
+        + (
+            _fn_selector("registerModel(string,string,address)")
+            + encode_tuple(
+                [
+                    (True, _enc_string(DEFAULT_MODEL_NAME)),
+                    (True, _enc_string(DEFAULT_MODEL_VERSION)),
+                    (False, _enc_address("0x0000000000000000000000000000000000002001")),
+                ]
+            )
+        ).hex()
+    )
+    _send_and_wait_tx(rpc_url, sender=admin_addr, to=addrs["version_registry"], data=reg_calldata)
+
+    promote_calldata = (
+        "0x"
+        + (
+            _fn_selector("promote(string,string)")
+            + encode_tuple(
+                [
+                    (True, _enc_string(DEFAULT_MODEL_NAME)),
+                    (True, _enc_string(DEFAULT_MODEL_VERSION)),
+                ]
+            )
+        ).hex()
+    )
+    _send_and_wait_tx(
+        rpc_url, sender=admin_addr, to=addrs["version_registry"], data=promote_calldata
+    )
+
+    # Configura allowlists do SafetyPlane e do AgiN1ActionGate para o workload M3/M5.
+    for action_name in ("reset_session_token", "override_billing_tier"):
+        allow_sp_data = (
+            "0x"
+            + (
+                _fn_selector("setActionTypeAllowed(bytes32,bool)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(keccak256_hex(action_name.encode("utf-8")))),
+                        (False, _enc_bool(True)),
+                    ]
+                )
+            ).hex()
+        )
+        _send_and_wait_tx(rpc_url, sender=admin_addr, to=addrs["safety_plane"], data=allow_sp_data)
+
+    allow_write_data = (
+        "0x"
+        + (
+            _fn_selector("setWriteActionAllowed(bytes32,bool)")
+            + encode_tuple(
+                [
+                    (False, _enc_bytes32(keccak256_hex(b"reset_session_token"))),
+                    (False, _enc_bool(True)),
+                ]
+            )
+        ).hex()
+    )
+    _send_and_wait_tx(rpc_url, sender=admin_addr, to=addrs["gate"], data=allow_write_data)
+
+    # Implanta uma segunda instância real de AgiN1ActionGate apontando para um SafetyPlane sem bytecode
+    # para validar REJECTED_INDETERMINATE fail-closed diretamente no bytecode Solidity em Anvil real.
+    gate_artifact = json.loads(
+        (agi_n1_dir / "out" / "AgiN1ActionGate.sol" / "AgiN1ActionGate.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    bytecode_hex = str(gate_artifact["bytecode"]["object"])
+    if bytecode_hex.startswith("0x"):
+        bytecode_hex = bytecode_hex[2:]
+    ctor_args = encode_tuple(
+        [
+            (False, _enc_address(addrs["verifier"])),
+            (False, _enc_address(addrs["version_registry"])),
+            (False, _enc_address("0x000000000000000000000000000000000000dead")),
+            (False, _enc_bytes32(keccak256_hex(b"agi-n1-policy-stage0"))),
+            (True, _enc_string("0.1.0")),
+            (False, _enc_uint(5000)),
+            (False, _enc_uint(8000)),
+            (False, _enc_uint(1)),
+        ]
+    )
+    indeterminate_receipt = _send_and_wait_tx(
+        rpc_url,
+        sender=admin_addr,
+        to=None,
+        data="0x" + bytecode_hex + ctor_args.hex(),
+    )
+    indeterminate_gate = str(indeterminate_receipt["contractAddress"]).lower()
+
+    return proc, RealAnvilDeployment(
+        rpc_url=rpc_url,
+        verifier_address=addrs["verifier"],
+        version_registry_address=addrs["version_registry"],
+        safety_plane_address=addrs["safety_plane"],
+        gate_address=addrs["gate"],
+        indeterminate_gate_address=indeterminate_gate,
+    )
+
+
+@pytest.fixture(scope="module")
+def real_anvil_deployment() -> RealAnvilDeployment:
+    """Inicia processo `anvil` real e implanta os contratos AGI-N1 via `DeployLocal.s.sol`."""
+    proc, deployment = _start_real_anvil_deployment()
+    try:
+        yield deployment
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 @pytest.fixture()
 def anvil_rpc_url() -> str:
     """Inicializa um servidor HTTP JSON-RPC local compatível com Anvil em porta efêmera."""
@@ -611,20 +895,77 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
 
 
 def test_abi_integrity_and_no_solidity_duplication() -> None:
-    """Confirma ABI JSON válida (`agievm-abi-v1`) e ausência de cópias `.sol` no repositório."""
+    """Confirma ABI JSON válida (`agi-n1-abi-v1`), `manifest.json` íntegro e ausência de cópias `.sol`."""
     bundle = load_action_gate_abi()
-    assert bundle["schema_version"] == "agievm-abi-v1"
+    assert bundle["schema_version"] == "agi-n1-abi-v1"
     assert bundle["contract"] == "AgiN1ActionGate"
+    assert len(bundle["abi_sha256"]) == 64
+    assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
     assert "evaluate" in bundle["selectors"]
     assert "ReceiptSealed" in bundle["event_topics"]
+    assert "ReceiptComplianceSealed" in bundle["event_topics"]
 
     forbidden_sol = [
         p
         for p in REPO_ROOT.rglob("*.sol")
-        if p.name in {"ActionGate.sol", "SafetyPlane.sol"} and "archive" not in p.parts
+        if p.name
+        in {"ActionGate.sol", "AgiN1ActionGate.sol", "SafetyPlane.sol", "AgiN1SafetyPlane.sol"}
+        and "archive" not in p.parts
     ]
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
+
+
+@pytest.mark.parametrize("backend_kind", ["fake", "real_anvil"])
+def test_contract_compute_digest_evaluate_and_receipt_sealed_parity(
+    backend_kind: str,
+    anvil_rpc_url: str,
+    real_anvil_deployment: RealAnvilDeployment,
+) -> None:
+    """Teste de contrato parametrizado executando computeSigningDigest, evaluate e ReceiptSealed em fake e Anvil real."""
+    if backend_kind == "fake":
+        rpc_url = anvil_rpc_url
+        gate_address = GATE_ADDRESS
+    else:
+        rpc_url = real_anvil_deployment.rpc_url
+        gate_address = real_anvil_deployment.gate_address
+
+    abi_bundle = load_action_gate_abi()
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=909)
+    proposal = backend.generate_proposal("approved")
+
+    digest_calldata = encode_compute_signing_digest_calldata(
+        proposal.context_hash,
+        proposal.payload,
+        abi_bundle["selectors"]["computeSigningDigest"],
+    )
+    digest_hex = _rpc_call(
+        rpc_url, "eth_call", [{"to": gate_address, "data": digest_calldata}, "latest"]
+    )
+    assert isinstance(digest_hex, str) and len(digest_hex) == 66
+
+    sig = sign_digest_secp256k1(ANVIL_ACCOUNT0_PRIVATE_KEY, digest_hex)
+    eval_calldata = encode_evaluate_calldata(proposal, sig, abi_bundle["selectors"]["evaluate"])
+    eval_raw = _rpc_call(
+        rpc_url,
+        "eth_call",
+        [{"from": signer_addr, "to": gate_address, "data": eval_calldata}, "latest"],
+    )
+    assert isinstance(eval_raw, str) and eval_raw.startswith("0x") and len(eval_raw) > 2
+
+    receipt = _send_and_wait_tx(rpc_url, sender=signer_addr, to=gate_address, data=eval_calldata)
+    receipt_sealed_topic0 = abi_bundle["event_topics"]["ReceiptSealed"]
+    matching_logs = [
+        log
+        for log in receipt.get("logs", [])
+        if log.get("address", "").lower() == gate_address
+        and log.get("topics")
+        and str(log["topics"][0]).lower() == receipt_sealed_topic0
+    ]
+    assert len(matching_logs) == 1
+    assert str(matching_logs[0]["topics"][2]).lower() == proposal.context_hash
+    assert str(matching_logs[0]["topics"][3]).lower() == REASON_APPROVED
 
 
 def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
