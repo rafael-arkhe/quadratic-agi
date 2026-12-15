@@ -490,7 +490,8 @@ class Uni7ReadOnlyClient:
             {"get_agent": {"agent_id": agent_id}},
             expected_code_id=PINNED_AGENT_REGISTRY_CODE_ID,
         )
-        record = data.get("agent") if isinstance(data.get("agent"), Mapping) else data
+        agent_payload = data.get("agent")
+        record: Mapping[str, Any] = agent_payload if isinstance(agent_payload, Mapping) else data
 
         trust_score = _parse_non_negative_int(record.get("trust_score"), "trust_score")
         raw_ts = (
@@ -568,7 +569,8 @@ class Uni7ReadOnlyClient:
             {"get_task": {"task_id": task_id}},
             expected_code_id=self.config.task_ledger_code_id,
         )
-        record = data.get("task") if isinstance(data.get("task"), Mapping) else data
+        task_payload = data.get("task")
+        record: Mapping[str, Any] = task_payload if isinstance(task_payload, Mapping) else data
 
         status = record.get("status")
         if not isinstance(status, str) or not status.strip():
@@ -605,7 +607,8 @@ class Uni7ReadOnlyClient:
             {"get_escrow": {"escrow_id": escrow_id}},
             expected_code_id=self.config.escrow_code_id,
         )
-        record = data.get("escrow") if isinstance(data.get("escrow"), Mapping) else data
+        escrow_payload = data.get("escrow")
+        record: Mapping[str, Any] = escrow_payload if isinstance(escrow_payload, Mapping) else data
 
         status = record.get("status")
         if not isinstance(status, str) or not status.strip():

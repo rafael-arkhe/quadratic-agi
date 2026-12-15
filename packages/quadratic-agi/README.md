@@ -15,7 +15,7 @@ Dependência opcional (equivalência AGL exata para k ≥ 5):
 pip install -e ".[dev,boolcrypt]"
 ```
 
-> **Governança RSI (`governance` / `arkhe_ann_py`)**: A autoridade canônica de verificação criptográfica RSI reside no wheel Rust PyO3 distribuído a partir de [`rafael-arkhe/quadratic-agi/crates/arkhe-ann-py`](https://github.com/rafael-arkhe/quadratic-agi/tree/main/crates/arkhe-ann-py). Quando `arkhe_ann_py` não estiver instalado localmente, configure `ARKHE_RUNTIME_DIR` apontando para o diretório `cognition/arkhe-runtime` do `arkhe-chain` para delegar a verificação via IPC isolado (`arkhe_runtime.bridge_worker`).
+> **Governança RSI (`governance` / `arkhe_ann_py`)**: A autoridade canônica de verificação criptográfica RSI reside no wheel Rust PyO3 distribuído a partir de [`rafael-arkhe/arkhe-chain/governance/arkhe-ann-py`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/governance/arkhe-ann-py). Quando `arkhe_ann_py` não estiver instalado localmente, configure `ARKHE_RUNTIME_DIR` apontando para o diretório `cognition/arkhe-runtime` do `arkhe-chain` para delegar a verificação via IPC isolado (`arkhe_runtime.bridge_worker`).
 
 ## Uso
 
