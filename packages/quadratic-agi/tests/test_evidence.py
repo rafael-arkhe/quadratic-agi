@@ -268,3 +268,22 @@ def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab(
         bundle_2["nostr_event"]["pubkey"],
         bundle_2["nostr_event"]["sig"],
     )
+
+
+def test_evidence_bip340_sign_references_canonical_implementation() -> None:
+    from quadratic_agi import _bip340
+    from quadratic_agi.train import evidence
+
+    assert evidence._bip340_sign is _bip340._bip340_sign
+    assert evidence._point_mul is _bip340._point_mul
+    assert evidence._tagged_hash is _bip340._tagged_hash
+    assert evidence._SECP256K1_G is _bip340._SECP256K1_G
+    assert evidence._SECP256K1_N is _bip340._SECP256K1_N
+    assert evidence._SECP256K1_P is _bip340._SECP256K1_P
+
+    msg32 = hashlib.sha256(b"arkhe-bip340-canonical-regression").digest()
+    secret_key = bytes.fromhex("42" * 32)
+    aux_rand = bytes.fromhex("11" * 32)
+    pubkey_hex, sig_hex = evidence._bip340_sign(msg32, secret_key, aux_rand)
+    assert _bip340._bip340_verify(msg32, pubkey_hex, sig_hex)
+    assert _verify_bip340(msg32, pubkey_hex, sig_hex)
