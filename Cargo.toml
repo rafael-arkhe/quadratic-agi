@@ -6,11 +6,11 @@ members = [
     "arkhe/crates/arkhe-observability",
     "arkhe/crates/arkhe-evidence-client",
     "arkhe/crates/arkhe-evidence-service",
+    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/arkhe-verify",
     "arkhe/crates/arkhe-crypto",
     "arkhe/crates/arkhe-boot",
     "arkhe/crates/arkhe-constitutional-enforcement",
-    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/integration-tests",
 
     # Crates de runtime de agentes (antes em arkhe-jules/)
@@ -30,6 +30,9 @@ members = [
     # Verificador host Linux
     "arkhe-linux/verify/arkhe-verify-host",
 ]
+exclude = [
+    "packages/arkhe-attestation",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -38,7 +41,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Crates internos
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
 arkhe-jules-core = { path = "arkhe-jules/crates/arkhe-jules-core" }
 arkhe-jules-client = { path = "arkhe-jules/crates/arkhe-jules-client" }
 arkhe-jules-worker = { path = "arkhe-jules/crates/arkhe-jules-worker" }
@@ -50,13 +53,14 @@ arkhe-jules-safety-sidecar = { path = "arkhe-jules/crates/arkhe-jules-safety-sid
 arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
 
 # Dependências git canônicas fixadas
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
-arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
-arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ec690651ded16889fccaf695d208d029caf635e6" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "a2d594136f80ee9dc187e20aacb3eb8a61740a3a", features = ["ipc", "heartbeat"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
+arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 
 # Dependências externas unificadas
 anyhow = "1"
@@ -84,3 +88,15 @@ unicode-general-category = "1"
 unicode-normalization = "0.1"
 unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# Bloco [patch] transitório para consolidar arkhe-mmr, arkhe-pqc-core e
+# arkhe-verify-primitives em uma revisão única sem atualizar arkhe-chain@ec690651.
+# Nota: o host `www.github.com` é utilizado apenas para contornar a restrição do
+# Cargo que impede `[patch]` de apontar para a mesma URL canônica de origem
+# (rust-lang/cargo#5478). Deve ser removido na próxima atualização de arkhe-chain.
+[patch."https://github.com/rafael-arkhe/arkhe"]
+arkhe-pqc-core = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
+arkhe-verify-primitives = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
+
+[patch."https://github.com/rafael-arkhe/arkhe-chain.git"]
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }

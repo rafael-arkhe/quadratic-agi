@@ -4,16 +4,6 @@
   "htmlLangIgnoreGlobs": [],
   "htmlLangAllowedPlaceholders": [],
   "docsLanguageIgnoreGlobs": [
-    "docs/en/**"
-  ],
-  "governedDocGlobs": [
-    "arkhe/docs/**",
-    "arkhe-git/rfcs/**",
-    "arkhe-jules/docs/**"
-  ],
-  "sealedManifestPaths": [
-    "arkhe-t0/T0.json",
-    "arkhe-t1/T1.json",
-    "arkhe-t2/T2.json"
+    "docs/en/spec/mmr-profile-v1.md"
   ]
 }
