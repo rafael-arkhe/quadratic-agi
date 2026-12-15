@@ -1,8 +1,32 @@
-name: CI Python Subsystems
+name: CI Python Consumer (quadratic-agi)
 
 on:
   push:
+    paths:
+      - "pyproject.toml"
+      - ".github/workflows/ci-python.yml"
+      - "packages/agi-core/**"
+      - "packages/agi-n1-stages/**"
+      - "tests/unit/**"
+      - "tests/test_agi_n1_stages_and_m6.py"
+      - "tests/test_agi_n1_governance_compliance.py"
+      - "scripts/verify_proposal_receipt.py"
+      - "scripts/verify_agi_n1_receipts.py"
+      - "scripts/verify_m6_compliance.py"
+      - "scripts/verify_agi_n1_compliance.py"
   pull_request:
+    paths:
+      - "pyproject.toml"
+      - ".github/workflows/ci-python.yml"
+      - "packages/agi-core/**"
+      - "packages/agi-n1-stages/**"
+      - "tests/unit/**"
+      - "tests/test_agi_n1_stages_and_m6.py"
+      - "tests/test_agi_n1_governance_compliance.py"
+      - "scripts/verify_proposal_receipt.py"
+      - "scripts/verify_agi_n1_receipts.py"
+      - "scripts/verify_m6_compliance.py"
+      - "scripts/verify_agi_n1_compliance.py"
   workflow_dispatch:
 
 concurrency:
@@ -13,8 +37,8 @@ permissions:
   contents: read
 
 jobs:
-  typecheck:
-    name: Static type check (quadratic-agi)
+  lint:
+    name: Ruff lint & consumer manifest check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -24,30 +48,39 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
-      - name: Install pinned mypy
-        run: python -m pip install --no-cache-dir mypy==2.4.1
+      - name: Install pinned Ruff
+        run: python -m pip install --no-cache-dir ruff==0.17.6
 
-      - name: Static type check (packages/quadratic-agi/src)
-        run: mypy packages/quadratic-agi/src
+      - name: Ruff lint check
+        run: ruff check .
+
+      - name: Verify versioned arkhe-ecosystem consumer manifest
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert data["project"]["requires-python"] == ">=3.11,<3.14"
+          assert any(d.startswith("arkhe-ecosystem") for d in data["project"]["dependencies"])
+          print("ok: quadratic-agi consumes versioned arkhe-ecosystem from arkhe-chain.")
+          PY
 
   test:
     name: Python (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: causal-topological-blockchain
-            package: causal-topological-blockchain
-            tests: causal-topological-blockchain/tests/
           - name: agievm-verifier
             package: tools/agievm_verifier
             tests: tools/agievm_verifier/tests/
           - name: agi-core-copilot
             package: packages/agi-core
-            tests: tests/test_copilot_path.py
+            tests: tests/unit/test_copilot_unit.py
           - name: agi-n1-stages
             package: packages/agi-n1-stages
             tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py
@@ -55,67 +88,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Python CI (with pip cache)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: pyproject.toml
       - name: Install package and test dependencies
         env:
           MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
-          pip install pytest
-          pip install -e "${MATRIX_PACKAGE}"
+          python -m pip install --no-cache-dir pytest
+          python -m pip install --no-cache-dir -e "${MATRIX_PACKAGE}"
       - name: Run pytest
         env:
           MATRIX_TESTS: ${{ matrix.tests }}
         run: |
           read -ra test_paths <<< "${MATRIX_TESTS}"
-          pytest "${test_paths[@]}" -v
+          python -m pytest "${test_paths[@]}" -v
       - name: Verify Stage 0 receipt verifier CLI isolation
         if: matrix.name == 'agi-core-copilot'
         run: python3 scripts/verify_proposal_receipt.py --help
-
-  package-gates:
-    name: Python package gates (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: quadratic-agi
-            package: packages/quadratic-agi
-            pyproject: packages/quadratic-agi/pyproject.toml
-            pytest_cmd: pytest packages/quadratic-agi/ -m "not very_slow"
-            smoke_cmd: |
-              python -m quadratic_agi.cli gl
-              quadratic-agi audit --k 3 --quiet
-          - name: q-agi
-            package: packages/q-agi
-            pyproject: packages/q-agi/pyproject.toml
-            pytest_cmd: pytest packages/q-agi/tests/
-            smoke_cmd: pytest packages/q-agi/tests/ --collect-only -q
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: packages/arkhe-attestation
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-          cache: pip
-          cache-dependency-path: ${{ matrix.pyproject }}
-      - name: Install native attestation kernel and package
-        run: |
-          pip install "maturin>=1.4,<2.0"
-          pip install --no-build-isolation -e packages/arkhe-attestation
-          pip install -e "${{ matrix.package }}[dev]"
-      - name: Run pytest suite
-        run: ${{ matrix.pytest_cmd }}
-      - name: Run CLI and collection smoke gate
-        run: ${{ matrix.smoke_cmd }}

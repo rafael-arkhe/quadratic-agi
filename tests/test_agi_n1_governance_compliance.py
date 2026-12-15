@@ -21,7 +21,6 @@ from agi_n1_stages.governance import (
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_agi_n1_compliance.py"
 NOW_EPOCH = 1_800_000_000
 

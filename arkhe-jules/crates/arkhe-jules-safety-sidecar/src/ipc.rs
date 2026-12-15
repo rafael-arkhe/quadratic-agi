@@ -1,6 +1,6 @@
 use crate::{
     AsyncSafetyPlane, HealthIpcRequest, HealthIpcResponse, SafetyPlaneSidecar, SidecarError,
-    SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest,
+    SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest, DEFAULT_MAX_CONCURRENT_EVALS,
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,8 +90,9 @@ async fn handle_sidecar_connection(
     mut stream: UnixStream,
     sidecar: Arc<SafetyPlaneSidecar>,
     health: Arc<HealthRegistry>,
+    eval_semaphore: Arc<Semaphore>,
+    io_timeout: Duration,
 ) {
-    let io_timeout = Duration::from_secs(5);
     let mut first = [0u8; 1];
     let read_first = tokio::time::timeout(io_timeout, stream.read_exact(&mut first)).await;
     if !matches!(read_first, Ok(Ok(_))) {
@@ -159,13 +161,87 @@ async fn handle_sidecar_connection(
             }
         }
         SidecarIpcRequest::Evaluate(eval_req) => {
-            let resp = sidecar.evaluate(&eval_req.intent, &eval_req.policy_digest);
+            let permit =
+                match tokio::time::timeout(io_timeout, eval_semaphore.acquire_owned()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, "sidecar evaluation semaphore closed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::error!(
+                            timeout_ms = io_timeout.as_millis() as u64,
+                            "timed out waiting for sidecar evaluation semaphore permit"
+                        );
+                        return;
+                    }
+                };
+            let resp = match sidecar
+                .evaluate_blocking(eval_req.intent, eval_req.policy_digest)
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::error!(error = %err, "sidecar blocking evaluation task failed");
+                    return;
+                }
+            };
+            drop(permit);
             if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
                 let _ =
                     write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES, io_timeout).await;
             }
         }
     }
+}
+
+async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
+    listener: UnixListener,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    shutdown: ShutdownToken,
+    drain_timeout: Duration,
+    eval_semaphore: Arc<Semaphore>,
+    io_timeout: Duration,
+) -> Result<UnixIpcLifecycleReport, SidecarError> {
+    let health = build_sidecar_health_registry(&sidecar);
+    let report = serve_unix_ipc_with_lifecycle(
+        listener,
+        health,
+        shutdown,
+        drain_timeout,
+        move |stream, health| {
+            let sidecar = Arc::clone(&sidecar);
+            let eval_semaphore = Arc::clone(&eval_semaphore);
+            async move {
+                handle_sidecar_connection(stream, sidecar, health, eval_semaphore, io_timeout)
+                    .await;
+            }
+        },
+        || async {},
+    )
+    .await?;
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) async fn run_sidecar_unix_server_with_semaphore(
+    listener: UnixListener,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    eval_semaphore: Arc<Semaphore>,
+    io_timeout: Duration,
+) -> Result<(), SidecarError> {
+    let (_trigger, shutdown) = ShutdownToken::pair();
+    let _report = run_sidecar_unix_server_with_shutdown_and_semaphore(
+        listener,
+        sidecar,
+        shutdown,
+        DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+        eval_semaphore,
+        io_timeout,
+    )
+    .await?;
+    drop(_trigger);
+    Ok(())
 }
 
 /// Executa o servidor IPC Unix do sidecar sob `arkhe_supervisor::serve_unix_ipc_with_lifecycle`,
@@ -177,22 +253,16 @@ pub async fn run_sidecar_unix_server_with_shutdown(
     shutdown: ShutdownToken,
     drain_timeout: Duration,
 ) -> Result<UnixIpcLifecycleReport, SidecarError> {
-    let health = build_sidecar_health_registry(&sidecar);
-    let report = serve_unix_ipc_with_lifecycle(
+    let eval_semaphore = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_EVALS));
+    run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
-        health,
+        sidecar,
         shutdown,
         drain_timeout,
-        move |stream, health| {
-            let sidecar = Arc::clone(&sidecar);
-            async move {
-                handle_sidecar_connection(stream, sidecar, health).await;
-            }
-        },
-        || async {},
+        eval_semaphore,
+        Duration::from_secs(5),
     )
-    .await?;
-    Ok(report)
+    .await
 }
 
 /// Runs the Unix domain socket accept loop for the out-of-process safety-plane sidecar
