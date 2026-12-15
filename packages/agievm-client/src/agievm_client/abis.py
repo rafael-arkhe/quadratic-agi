@@ -112,6 +112,19 @@ def verify_pinned_abis() -> dict[str, tuple[str, str]]:
 
         verified[contract_name] = (abi_sha256, file_sha256)
 
+    abi_dir = resources.files("agievm_client.abi")
+    expected_files = {"manifest.json"} | {
+        entry.get("file", f"{name}.json") for name, entry in contracts.items()
+    }
+    actual_files = {
+        entry.name
+        for entry in abi_dir.iterdir()
+        if entry.is_file() and entry.name.endswith(".json")
+    }
+    extra_files = sorted(actual_files - expected_files)
+    if extra_files:
+        raise ValueError(f"Artefatos ABI obsoletos ou não listados no manifesto: {extra_files}")
+
     return verified
 
 

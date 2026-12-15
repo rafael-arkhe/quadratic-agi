@@ -11,7 +11,11 @@ import threading
 from pathlib import Path
 from typing import Any, Self
 
-from agievm_client import (
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from agievm_client import (  # noqa: E402
     ARBITRUM_SEPOLIA_CHAIN_ID,
     DEFAULT_GATE_VERSION,
     DEFAULT_POLICY_ID,
@@ -19,7 +23,6 @@ from agievm_client import (
     SECP256K1_N,
     ActionGateClient,
     ChatAnswer,
-    LocalGateSimulator,
     ReasonCodes,
     compute_receipt_hash,
     is_low_s_signature,
@@ -32,12 +35,14 @@ from agievm_client import (
     verify_ecdsa_signature,
     verify_pinned_abis,
 )
-from eth_abi import decode as abi_decode
-from eth_abi import encode as abi_encode
-from web3 import Web3
+from eth_abi import decode as abi_decode  # noqa: E402
+from eth_abi import encode as abi_encode  # noqa: E402
+from fakes import LocalGateSimulator  # noqa: E402
+from web3 import Web3  # noqa: E402
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-VERIFY_RECEIPT_SCRIPT = PACKAGE_ROOT / "scripts" / "verify_receipt.py"
+REPO_ROOT = PACKAGE_ROOT.parents[1]
+VERIFY_RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_receipt.py"
 SRC_ROOT = PACKAGE_ROOT / "src" / "agievm_client"
 
 SIGNER_PK = "0x" + f"{0xA11CE:064x}"
@@ -176,16 +181,39 @@ class _MockArbitrumSepoliaRPC:
 
 def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
-    expected_contracts = {
-        "IChatModel",
-        "MockChatModel",
-        "ISignatureVerifier",
-        "ECDSAVerifier",
-        "SafetyPlaneStub",
-        "ModelRegistry",
-        "ActionGate",
+    expected_hashes: dict[str, tuple[str, str]] = {
+        "ActionGate": (
+            "e479b494d1c68f6f0eb6cbdf8ac69a33c02a3abd62db4d64cdebc16f31e30444",
+            "f00ef65e1871ebf56bcba5164317a3ec976a6619cf7032bb7dd286c97cc512a9",
+        ),
+        "AegisPolicyRegistry": (
+            "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
+            "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1",
+        ),
+        "AgiN1GateFacade": (
+            "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
+            "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52",
+        ),
+        "IChatModel": (
+            "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
+            "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b",
+        ),
+        "ModelRegistry": (
+            "21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc",
+            "ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a",
+        ),
+        "SafetyPlane": (
+            "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
+            "a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4",
+        ),
+        "WavsSgxTeeVerifier": (
+            "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+            "0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27",
+        ),
     }
-    assert set(verified.keys()) == expected_contracts
+    assert set(verified.keys()) == set(expected_hashes.keys())
+    assert verified == expected_hashes
+    assert not (SRC_ROOT / "abi" / "SafetyPlaneStub.json").exists()
 
 
 def test_ichatmodel_abi_matches_whitepaper_signature() -> None:
@@ -488,6 +516,8 @@ def test_s3_verify_receipt_cli_rederives_seed_model_id_and_checks_replay(
             [
                 sys.executable,
                 str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage0",
                 "--receipt",
                 str(receipt_path),
                 "--rpc-url",
@@ -517,6 +547,8 @@ def test_s3_verify_receipt_cli_rederives_seed_model_id_and_checks_replay(
             [
                 sys.executable,
                 str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage0",
                 "--receipt",
                 str(tampered_path),
                 "--rpc-url",
@@ -534,6 +566,8 @@ def test_s3_verify_receipt_cli_rederives_seed_model_id_and_checks_replay(
             [
                 sys.executable,
                 str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage0",
                 "--receipt",
                 str(receipt_path),
                 "--rpc-url",

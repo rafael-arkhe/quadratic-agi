@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.server
 import json
+import sys
 import threading
+from pathlib import Path
 from typing import Any, Self
 
 from agievm_client import (
@@ -23,7 +25,13 @@ from agievm_client import (
 )
 from eth_abi import decode as abi_decode
 from eth_abi import encode as abi_encode
-from test_safety_plane_contract import (
+from web3 import Web3
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from test_safety_plane_contract import (  # noqa: E402
     AGENT_PK,
     GUARDIAN_PK,
     MODEL_ID,
@@ -32,7 +40,6 @@ from test_safety_plane_contract import (
     SAFETY_PLANE_ADDRESS,
     FakeSafetyPlane,
 )
-from web3 import Web3
 
 GATE_ADDRESS = Web3.to_checksum_address("0x5FC8d32690cc91D4c39d9d3abcBD16989F875707")
 SKILL_ID = bytes(Web3.keccak(text="skill.swap.v1"))
