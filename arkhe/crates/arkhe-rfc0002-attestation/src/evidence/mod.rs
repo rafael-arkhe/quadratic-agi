@@ -208,6 +208,19 @@ pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
     Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
 }
 
+/// Prazo (UTC) para remoção da janela opcional `legacy-empty-ctx-verify`.
+pub const LEGACY_EMPTY_CTX_SUNSET_UTC: &str = "2027-06-30T00:00:00Z";
+
+#[cfg(feature = "legacy-empty-ctx-verify")]
+static LEGACY_EMPTY_CTX_VERIFY_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Retorna o número de verificações RFC-0002 legadas com contexto vazio (`&[]`) aceitas neste processo.
+#[cfg(feature = "legacy-empty-ctx-verify")]
+pub fn legacy_empty_ctx_verify_count() -> u64 {
+    LEGACY_EMPTY_CTX_VERIFY_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
 /// sob o contexto normativo `FIPS204_CTX_RFC0002_V1` (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, EvidenceError> {
@@ -254,7 +267,25 @@ pub fn verify_mldsa65(
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
         return false;
     };
-    pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
+    #[cfg(not(feature = "legacy-empty-ctx-verify"))]
+    {
+        pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1)
+    }
+    #[cfg(feature = "legacy-empty-ctx-verify")]
+    {
+        if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
+            return true;
+        }
+        if pk.verify(message, &sig_arr, &[]) {
+            let hits =
+                LEGACY_EMPTY_CTX_VERIFY_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!(
+                "[DEPRECATION] arkhe-rfc0002-attestation: legacy empty FIPS 204 context accepted (hits={hits}, sunset={LEGACY_EMPTY_CTX_SUNSET_UTC})"
+            );
+            return true;
+        }
+        false
+    }
 }
 
 /// Strictly verifies a FIPS 204 ML-DSA-65 signature against a mandatory non-empty trust root (`trusted_keys`).

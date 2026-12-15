@@ -771,6 +771,7 @@ impl SqliteJournal {
             Some(lease_id),
             None,
             None,
+            None,
             Some("lease_acquired"),
             now,
         )?;
