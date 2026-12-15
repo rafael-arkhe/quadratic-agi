@@ -251,20 +251,6 @@ impl SafetyEpochLeaseVerifier {
         if lease.version != SAFETY_EPOCH_LEASE_VERSION {
             return Err(SafetyLeaseError::UnsupportedVersion(lease.version));
         }
-        if lease.local_estop_revoked {
-            return Err(SafetyLeaseError::LocalEStopRevoked(
-                lease
-                    .revocation_reason
-                    .clone()
-                    .unwrap_or_else(|| "local_estop".into()),
-            ));
-        }
-        if lease.global_estop {
-            return Err(SafetyLeaseError::GlobalEStopActive);
-        }
-        if lease.safety_veto_active {
-            return Err(SafetyLeaseError::OnChainVetoActive);
-        }
         if lease.juno_block_height == 0 || lease.juno_block_time_secs == 0 {
             return Err(SafetyLeaseError::InvalidAnchor(
                 "juno block height/time must be non-zero".into(),
@@ -333,6 +319,21 @@ impl SafetyEpochLeaseVerifier {
                 got: valid_sigs,
                 required: required_threshold,
             });
+        }
+
+        if lease.local_estop_revoked {
+            return Err(SafetyLeaseError::LocalEStopRevoked(
+                lease
+                    .revocation_reason
+                    .clone()
+                    .unwrap_or_else(|| "local_estop".into()),
+            ));
+        }
+        if lease.global_estop {
+            return Err(SafetyLeaseError::GlobalEStopActive);
+        }
+        if lease.safety_veto_active {
+            return Err(SafetyLeaseError::OnChainVetoActive);
         }
 
         if now_unix_secs.saturating_add(lease.max_clock_skew_secs) < lease.issued_at_unix_secs {
