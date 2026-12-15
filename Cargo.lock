@@ -385,6 +385,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "thiserror 1.0.69",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
