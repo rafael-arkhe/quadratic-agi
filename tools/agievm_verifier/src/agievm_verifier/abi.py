@@ -458,7 +458,7 @@ class GateResult:
 
 @dataclass(frozen=True)
 class ReceiptAnchoredEvent:
-    """Espelho canônico do evento `ActionGate.ReceiptAnchored`."""
+    """Espelho canônico do evento `ActionGate.ReceiptAnchored` (8 campos)."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -469,6 +469,39 @@ class ReceiptAnchoredEvent:
     policy_id: bytes
     signature_scheme: bytes
     emitter: str | None = None
+
+
+@dataclass(frozen=True)
+class ActionReceiptAnchoredEvent:
+    """Espelho canônico do evento Stage 3 `ActionGate.ActionReceiptAnchored` (11 campos)."""
+
+    receipt_hash: bytes
+    proposal_hash: bytes
+    model_id: bytes
+    action_type: int
+    dapp_name: str
+    skill_hash: bytes
+    chat_seed: bytes
+    reply_hash: bytes
+    gate_version: bytes
+    policy_id: bytes
+    signature_scheme: bytes
+    emitter: str | None = None
+
+
+@dataclass(frozen=True)
+class WormGraphReceiptAnchoredEvent:
+    """Espelho canônico do evento Stage 1 `WormGraphReceiptAnchor.ReceiptAnchored` (6 campos)."""
+
+    receipt_hash: bytes
+    parent_hash: bytes
+    model_id: bytes
+    chat_seed: bytes
+    sequence: int
+    mmr_root: bytes
+    emitter: str | None = None
+    block_number: int | None = None
+    tx_hash: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -593,7 +626,7 @@ def compute_receipt_hash(
     policy_id: bytes | str,
     signature_scheme: bytes | str,
 ) -> bytes:
-    """Calcula localmente `receiptHash` idêntico ao ancorado em `ActionGate.executeAction`."""
+    """Calcula localmente `receiptHash` idêntico ao ancorado em `ActionGate.executeAction` (8 campos)."""
     payload = (
         encode_bytes32(proposal_hash)
         + encode_bytes32(model_id)
@@ -603,6 +636,64 @@ def compute_receipt_hash(
         + encode_bytes32(gate_version)
         + encode_bytes32(policy_id)
         + encode_bytes32(signature_scheme)
+    )
+    return keccak256(payload)
+
+
+def compute_skill_bound_receipt_hash(
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    skill_id: bytes | str,
+    skill_hash: bytes | str,
+    chat_seed: bytes | str,
+    reply_hash: bytes | str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    signature_scheme: bytes | str,
+) -> bytes:
+    """Calcula `receiptHash` Stage 3 skill-bound (10 campos) de `ActionGate.executeAction`."""
+    payload = (
+        encode_bytes32(proposal_hash)
+        + encode_bytes32(model_id)
+        + encode_uint256(nonce)
+        + encode_bytes32(skill_id)
+        + encode_bytes32(skill_hash)
+        + encode_bytes32(chat_seed)
+        + encode_bytes32(reply_hash)
+        + encode_bytes32(gate_version)
+        + encode_bytes32(policy_id)
+        + encode_bytes32(signature_scheme)
+    )
+    return keccak256(payload)
+
+
+def compute_typed_receipt_hash(
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    chat_seed: bytes | str,
+    reply_hash: bytes | str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    signature_scheme: bytes | str,
+    action_type: int,
+    dapp_name: str,
+    skill_hash: bytes | str,
+) -> bytes:
+    """Calcula `receiptHash` Stage 3 tipado (11 campos) de `ActionGate.executeTypedAction`."""
+    payload = (
+        encode_bytes32(proposal_hash)
+        + encode_bytes32(model_id)
+        + encode_uint256(nonce)
+        + encode_bytes32(chat_seed)
+        + encode_bytes32(reply_hash)
+        + encode_bytes32(gate_version)
+        + encode_bytes32(policy_id)
+        + encode_bytes32(signature_scheme)
+        + encode_uint256(int(action_type))
+        + keccak256(dapp_name.encode("utf-8"))
+        + encode_bytes32(skill_hash)
     )
     return keccak256(payload)
 
@@ -770,6 +861,153 @@ def decode_receipt_anchored_log(log: dict[str, Any]) -> ReceiptAnchoredEvent:
         policy_id=decode_bytes32(data, 96),
         signature_scheme=decode_bytes32(data, 128),
         emitter=str(emitter).lower() if emitter is not None else None,
+    )
+
+
+def encode_action_receipt_anchored_log(
+    event: ActionReceiptAnchoredEvent, emitter: str
+) -> dict[str, Any]:
+    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptAnchored` (Stage 3)."""
+    dapp_tail = encode_string_tail(event.dapp_name)
+    # 8 palavras no cabeçalho (8 * 32 = 256 bytes); campo 1 (`dappName`) é dinâmico.
+    data = (
+        encode_uint256(int(event.action_type))
+        + encode_uint256(256)
+        + encode_bytes32(event.skill_hash)
+        + encode_bytes32(event.chat_seed)
+        + encode_bytes32(event.reply_hash)
+        + encode_bytes32(event.gate_version)
+        + encode_bytes32(event.policy_id)
+        + encode_bytes32(event.signature_scheme)
+        + dapp_tail
+    )
+    return {
+        "address": emitter.lower(),
+        "topics": [
+            bytes_to_hex(ACTION_RECEIPT_ANCHORED_TOPIC),
+            bytes_to_hex(event.receipt_hash),
+            bytes_to_hex(event.proposal_hash),
+            bytes_to_hex(event.model_id),
+        ],
+        "data": bytes_to_hex(data),
+    }
+
+
+def decode_action_receipt_anchored_log(log: dict[str, Any]) -> ActionReceiptAnchoredEvent:
+    """Decodifica um log JSON-RPC do evento Stage 3 `ActionReceiptAnchored`."""
+    topics = log.get("topics")
+    if not isinstance(topics, list) or len(topics) != 4:
+        raise AbiDecodingError("Log ActionReceiptAnchored deve possuir exatamente 4 tópicos")
+    topic0 = hex_to_bytes(topics[0], expected_len=32)
+    if topic0 != ACTION_RECEIPT_ANCHORED_TOPIC:
+        raise AbiDecodingError("topic0 não corresponde ao evento ActionReceiptAnchored")
+
+    receipt_hash = hex_to_bytes(topics[1], expected_len=32)
+    proposal_hash = hex_to_bytes(topics[2], expected_len=32)
+    model_id = hex_to_bytes(topics[3], expected_len=32)
+
+    data = hex_to_bytes(log.get("data", "0x"))
+    if len(data) < 256:
+        raise AbiDecodingError(
+            f"Dados do evento ActionReceiptAnchored truncados: mínimo 256 bytes, obtido {len(data)}"
+        )
+
+    action_type = decode_uint256(data, 0)
+    if action_type >= 256:
+        raise AbiDecodingError(f"actionType uint8 fora dos limites: {action_type}")
+    dapp_offset = decode_uint256(data, 32)
+    skill_hash = decode_bytes32(data, 64)
+    chat_seed = decode_bytes32(data, 96)
+    reply_hash = decode_bytes32(data, 128)
+    gate_version = decode_bytes32(data, 160)
+    policy_id = decode_bytes32(data, 192)
+    signature_scheme = decode_bytes32(data, 224)
+    dapp_name = decode_string_at(data, dapp_offset)
+
+    emitter = log.get("address")
+    return ActionReceiptAnchoredEvent(
+        receipt_hash=receipt_hash,
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        action_type=action_type,
+        dapp_name=dapp_name,
+        skill_hash=skill_hash,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=gate_version,
+        policy_id=policy_id,
+        signature_scheme=signature_scheme,
+        emitter=str(emitter).lower() if emitter is not None else None,
+    )
+
+
+def _parse_optional_block_number(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return int(value, 16) if value.startswith(("0x", "0X")) else int(value)
+    raise AbiDecodingError(f"blockNumber inválido: {value!r}")
+
+
+def encode_wormgraph_receipt_log(
+    event: WormGraphReceiptAnchoredEvent, emitter: str
+) -> dict[str, Any]:
+    """Constrói um log JSON-RPC canônico para `WormGraphReceiptAnchor.ReceiptAnchored`."""
+    data = (
+        encode_bytes32(event.chat_seed)
+        + encode_uint256(event.sequence)
+        + encode_bytes32(event.mmr_root)
+    )
+    payload: dict[str, Any] = {
+        "address": emitter.lower(),
+        "topics": [
+            bytes_to_hex(WORMGRAPH_RECEIPT_ANCHORED_TOPIC),
+            bytes_to_hex(event.receipt_hash),
+            bytes_to_hex(event.parent_hash),
+            bytes_to_hex(event.model_id),
+        ],
+        "data": bytes_to_hex(data),
+    }
+    if event.block_number is not None:
+        payload["blockNumber"] = hex(event.block_number)
+    if event.tx_hash is not None:
+        payload["transactionHash"] = event.tx_hash
+    return payload
+
+
+def decode_wormgraph_receipt_log(log: dict[str, Any]) -> WormGraphReceiptAnchoredEvent:
+    """Decodifica um log JSON-RPC Stage 1 de `WormGraphReceiptAnchor.ReceiptAnchored`."""
+    topics = log.get("topics")
+    if not isinstance(topics, list) or len(topics) != 4:
+        raise AbiDecodingError("Log Stage 1 ReceiptAnchored deve possuir exatamente 4 tópicos")
+    topic0 = hex_to_bytes(topics[0], expected_len=32)
+    if topic0 != WORMGRAPH_RECEIPT_ANCHORED_TOPIC:
+        raise AbiDecodingError("topic0 não corresponde ao evento Stage 1 ReceiptAnchored")
+
+    receipt_hash = hex_to_bytes(topics[1], expected_len=32)
+    parent_hash = hex_to_bytes(topics[2], expected_len=32)
+    model_id = hex_to_bytes(topics[3], expected_len=32)
+
+    data = hex_to_bytes(log.get("data", "0x"))
+    if len(data) != 96:
+        raise AbiDecodingError(
+            f"Dados do evento Stage 1 ReceiptAnchored inválidos: esperado 96 bytes, obtido {len(data)}"
+        )
+
+    emitter = log.get("address")
+    tx_hash = log.get("transactionHash")
+    return WormGraphReceiptAnchoredEvent(
+        receipt_hash=receipt_hash,
+        parent_hash=parent_hash,
+        model_id=model_id,
+        chat_seed=decode_bytes32(data, 0),
+        sequence=decode_uint256(data, 32),
+        mmr_root=decode_bytes32(data, 64),
+        emitter=str(emitter).lower() if emitter is not None else None,
+        block_number=_parse_optional_block_number(log.get("blockNumber")),
+        tx_hash=str(tx_hash).lower() if tx_hash is not None else None,
     )
 
 
