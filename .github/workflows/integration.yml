@@ -126,8 +126,8 @@ jobs:
             echo "::error::ABI SHA-256 mismatch: arkhe-chain=${CANON_SHA} vs quadratic-agi=${LOCAL_SHA}"
             exit 1
           fi
-          if [[ -e packages/agi-core/agi_core/abi/AgiN1ActionGate.abi.json ]]; then
-            echo "::error::Legacy stale ABI packages/agi-core/agi_core/abi/AgiN1ActionGate.abi.json must not exist."
+          if [[ -e packages/agi-core/agi_core/abi/AgiN1ActionGate.abi.json || -e packages/agi-core/src/agi_core/abi/AgiN1ActionGate.abi.json ]]; then
+            echo "::error::Legacy stale ABI AgiN1ActionGate.abi.json must not exist."
             exit 1
           fi
 

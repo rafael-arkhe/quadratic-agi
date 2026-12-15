@@ -1,7 +1,7 @@
 {
   "contracts": {
     "AgiN1ActionGate": {
-      "abi_file": "../../src/agi_core/copilot/abi/AgiN1ActionGate.json",
+      "abi_file": "../copilot/abi/AgiN1ActionGate.json",
       "event_count": 3,
       "function_count": 14,
       "sha256": "eb54453007d096df1bfb970071bc024e97c7f91a2b77716e16d6d54724ada138",

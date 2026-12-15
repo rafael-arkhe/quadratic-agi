@@ -81,10 +81,19 @@ def test_abi_integrity_and_no_solidity_duplication() -> None:
     assert "ReceiptSealed" in bundle["event_topics"]
     assert "ReceiptComplianceSealed" in bundle["event_topics"]
 
-    legacy_stale_abi = (
-        REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json"
-    )
-    assert not legacy_stale_abi.exists(), f"ABI legado deve permanecer removido: {legacy_stale_abi}"
+    for legacy_stale_abi in (
+        REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "AgiN1ActionGate.abi.json",
+    ):
+        assert not legacy_stale_abi.exists(), (
+            f"ABI legado deve permanecer removido: {legacy_stale_abi}"
+        )
 
     forbidden_sol = [
         p
