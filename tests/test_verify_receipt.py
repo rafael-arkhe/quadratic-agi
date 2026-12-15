@@ -12,7 +12,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import verify_receipt
+import verify_receipt  # noqa: E402
 
 
 def _make_log(
@@ -23,11 +23,7 @@ def _make_log(
     sequence: int,
     mmr_root: str,
 ) -> dict:
-    data = (
-        bytes.fromhex(chat_seed[2:])
-        + sequence.to_bytes(32, "big")
-        + bytes.fromhex(mmr_root[2:])
-    )
+    data = bytes.fromhex(chat_seed[2:]) + sequence.to_bytes(32, "big") + bytes.fromhex(mmr_root[2:])
     return {
         "address": "0x000000000000000000000000000000000000a11c",
         "blockNumber": hex(sequence),

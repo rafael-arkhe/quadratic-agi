@@ -15,7 +15,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
-    GATE_LEASE_DOMAIN,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
@@ -117,15 +116,42 @@ def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code:
     return str(base_dir)
 
 
-def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Substitui `verify_rsi_evidence` para isolar a lógica da ponte cognitiva."""
-    monkeypatch.setattr(
-        gov_mod,
-        "verify_rsi_evidence",
-        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
-            "accumulator_hash": "a" * 64,
-            "winding_index": 1,
-            "invariant_roots_count": 1,
+def _sign_test_lease(
+    sk: Ed25519PrivateKey,
+    *,
+    runtime_id: str,
+    checkpoint_digest: str,
+    allowed: bool = True,
+    action: str = "continue",
+    lease_id: str = "gate-lease-1",
+    evidence_hash: str = "a" * 64,
+    ledger_entry_hash: str = "b" * 64,
+    ttl_secs: int = 300,
+) -> dict[str, Any]:
+    now = int(time.time())
+    expires_at = now + ttl_secs
+    payload = {
+        "action": action,
+        "allowed": allowed,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "expires_at": expires_at,
+        "issued_at": now,
+        "lease_id": lease_id,
+        "ledger_entry_hash": ledger_entry_hash,
+        "runtime_id": runtime_id,
+    }
+    digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical_json_bytes(payload)).digest()
+    sig_hex = sk.sign(digest).hex()
+    return {
+        "lease_id": lease_id,
+        "runtime_id": runtime_id,
+        "checkpoint_digest": checkpoint_digest,
+        "evidence_hash": evidence_hash,
+        "decision": {
+            "allowed": allowed,
+            "action": action,
+            "reason": "approved by test Rust authority",
         },
         "issued_at": now,
         "expires_at": expires_at,
@@ -136,6 +162,15 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fornece uma autoridade de teste assinada com Ed25519 real para isolar a lógica cognitiva."""
+    monkeypatch.setattr(
+        gov_mod,
+        "verify_rsi_evidence",
+        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
+            "accumulator_hash": "a" * 64,
+            "winding_index": 1,
+            "invariant_roots_count": 1,
+        },
+    )
     sk = Ed25519PrivateKey.generate()
     pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     seq = {"n": 0}
@@ -1134,7 +1169,6 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
 
-    pk = "11" * 32
     pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -1183,10 +1217,9 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     trusted_pub = "a" * 64
     bundle = {"steps": [], "nostr_event": {"pubkey": trusted_pub}}
 
-    pk = "11" * 32
     with pytest.raises(
         GovernanceLeaseError,
-        match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
+        match="rafael-arkhe/arkhe-chain/governance/arkhe-ann-py",
     ):
         gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pinned_key])
 
