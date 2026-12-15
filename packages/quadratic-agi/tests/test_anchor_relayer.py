@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sys
 import unittest
+import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from typing import Any
 _RELAYER_PATH = Path(__file__).resolve().parents[1] / "src" / "quadratic_agi" / "anchor_relayer.py"
 try:
     from quadratic_agi import anchor_relayer as _relayer_mod
-except ModuleNotFoundError:
+except (ImportError, SyntaxError):
     _spec = importlib.util.spec_from_file_location("anchor_relayer", _RELAYER_PATH)
     assert _spec is not None and _spec.loader is not None
     _relayer_mod = importlib.util.module_from_spec(_spec)
@@ -40,7 +41,11 @@ ActionGateEventWatcher = _relayer_mod.ActionGateEventWatcher
 AnchorRelayer = _relayer_mod.AnchorRelayer
 AnchorRelayerConfig = _relayer_mod.AnchorRelayerConfig
 EvmReceiptEvent = _relayer_mod.EvmReceiptEvent
+JunoReceiptAnchorClient = _relayer_mod.JunoReceiptAnchorClient
+JunoRelayerConfig = _relayer_mod.JunoRelayerConfig
 RelayerTelemetry = _relayer_mod.RelayerTelemetry
+SECP256K1_N = _relayer_mod.SECP256K1_N
+classify_fail_closed_rejection = _relayer_mod.classify_fail_closed_rejection
 compute_mmr_root = _relayer_mod.compute_mmr_root
 decode_receipt_anchored_log = _relayer_mod.decode_receipt_anchored_log
 is_low_s = _relayer_mod.is_low_s
@@ -276,6 +281,74 @@ class TestAnchorRelayer(unittest.TestCase):
         self.assertTrue(changed)
         self.assertTrue(is_low_s(normalized))
         self.assertEqual(normalized, low_sig)
+
+        # Limites estritos de r: r == 0 e r >= SECP256K1_N devem falhar fechado.
+        zero_r = (0).to_bytes(32, "big") + (1).to_bytes(32, "big")
+        overflow_r = SECP256K1_N.to_bytes(32, "big") + (1).to_bytes(32, "big")
+        self.assertFalse(is_low_s(zero_r))
+        self.assertFalse(is_low_s(overflow_r))
+        with self.assertRaises(ValueError):
+            normalize_low_s(zero_r)
+        with self.assertRaises(ValueError):
+            normalize_low_s(overflow_r)
+
+    def test_direct_junod_client_and_lcd_verification_use_uni7_defaults(self) -> None:
+        cfg = JunoRelayerConfig(contract_address="juno1contract", from_key="arkhe-relayer")
+        self.assertEqual(cfg.chain_id, "uni-7")
+        self.assertEqual(
+            classify_fail_closed_rejection("error: REJECTED_AXELAR_NOT_CONFIGURED"),
+            REJECTED_AXELAR_NOT_CONFIGURED,
+        )
+        self.assertEqual(
+            classify_fail_closed_rejection("error: REJECTED_DUPLICATE_RECEIPT"),
+            REJECTED_DUPLICATE_RECEIPT,
+        )
+
+        captured_cmds: list[list[str]] = []
+
+        class _Proc:
+            returncode = 0
+            stdout = json.dumps({"code": 0, "txhash": "TX_LCD_OK"})
+            stderr = ""
+
+        def _fake_runner(cmd: Any, _timeout: float) -> _Proc:
+            captured_cmds.append(list(cmd))
+            return _Proc()
+
+        lcd_urls: list[str] = []
+
+        def _fake_http_get(url: str, _timeout: float) -> dict[str, Any]:
+            lcd_urls.append(url)
+            decoded_query = base64.b64decode(urllib.parse.unquote(url.rsplit("/", 1)[-1])).decode(
+                "utf-8"
+            )
+            if "get_anchor_state" in decoded_query:
+                return {"data": {"sequence": 1, "mmr_root": "0x" + ("55" * 32)}}
+            return {"data": {"receipt": {"receipt_hash": "0x" + ("55" * 32), "sequence": 1}}}
+
+        client = JunoReceiptAnchorClient(
+            lcd_url="https://lcd.uni.junonetwork.io",
+            rpc_url="https://rpc.uni.junonetwork.io:443",
+            contract_address="juno1contract",
+            http_get=_fake_http_get,
+            runner=_fake_runner,
+        )
+        self.assertEqual(client.chain_id, "uni-7")
+        tx = client.submit_anchor_receipt(
+            contract_address="juno1contract",
+            sender_address="arkhe-relayer",
+            execute_msg={"anchor_receipt": {"receipt_hash": "0x" + ("55" * 32)}},
+        )
+        self.assertEqual(tx["tx_hash"], "TX_LCD_OK")
+        self.assertIn("--chain-id", captured_cmds[0])
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--chain-id") + 1], "uni-7")
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--fees") + 1], "0ujuno")
+
+        state = client.query_anchor_state()
+        receipt = client.query_receipt(receipt_hash="0x" + ("55" * 32))
+        self.assertEqual(state["sequence"], 1)
+        self.assertEqual(receipt["receipt"]["sequence"], 1)
+        self.assertEqual(len(lcd_urls), 2)
 
     def test_trust_declaration_validation_fail_closed(self) -> None:
         valid = _valid_trust_declaration()
