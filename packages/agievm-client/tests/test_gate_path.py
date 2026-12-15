@@ -177,13 +177,13 @@ class _MockArbitrumSepoliaRPC:
 def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_contracts = {
-        "IChatModel",
-        "MockChatModel",
-        "ISignatureVerifier",
-        "ECDSAVerifier",
-        "SafetyPlaneStub",
-        "ModelRegistry",
         "ActionGate",
+        "AegisPolicyRegistry",
+        "AgiN1GateFacade",
+        "IChatModel",
+        "ModelRegistry",
+        "SafetyPlane",
+        "WavsSgxTeeVerifier",
     }
     assert set(verified.keys()) == expected_contracts
 

@@ -13,6 +13,7 @@ from agievm_client.abis import load_abi
 from agievm_client.constants import (
     DEFAULT_GATE_VERSION,
     DEFAULT_POLICY_ID,
+    ActionType,
     ReasonCodes,
 )
 from agievm_client.crypto import (
@@ -44,8 +45,16 @@ class ChatAnswer:
 
 
 @dataclass(frozen=True)
+class SafetyEvaluation:
+    """Resultado de avaliação do `ISafetyPlane` (`(bool allowed, bytes32 reasonCode)`)."""
+
+    allowed: bool
+    reason_code: bytes
+
+
+@dataclass(frozen=True)
 class SignedActionRequest:
-    """Requisição S1 assinada com ECDSA `low-s` e `v ∈ {27, 28}`."""
+    """Requisição S1 assinada com ECDSA `low-s` e `v ∈ {27, 28}` (8 campos ou 10 campos com skill)."""
 
     proposal_hash: bytes
     model_id: bytes
@@ -55,6 +64,45 @@ class SignedActionRequest:
     signature: bytes
     pubkey: bytes
     signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
+    skill_id: bytes | None = None
+    skill_hash: bytes | None = None
+
+    @property
+    def is_skill_bound(self) -> bool:
+        return self.skill_id is not None and self.skill_hash is not None
+
+
+@dataclass(frozen=True)
+class SignedTypedActionRequest:
+    """Requisição S1 tipada (`ActionGate.TypedActionRequest`) assinada com ECDSA `low-s`."""
+
+    proposal_hash: bytes
+    model_id: bytes
+    nonce: int
+    prompt: bytes
+    action_type: ActionType
+    dapp_name: str
+    skill_hash: bytes
+    message_hash: bytes
+    signature: bytes
+    pubkey: bytes
+    signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
+
+    def as_contract_tuple(
+        self,
+    ) -> tuple[bytes, bytes, int, bytes, bytes, bytes, bytes, int, str, bytes]:
+        return (
+            self.proposal_hash,
+            self.model_id,
+            self.nonce,
+            self.prompt,
+            self.signature,
+            self.pubkey,
+            self.signature_scheme,
+            int(self.action_type),
+            self.dapp_name,
+            self.skill_hash,
+        )
 
 
 @dataclass(frozen=True)
@@ -67,6 +115,19 @@ class GateExecutionResult:
     chat_seed: bytes
     reply_hash: bytes
     reply: bytes
+
+
+@dataclass(frozen=True)
+class TypedGateExecutionResult:
+    """Resultado espelho de `ActionGate.TypedGateResult`."""
+
+    approved: bool
+    reason_code: bytes
+    receipt_hash: bytes
+    chat_seed: bytes
+    reply_hash: bytes
+    reply: bytes
+    skill_hash: bytes
 
 
 @dataclass(frozen=True)
