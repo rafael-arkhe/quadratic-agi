@@ -5,15 +5,21 @@ on:
       - "packages/q-agi/**"
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
+      - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/ci-q-agi.yml"
+      - ".github/workflows/ci-python.yml"
+      - ".github/workflows/python-ruff.yml"
   pull_request:
     paths:
       - "packages/q-agi/**"
       - "packages/arkhe-attestation/**"
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
+      - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/ci-q-agi.yml"
+      - ".github/workflows/ci-python.yml"
+      - ".github/workflows/python-ruff.yml"
 
 permissions:
   contents: read
