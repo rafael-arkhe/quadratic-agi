@@ -1,5 +1,6 @@
 use crate::{
     AsyncSafetyPlane, SafetyPlaneSidecar, SidecarError, SidecarEvalRequest, SidecarEvalResponse,
+    DEFAULT_MAX_CONCURRENT_EVALS,
 };
 use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -76,11 +78,27 @@ pub async fn run_sidecar_unix_server(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
 ) -> Result<(), SidecarError> {
+    let eval_semaphore = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_EVALS));
+    run_sidecar_unix_server_with_semaphore(
+        listener,
+        sidecar,
+        eval_semaphore,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+pub(crate) async fn run_sidecar_unix_server_with_semaphore(
+    listener: UnixListener,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    eval_semaphore: Arc<Semaphore>,
+    io_timeout: Duration,
+) -> Result<(), SidecarError> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let sidecar = sidecar.clone();
+        let semaphore = eval_semaphore.clone();
         tokio::spawn(async move {
-            let io_timeout = Duration::from_secs(5);
             let req_bytes = match read_frame(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await {
                 Ok(b) => b,
                 Err(_) => return,
@@ -89,7 +107,31 @@ pub async fn run_sidecar_unix_server(
                 Ok(r) => r,
                 Err(_) => return,
             };
-            let resp = sidecar.evaluate(&req.intent, &req.policy_digest);
+            let permit = match tokio::time::timeout(io_timeout, semaphore.acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "sidecar evaluation semaphore closed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::error!(
+                        timeout_ms = io_timeout.as_millis() as u64,
+                        "timed out waiting for sidecar evaluation semaphore permit"
+                    );
+                    return;
+                }
+            };
+            let resp = match sidecar
+                .evaluate_blocking(req.intent, req.policy_digest)
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::error!(error = %err, "sidecar blocking evaluation task failed");
+                    return;
+                }
+            };
+            drop(permit);
             if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
                 let _ =
                     write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES, io_timeout).await;

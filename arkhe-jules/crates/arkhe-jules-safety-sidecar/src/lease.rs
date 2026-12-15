@@ -337,7 +337,9 @@ impl SafetyEpochLeaseVerifier {
             return Err(SafetyLeaseError::ExpiredWallClock);
         }
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().map_err(|_| {
+            SafetyLeaseError::Unavailable("safety epoch lease verifier state lock poisoned".into())
+        })?;
         if lease.juno_block_height < state.max_seen_height {
             return Err(SafetyLeaseError::BlockHeightReplay {
                 provided: lease.juno_block_height,

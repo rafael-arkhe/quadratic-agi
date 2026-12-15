@@ -201,13 +201,17 @@ impl SafetyPlaneSidecar {
         }
     }
 
-    /// Evaluates `intent` asynchronously via the blocking evaluation interface.
+    /// Offloads synchronous evaluation onto Tokio's blocking thread pool so async workers
+    /// remain free for Unix socket I/O and timeouts.
     pub async fn evaluate_blocking(
         self: &Arc<Self>,
         intent: WorkIntent,
         policy_digest: ContentHash,
     ) -> Result<SidecarEvalResponse, SidecarError> {
-        Ok(self.evaluate(&intent, &policy_digest))
+        let sidecar = Arc::clone(self);
+        tokio::task::spawn_blocking(move || sidecar.evaluate(&intent, &policy_digest))
+            .await
+            .map_err(|err| SidecarError::BlockingTaskFailed(err.to_string()))
     }
 }
 
