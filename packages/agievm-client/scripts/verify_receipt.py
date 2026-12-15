@@ -139,30 +139,38 @@ def compute_receipt_hash(
     gate_version: bytes,
     policy_id: bytes,
     signature_scheme: bytes,
+    skill_id: bytes | None = None,
+    skill_hash: bytes | None = None,
 ) -> bytes:
-    """Rederiva `receiptHash` com a mesma codificação ABI de `ActionGate.sol`."""
-    encoded = abi_encode(
-        [
-            "bytes32",
-            "bytes32",
-            "uint256",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-        ],
-        [
-            proposal_hash,
-            model_id,
-            nonce,
-            chat_seed,
-            reply_hash,
-            gate_version,
-            policy_id,
-            signature_scheme,
-        ],
-    )
+    """Rederiva `receiptHash` com a mesma codificação ABI de `ActionGate.sol` (8 ou 10 campos)."""
+    if (skill_id is None) != (skill_hash is None):
+        raise ValueError("Campos 'skill_id' e 'skill_hash' devem ser fornecidos juntos")
+
+    types = [
+        "bytes32",
+        "bytes32",
+        "uint256",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+    ]
+    values: list[Any] = [
+        proposal_hash,
+        model_id,
+        nonce,
+        chat_seed,
+        reply_hash,
+        gate_version,
+        policy_id,
+        signature_scheme,
+    ]
+    if skill_id is not None and skill_hash is not None:
+        types.extend(["bytes32", "bytes32"])
+        values.extend([skill_id, skill_hash])
+
+    encoded = abi_encode(types, values)
     return bytes(Web3.keccak(encoded))
 
 
@@ -188,6 +196,21 @@ def verify_receipt_against_web3(
     )
     nonce = int(receipt["nonce"])
 
+    skill_id_raw = receipt.get("skill_id")
+    skill_hash_raw = receipt.get("skill_hash")
+    if (skill_id_raw is None) != (skill_hash_raw is None):
+        raise ValueError("Campos 'skill_id' e 'skill_hash' devem ser fornecidos juntos")
+    skill_id = (
+        _parse_hex_bytes(skill_id_raw, "skill_id", expected_len=32)
+        if skill_id_raw is not None
+        else None
+    )
+    skill_hash = (
+        _parse_hex_bytes(skill_hash_raw, "skill_hash", expected_len=32)
+        if skill_hash_raw is not None
+        else None
+    )
+
     # 1. Rederivação de model_id e chat_seed
     derived_model_id = derive_model_id(receipt)
     derived_chat_seed = derive_chat_seed(receipt, prompt)
@@ -209,6 +232,8 @@ def verify_receipt_against_web3(
         gate_version=gate_version,
         policy_id=policy_id,
         signature_scheme=signature_scheme,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
     )
     if computed_receipt_hash != expected_receipt_hash:
         raise ValueError(
@@ -253,7 +278,7 @@ def verify_receipt_against_web3(
     if bytes(Web3.keccak(replayed_reply_bytes)) != computed_reply_hash:
         raise ValueError("Divergência no hash keccak256 de replay().reply")
 
-    return {
+    summary: dict[str, Any] = {
         "valid": True,
         "model_address": model_address,
         "model_id": "0x" + derived_model_id.hex(),
@@ -261,6 +286,10 @@ def verify_receipt_against_web3(
         "reply_hash": "0x" + computed_reply_hash.hex(),
         "receipt_hash": "0x" + computed_receipt_hash.hex(),
     }
+    if skill_id is not None and skill_hash is not None:
+        summary["skill_id"] = "0x" + skill_id.hex()
+        summary["skill_hash"] = "0x" + skill_hash.hex()
+    return summary
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

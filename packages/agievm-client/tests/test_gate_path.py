@@ -546,6 +546,164 @@ def test_s3_verify_receipt_cli_rederives_seed_model_id_and_checks_replay(
         assert mismatch_proc.returncode != 0
 
 
+def test_action_gate_abi_includes_skill_receipt_anchored_and_preserves_stage0_selector() -> None:
+    abi = load_abi("ActionGate")
+    events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
+    assert "SkillReceiptAnchored" in events
+    skill_inputs = [(i["name"], i["type"]) for i in events["SkillReceiptAnchored"]["inputs"]]
+    assert ("skillId", "bytes32") in skill_inputs
+    assert ("skillHash", "bytes32") in skill_inputs
+
+    # Preserva compatibilidade do seletor Stage 0 de 7 argumentos em ActionGateClient.
+    client = _build_client()
+    request = client.sign_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+    )
+    encoded = client.contract.functions.executeAction(
+        request.proposal_hash,
+        request.model_id,
+        request.nonce,
+        request.prompt,
+        request.signature,
+        request.pubkey,
+        request.signature_scheme,
+    )._encode_transaction_data()
+    expected_selector = (
+        "0x"
+        + Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")[
+            :4
+        ].hex()
+    )
+    assert encoded.startswith(expected_selector)
+
+
+def test_s3_verify_receipt_cli_rederives_10_field_skill_receipt(tmp_path: Path) -> None:
+    skill_id = bytes(Web3.keccak(text="juno.swap.v1"))
+    skill_hash = bytes(Web3.keccak(text="ipfs://skill-manifest-v1"))
+    chat_seed = bytes(Web3.keccak(SEED_SALT + PROMPT))
+    reply_hash = bytes(Web3.keccak(DEFAULT_REPLY))
+    receipt_hash_10 = bytes(
+        Web3.keccak(
+            abi_encode(
+                [
+                    "bytes32",
+                    "bytes32",
+                    "uint256",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                ],
+                [
+                    PROPOSAL_HASH,
+                    MODEL_ID,
+                    1,
+                    chat_seed,
+                    reply_hash,
+                    DEFAULT_GATE_VERSION,
+                    DEFAULT_POLICY_ID,
+                    ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                    skill_id,
+                    skill_hash,
+                ],
+            )
+        )
+    )
+
+    skill_receipt = {
+        "chain_id": ARBITRUM_SEPOLIA_CHAIN_ID,
+        "gate_address": GATE_ADDRESS,
+        "model_address": MODEL_ADDRESS,
+        "model_registry_address": MODEL_REGISTRY_ADDRESS,
+        "model_name": MODEL_NAME,
+        "seed_salt": "0x" + SEED_SALT.hex(),
+        "proposal_hash": "0x" + PROPOSAL_HASH.hex(),
+        "model_id": "0x" + MODEL_ID.hex(),
+        "nonce": 1,
+        "prompt": "0x" + PROMPT.hex(),
+        "reply": "0x" + DEFAULT_REPLY.hex(),
+        "chat_seed": "0x" + chat_seed.hex(),
+        "reply_hash": "0x" + reply_hash.hex(),
+        "receipt_hash": "0x" + receipt_hash_10.hex(),
+        "gate_version": "0x" + DEFAULT_GATE_VERSION.hex(),
+        "policy_id": "0x" + DEFAULT_POLICY_ID.hex(),
+        "signature_scheme": "0x" + ReasonCodes.SCHEME_ECDSA_SECP256K1.hex(),
+        "skill_id": "0x" + skill_id.hex(),
+        "skill_hash": "0x" + skill_hash.hex(),
+    }
+    receipt_path = tmp_path / "skill_receipt.json"
+    receipt_path.write_text(json.dumps(skill_receipt, indent=2), encoding="utf-8")
+
+    with _MockArbitrumSepoliaRPC() as rpc:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--receipt",
+                str(receipt_path),
+                "--rpc-url",
+                rpc.url,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert parsed["valid"] is True
+        assert parsed["receipt_hash"] == "0x" + receipt_hash_10.hex()
+        assert parsed["skill_id"] == "0x" + skill_id.hex()
+        assert parsed["skill_hash"] == "0x" + skill_hash.hex()
+
+        # skill_hash adulterado deve falhar fechado.
+        tampered = dict(skill_receipt)
+        tampered["skill_hash"] = "0x" + ("ee" * 32)
+        tampered_path = tmp_path / "tampered_skill_receipt.json"
+        tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--receipt",
+                str(tampered_path),
+                "--rpc-url",
+                rpc.url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_proc.returncode != 0
+
+        # Apenas skill_id sem skill_hash deve falhar fechado.
+        partial = dict(skill_receipt)
+        del partial["skill_hash"]
+        partial_path = tmp_path / "partial_skill_receipt.json"
+        partial_path.write_text(json.dumps(partial, indent=2), encoding="utf-8")
+        partial_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--receipt",
+                str(partial_path),
+                "--rpc-url",
+                rpc.url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert partial_proc.returncode != 0
+
+
 def _collect_imported_modules(file_path: Path) -> list[str]:
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     imports: list[str] = []

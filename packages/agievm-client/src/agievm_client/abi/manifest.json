@@ -2,8 +2,8 @@
   "contracts": {
     "ActionGate": {
       "file": "ActionGate.json",
-      "keccak256": "0xa55eb475f010d51ea19107f10282464c236a60d6e5c61b18081e2486457b99a7",
-      "sha256": "de0c338a93109390b29455687ea90c33c373878ed56fcc48fb93e47f5f171ccf"
+      "keccak256": "0x3dc2379c64eb11451fcdea0f9f1cc493057dfc89b37ae6dadaabe811871a018c",
+      "sha256": "b19299d4a116ec0577b12c144fa9c0f498e25c77220f3604df0510f55dcb138c"
     },
     "ECDSAVerifier": {
       "file": "ECDSAVerifier.json",
@@ -37,7 +37,7 @@
     }
   },
   "solc_version": "0.8.28",
-  "source_commit": "a8eb9a9f0f0c06f83d20de662db067bfe8c55d05",
+  "source_commit": "3b5d19c6a7d49ac83b39b2ca7a0771b10012eb11",
   "source_path": "contracts/agievm",
   "source_repo": "rafael-arkhe/arkhe-chain"
 }
