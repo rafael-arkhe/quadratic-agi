@@ -5,6 +5,8 @@ on:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "scripts/**"
+      - "tests/test_anchor_relayer.py"
       - "pyproject.toml"
       - ".github/workflows/ci-quadratic.yml"
       - ".github/workflows/ci-python.yml"
@@ -14,6 +16,8 @@ on:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "scripts/**"
+      - "tests/test_anchor_relayer.py"
       - "pyproject.toml"
       - ".github/workflows/ci-quadratic.yml"
       - ".github/workflows/ci-python.yml"
@@ -47,6 +51,8 @@ jobs:
       - run: pip install -e "packages/quadratic-agi[dev]"
       - run: pytest packages/arkhe-attestation/tests/
       - run: pytest packages/quadratic-agi/ -m "not very_slow"
+      - run: pytest packages/quadratic-agi/tests/test_anchor_relayer.py
+      - run: pytest tests/test_anchor_relayer.py
       - name: CLI parser smoke check
         run: |
           python -m quadratic_agi.cli gl

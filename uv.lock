@@ -2039,6 +2039,7 @@ source = { editable = "packages/quadratic-agi" }
 dependencies = [
     { name = "arkhe-attestation" },
     { name = "blake3" },
+    { name = "cryptography" },
     { name = "ortools" },
 ]
 
@@ -2054,6 +2055,7 @@ train = [
 requires-dist = [
     { name = "arkhe-attestation", editable = "packages/arkhe-attestation" },
     { name = "blake3", specifier = ">=1.0.0" },
+    { name = "cryptography", specifier = ">=42.0.0" },
     { name = "ortools", specifier = ">=9.0" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "torch", marker = "extra == 'train'", specifier = ">=2.0" },
