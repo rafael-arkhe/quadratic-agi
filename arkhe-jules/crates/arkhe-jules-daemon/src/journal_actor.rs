@@ -3,6 +3,7 @@ use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport, SqliteJournal,
     SqliteJournalReader, Status,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,8 +104,28 @@ enum WriteCommand {
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
+    QuarantineUnleasedInflight {
+        operation_id: ContentHash,
+        reason: String,
+        reply: oneshot::Sender<Result<(), JournalError>>,
+    },
     ExpireStaleLeasesNow {
         reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
+    },
+    ExpireStaleAdmittedExcluding {
+        now_unix_secs: i64,
+        max_age_secs: i64,
+        exclude: HashSet<ContentHash>,
+        reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
+    },
+    ExpireStaleAdmittedNow {
+        max_age_secs: i64,
+        reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
+    },
+    QuarantineInFlightForStartup {
+        operation_id: ContentHash,
+        reason: String,
+        reply: oneshot::Sender<Result<bool, JournalError>>,
     },
     ReclaimExpiredPreSessionLease {
         operation_id: ContentHash,
@@ -353,8 +374,46 @@ impl AsyncSqliteJournal {
                                     &reason,
                                 ));
                         }
+                        WriteCommand::QuarantineUnleasedInflight {
+                            operation_id,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                writer_journal.quarantine_unleased_inflight(operation_id, &reason),
+                            );
+                        }
                         WriteCommand::ExpireStaleLeasesNow { reply } => {
                             let _ = reply.send(writer_journal.expire_stale_leases_now());
+                        }
+                        WriteCommand::ExpireStaleAdmittedExcluding {
+                            now_unix_secs,
+                            max_age_secs,
+                            exclude,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.expire_stale_admitted_excluding(
+                                now_unix_secs,
+                                max_age_secs,
+                                &exclude,
+                            ));
+                        }
+                        WriteCommand::ExpireStaleAdmittedNow {
+                            max_age_secs,
+                            reply,
+                        } => {
+                            let _ =
+                                reply.send(writer_journal.expire_stale_admitted_now(max_age_secs));
+                        }
+                        WriteCommand::QuarantineInFlightForStartup {
+                            operation_id,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                writer_journal
+                                    .quarantine_in_flight_for_startup(operation_id, &reason),
+                            );
                         }
                         WriteCommand::ReclaimExpiredPreSessionLease {
                             operation_id,
@@ -766,9 +825,63 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    pub async fn quarantine_unleased_inflight(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::QuarantineUnleasedInflight {
+            operation_id,
+            reason,
+            reply,
+        })
+        .await
+    }
+
     pub async fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
         self.send_write(|reply| WriteCommand::ExpireStaleLeasesNow { reply })
             .await
+    }
+
+    pub async fn expire_stale_admitted_excluding(
+        &self,
+        now_unix_secs: i64,
+        max_age_secs: i64,
+        exclude: HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.send_write(|reply| WriteCommand::ExpireStaleAdmittedExcluding {
+            now_unix_secs,
+            max_age_secs,
+            exclude,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn expire_stale_admitted_now(
+        &self,
+        max_age_secs: i64,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.send_write(|reply| WriteCommand::ExpireStaleAdmittedNow {
+            max_age_secs,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn quarantine_in_flight_for_startup(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<bool, JournalError> {
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::QuarantineInFlightForStartup {
+            operation_id,
+            reason,
+            reply,
+        })
+        .await
     }
 
     pub async fn reclaim_expired_pre_session_lease(

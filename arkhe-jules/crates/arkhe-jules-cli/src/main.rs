@@ -257,7 +257,7 @@ async fn main() -> Result<()> {
         } => {
             let socket_path = resolve_socket_path(socket);
             let req = build_promote_request(operation_id, approval_signer, approval_signature)?;
-            let result = execute_run_via_daemon(&socket_path, &req).await?;
+            let result = execute_promote_via_daemon(&socket_path, &req).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Cmd::Mmr { hashes } => {
