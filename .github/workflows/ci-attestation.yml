@@ -30,18 +30,18 @@ jobs:
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
           toolchain: stable
-          workspaces: |
-            arkhe/crates/arkhe-rfc0002-attestation
-            packages/arkhe-attestation
+          workspaces: packages/arkhe-attestation
           enable-sccache: "true"
-      - name: Run Rust unit tests for arkhe-rfc0002-attestation
-        run: cargo test --locked --manifest-path arkhe/crates/arkhe-rfc0002-attestation/Cargo.toml
       - name: Setup Python CI (with pip cache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: packages/arkhe-attestation/pyproject.toml
+      - name: Run Rust attestation crate tests
+        run: |
+          cargo test --locked -p arkhe-rfc0002-attestation
+          cargo check --manifest-path packages/arkhe-attestation/Cargo.toml
       - name: Install maturin and pytest
         run: pip install "maturin>=1.4,<2.0" pytest
       - name: Build and install PyO3 package

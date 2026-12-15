@@ -39,6 +39,9 @@ def _validate_trusted_keys(
 
 
 def _evaluate_structural(att: Attestation) -> GateDecision:
+    if not isinstance(att, Attestation):
+        return GateDecision(False, "atestação inválida: esperado Attestation")
+
     count_fields = (
         ("item_count", att.item_count),
         ("falsifier_count", att.falsifier_count),
@@ -121,7 +124,10 @@ def evaluate_signed(
         return GateDecision(False, err)
 
     if not isinstance(envelope.attestation, Attestation):
-        return GateDecision(False, "attestation inválida no envelope SignedAttestation")
+        return GateDecision(
+            False,
+            "campo attestation do envelope inválido: esperado Attestation",
+        )
 
     structural = _evaluate_structural(envelope.attestation)
     if not structural.allowed:
@@ -143,6 +149,7 @@ def evaluate_signed(
         expected_digest = envelope.attestation.compute_digest()
     except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
         return GateDecision(False, f"erro ao calcular digest BLAKE3 canônico: {exc}")
+
     if not hmac.compare_digest(envelope.digest, expected_digest):
         return GateDecision(False, "digest BLAKE3 canônico inválido")
 
@@ -165,7 +172,10 @@ def evaluate_signed(
         else:
             verified = envelope.attestation.verify_mldsa65(public_key, signature, keys_bytes)
     except (OverflowError, RuntimeError, TypeError, ValueError) as exc:
-        return GateDecision(False, f"erro na verificação de assinatura {envelope.algorithm}: {exc}")
+        return GateDecision(
+            False,
+            f"erro na verificação de assinatura {envelope.algorithm}: {exc}",
+        )
 
     if not verified:
         return GateDecision(False, f"assinatura {envelope.algorithm} inválida")
@@ -204,7 +214,7 @@ def evaluate(
     if not isinstance(att, Attestation):
         return GateDecision(
             False,
-            "objeto de atestação inválido; esperado Attestation ou SignedAttestation",
+            "entrada inválida: esperado Attestation ou SignedAttestation",
         )
 
     native = _contract._native

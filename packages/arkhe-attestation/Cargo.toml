@@ -9,8 +9,8 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-arkhe-rfc0002-attestation = { path = "../../arkhe/crates/arkhe-rfc0002-attestation" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "58f3f49e8d0868e556daf6ff34bad6a0312df88c" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412", features = ["rfc0002-attestation"] }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
 hex = "0.4"
 pyo3 = { version = "0.23", features = ["extension-module"] }
 serde = { version = "1.0", features = ["derive"] }

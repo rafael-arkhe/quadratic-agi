@@ -14,7 +14,8 @@ env:
   DEBIAN_SNAPSHOT: "20261031T000000Z"
   IMAGE_NAME: "ghcr.io/arkhe-os/arkhe"
   # Imagem hermética construída a partir de Containerfile.ci-toolchain (mesmo DEBIAN_SNAPSHOT).
-  # Atualize o digest @sha256: após publicação via .github/workflows/arkheos-ci-toolchain.yml (docs/arkheos-ci-toolchain.md).
+  # Validação em pull requests executa em .github/workflows/arkheos-ci-toolchain-pr.yml (somente leitura).
+  # Atualize o digest @sha256: após publicação via workflow de push/dispatch .github/workflows/arkheos-ci-toolchain.yml (docs/arkheos-ci-toolchain.md).
   TOOLCHAIN_IMAGE: "ghcr.io/arkhe-os/arkhe-ci-toolchain@sha256:ce8e368a6a8063f95b06da5e808cc4c6a6b0db55f694663e2806f828df18ecac"
 
 jobs:

@@ -1,4 +1,4 @@
-use arkhe_rfc0002_attestation::evidence::{self as attestation, AttestationRecord};
+use arkhe_core::rfc0002::{self as attestation, AttestationRecord};
 use arkhe_verify_core::hash::blake3_256;
 use arkhe_verify_core::mmr::{
     self,
