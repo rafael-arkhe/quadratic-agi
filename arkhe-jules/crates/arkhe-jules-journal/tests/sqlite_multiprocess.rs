@@ -285,9 +285,6 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     let no_lease = LeaseToken::from_persisted("no-lease").unwrap();
     let lease_ok = LeaseToken::from_persisted("lease-ok").unwrap();
     let lease_bad = LeaseToken::from_persisted("lease-bad").unwrap();
-    let lease_crash_1 = LeaseToken::from_persisted("lease-crash-1").unwrap();
-    let lease_recovered_2 = LeaseToken::from_persisted("lease-recovered-2").unwrap();
-    let lease_crash_2 = LeaseToken::from_persisted("lease-crash-2").unwrap();
 
     // 1. Write-once set_request_payload in Admitted state, and forbidden direct Admitted -> Completed/AwaitingReview.
     let op_abort = ContentHash::hash(b"op-abort");
@@ -331,12 +328,13 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         journal.set_request_payload(op_lease, b"late-payload".to_vec()),
         Err(JournalError::RequestPayloadImmutable { .. })
     ));
-    journal
-        .record_session(op_lease, &lease_ok, "sessions/s1", None)
-        .unwrap();
     assert!(matches!(
         journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
-        Err(JournalError::LeaseMismatch { .. })
+        Err(JournalError::InvalidTransition {
+            from: Status::Leased,
+            to: Status::Completed,
+            ..
+        })
     ));
     assert!(matches!(
         journal.mark_failed(op_lease, &lease_bad),
@@ -350,6 +348,9 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         journal.mark_manual_reconciliation(op_lease, &lease_bad),
         Err(JournalError::LeaseMismatch { .. })
     ));
+    journal
+        .record_session(op_lease, &lease_ok, "sessions/s1", None)
+        .unwrap();
     assert!(matches!(
         journal.reconcile_to_completed(op_lease, &lease_bad, 0, policy, b"done".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
@@ -372,6 +373,8 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
 
     // 3. Pre-session crash (Leased with session_name IS NULL) recovers cleanly once lease expires.
     let op_crash_admitted = ContentHash::hash(b"op-crash-admitted");
+    let lease_crash_1 = LeaseToken::from_persisted("lease-crash-1").unwrap();
+    let lease_recovered_2 = LeaseToken::from_persisted("lease-recovered-2").unwrap();
     journal.admit_operation(op_crash_admitted, params).unwrap();
     journal
         .acquire_lease(
@@ -425,6 +428,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
 
     // Expired pre-session lease rolled back to Failed.
     let op_crash_failed = ContentHash::hash(b"op-crash-failed");
+    let lease_crash_2 = LeaseToken::from_persisted("lease-crash-2").unwrap();
     journal.admit_operation(op_crash_failed, params).unwrap();
     journal
         .acquire_lease(

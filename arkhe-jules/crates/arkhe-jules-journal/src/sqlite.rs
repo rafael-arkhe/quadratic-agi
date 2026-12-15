@@ -889,7 +889,7 @@ impl SqliteJournal {
     }
 
     /// Transactionally promotes `Leased -> InFlight` and persists `session_name` and optional
-    /// `session_url` for an operation whose lease token matches `lease`.
+    /// `session_url` for an operation whose lease token matches `lease` and has not expired.
     pub fn record_session(
         &self,
         operation_id: ContentHash,
@@ -897,10 +897,26 @@ impl SqliteJournal {
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
+        self.record_session_at(
+            operation_id,
+            lease,
+            session_name,
+            session_url,
+            now_unix_secs(),
+        )
+    }
+
+    pub(crate) fn record_session_at(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        session_name: &str,
+        session_url: Option<&str>,
+        now: i64,
+    ) -> Result<(), JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let op_hex = operation_id.to_hex();
-        let now = now_unix_secs();
 
         let row =
             load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
@@ -924,10 +940,14 @@ impl SqliteJournal {
         if row.entry.lease_id.as_deref() != Some(lease.as_str()) {
             return Err(JournalError::LeaseMismatch { operation_id });
         }
+        match row.entry.lease_expires_at {
+            Some(exp) if exp > now => {}
+            _ => return Err(JournalError::LeaseExpired { operation_id }),
+        }
 
         tx.execute(
             "UPDATE operations \
-             SET status = ?2, session_name = ?3, session_url = ?4, updated_at = ?5 \
+             SET status = ?2, lease_expires_at = NULL, session_name = ?3, session_url = ?4, updated_at = ?5 \
              WHERE operation_id = ?1 AND status = 'Leased' AND lease_id = ?6",
             params![
                 op_hex,
@@ -1648,7 +1668,7 @@ impl SqliteJournal {
         let changed = if clear_owner {
             tx.execute(
                 "UPDATE operations \
-                 SET status = ?2, response_payload = ?3, failure_reason = ?4, \
+                 SET status = ?2, lease_expires_at = NULL, response_payload = ?3, failure_reason = ?4, \
                      reconcile_owner_id = NULL, reconcile_lease_expires_at = NULL, \
                      updated_at = ?5 \
                  WHERE operation_id = ?1 AND lease_id = ?6 AND fencing_epoch = ?7",
@@ -1665,7 +1685,7 @@ impl SqliteJournal {
         } else {
             tx.execute(
                 "UPDATE operations \
-                 SET status = ?2, response_payload = ?3, failure_reason = ?4, updated_at = ?5 \
+                 SET status = ?2, lease_expires_at = NULL, response_payload = ?3, failure_reason = ?4, updated_at = ?5 \
                  WHERE operation_id = ?1 AND lease_id = ?6 AND fencing_epoch = ?7",
                 params![
                     op_hex,
@@ -1895,8 +1915,8 @@ impl SqliteJournal {
             None => {
                 return Err(JournalError::PolicyDigestMismatch {
                     operation_id,
-                    expected: ContentHash::ZERO,
-                    found: policy_digest,
+                    expected: policy_digest,
+                    found: ContentHash::ZERO,
                 });
             }
         }
@@ -1937,7 +1957,7 @@ impl SqliteJournal {
             Status::InFlight | Status::ManualReconciliationRequired => {
                 let changed = tx.execute(
                     "UPDATE operations \
-                     SET status = ?2, policy_digest = ?3, safety_clearance_hash = ?4, \
+                     SET status = ?2, lease_expires_at = NULL, policy_digest = ?3, safety_clearance_hash = ?4, \
                          fencing_epoch = ?5, updated_at = ?6 \
                      WHERE operation_id = ?1 AND lease_id = ?7 AND fencing_epoch = ?8",
                     params![
@@ -2001,12 +2021,7 @@ impl SqliteJournal {
 
         let row =
             load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
-        if row.entry.conflicted
-            || !matches!(
-                row.entry.status,
-                Status::InFlight | Status::ManualReconciliationRequired
-            )
-        {
+        if row.entry.conflicted || row.entry.status != Status::InFlight {
             return Err(JournalError::InvalidTransition {
                 operation_id,
                 from: row.entry.status,
@@ -2024,6 +2039,13 @@ impl SqliteJournal {
                 operation_id,
                 expected: expected_policy_digest,
                 found: row.entry.policy_digest.unwrap_or(ContentHash::ZERO),
+            });
+        }
+        if row.entry.safety_clearance_hash.is_none() {
+            return Err(JournalError::InvalidTransition {
+                operation_id,
+                from: row.entry.status,
+                to: target,
             });
         }
         if row.entry.fencing_epoch != expected_fencing_epoch {
@@ -2044,10 +2066,11 @@ impl SqliteJournal {
 
         let changed = tx.execute(
             "UPDATE operations \
-             SET status = ?2, response_payload = ?3, failure_reason = ?4, \
+             SET status = ?2, lease_expires_at = NULL, response_payload = ?3, failure_reason = ?4, \
                  reconcile_owner_id = NULL, reconcile_lease_expires_at = NULL, \
                  updated_at = ?5 \
-             WHERE operation_id = ?1 AND lease_id = ?6 AND fencing_epoch = ?7",
+             WHERE operation_id = ?1 AND status = 'InFlight' AND lease_id = ?6 AND fencing_epoch = ?7 \
+               AND policy_digest IS NOT NULL AND safety_clearance_hash IS NOT NULL",
             params![
                 op_hex,
                 status_to_str(target),

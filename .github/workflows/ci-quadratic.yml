@@ -5,11 +5,19 @@ on:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "pyproject.toml"
+      - ".github/workflows/ci-quadratic.yml"
+      - ".github/workflows/ci-python.yml"
+      - ".github/workflows/python-ruff.yml"
   pull_request:
     paths:
       - "arkhe/crates/arkhe-rfc0002-attestation/**"
       - "packages/quadratic-agi/**"
       - "packages/arkhe-attestation/**"
+      - "pyproject.toml"
+      - ".github/workflows/ci-quadratic.yml"
+      - ".github/workflows/ci-python.yml"
+      - ".github/workflows/python-ruff.yml"
 
 permissions:
   contents: read
@@ -20,11 +28,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: packages/arkhe-attestation
-      - run: cargo check --manifest-path arkhe/crates/arkhe-rfc0002-attestation/Cargo.toml
+          workspaces: |
+            arkhe/crates/arkhe-rfc0002-attestation
+            packages/arkhe-attestation
+      - run: cargo check --locked --manifest-path arkhe/crates/arkhe-rfc0002-attestation/Cargo.toml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
@@ -34,3 +46,7 @@ jobs:
       - run: pip install -e packages/arkhe-attestation
       - run: pip install -e "packages/quadratic-agi[dev]"
       - run: pytest packages/quadratic-agi/ -m "not very_slow"
+      - name: CLI parser smoke check
+        run: |
+          python -m quadratic_agi.cli gl
+          quadratic-agi audit --k 3 --quiet
