@@ -11,6 +11,7 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     "ortools>=9.0",
     "arkhe-attestation>=0.1,<0.2",
+    "arkhe-juno-relayer>=0.1,<0.2",
     "blake3>=1.0.0",
 ]
 
@@ -36,3 +37,4 @@ markers = [
 
 [tool.uv.sources]
 arkhe-attestation = { workspace = true }
+arkhe-juno-relayer = { workspace = true }

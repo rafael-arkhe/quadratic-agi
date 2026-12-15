@@ -8,6 +8,7 @@ exclude-dependencies = ["boolcrypt"]
 members = [
     "packages/agievm-client",
     "packages/arkhe-attestation",
+    "packages/arkhe-juno-relayer",
     "packages/q-agi",
     "packages/quadratic-agi",
     "tools/cross_verification",
