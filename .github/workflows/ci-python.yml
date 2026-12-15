@@ -48,6 +48,12 @@ jobs:
           - name: agievm-verifier
             package: tools/agievm_verifier
             tests: tools/agievm_verifier/tests/
+          - name: agi-core-copilot
+            package: packages/agi-core
+            tests: tests/test_copilot_path.py
+          - name: agi-n1-stages
+            package: packages/agi-n1-stages
+            tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,8 +65,17 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install package and test dependencies
+        env:
+          MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
           pip install pytest
-          pip install -e "${{ matrix.package }}"
+          pip install -e "${MATRIX_PACKAGE}"
       - name: Run pytest
-        run: pytest "${{ matrix.tests }}" -v
+        env:
+          MATRIX_TESTS: ${{ matrix.tests }}
+        run: |
+          read -ra test_paths <<< "${MATRIX_TESTS}"
+          pytest "${test_paths[@]}" -v
+      - name: Verify Stage 0 receipt verifier CLI isolation
+        if: matrix.name == 'agi-core-copilot'
+        run: python3 scripts/verify_proposal_receipt.py --help
