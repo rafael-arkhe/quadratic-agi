@@ -35,4 +35,5 @@ jobs:
       - run: cargo check --manifest-path packages/arkhe-attestation/Cargo.toml
       - run: pip install -e packages/arkhe-attestation
       - run: pip install -e "packages/quadratic-agi[dev]"
+      - run: python -c "import quadratic_agi; missing = [s for s in quadratic_agi.__all__ if not hasattr(quadratic_agi, s)]; assert not missing, missing; assert len(quadratic_agi.__all__) == len(set(quadratic_agi.__all__))"
       - run: pytest packages/quadratic-agi/ -m "not very_slow"

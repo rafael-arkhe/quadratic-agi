@@ -184,7 +184,7 @@ fn attestation_digest(
         mldsa65_public_key,
         mldsa65_signature,
     );
-    hex::encode(rec.compute_digest())
+    hex::encode(rec.compute_digest().as_bytes())
 }
 
 #[pyfunction]
@@ -254,7 +254,8 @@ fn attestation_signing_message<'py>(
 fn generate_ed25519_keypair<'py>(
     py: Python<'py>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let (pk, sk) = attestation::generate_ed25519_keypair();
+    let (pk, sk) = attestation::generate_ed25519_keypair()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
 }
 
@@ -333,7 +334,7 @@ fn canonicalize_rfc0002_object<'py>(
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((
         PyBytes::new(py, &cbor),
-        hex::encode(digest),
+        hex::encode(digest.as_bytes()),
         PyBytes::new(py, &sig_msg),
     ))
 }
