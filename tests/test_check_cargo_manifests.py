@@ -114,6 +114,96 @@ patched-missing = { path = "crates/patched-missing" }
             self.assertEqual(manifest_count, 2)
             self.assertEqual(errors, [])
 
+    def test_detects_duplicate_toml_section_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            manifest = root / "crates" / "proto" / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(
+                """
+[package]
+name = "proto"
+version = "0.1.0"
+
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = []
+
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = []
+""",
+                encoding="utf-8",
+            )
+
+            _, errors = check_cargo_manifests.check_manifests(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("crates/proto/Cargo.toml", errors[0])
+            self.assertIn("TOML", errors[0])
+
+    def test_detects_duplicate_workspace_members_overlap_and_nested_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            nested = root / "crates" / "standalone" / "Cargo.toml"
+            nested.parent.mkdir(parents=True)
+            nested.write_text(
+                '[package]\nname = "standalone"\nversion = "0.1.0"\n\n[workspace]\n',
+                encoding="utf-8",
+            )
+
+            root_manifest = root / "Cargo.toml"
+            root_manifest.write_text(
+                """
+[workspace]
+members = [
+    "crates/standalone",
+    "crates/standalone",
+]
+exclude = [
+    "crates/standalone",
+]
+""",
+                encoding="utf-8",
+            )
+
+            _, errors = check_cargo_manifests.check_manifests(root)
+            self.assertEqual(len(errors), 3)
+            joined = "\n".join(errors)
+            self.assertIn("membro duplicado `crates/standalone`", joined)
+            self.assertIn("também aparece em `exclude`", joined)
+            self.assertIn("`[workspace]` aninhado", joined)
+
+    def test_allows_excluded_standalone_workspace_crate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            member = root / "crates" / "core" / "Cargo.toml"
+            member.parent.mkdir(parents=True)
+            member.write_text(
+                '[package]\nname = "core"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            standalone = root / "crates" / "standalone" / "Cargo.toml"
+            standalone.parent.mkdir(parents=True)
+            standalone.write_text(
+                '[package]\nname = "standalone"\nversion = "0.1.0"\n\n[workspace]\n',
+                encoding="utf-8",
+            )
+
+            root_manifest = root / "Cargo.toml"
+            root_manifest.write_text(
+                """
+[workspace]
+members = ["crates/core"]
+exclude = ["crates/standalone"]
+""",
+                encoding="utf-8",
+            )
+
+            manifest_count, errors = check_cargo_manifests.check_manifests(root)
+            self.assertEqual(manifest_count, 3)
+            self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

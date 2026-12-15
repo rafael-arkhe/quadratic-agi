@@ -23,7 +23,8 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 
 ### 2. Crates de Especificação e Protocolo (`crates/`)
 - **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).
-- **Camada P2P (`arkhe-openclaw`, `arkhe-ann-spec` e crates L1–L4)**: Consolidada em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) (crates em [`rafael-arkhe/arkhe-chain/p2p/crates/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p/crates)) conforme `architecture-registry.toml`; o histórico anterior do workspace P2P permanece preservado exclusivamente no histórico do Git.
+- **Governança RSI (`arkhe-ann-spec` e `arkhe-ann-py`)**: Consolidada em [`rafael-arkhe/arkhe-chain/governance/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/governance) conforme `architecture-registry.toml`.
+- **Camada P2P (`arkhe-openclaw` e crates L1–L4)**: Consolidada em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) (crates em [`rafael-arkhe/arkhe-chain/p2p/crates/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p/crates)) conforme `architecture-registry.toml`; o histórico anterior do workspace P2P permanece preservado exclusivamente no histórico do Git.
 
 ### 3. Artefatos Selados (`arkhe-t0/`, `arkhe-t1/`)
 - **`arkhe-t0/`**: Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), com scripts de verificação (`verify_t0.sh` e `test_verify_t0.sh`).

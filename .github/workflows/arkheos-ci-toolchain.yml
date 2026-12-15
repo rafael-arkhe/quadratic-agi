@@ -8,15 +8,11 @@ on:
     paths:
       - "Containerfile.ci-toolchain"
       - ".github/workflows/arkheos-ci-toolchain.yml"
-  pull_request:
-    paths:
-      - "Containerfile.ci-toolchain"
-      - ".github/workflows/arkheos-ci-toolchain.yml"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -26,8 +22,8 @@ env:
   TOOLCHAIN_IMAGE_REPO: "ghcr.io/arkhe-os/arkhe-ci-toolchain"
 
 jobs:
-  build-and-publish-toolchain:
-    name: Build and Publish Hermetic CI Toolchain Image
+  build-toolchain:
+    name: Build and Smoke-Test Hermetic CI Toolchain Image
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -73,7 +69,7 @@ jobs:
 
   publish-toolchain:
     name: Publish Hermetic CI Toolchain Image
-    needs: [build-and-publish-toolchain]
+    needs: [build-toolchain]
     # Never grant package publishing authority to pull request execution.
     if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-24.04

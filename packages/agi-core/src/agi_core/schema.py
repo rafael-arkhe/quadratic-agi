@@ -31,9 +31,9 @@ MUTABLE_VERSION_ALIASES: frozenset[str] = frozenset(
 
 def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     """Serializa um dicionário em JSON determinístico UTF-8 (chaves ordenadas, sem espaços)."""
-    return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
 
 
 def sha256_hex(data: bytes) -> str:
@@ -74,9 +74,7 @@ class ConsentScopeRecord:
         """Retorna True somente se o consentimento estiver concedido, não revogado e não expirado."""
         if not self.scope_id or not self.granted or self.revoked:
             return False
-        return not (
-            self.expires_at_epoch is not None and now_epoch > self.expires_at_epoch
-        )
+        return not (self.expires_at_epoch is not None and now_epoch > self.expires_at_epoch)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
