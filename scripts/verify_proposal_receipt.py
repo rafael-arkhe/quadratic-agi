@@ -342,13 +342,19 @@ def verify_receipt(
 
     try:
         declared_hash = _norm_bytes32(str(receipt["receipt_hash"]), "receipt_hash")
-        proposal_hash = _norm_bytes32(str(receipt.get("proposal_hash", ZERO_BYTES32)), "proposal_hash")
+        proposal_hash = _norm_bytes32(
+            str(receipt.get("proposal_hash", ZERO_BYTES32)), "proposal_hash"
+        )
         model_id = _norm_bytes32(str(receipt.get("model_id", ZERO_BYTES32)), "model_id")
         decision_code = _norm_bytes32(str(receipt["decision_code"]), "decision_code")
         _norm_bytes32(str(receipt["context_hash"]), "context_hash")
         policy_id = _norm_bytes32(str(receipt["policy_id"]), "policy_id")
-        consent_scope = _norm_bytes32(str(receipt.get("consent_scope", ZERO_BYTES32)), "consent_scope")
-        pii_commitment = _norm_bytes32(str(receipt.get("pii_commitment", ZERO_BYTES32)), "pii_commitment")
+        consent_scope = _norm_bytes32(
+            str(receipt.get("consent_scope", ZERO_BYTES32)), "consent_scope"
+        )
+        pii_commitment = _norm_bytes32(
+            str(receipt.get("pii_commitment", ZERO_BYTES32)), "pii_commitment"
+        )
         regulatory_trail_hash = _norm_bytes32(
             str(receipt.get("regulatory_trail_hash", ZERO_BYTES32)), "regulatory_trail_hash"
         )

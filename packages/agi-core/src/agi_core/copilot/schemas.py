@@ -332,12 +332,8 @@ class N1Proposal:
         object.__setattr__(
             self, "action_type_hash", keccak256_hex(self.action_type.encode("utf-8"))
         )
-        object.__setattr__(
-            self, "proposal_hash", keccak256_hex(self.proposal_id.encode("utf-8"))
-        )
-        object.__setattr__(
-            self, "model_id", compute_model_id(self.model_name, self.model_version)
-        )
+        object.__setattr__(self, "proposal_hash", keccak256_hex(self.proposal_id.encode("utf-8")))
+        object.__setattr__(self, "model_id", compute_model_id(self.model_name, self.model_version))
 
         # Salvaguarda LGPD / Decreto 13.135/2026: bloqueia PII em texto claro no payload.
         payload_text = self.payload.decode("utf-8", errors="replace")
