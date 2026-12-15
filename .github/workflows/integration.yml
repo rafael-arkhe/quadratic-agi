@@ -57,17 +57,109 @@ jobs:
           cache-dependency-path: uv.lock
       - run: uv run --locked pytest tools/cross_verification/tests/ -v
 
+  agi-n1-anvil-integration:
+    name: Tier 2 — AGI-N1 Real Anvil Integration (Parity, Seam, M3, M5)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout canonical arkhe-chain contracts (pinned SHA)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: 9e1e5ab1341448120ea8c4093642ebbd2637dabb
+          path: _arkhe-chain
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install SHA-256 verified Foundry from arkhe-chain registry
+        run: |
+          set -euo pipefail
+          eval "$(
+            python3 - _arkhe-chain/architecture-registry.toml <<'PY'
+          import re
+          import shlex
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          reg_path = Path(sys.argv[1])
+          data = tomllib.loads(reg_path.read_text(encoding="utf-8"))
+          tc = data.get("toolchain", {}).get("solidity", {})
+          version = tc.get("foundry_version", "")
+          sha256 = tc.get("foundry_sha256", "")
+          if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$", version):
+              raise SystemExit(f"foundry_version inválido: {version!r}")
+          if not re.match(r"^[0-9a-f]{64}$", sha256):
+              raise SystemExit(f"foundry_sha256 inválido: {sha256!r}")
+          print(f"FOUNDRY_VERSION={shlex.quote(version)}")
+          print(f"FOUNDRY_SHA256={shlex.quote(sha256)}")
+          PY
+          )"
+          TARBALL="/tmp/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+          mkdir -p "${HOME}/.local/bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
+            -o "${TARBALL}"
+          echo "${FOUNDRY_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xzf "${TARBALL}" -C "${HOME}/.local/bin"
+          rm -f "${TARBALL}"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/forge" --version
+          "${HOME}/.local/bin/anvil" --version
+
+      - name: Build canonical AGI-N1 Solidity contracts and verify ABI SHA-256 parity
+        run: |
+          set -euo pipefail
+          (cd _arkhe-chain/contracts/agi-n1 && forge build --force)
+          python3 _arkhe-chain/contracts/agi-n1/scripts/export_abis.py --check
+          CANON_SHA="$(sha256sum _arkhe-chain/contracts/agi-n1/abi/AgiN1ActionGate.json | awk '{print $1}')"
+          LOCAL_SHA="$(sha256sum packages/agi-core/src/agi_core/copilot/abi/AgiN1ActionGate.json | awk '{print $1}')"
+          if [[ "$CANON_SHA" != "$LOCAL_SHA" ]]; then
+            echo "::error::ABI SHA-256 mismatch: arkhe-chain=${CANON_SHA} vs quadratic-agi=${LOCAL_SHA}"
+            exit 1
+          fi
+          if [[ -e packages/agi-core/agi_core/abi/AgiN1ActionGate.abi.json || -e packages/agi-core/src/agi_core/abi/AgiN1ActionGate.abi.json ]]; then
+            echo "::error::Legacy stale ABI AgiN1ActionGate.abi.json must not exist."
+            exit 1
+          fi
+
+      - name: Install agi-core and pytest
+        run: |
+          python -m pip install --no-cache-dir pytest
+          python -m pip install --no-cache-dir -e packages/agi-core
+
+      - name: Run Tier 2 real Anvil integration suite (parity, seam, M3, M5)
+        env:
+          ARKHE_CHAIN_DIR: ${{ github.workspace }}/_arkhe-chain
+          PYTHONPATH: packages/agi-core/src:.
+        run: |
+          pytest -m anvil_integration \
+            tests/test_action_gate_contract_parity.py \
+            tests/test_action_gate_seam.py \
+            tests/test_copilot_path.py \
+            -v
+
   integration-gate:
     name: Integration Gate
     needs:
       - changes
       - cross
+      - agi-n1-anvil-integration
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       RES_CHANGES: ${{ needs.changes.result }}
       RES_CROSS: ${{ needs.cross.result }}
+      RES_AGI_N1_ANVIL: ${{ needs.agi-n1-anvil-integration.result }}
     steps:
       - name: Evaluate integration gate
         run: |
@@ -78,5 +170,9 @@ jobs:
           fi
           if [[ "$RES_CROSS" != "success" && "$RES_CROSS" != "skipped" ]]; then
             echo "::error::Job 'cross' failed or was cancelled (result=${RES_CROSS})."
+            exit 1
+          fi
+          if [[ "$RES_AGI_N1_ANVIL" != "success" ]]; then
+            echo "::error::Required Tier 2 job 'agi-n1-anvil-integration' did not succeed (result=${RES_AGI_N1_ANVIL})."
             exit 1
           fi
