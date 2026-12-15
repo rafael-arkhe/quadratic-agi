@@ -7,11 +7,10 @@ use arkhe_jules_core::{
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
     promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
-    serve_safety_plane_connection, write_frame, AsyncSafetyPlane, AsyncSqliteJournal,
-    CreatedSession, DaemonInitError, DaemonService, ExecutedSession, JulesSessionExecutor,
-    PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    SocketCleanupGuard, UnixSafetyPlaneClient, CRASH_RECOVERY_QUARANTINE_REASON,
-    DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    write_frame, AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession, DaemonInitError,
+    DaemonService, ExecutedSession, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSafetyPlaneClient,
+    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
@@ -21,7 +20,8 @@ use arkhe_jules_kernel::{
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalResponse,
+    bind_sidecar_unix_listener, default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalRequest,
+    SidecarEvalResponse,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -30,7 +30,6 @@ use arkhe_jules_worker::{
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use std::collections::HashMap;
-use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +47,7 @@ struct MockKmsSigner {
     key: SigningKey,
     version: String,
     unreachable: AtomicBool,
+    sign_count: AtomicUsize,
 }
 
 impl MockKmsSigner {
@@ -56,11 +56,22 @@ impl MockKmsSigner {
             key: SigningKey::from_bytes(&seed),
             version: version.to_string(),
             unreachable: AtomicBool::new(false),
+            sign_count: AtomicUsize::new(0),
         }
     }
 
     fn set_unreachable(&self, value: bool) {
         self.unreachable.store(value, Ordering::SeqCst);
+    }
+
+    #[allow(dead_code)]
+    fn sign_calls(&self) -> usize {
+        self.sign_count.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    fn reset_sign_calls(&self) {
+        self.sign_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -85,6 +96,7 @@ impl WorkerSigner for MockKmsSigner {
                 "mock KMS unreachable".into(),
             ));
         }
+        self.sign_count.fetch_add(1, Ordering::SeqCst);
         let sig = self.key.sign(digest);
         Ok(SignedDigest {
             signature: sig.to_bytes().to_vec(),
@@ -242,18 +254,26 @@ fn spawn_safety_plane_server(
     sidecar: Arc<SafetyPlaneSidecar>,
     force_veto: bool,
     delay: Duration,
-) -> std::thread::JoinHandle<()> {
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = StdUnixListener::bind(&socket_path).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
+) -> tokio::task::JoinHandle<()> {
+    let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
             let sidecar_ref = sidecar.clone();
-            let _ = serve_safety_plane_connection(stream, |req| {
-                if force_veto {
-                    return SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
+            tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                    return;
+                };
+                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
+                    return;
+                };
+                let resp = if force_veto {
+                    SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
                         operation_id: req.intent.operation_id(),
                         parameters_digest: req.intent.parameters_digest(),
                         policy_digest: req.policy_digest,
@@ -263,9 +283,13 @@ fn spawn_safety_plane_server(
                         issued_at: Timestamp::now(),
                         signer_key_id: SAFETY_PLANE_ID.into(),
                         signature: vec![],
-                    });
+                    })
+                } else {
+                    sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                };
+                if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+                    let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
                 }
-                sidecar_ref.evaluate(&req.intent, &req.policy_digest)
             });
         }
     })
@@ -406,7 +430,7 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ = spawn_safety_plane_server(
+        let _sidecar_server = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
             false,
@@ -1039,10 +1063,13 @@ async fn ambiguous_dispatch_and_post_dispatch_failures_transition_to_manual_reco
     assert_eq!(env.executor.polls(), 1);
     let post_op_hex = intent_post.operation_id().to_hex();
     let amb_op_hex = intent_amb.operation_id().to_hex();
-    assert!(outcomes.iter().any(|o| matches!(
-        o,
-        ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
-    )));
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::Completed { operation_id, .. } if *operation_id == post_op_hex
+        )),
+        "expected Completed for {post_op_hex}, got outcomes={outcomes:?}"
+    );
     assert!(outcomes.iter().any(|o| matches!(
         o,
         ReconcileOutcome::RequiresOperatorResolution { operation_id, .. } if *operation_id == amb_op_hex
@@ -1067,7 +1094,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("veto-{}.sock", std::process::id()));
-    let _ = spawn_safety_plane_server(
+    let _veto_server = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -1415,8 +1442,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_1 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_1,
+            lease_1.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_1, &lease_1, "sessions/crash-1", None)
+            .record_session(op_inflight_1, &proof_1, "sessions/crash-1", None)
             .unwrap();
 
         sqlite.admit_operation(op_inflight_2, params).unwrap();
@@ -1432,8 +1465,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_2 = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_inflight_2,
+            lease_2.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_inflight_2, &lease_2, "sessions/crash-2", None)
+            .record_session(op_inflight_2, &proof_2, "sessions/crash-2", None)
             .unwrap();
 
         sqlite.admit_operation(op_existing_manual, params).unwrap();
@@ -1471,8 +1510,14 @@ async fn startup_quarantine_moves_stranded_inflight_entries_to_manual_reconcilia
                 future_exp,
             )
             .unwrap();
+        let proof_done = arkhe_jules_journal::SessionPromotionProof::for_test(
+            op_completed,
+            lease_done.clone(),
+            policy,
+            clearance,
+        );
         sqlite
-            .record_session(op_completed, &lease_done, "sessions/done-1", None)
+            .record_session(op_completed, &proof_done, "sessions/done-1", None)
             .unwrap();
         sqlite
             .mark_completed(op_completed, &lease_done, b"{\"ok\":true}".to_vec())
@@ -1833,6 +1878,218 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn health_remains_responsive_under_concurrent_slow_safety_plane_and_sqlite_writes_on_single_worker(
+) {
+    let env = TestEnv::new("single-worker-nonblocking");
+    let delayed_sock = env
+        .safety_plane_socket_path
+        .with_file_name(format!("slow-sp-{}.sock", std::process::id()));
+    let sidecar_delay = Duration::from_millis(400);
+    let _sidecar_server = spawn_safety_plane_server(
+        delayed_sock.clone(),
+        env.sidecar.clone(),
+        false,
+        sidecar_delay,
+    );
+
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+        &delayed_sock,
+        Duration::from_secs(5),
+    ));
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let service = env
+        .build_service_with_options(env.executor.clone(), Some(safety_plane), policy)
+        .await
+        .unwrap();
+
+    // Concurrently dispatch 4 RunSession requests that hit the 400ms delayed sidecar
+    // and perform full SQLite WAL + synchronous=FULL transactions, while polling handle_health
+    // on a single-worker Tokio runtime.
+    let concurrency = 4usize;
+    let requests: Vec<RunSessionRequest> = (0..concurrency)
+        .map(|i| {
+            let prompt = format!("concurrent nonblocking regression prompt {i}");
+            let approval = env.sign_approval(
+                "owner/repo",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt,
+                idempotency_key: None,
+                approvals: vec![approval],
+            }
+        })
+        .collect();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_probe = done.clone();
+    let svc_probe = service.clone();
+    let probe_handle = tokio::spawn(async move {
+        let mut latencies_ms = Vec::new();
+        while !done_probe.load(Ordering::SeqCst) {
+            let t0 = std::time::Instant::now();
+            let resp = svc_probe.handle_health().await;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                matches!(resp, DaemonResponse::Health(ref h) if h.ready),
+                "expected ready health response, got {resp:?}"
+            );
+            latencies_ms.push(elapsed_ms);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        latencies_ms
+    });
+
+    let start = std::time::Instant::now();
+    let mut handles = Vec::with_capacity(concurrency);
+    for req in requests {
+        let svc = service.clone();
+        handles.push(tokio::spawn(
+            async move { svc.handle_run_session(req).await },
+        ));
+    }
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert!(matches!(resp, DaemonResponse::Ok(_)), "got {resp:?}");
+    }
+    let total_elapsed = start.elapsed();
+    done.store(true, Ordering::SeqCst);
+
+    let mut latencies_ms = probe_handle.await.unwrap();
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    assert!(
+        latencies_ms.len() >= 10,
+        "expected >= 10 health probes during 400ms concurrent sidecar wait, got {} (worker thread was likely blocked)",
+        latencies_ms.len()
+    );
+    let p50_ms = latencies_ms[latencies_ms.len() / 2];
+    let p99_idx = ((latencies_ms.len() * 99) / 100).min(latencies_ms.len() - 1);
+    let p99_ms = latencies_ms[p99_idx];
+    assert!(
+        p50_ms < 50.0,
+        "handle_health p50 latency {p50_ms:.2}ms exceeded 50ms budget under concurrent slow sidecar and SQLite writes"
+    );
+    assert!(
+        p99_ms < 200.0,
+        "handle_health p99 latency {p99_ms:.2}ms exceeded 200ms budget (400ms sidecar delay) under concurrent slow sidecar and SQLite writes"
+    );
+    assert!(
+        total_elapsed < Duration::from_millis(1200),
+        "expected concurrent RunSession dispatch (< 1200ms) instead of serial worker blocking, took {total_elapsed:?}"
+    );
+    let _ = std::fs::remove_file(&delayed_sock);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "benchmark harness for before/after latency and throughput measurement"]
+async fn bench_concurrent_health_and_run_session_under_500ms_sidecar_delay() {
+    let env = TestEnv::new("bench-concurrency");
+    let delayed_sock = env
+        .safety_plane_socket_path
+        .with_file_name(format!("bench-sp-{}.sock", std::process::id()));
+    let _sidecar_server = spawn_safety_plane_server(
+        delayed_sock.clone(),
+        env.sidecar.clone(),
+        false,
+        Duration::from_millis(500),
+    );
+
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+        &delayed_sock,
+        Duration::from_secs(5),
+    ));
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let service = env
+        .build_service_with_options(env.executor.clone(), Some(safety_plane), policy)
+        .await
+        .unwrap();
+
+    let concurrency = 6usize;
+    let requests: Vec<RunSessionRequest> = (0..concurrency)
+        .map(|i| {
+            let prompt = format!("bench concurrent prompt {i}");
+            let approval = env.sign_approval(
+                "owner/repo",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt,
+                idempotency_key: None,
+                approvals: vec![approval],
+            }
+        })
+        .collect();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_probe = done.clone();
+    let svc_probe = service.clone();
+    let probe_handle = tokio::spawn(async move {
+        let mut latencies_us = Vec::new();
+        while !done_probe.load(Ordering::SeqCst) {
+            let t0 = std::time::Instant::now();
+            let resp = svc_probe.handle_health().await;
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            assert!(matches!(resp, DaemonResponse::Health(h) if h.ready));
+            latencies_us.push(elapsed_us);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        latencies_us
+    });
+
+    let start = std::time::Instant::now();
+    let mut handles = Vec::with_capacity(concurrency);
+    for req in requests {
+        let svc = service.clone();
+        handles.push(tokio::spawn(
+            async move { svc.handle_run_session(req).await },
+        ));
+    }
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert!(matches!(resp, DaemonResponse::Ok(_)), "got {resp:?}");
+    }
+    let total_elapsed = start.elapsed();
+    done.store(true, Ordering::SeqCst);
+    let mut latencies_us = probe_handle.await.unwrap();
+    latencies_us.sort_unstable();
+    let n = latencies_us.len();
+    let p50_ms = if n > 0 {
+        latencies_us[n / 2] as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let p99_ms = if n > 0 {
+        latencies_us[((n * 99) / 100).min(n - 1)] as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let max_ms = latencies_us.last().copied().unwrap_or(0) as f64 / 1000.0;
+    let throughput = concurrency as f64 / total_elapsed.as_secs_f64();
+    println!(
+        "BENCH_RESULT: requests={concurrency} total_ms={:.2} throughput_rps={:.2} health_samples={n} health_p50_ms={p50_ms:.2} health_p99_ms={p99_ms:.2} health_max_ms={max_ms:.2}",
+        total_elapsed.as_secs_f64() * 1000.0,
+        throughput
+    );
+    let _ = std::fs::remove_file(&delayed_sock);
+}
+
 #[tokio::test]
 async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weights_hash() {
     let env = TestEnv::new("fail-closed-manifest");
@@ -1871,7 +2128,7 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
         DaemonInitError::TrustRoot(TrustRootError::ZeroPinnedModelWeightsHash)
     ));
 
-    // 3. Manifest omitting SignerRole::SafetyPlane key
+    // 2. Manifest omitting SignerRole::SafetyPlane key
     let keys_without_safety: Vec<TrustRootKeyEntry> = env
         .manifest
         .keys
@@ -2066,6 +2323,7 @@ struct DelayedPollExecutor {
     delays: Mutex<HashMap<String, Duration>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    poll_count: AtomicUsize,
 }
 
 impl DelayedPollExecutor {
@@ -2075,6 +2333,7 @@ impl DelayedPollExecutor {
             delays: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            poll_count: AtomicUsize::new(0),
         }
     }
 
@@ -2089,9 +2348,15 @@ impl DelayedPollExecutor {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
+    fn poll_calls(&self) -> usize {
+        self.poll_count.load(Ordering::SeqCst)
+    }
+
     fn reset_concurrency_metrics(&self) {
         self.in_flight.store(0, Ordering::SeqCst);
         self.max_in_flight.store(0, Ordering::SeqCst);
+        self.poll_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -2125,6 +2390,7 @@ impl SessionExecutor for DelayedPollExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        self.poll_count.fetch_add(1, Ordering::SeqCst);
         let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
         while active > prev_max {
@@ -2417,7 +2683,22 @@ async fn concurrent_reconcile_calls_claim_exclusive_sqlite_owner_without_duplica
         ..Default::default()
     };
 
-    let service = Arc::new(
+    let service_a = Arc::new(
+        DaemonService::try_new(
+            &env.manifest,
+            &env.root_signing_key.verifying_key(),
+            env.policy_digest,
+            journal.clone(),
+            env.worker_kms.clone(),
+            exec.clone(),
+            Some(env.default_safety_plane()),
+        )
+        .await
+        .unwrap()
+        .with_diff_verifier(env.diff_verifier.clone())
+        .with_review_policy(policy.clone()),
+    );
+    let service_b = Arc::new(
         DaemonService::try_new(
             &env.manifest,
             &env.root_signing_key.verifying_key(),
@@ -2433,14 +2714,14 @@ async fn concurrent_reconcile_calls_claim_exclusive_sqlite_owner_without_duplica
         .with_review_policy(policy),
     );
 
-    let seeded = seed_manual_reconciliation_rows(&env, &service, 1).await;
+    let seeded = seed_manual_reconciliation_rows(&env, &service_a, 1).await;
     let (op_id, session_name) = &seeded[0];
     exec.set_delay(session_name, Duration::from_millis(150));
     exec.reset_concurrency_metrics();
 
-    // Two concurrent handle_reconcile calls contend on the same SQLite row:
-    // exactly one claims ownership and polls, while the other sees ACTIVE_IN_DAEMON.
-    let (resp_a, resp_b) = tokio::join!(service.handle_reconcile(), service.handle_reconcile());
+    // Two concurrent handle_reconcile calls across separate daemon instances contend on the
+    // same SQLite row: exactly one claims ownership and polls, while the other sees ACTIVE_IN_DAEMON.
+    let (resp_a, resp_b) = tokio::join!(service_a.handle_reconcile(), service_b.handle_reconcile());
 
     let mut completed_count = 0usize;
     let mut active_in_daemon_count = 0usize;
@@ -2605,6 +2886,143 @@ async fn policy_rotation_rejects_reconcile_and_promote_under_new_policy_digest()
 }
 
 #[tokio::test]
+async fn reconcile_remote_failed_authorizes_manual_reconciliation_or_quarantines_legacy_row() {
+    let env = TestEnv::new("reconcile-failed-gate");
+    let service = env.build_service().await.unwrap();
+
+    // 1. Authorized ManualReconciliationRequired row whose remote session Failed transitions
+    //    through ContainmentGate::authorize_reconciliation and commits to Failed.
+    env.executor.set_create_mode(CreateMode::Ok);
+    env.executor
+        .set_wait_mode(WaitMode::PostDispatchError("stream dropped".into()));
+    let intent_ok =
+        TestEnv::build_intent("owner/repo", "main", "reconcile failed authorized", None);
+    let approval_ok = env.sign_approval(
+        "owner/repo",
+        "main",
+        "reconcile failed authorized",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "reconcile failed authorized".into(),
+            idempotency_key: None,
+            approvals: vec![approval_ok],
+        })
+        .await;
+    assert!(matches!(
+        resp,
+        DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
+    ));
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let entry_ok = sqlite
+        .get_entry(&intent_ok.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry_ok.status, Status::ManualReconciliationRequired);
+    let session_ok = entry_ok.session_name.clone().unwrap();
+    env.executor.set_poll_status(
+        &session_ok,
+        RemoteSessionStatus::Failed {
+            reason: "remote sandbox OOM".into(),
+        },
+    );
+
+    // 2. Legacy imported row whose policy_digest is NULL must fail closed and stay
+    //    ManualReconciliationRequired.
+    let intent_legacy =
+        TestEnv::build_intent("owner/repo", "main", "reconcile failed legacy", None);
+    let approval_legacy = env.sign_approval(
+        "owner/repo",
+        "main",
+        "reconcile failed legacy",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let session_legacy = "sessions/legacy-failed-1".to_string();
+    let stored_legacy_req = serde_json::json!({
+        "repo": "owner/repo",
+        "branch": "main",
+        "prompt": "reconcile failed legacy",
+        "parameters_bytes": intent_legacy.parameters,
+        "request_identity": intent_legacy.request_identity,
+        "policy_digest": env.policy_digest,
+        "created_at_secs": intent_legacy.created_at.0,
+        "approvals": [{
+            "key_id": approval_legacy.key_id,
+            "signature": hex::decode(&approval_legacy.signature_hex).unwrap(),
+        }],
+    });
+    let legacy_json_path = std::env::temp_dir().join(format!(
+        "arkhe-jules-daemon-legacy-failed-{}.json",
+        std::process::id()
+    ));
+    let legacy_json = serde_json::json!({
+        intent_legacy.operation_id().to_hex(): {
+            "parameters_digest": intent_legacy.parameters_digest(),
+            "status": "ManualReconciliationRequired",
+            "conflicted": false,
+            "response": null,
+            "lease_id": "lease-legacy-failed",
+            "lease_expires_at": null,
+            "policy_digest": null,
+            "safety_clearance_hash": null,
+            "session_name": session_legacy,
+            "session_url": null,
+            "failure_reason": "legacy crash",
+            "request_payload": serde_json::to_vec(&stored_legacy_req).unwrap()
+        }
+    });
+    std::fs::write(&legacy_json_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    let import_report = sqlite.import_legacy_json_file(&legacy_json_path).unwrap();
+    assert_eq!(import_report.imported, 1);
+    if let Some(backup) = import_report.backup_path {
+        let _ = std::fs::remove_file(backup);
+    }
+    let _ = std::fs::remove_file(&legacy_json_path);
+
+    env.executor.set_poll_status(
+        &session_legacy,
+        RemoteSessionStatus::Failed {
+            reason: "remote failed on legacy row".into(),
+        },
+    );
+
+    let reconcile_resp = service.handle_reconcile().await;
+    let outcomes = match reconcile_resp {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+
+    let ok_hex = intent_ok.operation_id().to_hex();
+    let legacy_hex = intent_legacy.operation_id().to_hex();
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::Failed { operation_id, .. } if *operation_id == ok_hex
+    )));
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
+            if *operation_id == legacy_hex
+                && (reason.contains("policy_digest")
+                    || reason.contains("reconciliation lease authorization rejected"))
+    )));
+
+    assert_eq!(
+        sqlite.get_status(&intent_ok.operation_id()).unwrap(),
+        Some(Status::Failed)
+    );
+    assert_eq!(
+        sqlite.get_status(&intent_legacy.operation_id()).unwrap(),
+        Some(Status::ManualReconciliationRequired)
+    );
+}
+
+#[tokio::test]
 async fn stranded_admitted_row_expires_via_handle_reconcile() {
     let env = TestEnv::new("stranded-admitted-expiry");
     let raw_journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
@@ -2757,7 +3175,7 @@ async fn reconcile_failed_remote_session_resumes_quarantined_row_through_contain
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("reconcile-veto-{}.sock", std::process::id()));
-    let _ = spawn_safety_plane_server(
+    let _veto_server = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,

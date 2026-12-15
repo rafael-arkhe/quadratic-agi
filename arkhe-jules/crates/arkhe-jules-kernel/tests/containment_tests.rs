@@ -350,13 +350,24 @@ fn end_to_end_two_phase_authorization_succeeds() {
         .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
 
     let decision = gate.verify_execution(&fx.intent, &permit, Some(&wer));
-    assert_eq!(
-        decision,
+    match decision {
         GateDecision::Allow {
-            evidence_refs: vec![fx.approval_hash, wer.record_hash],
-            policy_digest: fx.policy_digest,
+            evidence_refs,
+            policy_digest,
+            commit_proof,
+        } => {
+            assert_eq!(evidence_refs, vec![fx.approval_hash, wer.record_hash]);
+            assert_eq!(policy_digest, fx.policy_digest);
+            assert_eq!(commit_proof.operation_id(), fx.intent.operation_id());
+            assert_eq!(commit_proof.lease_token(), permit.lease_token());
+            assert_eq!(commit_proof.policy_digest(), fx.policy_digest);
+            assert_eq!(
+                commit_proof.safety_clearance_hash(),
+                permit.safety_clearance_hash()
+            );
         }
-    );
+        other => panic!("expected Allow, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1279,7 +1290,7 @@ fn file_journal_enforces_fail_closed_gate_across_lifecycle() {
     file_journal
         .record_session(
             fx.intent.operation_id(),
-            permit.lease_token(),
+            permit.session_promotion_proof().unwrap(),
             "sessions/file-1",
             None,
         )
@@ -1746,7 +1757,7 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
     sqlite_journal
         .record_session(
             fx.intent.operation_id(),
-            permit.lease_token(),
+            permit.session_promotion_proof().unwrap(),
             "sessions/rec-1",
             None,
         )
@@ -1791,13 +1802,15 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
     };
     assert_eq!(recovered.fencing_epoch(), 1);
     assert_eq!(recovered.evidence_refs(), &[fx.approval_hash]);
-    assert_eq!(
+    assert!(matches!(
         gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
         GateDecision::Allow {
-            evidence_refs: vec![fx.approval_hash, wer.record_hash],
-            policy_digest: fx.policy_digest,
-        }
-    );
+            evidence_refs,
+            policy_digest,
+            ..
+        } if evidence_refs == vec![fx.approval_hash, wer.record_hash]
+            && policy_digest == fx.policy_digest
+    ));
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -2004,11 +2017,11 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
         }),
         store_without_clearance.clone(),
         fx.journal.clone(),
-        no_safety_keys,
+        no_safety_keys.clone(),
     );
     assert_eq!(
-        gate_no_safety_key.err(),
-        Some(ContainmentGateInitError::MissingSafetyPlaneKey)
+        gate_no_safety_key.as_ref().err(),
+        Some(&ContainmentGateInitError::MissingSafetyPlaneKey)
     );
 
     // Even with a registered SafetyPlane key, missing clearance in store fails closed.
@@ -2031,25 +2044,45 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
         gate_missing_clearance.authorize_dispatch(&fx.intent),
         GateDecision::Reject(ContainmentRejection::MissingSafetyClearance)
     );
+    // With clearance present but no SafetyPlane key registered (and weights hash pinned), fails closed.
+    let mut no_safety_key_pinned = no_safety_keys;
+    no_safety_key_pinned
+        .set_pinned_model_weights_hash(ContentHash::hash(b"pinned-model-v1"))
+        .unwrap();
+    assert!(matches!(
+        ContainmentGate::try_new(
+            fx.policy_digest,
+            Box::new(TestPolicy {
+                digest: fx.policy_digest,
+                pre_reqs: vec![RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                    evidence_hash: Some(fx.approval_hash),
+                }],
+                post_reqs: vec![],
+            }),
+            fx.store.clone(),
+            fx.journal.clone(),
+            no_safety_key_pinned,
+        ),
+        Err(ContainmentGateInitError::MissingSafetyPlaneKey)
+    ));
 }
 
 #[test]
 fn verify_safety_clearance_fails_closed_when_pinned_model_weights_hash_is_none_or_zero() {
-    let valid_hash = ContentHash::hash(b"pinned-model-v1");
-
-    // 1. Constructing TrustedKeyRegistry with ContentHash::ZERO fails closed.
+    // TrustedKeyRegistry enforces non-zero pinned_model_weights_hash at construction and update.
     assert_eq!(
         TrustedKeyRegistry::try_new(ContentHash::ZERO).unwrap_err(),
         ZeroModelWeightsHashError
     );
 
-    // 2. Attempting to pin ContentHash::ZERO via setter fails closed and retains prior hash.
-    let mut keys = TrustedKeyRegistry::try_new(valid_hash).unwrap();
+    let valid = ContentHash::hash(b"pinned-model-v1");
+    let mut keys = TrustedKeyRegistry::try_new(valid).unwrap();
     assert_eq!(
         keys.set_pinned_model_weights_hash(ContentHash::ZERO),
         Err(ZeroModelWeightsHashError)
     );
-    assert_eq!(keys.pinned_model_weights_hash(), valid_hash);
+    assert_eq!(keys.pinned_model_weights_hash(), valid);
 }
 
 #[test]
@@ -2071,9 +2104,9 @@ fn trust_root_manifest_requires_safety_plane_key_and_nonzero_pinned_weights_hash
         kms_key_version: None,
     };
 
-    // 1. Signing with ContentHash::ZERO fails closed immediately.
+    // 1. Setting pinned_model_weights_hash to ContentHash::ZERO fails closed at signing.
     assert_eq!(
-        TrustRootManifest::sign(
+        TrustRootManifest::sign_with_model_weights_hash(
             1,
             Timestamp::from_secs(1_700_000_000),
             vec![worker_entry.clone(), safety_entry.clone()],
@@ -2173,7 +2206,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
     fx.journal
         .record_session(
             fx.intent.operation_id(),
-            permit.lease_token(),
+            permit.session_promotion_proof().unwrap(),
             "sessions/rec-strict",
             None,
         )
@@ -2288,7 +2321,7 @@ fn authorize_reconciliation_rejects_missing_invalid_or_substituted_approvals_wit
     fx.journal
         .record_session(
             fx.intent.operation_id(),
-            permit.lease_token(),
+            permit.session_promotion_proof().unwrap(),
             "sessions/rec-evidence-checks",
             None,
         )
@@ -2433,7 +2466,7 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
     fx.journal
         .record_session(
             fx.intent.operation_id(),
-            permit.lease_token(),
+            permit.session_promotion_proof().unwrap(),
             "sessions/rec-evidence",
             None,
         )
@@ -2602,11 +2635,22 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
     let wer = fx.make_signed_wer();
     fx.store
         .insert(wer.record_hash, Evidence::WorkerExecution(wer.clone()));
-    assert_eq!(
-        gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
+    match gate.verify_execution(&fx.intent, &recovered, Some(&wer)) {
         GateDecision::Allow {
-            evidence_refs: vec![fx.approval_hash, wer.record_hash],
-            policy_digest: fx.policy_digest,
+            evidence_refs,
+            policy_digest,
+            commit_proof,
+        } => {
+            assert_eq!(evidence_refs, vec![fx.approval_hash, wer.record_hash]);
+            assert_eq!(policy_digest, fx.policy_digest);
+            assert_eq!(commit_proof.operation_id(), fx.intent.operation_id());
+            assert_eq!(commit_proof.lease_token(), recovered.lease_token());
+            assert_eq!(commit_proof.policy_digest(), fx.policy_digest);
+            assert_eq!(
+                commit_proof.safety_clearance_hash(),
+                recovered.safety_clearance_hash()
+            );
         }
-    );
+        other => panic!("expected Allow, got {other:?}"),
+    }
 }

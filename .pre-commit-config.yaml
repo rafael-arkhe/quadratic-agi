@@ -9,11 +9,16 @@ repos:
 
   - repo: local
     hooks:
+      - id: architecture-registry-guard
+        name: Guarda do Registro Arquitetural Canônico
+        entry: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+        language: system
+        files: '(^|/)Cargo\.toml$|^architecture-registry\.toml$'
+        pass_filenames: false
       - id: cargo-manifests
-        name: Verificador de caminhos em manifestos Cargo.toml
+        name: Verificador de manifestos Cargo.toml e marcadores de conflito
         entry: python3 scripts/check_cargo_manifests.py
         language: system
-        files: '(^|/)Cargo\.toml$'
         pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
