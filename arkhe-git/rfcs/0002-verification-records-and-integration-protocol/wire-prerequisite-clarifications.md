@@ -1,284 +1,280 @@
-# AKG-RFC-0002 v0.1.3 — Wire Prerequisite Clarifications
+# AKG-RFC-0002 v0.1.3 — Esclarecimentos de Pré-Requisitos de Formato de Rede (Wire)
 
-**Status:** Proposed Normative Amendment
-**Applies to:** AKG-RFC-0002 v0.1.3
-**Purpose:** close semantic prerequisites that MUST be fixed before Appendix B.0.2 may define wire projections.
-**Non-goal:** this amendment does not define serialization, canonical bytes, field ordering, map representation, golden vectors, or cross-implementation parity.
+**Status:** Emenda Normativa Proposta
+**Aplica-se a:** AKG-RFC-0002 v0.1.3
+**Finalidade:** fechar pré-requisitos semânticos que DEVEM ser fixados antes que o Apêndice B.0.2 defina projeções de formato de rede (*wire projections*).
+**Não objetivo:** esta emenda não define serialização, bytes canônicos, ordenação de campos, representação de mapas, vetores dourados nem paridade entre implementações.
 
-The following principle is normative:
+O seguinte princípio é normativo:
 
 \[
 SemanticDefinition \prec WireProjection
 \]
 
-Appendix B.0.2 MUST encode the types defined here and MUST NOT alter, infer, broaden, or narrow their semantics.
+O Apêndice B.0.2 MUST codificar os tipos definidos aqui e MUST NOT alterar, inferir, ampliar ou restringir sua semântica.
 
 ---
 
-## 1. PolicyRef and cryptographic policy binding
+## 1. `PolicyRef` e vinculação criptográfica de política
 
-**Resolves:** B02-01
-**Decision:** Option A — preserve RFC-0001 semantics.
+**Resolve:** B02-01
+**Decisão:** Opção A — preservar a semântica da RFC-0001.
 
-RFC-0001 `PolicyRef` remains:
+Na RFC-0001, `PolicyRef` permanece:
 
 \[
 PolicyRef = \{ policy\_id,\ version \}
 \]
 
-The meaning and equality of `PolicyRef` MUST NOT be changed by RFC-0002.
+O significado e a igualdade de `PolicyRef` MUST NOT ser alterados pela RFC-0002.
 
-Therefore:
+Portanto:
 
 \[
 PolicyRef_A = PolicyRef_B \iff policy\_id_A = policy\_id_B \land version_A = version_B
 \]
 
-RFC-0002 introduces a distinct concept:
+A RFC-0002 introduz um conceito distinto:
 
 \[
 PolicyDigest = CryptographicIdentity(ResolvedPolicyDocument)
 \]
 
-`PolicyDigest` does **not** replace `PolicyRef`.
+`PolicyDigest` **não** substitui `PolicyRef`.
 
-For every security-relevant verification, assessment, or protected state transition in which a policy is evaluated:
+Para toda verificação, avaliação ou transição de estado protegida relevante para segurança em que uma política é avaliada:
 
 \[
 PolicyEvaluation \Rightarrow PolicyRefBound \land PolicyDigestBound
 \]
 
-A conforming implementation MUST resolve the referenced policy and bind the exact resolved policy artifact by `PolicyDigest`.
+Uma implementação conforme MUST resolver a política referenciada e vincular o artefato exato de política resolvido por meio de `PolicyDigest`.
 
-If the policy obtained through `PolicyRef` does not match the bound `PolicyDigest`:
+Se a política obtida por `PolicyRef` não corresponder ao `PolicyDigest` vinculado:
 
 \[
 ResolvedPolicyDigest \neq BoundPolicyDigest \Rightarrow REJECT
 \]
 
-No implementation may infer that equal `PolicyRef` values imply equal policy bytes.
+Nenhuma implementação pode inferir que valores iguais de `PolicyRef` impliquem bytes idênticos de política.
 
-Thus:
+Assim:
 
 \[
 PolicyRef \neq PolicyDigest
 \]
 
-and:
+e:
 
 \[
 HumanVersionIdentity \neq CryptographicContentIdentity
 \]
 
-**PoC rule:** both are required wherever policy sufficiency affects integration eligibility.
+**Regra de PoC:** ambos são obrigatórios sempre que a suficiência da política afetar a elegibilidade de integração.
 
-This preserves RFC-0001 compatibility while eliminating mutable-policy ambiguity.
+Isso preserva a compatibilidade com a RFC-0001 enquanto elimina a ambiguidade de políticas mutáveis.
 
 **Status:** `NORMATIVELY RESOLVED`.
 
 ---
 
-## 2. IdentityRef semantic type
+## 2. Tipo semântico `IdentityRef`
 
-**Resolves:** B02-02
+**Resolve:** B02-02
 
-`IdentityRef` is an opaque, scheme-qualified identifier:
+`IdentityRef` é um identificador opaco qualificado por esquema:
 
 \[
 IdentityRef = ( scheme,\ value )
 \]
 
-Both components are normative.
+Ambos os componentes são normativos.
 
-Two identities are equal iff:
+Duas identidades são iguais se, e somente se:
 
 \[
 IdentityRef_A = IdentityRef_B \iff scheme_A = scheme_B \land value_A = value_B
 \]
 
-The `scheme` determines the interpretation domain of `value`.
+O campo `scheme` determina o domínio de interpretação de `value`.
 
-The `scheme` MUST NOT be inferred from the lexical form of `value`.
+O campo `scheme` MUST NOT ser inferido da forma léxica de `value`.
 
-Therefore:
+Portanto:
 
 \[
-InferScheme(value) \quad\text{is forbidden}
+InferScheme(value) \quad\text{é proibido}
 \]
 
-and two identical `value` strings associated with different schemes represent different identities.
+e duas strings `value` idênticas associadas a esquemas distintos representam identidades distintas.
 
-RFC-0002 does not define a universal registry of acceptable identity schemes. Applicable policy determines which schemes are permitted in a given authority domain.
+A RFC-0002 não define um registro universal de esquemas de identidade aceitáveis. A política aplicável determina quais esquemas são permitidos em um domínio de autoridade específico.
 
-Normalization rules belong to B.0.x and MUST NOT change semantic identity defined by the scheme itself.
+Regras de normalização pertencem à série B.0.x e MUST NOT alterar a identidade semântica definida pelo próprio esquema.
 
 **Status:** `NORMATIVELY RESOLVED`.
 
 ---
 
-## 3. Finding and FindingDisposition
+## 3. `Finding` e `FindingDisposition`
 
-**Resolves:** B02-05
+**Resolve:** B02-05
 
-A `Finding` represents a factual assertion produced by a verifier.
+Um `Finding` representa uma asserção factual produzida por um verificador.
 
-It contains the semantic elements:
+Ele contém os elementos semânticos:
 
 \[
 Finding = \{ code, category, subject, evidence, details? \}
 \]
 
-A `Finding` MUST NOT contain authoritative policy severity or integration disposition.
+Um `Finding` MUST NOT conter severidade autoritativa de política nem disposição de integração.
 
-In particular:
+Em particular:
 
 \[
 severity \notin Finding
 \]
 
-A `FindingDisposition` represents the result of evaluating a finding under a specific policy:
+Um `FindingDisposition` representa o resultado da avaliação de um achado sob uma política específica:
 
 \[
 FindingDisposition = \{ finding\_ref, disposition, policy\_binding, rationale? \}
 \]
 
-where:
+onde:
 
 \[
 policy\_binding = (PolicyRef, PolicyDigest)
 \]
 
-A disposition may include classifications such as:
+Uma disposição pode incluir classificações como:
 
 \[
 INFO,\ WARNING,\ BLOCKING
 \]
 
-but these classifications are policy outputs, not verifier-authored facts.
+mas essas classificações são saídas da política, não fatos emitidos pelo verificador.
 
-Therefore:
+Portanto:
 
 \[
 Finding \neq FindingDisposition
 \]
 
-and:
+e:
 
 \[
 Observation \neq PolicyDecision
 \]
 
-Changing policy MAY yield a different `FindingDisposition` for the same immutable `Finding`.
-
-It MUST NOT mutate the original finding.
+Alterar a política MAY produzir um `FindingDisposition` diferente para o mesmo `Finding` imutável, mas MUST NOT mutar o achado original.
 
 **Status:** `NORMATIVELY RESOLVED`.
 
 ---
 
-## 4. EnvironmentDescriptor
+## 4. `EnvironmentDescriptor`
 
-**Resolves:** B02-06
+**Resolve:** B02-06
 
-`EnvironmentDescriptor` is defined semantically as:
+`EnvironmentDescriptor` é definido semanticamente como:
 
 \[
 EnvironmentDescriptor = \{ EnvironmentProfile, Components \}
 \]
 
-`EnvironmentProfile` identifies the interpretation rules applicable to the descriptor.
+`EnvironmentProfile` identifica as regras de interpretação aplicáveis ao descritor.
 
-`Components` is a finite set of environment components capable of affecting the verification result.
+`Components` é um conjunto finito de componentes de ambiente capazes de afetar o resultado da verificação.
 
-Each component semantically contains:
+Cada componente contém semanticamente:
 
 \[
 EnvironmentComponent = \{ kind, identity, artifact\_digest?, configuration\_digest? \}
 \]
 
-Examples of component kinds MAY include runtime, toolchain, operating system, architecture, container image, verifier binary, trusted execution environment, or dependency set.
+Exemplos de tipos de componentes MAY incluir runtime, toolchain, sistema operacional, arquitetura, imagem de contêiner, binário do verificador, ambiente de execução confiável (TEE) ou conjunto de dependências.
 
-These examples are not privileged fields in the core semantic model.
-
-The rule is instead:
+Esses exemplos não são campos privilegiados no modelo semântico central. A regra é:
 
 \[
 ResultRelevantComponent \Rightarrow ComponentBound
 \]
 
-An implementation MUST NOT omit an environmental dependency known to be capable of changing the verification outcome.
+Uma implementação MUST NOT omitir uma dependência ambiental conhecida por poder alterar o resultado da verificação.
 
-If the verifier cannot establish that the environment description is sufficient for the applicable verification method:
+Se o verificador não puder estabelecer que a descrição do ambiente é suficiente para o método de verificação aplicável:
 
 \[
 EnvironmentSufficiencyUnknown \Rightarrow INCONCLUSIVE
 \]
 
-A verification method may explicitly declare itself environment-independent only if that independence is justified by a method/profile recognized by the applicable policy.
+Um método de verificação pode declarar-se explicitamente independente de ambiente apenas se essa independência for justificada por um método/perfil reconhecido pela política aplicável.
 
-Therefore:
+Portanto:
 
 \[
 EnvironmentIndependent \neq EnvironmentUnspecified
 \]
 
-and:
+e:
 
 \[
 UnknownEnvironment \neq IndependentEnvironment
 \]
 
-No named `tee_type`, OS field, runtime field, or other implementation-specific field is made universally mandatory by this amendment.
+Nenhum campo específico de implementação (`tee_type`, SO, runtime ou equivalente) torna-se universalmente obrigatório por esta emenda.
 
 **Status:** `NORMATIVELY RESOLVED`.
 
 ---
 
-## 5. StrongStateCommutationEvidence — PoC profile
+## 5. `StrongStateCommutationEvidence` — Perfil PoC
 
-**Resolves:** B02-08
+**Resolve:** B02-08
 
-For the PoC, `StrongStateCommutationEvidence` represents exactly one proposition:
+Para a PoC, `StrongStateCommutationEvidence` representa exatamente uma proposição:
 
 \[
 ExactCanonicalStateEquality
 \]
 
-for two intents over the applicable admissible prefix-state domain.
+para duas intenções sobre o domínio admissível de estados-prefixo aplicável.
 
-Semantically:
+Semanticamente:
 
 \[
 StrongStateCommutes(A,B,D) \iff \forall s\in D: B(A(s)) = A(B(s))
 \]
 
-where equality is equality under the applicable `CanonicalExecutionStateProfile`.
+onde a igualdade é avaliada sob o `CanonicalExecutionStateProfile` aplicável.
 
-The evidence object binds:
+O objeto de evidência vincula:
 
 \[
 StrongStateCommutationEvidence = \{ subject_a, subject_b, state\_profile, preconditions?, proof \}
 \]
 
-The verifier identity, verification method, policy binding, evaluation context, and result classification belong to the enclosing `VerificationRecord`; they MUST NOT be duplicated as authoritative fields inside this evidence payload.
+A identidade do verificador, método de verificação, vinculação de política, contexto de avaliação e classificação de resultado pertencem ao `VerificationRecord` envolvente; eles MUST NOT ser duplicados como campos autoritativos dentro deste payload de evidência.
 
-Therefore:
+Portanto:
 
 \[
-Evidence.verifier \quad\text{is undefined}
+Evidence.verifier \quad\text{é indefinido}
 \]
 
-and authority is inherited only through the containing verification record.
+e a autoridade é herdada exclusivamente pelo registro de verificação envolvente.
 
-For PoC:
+Para a PoC:
 
 \[
 equivalence = ExactCanonicalStateEquality
 \]
 
-Alternative equivalence relations, observational equivalence, `Obs_p`-based congruence, or user-defined equivalence references are outside the PoC profile and require a later protocol version.
+Relações de equivalência alternativas, equivalência observacional, congruência baseada em `Obs_p` ou equivalências definidas pelo usuário ficam fora do perfil PoC e exigem versão futura do protocolo.
 
-If no valid canonical execution-state profile exists:
+Se não existir um perfil válido de estado canônico de execução:
 
 \[
 NoCanonicalStateProfile \Rightarrow StrongStateCommutationUnavailable
@@ -288,130 +284,126 @@ NoCanonicalStateProfile \Rightarrow StrongStateCommutationUnavailable
 
 ---
 
-## 6. AKG-SIG-ED25519-v1
+## 6. `AKG-SIG-ED25519-v1`
 
-**Resolves:** B02-11
+**Resolve:** B02-11
 
-The sole production signature profile permitted by the PoC is:
+O único perfil de assinatura em produção permitido pela PoC é:
 
 \[
 \boxed{ AKG\text{-}SIG\text{-}ED25519\text{-}v1 }
 \]
 
-The signed message is exactly:
+A mensagem assinada é exatamente:
 
 \[
 Message = SignatureDomain \parallel ObjectDigest
 \]
 
-There is no additional application-level prehash.
+Não há pré-hash adicional na camada de aplicação.
 
-The profile uses Ed25519 with:
+O perfil utiliza Ed25519 com:
 
 \[
 PublicKeyLength = 32\ bytes
 \]
 
-and:
+e:
 
 \[
 SignatureLength = 64\ bytes
 \]
 
-The signature operation is:
+A operação de assinatura é:
 
 \[
 signature = Ed25519.Sign( privateKey, SignatureDomain \parallel ObjectDigest )
 \]
 
-Verification is:
+A verificação é:
 
 \[
 Ed25519.Verify( publicKey, SignatureDomain \parallel ObjectDigest, signature )
 \]
 
-Any unknown signature profile in the PoC:
+Qualquer perfil de assinatura desconhecido na PoC:
 
 \[
 UnknownSignatureProfile \Rightarrow REJECT
 \]
 
-Malformed public-key or signature length:
+Chave pública ou assinatura com comprimento malformado:
 
 \[
 MalformedSignatureMaterial \Rightarrow REJECT
 \]
 
-ML-DSA, hybrid signatures, COSE-based signing profiles, prehashed variants, or alternate cryptographic profiles are outside the PoC and require explicit versioned profiles.
+ML-DSA, assinaturas híbridas, perfis baseados em COSE, variantes com pré-hash ou perfis criptográficos alternativos ficam fora da PoC e exigem perfis versionados explícitos.
 
-This amendment MUST NOT modify any already frozen signature-domain byte string.
-
-In particular:
+Esta emenda MUST NOT modificar nenhuma sequência de bytes de domínio de assinatura já congelada. Em particular:
 
 \[
 DomainAssess \neq DomainAssessment
 \]
 
-and editorial normalization of domain separators is forbidden.
+e a normalização editorial de separadores de domínio é proibida.
 
 **Status:** `NORMATIVELY RESOLVED`.
 
 ---
 
-## 7. BranchAttestation is external and optional
+## 7. `BranchAttestation` é externo e opcional
 
-**Resolves:** B02-12
+**Resolve:** B02-12
 
-`BranchIntegrationState` has an unsigned semantic core:
+`BranchIntegrationState` possui um núcleo semântico não assinado:
 
 \[
 BranchCore
 \]
 
-Its cryptographic identity is:
+Sua identidade criptográfica é:
 
 \[
 BranchDigest = Digest(BranchCore)
 \]
 
-A branch attestation, when used, is a distinct object:
+Um atestado de branch, quando utilizado, é um objeto distinto:
 
 \[
 BranchAttestation = \{ branch\_digest, signer, signature \}
 \]
 
-The signature authenticates the already-derived `BranchDigest` according to the applicable signature profile.
+A assinatura autentica o `BranchDigest` já derivado de acordo com o perfil de assinatura aplicável.
 
-The presence, absence, replacement, or multiplicity of attestations MUST NOT change:
+A presença, ausência, substituição ou multiplicidade de atestados MUST NOT alterar:
 
 \[
 BranchDigest
 \]
 
-Therefore:
+Portanto:
 
 \[
 Digest(BranchCore) = Digest(BranchCore + 0\ attestations) = Digest(BranchCore + n\ attestations)
 \]
 
-conceptually: attestations are external to the digest preimage.
+Conceitualmente, atestados são externos à pré-imagem do digest.
 
-`BranchAttestation` is optional unless the applicable policy requires one.
+`BranchAttestation` é opcional, a menos que a política aplicável exija um.
 
-If policy requires branch attestation and none satisfying the policy exists:
+Se a política exigir atestado de branch e nenhum atestado satisfatório existir:
 
 \[
 RequiredBranchAttestationMissing \Rightarrow NotEligible
 \]
 
-The signer of a branch attestation MUST NOT acquire additional integration authority merely by signing the branch state.
-
-Thus:
+O signatário de um atestado de branch MUST NOT adquirir autoridade adicional de integração apenas por assinar o estado do branch. Assim:
 
 \[
 AttestationAuthority \neq IntegrationAuthority
 \]
 
-unless policy explicitly grants both roles.
+salvo quando a política conceder explicitamente ambos os papéis.
 
 **Status:** `NORMATIVELY RESOLVED`.

@@ -10,6 +10,8 @@ on:
       - "scripts/generate_tee_vectors.py"
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
+      - "scripts/sync_vectors.py"
+      - "scripts/verify_golden_vectors.sh"
       - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
@@ -23,6 +25,8 @@ on:
       - "scripts/generate_tee_vectors.py"
       - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
+      - "scripts/sync_vectors.py"
+      - "scripts/verify_golden_vectors.sh"
       - "Cargo.toml"
       - "arkhe/**"
       - "pyproject.toml"
@@ -73,10 +77,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run unified vector test harness
-        run: |
-          cargo test --locked -p arkhe-crypto --test federated_vectors
-          cargo test --locked -p arkhe-crypto --test unified_golden_vectors
-          cargo test --locked -p integration-tests --test golden_vectors
+        working-directory: .
+        run: bash scripts/verify_golden_vectors.sh
 
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance
