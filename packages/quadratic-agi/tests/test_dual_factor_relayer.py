@@ -10,6 +10,7 @@ import blake3
 from quadratic_agi.relayer import (
     APPROVED,
     BN254_PRIME_Q,
+    CAP_DUAL_FACTOR_BN254_TEE,
     PROOF_SCHEME_BN254_GROTH16_TEE_V1,
     REJECTED_DEPRECATED_PROOF_SCHEME,
     REJECTED_INVALID_TEE_ATTESTATION,
@@ -126,7 +127,23 @@ class DualFactorRelayerTest(unittest.TestCase):
         self.assertEqual(evm_receipt.reason_code, APPROVED)
         assert evm_receipt.payload is not None
         self.assertEqual(evm_receipt.payload["method"], "settleBlockWithProof")
+        self.assertNotIn("capabilityFlags", evm_receipt.payload)
         self.assertEqual(len(self.transport.calls), 2)
+
+    def test_evm_action_submission_uses_execute_request_v2_and_capability_flags(self) -> None:
+        evm_action_bundle = replace(
+            self.valid_bundle,
+            target_chain="evm-sepolia",
+            block_number=None,
+            model_id="0x" + "55" * 32,
+        )
+        res = self.relayer.submit(evm_action_bundle, self.transport, self.now)
+        self.assertTrue(res.accepted)
+        self.assertEqual(res.reason_code, APPROVED)
+        assert res.payload is not None
+        self.assertEqual(res.payload["method"], "executeRequestV2")
+        self.assertEqual(res.payload["capabilityFlags"], CAP_DUAL_FACTOR_BN254_TEE)
+        self.assertEqual(len(self.transport.calls), 1)
 
     def test_rejects_missing_tee_attestation_fail_closed(self) -> None:
         no_tee = replace(self.valid_bundle, tee_attestation=None)

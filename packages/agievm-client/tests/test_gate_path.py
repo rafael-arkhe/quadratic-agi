@@ -558,6 +558,180 @@ def _collect_imported_modules(file_path: Path) -> list[str]:
     return imports
 
 
+def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
+    abi = load_abi("ActionGate")
+    execute_functions = sorted(
+        (entry["name"], len(entry.get("inputs", [])))
+        for entry in abi
+        if entry.get("type") == "function" and entry.get("name", "").startswith("execute")
+    )
+    assert execute_functions == [("executeAction", 7), ("executeRequestV2", 1)]
+
+    events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
+    assert "ReceiptAnchored" in events
+    assert "ActionReceiptV2Anchored" in events
+    v2_event_fields = [inp["name"] for inp in events["ActionReceiptV2Anchored"]["inputs"]]
+    assert v2_event_fields == [
+        "receiptHash",
+        "proposalHash",
+        "modelId",
+        "nonce",
+        "chatSeed",
+        "replyHash",
+        "gateVersion",
+        "policyId",
+        "signatureScheme",
+        "capabilityFlags",
+        "actionType",
+        "dappName",
+        "skillId",
+        "skillHash",
+        "proofSchemeId",
+        "proofDigest",
+    ]
+
+
+def test_s3_verify_receipt_cli_supports_v2_typed_receipts_and_detects_tampering(
+    tmp_path: Path,
+) -> None:
+    client = _build_client()
+    sim = _build_simulator()
+
+    request = client.sign_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+    )
+    result = sim.execute_action(
+        proposal_hash=request.proposal_hash,
+        model_id=request.model_id,
+        nonce=request.nonce,
+        prompt=request.prompt,
+        signature=request.signature,
+        pubkey=request.pubkey,
+        signature_scheme=request.signature_scheme,
+    )
+    base_receipt = client.build_receipt(
+        request=request,
+        result=result,
+        model_address=MODEL_ADDRESS,
+        model_name=MODEL_NAME,
+        seed_salt=SEED_SALT,
+        model_registry_address=MODEL_REGISTRY_ADDRESS,
+    ).to_dict()
+
+    capability_flags = (1 << 0) | (1 << 1) | (1 << 3)
+    action_type = 1
+    dapp_name = "juno.swap.v1"
+    dapp_name_hash = bytes(Web3.keccak(text=dapp_name))
+    skill_id = bytes(Web3.keccak(text="juno.swap.v1"))
+    skill_hash = bytes(Web3.keccak(text="skill-manifest-v1"))
+    proof_scheme_id = bytes(Web3.keccak(text="PROOF_SCHEME_BN254_GROTH16_TEE_V1"))
+    proof_digest = bytes(Web3.keccak(text="dual-factor-proof-digest-v1"))
+
+    v2_receipt_hash = bytes(
+        Web3.keccak(
+            abi_encode(
+                [
+                    "bytes32",
+                    "bytes32",
+                    "uint256",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "uint256",
+                    "uint8",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                ],
+                [
+                    PROPOSAL_HASH,
+                    MODEL_ID,
+                    1,
+                    result.chat_seed,
+                    result.reply_hash,
+                    DEFAULT_GATE_VERSION,
+                    DEFAULT_POLICY_ID,
+                    request.signature_scheme,
+                    capability_flags,
+                    action_type,
+                    dapp_name_hash,
+                    skill_id,
+                    skill_hash,
+                    proof_scheme_id,
+                    proof_digest,
+                ],
+            )
+        )
+    )
+
+    v2_receipt = {
+        **base_receipt,
+        "receipt_version": 2,
+        "capability_flags": capability_flags,
+        "action_type": action_type,
+        "dapp_name": dapp_name,
+        "skill_id": "0x" + skill_id.hex(),
+        "skill_hash": "0x" + skill_hash.hex(),
+        "proof_scheme_id": "0x" + proof_scheme_id.hex(),
+        "proof_digest": "0x" + proof_digest.hex(),
+        "receipt_hash": "0x" + v2_receipt_hash.hex(),
+    }
+
+    v2_path = tmp_path / "v2_receipt.json"
+    v2_path.write_text(json.dumps(v2_receipt, indent=2), encoding="utf-8")
+
+    with _MockArbitrumSepoliaRPC() as rpc:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--receipt",
+                str(v2_path),
+                "--rpc-url",
+                rpc.url,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert parsed["valid"] is True
+        assert parsed["receipt_version"] == 2
+        assert parsed["capability_flags"] == capability_flags
+        assert parsed["receipt_hash"] == "0x" + v2_receipt_hash.hex()
+
+        # Adulteração em campo específico do recibo V2 (proof_digest) deve falhar fechado.
+        tampered_v2 = dict(v2_receipt)
+        tampered_v2["proof_digest"] = "0x" + ("ee" * 32)
+        tampered_v2_path = tmp_path / "tampered_v2_receipt.json"
+        tampered_v2_path.write_text(json.dumps(tampered_v2, indent=2), encoding="utf-8")
+
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--receipt",
+                str(tampered_v2_path),
+                "--rpc-url",
+                rpc.url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_proc.returncode != 0
+
+
 def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
     assert VERIFY_RECEIPT_SCRIPT.is_file()
     imported = _collect_imported_modules(VERIFY_RECEIPT_SCRIPT)

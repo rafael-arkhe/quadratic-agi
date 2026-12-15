@@ -26,6 +26,12 @@ BN254_SCALAR_FIELD = 21888242871839275222246405745257275088548364400416034343698
 PROOF_SCHEME_BN254_GROTH16_TEE_V1 = "PROOF_SCHEME_BN254_GROTH16_TEE_V1"
 DEFAULT_MAX_JUNO_BN254_GAS = 187_000
 
+# Flags de capacidade de `ActionGate.executeRequestV2` (alinhadas a `ActionGate.sol`).
+CAP_SKILL_PIN = 1 << 0
+CAP_TYPED_ACTION = 1 << 1
+CAP_PROOF_ENVELOPE = 1 << 2
+CAP_DUAL_FACTOR_BN254_TEE = 1 << 3
+
 APPROVED = "APPROVED"
 REJECTED_DEPRECATED_PROOF_SCHEME = "REJECTED_DEPRECATED_PROOF_SCHEME"
 REJECTED_MISSING_TEE_ATTESTATION = "REJECTED_MISSING_TEE_ATTESTATION"
@@ -302,16 +308,13 @@ class DualFactorRelayer:
         }
 
     def build_evm_settlement_payload(self, bundle: DualFactorBundle) -> dict[str, Any]:
-        """Constrói o payload estruturado para `ArkheValidityBridge.settleBlockWithProof` ou `ActionGate`."""
+        """Constrói o payload estruturado para `ArkheValidityBridge.settleBlockWithProof` ou `ActionGate.executeRequestV2`."""
         assert bundle.zk_proof is not None and bundle.tee_attestation is not None
         att = bundle.tee_attestation
         zk = bundle.zk_proof
-        return {
-            "method": (
-                "settleBlockWithProof"
-                if bundle.block_number is not None
-                else "executeHighValueAction"
-            ),
+        is_block_settlement = bundle.block_number is not None
+        payload: dict[str, Any] = {
+            "method": "settleBlockWithProof" if is_block_settlement else "executeRequestV2",
             "proofSchemeId": bundle.proof_scheme_id,
             "actionDigest": f"0x{normalize_hex(bundle.action_digest_hex)}",
             "blockNumber": bundle.block_number,
@@ -338,6 +341,9 @@ class DualFactorRelayer:
                 ],
             },
         }
+        if not is_block_settlement:
+            payload["capabilityFlags"] = CAP_DUAL_FACTOR_BN254_TEE
+        return payload
 
     def submit(
         self,

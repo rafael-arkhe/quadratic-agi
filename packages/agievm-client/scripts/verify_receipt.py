@@ -166,6 +166,76 @@ def compute_receipt_hash(
     return bytes(Web3.keccak(encoded))
 
 
+def compute_receipt_hash_v2(
+    *,
+    proposal_hash: bytes,
+    model_id: bytes,
+    nonce: int,
+    chat_seed: bytes,
+    reply_hash: bytes,
+    gate_version: bytes,
+    policy_id: bytes,
+    signature_scheme: bytes,
+    capability_flags: int,
+    action_type: int,
+    dapp_name_hash: bytes,
+    skill_id: bytes,
+    skill_hash: bytes,
+    proof_scheme_id: bytes,
+    proof_digest: bytes,
+) -> bytes:
+    """Rederiva `receiptHash` V2 com a mesma codificação ABI de `ActionGate._computeReceiptHashV2`."""
+    encoded = abi_encode(
+        [
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "uint8",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ],
+        [
+            proposal_hash,
+            model_id,
+            nonce,
+            chat_seed,
+            reply_hash,
+            gate_version,
+            policy_id,
+            signature_scheme,
+            capability_flags,
+            action_type,
+            dapp_name_hash,
+            skill_id,
+            skill_hash,
+            proof_scheme_id,
+            proof_digest,
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
+def _is_v2_receipt(receipt: dict[str, Any]) -> bool:
+    """Detecta se o recibo segue o formato V2 (`ActionReceiptV2Anchored`)."""
+    return receipt.get("receipt_version") == 2 or "capability_flags" in receipt
+
+
+def _parse_optional_bytes32(receipt: dict[str, Any], field_name: str) -> bytes:
+    raw = receipt.get(field_name)
+    if raw is None:
+        return b"\x00" * 32
+    return _parse_hex_bytes(raw, field_name, expected_len=32)
+
+
 def verify_receipt_against_web3(
     receipt: dict[str, Any],
     w3: Web3,
@@ -173,7 +243,7 @@ def verify_receipt_against_web3(
     model_address_override: str | None = None,
     model_registry_override: str | None = None,
 ) -> dict[str, Any]:
-    """Valida integridade criptográfica do recibo Stage 0 e executa `IChatModel.replay()`."""
+    """Valida integridade criptográfica do recibo Stage 0 ou V2 e executa `IChatModel.replay()`."""
     prompt = _parse_hex_bytes(receipt["prompt"], "prompt")
     expected_reply = _parse_hex_bytes(receipt["reply"], "reply")
     proposal_hash = _parse_hex_bytes(receipt["proposal_hash"], "proposal_hash", expected_len=32)
@@ -200,16 +270,52 @@ def verify_receipt_against_web3(
             f"!= recibo=0x{expected_reply_hash.hex()}"
         )
 
-    computed_receipt_hash = compute_receipt_hash(
-        proposal_hash=proposal_hash,
-        model_id=derived_model_id,
-        nonce=nonce,
-        chat_seed=derived_chat_seed,
-        reply_hash=computed_reply_hash,
-        gate_version=gate_version,
-        policy_id=policy_id,
-        signature_scheme=signature_scheme,
-    )
+    is_v2 = _is_v2_receipt(receipt)
+    capability_flags: int | None = None
+    if is_v2:
+        capability_flags = int(receipt.get("capability_flags", 0))
+        action_type = int(receipt.get("action_type", 0))
+        if "dapp_name_hash" in receipt and receipt["dapp_name_hash"] is not None:
+            dapp_name_hash = _parse_hex_bytes(
+                receipt["dapp_name_hash"], "dapp_name_hash", expected_len=32
+            )
+        else:
+            dapp_name = receipt.get("dapp_name", "")
+            if not isinstance(dapp_name, str):
+                raise TypeError("Campo 'dapp_name' deve ser string")
+            dapp_name_hash = bytes(Web3.keccak(text=dapp_name))
+        skill_id = _parse_optional_bytes32(receipt, "skill_id")
+        skill_hash = _parse_optional_bytes32(receipt, "skill_hash")
+        proof_scheme_id = _parse_optional_bytes32(receipt, "proof_scheme_id")
+        proof_digest = _parse_optional_bytes32(receipt, "proof_digest")
+        computed_receipt_hash = compute_receipt_hash_v2(
+            proposal_hash=proposal_hash,
+            model_id=derived_model_id,
+            nonce=nonce,
+            chat_seed=derived_chat_seed,
+            reply_hash=computed_reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=signature_scheme,
+            capability_flags=capability_flags,
+            action_type=action_type,
+            dapp_name_hash=dapp_name_hash,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            proof_scheme_id=proof_scheme_id,
+            proof_digest=proof_digest,
+        )
+    else:
+        computed_receipt_hash = compute_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=derived_model_id,
+            nonce=nonce,
+            chat_seed=derived_chat_seed,
+            reply_hash=computed_reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=signature_scheme,
+        )
     if computed_receipt_hash != expected_receipt_hash:
         raise ValueError(
             f"Divergência de receipt_hash: calculado=0x{computed_receipt_hash.hex()} "
@@ -253,7 +359,7 @@ def verify_receipt_against_web3(
     if bytes(Web3.keccak(replayed_reply_bytes)) != computed_reply_hash:
         raise ValueError("Divergência no hash keccak256 de replay().reply")
 
-    return {
+    summary: dict[str, Any] = {
         "valid": True,
         "model_address": model_address,
         "model_id": "0x" + derived_model_id.hex(),
@@ -261,6 +367,10 @@ def verify_receipt_against_web3(
         "reply_hash": "0x" + computed_reply_hash.hex(),
         "receipt_hash": "0x" + computed_receipt_hash.hex(),
     }
+    if is_v2:
+        summary["receipt_version"] = 2
+        summary["capability_flags"] = capability_flags
+    return summary
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
