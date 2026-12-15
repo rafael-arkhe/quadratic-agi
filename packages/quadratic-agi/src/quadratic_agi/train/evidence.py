@@ -16,6 +16,15 @@ from .._bip340 import (
     _bip340_sign,
     _point_mul,
 )
+from .._bip340 import (
+    _SECP256K1_N as _SECP256K1_N,
+)
+from .._bip340 import (
+    _SECP256K1_P as _SECP256K1_P,
+)
+from .._bip340 import (
+    _tagged_hash as _tagged_hash,
+)
 from ..policy import (
     NON_PRODUCTION_TAG,
     EnvKeyProvider,

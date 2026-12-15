@@ -12,7 +12,8 @@ Referências:
 
 from dataclasses import dataclass, field
 
-from .epistemic import Assumption, VerificationStatus
+from .epistemic import Assumption
+from .epistemic import VerificationStatus as VerificationStatus
 from .verifier import AssumptionVerifier, Falsifier
 
 __all__ = [
