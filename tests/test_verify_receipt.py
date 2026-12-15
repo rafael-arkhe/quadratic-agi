@@ -1,33 +1,35 @@
-"""Testes unitários do verificador externo `scripts/verify_receipt.py` (Seam S3)."""
+"""Testes unitários do verificador externo unificado `scripts/verify_receipt.py` (Seam S3)."""
 
 from __future__ import annotations
 
 import ast
+import http.server
+import json
+import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
+from typing import Any, Self
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
+VERIFY_SCRIPT = SCRIPTS_DIR / "verify_receipt.py"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import verify_receipt
+import verify_receipt  # noqa: E402
 
 
-def _make_log(
+def _make_stage1_log(
     receipt_hash: str,
     parent_hash: str,
     model_id: str,
     chat_seed: str,
     sequence: int,
     mmr_root: str,
-) -> dict:
-    data = (
-        bytes.fromhex(chat_seed[2:])
-        + sequence.to_bytes(32, "big")
-        + bytes.fromhex(mmr_root[2:])
-    )
+) -> dict[str, Any]:
+    data = bytes.fromhex(chat_seed[2:]) + sequence.to_bytes(32, "big") + bytes.fromhex(mmr_root[2:])
     return {
         "address": "0x000000000000000000000000000000000000a11c",
         "blockNumber": hex(sequence),
@@ -36,6 +38,78 @@ def _make_log(
             verify_receipt.RECEIPT_ANCHORED_TOPIC0,
             receipt_hash,
             parent_hash,
+            model_id,
+        ],
+        "data": "0x" + data.hex(),
+    }
+
+
+def _make_stage0_log(
+    *,
+    gate_address: str,
+    receipt_hash: str,
+    proposal_hash: str,
+    model_id: str,
+    chat_seed: str,
+    reply_hash: str,
+    gate_version: str,
+    policy_id: str,
+    signature_scheme: str,
+) -> dict[str, Any]:
+    data = (
+        bytes.fromhex(chat_seed[2:])
+        + bytes.fromhex(reply_hash[2:])
+        + bytes.fromhex(gate_version[2:])
+        + bytes.fromhex(policy_id[2:])
+        + bytes.fromhex(signature_scheme[2:])
+    )
+    return {
+        "address": gate_address,
+        "topics": [
+            verify_receipt.STAGE0_RECEIPT_ANCHORED_TOPIC0,
+            receipt_hash,
+            proposal_hash,
+            model_id,
+        ],
+        "data": "0x" + data.hex(),
+    }
+
+
+def _make_stage3_action_log(
+    *,
+    gate_address: str,
+    receipt_hash: str,
+    proposal_hash: str,
+    model_id: str,
+    action_type: int,
+    dapp_name: str,
+    skill_hash: str,
+    chat_seed: str,
+    reply_hash: str,
+    gate_version: str,
+    policy_id: str,
+    signature_scheme: str,
+) -> dict[str, Any]:
+    dapp_bytes = dapp_name.encode("utf-8")
+    pad_len = (32 - (len(dapp_bytes) % 32)) % 32
+    dapp_tail = len(dapp_bytes).to_bytes(32, "big") + dapp_bytes + (b"\x00" * pad_len)
+    data = (
+        action_type.to_bytes(32, "big")
+        + (256).to_bytes(32, "big")
+        + bytes.fromhex(skill_hash[2:])
+        + bytes.fromhex(chat_seed[2:])
+        + bytes.fromhex(reply_hash[2:])
+        + bytes.fromhex(gate_version[2:])
+        + bytes.fromhex(policy_id[2:])
+        + bytes.fromhex(signature_scheme[2:])
+        + dapp_tail
+    )
+    return {
+        "address": gate_address,
+        "topics": [
+            verify_receipt.ACTION_RECEIPT_ANCHORED_TOPIC0,
+            receipt_hash,
+            proposal_hash,
             model_id,
         ],
         "data": "0x" + data.hex(),
@@ -61,9 +135,54 @@ def _encode_answer(read: bytes, reply: bytes, seed_hex: str) -> str:
     return "0x" + ((32).to_bytes(32, "big") + body).hex()
 
 
+def _encode_address(addr: str) -> str:
+    raw = bytes.fromhex(addr.removeprefix("0x"))
+    return "0x" + ((b"\x00" * 12) + raw).hex()
+
+
+class _LocalRpcServer:
+    def __init__(self, handler_fn: Any) -> None:
+        self._handler_fn = handler_fn
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.url: str = ""
+
+    def __enter__(self) -> Self:
+        fn = self._handler_fn
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                result = fn(req["method"], req.get("params", []))
+                body = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": result})
+                encoded = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
 class VerifyReceiptTests(unittest.TestCase):
-    def test_no_arkhe_imports_seam_s3(self):
-        source = (SCRIPTS_DIR / "verify_receipt.py").read_text(encoding="utf-8")
+    def test_stdlib_only_no_arkhe_or_web3_imports_ast(self) -> None:
+        source = VERIFY_SCRIPT.read_text(encoding="utf-8")
         tree = ast.parse(source)
         imported: list[str] = []
         for node in ast.walk(tree):
@@ -71,13 +190,88 @@ class VerifyReceiptTests(unittest.TestCase):
                 imported.extend(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.append(node.module)
+
         for mod in imported:
+            root = mod.split(".")[0]
             self.assertFalse(
-                mod == "arkhe" or mod.startswith(("arkhe.", "arkhe_")),
+                root == "arkhe" or root.startswith("arkhe_") or root == "web3",
                 f"Seam S3 violado: verify_receipt.py não pode importar {mod!r}",
             )
+            self.assertIn(
+                root,
+                sys.stdlib_module_names,
+                f"verify_receipt.py deve usar apenas stdlib Python (encontrado {mod!r})",
+            )
 
-    def test_valid_two_receipt_chain_and_replay(self):
+    def test_stage0_tx_receipt_resolution_and_replay(self) -> None:
+        gate_addr = "0x000000000000000000000000000000000000aa01"
+        registry_addr = "0x000000000000000000000000000000000000aa02"
+        model_addr = "0x000000000000000000000000000000000000aa03"
+        tx_hash = verify_receipt.keccak256_hex(b"stage0-tx-1")
+        proposal_hash = verify_receipt.keccak256_hex(b"proposal-stage0")
+        model_id = verify_receipt.keccak256_hex(b"chatevm-mock-v0")
+        chat_seed = verify_receipt.keccak256_hex(b"seed-stage0")
+        prompt = b"verificar stage0"
+        reply = b"resposta-stage0"
+        reply_hash = verify_receipt.keccak256_hex(reply)
+        gate_version = verify_receipt.keccak256_hex(b"agievm-stage0-v0.1.0")
+        policy_id = verify_receipt.keccak256_hex(b"policy-stage0")
+        sig_scheme = verify_receipt.keccak256_hex(b"ECDSA_SECP256K1")
+        nonce = 7
+        receipt_hash = verify_receipt.compute_action_gate_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+        )
+        log = _make_stage0_log(
+            gate_address=gate_addr,
+            receipt_hash=receipt_hash,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+        )
+
+        def transport(method: str, params: list[Any]) -> Any:
+            if method == "eth_getTransactionReceipt":
+                return {"status": "0x1", "blockNumber": "0x10", "logs": [log]}
+            if method == "eth_call":
+                to = params[0]["to"].lower()
+                if to == gate_addr:
+                    return _encode_address(registry_addr)
+                if to == registry_addr:
+                    return _encode_address(model_addr)
+                if to == model_addr:
+                    return _encode_answer(prompt, reply, chat_seed)
+            raise AssertionError(f"chamada inesperada: {method} {params}")
+
+        res = verify_receipt.verify_stage0_tx_receipt(
+            tx_hash=tx_hash,
+            prompt=prompt,
+            nonce=nonce,
+            transport=transport,
+        )
+        self.assertTrue(res["valid"])
+        self.assertEqual(res["receipt_hash"], receipt_hash)
+        self.assertEqual(res["model_address"], model_addr)
+
+        with self.assertRaises(verify_receipt.VerificationError):
+            verify_receipt.verify_stage0_tx_receipt(
+                tx_hash=tx_hash,
+                prompt=prompt,
+                nonce=nonce + 1,
+                transport=transport,
+            )
+
+    def test_stage1_valid_two_receipt_chain_and_replay(self) -> None:
         model_id = verify_receipt.keccak256_hex(b"chatevm-mock-v0")
         r1 = verify_receipt.keccak256_hex(b"receipt-1")
         r2 = verify_receipt.keccak256_hex(b"receipt-2")
@@ -87,13 +281,13 @@ class VerifyReceiptTests(unittest.TestCase):
         mmr2 = verify_receipt.compute_mmr_root([r1, r2])
 
         logs = [
-            _make_log(r1, verify_receipt.ZERO_BYTES32_HEX, model_id, s1, 1, mmr1),
-            _make_log(r2, r1, model_id, s2, 2, mmr2),
+            _make_stage1_log(r1, verify_receipt.ZERO_BYTES32_HEX, model_id, s1, 1, mmr1),
+            _make_stage1_log(r2, r1, model_id, s2, 2, mmr2),
         ]
         prompt2 = b"cycle-2:OPTIMIZE_CONGESTION"
         reply2 = b"agievm-stage1-reply"
 
-        def transport(method: str, params: list):
+        def transport(method: str, params: list[Any]) -> Any:
             if method == "eth_getLogs":
                 return logs
             if method == "eth_call":
@@ -118,7 +312,7 @@ class VerifyReceiptTests(unittest.TestCase):
         self.assertTrue(replay_res.ok, replay_res.error)
         self.assertEqual(replay_res.seed, s2)
 
-    def test_tampered_parent_or_mmr_fails_closed(self):
+    def test_stage1_tampered_parent_or_mmr_fails_closed(self) -> None:
         model_id = verify_receipt.keccak256_hex(b"chatevm-mock-v0")
         r1 = verify_receipt.keccak256_hex(b"receipt-1")
         r2 = verify_receipt.keccak256_hex(b"receipt-2")
@@ -128,8 +322,8 @@ class VerifyReceiptTests(unittest.TestCase):
         bad_mmr = verify_receipt.keccak256_hex(b"tampered-mmr")
 
         bad_logs = [
-            _make_log(r1, verify_receipt.ZERO_BYTES32_HEX, model_id, s1, 1, mmr1),
-            _make_log(r2, verify_receipt.ZERO_BYTES32_HEX, model_id, s2, 2, bad_mmr),
+            _make_stage1_log(r1, verify_receipt.ZERO_BYTES32_HEX, model_id, s1, 1, mmr1),
+            _make_stage1_log(r2, verify_receipt.ZERO_BYTES32_HEX, model_id, s2, 2, bad_mmr),
         ]
         ok, _, errors = verify_receipt.fetch_and_verify_receipts(
             anchor_address="0x000000000000000000000000000000000000a11c",
@@ -138,6 +332,206 @@ class VerifyReceiptTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("parentHash" in err for err in errors))
         self.assertTrue(any("mmrRoot" in err for err in errors))
+
+    def test_stage3_skill_bound_10_field_and_typed_11_field_receipts(self) -> None:
+        gate_addr = "0x000000000000000000000000000000000000bb01"
+        model_addr = "0x000000000000000000000000000000000000bb02"
+        proposal_hash = verify_receipt.keccak256_hex(b"proposal-stage3")
+        model_id = verify_receipt.keccak256_hex(b"chatevm-stage3-v1")
+        chat_seed = verify_receipt.keccak256_hex(b"seed-stage3")
+        prompt = b"stage3 prompt"
+        reply = b"stage3 reply"
+        reply_hash = verify_receipt.keccak256_hex(reply)
+        gate_version = verify_receipt.keccak256_hex(b"agievm-stage3-v1.5.0")
+        policy_id = verify_receipt.keccak256_hex(b"policy-stage3")
+        sig_scheme = verify_receipt.keccak256_hex(b"ECDSA_SECP256K1")
+        skill_id = verify_receipt.keccak256_hex(b"skill.swap.v1")
+        skill_hash = verify_receipt.keccak256_hex(b"skill-sha256-v1")
+        nonce = 42
+
+        # 1. 10-field skill-bound executeAction
+        skill_receipt_hash = verify_receipt.compute_stage3_skill_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+        )
+        skill_log = _make_stage0_log(
+            gate_address=gate_addr,
+            receipt_hash=skill_receipt_hash,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+        )
+
+        def skill_transport(method: str, params: list[Any]) -> Any:
+            if method == "eth_getTransactionReceipt":
+                return {"status": "0x1", "blockNumber": "0x20", "logs": [skill_log]}
+            if method == "eth_call":
+                return _encode_answer(prompt, reply, chat_seed)
+            raise AssertionError(method)
+
+        skill_res = verify_receipt.verify_stage3_tx_receipt(
+            tx_hash=verify_receipt.keccak256_hex(b"tx-skill"),
+            prompt=prompt,
+            nonce=nonce,
+            model_address=model_addr,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            transport=skill_transport,
+        )
+        self.assertTrue(skill_res["valid"])
+        self.assertEqual(skill_res["variant"], "skill-bound-10-field")
+        self.assertEqual(skill_res["receipt_hash"], skill_receipt_hash)
+
+        # 2. 11-field executeTypedAction (ActionReceiptAnchored) via CLI + HTTP RPC
+        dapp_name = "arkhe-dex-v1"
+        action_type = 1
+        typed_receipt_hash = verify_receipt.compute_stage3_typed_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            skill_hash=skill_hash,
+        )
+        typed_log = _make_stage3_action_log(
+            gate_address=gate_addr,
+            receipt_hash=typed_receipt_hash,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            skill_hash=skill_hash,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+        )
+
+        def typed_handler(method: str, params: list[Any]) -> Any:
+            if method == "eth_getTransactionReceipt":
+                return {"status": "0x1", "blockNumber": "0x21", "logs": [typed_log]}
+            if method == "eth_call":
+                return _encode_answer(prompt, reply, chat_seed)
+            raise AssertionError(method)
+
+        with _LocalRpcServer(typed_handler) as rpc:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(VERIFY_SCRIPT),
+                    "--mode",
+                    "stage3",
+                    "--rpc-url",
+                    rpc.url,
+                    "--tx-hash",
+                    verify_receipt.keccak256_hex(b"tx-typed"),
+                    "--nonce",
+                    str(nonce),
+                    "--prompt",
+                    prompt.decode("utf-8"),
+                    "--model-address",
+                    model_addr,
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertTrue(parsed["valid"])
+            self.assertEqual(parsed["variant"], "typed-11-field")
+            self.assertEqual(parsed["dapp_name"], dapp_name)
+            self.assertEqual(parsed["receipt_hash"], typed_receipt_hash)
+
+    def test_offline_mmr_vectors_and_bundle_verification(self) -> None:
+        self.assertEqual(
+            verify_receipt.keccak256(b"").hex(),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+        )
+        self.assertEqual(
+            verify_receipt.blake3_hash(b"").hex(),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        )
+        self.assertEqual(
+            verify_receipt.blake3_hash(b"hello world").hex(),
+            "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24",
+        )
+
+        proposal_hash = verify_receipt.keccak256_hex(b"proposal-001")
+        model_id = verify_receipt.keccak256_hex(b"chatevm-mock-v0")
+        chat_seed = verify_receipt.keccak256_hex(b"seed-001")
+        reply_hash = verify_receipt.keccak256_hex(b"reply-001")
+        gate_version = verify_receipt.keccak256_hex(b"agievm-stage1-v0.1.0")
+        policy_id = verify_receipt.keccak256_hex(b"policy-stage1")
+        sig_scheme = verify_receipt.keccak256_hex(b"ECDSA_SECP256K1")
+
+        receipt_hash = verify_receipt.compute_action_gate_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=1,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=sig_scheme,
+        )
+        leaf0 = bytes.fromhex(receipt_hash[2:])
+        leaf1 = verify_receipt.blake3_hash(b"second-leaf")
+        peak0 = verify_receipt.hash_mmr_node(
+            verify_receipt.hash_mmr_leaf(leaf0),
+            verify_receipt.hash_mmr_leaf(leaf1),
+        )
+        onchain_root = "0x" + verify_receipt.bag_mmr_peaks([peak0]).hex()
+
+        bundle = {
+            "onchain_root": onchain_root,
+            "receipt": {
+                "receipt_hash": receipt_hash,
+                "proposal_hash": proposal_hash,
+                "model_id": model_id,
+                "nonce": 1,
+                "chat_seed": chat_seed,
+                "reply_hash": reply_hash,
+                "gate_version": gate_version,
+                "policy_id": policy_id,
+                "signature_scheme": sig_scheme,
+            },
+            "mmr_proof": {
+                "leaf_digest": receipt_hash,
+                "siblings": [
+                    {"side": "right", "hash": "0x" + verify_receipt.hash_mmr_leaf(leaf1).hex()}
+                ],
+                "peaks": ["0x" + peak0.hex()],
+                "peak_index": 0,
+            },
+        }
+
+        ok, errors = verify_receipt.verify_anchored_receipt_bundle(bundle)
+        self.assertTrue(ok, errors)
+
+        tampered = dict(bundle, onchain_root="0x" + ("ff" * 32))
+        ok_bad, bad_errors = verify_receipt.verify_anchored_receipt_bundle(tampered)
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("mmr_root_mismatch" in err for err in bad_errors))
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ jobs:
   test:
     name: Python (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -45,9 +46,9 @@ jobs:
           - name: causal-topological-blockchain
             package: causal-topological-blockchain
             tests: causal-topological-blockchain/tests/
-          - name: agievm-verifier
-            package: tools/agievm_verifier
-            tests: tools/agievm_verifier/tests/
+          - name: agievm-client
+            package: packages/agievm-client
+            tests: packages/agievm-client/tests/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,3 +65,24 @@ jobs:
           pip install -e "${{ matrix.package }}"
       - name: Run pytest
         run: pytest "${{ matrix.tests }}" -v
+
+  verify-receipt-and-abi-drift:
+    name: Unified Receipt Verifier & ABI Drift Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python CI (with pip cache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install pytest
+        run: pip install pytest
+      - name: Run unified receipt verifier tests
+        run: pytest tests/test_verify_receipt.py -v
+      - name: Check agievm-abi-v1 manifest drift
+        run: python3 scripts/check_agievm_abi_drift.py
