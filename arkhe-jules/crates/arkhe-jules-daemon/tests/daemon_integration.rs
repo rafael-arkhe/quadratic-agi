@@ -7,11 +7,10 @@ use arkhe_jules_core::{
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity,
     promotion_approval_hash, read_frame, run_unix_server, run_unix_server_with_shutdown,
-    serve_safety_plane_connection, write_frame, AsyncSafetyPlane, AsyncSqliteJournal,
-    CreatedSession, DaemonInitError, DaemonService, ExecutedSession, JulesSessionExecutor,
-    PeerAuthPolicy, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    SocketCleanupGuard, UnixSafetyPlaneClient, CRASH_RECOVERY_QUARANTINE_REASON,
-    DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
+    write_frame, AsyncSafetyPlane, AsyncSqliteJournal, CreatedSession, DaemonInitError,
+    DaemonService, ExecutedSession, JulesSessionExecutor, PeerAuthPolicy, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor, SocketCleanupGuard, UnixSafetyPlaneClient,
+    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_journal::{FileJournal, SqliteJournal, Status};
 use arkhe_jules_kernel::{
@@ -21,7 +20,8 @@ use arkhe_jules_kernel::{
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalResponse,
+    bind_sidecar_unix_listener, default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalRequest,
+    SidecarEvalResponse,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -30,7 +30,6 @@ use arkhe_jules_worker::{
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use std::collections::HashMap;
-use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -253,18 +252,26 @@ fn spawn_safety_plane_server(
     sidecar: Arc<SafetyPlaneSidecar>,
     force_veto: bool,
     delay: Duration,
-) -> std::thread::JoinHandle<()> {
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = StdUnixListener::bind(&socket_path).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
+) -> tokio::task::JoinHandle<()> {
+    let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
             let sidecar_ref = sidecar.clone();
-            let _ = serve_safety_plane_connection(stream, |req| {
-                if force_veto {
-                    return SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
+            tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                    return;
+                };
+                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
+                    return;
+                };
+                let resp = if force_veto {
+                    SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
                         operation_id: req.intent.operation_id(),
                         parameters_digest: req.intent.parameters_digest(),
                         policy_digest: req.policy_digest,
@@ -274,9 +281,13 @@ fn spawn_safety_plane_server(
                         issued_at: Timestamp::now(),
                         signer_key_id: SAFETY_PLANE_ID.into(),
                         signature: vec![],
-                    });
+                    })
+                } else {
+                    sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                };
+                if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+                    let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
                 }
-                sidecar_ref.evaluate(&req.intent, &req.policy_digest)
             });
         }
     })
@@ -417,7 +428,7 @@ impl TestEnv {
 
         let safety_plane_socket_path =
             std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-        let _ = spawn_safety_plane_server(
+        let _sidecar_server = spawn_safety_plane_server(
             safety_plane_socket_path.clone(),
             sidecar.clone(),
             false,
@@ -1081,7 +1092,7 @@ async fn safety_plane_veto_and_disconnect_reject_with_authority_violation_before
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("veto-{}.sock", std::process::id()));
-    let _ = spawn_safety_plane_server(
+    let _veto_server = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -1863,6 +1874,218 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn health_remains_responsive_under_concurrent_slow_safety_plane_and_sqlite_writes_on_single_worker(
+) {
+    let env = TestEnv::new("single-worker-nonblocking");
+    let delayed_sock = env
+        .safety_plane_socket_path
+        .with_file_name(format!("slow-sp-{}.sock", std::process::id()));
+    let sidecar_delay = Duration::from_millis(400);
+    let _sidecar_server = spawn_safety_plane_server(
+        delayed_sock.clone(),
+        env.sidecar.clone(),
+        false,
+        sidecar_delay,
+    );
+
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+        &delayed_sock,
+        Duration::from_secs(5),
+    ));
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let service = env
+        .build_service_with_options(env.executor.clone(), Some(safety_plane), policy)
+        .await
+        .unwrap();
+
+    // Concurrently dispatch 4 RunSession requests that hit the 400ms delayed sidecar
+    // and perform full SQLite WAL + synchronous=FULL transactions, while polling handle_health
+    // on a single-worker Tokio runtime.
+    let concurrency = 4usize;
+    let requests: Vec<RunSessionRequest> = (0..concurrency)
+        .map(|i| {
+            let prompt = format!("concurrent nonblocking regression prompt {i}");
+            let approval = env.sign_approval(
+                "owner/repo",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt,
+                idempotency_key: None,
+                approvals: vec![approval],
+            }
+        })
+        .collect();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_probe = done.clone();
+    let svc_probe = service.clone();
+    let probe_handle = tokio::spawn(async move {
+        let mut latencies_ms = Vec::new();
+        while !done_probe.load(Ordering::SeqCst) {
+            let t0 = std::time::Instant::now();
+            let resp = svc_probe.handle_health().await;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                matches!(resp, DaemonResponse::Health(ref h) if h.ready),
+                "expected ready health response, got {resp:?}"
+            );
+            latencies_ms.push(elapsed_ms);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        latencies_ms
+    });
+
+    let start = std::time::Instant::now();
+    let mut handles = Vec::with_capacity(concurrency);
+    for req in requests {
+        let svc = service.clone();
+        handles.push(tokio::spawn(
+            async move { svc.handle_run_session(req).await },
+        ));
+    }
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert!(matches!(resp, DaemonResponse::Ok(_)), "got {resp:?}");
+    }
+    let total_elapsed = start.elapsed();
+    done.store(true, Ordering::SeqCst);
+
+    let mut latencies_ms = probe_handle.await.unwrap();
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    assert!(
+        latencies_ms.len() >= 10,
+        "expected >= 10 health probes during 400ms concurrent sidecar wait, got {} (worker thread was likely blocked)",
+        latencies_ms.len()
+    );
+    let p50_ms = latencies_ms[latencies_ms.len() / 2];
+    let p99_idx = ((latencies_ms.len() * 99) / 100).min(latencies_ms.len() - 1);
+    let p99_ms = latencies_ms[p99_idx];
+    assert!(
+        p50_ms < 50.0,
+        "handle_health p50 latency {p50_ms:.2}ms exceeded 50ms budget under concurrent slow sidecar and SQLite writes"
+    );
+    assert!(
+        p99_ms < 200.0,
+        "handle_health p99 latency {p99_ms:.2}ms exceeded 200ms budget (400ms sidecar delay) under concurrent slow sidecar and SQLite writes"
+    );
+    assert!(
+        total_elapsed < Duration::from_millis(1200),
+        "expected concurrent RunSession dispatch (< 1200ms) instead of serial worker blocking, took {total_elapsed:?}"
+    );
+    let _ = std::fs::remove_file(&delayed_sock);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "benchmark harness for before/after latency and throughput measurement"]
+async fn bench_concurrent_health_and_run_session_under_500ms_sidecar_delay() {
+    let env = TestEnv::new("bench-concurrency");
+    let delayed_sock = env
+        .safety_plane_socket_path
+        .with_file_name(format!("bench-sp-{}.sock", std::process::id()));
+    let _sidecar_server = spawn_safety_plane_server(
+        delayed_sock.clone(),
+        env.sidecar.clone(),
+        false,
+        Duration::from_millis(500),
+    );
+
+    let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+        &delayed_sock,
+        Duration::from_secs(5),
+    ));
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+    let service = env
+        .build_service_with_options(env.executor.clone(), Some(safety_plane), policy)
+        .await
+        .unwrap();
+
+    let concurrency = 6usize;
+    let requests: Vec<RunSessionRequest> = (0..concurrency)
+        .map(|i| {
+            let prompt = format!("bench concurrent prompt {i}");
+            let approval = env.sign_approval(
+                "owner/repo",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            RunSessionRequest {
+                repo: "owner/repo".into(),
+                branch: "main".into(),
+                prompt,
+                idempotency_key: None,
+                approvals: vec![approval],
+            }
+        })
+        .collect();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_probe = done.clone();
+    let svc_probe = service.clone();
+    let probe_handle = tokio::spawn(async move {
+        let mut latencies_us = Vec::new();
+        while !done_probe.load(Ordering::SeqCst) {
+            let t0 = std::time::Instant::now();
+            let resp = svc_probe.handle_health().await;
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            assert!(matches!(resp, DaemonResponse::Health(h) if h.ready));
+            latencies_us.push(elapsed_us);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        latencies_us
+    });
+
+    let start = std::time::Instant::now();
+    let mut handles = Vec::with_capacity(concurrency);
+    for req in requests {
+        let svc = service.clone();
+        handles.push(tokio::spawn(
+            async move { svc.handle_run_session(req).await },
+        ));
+    }
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert!(matches!(resp, DaemonResponse::Ok(_)), "got {resp:?}");
+    }
+    let total_elapsed = start.elapsed();
+    done.store(true, Ordering::SeqCst);
+    let mut latencies_us = probe_handle.await.unwrap();
+    latencies_us.sort_unstable();
+    let n = latencies_us.len();
+    let p50_ms = if n > 0 {
+        latencies_us[n / 2] as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let p99_ms = if n > 0 {
+        latencies_us[((n * 99) / 100).min(n - 1)] as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let max_ms = latencies_us.last().copied().unwrap_or(0) as f64 / 1000.0;
+    let throughput = concurrency as f64 / total_elapsed.as_secs_f64();
+    println!(
+        "BENCH_RESULT: requests={concurrency} total_ms={:.2} throughput_rps={:.2} health_samples={n} health_p50_ms={p50_ms:.2} health_p99_ms={p99_ms:.2} health_max_ms={max_ms:.2}",
+        total_elapsed.as_secs_f64() * 1000.0,
+        throughput
+    );
+    let _ = std::fs::remove_file(&delayed_sock);
 }
 
 #[tokio::test]

@@ -520,6 +520,26 @@ def test_s2_unsupported_scheme_and_replay_nonce_never_call_chat() -> None:
     assert sim.chat_call_count == 0
 
 
+def test_action_gate_abi_preserves_stage0_selector() -> None:
+    # Preserva compatibilidade do seletor Stage 0 de 7 argumentos em ActionGateClient.
+    client = _build_client()
+    request = client.sign_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+    )
+    encoded = client.encode_execute_action(request)
+    expected_selector = (
+        "0x"
+        + Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")[
+            :4
+        ].hex()
+    )
+    assert encoded.startswith(expected_selector)
+
+
 def _collect_imported_modules(file_path: Path) -> list[str]:
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     imports: list[str] = []

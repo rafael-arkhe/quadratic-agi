@@ -156,6 +156,10 @@ description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de g
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
 min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+allowed_revs = [
+    "04dacb30b9c805eff2fb01d84e96df1aac0ff392",
+    "137a0be12491696a2005e636ef8ae7aee22590bd",
+]
 license = "MIT OR Apache-2.0"
 layer = "evidence"
 description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
@@ -199,16 +203,6 @@ canonical_path = "arkhe/crates/arkhe-rfc0002-attestation"
 min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
 license = "MIT"
 description = "Implementação de domínio de atestação RFC-0002 (CBOR canônico, digests BLAKE3 e assinaturas Ed25519/ML-DSA-65)"
-
-[domain_crates.arkhe-constitutional-enforcement]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe/crates/arkhe-constitutional-enforcement"
-min_rev = "31f63c3adaa5aa71e81d94302334d547c481840f"
-license = "MIT"
-deprecated = true
-delegates_to = "arkhe-core"
-sunset_milestone = "milestone-remove-quadratic-agi-enforcement-adapter"
-description = "Adaptador transitório depreciado de aplicação constitucional em quadratic-agi delegando invariantes canônicos a arkhe-core"
 
 [excluded_integrations.juno-cw-hooks]
 status = "excluded"
