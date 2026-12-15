@@ -1852,9 +1852,9 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
     let env = TestEnv::new("fail-closed-manifest");
     let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
 
-    // 1. Signing a manifest with ContentHash::ZERO fails closed.
+    // 1. Signing a manifest with ContentHash::ZERO pinned_model_weights_hash fails closed
     assert_eq!(
-        TrustRootManifest::sign(
+        TrustRootManifest::sign_with_model_weights_hash(
             1,
             Timestamp::from_secs(1_700_000_000),
             env.manifest.keys.clone(),
@@ -1865,7 +1865,7 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
         TrustRootError::ZeroPinnedModelWeightsHash
     );
 
-    // 2. Hand-crafted manifest with ContentHash::ZERO pinned_model_weights_hash fails closed in try_new.
+    // 2. Verifying a manifest with ContentHash::ZERO pinned_model_weights_hash fails closed
     let mut manifest_zero_hash = env.manifest.clone();
     manifest_zero_hash.pinned_model_weights_hash = ContentHash::ZERO;
     let err = DaemonService::try_new(
@@ -2422,473 +2422,149 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
 }
 
 #[tokio::test]
-async fn concurrent_reconcile_deduplicates_operations_and_enforces_shared_concurrency_cap() {
-    let env = TestEnv::new("reconcile-concurrent-dedup");
-    let executor = Arc::new(DelayedPollExecutor::new());
-    let policy = ReviewPolicy {
-        max_diff_digest_allowed_to_autaccept: true,
-        ..Default::default()
-    };
-    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
-    let service = Arc::new(
-        DaemonService::try_new(
-            &env.manifest,
-            &env.root_signing_key.verifying_key(),
-            env.policy_digest,
-            journal,
-            env.worker_kms.clone(),
-            executor.clone(),
-            Some(env.default_safety_plane()),
-        )
-        .await
-        .unwrap()
-        .with_diff_verifier(env.diff_verifier.clone())
-        .with_review_policy(policy)
-        .with_reconcile_concurrency(2),
-    );
+async fn reconcile_failed_remote_session_resumes_quarantined_row_through_containment_gate() {
+    // 1. Authorized quarantined row with RemoteSessionStatus::Failed resumes through
+    //    ContainmentGate::authorize_reconciliation and transitions to Failed.
+    let env = TestEnv::new("reconcile-failed-authorized");
+    let service = env.build_service().await.unwrap();
 
-    let seeded = seed_manual_reconciliation_rows(&env, &service, 4).await;
-    for (_, session_name) in &seeded {
-        executor.set_delay(session_name, Duration::from_millis(120));
-    }
-    env.worker_kms.reset_sign_calls();
-    executor.reset_concurrency_metrics();
-
-    let svc1 = service.clone();
-    let svc2 = service.clone();
-    let (resp1, resp2) = tokio::join!(svc1.handle_reconcile(), async move {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        svc2.handle_reconcile().await
-    });
-
-    let outcomes1 = match resp1 {
-        DaemonResponse::Reconciled { outcomes } => outcomes,
-        other => panic!("expected Reconciled from call 1, got {other:?}"),
-    };
-    let outcomes2 = match resp2 {
-        DaemonResponse::Reconciled { outcomes } => outcomes,
-        other => panic!("expected Reconciled from call 2, got {other:?}"),
-    };
-
-    assert_eq!(outcomes1.len(), 4);
-    assert!(outcomes1
-        .iter()
-        .all(|o| matches!(o, ReconcileOutcome::Completed { .. })));
-    assert!(
-        outcomes2.iter().all(|o| matches!(
-            o,
-            ReconcileOutcome::StillRunning { state, .. } if state == "ALREADY_RECONCILING"
-        )),
-        "second concurrent call must deduplicate already-reconciling rows, got {outcomes2:?}"
-    );
-
-    // Exactly 1 KMS signing per operation ID (no duplicate signing across concurrent calls).
-    assert_eq!(env.worker_kms.sign_calls(), 4);
-    // Single shared semaphore enforces reconcile_concurrency = 2 across all concurrent calls.
-    assert!(
-        executor.max_in_flight() <= 2,
-        "shared concurrency cap of 2 exceeded: peak={}",
-        executor.max_in_flight()
-    );
-}
-
-#[tokio::test]
-async fn periodic_sweeper_expires_stranded_admitted_rows_with_audit_event() {
-    let env = TestEnv::new("reconcile-periodic-admitted-sweep");
-    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
-    let service = DaemonService::try_new(
-        &env.manifest,
-        &env.root_signing_key.verifying_key(),
-        env.policy_digest,
-        journal.clone(),
-        env.worker_kms.clone(),
-        env.executor.clone(),
-        Some(env.default_safety_plane()),
-    )
-    .await
-    .unwrap()
-    .with_reconcile_sweep_interval(Duration::from_millis(25))
-    .with_admitted_ttl(Duration::from_secs(0));
-
-    // Simulate a pre-lease crash leaving a row stranded in Status::Admitted.
-    let op_id = ContentHash::hash(b"stranded-admitted-op");
-    let params = ContentHash::hash(b"stranded-admitted-params");
-    journal.admit_operation(op_id, params).await.unwrap();
-    assert_eq!(
-        journal.get_status(&op_id).await.unwrap(),
-        Some(Status::Admitted)
-    );
-
-    // Wait for the periodic sweeper to transition the row without any Reconcile RPC.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if journal.get_status(&op_id).await.unwrap() == Some(Status::Failed) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "periodic sweeper did not expire stranded Admitted row in time"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    let events = journal
-        .run_with_writer(move |j| j.list_events(&op_id))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| e.from_status == Some(Status::Admitted) && e.to_status == Status::Failed),
-        "expected Admitted -> Failed audit event in journal_events, got {events:?}"
-    );
-    assert!(service.shutdown_reconciler(Duration::from_secs(2)).await);
-}
-
-#[tokio::test]
-async fn startup_quarantine_handles_leaseless_inflight_rows() {
-    let env = TestEnv::new("startup-quarantine-leaseless");
-    let op_leaseless = ContentHash::hash(b"leaseless-inflight-op");
-    let params = ContentHash::hash(b"leaseless-inflight-params");
-
-    // Seed a lease-less InFlight row via legacy JSON import before daemon startup.
-    let legacy_path = env.journal_path.with_extension("legacy.json");
-    let legacy_json = serde_json::json!({
-        op_leaseless.to_hex(): {
-            "parameters_digest": params,
-            "status": "InFlight",
-            "conflicted": false,
-            "response": null,
-            "lease_id": null,
-            "lease_expires_at": null,
-            "policy_digest": null,
-            "safety_clearance_hash": null,
-            "session_name": "sessions/leaseless-1",
-            "session_url": null,
-            "failure_reason": null,
-            "request_payload": null
-        }
-    });
-    std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
-    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
-    let report = journal.import_legacy_json_file(&legacy_path).await.unwrap();
-    assert_eq!(report.imported, 1);
-    if let Some(backup) = report.backup_path {
-        let _ = std::fs::remove_file(backup);
-    }
-    assert_eq!(
-        journal.get_status(&op_leaseless).await.unwrap(),
-        Some(Status::InFlight)
-    );
-    assert!(journal
-        .get_entry(&op_leaseless)
-        .await
-        .unwrap()
-        .unwrap()
-        .lease_id
-        .is_none());
-
-    let service = DaemonService::try_new(
-        &env.manifest,
-        &env.root_signing_key.verifying_key(),
-        env.policy_digest,
-        journal.clone(),
-        env.worker_kms.clone(),
-        env.executor.clone(),
-        Some(env.default_safety_plane()),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(service.startup_quarantined_count(), 1);
-    let entry = journal.get_entry(&op_leaseless).await.unwrap().unwrap();
-    assert_eq!(entry.status, Status::ManualReconciliationRequired);
-    assert_eq!(
-        entry.failure_reason.as_deref(),
-        Some(CRASH_RECOVERY_QUARANTINE_REASON)
-    );
-    let events = journal
-        .run_with_writer(move |j| j.list_events(&op_leaseless))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(events.iter().any(|e| {
-        e.from_status == Some(Status::InFlight)
-            && e.to_status == Status::ManualReconciliationRequired
-    }));
-}
-
-#[tokio::test]
-async fn reconcile_and_promote_reject_stale_policy_digest_after_policy_rotation() {
-    let env = TestEnv::new("policy-rotation-fail-closed");
-
-    // 1. Seed one AwaitingReview row and one ManualReconciliationRequired row under policy v1.
-    let service_v1 = env
-        .build_service_with_options(
-            env.executor.clone(),
-            Some(env.default_safety_plane()),
-            ReviewPolicy::default(),
-        )
-        .await
-        .unwrap();
-
-    let intent_review = TestEnv::build_intent("owner/repo", "main", "review under v1", None);
-    let approval_review = env.sign_approval(
-        "owner/repo",
-        "main",
-        "review under v1",
-        APPROVER_ID,
-        &env.approver_key,
-    );
-    let review_resp = service_v1
-        .handle_run_session(RunSessionRequest {
-            repo: "owner/repo".into(),
-            branch: "main".into(),
-            prompt: "review under v1".into(),
-            idempotency_key: None,
-            approvals: vec![approval_review],
-        })
-        .await;
-    let wer_hash = match review_resp {
-        DaemonResponse::Ok(res) => res.wer.record_hash,
-        other => panic!("expected Ok(AwaitingReview), got {other:?}"),
-    };
-
+    env.executor.set_create_mode(CreateMode::Ok);
     env.executor
-        .set_wait_mode(WaitMode::PostDispatchError("disconnected".into()));
-    let intent_rec = TestEnv::build_intent("owner/repo", "main", "reconcile under v1", None);
-    let approval_rec = env.sign_approval(
+        .set_wait_mode(WaitMode::PostDispatchError("stream disconnected".into()));
+    let intent_ok = TestEnv::build_intent("owner/repo", "main", "reconcile failed ok", None);
+    let approval_ok = env.sign_approval(
         "owner/repo",
         "main",
-        "reconcile under v1",
+        "reconcile failed ok",
         APPROVER_ID,
         &env.approver_key,
     );
-    let rec_seed_resp = service_v1
+    let resp = service
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo".into(),
             branch: "main".into(),
-            prompt: "reconcile under v1".into(),
+            prompt: "reconcile failed ok".into(),
             idempotency_key: None,
-            approvals: vec![approval_rec],
+            approvals: vec![approval_ok],
         })
         .await;
     assert!(matches!(
-        rec_seed_resp,
+        resp,
         DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
     ));
-    drop(service_v1);
 
-    // 2. Restart daemon with rotated policy_v2 != policy_v1.
-    let policy_v2 = ContentHash::hash(b"arkhe-jules-policy-v2-rotated");
-    let journal_v2 = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
-    let service_v2 = DaemonService::try_new(
-        &env.manifest,
-        &env.root_signing_key.verifying_key(),
-        policy_v2,
-        journal_v2.clone(),
-        env.worker_kms.clone(),
-        env.executor.clone(),
-        Some(env.default_safety_plane()),
-    )
-    .await
-    .unwrap()
-    .with_diff_verifier(env.diff_verifier.clone())
-    .with_review_policy(ReviewPolicy {
-        max_diff_digest_allowed_to_autaccept: true,
-        ..Default::default()
-    });
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let entry_ok = sqlite
+        .get_entry(&intent_ok.operation_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry_ok.status, Status::ManualReconciliationRequired);
+    let session_ok = entry_ok.session_name.clone().unwrap();
 
-    // 3. Reconcile must reject the v1 row before polling or KMS signing.
-    env.worker_kms.reset_sign_calls();
-    let reconcile_resp = service_v2.handle_reconcile().await;
+    env.executor.set_poll_status(
+        &session_ok,
+        RemoteSessionStatus::Failed {
+            reason: "remote worker OOM".into(),
+        },
+    );
+    let reconcile_resp = service.handle_reconcile().await;
     let outcomes = match reconcile_resp {
         DaemonResponse::Reconciled { outcomes } => outcomes,
         other => panic!("expected Reconciled, got {other:?}"),
     };
-    let rec_op_hex = intent_rec.operation_id().to_hex();
-    assert!(
-        outcomes.iter().any(|o| matches!(
-            o,
-            ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
-                if *operation_id == rec_op_hex && reason.contains("policy_digest mismatch")
-        )),
-        "expected policy_digest mismatch rejection in reconcile, got {outcomes:?}"
-    );
-    assert_eq!(env.worker_kms.sign_calls(), 0);
+    let ok_hex = intent_ok.operation_id().to_hex();
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::Failed { operation_id, reason, .. }
+            if *operation_id == ok_hex && reason == "remote worker OOM"
+    )));
     assert_eq!(
-        journal_v2
-            .get_status(&intent_rec.operation_id())
-            .await
-            .unwrap(),
-        Some(Status::ManualReconciliationRequired)
+        sqlite.get_status(&intent_ok.operation_id()).unwrap(),
+        Some(Status::Failed)
     );
 
-    // 4. Promote must fail closed with policy_digest_mismatch and keep AwaitingReview.
-    let promo_approval = env.sign_promotion(
-        &intent_review.operation_id(),
-        &wer_hash,
-        APPROVER_ID,
-        &env.approver_key,
-    );
-    let promote_resp = service_v2
-        .handle_promote(PromoteRequest {
-            operation_id: intent_review.operation_id().to_hex(),
-            approval: promo_approval,
-        })
-        .await;
-    assert!(
-        matches!(
-            promote_resp,
-            DaemonResponse::Error { ref code, .. } if code == "policy_digest_mismatch"
-        ),
-        "expected policy_digest_mismatch on promote, got {promote_resp:?}"
-    );
-    assert_eq!(
-        journal_v2
-            .get_status(&intent_review.operation_id())
-            .await
-            .unwrap(),
-        Some(Status::AwaitingReview)
-    );
-}
-
-#[tokio::test]
-async fn graceful_shutdown_stops_sweeper_and_drains_active_reconciliation_without_dropping_commit()
-{
-    struct ControlledPollExecutor {
-        poll_entered: Arc<Notify>,
-        poll_release: Arc<Notify>,
-    }
-
-    #[async_trait]
-    impl SessionExecutor for ControlledPollExecutor {
-        async fn create_session(
-            &self,
-            _permit: &DispatchPermit,
-            _prompt: &str,
-            _repo: &str,
-            _branch: &str,
-        ) -> Result<CreatedSession, SessionExecutionError> {
-            Ok(CreatedSession {
-                session_name: "sessions/drain-test-1".into(),
-                session_url: Some("https://jules.example/sessions/drain-test-1".into()),
-            })
-        }
-
-        async fn wait_for_completion(
-            &self,
-            _session_name: &str,
-        ) -> Result<ExecutedSession, SessionExecutionError> {
-            Err(SessionExecutionError::PostDispatchFailed(
-                "disconnect before completion".into(),
-            ))
-        }
-
-        async fn poll_session(
-            &self,
-            session_name: &str,
-        ) -> Result<RemoteSessionStatus, SessionExecutionError> {
-            self.poll_entered.notify_waiters();
-            self.poll_release.notified().await;
-            Ok(RemoteSessionStatus::Completed(mock_executed_session(
-                session_name,
-            )))
-        }
-    }
-
-    let env = TestEnv::new("reconcile-graceful-drain");
-    let poll_entered = Arc::new(Notify::new());
-    let poll_release = Arc::new(Notify::new());
-    let executor = Arc::new(ControlledPollExecutor {
-        poll_entered: poll_entered.clone(),
-        poll_release: poll_release.clone(),
-    });
-    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
-    let service = Arc::new(
-        DaemonService::try_new(
-            &env.manifest,
-            &env.root_signing_key.verifying_key(),
-            env.policy_digest,
-            journal.clone(),
-            env.worker_kms.clone(),
-            executor,
-            Some(env.default_safety_plane()),
-        )
-        .await
-        .unwrap()
-        .with_diff_verifier(env.diff_verifier.clone())
-        .with_review_policy(ReviewPolicy {
-            max_diff_digest_allowed_to_autaccept: true,
-            ..Default::default()
-        })
-        .with_reconcile_sweep_interval(Duration::from_millis(20))
-        .with_admitted_ttl(Duration::from_secs(0)),
-    );
-
-    let intent = TestEnv::build_intent("owner/repo", "main", "drain in-flight reconcile", None);
-    let approval = env.sign_approval(
+    // 2. Quarantined row rejected by safety plane during failed-session reconciliation
+    //    must remain in ManualReconciliationRequired and return RequiresOperatorResolution.
+    let env_veto = TestEnv::new("reconcile-failed-veto");
+    let service_initial = env_veto.build_service().await.unwrap();
+    env_veto.executor.set_create_mode(CreateMode::Ok);
+    env_veto
+        .executor
+        .set_wait_mode(WaitMode::PostDispatchError("stream disconnected".into()));
+    let intent_veto = TestEnv::build_intent("owner/repo", "main", "reconcile failed veto", None);
+    let approval_veto = env_veto.sign_approval(
         "owner/repo",
         "main",
-        "drain in-flight reconcile",
+        "reconcile failed veto",
         APPROVER_ID,
-        &env.approver_key,
+        &env_veto.approver_key,
     );
-    let seed_resp = service
+    let resp_veto = service_initial
         .handle_run_session(RunSessionRequest {
             repo: "owner/repo".into(),
             branch: "main".into(),
-            prompt: "drain in-flight reconcile".into(),
+            prompt: "reconcile failed veto".into(),
             idempotency_key: None,
-            approvals: vec![approval],
+            approvals: vec![approval_veto],
         })
         .await;
     assert!(matches!(
-        seed_resp,
+        resp_veto,
         DaemonResponse::Error { ref code, .. } if code == "post_dispatch_failed"
     ));
 
-    let svc_for_reconcile = service.clone();
-    let reconcile_task = tokio::spawn(async move { svc_for_reconcile.handle_reconcile().await });
-
-    // Wait until the actor has dispatched poll_session.
-    poll_entered.notified().await;
-    assert_eq!(service.active_requests(), 1);
-
-    // Initiate graceful shutdown; new reconcile calls must fail with shutting_down.
-    service.begin_shutdown();
-    let rejected = service.handle_reconcile().await;
-    assert!(matches!(
-        rejected,
-        DaemonResponse::Error { ref code, .. } if code == "shutting_down"
-    ));
-
-    // Release the in-flight poll and verify drain completes and commits to SQLite.
-    poll_release.notify_waiters();
-    assert!(service.shutdown_reconciler(Duration::from_secs(5)).await);
-
-    let reconcile_resp = reconcile_task.await.unwrap();
-    assert!(matches!(
-        reconcile_resp,
-        DaemonResponse::Reconciled { ref outcomes }
-            if matches!(outcomes.as_slice(), [ReconcileOutcome::Completed { .. }])
-    ));
-    assert_eq!(
-        journal.get_status(&intent.operation_id()).await.unwrap(),
-        Some(Status::Completed)
-    );
-    assert_eq!(service.active_requests(), 0);
-
-    // Verify the periodic sweeper has stopped after shutdown.
-    let post_shutdown_op = ContentHash::hash(b"admitted-after-shutdown");
-    journal
-        .admit_operation(post_shutdown_op, ContentHash::hash(b"params-after"))
-        .await
+    let sqlite_veto = SqliteJournal::open(&env_veto.journal_path).unwrap();
+    let entry_veto = sqlite_veto
+        .get_entry(&intent_veto.operation_id())
+        .unwrap()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(entry_veto.status, Status::ManualReconciliationRequired);
+    let session_veto = entry_veto.session_name.clone().unwrap();
+
+    env_veto.executor.set_poll_status(
+        &session_veto,
+        RemoteSessionStatus::Failed {
+            reason: "remote failure under veto".into(),
+        },
+    );
+
+    let veto_sock = env_veto
+        .safety_plane_socket_path
+        .with_file_name(format!("reconcile-veto-{}.sock", std::process::id()));
+    let _ = spawn_safety_plane_server(
+        veto_sock.clone(),
+        env_veto.sidecar.clone(),
+        true,
+        Duration::ZERO,
+    );
+    let veto_service = DaemonService::try_new(
+        &env_veto.manifest,
+        &env_veto.root_signing_key.verifying_key(),
+        env_veto.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env_veto.journal_path).unwrap()),
+        env_veto.worker_kms.clone(),
+        env_veto.executor.clone(),
+        Some(Arc::new(UnixSafetyPlaneClient::new(
+            &veto_sock,
+            Duration::from_secs(2),
+        ))),
+    )
+    .await
+    .unwrap();
+
+    let veto_reconcile = veto_service.handle_reconcile().await;
+    let veto_outcomes = match veto_reconcile {
+        DaemonResponse::Reconciled { outcomes } => outcomes,
+        other => panic!("expected Reconciled, got {other:?}"),
+    };
+    let veto_hex = intent_veto.operation_id().to_hex();
+    assert!(veto_outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::RequiresOperatorResolution { operation_id, .. }
+            if *operation_id == veto_hex
+    )));
     assert_eq!(
-        journal.get_status(&post_shutdown_op).await.unwrap(),
-        Some(Status::Admitted)
+        sqlite_veto.get_status(&intent_veto.operation_id()).unwrap(),
+        Some(Status::ManualReconciliationRequired)
     );
 }

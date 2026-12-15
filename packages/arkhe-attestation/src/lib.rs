@@ -1,4 +1,4 @@
-use arkhe_verify_core::attestation::{self, AttestationRecord};
+use arkhe_core::rfc0002::{self as attestation, AttestationRecord};
 use arkhe_verify_core::hash::blake3_256;
 use arkhe_verify_core::mmr::{
     self,
@@ -418,7 +418,11 @@ fn mmr_v2_leaf_hash<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
 }
 
 #[pyfunction]
-fn mmr_v2_node_hash<'py>(py: Python<'py>, left: &[u8], right: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+fn mmr_v2_node_hash<'py>(
+    py: Python<'py>,
+    left: &[u8],
+    right: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
     let l = parse_digest32(left, "left")?;
     let r = parse_digest32(right, "right")?;
     let mut buf = Vec::with_capacity(65);
@@ -479,7 +483,10 @@ fn mmr_v2_peaks<'py>(py: Python<'py>, leaves: Vec<Vec<u8>>) -> Vec<Bound<'py, Py
     for leaf in &leaves {
         mmr.append_bytes(leaf);
     }
-    mmr.peaks().into_iter().map(|p| PyBytes::new(py, &p)).collect()
+    mmr.peaks()
+        .into_iter()
+        .map(|p| PyBytes::new(py, &p))
+        .collect()
 }
 
 #[pyfunction]
@@ -593,10 +600,7 @@ fn mmr_v2_verify_consistency_proof(
         Err(_) => return Ok(false),
     };
     let parse_vec = |items: &[String]| -> Option<Vec<[u8; 32]>> {
-        items
-            .iter()
-            .map(|h| parse_hex32(h, "hash").ok())
-            .collect()
+        items.iter().map(|h| parse_hex32(h, "hash").ok()).collect()
     };
     let (Some(old_peaks), Some(right_siblings), Some(new_peaks)) = (
         parse_vec(&dto.old_peaks),
