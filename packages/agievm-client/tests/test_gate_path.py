@@ -457,3 +457,32 @@ def test_safety_plane_contract_parity_fake_and_real(impl_kind: str) -> None:
             False,
             ReasonCodes.SAFETY_VETO,
         )
+
+
+def test_seam_action_gate_client_stage3_abi_bindings() -> None:
+    """Teste de costura (passo 3b) garantindo bindings ABI Stage 3 no ActionGateClient."""
+    client = _build_client()
+    safety_abi = load_abi("SafetyPlane")
+    safety_contract = Web3().eth.contract(
+        address=Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
+        abi=safety_abi,
+    )
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+    eval_cd = safety_contract.encode_abi(
+        "evaluateAction", args=[PROPOSAL_HASH, MODEL_ID, signer_key]
+    )
+    assert eval_cd.startswith(
+        "0x" + Web3.keccak(text="evaluateAction(bytes32,bytes32,bytes32)")[:4].hex()
+    )
+
+    # 10-field skill-bound executeAction overload presente no ActionGate ABI
+    skill_fn = client.contract.get_function_by_signature(
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
+    )
+    assert skill_fn is not None
+
+    # 11-field executeTypedAction presente no ActionGate ABI
+    typed_fn = client.contract.get_function_by_signature(
+        "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
+    )
+    assert typed_fn is not None

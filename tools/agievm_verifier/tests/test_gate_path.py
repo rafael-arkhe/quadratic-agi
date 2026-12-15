@@ -972,3 +972,30 @@ def test_safety_plane_contract_selectors_fake_and_real(
             "bytes32",
             "bytes32",
         ]
+
+
+def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
+    """Teste de costura (passo 3b) garantindo derivação dos seletores Stage 3 via manifesto."""
+    assert selector_from_abi("SafetyPlane", "evaluateAction") == function_selector(
+        "evaluateAction(bytes32,bytes32,bytes32)"
+    )
+    assert selector_from_abi(
+        "ActionGate",
+        "executeAction",
+        input_types=(
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes",
+            "bytes32",
+            "bytes32",
+            "bytes",
+            "bytes",
+            "bytes32",
+        ),
+    ) == function_selector(
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
+    )
+    assert selector_from_abi("ActionGate", "executeTypedAction") == function_selector(
+        "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
+    )
