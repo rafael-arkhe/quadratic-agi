@@ -169,7 +169,7 @@ jobs:
           /tmp/actionlint .github/workflows/ci.yml
 
   cargo-manifests:
-    name: Cargo Manifest Path Guard
+    name: Cargo Manifest & Conflict Marker Guardrail
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -177,12 +177,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify Cargo.toml path dependencies
+      - name: Verify Cargo.toml manifests and scan for conflict markers
         run: python3 scripts/check_cargo_manifests.py
 
   build_and_test:
     name: Build and Test Unified Root Rust Workspace
     runs-on: ubuntu-latest
+    needs: [cargo-manifests]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
