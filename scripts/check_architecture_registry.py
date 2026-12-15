@@ -29,6 +29,9 @@ IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "archi
 IGNORED_SOLIDITY_DIRS = (IGNORED_DIRS - {"archive"}) | {"lib", "out", "cache"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+GIT_LOCK_SOURCE_RE = re.compile(r"^git\+([^?#]+)(?:\?[^#]*)?#([0-9a-f]{40})$")
+SINGLE_REV_CRATES = ("arkhe-mmr", "arkhe-pqc-core", "arkhe-verify-primitives")
+CANONICAL_ARKHE_GIT_URL = "https://github.com/rafael-arkhe/arkhe"
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
 SOLIDITY_DECL_RE = re.compile(
     r"^\s*(?:abstract\s+)?(?:contract|interface|library)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -1125,6 +1128,9 @@ def validate_repository(
         validate_cargo_dependencies(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
 
+    # 15. Validar alcançabilidade de `min_rev` na branch principal.
+    errors.extend(validate_min_rev_reachability(repo_root, repo_name, registry))
+
     return errors
 
 
@@ -1196,6 +1202,7 @@ def validate_cargo_dependencies(
     errors: list[str] = []
     reserved: dict[str, dict] = registry.get("reserved_crates", {})
     domain: dict[str, dict] = registry.get("domain_crates", {})
+    deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
     governed: dict[str, dict] = {**reserved, **domain}
     pin_governed: dict[str, dict] = {
         **domain,
@@ -1231,6 +1238,7 @@ def validate_cargo_dependencies(
 
                 if isinstance(dep_spec, dict) and "path" in dep_spec:
                     raw_path = dep_spec.get("path")
+                    target_dir: Path | None = None
                     if not isinstance(raw_path, str) or not raw_path.strip():
                         errors.append(
                             f"{rel_path}: dependência local {crate_name!r} com campo 'path' inválido"
@@ -1244,11 +1252,24 @@ def validate_cargo_dependencies(
                             )
 
                     if crate_name in governed and governed[crate_name]["owner_repo"] != repo_name:
-                        owner_repo = governed[crate_name]["owner_repo"]
-                        errors.append(
-                            f"{rel_path}: dependência path local proibida para {crate_name!r}; "
-                            f"crate pertence a {owner_repo} (use dependência git fixada com 'rev' de 40 hex)"
-                        )
+                        is_deprecated_legacy = False
+                        if target_dir is not None:
+                            try:
+                                rel_target_dir = target_dir.relative_to(
+                                    repo_root.resolve()
+                                ).as_posix()
+                            except ValueError:
+                                rel_target_dir = ""
+                            if (repo_name, rel_target_dir) in _deprecated_legacy_set(
+                                deprecated, crate_name
+                            ):
+                                is_deprecated_legacy = True
+                        if not is_deprecated_legacy:
+                            owner_repo = governed[crate_name]["owner_repo"]
+                            errors.append(
+                                f"{rel_path}: dependência path local proibida para {crate_name!r}; "
+                                f"crate pertence a {owner_repo} (use dependência git fixada com 'rev' de 40 hex)"
+                            )
                         continue
 
                 if crate_name not in pin_governed:
@@ -1294,6 +1315,147 @@ def validate_cargo_dependencies(
                         f"{rel_path}: pino obsoleto ou divergente de {crate_name!r} (rev={rev}); "
                         f"esperado mínimo/canônico {min_rev}"
                     )
+
+    return errors
+
+
+def _parse_git_lock_source(source: str) -> tuple[str, str] | None:
+    """Extrai `(url, rev)` de uma string `source` git em `Cargo.lock`."""
+    match = GIT_LOCK_SOURCE_RE.match(source.strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def validate_workspace_crate_pins(
+    repo_root: Path,
+    repo_name: str,
+    workspace_dirs: tuple[str, ...] | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Valida offline que `arkhe-mmr`, `arkhe-pqc-core` e `arkhe-verify-primitives`
+    possuem revisão única e URL canônica sem `.git` dentro e entre workspaces."""
+    if repo_name != "rafael-arkhe/quadratic-agi":
+        return []
+
+    errors: list[str] = []
+    manifest_revs: dict[str, dict[str, str]] = {}
+    lock_revs_by_crate: dict[str, dict[str, set[str]]] = {}
+
+    if workspace_dirs is None:
+        discovered = scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs)
+        target_workspaces: tuple[str, ...] = tuple(discovered) if discovered else (".",)
+    else:
+        target_workspaces = workspace_dirs
+
+    for ws_dir_name in target_workspaces:
+        ws_root = repo_root if ws_dir_name == "." else repo_root / ws_dir_name
+        manifest_path = ws_root / "Cargo.toml"
+        lock_path = ws_root / "Cargo.lock"
+        lock_label = "Cargo.lock" if ws_dir_name == "." else f"{ws_dir_name}/Cargo.lock"
+
+        if manifest_path.is_file():
+            rel_manifest = manifest_path.relative_to(repo_root).as_posix()
+            try:
+                manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+
+            dep_tables = (
+                manifest.get("workspace", {}).get("dependencies", {}),
+                manifest.get("dependencies", {}),
+                manifest.get("dev-dependencies", {}),
+                manifest.get("build-dependencies", {}),
+            )
+            for deps in dep_tables:
+                if not isinstance(deps, dict):
+                    continue
+                for crate_name in SINGLE_REV_CRATES:
+                    dep_spec = deps.get(crate_name)
+                    if not isinstance(dep_spec, dict) or "git" not in dep_spec:
+                        continue
+                    git_url = str(dep_spec.get("git", "")).strip()
+                    if git_url != CANONICAL_ARKHE_GIT_URL:
+                        errors.append(
+                            f"{rel_manifest}: dependência {crate_name!r} deve usar URL canônica "
+                            f"{CANONICAL_ARKHE_GIT_URL!r} sem sufixo '.git' (obtido: {git_url!r})"
+                        )
+                    rev = dep_spec.get("rev")
+                    if not isinstance(rev, str) or not GIT_REV_RE.match(rev):
+                        errors.append(
+                            f"{rel_manifest}: dependência {crate_name!r} deve fixar 'rev' Git "
+                            f"completo de 40 hex (obtido: {rev!r})"
+                        )
+                    else:
+                        manifest_revs.setdefault(crate_name, {})[rel_manifest] = rev
+
+            if not lock_path.is_file():
+                errors.append(f"{lock_label} ausente para validação de duplicatas")
+                continue
+
+        if not lock_path.is_file():
+            continue
+
+        rel_lock = lock_path.relative_to(repo_root).as_posix()
+        try:
+            lock_data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"Erro de parsing TOML em {rel_lock}: {exc}")
+            continue
+
+        packages = lock_data.get("package", [])
+        if not isinstance(packages, list):
+            errors.append(f"{rel_lock}: seção [[package]] ausente ou inválida")
+            continue
+
+        entries_by_crate: dict[str, list[str]] = {}
+        for pkg in packages:
+            if not isinstance(pkg, dict):
+                continue
+            crate_name = pkg.get("name")
+            if crate_name not in SINGLE_REV_CRATES:
+                continue
+            source = str(pkg.get("source", "")).strip()
+            entries_by_crate.setdefault(crate_name, []).append(source)
+
+            parsed = _parse_git_lock_source(source)
+            if parsed is None:
+                errors.append(
+                    f"{rel_lock}: pacote {crate_name!r} deve declarar origem git canônica "
+                    f"com SHA de 40 hex (obtido: {source!r})"
+                )
+                continue
+            src_url, src_rev = parsed
+            if src_url != CANONICAL_ARKHE_GIT_URL:
+                errors.append(
+                    f"{rel_lock}: pacote {crate_name!r} usa URL git incompatível {src_url!r}; "
+                    f"esperado {CANONICAL_ARKHE_GIT_URL!r} sem sufixo '.git'"
+                )
+            lock_revs_by_crate.setdefault(crate_name, {}).setdefault(rel_lock, set()).add(src_rev)
+
+        for crate_name, sources in sorted(entries_by_crate.items()):
+            if len(sources) > 1:
+                errors.append(
+                    f"{rel_lock}: duplicata proibida do crate {crate_name!r} "
+                    f"({len(sources)} entradas: {', '.join(sorted(sources))})"
+                )
+
+    for crate_name, per_manifest in sorted(manifest_revs.items()):
+        if len(set(per_manifest.values())) > 1:
+            details = ", ".join(f"{path}={rev}" for path, rev in sorted(per_manifest.items()))
+            errors.append(
+                f"Revisões divergentes de {crate_name!r} entre manifestos Cargo.toml: {details}"
+            )
+
+    for crate_name, per_lock in sorted(lock_revs_by_crate.items()):
+        all_revs = {rev for revs in per_lock.values() for rev in revs}
+        if len(all_revs) > 1:
+            details = ", ".join(
+                f"{path}={','.join(sorted(revs))}" for path, revs in sorted(per_lock.items())
+            )
+            errors.append(
+                f"Revisões divergentes de {crate_name!r} entre workspaces (Cargo.lock): {details}"
+            )
 
     return errors
 
@@ -1758,6 +1920,92 @@ def validate_ecosystem(
                     f"Caminho canônico inexistente em [deprecated_duplicates.{crate_name}]: "
                     f"{owner_repo}:{canonical_path}/Cargo.toml"
                 )
+
+    return errors
+
+
+def _git_is_shallow_repo(repo_root: Path) -> bool:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return out == "true"
+    except Exception:
+        return False
+
+
+def validate_min_rev_reachability(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    target_ref: str = "HEAD",
+) -> list[str]:
+    """Valida que todos os `min_rev` do repositório são SHAs válidos e alcançáveis a partir da branch principal."""
+    errors: list[str] = []
+    entries_to_check: list[tuple[str, str]] = []
+
+    for repo_key, meta in registry.get("repositories", {}).items():
+        if (
+            isinstance(meta, dict)
+            and meta.get("repo") == repo_name
+            and isinstance(meta.get("min_rev"), str)
+        ):
+            entries_to_check.append((f"[repositories.{repo_key}]", meta["min_rev"].strip()))
+
+    for section in ("reserved_crates", "transversal_crates", "domain_crates"):
+        sec_data = registry.get(section, {})
+        if not isinstance(sec_data, dict):
+            continue
+        for crate_name, spec in sec_data.items():
+            if (
+                isinstance(spec, dict)
+                and spec.get("owner_repo") == repo_name
+                and isinstance(spec.get("min_rev"), str)
+            ):
+                entries_to_check.append((f"[{section}.{crate_name}]", spec["min_rev"].strip()))
+
+    is_git_repo = (repo_root / ".git").exists()
+    is_shallow = _git_is_shallow_repo(repo_root) if is_git_repo else False
+
+    for label, min_rev in entries_to_check:
+        if not GIT_REV_RE.match(min_rev):
+            errors.append(
+                f"{label}.min_rev inválido em {repo_name} (esperado SHA Git de 40 hex): {min_rev!r}"
+            )
+            continue
+        if not is_git_repo:
+            continue
+        exists = (
+            subprocess.run(
+                ["git", "-C", str(repo_root), "cat-file", "-e", f"{min_rev}^{{commit}}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not exists:
+            if not is_shallow:
+                errors.append(
+                    f"{label}.min_rev={min_rev} inexistente ou inacessível no repositório {repo_name}"
+                )
+            continue
+        is_ancestor = (
+            subprocess.run(
+                ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", min_rev, target_ref],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not is_ancestor:
+            errors.append(
+                f"{label}.min_rev={min_rev} não é alcançável a partir de {target_ref} em {repo_name} "
+                "(proibido fixar commit fora da branch principal ou em branch não mesclada)"
+            )
 
     return errors
 

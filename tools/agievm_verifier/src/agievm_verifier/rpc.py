@@ -106,3 +106,10 @@ class JsonRpcClient:
         if not isinstance(result, str):
             raise JsonRpcError(f"Retorno inválido de eth_chainId: {result!r}")
         return int(result, 16)
+
+    def eth_get_logs(self, filter_params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Consulta logs de eventos via `eth_getLogs`."""
+        result = self.call("eth_getLogs", [filter_params])
+        if not isinstance(result, list):
+            raise JsonRpcError(f"Retorno inválido de eth_getLogs: {result!r}")
+        return [entry for entry in result if isinstance(entry, dict)]
