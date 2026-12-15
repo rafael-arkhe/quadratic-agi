@@ -198,29 +198,6 @@ def _abi_encode_fields(fields: list[tuple[bool, bytes]]) -> bytes:
     return b"".join(head) + b"".join(tail)
 
 
-def _rederive_receipt_hash_legacy_10(receipt: dict[str, Any]) -> str:
-    """Compatibilidade transitória com recibos de 10 campos (removida no Passo 4)."""
-    safety = receipt["safety_plane_decision"]
-    encoded = _abi_encode_fields(
-        [
-            (False, _enc_uint(int(receipt["chain_id"]))),
-            (False, _enc_address(str(receipt["gate_address"]))),
-            (True, _enc_string(str(receipt["model_name"]))),
-            (True, _enc_string(str(receipt["model_version"]))),
-            (False, _enc_bytes32(str(receipt["policy_id"]))),
-            (True, _enc_string(str(receipt["policy_version"]))),
-            (False, _enc_bytes32(str(receipt["context_hash"]))),
-            (False, _enc_uint(int(receipt["evidence_coverage"]))),
-            (False, _enc_uint(int(receipt["risk_score"]))),
-            (False, _enc_bool(bool(safety["approved"]))),
-            (False, _enc_bytes32(str(safety["reason_code"]))),
-            (False, _enc_bytes32(str(safety["veto_hash"]))),
-            (False, _enc_bytes32(str(receipt["decision_code"]))),
-        ]
-    )
-    return keccak256_hex(encoded)
-
-
 def rederive_receipt_hash(receipt: dict[str, Any]) -> str:
     """Re-deriva `receiptHash` exatamente conforme `AgiN1ActionGate._finalize` (14 campos de SealedReceipt)."""
     safety = receipt["safety_plane_decision"]
@@ -403,15 +380,10 @@ def verify_receipt(
         return False, [f"Campos hexadecimais inválidos no recibo: {exc}"]
 
     expected_hash = rederive_receipt_hash(receipt)
-    has_canonical_14 = any(
-        val != ZERO_BYTES32
-        for val in (consent_scope, pii_commitment, regulatory_trail_hash, pinned_model_id)
-    )
     if declared_hash != expected_hash:
-        if has_canonical_14 or declared_hash != _rederive_receipt_hash_legacy_10(receipt):
-            errors.append(
-                f"Divergência de receipt_hash: declarado={declared_hash}, rederivado={expected_hash}"
-            )
+        errors.append(
+            f"Divergência de receipt_hash: declarado={declared_hash}, rederivado={expected_hash}"
+        )
 
     approved = bool(receipt.get("approved"))
     safety = receipt.get("safety_plane_decision") or {}
@@ -507,61 +479,58 @@ def verify_receipt(
                                     f"recibo={local_val!r}, evento={onchain_val!r}"
                                 )
 
-                        if has_canonical_14:
-                            compliance_logs = _json_rpc(
-                                rpc_url,
-                                "eth_getLogs",
-                                [
-                                    {
-                                        "address": gate_address,
-                                        "fromBlock": block_hex,
-                                        "toBlock": block_hex,
-                                        "topics": [
-                                            RECEIPT_COMPLIANCE_SEALED_TOPIC0,
-                                            declared_hash,
-                                        ],
-                                    }
-                                ],
-                                timeout_secs=timeout_secs,
+                        compliance_logs = _json_rpc(
+                            rpc_url,
+                            "eth_getLogs",
+                            [
+                                {
+                                    "address": gate_address,
+                                    "fromBlock": block_hex,
+                                    "toBlock": block_hex,
+                                    "topics": [
+                                        RECEIPT_COMPLIANCE_SEALED_TOPIC0,
+                                        declared_hash,
+                                    ],
+                                }
+                            ],
+                            timeout_secs=timeout_secs,
+                        )
+                        matched_compliance = None
+                        if isinstance(compliance_logs, list):
+                            for entry in compliance_logs:
+                                if str(entry.get("transactionHash", "")).lower() == tx_hash:
+                                    matched_compliance = entry
+                                    break
+                        if matched_compliance is None:
+                            errors.append(
+                                "Evento on-chain ReceiptComplianceSealed não encontrado para o recibo"
                             )
-                            matched_compliance = None
-                            if isinstance(compliance_logs, list):
-                                for entry in compliance_logs:
-                                    if str(entry.get("transactionHash", "")).lower() == tx_hash:
-                                        matched_compliance = entry
-                                        break
-                            if matched_compliance is None:
-                                errors.append(
-                                    "Evento on-chain ReceiptComplianceSealed não encontrado para o recibo"
-                                )
-                            else:
-                                decoded_comp = decode_receipt_compliance_sealed_log(
-                                    matched_compliance
-                                )
-                                comp_comparisons = (
-                                    ("consent_scope", consent_scope, decoded_comp["consent_scope"]),
-                                    (
-                                        "pinned_model_id",
-                                        pinned_model_id,
-                                        decoded_comp["pinned_model_id"],
-                                    ),
-                                    (
-                                        "pii_commitment",
-                                        pii_commitment,
-                                        decoded_comp["pii_commitment"],
-                                    ),
-                                    (
-                                        "regulatory_trail_hash",
-                                        regulatory_trail_hash,
-                                        decoded_comp["regulatory_trail_hash"],
-                                    ),
-                                )
-                                for field_name, local_val, onchain_val in comp_comparisons:
-                                    if local_val != onchain_val:
-                                        errors.append(
-                                            f"Divergência on-chain em {field_name}: "
-                                            f"recibo={local_val!r}, evento={onchain_val!r}"
-                                        )
+                        else:
+                            decoded_comp = decode_receipt_compliance_sealed_log(matched_compliance)
+                            comp_comparisons = (
+                                ("consent_scope", consent_scope, decoded_comp["consent_scope"]),
+                                (
+                                    "pinned_model_id",
+                                    pinned_model_id,
+                                    decoded_comp["pinned_model_id"],
+                                ),
+                                (
+                                    "pii_commitment",
+                                    pii_commitment,
+                                    decoded_comp["pii_commitment"],
+                                ),
+                                (
+                                    "regulatory_trail_hash",
+                                    regulatory_trail_hash,
+                                    decoded_comp["regulatory_trail_hash"],
+                                ),
+                            )
+                            for field_name, local_val, onchain_val in comp_comparisons:
+                                if local_val != onchain_val:
+                                    errors.append(
+                                        f"Divergência on-chain em {field_name}: "
+                                        f"recibo={local_val!r}, evento={onchain_val!r}"
+                                    )
         except Exception as exc:
             errors.append(f"Falha ao consultar RPC Anvil: {exc}")
 

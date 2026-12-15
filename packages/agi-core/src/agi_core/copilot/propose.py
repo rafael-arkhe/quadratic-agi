@@ -425,6 +425,10 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     rec_buf = gate_buf[receipt_offset:]
 
     model_name_offset = _read_uint(rec_buf, 0)
+    if model_name_offset < 14 * 32:
+        raise ValueError(
+            f"Retorno ABI SealedReceipt truncado: cabeçalho esperado >= 14 palavras, obtido offset {model_name_offset}"
+        )
     model_name = _read_dynamic_bytes(rec_buf, model_name_offset).decode("utf-8")
     model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 1)).decode("utf-8")
     policy_id = _read_bytes32(rec_buf, 2)
@@ -436,18 +440,10 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     safety_decision = _decode_safety_decision(rec_buf[safety_offset:])
     decision_code = _read_bytes32(rec_buf, 8)
     receipt_hash = _read_bytes32(rec_buf, 9)
-
-    if model_name_offset >= 14 * 32:
-        consent_scope = _read_bytes32(rec_buf, 10)
-        pii_commitment = _read_bytes32(rec_buf, 11)
-        regulatory_trail_hash = _read_bytes32(rec_buf, 12)
-        pinned_model_id = _read_bytes32(rec_buf, 13)
-    else:
-        # Compatibilidade transitória com dublê legado de 10 palavras (removida no Passo 4).
-        consent_scope = ZERO_BYTES32
-        pii_commitment = ZERO_BYTES32
-        regulatory_trail_hash = ZERO_BYTES32
-        pinned_model_id = ZERO_BYTES32
+    consent_scope = _read_bytes32(rec_buf, 10)
+    pii_commitment = _read_bytes32(rec_buf, 11)
+    regulatory_trail_hash = _read_bytes32(rec_buf, 12)
+    pinned_model_id = _read_bytes32(rec_buf, 13)
 
     return {
         "approved": approved,
@@ -615,12 +611,18 @@ class ActionGateCopilotClient:
                 ],
                 timeout_secs=self.timeout_secs,
             )
-            tx_receipt = _json_rpc(
-                self.rpc_url,
-                "eth_getTransactionReceipt",
-                [tx_hash],
-                timeout_secs=self.timeout_secs,
-            )
+            tx_receipt = None
+            receipt_deadline = time.monotonic() + min(self.timeout_secs, 5.0)
+            while time.monotonic() < receipt_deadline:
+                tx_receipt = _json_rpc(
+                    self.rpc_url,
+                    "eth_getTransactionReceipt",
+                    [tx_hash],
+                    timeout_secs=self.timeout_secs,
+                )
+                if tx_receipt is not None:
+                    break
+                time.sleep(0.002)
             if not isinstance(tx_receipt, dict) or tx_receipt.get("status") != "0x1":
                 return self._fail_closed_indeterminate_receipt(
                     proposal,
