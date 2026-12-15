@@ -702,6 +702,7 @@ fn detect_short_fragment_obfuscation(
     let mut max_intra_single_run = 0usize;
 
     for token in raw.split_whitespace() {
+        // Check intra-token separator-split single-letter runs (e.g. `d.i.s.a.b.l.e`, `b_y_p_a_s_s`).
         let mut intra_run = 0usize;
         for part in token.split(|c: char| !c.is_alphanumeric()) {
             if !part.is_empty()

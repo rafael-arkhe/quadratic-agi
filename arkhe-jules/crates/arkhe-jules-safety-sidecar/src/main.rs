@@ -2,9 +2,11 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    bind_sidecar_unix_listener, run_sidecar_unix_server, SafetyEpochLeaseVerifier,
+    bind_sidecar_unix_listener, run_sidecar_unix_server_with_shutdown, SafetyEpochLeaseVerifier,
     SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_CLEARANCE_TTL_SECS,
+    DEFAULT_SIDECAR_DRAIN_TIMEOUT,
 };
+use arkhe_supervisor::ShutdownToken;
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::PathBuf;
@@ -149,6 +151,17 @@ async fn main() -> Result<()> {
         "arkhe-jules-safety-sidecar pronto em modo isolado sem rede"
     );
 
-    run_sidecar_unix_server(listener, sidecar).await?;
+    let report = run_sidecar_unix_server_with_shutdown(
+        listener,
+        sidecar,
+        ShutdownToken::with_os_signals(),
+        DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+    )
+    .await?;
+    tracing::info!(
+        drained_cleanly = report.drained_cleanly,
+        aborted_tasks = report.aborted_tasks,
+        "arkhe-jules-safety-sidecar encerrado graciosamente"
+    );
     Ok(())
 }

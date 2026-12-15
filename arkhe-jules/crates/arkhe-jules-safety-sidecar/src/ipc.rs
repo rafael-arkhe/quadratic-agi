@@ -1,9 +1,12 @@
 use crate::{
-    AsyncSafetyPlane, SafetyPlaneSidecar, SidecarError, SidecarEvalRequest, SidecarEvalResponse,
+    AsyncSafetyPlane, HealthIpcRequest, HealthIpcResponse, SafetyPlaneSidecar, SidecarError,
+    SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest, DEFAULT_MAX_CONCURRENT_EVALS,
 };
+use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
+use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use async_trait::async_trait;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,8 +14,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn read_json_line<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -36,8 +42,7 @@ async fn write_json_line<W: AsyncWrite + Unpin, T: serde::Serialize>(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<(), SidecarError> {
-    let encoded =
-        encode_json_line(msg).map_err(|e| SidecarError::Protocol(e.to_string()))?;
+    let encoded = encode_json_line(msg).map_err(|e| SidecarError::Protocol(e.to_string()))?;
     if encoded.is_empty() || encoded.len() > max_bytes {
         return Err(SidecarError::InvalidFrame(encoded.len()));
     }
@@ -67,35 +72,154 @@ pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, Si
     Ok(listener)
 }
 
+/// Constrói o `HealthRegistry` padrão do sidecar semântico (somente IPC Unix, sem TCP).
+pub fn build_sidecar_health_registry(sidecar: &Arc<SafetyPlaneSidecar>) -> HealthRegistry {
+    let sidecar_check = Arc::clone(sidecar);
+    HealthRegistry::new("arkhe-jules-safety-sidecar")
+        .with_check(SyncHealthCheck::new("classifier", move || {
+            sidecar_check.is_classifier_ready() && !sidecar_check.key_id().is_empty()
+        }))
+}
+
+async fn handle_sidecar_connection(
+    mut stream: UnixStream,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    health: Arc<HealthRegistry>,
+    eval_semaphore: Arc<Semaphore>,
+    io_timeout: Duration,
+) {
+    let req_line = match read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await {
+        Ok(line) => line,
+        Err(_) => return,
+    };
+
+    let req: SidecarIpcRequest = match decode_json_line(&req_line) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    match req {
+        SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
+            let report = health.readiness().await;
+            let resp = HealthIpcResponse::from_report(report);
+            let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
+        }
+        SidecarIpcRequest::Evaluate(eval_req) => {
+            let permit =
+                match tokio::time::timeout(io_timeout, eval_semaphore.acquire_owned()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, "sidecar evaluation semaphore closed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::error!(
+                            timeout_ms = io_timeout.as_millis() as u64,
+                            "timed out waiting for sidecar evaluation semaphore permit"
+                        );
+                        return;
+                    }
+                };
+            let resp = match sidecar
+                .evaluate_blocking(eval_req.intent, eval_req.policy_digest)
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::error!(error = %err, "sidecar blocking evaluation task failed");
+                    return;
+                }
+            };
+            drop(permit);
+            let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
+        }
+    }
+}
+
+async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
+    listener: UnixListener,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    shutdown: ShutdownToken,
+    drain_timeout: Duration,
+    eval_semaphore: Arc<Semaphore>,
+    io_timeout: Duration,
+) -> Result<UnixIpcLifecycleReport, SidecarError> {
+    let health = build_sidecar_health_registry(&sidecar);
+    let report = serve_unix_ipc_with_lifecycle(
+        listener,
+        health,
+        shutdown,
+        drain_timeout,
+        move |stream, health| {
+            let sidecar = Arc::clone(&sidecar);
+            let eval_semaphore = Arc::clone(&eval_semaphore);
+            async move {
+                handle_sidecar_connection(stream, sidecar, health, eval_semaphore, io_timeout)
+                    .await;
+            }
+        },
+        || async {},
+    )
+    .await?;
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) async fn run_sidecar_unix_server_with_semaphore(
+    listener: UnixListener,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    eval_semaphore: Arc<Semaphore>,
+    io_timeout: Duration,
+) -> Result<(), SidecarError> {
+    let (_trigger, shutdown) = ShutdownToken::pair();
+    let _report = run_sidecar_unix_server_with_shutdown_and_semaphore(
+        listener,
+        sidecar,
+        shutdown,
+        DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+        eval_semaphore,
+        io_timeout,
+    )
+    .await?;
+    drop(_trigger);
+    Ok(())
+}
+
+/// Executa o servidor IPC Unix do sidecar sob `arkhe_supervisor::serve_unix_ipc_with_lifecycle`,
+/// garantindo rastreamento `JoinSet`, drenagem limitada, limpeza de socket verificada por inode
+/// e isolamento completo sem sockets TCP (CG-7).
+pub async fn run_sidecar_unix_server_with_shutdown(
+    listener: UnixListener,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    shutdown: ShutdownToken,
+    drain_timeout: Duration,
+) -> Result<UnixIpcLifecycleReport, SidecarError> {
+    let eval_semaphore = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_EVALS));
+    run_sidecar_unix_server_with_shutdown_and_semaphore(
+        listener,
+        sidecar,
+        shutdown,
+        drain_timeout,
+        eval_semaphore,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
 /// Runs the Unix domain socket accept loop for the out-of-process safety-plane sidecar
-/// using canonical newline-delimited JSON framing (`arkhe-safety-protocol`).
+/// using OS shutdown signals (`SIGTERM`/`SIGINT`) and bounded drain via `arkhe-supervisor`.
 pub async fn run_sidecar_unix_server(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
 ) -> Result<(), SidecarError> {
-    loop {
-        let (mut stream, _) = listener.accept().await?;
-        let sidecar = sidecar.clone();
-        tokio::spawn(async move {
-            let io_timeout = Duration::from_secs(5);
-            let req_line = match read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await
-            {
-                Ok(l) => l,
-                Err(_) => return,
-            };
-            let req: SidecarEvalRequest = match decode_json_line(&req_line) {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            let resp = tokio::task::spawn_blocking(move || {
-                sidecar.evaluate(&req.intent, &req.policy_digest)
-            })
-            .await;
-            if let Ok(resp) = resp {
-                let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
-            }
-        });
-    }
+    let _report = run_sidecar_unix_server_with_shutdown(
+        listener,
+        sidecar,
+        ShutdownToken::with_os_signals(),
+        DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Fail-closed Unix domain socket client communicating with the isolated out-of-process
@@ -113,6 +237,29 @@ impl UnixSafetyPlaneClient {
             socket_path: socket_path.into(),
             timeout,
         }
+    }
+
+    /// Consulta a prontidão do sidecar via comando IPC `{"command":"health"}` sobre UDS.
+    pub async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError> {
+        let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket_path))
+            .await
+            .map_err(|_| SidecarError::Timeout)??;
+        write_json_line(
+            &mut stream,
+            &HealthIpcRequest::Health,
+            MAX_IPC_FRAME_BYTES,
+            self.timeout,
+        )
+        .await?;
+        let resp_line = read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
+        let resp: HealthIpcResponse =
+            decode_json_line(&resp_line).map_err(|e| SidecarError::Protocol(e.to_string()))?;
+        Ok(resp)
+    }
+
+    /// Queries the sidecar's live readiness and classifier health over its Unix socket.
+    pub async fn health(&self) -> Result<HealthIpcResponse, SidecarError> {
+        self.check_health().await
     }
 
     pub async fn evaluate_raw(

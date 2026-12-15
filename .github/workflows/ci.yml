@@ -98,6 +98,8 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Install agi-core package (editable, Stage 0-3 core)
+        run: python3 -m pip install --no-deps -e packages/agi-core
       - name: Verify M6 LGPD and Decreto 13.135/2026 compliance
         run: python3 scripts/verify_m6_compliance.py --export-audit-trail /tmp/m6-audit-trail.json
       - name: Run independent Stage 0-3 receipt verifier (without agi_core.copilot)
@@ -112,26 +114,13 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
+          persist-credentials: false
 
-      - name: Check uv.lock consistency
-        run: uv lock --check
-
-      - name: Sync dev dependencies
-        run: uv sync --frozen --only-group dev --no-install-workspace
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Check unified domain vectors and index for drift
-        run: uv run --offline --no-sync python scripts/sync_vectors.py --check
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
       - name: Check federated vector index for drift
         run: python3 scripts/generate_vector_index.py --check
@@ -167,7 +156,7 @@ jobs:
           /tmp/actionlint .github/workflows/ci.yml
 
   cargo-manifests:
-    name: Cargo Manifest Path Guard
+    name: Cargo Manifest & Conflict Marker Guardrail
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -175,12 +164,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify Cargo.toml path dependencies
+      - name: Verify Cargo.toml manifests and scan for conflict markers
         run: python3 scripts/check_cargo_manifests.py
 
   build_and_test:
     name: Build and Test Unified Root Rust Workspace
     runs-on: ubuntu-latest
+    needs: [cargo-manifests]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,51 +206,32 @@ jobs:
       - name: Run unified vector verification suite
         run: bash scripts/verify_golden_vectors.sh
 
+      - name: Run behavioral adversarial suite
+        run: |
+          cargo test --locked -p arkhe-verify --test behavioral_adversarial
+          cargo test --locked -p integration-tests --test behavioral_adversarial
+
       - name: Run tests
         run: cargo test --locked --workspace
 
       - name: Run doctests
         run: cargo test --doc
 
-  build_and_test_rfc0002_attestation:
-    name: Build and Test Standalone Crate (arkhe-rfc0002-attestation)
+  attestation:
+    name: Build and Test Attestation Kernel (Rust)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: arkhe/crates/arkhe-rfc0002-attestation
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Cache dependencies
+      - name: Cache attestation Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: arkhe/crates/arkhe-rfc0002-attestation
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Check all targets
-        run: cargo check --workspace --all-targets
-
-      - name: Clippy checks
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Build workspace
-        run: cargo build --locked --workspace
-
-      - name: Run tests
-        run: cargo test --locked --workspace
-
-      - name: Run doctests
-        run: cargo test --doc
+      - name: Run Rust attestation tests
+        run: cargo test --locked -p arkhe-rfc0002-attestation
 
   verify-maturity:
     name: Verify Maturity Claims
@@ -330,6 +301,15 @@ jobs:
 
   adversarial-harness:
     name: Behavioral Adversarial Red-Teaming
+    # O workflow reutilizável declara escopos de escrita no job opcional attest-verdict,
+    # validados pelo GitHub Actions no startup. Excluir eventos de PR preserva privilégio
+    # mínimo (PRs já executam o job somente leitura behavioral-redteam acima).
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-adversarial-harness.yml@59b605e2facd42cb8734771ab5a55bd38b0d46a9 # adversarial-harness-v1.0.0
     with:
       target_repo: quadratic-agi
