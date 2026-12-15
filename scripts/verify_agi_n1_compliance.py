@@ -58,18 +58,16 @@ RAW_PII_PATTERNS = (
 
 
 def _canonical_json(payload: dict[str, Any]) -> bytes:
-    return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
 
 
 def _sha256_hex(data: bytes) -> str:
     return "0x" + hashlib.sha256(data).hexdigest()
 
 
-def _verify_ed25519(
-    pubkey_hex: str, signature_hex: str, payload: dict[str, Any]
-) -> bool:
+def _verify_ed25519(pubkey_hex: str, signature_hex: str, payload: dict[str, Any]) -> bool:
     try:
         pub_bytes = bytes.fromhex(pubkey_hex.removeprefix("0x"))
         sig_bytes = bytes.fromhex(signature_hex.removeprefix("0x"))
@@ -94,17 +92,13 @@ class VerificationReport:
         self.errors.append(reason)
 
 
-def verify_bundle(
-    bundle: dict[str, Any], *, now_epoch: int | None = None
-) -> VerificationReport:
+def verify_bundle(bundle: dict[str, Any], *, now_epoch: int | None = None) -> VerificationReport:
     """Executa o pipeline unificado de verificação independente sobre um pacote de evidências N1."""
     assert "agi_core.copilot" not in sys.modules
     report = VerificationReport()
 
     consent_records: dict[str, dict[str, Any]] = {
-        rec["scope_id"]: rec
-        for rec in bundle.get("consent_scopes", [])
-        if isinstance(rec, dict)
+        rec["scope_id"]: rec for rec in bundle.get("consent_scopes", []) if isinstance(rec, dict)
     }
     expected_pins: dict[str, str] = dict(bundle.get("pinned_models", {}))
     receipts: list[dict[str, Any]] = list(bundle.get("receipts", []))
@@ -128,17 +122,12 @@ def verify_bundle(
             report.fail(f"{prefix}: copilot_final_authority deve ser False")
 
         trail = receipt.get("regulatory_trail") or {}
-        if (
-            trail.get("decreto") != "13.135/2026"
-            or trail.get("lgpd_lei") != "13.709/2018"
-        ):
+        if trail.get("decreto") != "13.135/2026" or trail.get("lgpd_lei") != "13.709/2018":
             report.fail(
                 f"{prefix}: trilha regulatória LGPD / Decreto 13.135/2026 ausente ou inválida"
             )
         if trail.get("human_oversight_required") is not True:
-            report.fail(
-                f"{prefix}: supervisão humana obrigatória (Decreto 13.135/2026) ausente"
-            )
+            report.fail(f"{prefix}: supervisão humana obrigatória (Decreto 13.135/2026) ausente")
         if trail.get("copilot_final_authority") is not False:
             report.fail(
                 f"{prefix}: trilha regulatória não pode conceder autoridade final ao copiloto"
@@ -152,9 +141,7 @@ def verify_bundle(
                     "lgpd_lei": trail.get("lgpd_lei"),
                     "human_oversight_required": trail.get("human_oversight_required"),
                     "copilot_final_authority": trail.get("copilot_final_authority"),
-                    "lgpd_anonymization_opinion": trail.get(
-                        "lgpd_anonymization_opinion"
-                    ),
+                    "lgpd_anonymization_opinion": trail.get("lgpd_anonymization_opinion"),
                     "legal_review_completed": trail.get("legal_review_completed"),
                     "dpo_review_ref": trail.get("dpo_review_ref"),
                     "consent_scope": trail.get("consent_scope"),
@@ -169,9 +156,7 @@ def verify_bundle(
         model_version = str(receipt.get("model_version", ""))
         if receipt.get("decision_code") == "APPROVED":
             if model_version.strip().lower() in MUTABLE_ALIASES:
-                report.fail(
-                    f"{prefix}: versão de modelo é alias mutável ({model_version!r})"
-                )
+                report.fail(f"{prefix}: versão de modelo é alias mutável ({model_version!r})")
             expected_pinned_version = expected_pins.get(model_name)
             if expected_pinned_version and model_version != expected_pinned_version:
                 report.fail(
@@ -230,9 +215,7 @@ def verify_bundle(
         # 4. Assinatura do SafetyPlane + regras de consent_scope e PII sanitizado.
         if receipt.get("decision_code") == "APPROVED":
             if not safety.get("approved"):
-                report.fail(
-                    f"{prefix}: recibo aprovado com safety_decision.approved != True"
-                )
+                report.fail(f"{prefix}: recibo aprovado com safety_decision.approved != True")
             safety_payload = {
                 "domain": "AGI_N1_SAFETY_DECISION",
                 "approved": True,
@@ -252,14 +235,10 @@ def verify_bundle(
             scope_id = str(receipt.get("consent_scope", ""))
             consent = consent_records.get(scope_id)
             if consent is None:
-                report.fail(
-                    f"{prefix}: consent_scope {scope_id!r} não encontrado no registro"
-                )
+                report.fail(f"{prefix}: consent_scope {scope_id!r} não encontrado no registro")
             else:
                 if not consent.get("granted") or consent.get("revoked"):
-                    report.fail(
-                        f"{prefix}: consent_scope {scope_id!r} revogado ou não concedido"
-                    )
+                    report.fail(f"{prefix}: consent_scope {scope_id!r} revogado ou não concedido")
                 exp = consent.get("expires_at_epoch")
                 if now_epoch is not None and exp is not None and now_epoch > int(exp):
                     report.fail(f"{prefix}: consent_scope {scope_id!r} expirado")
@@ -279,29 +258,21 @@ def verify_bundle(
                 if anchor.get("receipt_hash") != receipt.get("receipt_hash"):
                     report.fail(f"{prefix}: wormgraph_anchor.receipt_hash divergente")
                 if not anchor.get("finalized_onchain"):
-                    report.fail(
-                        f"{prefix}: ancoragem WormGraph sem finalidade on-chain"
-                    )
+                    report.fail(f"{prefix}: ancoragem WormGraph sem finalidade on-chain")
                 tx = str(anchor.get("evm_tx_hash", ""))
                 mmr = str(anchor.get("mmr_root", ""))
                 if not (tx.startswith("0x") and len(tx) == 66):
-                    report.fail(
-                        f"{prefix}: evm_tx_hash inválido na ancoragem WormGraph"
-                    )
+                    report.fail(f"{prefix}: evm_tx_hash inválido na ancoragem WormGraph")
                 if not (mmr.startswith("0x") and len(mmr) == 66):
                     report.fail(f"{prefix}: mmr_root inválido na ancoragem WormGraph")
                 seq = int(anchor.get("sequence", 0))
                 if seq <= 0 or seq in seen_sequences:
-                    report.fail(
-                        f"{prefix}: sequência WormGraph inválida ou duplicada ({seq})"
-                    )
+                    report.fail(f"{prefix}: sequência WormGraph inválida ou duplicada ({seq})")
                 seen_sequences.add(seq)
         else:
             # Recibo vetado nunca pode estar ancorado como aprovado.
             if receipt.get("wormgraph_anchor") is not None:
-                report.fail(
-                    f"{prefix}: recibo rejeitado não deve carregar âncora de aprovação"
-                )
+                report.fail(f"{prefix}: recibo rejeitado não deve carregar âncora de aprovação")
 
         receipts_by_hash[str(receipt.get("receipt_hash", ""))] = receipt
 
@@ -312,9 +283,7 @@ def verify_bundle(
         r_hash = str(hd.get("receipt_hash", ""))
         linked = receipts_by_hash.get(r_hash)
         if linked is None:
-            report.fail(
-                f"{prefix}: HumanDecision referencia recibo inexistente ({r_hash})"
-            )
+            report.fail(f"{prefix}: HumanDecision referencia recibo inexistente ({r_hash})")
             continue
         if linked.get("decision_code") != "APPROVED" or not (
             linked.get("safety_decision") or {}
@@ -348,9 +317,7 @@ def verify_bundle(
         else:
             seq = int(hd_anchor.get("sequence", 0))
             if seq <= 0 or seq in seen_sequences:
-                report.fail(
-                    f"{prefix}: sequência WormGraph da HumanDecision inválida ({seq})"
-                )
+                report.fail(f"{prefix}: sequência WormGraph da HumanDecision inválida ({seq})")
             seen_sequences.add(seq)
 
     assert "agi_core.copilot" not in sys.modules
@@ -362,9 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verificador externo isolado de governança e conformidade AGI-N1 (M6)."
     )
-    parser.add_argument(
-        "bundle_path", type=Path, help="Caminho para o arquivo JSON do bundle N1"
-    )
+    parser.add_argument("bundle_path", type=Path, help="Caminho para o arquivo JSON do bundle N1")
     parser.add_argument(
         "--now-epoch",
         type=int,
