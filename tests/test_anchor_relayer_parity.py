@@ -1,10 +1,9 @@
-"""Testes de paridade cruzada entre as três implementações de `anchor_relayer.py`.
+"""Testes de paridade cruzada entre os shims e o módulo canônico `anchor_relayer.py`.
 
 Garante que `scripts/anchor_relayer.py`, `scripts/agievm/anchor_relayer.py` e
 `packages/quadratic-agi/src/quadratic_agi/anchor_relayer.py` permaneçam
 alinhados aos contratos canônicos em `rafael-arkhe/arkhe-chain`
-(`WormGraphReceiptAnchor.sol`, `error.rs` e `axelar-trust-declaration.v1.json`)
-enquanto as três cópias coexistirem antes da consolidação futura.
+(`WormGraphReceiptAnchor.sol`, `error.rs` e `axelar-trust-declaration.v1.json`).
 """
 
 from __future__ import annotations
@@ -125,8 +124,9 @@ def _make_sig_bytes(r: int, s: int) -> bytes:
 def test_receipt_anchored_topic0_parity(
     relayer_modules: tuple[ModuleType, ModuleType, ModuleType],
 ) -> None:
-    scripts_mod, _, package_mod = relayer_modules
+    scripts_mod, agievm_mod, package_mod = relayer_modules
     assert scripts_mod.RECEIPT_ANCHORED_TOPIC0 == EXPECTED_RECEIPT_ANCHORED_TOPIC0
+    assert agievm_mod.RECEIPT_ANCHORED_TOPIC0 == EXPECTED_RECEIPT_ANCHORED_TOPIC0
     assert package_mod.RECEIPT_ANCHORED_TOPIC0 == EXPECTED_RECEIPT_ANCHORED_TOPIC0
     assert scripts_mod.RECEIPT_ANCHORED_TOPIC0 == package_mod.RECEIPT_ANCHORED_TOPIC0
 
@@ -134,8 +134,11 @@ def test_receipt_anchored_topic0_parity(
 def test_default_juno_chain_id_is_uni_7_across_relayers(
     relayer_modules: tuple[ModuleType, ModuleType, ModuleType],
 ) -> None:
-    scripts_mod, agievm_mod, _ = relayer_modules
+    scripts_mod, agievm_mod, package_mod = relayer_modules
     assert agievm_mod.DEFAULT_CHAIN_ID == "uni-7"
+    assert scripts_mod.DEFAULT_CHAIN_ID == "uni-7"
+    assert package_mod.DEFAULT_CHAIN_ID == "uni-7"
+
     agievm_cfg = agievm_mod.JunoRelayerConfig(
         contract_address="juno1contract",
         from_key="arkhe-relayer",
@@ -143,12 +146,9 @@ def test_default_juno_chain_id_is_uni_7_across_relayers(
     assert agievm_cfg.chain_id == "uni-7"
 
     scripts_cfg = scripts_mod.AnchorRelayerConfig(
-        evm_rpc_url="http://localhost:8545",
-        evm_anchor_address="0x" + ("11" * 20),
-        source_chain="arbitrum",
-        juno_lcd_url="https://lcd.uni.junonetwork.io",
-        juno_rpc_url="https://rpc.uni.junonetwork.io",
         juno_contract_address="juno1contract",
+        relayer_address="juno1relayer",
+        trust_declaration=CANONICAL_AXELAR_TRUST_DECLARATION_V1,
     )
     assert scripts_cfg.juno_chain_id == "uni-7"
 
@@ -200,7 +200,7 @@ def test_canonical_rejection_codes_parity(
 ) -> None:
     scripts_mod, agievm_mod, package_mod = relayer_modules
 
-    scripts_codes = set(scripts_mod.KNOWN_REJECTION_CODES)
+    scripts_codes = set(scripts_mod.CANONICAL_REJECTION_CODES)
     agievm_codes = set(agievm_mod.FAIL_CLOSED_REJECTION_CODES)
     package_codes = set(package_mod.CANONICAL_REJECTION_CODES)
 
@@ -215,9 +215,6 @@ def test_canonical_rejection_codes_parity(
         missing = REQUIRED_SHARED_REJECTION_CODES - codes
         assert not missing, f"{name} está sem os códigos canônicos: {sorted(missing)}"
 
-    assert scripts_mod.extract_rejection_reason_code("REJECTED_AXELAR_NOT_CONFIGURED: missing") == (
-        "REJECTED_AXELAR_NOT_CONFIGURED"
-    )
     assert agievm_mod.classify_fail_closed_rejection("REJECTED_DUPLICATE_RECEIPT: dup") == (
         "REJECTED_DUPLICATE_RECEIPT"
     )
@@ -242,7 +239,10 @@ def test_axelar_trust_declaration_v1_acceptance_parity(
         manifests.append(sibling_manifest)
 
     for idx, manifest in enumerate(manifests):
-        scripts_mod.validate_axelar_trust_declaration(manifest)
+        scripts_result = scripts_mod.validate_trust_declaration(manifest)
+        assert scripts_result.valid is True, (
+            f"scripts.validate_trust_declaration rejeitou v1.json: {scripts_result.details}"
+        )
 
         manifest_file = tmp_path / f"axelar-trust-declaration-{idx}.v1.json"
         manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
@@ -261,8 +261,7 @@ def test_axelar_trust_declaration_v1_acceptance_parity(
 
     bad_limit = copy.deepcopy(CANONICAL_AXELAR_TRUST_DECLARATION_V1)
     bad_limit["target_network"]["feepay_wallet_limit"] = 999
-    with pytest.raises(ValueError):
-        scripts_mod.validate_axelar_trust_declaration(bad_limit)
+    assert scripts_mod.validate_trust_declaration(bad_limit).valid is False
     assert package_mod.validate_trust_declaration(bad_limit).valid is False
 
 

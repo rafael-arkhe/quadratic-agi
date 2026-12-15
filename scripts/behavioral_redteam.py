@@ -18,7 +18,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -507,7 +507,7 @@ def run_deterministic_suite(
 
     report: dict[str, Any] = {
         "schema": "arkhe-behavioral-pr-report/v1",
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "repo": repo,
         "corpus_sha256": corpus_data["baseline_sha256"],
         "baseline_probe_count": corpus_data["baseline_probe_count"],

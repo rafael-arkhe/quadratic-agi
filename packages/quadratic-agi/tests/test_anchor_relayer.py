@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sys
 import unittest
+import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -15,16 +16,19 @@ from typing import Any
 _RELAYER_PATH = Path(__file__).resolve().parents[1] / "src" / "quadratic_agi" / "anchor_relayer.py"
 try:
     from quadratic_agi import anchor_relayer as _relayer_mod
-except ModuleNotFoundError:
+except (ImportError, SyntaxError):
     _spec = importlib.util.spec_from_file_location("anchor_relayer", _RELAYER_PATH)
     assert _spec is not None and _spec.loader is not None
     _relayer_mod = importlib.util.module_from_spec(_spec)
     sys.modules["anchor_relayer"] = _relayer_mod
     _spec.loader.exec_module(_relayer_mod)
 
+CANONICAL_REJECTION_CODES = _relayer_mod.CANONICAL_REJECTION_CODES
+DEFAULT_CHAIN_ID = _relayer_mod.DEFAULT_CHAIN_ID
 DEFAULT_FEEPAY_WALLET_LIMIT = _relayer_mod.DEFAULT_FEEPAY_WALLET_LIMIT
 DEFAULT_FEEPAY_ZERO_FEE = _relayer_mod.DEFAULT_FEEPAY_ZERO_FEE
 RECEIPT_ANCHORED_TOPIC0 = _relayer_mod.RECEIPT_ANCHORED_TOPIC0
+REJECTED_AXELAR_NOT_CONFIGURED = _relayer_mod.REJECTED_AXELAR_NOT_CONFIGURED
 REJECTED_DUPLICATE_RECEIPT = _relayer_mod.REJECTED_DUPLICATE_RECEIPT
 REJECTED_HIGH_S_SIGNATURE = _relayer_mod.REJECTED_HIGH_S_SIGNATURE
 REJECTED_INVALID_TRUST_DECLARATION = _relayer_mod.REJECTED_INVALID_TRUST_DECLARATION
@@ -37,7 +41,11 @@ ActionGateEventWatcher = _relayer_mod.ActionGateEventWatcher
 AnchorRelayer = _relayer_mod.AnchorRelayer
 AnchorRelayerConfig = _relayer_mod.AnchorRelayerConfig
 EvmReceiptEvent = _relayer_mod.EvmReceiptEvent
+JunoReceiptAnchorClient = _relayer_mod.JunoReceiptAnchorClient
+JunoRelayerConfig = _relayer_mod.JunoRelayerConfig
 RelayerTelemetry = _relayer_mod.RelayerTelemetry
+SECP256K1_N = _relayer_mod.SECP256K1_N
+classify_fail_closed_rejection = _relayer_mod.classify_fail_closed_rejection
 compute_mmr_root = _relayer_mod.compute_mmr_root
 decode_receipt_anchored_log = _relayer_mod.decode_receipt_anchored_log
 is_low_s = _relayer_mod.is_low_s
@@ -49,6 +57,7 @@ validate_trust_declaration = _relayer_mod.validate_trust_declaration
 
 
 def _valid_trust_declaration() -> dict[str, Any]:
+    """Espelho exato de `contracts/cosmwasm/receipt-anchor/axelar-trust-declaration.v1.json`."""
     return {
         "$schema": "./axelar-trust-declaration.schema.json",
         "schema_version": "1.0.0",
@@ -60,10 +69,8 @@ def _valid_trust_declaration() -> dict[str, Any]:
         },
         "transport_mode": "direct_relayer_with_staged_axelar_gmp",
         "direct_relayer_trust_assumption": (
-            "Enquanto o hook Axelar GMP permanecer inativo, o modo de relayer direto depende de "
-            "chaves de relayer gerenciadas pelo operador e listadas em allowed_relayers para "
-            "vivacidade de transporte; a integridade criptográfica permanece garantida pela "
-            "assinatura secp256k1 low-s do emissor ActionGate verificada on-chain."
+            "Enquanto o hook Axelar GMP permanecer inativo, o modo de relayer direto depende "
+            "de chaves de relayer gerenciadas pelo operador e listadas em allowed_relayers."
         ),
         "axelar_gmp_profile": {
             "status": "inactive_until_governance_activation",
@@ -83,7 +90,7 @@ def _valid_trust_declaration() -> dict[str, Any]:
             "REJECTED_RATE_LIMIT_EXCEEDED",
             "REJECTED_UNAUTHORIZED_RELAYER",
             "REJECTED_SPONSOR_EXHAUSTED",
-            "REJECTED_GMP_INACTIVE",
+            "REJECTED_AXELAR_NOT_CONFIGURED",
         ],
     }
 
@@ -182,6 +189,55 @@ class SimulatedJunoReceiptAnchor:
 
         return {"tx_hash": f"JUNO_TX_{self.sequence}", "contract": contract_address}
 
+    def submit_anchor_receipt(
+        self,
+        *,
+        contract_address: str,
+        sender_address: str,
+        execute_msg: Mapping[str, Any],
+        fee: str,
+    ) -> Mapping[str, Any]:
+        if fee == DEFAULT_FEEPAY_ZERO_FEE:
+            used = self.wallet_tx_counts.get(sender_address, 0)
+            if used >= self.wallet_limit:
+                raise RuntimeError(
+                    f"x/feepay wallet limit exceeded ({used}/{self.wallet_limit}) for {sender_address}"
+                )
+        if sender_address not in self.allowed_relayers:
+            raise RuntimeError(f"{REJECTED_UNAUTHORIZED_RELAYER}: {sender_address}")
+
+        payload = execute_msg["anchor_receipt"]
+        source_chain = str(payload["source_chain"]).lower()
+        receipt_hash = payload["receipt_hash"]
+        emitter = payload["emitter_address"]
+        sig_bytes = base64.b64decode(payload["signature"])
+
+        emitter_used = self.issuer_counts.get(emitter, 0)
+        if emitter_used >= self.issuer_rate_limit:
+            raise RuntimeError(f"{REJECTED_RATE_LIMIT_EXCEEDED}: {emitter}")
+        if not is_low_s(sig_bytes):
+            raise RuntimeError(f"{REJECTED_HIGH_S_SIGNATURE}: {emitter}")
+        if receipt_hash in self.receipts:
+            raise RuntimeError(f"{REJECTED_DUPLICATE_RECEIPT}: {receipt_hash}")
+
+        parent_hash = self.latest_receipt_hash
+        self.sequence += 1
+        self.anchored_hashes.append(receipt_hash)
+        self.latest_receipt_hash = receipt_hash
+        self.mmr_root = compute_mmr_root(self.anchored_hashes)
+        self.receipts[receipt_hash] = {
+            "source_chain": source_chain,
+            "receipt_hash": receipt_hash,
+            "parent_hash": parent_hash,
+            "sequence": self.sequence,
+            "mmr_root": self.mmr_root,
+            "emitter_address": emitter,
+        }
+        self.issuer_counts[emitter] = emitter_used + 1
+        if fee == DEFAULT_FEEPAY_ZERO_FEE:
+            self.wallet_tx_counts[sender_address] = self.wallet_tx_counts.get(sender_address, 0) + 1
+        return {"tx_hash": f"JUNO_DIRECT_TX_{self.sequence}", "contract": contract_address}
+
     def query_anchor_state(self, *, contract_address: str) -> Mapping[str, Any]:
         return {
             "sequence": self.sequence,
@@ -199,6 +255,10 @@ class TestAnchorRelayer(unittest.TestCase):
         self.assertEqual(
             keccak256_hex(b""),
             "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+        )
+        self.assertEqual(
+            RECEIPT_ANCHORED_TOPIC0,
+            "0x9abe0d28dfaef3bc523ecadacf2e1259334157d7b30a9d68e486d56e6e2c5b82",
         )
         h1 = "0x" + ("11" * 32)
         h2 = "0x" + ("22" * 32)
@@ -222,29 +282,185 @@ class TestAnchorRelayer(unittest.TestCase):
         self.assertTrue(is_low_s(normalized))
         self.assertEqual(normalized, low_sig)
 
+        # Limites estritos de r: r == 0 e r >= SECP256K1_N devem falhar fechado.
+        zero_r = (0).to_bytes(32, "big") + (1).to_bytes(32, "big")
+        overflow_r = SECP256K1_N.to_bytes(32, "big") + (1).to_bytes(32, "big")
+        self.assertFalse(is_low_s(zero_r))
+        self.assertFalse(is_low_s(overflow_r))
+        with self.assertRaises(ValueError):
+            normalize_low_s(zero_r)
+        with self.assertRaises(ValueError):
+            normalize_low_s(overflow_r)
+
+    def test_direct_junod_client_and_lcd_verification_use_uni7_defaults(self) -> None:
+        cfg = JunoRelayerConfig(contract_address="juno1contract", from_key="arkhe-relayer")
+        self.assertEqual(cfg.chain_id, "uni-7")
+        self.assertEqual(
+            classify_fail_closed_rejection("error: REJECTED_AXELAR_NOT_CONFIGURED"),
+            REJECTED_AXELAR_NOT_CONFIGURED,
+        )
+        self.assertEqual(
+            classify_fail_closed_rejection("error: REJECTED_DUPLICATE_RECEIPT"),
+            REJECTED_DUPLICATE_RECEIPT,
+        )
+
+        captured_cmds: list[list[str]] = []
+
+        class _Proc:
+            returncode = 0
+            stdout = json.dumps({"code": 0, "txhash": "TX_LCD_OK"})
+            stderr = ""
+
+        def _fake_runner(cmd: Any, _timeout: float) -> _Proc:
+            captured_cmds.append(list(cmd))
+            return _Proc()
+
+        lcd_urls: list[str] = []
+
+        def _fake_http_get(url: str, _timeout: float) -> dict[str, Any]:
+            lcd_urls.append(url)
+            decoded_query = base64.b64decode(urllib.parse.unquote(url.rsplit("/", 1)[-1])).decode(
+                "utf-8"
+            )
+            if "get_anchor_state" in decoded_query:
+                return {"data": {"sequence": 1, "mmr_root": "0x" + ("55" * 32)}}
+            return {"data": {"receipt": {"receipt_hash": "0x" + ("55" * 32), "sequence": 1}}}
+
+        client = JunoReceiptAnchorClient(
+            lcd_url="https://lcd.uni.junonetwork.io",
+            rpc_url="https://rpc.uni.junonetwork.io:443",
+            contract_address="juno1contract",
+            http_get=_fake_http_get,
+            runner=_fake_runner,
+        )
+        self.assertEqual(client.chain_id, "uni-7")
+        tx = client.submit_anchor_receipt(
+            contract_address="juno1contract",
+            sender_address="arkhe-relayer",
+            execute_msg={"anchor_receipt": {"receipt_hash": "0x" + ("55" * 32)}},
+        )
+        self.assertEqual(tx["tx_hash"], "TX_LCD_OK")
+        self.assertIn("--chain-id", captured_cmds[0])
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--chain-id") + 1], "uni-7")
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--fees") + 1], "0ujuno")
+
+        state = client.query_anchor_state()
+        receipt = client.query_receipt(receipt_hash="0x" + ("55" * 32))
+        self.assertEqual(state["sequence"], 1)
+        self.assertEqual(receipt["receipt"]["sequence"], 1)
+        self.assertEqual(len(lcd_urls), 2)
+
     def test_trust_declaration_validation_fail_closed(self) -> None:
         valid = _valid_trust_declaration()
         self.assertTrue(validate_trust_declaration(valid).valid)
+        self.assertEqual(DEFAULT_CHAIN_ID, "uni-7")
+
+        # Casos parametrizados fail-closed contra o contrato axelar-trust-declaration.v1.json.
+        invalid_cases: list[tuple[str, dict[str, Any]]] = []
 
         bad_validators = _valid_trust_declaration()
         bad_validators["axelar_gmp_profile"]["validator_set_size"] = 49
-        res = validate_trust_declaration(bad_validators)
-        self.assertFalse(res.valid)
-        self.assertEqual(res.reason_code, REJECTED_INVALID_TRUST_DECLARATION)
+        invalid_cases.append(("validator_set_size_49", bad_validators))
 
-        bad_hooks = _valid_trust_declaration()
-        bad_hooks["cw_hooks_enabled"] = True
-        res_hooks = validate_trust_declaration(bad_hooks)
-        self.assertFalse(res_hooks.valid)
-        self.assertEqual(res_hooks.reason_code, REJECTED_INVALID_TRUST_DECLARATION)
+        bad_voting = _valid_trust_declaration()
+        bad_voting["axelar_gmp_profile"]["voting_mechanism"] = "linear_voting"
+        invalid_cases.append(("voting_mechanism_linear", bad_voting))
 
         bad_quorum = _valid_trust_declaration()
         bad_quorum["axelar_gmp_profile"]["threshold"]["numerator"] = 1
-        self.assertFalse(validate_trust_declaration(bad_quorum).valid)
+        invalid_cases.append(("threshold_1_3", bad_quorum))
 
-        bad_limit = _valid_trust_declaration()
-        bad_limit["target_network"]["feepay_wallet_limit"] = 999
-        self.assertFalse(validate_trust_declaration(bad_limit).valid)
+        bad_feepay = _valid_trust_declaration()
+        bad_feepay["target_network"]["feepay_wallet_limit"] = 99
+        invalid_cases.append(("feepay_wallet_limit_99", bad_feepay))
+
+        bad_testnet = _valid_trust_declaration()
+        bad_testnet["target_network"]["testnet_chain_id"] = "uni-6"
+        invalid_cases.append(("retired_testnet_uni6", bad_testnet))
+
+        missing_profile = _valid_trust_declaration()
+        del missing_profile["axelar_gmp_profile"]
+        invalid_cases.append(("missing_axelar_gmp_profile", missing_profile))
+
+        missing_target = _valid_trust_declaration()
+        del missing_target["target_network"]
+        invalid_cases.append(("missing_target_network", missing_target))
+
+        bad_hooks = _valid_trust_declaration()
+        bad_hooks["cw_hooks_enabled"] = True
+        invalid_cases.append(("cw_hooks_enabled_true", bad_hooks))
+
+        for name, candidate in invalid_cases:
+            with self.subTest(case=name):
+                res = validate_trust_declaration(candidate)
+                self.assertFalse(res.valid)
+                self.assertEqual(res.reason_code, REJECTED_INVALID_TRUST_DECLARATION)
+
+    def test_canonical_rejection_codes_cover_receipt_anchor_contract(self) -> None:
+        expected_codes = {
+            "REJECTED_UNAUTHORIZED_RELAYER",
+            "REJECTED_UNAUTHORIZED_ADMIN",
+            "REJECTED_UNKNOWN_EMITTER",
+            "REJECTED_HIGH_S_SIGNATURE",
+            "REJECTED_INVALID_SIGNATURE",
+            "REJECTED_RATE_LIMIT_EXCEEDED",
+            "REJECTED_INVALID_RATE_LIMIT",
+            "REJECTED_AXELAR_NOT_CONFIGURED",
+            "REJECTED_UNAUTHORIZED_AXELAR_SOURCE",
+            "REJECTED_INVALID_TRUST_DECLARATION",
+            "REJECTED_INVALID_AXELAR_PAYLOAD",
+            "REJECTED_EMPTY_ALLOWLIST",
+            "REJECTED_EMPTY_EMITTER_ALLOWLIST",
+            "REJECTED_INVALID_EMITTER_PUBKEY",
+            "REJECTED_INVALID_INPUT",
+            "REJECTED_DUPLICATE_RECEIPT",
+            "REJECTED_UNEXPECTED_FUNDS",
+            "REJECTED_SPONSOR_EXHAUSTED",
+        }
+        self.assertTrue(expected_codes.issubset(CANONICAL_REJECTION_CODES))
+
+    def test_direct_transport_mode_submits_anchor_receipt_and_rejects_duplicates(self) -> None:
+        relayer_addr = "juno1directrelayer00000000000000000000000000"
+        action_gate = "0x1234567890abcdef1234567890abcdef12345678"
+        juno = SimulatedJunoReceiptAnchor(
+            allowed_relayers={relayer_addr},
+            allowed_source_chains={"arbitrum"},
+            allowed_source_addresses={action_gate},
+        )
+        telemetry = RelayerTelemetry()
+        relayer = AnchorRelayer(
+            config=AnchorRelayerConfig(
+                juno_contract_address="juno1contract0000000000000000000000000000000",
+                relayer_address=relayer_addr,
+                trust_declaration=_valid_trust_declaration(),
+                transport_mode="direct",
+            ),
+            transport=juno,
+            telemetry=telemetry,
+        )
+        r_hash = "0x" + ("44" * 32)
+        event = EvmReceiptEvent(
+            source_chain="arbitrum",
+            source_address=action_gate,
+            receipt_hash=r_hash,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id=ZERO_BYTES32_HEX,
+            chat_seed=ZERO_BYTES32_HEX,
+            evm_sequence=1,
+            evm_mmr_root=r_hash,
+            block_number=1,
+            tx_hash=r_hash,
+            timestamp=1_765_000_500,
+        )
+        pub_hex, low_sig = sign_receipt_low_s(7, "arbitrum", r_hash, event.timestamp)
+        first = relayer.relay_event(event=event, emitter_pubkey_hex=pub_hex, signature=low_sig)
+        self.assertEqual(first.status, "ANCHORED")
+        self.assertEqual(first.juno_tx_hash, "JUNO_DIRECT_TX_1")
+
+        dup = relayer.relay_event(event=event, emitter_pubkey_hex=pub_hex, signature=low_sig)
+        self.assertEqual(dup.status, "REJECTED")
+        self.assertEqual(dup.reason_code, REJECTED_DUPLICATE_RECEIPT)
+        self.assertEqual(telemetry.rejection_counts[REJECTED_DUPLICATE_RECEIPT], 1)
 
     def test_evm_event_watcher_decodes_and_deduplicates_logs(self) -> None:
         receipt_hash = "0x" + ("11" * 32)

@@ -1,7 +1,7 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
-    AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport, SqliteJournal,
-    SqliteJournalReader, Status,
+    AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport,
+    ReconciliationCommitProof, SessionPromotionProof, SqliteJournal, SqliteJournalReader, Status,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ enum WriteCommand {
     },
     RecordSession {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: SessionPromotionProof,
         session_name: String,
         session_url: Option<String>,
         reply: oneshot::Sender<Result<(), JournalError>>,
@@ -131,19 +131,19 @@ enum WriteCommand {
     },
     ReconcileToAwaitingReview {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToCompleted {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToFailed {
         operation_id: ContentHash,
-        lease: LeaseToken,
+        proof: ReconciliationCommitProof,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -292,14 +292,14 @@ impl AsyncSqliteJournal {
                         }
                         WriteCommand::RecordSession {
                             operation_id,
-                            lease,
+                            proof,
                             session_name,
                             session_url,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.record_session(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 &session_name,
                                 session_url.as_deref(),
                             ));
@@ -417,37 +417,37 @@ impl AsyncSqliteJournal {
                         }
                         WriteCommand::ReconcileToAwaitingReview {
                             operation_id,
-                            lease,
+                            proof,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_awaiting_review(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 response,
                             ));
                         }
                         WriteCommand::ReconcileToCompleted {
                             operation_id,
-                            lease,
+                            proof,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_completed(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 response,
                             ));
                         }
                         WriteCommand::ReconcileToFailed {
                             operation_id,
-                            lease,
+                            proof,
                             reason,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_failed(
                                 operation_id,
-                                &lease,
+                                &proof,
                                 &reason,
                             ));
                         }
@@ -700,16 +700,16 @@ impl AsyncSqliteJournal {
     pub async fn record_session(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &SessionPromotionProof,
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         let session_name = session_name.to_owned();
         let session_url = session_url.map(ToOwned::to_owned);
         self.send_write(|reply| WriteCommand::RecordSession {
             operation_id,
-            lease,
+            proof,
             session_name,
             session_url,
             reply,
@@ -877,13 +877,13 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_awaiting_review(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::ReconcileToAwaitingReview {
             operation_id,
-            lease,
+            proof,
             response,
             reply,
         })
@@ -893,13 +893,13 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_completed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::ReconcileToCompleted {
             operation_id,
-            lease,
+            proof,
             response,
             reply,
         })
@@ -909,14 +909,14 @@ impl AsyncSqliteJournal {
     pub async fn reconcile_to_failed(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &ReconciliationCommitProof,
         reason: &str,
     ) -> Result<(), JournalError> {
-        let lease = lease.clone();
+        let proof = proof.clone();
         let reason = reason.to_owned();
         self.send_write(|reply| WriteCommand::ReconcileToFailed {
             operation_id,
-            lease,
+            proof,
             reason,
             reply,
         })

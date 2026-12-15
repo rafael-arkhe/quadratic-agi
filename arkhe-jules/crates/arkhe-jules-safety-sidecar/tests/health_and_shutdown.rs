@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::oneshot;
 
 fn build_benign_intent(seed: &[u8]) -> WorkIntent {
     let framed = frame_user_prompt(
@@ -56,13 +55,11 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (shutdown_trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
     let server_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
-        async move {
-            let _ = shutdown_rx.await;
-        },
+        shutdown,
         Duration::from_secs(5),
     ));
 
@@ -79,7 +76,7 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         Some(&ComponentStatus::Ready)
     );
     assert_eq!(
-        health.components.get("draining"),
+        health.components.get("lifecycle"),
         Some(&ComponentStatus::Ready)
     );
 
@@ -95,7 +92,7 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
     // 3. Open an in-flight connection before triggering shutdown and verify it drains cleanly.
     let mut inflight = UnixStream::connect(&socket_path).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let _ = shutdown_tx.send(());
+    shutdown_trigger.trigger();
     tokio::time::sleep(Duration::from_millis(40)).await;
 
     let req = SidecarEvalRequest {
@@ -116,10 +113,12 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
     let eval_resp: SidecarEvalResponse = serde_json::from_slice(&resp_buf).unwrap();
     assert!(matches!(eval_resp, SidecarEvalResponse::Cleared(_)));
 
-    server_handle
+    let report = server_handle
         .await
         .unwrap()
         .expect("sidecar server drained cleanly");
+    assert!(report.drained_cleanly);
+    assert_eq!(report.aborted_tasks, 0);
 
     // 4. Socket file must be removed on exit.
     assert!(
@@ -162,7 +161,7 @@ async fn out_of_process_sidecar_answers_health_opens_zero_tcp_sockets_and_exits_
                     Some(&ComponentStatus::Ready)
                 );
                 assert_eq!(
-                    resp.components.get("draining"),
+                    resp.components.get("lifecycle"),
                     Some(&ComponentStatus::Ready)
                 );
                 ready = true;

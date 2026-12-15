@@ -20,6 +20,7 @@ if str(ROOT / "scripts") not in sys.path:
 from agievm.anchor_relayer import (  # noqa: E402
     DEFAULT_CHAIN_ID,
     FEEPAY_ZERO_FEE,
+    RECEIPT_ANCHORED_TOPIC0,
     REJECTED_AXELAR_NOT_CONFIGURED,
     REJECTED_DUPLICATE_RECEIPT,
     REJECTED_HIGH_S_SIGNATURE,
@@ -42,6 +43,7 @@ from agievm.anchor_relayer import (  # noqa: E402
     is_sponsor_exhausted,
     main,
     normalize_low_s,
+    validate_trust_declaration,
 )
 
 SAMPLE_EMITTER_ADDRESS = "02" + "11" * 32
@@ -56,7 +58,7 @@ def _make_config(*, max_retries: int = 3, normalize_signature: bool = True) -> J
     return JunoRelayerConfig(
         contract_address="juno1receiptanchorcontract0000000000000000000000000",
         from_key="arkhe-relayer",
-        chain_id=DEFAULT_CHAIN_ID,
+        chain_id="uni-7",
         node="https://rpc.uni.junonetwork.io:443",
         max_retries=max_retries,
         retry_backoff_seconds=0.1,
@@ -653,13 +655,6 @@ def test_high_level_anchor_receipt_helper_and_validation() -> None:
         == REJECTED_RATE_LIMIT_EXCEEDED
     )
     assert (
-        classify_fail_closed_rejection("REJECTED_DUPLICATE_RECEIPT") == REJECTED_DUPLICATE_RECEIPT
-    )
-    assert (
-        classify_fail_closed_rejection("REJECTED_AXELAR_NOT_CONFIGURED")
-        == REJECTED_AXELAR_NOT_CONFIGURED
-    )
-    assert (
         classify_fail_closed_rejection("x/feepay: sponsor exhausted") == REJECTED_SPONSOR_EXHAUSTED
     )
     assert classify_fail_closed_rejection("connection timed out") is None
@@ -728,8 +723,6 @@ def test_is_low_s_and_normalize_low_s_helpers() -> None:
     high_max = _make_sig_bytes(r_val, SECP256K1_N - 1)
     zero_s = _make_sig_bytes(r_val, 0)
     overflow_s = _make_sig_bytes(r_val, SECP256K1_N)
-    zero_r = _make_sig_bytes(0, 1)
-    overflow_r = _make_sig_bytes(SECP256K1_N, 1)
 
     assert is_low_s(low_boundary) is True
     assert is_low_s(low_one) is True
@@ -737,8 +730,8 @@ def test_is_low_s_and_normalize_low_s_helpers() -> None:
     assert is_low_s(high_max) is False
     assert is_low_s(zero_s) is False
     assert is_low_s(overflow_s) is False
-    assert is_low_s(zero_r) is False
-    assert is_low_s(overflow_r) is False
+    assert is_low_s(_make_sig_bytes(0, 1)) is False
+    assert is_low_s(_make_sig_bytes(SECP256K1_N, 1)) is False
     assert is_low_s(b"\x11" * 63) is False
     assert is_low_s(b"\x11" * 65) is False
 
@@ -757,6 +750,8 @@ def test_is_low_s_and_normalize_low_s_helpers() -> None:
     with pytest.raises(ValueError, match=REJECTED_HIGH_S_SIGNATURE):
         normalize_low_s(high_boundary, normalize=False)
 
+    zero_r = _make_sig_bytes(0, 1)
+    overflow_r = _make_sig_bytes(SECP256K1_N, 1)
     for bad_sig in (
         b"",
         b"\x11" * 32,
@@ -913,3 +908,39 @@ def test_cli_main_strict_low_s_rejects_high_s_before_subprocess() -> None:
 
     assert exit_code == 1
     run_mock.assert_not_called()
+
+
+def test_canonical_defaults_topic0_and_script_shims_delegate_consistently() -> None:
+    import anchor_relayer as root_script_shim  # noqa: E402
+
+    expected_topic0 = "0x9abe0d28dfaef3bc523ecadacf2e1259334157d7b30a9d68e486d56e6e2c5b82"
+    assert DEFAULT_CHAIN_ID == "uni-7"
+    assert JunoRelayerConfig(contract_address="juno1c", from_key="k").chain_id == "uni-7"
+    assert RECEIPT_ANCHORED_TOPIC0 == expected_topic0
+    assert root_script_shim.RECEIPT_ANCHORED_TOPIC0 == expected_topic0
+    assert root_script_shim.DEFAULT_CHAIN_ID == "uni-7"
+    assert (
+        classify_fail_closed_rejection("REJECTED_DUPLICATE_RECEIPT") == REJECTED_DUPLICATE_RECEIPT
+    )
+    assert (
+        classify_fail_closed_rejection("REJECTED_AXELAR_NOT_CONFIGURED")
+        == REJECTED_AXELAR_NOT_CONFIGURED
+    )
+
+    canonical_manifest = {
+        "schema_version": "1.0.0",
+        "contract": "contracts/cosmwasm/receipt-anchor",
+        "target_network": {
+            "testnet_chain_id": "uni-7",
+            "mainnet_chain_id": "juno-1",
+            "feepay_wallet_limit": 100,
+        },
+        "axelar_gmp_profile": {
+            "status": "inactive_until_governance_activation",
+            "validator_set_size": 50,
+            "voting_mechanism": "quadratic_voting",
+            "threshold": {"numerator": 2, "denominator": 3},
+        },
+    }
+    assert validate_trust_declaration(canonical_manifest).valid is True
+    assert root_script_shim.validate_trust_declaration(canonical_manifest).valid is True
