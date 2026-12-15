@@ -19,9 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
-RECEIPT_ANCHORED_EVENT_SIGNATURE = (
-    "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
-)
+RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
 REPLAY_FUNCTION_SIGNATURE = "replay(bytes,bytes32)"
 
 _KECCAK_RC = (
@@ -79,9 +77,7 @@ def _keccak_f1600(state: list[int]) -> None:
         b = [0] * 25
         for x in range(5):
             for y in range(5):
-                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
-                    state[x + 5 * y], _KECCAK_ROT[x][y]
-                )
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
         for x in range(5):
             for y in range(5):
                 state[x + 5 * y] = b[x + 5 * y] ^ (
@@ -116,9 +112,7 @@ def keccak256_hex(data: bytes) -> str:
     return "0x" + keccak256(data).hex()
 
 
-RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(
-    RECEIPT_ANCHORED_EVENT_SIGNATURE.encode("utf-8")
-)
+RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(RECEIPT_ANCHORED_EVENT_SIGNATURE.encode("utf-8"))
 REPLAY_SELECTOR = keccak256(REPLAY_FUNCTION_SIGNATURE.encode("utf-8"))[:4]
 
 
@@ -194,18 +188,12 @@ def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
 def decode_receipt_log(log: Mapping[str, Any]) -> VerifiedAnchoredReceipt:
     """Decodifica um log JSON-RPC `ReceiptAnchored`."""
     topics = log.get("topics")
-    if (
-        not isinstance(topics, Sequence)
-        or isinstance(topics, (str, bytes))
-        or len(topics) != 4
-    ):
+    if not isinstance(topics, Sequence) or isinstance(topics, (str, bytes)) or len(topics) != 4:
         raise ValueError("log ReceiptAnchored requer exatamente 4 topics")
 
     topic0 = _normalize_hex32(str(topics[0]))
     if topic0 != RECEIPT_ANCHORED_TOPIC0:
-        raise ValueError(
-            f"topic0 inválido: obtido {topic0}, esperado {RECEIPT_ANCHORED_TOPIC0}"
-        )
+        raise ValueError(f"topic0 inválido: obtido {topic0}, esperado {RECEIPT_ANCHORED_TOPIC0}")
 
     receipt_hash = _normalize_hex32(str(topics[1]))
     parent_hash = _normalize_hex32(str(topics[2]))
@@ -214,9 +202,7 @@ def decode_receipt_log(log: Mapping[str, Any]) -> VerifiedAnchoredReceipt:
     data_hex = str(log.get("data", ""))
     data_hex = data_hex.removeprefix("0x")
     if len(data_hex) != 192:
-        raise ValueError(
-            f"campo data inválido: esperados 192 hex chars, obtido {len(data_hex)}"
-        )
+        raise ValueError(f"campo data inválido: esperados 192 hex chars, obtido {len(data_hex)}")
 
     raw = bytes.fromhex(data_hex)
     return VerifiedAnchoredReceipt(
@@ -227,9 +213,7 @@ def decode_receipt_log(log: Mapping[str, Any]) -> VerifiedAnchoredReceipt:
         sequence=int.from_bytes(raw[32:64], "big"),
         mmr_root="0x" + raw[64:96].hex(),
         block_number=_parse_int_hex(log.get("blockNumber")),
-        tx_hash=str(log["transactionHash"]).lower()
-        if log.get("transactionHash")
-        else None,
+        tx_hash=str(log["transactionHash"]).lower() if log.get("transactionHash") else None,
     )
 
 
@@ -294,9 +278,7 @@ def decode_answer_abi(raw_hex: str) -> tuple[bytes, bytes, str]:
     return read_bytes, reply_bytes, seed
 
 
-def json_rpc_call(
-    rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0
-) -> Any:
+def json_rpc_call(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
@@ -427,9 +409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--prompt-hex",
         help="Prompt em hexadecimal para verificação replay() do último recibo",
     )
-    parser.add_argument(
-        "--expected-reply-hash", help="Hash keccak256 esperado de Answer.reply"
-    )
+    parser.add_argument("--expected-reply-hash", help="Hash keccak256 esperado de Answer.reply")
     parser.add_argument(
         "--sequence",
         type=int,

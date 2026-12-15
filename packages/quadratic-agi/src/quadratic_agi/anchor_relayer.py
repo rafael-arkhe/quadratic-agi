@@ -1004,9 +1004,14 @@ class AnchorRelayer:
 class CommandResult(Protocol):
     """Protocolo mínimo compatível com `subprocess.CompletedProcess`."""
 
-    returncode: int
-    stdout: str | bytes | None
-    stderr: str | bytes | None
+    @property
+    def returncode(self) -> int: ...
+
+    @property
+    def stdout(self) -> str | bytes | None: ...
+
+    @property
+    def stderr(self) -> str | bytes | None: ...
 
 
 CommandRunner = Callable[[Sequence[str], float], CommandResult]
