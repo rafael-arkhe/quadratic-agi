@@ -1,4 +1,4 @@
-use crate::{JournalEntry, JournalError, LeaseToken, Status};
+use crate::{JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof, Status};
 use arkhe_jules_core::ContentHash;
 
 /// Backend-neutral read-only snapshot of a persisted journal row used by the
@@ -186,7 +186,7 @@ pub fn validate_transition(
     })
 }
 
-/// Validates resuming an `InFlight` or `ManualReconciliationRequired` entry into `InFlight`
+/// Validates resuming a `ManualReconciliationRequired` entry into `InFlight`
 /// for reconciliation verification.
 ///
 /// Fails closed if:
@@ -197,7 +197,8 @@ pub fn validate_transition(
 ///   from `policy_digest`,
 /// - persisted `pre_dispatch_evidence_digest` is `None` (reporting `ContentHash::ZERO` as
 ///   `expected`) or differs from `pre_dispatch_evidence_digest`, or
-/// - `status` is neither `InFlight` nor `ManualReconciliationRequired`.
+/// - `status` is not `ManualReconciliationRequired` (including already-`InFlight` rows, to fence
+///   concurrent reconcilers).
 pub fn validate_resume_for_reconciliation(
     entry: EntrySnapshot<'_>,
     parameters_digest: ContentHash,
@@ -256,16 +257,14 @@ pub fn validate_resume_for_reconciliation(
         }
     }
     match entry.status {
-        Status::InFlight | Status::ManualReconciliationRequired => {
-            Ok(ResumeReconciliationMutation {
-                from_status: entry.status,
-                to_status: Status::InFlight,
-                lease_expires_at: None,
-                policy_digest,
-                safety_clearance_hash,
-                pre_dispatch_evidence_digest,
-            })
-        }
+        Status::ManualReconciliationRequired => Ok(ResumeReconciliationMutation {
+            from_status: entry.status,
+            to_status: Status::InFlight,
+            lease_expires_at: None,
+            policy_digest,
+            safety_clearance_hash,
+            pre_dispatch_evidence_digest,
+        }),
         other => Err(JournalError::InvalidTransition {
             operation_id: entry.operation_id,
             from: other,
@@ -275,16 +274,22 @@ pub fn validate_resume_for_reconciliation(
 }
 
 /// Validates finalizing a reconciled entry (`reconcile_to_awaiting_review`,
-/// `reconcile_to_completed`, `reconcile_to_failed`).
+/// `reconcile_to_completed`, `reconcile_to_failed`) using a sealed `ReconciliationCommitProof`.
 ///
 /// Fails closed unless the row is currently `Status::InFlight` (not
-/// `ManualReconciliationRequired`), non-conflicted, has a matching `lease`, and has non-null
-/// `session_name`, `policy_digest`, and `safety_clearance_hash`.
+/// `ManualReconciliationRequired`), non-conflicted, has a non-null `session_name`,
+/// matches `proof.operation_id()` and `proof.lease_token()`, and matches the persisted
+/// `policy_digest` and `safety_clearance_hash`.
 pub fn validate_reconcile_transition(
     entry: EntrySnapshot<'_>,
-    lease: &LeaseToken,
+    proof: &ReconciliationCommitProof,
     target: Status,
 ) -> Result<ReconcileTransitionMutation, JournalError> {
+    if proof.operation_id() != entry.operation_id {
+        return Err(JournalError::LeaseMismatch {
+            operation_id: entry.operation_id,
+        });
+    }
     if !matches!(
         target,
         Status::AwaitingReview | Status::Completed | Status::Failed
@@ -307,17 +312,44 @@ pub fn validate_reconcile_transition(
             operation_id: entry.operation_id,
         });
     }
-    if entry.lease_id != Some(lease.as_str()) {
+    if entry.lease_id != Some(proof.lease_token().as_str()) {
         return Err(JournalError::LeaseMismatch {
             operation_id: entry.operation_id,
         });
     }
-    if entry.policy_digest.is_none() || entry.safety_clearance_hash.is_none() {
-        return Err(JournalError::InvalidTransition {
-            operation_id: entry.operation_id,
-            from: entry.status,
-            to: target,
-        });
+    match entry.policy_digest {
+        Some(persisted_policy) if persisted_policy == proof.policy_digest() => {}
+        Some(persisted_policy) => {
+            return Err(JournalError::PolicyDigestMismatch {
+                operation_id: entry.operation_id,
+                expected: persisted_policy,
+                found: proof.policy_digest(),
+            });
+        }
+        None => {
+            return Err(JournalError::PolicyDigestMismatch {
+                operation_id: entry.operation_id,
+                expected: proof.policy_digest(),
+                found: ContentHash::ZERO,
+            });
+        }
+    }
+    match entry.safety_clearance_hash {
+        Some(persisted_clearance) if persisted_clearance == proof.safety_clearance_hash() => {}
+        Some(persisted_clearance) => {
+            return Err(JournalError::SafetyClearanceMismatch {
+                operation_id: entry.operation_id,
+                expected: persisted_clearance,
+                found: proof.safety_clearance_hash(),
+            });
+        }
+        None => {
+            return Err(JournalError::SafetyClearanceMismatch {
+                operation_id: entry.operation_id,
+                expected: proof.safety_clearance_hash(),
+                found: ContentHash::ZERO,
+            });
+        }
     }
 
     Ok(ReconcileTransitionMutation {
@@ -492,6 +524,12 @@ mod tests {
 
     #[test]
     fn reconcile_transition_requires_inflight_and_pinned_hashes() {
+        let proof = ReconciliationCommitProof::for_test(
+            op_id(),
+            lease_ok(),
+            policy_digest(),
+            clearance_hash(),
+        );
         let manual = EntrySnapshot {
             operation_id: op_id(),
             parameters_digest: params_digest(),
@@ -505,7 +543,7 @@ mod tests {
             session_name: Some("sessions/1"),
         };
         assert!(matches!(
-            validate_reconcile_transition(manual, &lease_ok(), Status::Failed),
+            validate_reconcile_transition(manual, &proof, Status::Failed),
             Err(JournalError::InvalidTransition {
                 from: Status::ManualReconciliationRequired,
                 to: Status::Failed,
@@ -519,27 +557,26 @@ mod tests {
         let mut missing_policy = inflight;
         missing_policy.policy_digest = None;
         assert!(matches!(
-            validate_reconcile_transition(missing_policy, &lease_ok(), Status::Completed),
-            Err(JournalError::InvalidTransition {
-                from: Status::InFlight,
-                to: Status::Completed,
+            validate_reconcile_transition(missing_policy, &proof, Status::Completed),
+            Err(JournalError::PolicyDigestMismatch {
+                expected,
+                found,
                 ..
-            })
+            }) if expected == policy_digest() && found == ContentHash::ZERO
         ));
 
         let mut missing_clearance = inflight;
         missing_clearance.safety_clearance_hash = None;
         assert!(matches!(
-            validate_reconcile_transition(missing_clearance, &lease_ok(), Status::AwaitingReview),
-            Err(JournalError::InvalidTransition {
-                from: Status::InFlight,
-                to: Status::AwaitingReview,
+            validate_reconcile_transition(missing_clearance, &proof, Status::AwaitingReview),
+            Err(JournalError::SafetyClearanceMismatch {
+                expected,
+                found,
                 ..
-            })
+            }) if expected == clearance_hash() && found == ContentHash::ZERO
         ));
 
-        let mutation =
-            validate_reconcile_transition(inflight, &lease_ok(), Status::Completed).unwrap();
+        let mutation = validate_reconcile_transition(inflight, &proof, Status::Completed).unwrap();
         assert_eq!(mutation.from_status, Status::InFlight);
         assert_eq!(mutation.to_status, Status::Completed);
         assert_eq!(mutation.lease_expires_at, None);

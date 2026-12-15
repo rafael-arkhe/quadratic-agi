@@ -46,22 +46,30 @@ python3 ../arkhe/tools/scripts/validate_workflows.py \
 
 Todos os workflows do GitHub Actions devem declarar `permissions: { contents: read }` no nível superior e restringir escopos de escrita apenas a jobs dedicados que não executam em `pull_request`.
 
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente antes de abrir um pull request:
+Execute a auditoria determinística de permissões diretamente na raiz do repositório antes de abrir um pull request (requer apenas Python 3 e PyYAML):
+
+```bash
+python3 scripts/check_workflow_permissions.py
+python3 -m unittest tests/test_check_workflow_permissions.py -v
+```
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), você também pode executar o guarda centralizado:
 
 ```bash
 python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 ```
 
-Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
+Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
 ## Guardrails de Python (Ruff em toda a árvore)
 
-Workflow de CI: jobs `lint` e `test` em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]` e `[tool.ruff.lint]`, mirando Python 3.10).
+Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` e `.github/workflows/ci-quadratic.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
 
 ```bash
-pip install ruff==0.17.6
+pip install ruff==0.17.6 mypy==2.4.1
 ruff check .
 ruff format --check .
+mypy packages/quadratic-agi/src
 ```
 
 ## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)
