@@ -1,0 +1,99 @@
+{
+  "abi": [
+    {
+      "inputs": [],
+      "name": "card",
+      "outputs": [
+        {
+          "internalType": "string",
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        }
+      ],
+      "name": "chat",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes",
+              "name": "read",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "seed",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IChatModel.Answer",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "seed",
+          "type": "bytes32"
+        }
+      ],
+      "name": "replay",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes",
+              "name": "read",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "seed",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IChatModel.Answer",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    }
+  ],
+  "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
+  "contract": "IChatModel",
+  "evm_version": "cancun",
+  "schema_version": "agievm-abi-v1",
+  "solc_version": "0.8.28"
+}

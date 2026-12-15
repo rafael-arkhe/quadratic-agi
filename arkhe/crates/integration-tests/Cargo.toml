@@ -20,6 +20,8 @@ arkhe-verify-core.workspace = true
 async-trait = "0.1"
 arkhe-verify = { path = "../arkhe-verify" }
 arkhe-crypto = { path = "../arkhe-crypto" }
+arkhe-rfc0002-attestation = { path = "../arkhe-rfc0002-attestation" }
+arkhe-tee.workspace = true
 arkhe-mmr = { workspace = true, features = ["wasm"] }
 rand.workspace = true
 ed25519-dalek.workspace = true

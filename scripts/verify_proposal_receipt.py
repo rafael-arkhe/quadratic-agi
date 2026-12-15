@@ -132,6 +132,12 @@ RECEIPT_SEALED_SIGNATURE = (
     "(bool,bytes32,bytes32,bytes,address))"
 )
 RECEIPT_SEALED_TOPIC0 = keccak256_hex(RECEIPT_SEALED_SIGNATURE.encode("utf-8"))
+RECEIPT_COMPLIANCE_SEALED_SIGNATURE = (
+    "ReceiptComplianceSealed(bytes32,bytes32,bytes32,bytes32,bytes32)"
+)
+RECEIPT_COMPLIANCE_SEALED_TOPIC0 = keccak256_hex(
+    RECEIPT_COMPLIANCE_SEALED_SIGNATURE.encode("utf-8")
+)
 
 
 def _norm_bytes32(value: str, name: str) -> str:
@@ -192,7 +198,7 @@ def _abi_encode_fields(fields: list[tuple[bool, bytes]]) -> bytes:
 
 
 def rederive_receipt_hash(receipt: dict[str, Any]) -> str:
-    """Re-deriva `receiptHash` exatamente conforme `AgiN1ActionGate._finalize`."""
+    """Re-deriva `receiptHash` exatamente conforme `AgiN1ActionGate._finalize` (14 campos)."""
     safety = receipt["safety_plane_decision"]
     encoded = _abi_encode_fields(
         [
@@ -200,9 +206,13 @@ def rederive_receipt_hash(receipt: dict[str, Any]) -> str:
             (False, _enc_address(str(receipt["gate_address"]))),
             (True, _enc_string(str(receipt["model_name"]))),
             (True, _enc_string(str(receipt["model_version"]))),
+            (False, _enc_bytes32(str(receipt["pinned_model_id"]))),
             (False, _enc_bytes32(str(receipt["policy_id"]))),
             (True, _enc_string(str(receipt["policy_version"]))),
             (False, _enc_bytes32(str(receipt["context_hash"]))),
+            (False, _enc_bytes32(str(receipt["consent_scope"]))),
+            (False, _enc_bytes32(str(receipt["pii_commitment"]))),
+            (False, _enc_bytes32(str(receipt["regulatory_trail_hash"]))),
             (False, _enc_uint(int(receipt["evidence_coverage"]))),
             (False, _enc_uint(int(receipt["risk_score"]))),
             (False, _enc_bool(bool(safety["approved"]))),
@@ -283,6 +293,24 @@ def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def decode_receipt_compliance_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
+    """Decodifica um log `ReceiptComplianceSealed` retornado por `eth_getLogs`."""
+    topics = [str(t).lower() for t in (log.get("topics") or [])]
+    if len(topics) < 4 or topics[0] != RECEIPT_COMPLIANCE_SEALED_TOPIC0:
+        raise ValueError("Log não corresponde ao evento ReceiptComplianceSealed")
+
+    raw_data = str(log.get("data", "0x"))
+    buf = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
+
+    return {
+        "receipt_hash": topics[1],
+        "consent_scope": topics[2],
+        "pinned_model_id": topics[3],
+        "pii_commitment": _read_bytes32(buf, 0),
+        "regulatory_trail_hash": _read_bytes32(buf, 1),
+    }
+
+
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
@@ -330,6 +358,12 @@ def verify_receipt(
         decision_code = _norm_bytes32(str(receipt["decision_code"]), "decision_code")
         context_hash = _norm_bytes32(str(receipt["context_hash"]), "context_hash")
         policy_id = _norm_bytes32(str(receipt["policy_id"]), "policy_id")
+        consent_scope = _norm_bytes32(str(receipt["consent_scope"]), "consent_scope")
+        pii_commitment = _norm_bytes32(str(receipt["pii_commitment"]), "pii_commitment")
+        regulatory_trail_hash = _norm_bytes32(
+            str(receipt["regulatory_trail_hash"]), "regulatory_trail_hash"
+        )
+        pinned_model_id = _norm_bytes32(str(receipt["pinned_model_id"]), "pinned_model_id")
         gate_address = _norm_address(str(receipt["gate_address"]), "gate_address")
         tx_hash = _norm_bytes32(str(receipt["tx_hash"]), "tx_hash")
     except Exception as exc:
@@ -434,6 +468,57 @@ def verify_receipt(
                                     f"Divergência on-chain em {field_name}: "
                                     f"recibo={local_val!r}, evento={onchain_val!r}"
                                 )
+
+                        compliance_logs = _json_rpc(
+                            rpc_url,
+                            "eth_getLogs",
+                            [
+                                {
+                                    "address": gate_address,
+                                    "fromBlock": block_hex,
+                                    "toBlock": block_hex,
+                                    "topics": [
+                                        RECEIPT_COMPLIANCE_SEALED_TOPIC0,
+                                        declared_hash,
+                                        consent_scope,
+                                        pinned_model_id,
+                                    ],
+                                }
+                            ],
+                            timeout_secs=timeout_secs,
+                        )
+                        matched_compliance = None
+                        if isinstance(compliance_logs, list):
+                            for entry in compliance_logs:
+                                if str(entry.get("transactionHash", "")).lower() == tx_hash:
+                                    matched_compliance = entry
+                                    break
+                        if matched_compliance is None:
+                            errors.append(
+                                "Evento on-chain ReceiptComplianceSealed não encontrado para o recibo"
+                            )
+                        else:
+                            decoded_comp = decode_receipt_compliance_sealed_log(matched_compliance)
+                            comp_comparisons = (
+                                ("consent_scope", consent_scope, decoded_comp["consent_scope"]),
+                                (
+                                    "pinned_model_id",
+                                    pinned_model_id,
+                                    decoded_comp["pinned_model_id"],
+                                ),
+                                ("pii_commitment", pii_commitment, decoded_comp["pii_commitment"]),
+                                (
+                                    "regulatory_trail_hash",
+                                    regulatory_trail_hash,
+                                    decoded_comp["regulatory_trail_hash"],
+                                ),
+                            )
+                            for field_name, local_val, onchain_val in comp_comparisons:
+                                if local_val != onchain_val:
+                                    errors.append(
+                                        f"Divergência on-chain em {field_name}: "
+                                        f"recibo={local_val!r}, evento={onchain_val!r}"
+                                    )
         except Exception as exc:
             errors.append(f"Falha ao consultar RPC Anvil: {exc}")
 
