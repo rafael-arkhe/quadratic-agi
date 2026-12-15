@@ -3,9 +3,13 @@ pub mod gate;
 pub mod proposal;
 pub mod reputation;
 
+pub use arkhe_ann_spec;
+pub use arkhe_core as arkhe_p2p_core;
+pub use arkhe_crypto;
+
 pub use bft::{
-    BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof, QuorumCertificate,
-    ValidatorSet,
+    BftApprovalReceipt, BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof,
+    QuorumCertificate, ValidatorSet,
 };
 pub use gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
@@ -13,6 +17,6 @@ pub use gate::{
 };
 pub use proposal::{ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{
-    AgentReputation, AgentReputationTracker, RegistrationProof, ReputationError, DEFAULT_MIN_BOND,
-    INITIAL_REPUTATION_BPS, MAX_REPUTATION_BPS,
+    AgentReputation, AgentReputationTracker, ReputationError, ReputationSnapshot, ValidatorPubkey,
+    DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_PROBATION_EPOCHS, MAX_REPUTATION_BPS,
 };

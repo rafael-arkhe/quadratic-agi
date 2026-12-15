@@ -1,0 +1,17 @@
+{
+  "contracts": {
+    "AgiN1ActionGate": {
+      "abi_sha256": "eb54453007d096df1bfb970071bc024e97c7f91a2b77716e16d6d54724ada138",
+      "file": "AgiN1ActionGate.json",
+      "file_sha256": "1302a58fab03b1e0f378d39931519ad862a771c2dcb954c2f57073ecfff39b88"
+    },
+    "AgiN1SafetyPlane": {
+      "abi_sha256": "0c3c4f6615a398f15aefd72c1a7ab4365c676aa21d1f7cfff5945a97689c6b83",
+      "file": "AgiN1SafetyPlane.json",
+      "file_sha256": "2d632e9b8cdc9100371f4e6d36381544f27c4760c9519dd8287acbe1305f7672"
+    }
+  },
+  "evm_version": "cancun",
+  "schema_version": "agi-n1-abi-v1",
+  "solc_version": "0.8.28"
+}

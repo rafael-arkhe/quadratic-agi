@@ -271,6 +271,14 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
 
     // 1. Ballot stuffing: 14 identical signed votes from one validator count as 1 vote
     let (attacker_id, attacker_key) = &keys[14];
+    let attacker_pubkey = attacker_key.verifying_key().to_bytes();
+    bft.reputation_tracker_mut()
+        .enroll_validator(
+            attacker_pubkey,
+            arkhe_openclaw::DEFAULT_MIN_VALIDATOR_BOND,
+            1,
+        )
+        .unwrap();
     let stuffed_vote = BftVote::new_signed(
         &vset,
         attacker_id.clone(),
@@ -348,9 +356,9 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     assert!(bft.is_jailed(attacker_id));
     let rep = bft
         .reputation_tracker()
-        .get(attacker_id)
+        .get(&attacker_pubkey)
         .expect("Equivocator should have a reputation record");
-    assert_eq!(rep.disputed_inferences(), 1);
+    assert_eq!(rep.equivocation_slashes(), 1);
     assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
     assert!(rep.reputation_score() < 1.0);
 

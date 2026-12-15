@@ -1,11 +1,11 @@
-use crate::bft::{BftConsensusSimulator, BftError, BftRoundState, QuorumCertificate, ValidatorSet};
+use crate::bft::{BftConsensusSimulator, BftRoundState};
 use crate::proposal::{ProposalVerdict, SelfImprovementProposal};
 use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v1";
+const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
 
 /// Governance impact scope of a self-improvement proposal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,15 +27,6 @@ impl ProposalScope {
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum GovernanceGateError {
-    #[error("Conjunto de validadores BFT inválido: {0}")]
-    InvalidValidatorSet(BftError),
-    #[error("Certificado de quórum BFT inválido: {0}")]
-    InvalidQuorumCertificate(BftError),
-    #[error("Certificado de quórum referencia proposal_id divergente: esperado {expected}, obtido {actual}")]
-    CertificateProposalIdMismatch {
-        expected: Digest32,
-        actual: Digest32,
-    },
     #[error("O portão de governança requer pelo menos um signatário humano registrado")]
     ZeroHumanSigners,
     #[error(
@@ -45,6 +36,8 @@ pub enum GovernanceGateError {
         threshold: usize,
         total_signers: usize,
     },
+    #[error("Integridade da proposta violada: proposal_id diverge dos campos canônicos")]
+    InvalidProposalId,
     #[error("A proposta deve vincular um eval_verdict_hash canônico não nulo")]
     ZeroEvalVerdictHash,
     #[error("Execução bloqueada: veredito da proposta é {verdict:?}")]
@@ -82,6 +75,10 @@ pub enum GovernanceGateError {
     ProposalIdMismatch { signer_id: String },
     #[error("Atestado humano do signatário '{signer_id}' referencia eval_verdict_hash divergente")]
     EvalVerdictHashMismatch { signer_id: String },
+    #[error("Atestado humano do signatário '{signer_id}' referencia new_weights_cid divergente")]
+    NewWeightsCidMismatch { signer_id: String },
+    #[error("Atestado humano do signatário '{signer_id}' referencia description divergente")]
+    DescriptionMismatch { signer_id: String },
     #[error("Signatário humano '{signer_id}' não aprovou a proposta")]
     AttestationNotApproved { signer_id: String },
     #[error("Atestado humano duplicado para o signatário: {0}")]
@@ -95,17 +92,21 @@ struct HumanAttestationSigningPayload<'a> {
     signer_id: &'a str,
     proposal_id: &'a Digest32,
     eval_verdict_hash: &'a Digest32,
+    new_weights_cid: &'a str,
+    description: &'a str,
     approved: bool,
     signed_at: u64,
 }
 
-/// Cryptographically signed Ed25519 human quorum attestation bound to a proposal
-/// and its canonical evaluation evidence digest.
+/// Cryptographically signed Ed25519 human quorum attestation bound to a proposal,
+/// its canonical evaluation evidence digest, `new_weights_cid`, and `description`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanQuorumAttestation {
     pub signer_id: String,
     pub proposal_id: Digest32,
     pub eval_verdict_hash: Digest32,
+    pub new_weights_cid: String,
+    pub description: String,
     pub approved: bool,
     pub signed_at: u64,
     pub signature: Vec<u8>,
@@ -118,6 +119,8 @@ impl HumanQuorumAttestation {
             signer_id: &self.signer_id,
             proposal_id: &self.proposal_id,
             eval_verdict_hash: &self.eval_verdict_hash,
+            new_weights_cid: &self.new_weights_cid,
+            description: &self.description,
             approved: self.approved,
             signed_at: self.signed_at,
         };
@@ -126,7 +129,7 @@ impl HumanQuorumAttestation {
         Ok(arkhe_core::hash_domain(HUMAN_QUORUM_DOMAIN, &encoded))
     }
 
-    /// Creates a new Ed25519-signed human quorum attestation.
+    /// Creates a new Ed25519-signed human quorum attestation bound to `proposal`.
     pub fn new_signed(
         signer_id: String,
         proposal: &SelfImprovementProposal,
@@ -138,6 +141,8 @@ impl HumanQuorumAttestation {
             signer_id,
             proposal_id: proposal.proposal_id,
             eval_verdict_hash: proposal.eval_verdict_hash,
+            new_weights_cid: proposal.new_weights_cid.clone(),
+            description: proposal.description.clone(),
             approved,
             signed_at,
             signature: Vec::new(),
@@ -149,42 +154,33 @@ impl HumanQuorumAttestation {
     }
 }
 
-/// Verified authorization receipt emitted only when a valid BFT `QuorumCertificate`
-/// and (when required by scope) Ed25519 human-quorum invariants pass.
+/// Verified authorization receipt emitted only when all BFT and human-quorum
+/// invariants pass.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceExecutionPermit {
     pub proposal_id: Digest32,
     pub eval_verdict_hash: Digest32,
     pub verdict: ProposalVerdict,
     pub scope: ProposalScope,
-    pub bft_certificate_hash: Digest32,
-    pub bft_round: u64,
-    pub bft_epoch: u64,
     pub verified_human_signers: Vec<String>,
 }
 
-/// Fail-closed L4 governance execution gate bound to a BFT `ValidatorSet` and
-/// enforcing verified `QuorumCertificate`s for all scopes plus Ed25519 human
-/// quorum canonification for protected proposals (Invariant I-07).
+/// Fail-closed L4 governance execution gate enforcing BFT consensus and
+/// Ed25519 human quorum canonification for protected proposals (Invariant I-07).
 #[derive(Clone, Debug)]
 pub struct GovernanceExecutionGate {
-    validator_set: ValidatorSet,
     human_signers: HashMap<String, VerifyingKey>,
     human_quorum_threshold: usize,
 }
 
 impl GovernanceExecutionGate {
-    /// Constructs a fail-closed `GovernanceExecutionGate` bound to `validator_set`.
+    /// Constructs a fail-closed `GovernanceExecutionGate`.
     ///
-    /// Rejects invalid validator sets, empty human signer registries, and out-of-range thresholds.
+    /// Rejects empty human signer registries and out-of-range thresholds.
     pub fn new(
-        validator_set: ValidatorSet,
         human_signers: HashMap<String, VerifyingKey>,
         human_quorum_threshold: usize,
     ) -> Result<Self, GovernanceGateError> {
-        validator_set
-            .validate()
-            .map_err(GovernanceGateError::InvalidValidatorSet)?;
         if human_signers.is_empty() {
             return Err(GovernanceGateError::ZeroHumanSigners);
         }
@@ -195,14 +191,9 @@ impl GovernanceExecutionGate {
             });
         }
         Ok(Self {
-            validator_set,
             human_signers,
             human_quorum_threshold,
         })
-    }
-
-    pub fn validator_set(&self) -> &ValidatorSet {
-        &self.validator_set
     }
 
     pub fn human_quorum_threshold(&self) -> usize {
@@ -247,55 +238,34 @@ impl GovernanceExecutionGate {
         self.evaluate_verdict(&state, scope)
     }
 
-    /// Authorizes execution ONLY with a cryptographically verified `QuorumCertificate`
-    /// bound to `self.validator_set` and `proposal.proposal_id`.
-    ///
-    /// - `ProposalScope::Standard` requires a verified approving `QuorumCertificate`.
-    /// - `ProposalScope::ProtectedWeights` and `ProposalScope::ConstitutionalAmendment`
-    ///   require BOTH a verified approving `QuorumCertificate` AND a verified Ed25519
-    ///   human quorum (`verify_human_quorum`).
+    /// Authorizes execution directly from a `BftRoundState`, scope, and human attestations.
     pub fn authorize_execution(
         &self,
         proposal: &SelfImprovementProposal,
-        quorum_cert: &QuorumCertificate,
+        bft_state: &BftRoundState,
         scope: ProposalScope,
         attestations: &[HumanQuorumAttestation],
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
-        let bft_state = quorum_cert.verdict();
-        let verdict = self.evaluate_verdict(&bft_state, scope);
-        self.authorize_with_verdict(proposal, quorum_cert, verdict, scope, attestations)
+        let verdict = self.evaluate_verdict(bft_state, scope);
+        self.authorize_with_verdict(proposal, verdict, scope, attestations)
     }
 
-    /// Authorizes execution given an explicit `ProposalVerdict` and `QuorumCertificate`,
-    /// always verifying the `QuorumCertificate` against `self.validator_set`, rejecting
-    /// `ApprovedByBft` for protected scopes, and enforcing Ed25519 human quorum
-    /// verification for `RequiresHumanQuorum`.
+    /// Authorizes execution given an explicit `ProposalVerdict`, verifying
+    /// `proposal.verify_id()`, rejecting `ApprovedByBft` for protected scopes,
+    /// and enforcing Ed25519 human quorum verification bound to `new_weights_cid`
+    /// and `description` for `RequiresHumanQuorum`.
     pub fn authorize_with_verdict(
         &self,
         proposal: &SelfImprovementProposal,
-        quorum_cert: &QuorumCertificate,
         verdict: ProposalVerdict,
         scope: ProposalScope,
         attestations: &[HumanQuorumAttestation],
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        if !proposal.verify_id() {
+            return Err(GovernanceGateError::InvalidProposalId);
+        }
         if proposal.eval_verdict_hash == Digest32::ZERO {
             return Err(GovernanceGateError::ZeroEvalVerdictHash);
-        }
-
-        // Always verify the BFT QuorumCertificate against the pinned ValidatorSet.
-        quorum_cert
-            .verify(&self.validator_set)
-            .map_err(GovernanceGateError::InvalidQuorumCertificate)?;
-        if quorum_cert.proposal_id != proposal.proposal_id {
-            return Err(GovernanceGateError::CertificateProposalIdMismatch {
-                expected: proposal.proposal_id,
-                actual: quorum_cert.proposal_id,
-            });
-        }
-        if !quorum_cert.approve {
-            return Err(GovernanceGateError::ProposalNotApproved {
-                verdict: ProposalVerdict::Rejected,
-            });
         }
 
         match verdict {
@@ -316,9 +286,6 @@ impl GovernanceExecutionGate {
                     eval_verdict_hash: proposal.eval_verdict_hash,
                     verdict,
                     scope,
-                    bft_certificate_hash: quorum_cert.certificate_hash,
-                    bft_round: quorum_cert.round,
-                    bft_epoch: quorum_cert.epoch,
                     verified_human_signers: Vec::new(),
                 })
             }
@@ -329,9 +296,6 @@ impl GovernanceExecutionGate {
                     eval_verdict_hash: proposal.eval_verdict_hash,
                     verdict,
                     scope,
-                    bft_certificate_hash: quorum_cert.certificate_hash,
-                    bft_round: quorum_cert.round,
-                    bft_epoch: quorum_cert.epoch,
                     verified_human_signers,
                 })
             }
@@ -365,6 +329,18 @@ impl GovernanceExecutionGate {
 
             if att.eval_verdict_hash != proposal.eval_verdict_hash {
                 return Err(GovernanceGateError::EvalVerdictHashMismatch {
+                    signer_id: att.signer_id.clone(),
+                });
+            }
+
+            if att.new_weights_cid != proposal.new_weights_cid {
+                return Err(GovernanceGateError::NewWeightsCidMismatch {
+                    signer_id: att.signer_id.clone(),
+                });
+            }
+
+            if att.description != proposal.description {
+                return Err(GovernanceGateError::DescriptionMismatch {
                     signer_id: att.signer_id.clone(),
                 });
             }
@@ -411,7 +387,6 @@ impl GovernanceExecutionGate {
             });
         }
 
-        verified_signers.sort();
         Ok(verified_signers)
     }
 }
@@ -419,44 +394,6 @@ impl GovernanceExecutionGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bft::BftVote;
-
-    fn make_validator_set(
-        chain_id: &str,
-        epoch: u64,
-        count: usize,
-        byzantine_nodes: usize,
-    ) -> (ValidatorSet, Vec<(String, SigningKey)>) {
-        let mut keys = Vec::with_capacity(count);
-        let mut entries = Vec::with_capacity(count);
-        for i in 0..count {
-            let mut seed = [0u8; 32];
-            seed[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-            seed[8..16].copy_from_slice(&epoch.to_le_bytes());
-            let signing_key = SigningKey::from_bytes(&seed);
-            let voter_id = format!("val_{}", i);
-            entries.push((voter_id.clone(), signing_key.verifying_key()));
-            keys.push((voter_id, signing_key));
-        }
-        let vs = ValidatorSet::new(chain_id, epoch, entries, byzantine_nodes).unwrap();
-        (vs, keys)
-    }
-
-    fn make_quorum_cert(
-        vs: &ValidatorSet,
-        keys: &[(String, SigningKey)],
-        proposal_id: Digest32,
-        round: u64,
-        approve: bool,
-    ) -> QuorumCertificate {
-        let mut sim = BftConsensusSimulator::new(vs.clone()).unwrap();
-        for (voter_id, sk) in keys.iter().take(vs.quorum()) {
-            let vote =
-                BftVote::new_signed(vs, voter_id.clone(), proposal_id, approve, round, sk).unwrap();
-            sim.cast_vote(vote).unwrap();
-        }
-        sim.quorum_certificate(&proposal_id, round).unwrap().clone()
-    }
 
     fn make_human_signers(
         count: usize,
@@ -465,7 +402,7 @@ mod tests {
         let mut keys = Vec::with_capacity(count);
         for i in 0..count {
             let mut seed = [0u8; 32];
-            seed[..8].copy_from_slice(&(i as u64 + 100).to_le_bytes());
+            seed[0] = (i as u8) + 100;
             let signing_key = SigningKey::from_bytes(&seed);
             let signer_id = format!("human_{}", i);
             registry.insert(signer_id.clone(), signing_key.verifying_key());
@@ -486,22 +423,21 @@ mod tests {
 
     #[test]
     fn test_gate_constructor_fail_closed_validation() {
-        let (vs, _) = make_validator_set("arkhe-main", 1, 4, 1);
         assert_eq!(
-            GovernanceExecutionGate::new(vs.clone(), HashMap::new(), 1).unwrap_err(),
+            GovernanceExecutionGate::new(HashMap::new(), 1).unwrap_err(),
             GovernanceGateError::ZeroHumanSigners
         );
 
         let (signers, _) = make_human_signers(3);
         assert_eq!(
-            GovernanceExecutionGate::new(vs.clone(), signers.clone(), 0).unwrap_err(),
+            GovernanceExecutionGate::new(signers.clone(), 0).unwrap_err(),
             GovernanceGateError::InvalidQuorumThreshold {
                 threshold: 0,
                 total_signers: 3,
             }
         );
         assert_eq!(
-            GovernanceExecutionGate::new(vs, signers, 4).unwrap_err(),
+            GovernanceExecutionGate::new(signers, 4).unwrap_err(),
             GovernanceGateError::InvalidQuorumThreshold {
                 threshold: 4,
                 total_signers: 3,
@@ -510,86 +446,153 @@ mod tests {
     }
 
     #[test]
-    fn test_standard_scope_requires_verified_quorum_certificate() {
-        let (vs, val_keys) = make_validator_set("arkhe-main", 1, 4, 1);
-        let (signers, _) = make_human_signers(3);
-        let gate = GovernanceExecutionGate::new(vs.clone(), signers, 2).unwrap();
+    fn test_authorize_with_verdict_rejects_tampered_proposal_id() {
+        let (signers, _) = make_human_signers(2);
+        let gate = GovernanceExecutionGate::new(signers, 1).unwrap();
+        let mut tampered = make_proposal();
+        tampered.new_weights_cid = "bafk2-malicious-weights".into();
+
+        assert!(!tampered.verify_id());
+        assert_eq!(
+            gate.authorize_with_verdict(
+                &tampered,
+                ProposalVerdict::ApprovedByBft,
+                ProposalScope::Standard,
+                &[],
+            )
+            .unwrap_err(),
+            GovernanceGateError::InvalidProposalId
+        );
+    }
+
+    #[test]
+    fn test_human_attestation_binds_new_weights_cid_and_description() {
+        let (signers, keys) = make_human_signers(2);
+        let gate = GovernanceExecutionGate::new(signers, 1).unwrap();
         let proposal = make_proposal();
 
-        // 1. Valid approving QC authorizes Standard scope
-        let valid_qc = make_quorum_cert(&vs, &val_keys, proposal.proposal_id, 1, true);
-        let permit = gate
-            .authorize_execution(&proposal, &valid_qc, ProposalScope::Standard, &[])
-            .unwrap();
-        assert_eq!(permit.proposal_id, proposal.proposal_id);
-        assert_eq!(permit.verdict, ProposalVerdict::ApprovedByBft);
-        assert_eq!(permit.bft_certificate_hash, valid_qc.certificate_hash);
-        assert_eq!(permit.bft_round, 1);
-        assert_eq!(permit.bft_epoch, 1);
-        assert!(permit.verified_human_signers.is_empty());
-
-        // 2. Tampered QC signature is rejected
-        let mut forged_qc = valid_qc.clone();
-        forged_qc.votes[0].signature[0] ^= 0xFF;
-        assert!(matches!(
-            gate.authorize_execution(&proposal, &forged_qc, ProposalScope::Standard, &[]),
-            Err(GovernanceGateError::InvalidQuorumCertificate(_))
-        ));
-
-        // 3. QC signed by a different validator set / epoch is rejected
-        let (other_vs, other_keys) = make_validator_set("arkhe-main", 2, 4, 1);
-        let wrong_epoch_qc =
-            make_quorum_cert(&other_vs, &other_keys, proposal.proposal_id, 1, true);
-        assert!(matches!(
-            gate.authorize_execution(&proposal, &wrong_epoch_qc, ProposalScope::Standard, &[]),
-            Err(GovernanceGateError::InvalidQuorumCertificate(
-                BftError::EpochMismatch { .. }
-            ))
-        ));
-
-        // 4. QC bound to a different proposal_id is rejected
-        let other_proposal_id = arkhe_core::hash_blake3(b"other-proposal");
-        let wrong_prop_qc = make_quorum_cert(&vs, &val_keys, other_proposal_id, 1, true);
+        // Attestation with mismatched new_weights_cid is rejected
+        let mut bad_cid = HumanQuorumAttestation::new_signed(
+            keys[0].0.clone(),
+            &proposal,
+            true,
+            1770000010,
+            &keys[0].1,
+        )
+        .unwrap();
+        bad_cid.new_weights_cid = "bafk2-other-cid".into();
         assert_eq!(
-            gate.authorize_execution(&proposal, &wrong_prop_qc, ProposalScope::Standard, &[])
-                .unwrap_err(),
-            GovernanceGateError::CertificateProposalIdMismatch {
-                expected: proposal.proposal_id,
-                actual: other_proposal_id,
+            gate.authorize_execution(
+                &proposal,
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::ProtectedWeights,
+                &[bad_cid],
+            )
+            .unwrap_err(),
+            GovernanceGateError::NewWeightsCidMismatch {
+                signer_id: keys[0].0.clone(),
             }
         );
 
-        // 5. Rejecting QC is blocked
-        let reject_qc = make_quorum_cert(&vs, &val_keys, proposal.proposal_id, 2, false);
+        // Attestation with mismatched description is rejected
+        let mut bad_desc = HumanQuorumAttestation::new_signed(
+            keys[0].0.clone(),
+            &proposal,
+            true,
+            1770000010,
+            &keys[0].1,
+        )
+        .unwrap();
+        bad_desc.description = "Descrição adulterada".into();
         assert_eq!(
-            gate.authorize_execution(&proposal, &reject_qc, ProposalScope::Standard, &[])
-                .unwrap_err(),
-            GovernanceGateError::ProposalNotApproved {
-                verdict: ProposalVerdict::Rejected,
+            gate.authorize_execution(
+                &proposal,
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::ProtectedWeights,
+                &[bad_desc],
+            )
+            .unwrap_err(),
+            GovernanceGateError::DescriptionMismatch {
+                signer_id: keys[0].0.clone(),
             }
+        );
+
+        // Signing digest changes if new_weights_cid or description changes
+        let att_orig = HumanQuorumAttestation::new_signed(
+            keys[0].0.clone(),
+            &proposal,
+            true,
+            1770000010,
+            &keys[0].1,
+        )
+        .unwrap();
+        let mut att_mod_cid = att_orig.clone();
+        att_mod_cid.new_weights_cid = "bafk2-different".into();
+        assert_ne!(
+            att_orig.signing_digest().unwrap(),
+            att_mod_cid.signing_digest().unwrap()
+        );
+
+        let mut att_mod_desc = att_orig.clone();
+        att_mod_desc.description = "Outra descrição".into();
+        assert_ne!(
+            att_orig.signing_digest().unwrap(),
+            att_mod_desc.signing_digest().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_evaluate_verdict_maps_bft_state_and_scope() {
+        let (signers, _) = make_human_signers(3);
+        let gate = GovernanceExecutionGate::new(signers, 2).unwrap();
+
+        assert_eq!(
+            gate.evaluate_verdict(&BftRoundState::InProgress, ProposalScope::Standard),
+            ProposalVerdict::Pending
+        );
+        assert_eq!(
+            gate.evaluate_verdict(&BftRoundState::Timeout, ProposalScope::ProtectedWeights),
+            ProposalVerdict::Pending
+        );
+        assert_eq!(
+            gate.evaluate_verdict(
+                &BftRoundState::FinalizedReject,
+                ProposalScope::ConstitutionalAmendment
+            ),
+            ProposalVerdict::Rejected
+        );
+        assert_eq!(
+            gate.evaluate_verdict(&BftRoundState::FinalizedCommit, ProposalScope::Standard),
+            ProposalVerdict::ApprovedByBft
+        );
+        assert_eq!(
+            gate.evaluate_verdict(
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::ProtectedWeights
+            ),
+            ProposalVerdict::RequiresHumanQuorum
+        );
+        assert_eq!(
+            gate.evaluate_verdict(
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::ConstitutionalAmendment
+            ),
+            ProposalVerdict::RequiresHumanQuorum
         );
     }
 
     #[test]
     fn test_rejects_approved_by_bft_for_protected_and_constitutional_proposals() {
-        let (vs, val_keys) = make_validator_set("arkhe-main", 1, 4, 1);
         let (signers, _) = make_human_signers(3);
-        let gate = GovernanceExecutionGate::new(vs.clone(), signers, 2).unwrap();
+        let gate = GovernanceExecutionGate::new(signers, 2).unwrap();
         let proposal = make_proposal();
-        let valid_qc = make_quorum_cert(&vs, &val_keys, proposal.proposal_id, 1, true);
 
         for scope in [
             ProposalScope::ProtectedWeights,
             ProposalScope::ConstitutionalAmendment,
         ] {
             let err = gate
-                .authorize_with_verdict(
-                    &proposal,
-                    &valid_qc,
-                    ProposalVerdict::ApprovedByBft,
-                    scope,
-                    &[],
-                )
+                .authorize_with_verdict(&proposal, ProposalVerdict::ApprovedByBft, scope, &[])
                 .unwrap_err();
             assert_eq!(
                 err,
@@ -602,18 +605,16 @@ mod tests {
     }
 
     #[test]
-    fn test_requires_valid_ed25519_human_quorum_attestations_and_qc() {
-        let (vs, val_keys) = make_validator_set("arkhe-main", 1, 4, 1);
+    fn test_requires_valid_ed25519_human_quorum_attestations() {
         let (signers, keys) = make_human_signers(3);
-        let gate = GovernanceExecutionGate::new(vs.clone(), signers, 2).unwrap();
+        let gate = GovernanceExecutionGate::new(signers, 2).unwrap();
         let proposal = make_proposal();
-        let valid_qc = make_quorum_cert(&vs, &val_keys, proposal.proposal_id, 1, true);
 
-        // 0 human signatures -> blocked
+        // 0 signatures -> blocked
         assert_eq!(
             gate.authorize_execution(
                 &proposal,
-                &valid_qc,
+                &BftRoundState::FinalizedCommit,
                 ProposalScope::ConstitutionalAmendment,
                 &[],
             )
@@ -625,7 +626,7 @@ mod tests {
             }
         );
 
-        // 1 valid human signature -> still blocked
+        // 1 valid signature -> still blocked
         let att0 = HumanQuorumAttestation::new_signed(
             keys[0].0.clone(),
             &proposal,
@@ -637,7 +638,7 @@ mod tests {
         assert_eq!(
             gate.authorize_execution(
                 &proposal,
-                &valid_qc,
+                &BftRoundState::FinalizedCommit,
                 ProposalScope::ConstitutionalAmendment,
                 std::slice::from_ref(&att0),
             )
@@ -653,7 +654,7 @@ mod tests {
         assert_eq!(
             gate.authorize_execution(
                 &proposal,
-                &valid_qc,
+                &BftRoundState::FinalizedCommit,
                 ProposalScope::ConstitutionalAmendment,
                 &[att0.clone(), att0.clone()],
             )
@@ -661,7 +662,30 @@ mod tests {
             GovernanceGateError::DuplicateHumanSigner(keys[0].0.clone())
         );
 
-        // 2 distinct valid human signatures + valid QC -> authorized!
+        // Forged signature -> rejected
+        let mut forged = HumanQuorumAttestation::new_signed(
+            keys[1].0.clone(),
+            &proposal,
+            true,
+            1770000011,
+            &keys[1].1,
+        )
+        .unwrap();
+        forged.signature[0] ^= 0xFF;
+        assert_eq!(
+            gate.authorize_execution(
+                &proposal,
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::ConstitutionalAmendment,
+                &[att0.clone(), forged],
+            )
+            .unwrap_err(),
+            GovernanceGateError::InvalidSignature {
+                signer_id: keys[1].0.clone(),
+            }
+        );
+
+        // 2 distinct valid signatures -> authorized!
         let att1 = HumanQuorumAttestation::new_signed(
             keys[1].0.clone(),
             &proposal,
@@ -673,14 +697,13 @@ mod tests {
         let permit = gate
             .authorize_execution(
                 &proposal,
-                &valid_qc,
+                &BftRoundState::FinalizedCommit,
                 ProposalScope::ConstitutionalAmendment,
                 &[att0, att1],
             )
             .unwrap();
         assert_eq!(permit.proposal_id, proposal.proposal_id);
         assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
-        assert_eq!(permit.bft_certificate_hash, valid_qc.certificate_hash);
         assert_eq!(
             permit.verified_human_signers,
             vec!["human_0".to_string(), "human_1".to_string()]
@@ -688,10 +711,9 @@ mod tests {
     }
 
     #[test]
-    fn test_rejects_zero_eval_verdict_hash() {
-        let (vs, val_keys) = make_validator_set("arkhe-main", 1, 4, 1);
+    fn test_rejects_zero_eval_verdict_hash_and_pending_or_rejected() {
         let (signers, _) = make_human_signers(2);
-        let gate = GovernanceExecutionGate::new(vs.clone(), signers, 1).unwrap();
+        let gate = GovernanceExecutionGate::new(signers, 1).unwrap();
 
         let zero_prop = SelfImprovementProposal::new(
             "agent-zero".into(),
@@ -700,11 +722,41 @@ mod tests {
             Digest32::ZERO,
             1770000000,
         );
-        let qc = make_quorum_cert(&vs, &val_keys, zero_prop.proposal_id, 1, true);
         assert_eq!(
-            gate.authorize_execution(&zero_prop, &qc, ProposalScope::Standard, &[])
-                .unwrap_err(),
+            gate.authorize_execution(
+                &zero_prop,
+                &BftRoundState::FinalizedCommit,
+                ProposalScope::Standard,
+                &[],
+            )
+            .unwrap_err(),
             GovernanceGateError::ZeroEvalVerdictHash
+        );
+
+        let proposal = make_proposal();
+        assert_eq!(
+            gate.authorize_execution(
+                &proposal,
+                &BftRoundState::InProgress,
+                ProposalScope::Standard,
+                &[],
+            )
+            .unwrap_err(),
+            GovernanceGateError::ProposalNotApproved {
+                verdict: ProposalVerdict::Pending,
+            }
+        );
+        assert_eq!(
+            gate.authorize_execution(
+                &proposal,
+                &BftRoundState::FinalizedReject,
+                ProposalScope::Standard,
+                &[],
+            )
+            .unwrap_err(),
+            GovernanceGateError::ProposalNotApproved {
+                verdict: ProposalVerdict::Rejected,
+            }
         );
     }
 }

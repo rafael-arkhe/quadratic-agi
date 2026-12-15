@@ -18,9 +18,4 @@ Protótipos históricos de ambiente acoplado a sidecar Unix, políticas RLVR e s
 - `archive/tests/test_governance_sidecar_integration.py`
 
 ### `archive/arkhe-agi-p2p/`
-Serviços P2P e servidor MCP descontinuados cuja funcionalidade de runtime foi consolidada em `arkhe-chain`:
-- `services/omninode`
-- `services/hyperspace-node`
-- `services/governance-sidecar`
-- `services/l4-governance-gateway`
-- `packages/mcp-server`
+Artefatos históricos de contratos e scripts legados preservados apenas para referência. O workspace P2P canônico e seus serviços ativos (`omninode`, `hyperspace-node`, `governance-sidecar`, `l4-governance-gateway`) estão restaurados em `arkhe-agi-p2p/` conforme `architecture-registry.toml`.

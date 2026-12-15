@@ -1,12 +1,17 @@
 use std::collections::HashSet;
 
 use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE};
-use arkhe_core::{hash_blake3, Digest32};
+use arkhe_core::{hash_blake3, hash_domain, Digest32};
+use ed25519_dalek::{
+    Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
 use k256::schnorr::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+const RSI_ENVELOPE_DOMAIN: &str = "ARKHE:RSI:EVIDENCE_ENVELOPE:v1";
 /// Versioned canonical RSI step-delta schema identifier shared with `arkhe-rsi-jax`.
 pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v2";
 
@@ -20,7 +25,7 @@ pub const DEFAULT_MAX_GRAD_NORM_FP: u64 = 10_000 * FIXED_POINT_SCALE;
 /// Canonical NIP-01 Nostr event kind for RSI telemetry bindings.
 pub const NOSTR_KIND_RSI_EVIDENCE: u64 = 39000;
 
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum RsiEvidenceError {
     #[error("versão de esquema não suportada: esperado {expected}, obtido {actual}")]
     UnsupportedSchemaVersion { expected: String, actual: String },
@@ -66,6 +71,14 @@ pub enum RsiEvidenceError {
     InvalidNostrKind(u64),
     #[error("telemetria nostr não assinada ou inválida segundo o esquema: {0}")]
     UnsignedOrUnboundTelemetry(String),
+    #[error("envelope de evidências RSI ausente")]
+    MissingEvidenceEnvelope,
+    #[error("resumo do envelope de evidências RSI diverge do conteúdo assinado")]
+    EnvelopeDigestMismatch,
+    #[error("chave pública do envelope RSI não consta nas raízes confiáveis")]
+    UntrustedKey,
+    #[error("assinatura Ed25519 do envelope RSI inválida")]
+    InvalidSignature,
 }
 
 /// Canonical v2 step-delta payload.
@@ -422,7 +435,10 @@ fn verify_bip340_signature(
         RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_signature".to_string())
     })?;
 
-    let verifying_key = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+    let pk_arr: [u8; 32] = pk_bytes.as_slice().try_into().map_err(|_| {
+        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
+    })?;
+    let verifying_key = VerifyingKey::from_bytes((&pk_arr).into()).map_err(|_| {
         RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_pubkey".to_string())
     })?;
     let signature = Signature::try_from(sig_bytes.as_slice()).map_err(|_| {
@@ -860,6 +876,105 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     Ok(acc)
 }
 
+/// Pinned cryptographic trust roots for admitting signed RSI evidence envelopes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsiTrustRoots {
+    pub ed25519_keys: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nostr_pubkeys: Vec<String>,
+}
+
+impl RsiTrustRoots {
+    pub fn ed25519_only(ed25519_keys: Vec<[u8; 32]>) -> Self {
+        Self {
+            ed25519_keys,
+            nostr_pubkeys: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ed25519_keys.is_empty()
+    }
+}
+
+/// Ed25519-signed envelope binding a canonical [`RsiEvidenceBundle`] to its
+/// domain-separated BLAKE3 digest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignedRsiEvidenceEnvelope {
+    pub bundle: RsiEvidenceBundle,
+    pub envelope_digest: String,
+    pub signer_pubkey: [u8; 32],
+    pub signature: Vec<u8>,
+}
+
+impl SignedRsiEvidenceEnvelope {
+    /// Computes the canonical domain-separated BLAKE3 digest of `bundle`.
+    pub fn compute_bundle_digest(bundle: &RsiEvidenceBundle) -> Result<Digest32, RsiEvidenceError> {
+        let canonical = serde_json::to_vec(bundle)
+            .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
+        Ok(hash_domain(RSI_ENVELOPE_DOMAIN, &canonical))
+    }
+
+    /// Signs `bundle` with an Ed25519 signing key, pinning `envelope_digest`.
+    pub fn sign_ed25519(
+        bundle: RsiEvidenceBundle,
+        signing_key: &Ed25519SigningKey,
+    ) -> Result<Self, RsiEvidenceError> {
+        let digest = Self::compute_bundle_digest(&bundle)?;
+        let sig = signing_key.sign(digest.as_bytes());
+        Ok(Self {
+            bundle,
+            envelope_digest: digest.to_hex(),
+            signer_pubkey: signing_key.verifying_key().to_bytes(),
+            signature: sig.to_bytes().to_vec(),
+        })
+    }
+}
+
+/// Verifies a [`SignedRsiEvidenceEnvelope`] against pinned [`RsiTrustRoots`] and
+/// [`ConvergenceBounds`], failing closed on empty trust roots, untrusted signers,
+/// tampered payloads, invalid signatures, or invalid RSI bundle contents.
+pub fn verify_signed_rsi_evidence_envelope(
+    envelope: &SignedRsiEvidenceEnvelope,
+    trust_roots: &RsiTrustRoots,
+    bounds: ConvergenceBounds,
+) -> Result<WindingAccumulatorState, RsiEvidenceError> {
+    if trust_roots.ed25519_keys.is_empty()
+        || !trust_roots.ed25519_keys.contains(&envelope.signer_pubkey)
+    {
+        return Err(RsiEvidenceError::UntrustedKey);
+    }
+
+    let declared_digest = parse_digest("envelope_digest", &envelope.envelope_digest)?;
+    let expected_digest = SignedRsiEvidenceEnvelope::compute_bundle_digest(&envelope.bundle)?;
+    if declared_digest != expected_digest {
+        return Err(RsiEvidenceError::EnvelopeDigestMismatch);
+    }
+
+    let sig_bytes: [u8; 64] = envelope
+        .signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| RsiEvidenceError::InvalidSignature)?;
+    let signature = Ed25519Signature::from_bytes(&sig_bytes);
+    let verifying_key = Ed25519VerifyingKey::from_bytes(&envelope.signer_pubkey)
+        .map_err(|_| RsiEvidenceError::InvalidSignature)?;
+    verifying_key
+        .verify_strict(expected_digest.as_bytes(), &signature)
+        .map_err(|_| RsiEvidenceError::InvalidSignature)?;
+
+    let nostr_allowlist = if trust_roots.nostr_pubkeys.is_empty() {
+        None
+    } else {
+        Some(trust_roots.nostr_pubkeys.as_slice())
+    };
+    verify_rsi_evidence_bundle_with_policy(
+        &envelope.bundle,
+        bounds,
+        DEFAULT_MAX_GRAD_NORM_FP,
+        nostr_allowlist,
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;

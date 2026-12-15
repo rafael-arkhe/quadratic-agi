@@ -36,7 +36,7 @@ pub struct EvmSettlementEnvelope {
 
 /// Deriva o endereço Ethereum de 20 bytes a partir de uma chave pública secp256k1.
 pub fn ethereum_address_from_verifying_key(verifying_key: &VerifyingKey) -> [u8; 20] {
-    let encoded = verifying_key.to_encoded_point(false);
+    let encoded = verifying_key.to_sec1_point(false);
     let uncompressed = &encoded.as_bytes()[1..]; // remove prefixo 0x04
     let hash = Keccak256::digest(uncompressed);
     let mut address = [0u8; 20];
@@ -267,17 +267,15 @@ impl PaymentChannel {
         );
         let eth_signed_message_hash = compute_eth_signed_message_hash(&settlement_hash);
 
-        let (sig, rec_id) = signing_key
-            .sign_prehash_recoverable(&eth_signed_message_hash)
-            .map_err(|_| ChannelError::InvalidEvmSignature)?;
+        let (sig, rec_id) = signing_key.sign_prehash_recoverable(&eth_signed_message_hash);
 
         // Garante normalização EIP-2 low-s antes de serializar.
-        let (low_s_sig, final_rec_id) = match sig.normalize_s() {
-            Some(normalized) => {
-                let flipped = RecoveryId::new(!rec_id.is_y_odd(), rec_id.is_x_reduced());
-                (normalized, flipped)
-            }
-            None => (sig, rec_id),
+        let normalized = sig.normalize_s();
+        let (low_s_sig, final_rec_id) = if normalized != sig {
+            let flipped = RecoveryId::new(!rec_id.is_y_odd(), rec_id.is_x_reduced());
+            (normalized, flipped)
+        } else {
+            (sig, rec_id)
         };
 
         let mut sig_bytes = Vec::with_capacity(65);
@@ -388,7 +386,7 @@ impl StreamingSettlement {
             .map_err(|_| ChannelError::InvalidEvmSignature)?;
 
         // Rejeita assinaturas maleáveis (high-s) conforme EIP-2.
-        if sig.normalize_s().is_some() {
+        if sig.normalize_s() != sig {
             return Err(ChannelError::InvalidEvmSignature);
         }
 

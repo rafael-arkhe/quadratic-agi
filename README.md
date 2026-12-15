@@ -25,7 +25,7 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 - **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).
 - **`crates/arkhe-ann-spec`**: Especificação formal do acumulador de enrolamento A.N.N. e verificador fail-closed de pacotes de evidência RSI v2 sob licença MIT.
 - **`crates/arkhe-ann-py`**: Bindings nativos Rust PyO3 (`maturin`) para `arkhe-ann-spec`, expondo a verificação criptográfica RSI para `quadratic-agi`, `arkhe-chain` e `arkhe-rsi-jax` sob licença MIT.
-- **`arkhe-agi-p2p/crates/`**: Crates de especificação e protocolo verificáveis (como `arkhe-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-spice`, `arkhe-mobile-mmr`, `arkhe-openclaw` e `arkhe-ann-spec`), além dos serviços P2P do workspace canônico.
+- **`arkhe-agi-p2p/crates/`**: Crates de especificação e protocolo verificáveis (como `arkhe-p2p-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-spice`, `arkhe-mobile-mmr`, `arkhe-openclaw` e `arkhe-ann-spec`), além dos serviços P2P do workspace canônico.
 
 ### 3. Artefatos Selados (`arkhe-t0/`, `arkhe-t1/`)
 - **`arkhe-t0/`**: Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), com scripts de verificação (`verify_t0.sh` e `test_verify_t0.sh`).
