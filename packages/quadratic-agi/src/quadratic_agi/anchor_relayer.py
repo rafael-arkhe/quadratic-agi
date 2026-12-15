@@ -28,33 +28,54 @@ SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 SECP256K1_HALF_N = SECP256K1_N >> 1
 
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
+DEFAULT_CHAIN_ID = "uni-7"
 DEFAULT_FEEPAY_WALLET_LIMIT = 100
 DEFAULT_FEEPAY_ZERO_FEE = "0ujuno"
+DEFAULT_AXELAR_VALIDATOR_SET_SIZE = 50
 
-# Códigos canônicos de rejeição compartilhados com ReasonCodes.sol e ReceiptAnchor CosmWasm.
-REJECTED_HIGH_S_SIGNATURE = "REJECTED_HIGH_S_SIGNATURE"
+# Códigos canônicos de rejeição alinhados com contracts/cosmwasm/receipt-anchor/src/error.rs.
 REJECTED_UNAUTHORIZED_RELAYER = "REJECTED_UNAUTHORIZED_RELAYER"
+REJECTED_UNAUTHORIZED_ADMIN = "REJECTED_UNAUTHORIZED_ADMIN"
+REJECTED_UNKNOWN_EMITTER = "REJECTED_UNKNOWN_EMITTER"
+REJECTED_HIGH_S_SIGNATURE = "REJECTED_HIGH_S_SIGNATURE"
+REJECTED_INVALID_SIGNATURE = "REJECTED_INVALID_SIGNATURE"
 REJECTED_RATE_LIMIT_EXCEEDED = "REJECTED_RATE_LIMIT_EXCEEDED"
+REJECTED_INVALID_RATE_LIMIT = "REJECTED_INVALID_RATE_LIMIT"
+REJECTED_AXELAR_NOT_CONFIGURED = "REJECTED_AXELAR_NOT_CONFIGURED"
 REJECTED_UNAUTHORIZED_AXELAR_SOURCE = "REJECTED_UNAUTHORIZED_AXELAR_SOURCE"
 REJECTED_INVALID_TRUST_DECLARATION = "REJECTED_INVALID_TRUST_DECLARATION"
+REJECTED_INVALID_AXELAR_PAYLOAD = "REJECTED_INVALID_AXELAR_PAYLOAD"
+REJECTED_EMPTY_ALLOWLIST = "REJECTED_EMPTY_ALLOWLIST"
+REJECTED_EMPTY_EMITTER_ALLOWLIST = "REJECTED_EMPTY_EMITTER_ALLOWLIST"
+REJECTED_INVALID_EMITTER_PUBKEY = "REJECTED_INVALID_EMITTER_PUBKEY"
+REJECTED_INVALID_INPUT = "REJECTED_INVALID_INPUT"
 REJECTED_DUPLICATE_RECEIPT = "REJECTED_DUPLICATE_RECEIPT"
-REJECTED_UNKNOWN_EMITTER = "REJECTED_UNKNOWN_EMITTER"
-REJECTED_INVALID_SIGNATURE = "REJECTED_INVALID_SIGNATURE"
+REJECTED_UNEXPECTED_FUNDS = "REJECTED_UNEXPECTED_FUNDS"
 REJECTED_SPONSOR_EXHAUSTED = "REJECTED_SPONSOR_EXHAUSTED"
 
-CANONICAL_REJECTION_CODES = frozenset(
-    {
-        REJECTED_HIGH_S_SIGNATURE,
-        REJECTED_UNAUTHORIZED_RELAYER,
-        REJECTED_RATE_LIMIT_EXCEEDED,
-        REJECTED_UNAUTHORIZED_AXELAR_SOURCE,
-        REJECTED_INVALID_TRUST_DECLARATION,
-        REJECTED_DUPLICATE_RECEIPT,
-        REJECTED_UNKNOWN_EMITTER,
-        REJECTED_INVALID_SIGNATURE,
-        REJECTED_SPONSOR_EXHAUSTED,
-    }
+FAIL_CLOSED_REJECTION_CODES: tuple[str, ...] = (
+    REJECTED_UNAUTHORIZED_RELAYER,
+    REJECTED_UNAUTHORIZED_ADMIN,
+    REJECTED_UNKNOWN_EMITTER,
+    REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_INVALID_SIGNATURE,
+    REJECTED_RATE_LIMIT_EXCEEDED,
+    REJECTED_INVALID_RATE_LIMIT,
+    REJECTED_AXELAR_NOT_CONFIGURED,
+    REJECTED_UNAUTHORIZED_AXELAR_SOURCE,
+    REJECTED_INVALID_TRUST_DECLARATION,
+    REJECTED_INVALID_AXELAR_PAYLOAD,
+    REJECTED_EMPTY_ALLOWLIST,
+    REJECTED_EMPTY_EMITTER_ALLOWLIST,
+    REJECTED_INVALID_EMITTER_PUBKEY,
+    REJECTED_INVALID_INPUT,
+    REJECTED_DUPLICATE_RECEIPT,
+    REJECTED_UNEXPECTED_FUNDS,
 )
+
+CANONICAL_REJECTION_CODES: frozenset[str] = frozenset(FAIL_CLOSED_REJECTION_CODES) | {
+    REJECTED_SPONSOR_EXHAUSTED,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -295,77 +316,109 @@ class TrustDeclarationValidationResult:
 
 
 def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarationValidationResult:
-    """Valida em modo fail-closed a declaração de confiança Axelar GMP (50 validadores,
-    `quadratic_voting`, quórum 2/3, `cw_hooks_enabled = False`, `feepay_wallet_limit = 100`)."""
-    if declaration.get("bridge_protocol") != "axelar-gmp":
+    """Valida em modo fail-closed o manifesto canônico `axelar-trust-declaration.v1.json`.
+
+    Exige `target_network` (`testnet_chain_id == "uni-7"`, `mainnet_chain_id == "juno-1"`,
+    `feepay_wallet_limit == 100`), `axelar_gmp_profile` (`validator_set_size == 50`,
+    `voting_mechanism == "quadratic_voting"`, `threshold == 2/3`) e mantém `cw-hooks`
+    fora de escopo (falha fechada se `cw_hooks_enabled` não for ausente/`False`).
+    """
+    if not isinstance(declaration, Mapping):
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="bridge_protocol deve ser 'axelar-gmp'",
+            details="declaração de confiança deve ser um mapeamento JSON válido",
         )
 
-    if declaration.get("cw_hooks_enabled") is not False:
+    cw_hooks_enabled = declaration.get("cw_hooks_enabled")
+    if cw_hooks_enabled not in (None, False):
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="cw_hooks_enabled deve ser False (Proposta 380 da Juno)",
+            details="cw_hooks_enabled deve ser False ou omitido (cw-hooks fora de escopo)",
         )
 
-    consensus = declaration.get("axelar_consensus_trust")
-    if not isinstance(consensus, Mapping):
+    target_network = declaration.get("target_network")
+    if not isinstance(target_network, Mapping):
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="bloco axelar_consensus_trust ausente",
+            details="bloco target_network ausente",
         )
 
-    if consensus.get("validator_set_size") != 50:
+    if target_network.get("testnet_chain_id") != DEFAULT_CHAIN_ID:
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details=f"validator_set_size deve ser 50; obtido {consensus.get('validator_set_size')}",
+            details=(
+                f"target_network.testnet_chain_id deve ser '{DEFAULT_CHAIN_ID}'; "
+                f"obtido {target_network.get('testnet_chain_id')!r}"
+            ),
         )
 
-    if consensus.get("voting_model") != "quadratic_voting":
+    if target_network.get("mainnet_chain_id") != "juno-1":
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details=f"voting_model deve ser 'quadratic_voting'; obtido {consensus.get('voting_model')}",
+            details=(
+                "target_network.mainnet_chain_id deve ser 'juno-1'; "
+                f"obtido {target_network.get('mainnet_chain_id')!r}"
+            ),
         )
 
-    quorum = consensus.get("quorum_threshold")
+    feepay_limit = target_network.get("feepay_wallet_limit")
+    if isinstance(feepay_limit, bool) or feepay_limit != DEFAULT_FEEPAY_WALLET_LIMIT:
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=(
+                f"target_network.feepay_wallet_limit deve ser {DEFAULT_FEEPAY_WALLET_LIMIT}; "
+                f"obtido {feepay_limit!r}"
+            ),
+        )
+
+    profile = declaration.get("axelar_gmp_profile")
+    if not isinstance(profile, Mapping):
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details="bloco axelar_gmp_profile ausente",
+        )
+
+    validator_set_size = profile.get("validator_set_size")
+    if isinstance(validator_set_size, bool) or validator_set_size != DEFAULT_AXELAR_VALIDATOR_SET_SIZE:
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=(
+                f"axelar_gmp_profile.validator_set_size deve ser {DEFAULT_AXELAR_VALIDATOR_SET_SIZE}; "
+                f"obtido {validator_set_size!r}"
+            ),
+        )
+
+    if profile.get("voting_mechanism") != "quadratic_voting":
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=(
+                "axelar_gmp_profile.voting_mechanism deve ser 'quadratic_voting'; "
+                f"obtido {profile.get('voting_mechanism')!r}"
+            ),
+        )
+
+    threshold = profile.get("threshold")
     if (
-        not isinstance(quorum, Mapping)
-        or quorum.get("numerator") != 2
-        or quorum.get("denominator") != 3
+        not isinstance(threshold, Mapping)
+        or isinstance(threshold.get("numerator"), bool)
+        or isinstance(threshold.get("denominator"), bool)
+        or threshold.get("numerator") != 2
+        or threshold.get("denominator") != 3
     ):
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="quorum_threshold deve ser 2/3",
+            details="axelar_gmp_profile.threshold deve ser 2/3",
         )
-
-    networks = declaration.get("destination_networks")
-    if not isinstance(networks, list) or not networks:
-        return TrustDeclarationValidationResult(
-            valid=False,
-            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="destination_networks deve listar ao menos uma rede Juno",
-        )
-
-    for net in networks:
-        if not isinstance(net, Mapping):
-            return TrustDeclarationValidationResult(
-                valid=False,
-                reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-                details="entrada inválida em destination_networks",
-            )
-        if net.get("feepay_enabled") is not True or net.get("feepay_wallet_limit") != 100:
-            return TrustDeclarationValidationResult(
-                valid=False,
-                reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-                details="x/feepay deve estar habilitado com feepay_wallet_limit == 100",
-            )
 
     return TrustDeclarationValidationResult(valid=True, details="ok")
 
@@ -493,6 +546,21 @@ class JunoAxelarTransport(Protocol):
 
     def query_receipt(self, *, contract_address: str, receipt_hash: str) -> Mapping[str, Any]:
         """Consulta `QueryMsg::GetReceipt { receipt_hash }` no contrato `ReceiptAnchor`."""
+        ...
+
+
+class JunoTransport(JunoAxelarTransport, Protocol):
+    """Protocolo compartilhado suportando `ExecuteMsg::AnchorReceipt` direto e `ExecuteAxelarGmp`."""
+
+    def submit_anchor_receipt(
+        self,
+        *,
+        contract_address: str,
+        sender_address: str,
+        execute_msg: Mapping[str, Any],
+        fee: str,
+    ) -> Mapping[str, Any]:
+        """Submete `ExecuteMsg::AnchorReceipt` com taxa `fee` (`0ujuno` sob `x/feepay`)."""
         ...
 
 
@@ -624,34 +692,47 @@ class AnchorRelayerConfig:
     juno_contract_address: str
     relayer_address: str
     trust_declaration: Mapping[str, Any]
+    juno_chain_id: str = DEFAULT_CHAIN_ID
+    transport_mode: str = "axelar_gmp"  # "direct" | "axelar_gmp"
     feepay_wallet_limit: int = DEFAULT_FEEPAY_WALLET_LIMIT
     auto_normalize_low_s: bool = True
     require_zero_fee_feepay: bool = True
 
 
 def _extract_rejection_code(error_message: str) -> str:
-    for code in CANONICAL_REJECTION_CODES:
+    for code in sorted(CANONICAL_REJECTION_CODES, key=len, reverse=True):
         if code in error_message:
             return code
     lowered = error_message.lower()
-    if "wallet limit" in lowered or "feepay" in lowered or "insufficient sponsor" in lowered:
+    if (
+        "wallet limit" in lowered
+        or "feepay" in lowered
+        or "insufficient sponsor" in lowered
+        or "sponsor exhausted" in lowered
+        or "out of gas" in lowered
+    ):
         return REJECTED_SPONSOR_EXHAUSTED
     return REJECTED_INVALID_SIGNATURE
 
 
 class AnchorRelayer:
-    """Relayer off-chain Axelar GMP com normalização low-`s`, suporte `x/feepay` e telemetria."""
+    """Relayer off-chain (direto `AnchorReceipt` ou Axelar GMP) com normalização low-`s`,
+    suporte `x/feepay` e telemetria estruturada."""
 
     def __init__(
         self,
         *,
         config: AnchorRelayerConfig,
-        transport: JunoAxelarTransport,
+        transport: JunoTransport | JunoAxelarTransport,
         telemetry: RelayerTelemetry | None = None,
     ) -> None:
         validation = validate_trust_declaration(config.trust_declaration)
         if not validation.valid:
             raise ValueError(f"{validation.reason_code}: {validation.details}")
+        if config.transport_mode not in ("direct", "axelar_gmp"):
+            raise ValueError(
+                f"transport_mode inválido: {config.transport_mode!r} (esperado 'direct' ou 'axelar_gmp')"
+            )
         if config.feepay_wallet_limit < 1 or config.feepay_wallet_limit > 1_000_000:
             raise ValueError(
                 f"feepay_wallet_limit fora do intervalo [1, 1000000]: {config.feepay_wallet_limit}"
@@ -662,6 +743,26 @@ class AnchorRelayer:
         self.feepay_tx_count: int = 0
         self.pending_queue: list[tuple[EvmReceiptEvent, str, bytes]] = []
         self.tracked_receipts: dict[str, RelaySubmissionResult] = {}
+
+    def build_anchor_receipt_execute_msg(
+        self,
+        *,
+        event: EvmReceiptEvent,
+        emitter_pubkey_hex: str,
+        signature_64b: bytes,
+    ) -> dict[str, Any]:
+        """Monta `ExecuteMsg::AnchorReceipt` no formato exato de `contracts/cosmwasm/receipt-anchor/src/msg.rs`."""
+        return {
+            "anchor_receipt": {
+                "source_chain": event.source_chain,
+                "receipt_hash": event.receipt_hash,
+                "timestamp": event.timestamp,
+                "emitter_address": emitter_pubkey_hex,
+                "signature": base64.b64encode(signature_64b).decode("ascii"),
+                "model_id": event.model_id,
+                "chat_seed": event.chat_seed,
+            }
+        }
 
     def build_axelar_gmp_execute_msg(
         self,
@@ -764,20 +865,35 @@ class AnchorRelayer:
             self.tracked_receipts[event.receipt_hash] = res
             return res
 
-        execute_msg = self.build_axelar_gmp_execute_msg(
-            event=event,
-            emitter_pubkey_hex=emitter_pubkey_hex,
-            signature_64b=signature,
-        )
-
-        # 3. Submeter via Axelar GMP com `--fees 0ujuno`.
+        # 3. Submeter em modo direto (`AnchorReceipt`) ou Axelar GMP com `--fees 0ujuno`.
         try:
-            tx_resp = self.transport.submit_axelar_gmp(
-                contract_address=self.config.juno_contract_address,
-                sender_address=self.config.relayer_address,
-                execute_msg=execute_msg,
-                fee=DEFAULT_FEEPAY_ZERO_FEE,
-            )
+            if self.config.transport_mode == "direct":
+                execute_msg = self.build_anchor_receipt_execute_msg(
+                    event=event,
+                    emitter_pubkey_hex=emitter_pubkey_hex,
+                    signature_64b=signature,
+                )
+                submit_direct = getattr(self.transport, "submit_anchor_receipt", None)
+                if submit_direct is None:
+                    raise RuntimeError("transporte não implementa submit_anchor_receipt")
+                tx_resp = submit_direct(
+                    contract_address=self.config.juno_contract_address,
+                    sender_address=self.config.relayer_address,
+                    execute_msg=execute_msg,
+                    fee=DEFAULT_FEEPAY_ZERO_FEE,
+                )
+            else:
+                execute_msg = self.build_axelar_gmp_execute_msg(
+                    event=event,
+                    emitter_pubkey_hex=emitter_pubkey_hex,
+                    signature_64b=signature,
+                )
+                tx_resp = self.transport.submit_axelar_gmp(
+                    contract_address=self.config.juno_contract_address,
+                    sender_address=self.config.relayer_address,
+                    execute_msg=execute_msg,
+                    fee=DEFAULT_FEEPAY_ZERO_FEE,
+                )
         except Exception as exc:
             err_msg = str(exc)
             reason_code = _extract_rejection_code(err_msg)
