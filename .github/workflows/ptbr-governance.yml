@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: caller-ptbr-governance-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -18,7 +18,7 @@ permissions:
 jobs:
   ptbr-guard:
     name: pt-BR Governance & i18n Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ptbr-guard.yml@f104e4b6ceefff1d9857e55e16c89f602d7d34fb # ptbr-guard-v1.3.0
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ptbr-guard.yml@9427ec8024d9486036d773ced3071fb811ca287d # ptbr-guard-v1.4.0
     with:
       baseline_path: .github/ptbr-baseline.json
       config_path: .github/ptbr-guard.json

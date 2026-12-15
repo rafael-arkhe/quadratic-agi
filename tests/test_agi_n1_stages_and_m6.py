@@ -10,24 +10,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-AGI_CORE_PATH = REPO_ROOT / "packages" / "agi-core"
-if str(AGI_CORE_PATH) not in sys.path:
-    sys.path.insert(0, str(AGI_CORE_PATH))
-
-from agi_core.abi_client import AgiN1ABIRegistry  # noqa: E402
-from agi_core.compliance import (  # noqa: E402
+from agi_core.abi_client import AgiN1ABIRegistry
+from agi_core.compliance import (
     export_independent_audit_trail,
     validate_m6_compliance,
 )
-from agi_core.episodic import (  # noqa: E402
+from agi_core.episodic import (
     REASON_REJECTED_INDETERMINATE,
     HumanDecision,
     InMemoryN1EpisodicReader,
     N1Episode,
 )
-from agi_core.model_registry import ModelVersionRegistryClient  # noqa: E402
-from agi_core.safety import (  # noqa: E402
+from agi_core.model_registry import ModelVersionRegistryClient
+from agi_core.safety import (
     REASON_APPROVED,
     REASON_SAFETY_VETO,
     VETO_CONSENT_SCOPE_EXPIRED,
@@ -39,6 +34,8 @@ from agi_core.safety import (  # noqa: E402
     ConsentScopePolicy,
     N1SafetyPlaneGuard,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _h(seed: str) -> str:
