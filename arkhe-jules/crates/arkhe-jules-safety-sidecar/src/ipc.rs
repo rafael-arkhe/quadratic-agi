@@ -1,6 +1,6 @@
 use crate::{
-    AsyncSafetyPlane, HealthIpcResponse, SafetyPlaneSidecar, SidecarError, SidecarEvalRequest,
-    SidecarEvalResponse, SidecarHealthCommand, SidecarIpcRequest,
+    AsyncSafetyPlane, HealthIpcRequest, HealthIpcResponse, SafetyPlaneSidecar, SidecarError,
+    SidecarEvalRequest, SidecarEvalResponse, SidecarIpcRequest,
 };
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
@@ -16,6 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -78,14 +79,10 @@ pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, Si
 /// Constrói o `HealthRegistry` padrão do sidecar semântico (somente IPC Unix, sem TCP).
 pub fn build_sidecar_health_registry(sidecar: &Arc<SafetyPlaneSidecar>) -> HealthRegistry {
     let sidecar_check = Arc::clone(sidecar);
-    HealthRegistry::new("arkhe-jules-safety-sidecar").with_check(SyncHealthCheck::new(
-        "classifier",
-        move || {
-            let valid_weights = sidecar_check.model_weights_hash() != ContentHash([0u8; 32]);
-            let valid_key = !sidecar_check.key_id().is_empty();
-            valid_weights && valid_key
-        },
-    ))
+    HealthRegistry::new("arkhe-jules-safety-sidecar")
+        .with_check(SyncHealthCheck::new("classifier", move || {
+            sidecar_check.is_classifier_ready() && !sidecar_check.key_id().is_empty()
+        }))
 }
 
 async fn handle_sidecar_connection(
@@ -112,9 +109,9 @@ async fn handle_sidecar_connection(
         let mut line = Vec::with_capacity(1 + rest.len());
         line.push(first[0]);
         line.extend_from_slice(&rest);
-        if let Ok(SidecarHealthCommand::Health) = serde_json::from_slice(&line) {
+        if let Ok(HealthIpcRequest::Health) = serde_json::from_slice(&line) {
             let report = health.readiness().await;
-            let resp = HealthIpcResponse::from(report);
+            let resp = HealthIpcResponse::from_report(report);
             if let Ok(mut payload) = serde_json::to_vec(&resp) {
                 payload.push(b'\n');
                 let _ = tokio::time::timeout(io_timeout, async {
@@ -153,9 +150,9 @@ async fn handle_sidecar_connection(
     };
 
     match req {
-        SidecarIpcRequest::Health(SidecarHealthCommand::Health) => {
+        SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
             let report = health.readiness().await;
-            let resp = HealthIpcResponse::from(report);
+            let resp = HealthIpcResponse::from_report(report);
             if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
                 let _ =
                     write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES, io_timeout).await;
@@ -235,12 +232,16 @@ impl UnixSafetyPlaneClient {
         let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket_path))
             .await
             .map_err(|_| SidecarError::Timeout)??;
-        let req = SidecarIpcRequest::Health(SidecarHealthCommand::Health);
-        let req_bytes = serde_json::to_vec(&req)?;
+        let req_bytes = serde_json::to_vec(&HealthIpcRequest::Health)?;
         write_frame(&mut stream, &req_bytes, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp_bytes = read_frame(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
         let resp: HealthIpcResponse = serde_json::from_slice(&resp_bytes)?;
         Ok(resp)
+    }
+
+    /// Queries the sidecar's live readiness and classifier health over its Unix socket.
+    pub async fn health(&self) -> Result<HealthIpcResponse, SidecarError> {
+        self.check_health().await
     }
 
     pub async fn evaluate_raw(

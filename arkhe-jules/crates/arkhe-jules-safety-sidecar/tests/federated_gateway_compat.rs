@@ -79,13 +79,12 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
         60,
     ));
 
-    let mut keys = TrustedKeyRegistry::new();
+    let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash()).unwrap();
     keys.register(
         "sidecar-1",
         SignerRole::SafetyPlane,
         sidecar.verifying_key(),
     );
-    keys.set_pinned_model_weights_hash(Some(sidecar.model_weights_hash()));
 
     let gateway_key = SigningKey::from_bytes(&[0x44u8; 32]);
     let estop_active = Arc::new(AtomicBool::new(false));

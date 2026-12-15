@@ -14,14 +14,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
 
-pub use arkhe_health::ipc::HealthIpcResponse;
+pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
     SemanticModelWeights,
 };
 pub use ipc::{
-    bind_sidecar_unix_listener, run_sidecar_unix_server, run_sidecar_unix_server_with_shutdown,
-    UnixSafetyPlaneClient, DEFAULT_SIDECAR_DRAIN_TIMEOUT, DEFAULT_SIDECAR_TIMEOUT,
+    bind_sidecar_unix_listener, build_sidecar_health_registry, run_sidecar_unix_server,
+    run_sidecar_unix_server_with_shutdown, UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT,
+    DEFAULT_SIDECAR_DRAIN_TIMEOUT, DEFAULT_SIDECAR_TIMEOUT,
 };
 pub use lease::{
     LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
@@ -46,11 +47,7 @@ pub enum SidecarError {
 }
 
 /// Comando IPC de verificação de prontidão/saúde do sidecar (CG-7, somente UDS).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum SidecarHealthCommand {
-    Health,
-}
+pub type SidecarHealthCommand = HealthIpcRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarEvalRequest {
@@ -62,7 +59,7 @@ pub struct SidecarEvalRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SidecarIpcRequest {
-    Health(SidecarHealthCommand),
+    Health(HealthIpcRequest),
     Evaluate(SidecarEvalRequest),
 }
 
@@ -128,6 +125,11 @@ impl SafetyPlaneSidecar {
 
     pub fn model_weights_hash(&self) -> ContentHash {
         self.classifier.weights_hash()
+    }
+
+    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
+    pub fn is_classifier_ready(&self) -> bool {
+        self.classifier.weights_hash() != ContentHash([0u8; 32])
     }
 
     /// Evaluates `intent` using schema validation + pinned semantic classifier and

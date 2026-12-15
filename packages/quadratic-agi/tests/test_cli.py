@@ -182,3 +182,93 @@ def test_cli_gate_approves_and_denies(
     err_deny = capsys.readouterr().err
     assert rc_deny == 1
     assert "NEGADO" in err_deny
+
+
+def test_cli_parser_and_subcommand_dispatch_smoke(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Smoke test de construção do parser e despacho dos subcomandos gl, audit e gate."""
+    gl_calls: list[bool] = []
+    monkeypatch.setattr(cli, "gillot_langevin_reference", lambda: gl_calls.append(True))
+    assert cli.main(["gl"]) == 0
+    assert gl_calls == [True]
+
+    audit_calls: list[int] = []
+    monkeypatch.setattr(
+        cli,
+        "audit",
+        lambda k, **kwargs: audit_calls.append(k) or {"agl_certified": True, "bound_violations": 0},
+    )
+    assert cli.main(["audit", "--k", "3", "--quiet"]) == 0
+    assert audit_calls == [3]
+
+    bundle_path = tmp_path / "smoke_bundle.json"
+    bundle_path.write_text(json.dumps({"steps": []}), encoding="utf-8")
+
+    gate_calls: list[dict[str, object]] = []
+
+    class _StubBridgeClient:
+        def __init__(self, config: gov_mod.CognitionBridgeConfig) -> None:
+            self.config = config
+
+        def verify_and_gate(
+            self,
+            *,
+            checkpoint_digest: str,
+            profile: gov_mod.MetacognitiveProfile,
+            constraint_outcomes: dict[str, gov_mod.VerificationOutcome],
+            evidence_bundle: dict[str, object],
+            external_goal: str | None = None,
+        ) -> gov_mod.GateVerificationResult:
+            gate_calls.append(
+                {
+                    "runtime_id": self.config.runtime_id,
+                    "checkpoint_digest": checkpoint_digest,
+                    "external_goal": external_goal,
+                    "evidence_bundle": evidence_bundle,
+                }
+            )
+            return gov_mod.GateVerificationResult(
+                allowed=True,
+                checkpoint_digest=checkpoint_digest,
+                accumulator_hash="b" * 64,
+                winding_index=0,
+                cognitive_decision=gov_mod.CognitiveDecision(
+                    anchor="NOMINAL_ACTIVE",
+                    action="MAINTAIN_STEADY_STATE",
+                    saturation=0.2,
+                    goal="MAINTAIN_STABILITY",
+                    prediction_error=0.05,
+                    horizon=1,
+                    l4_gate_allowed=True,
+                ),
+                lease_id="smoke-lease-1",
+                ledger_entry_hash="c" * 64,
+                policy_digest="d" * 64,
+            )
+
+    monkeypatch.setattr(cli, "CognitionBridgeClient", _StubBridgeClient)
+
+    rc_gate = cli.main(
+        [
+            "gate",
+            "--bundle",
+            str(bundle_path),
+            "--checkpoint-digest",
+            "a" * 64,
+            "--runtime-id",
+            "smoke-runtime",
+            "--external-goal",
+            "VERIFY_SMOKE",
+            "--json",
+        ]
+    )
+    gate_out = json.loads(capsys.readouterr().out)
+    assert rc_gate == 0
+    assert gate_out["allowed"] is True
+    assert gate_out["checkpoint_digest"] == "a" * 64
+    assert len(gate_calls) == 1
+    assert gate_calls[0]["runtime_id"] == "smoke-runtime"
+    assert gate_calls[0]["external_goal"] == "VERIFY_SMOKE"
