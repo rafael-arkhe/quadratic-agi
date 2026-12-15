@@ -27,7 +27,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -228,7 +228,7 @@ def verify_evaluation_receipt(
     }
 
 
-class VerificationOutcome(str, Enum):
+class VerificationOutcome(StrEnum):
     """Resultado de verificação metacognitiva ou teleológica."""
 
     PASS = "pass"
@@ -757,6 +757,8 @@ class CognitionBridgeConfig:
     pinned_sidecar_pubkey_hex: str | None = None
     sidecar_timeout_secs: float = 10.0
     trusted_rsi_pubkeys: tuple[str, ...] = ()
+    trusted_evaluator_pubkeys: tuple[str, ...] = ()
+    revoked_evaluator_pubkeys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         effective_policy = self.policy
@@ -822,6 +824,14 @@ class CognitionBridgeConfig:
         trusted_rsi_pubkeys = tuple(
             entry.strip().lower() for entry in raw_rsi_pubkeys.split(",") if entry.strip()
         )
+        raw_eval_pubkeys = os.environ.get("ARKHE_TRUSTED_EVALUATOR_PUBKEYS", "").strip()
+        trusted_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_eval_pubkeys.split(",") if entry.strip()
+        )
+        raw_revoked_eval_pubkeys = os.environ.get("ARKHE_REVOKED_EVALUATOR_PUBKEYS", "").strip()
+        revoked_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_revoked_eval_pubkeys.split(",") if entry.strip()
+        )
 
         return cls(
             runtime_id=runtime_id,
@@ -834,6 +844,8 @@ class CognitionBridgeConfig:
             max_prediction_error=max_prediction_error,
             trusted_nostr_pubkeys=trusted_nostr_pubkeys,
             trusted_rsi_pubkeys=trusted_rsi_pubkeys,
+            trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
+            revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
         )
 
 
@@ -1106,7 +1118,7 @@ def _verify_rsi_evidence_via_ipc(
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
             "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
-            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+            "compile `rafael-arkhe/quadratic-agi/crates/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
         )
 
     if isinstance(bundle, str):
@@ -1270,7 +1282,7 @@ def verify_rsi_evidence(
 
     raise GovernanceLeaseError(
         "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
-        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        "compile `rafael-arkhe/quadratic-agi/crates/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
     )
 
 
@@ -1529,7 +1541,7 @@ class CognitionBridgeClient:
                 verify_kwargs["policy"] = self.config.policy
             if "bridge_config" in verify_params:
                 verify_kwargs["bridge_config"] = self.config
-            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
+            verify_rsi_evidence(evidence_bundle, **verify_kwargs)
             _verify_evidence_claim_bindings(
                 checkpoint_digest=checkpoint_digest,
                 profile=profile,
@@ -1600,19 +1612,14 @@ class CognitionBridgeClient:
 
         self._seq += 1
         policy_digest = self.config.policy.digest()
-        lease_id = str(verified_lease["lease_id"])
-        steps = (
-            evidence_bundle.get("steps", [])
-            if isinstance(evidence_bundle, Mapping)
-            else []
-        )
+        steps = evidence_bundle.get("steps", []) if isinstance(evidence_bundle, Mapping) else []
         return GateVerificationResult(
             allowed=True,
             checkpoint_digest=checkpoint_digest,
-            accumulator_hash=str(verified_lease.get("evidence_hash", verified["accumulator_hash"])),
-            winding_index=len(steps) if isinstance(steps, Sequence) else int(verified.get("winding_index", 0)),
+            accumulator_hash=str(verified_lease.get("evidence_hash", "")),
+            winding_index=len(steps) if isinstance(steps, Sequence) else 0,
             cognitive_decision=decision,
-            lease_id=lease_id,
+            lease_id=str(verified_lease["lease_id"]),
             ledger_entry_hash=str(verified_lease["ledger_entry_hash"]),
             policy_digest=policy_digest,
             evaluator_receipt_hash=evaluator_receipt_hash,
