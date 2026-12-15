@@ -367,7 +367,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-mmr",
+ "arkhe-mmr 0.2.0",
  "arkhe-verify-primitives",
  "blake3",
  "ed25519-dalek",
@@ -384,7 +384,7 @@ dependencies = [
 name = "arkhe-evidence-client"
 version = "0.1.0"
 dependencies = [
- "arkhe-mmr",
+ "arkhe-mmr 0.2.0",
  "blake3",
  "ed25519-dalek",
  "fips204",
@@ -630,7 +630,7 @@ name = "arkhe-jules-wormgraph"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
- "arkhe-mmr",
+ "arkhe-mmr 0.2.0",
  "hex",
 ]
 
@@ -651,6 +651,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mmr"
+version = "0.3.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+]
+
+[[package]]
 name = "arkhe-observability"
 version = "0.1.0"
 dependencies = [
@@ -667,6 +677,7 @@ version = "0.1.0"
 source = "git+https://www.github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd#137a0be12491696a2005e636ef8ae7aee22590bd"
 dependencies = [
  "fips204",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -792,7 +803,9 @@ version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b196b3b2b1ad0be9043c8968412#ed9f2a4918998b196b3b2b1ad0be9043c8968412"
 dependencies = [
  "arkhe-core",
- "arkhe-mmr",
+ "arkhe-mmr 0.3.0",
+ "arkhe-spdx-eval",
+ "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
  "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
@@ -858,7 +871,9 @@ version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b196b3b2b1ad0be9043c8968412#ed9f2a4918998b196b3b2b1ad0be9043c8968412"
 dependencies = [
  "arkhe-core",
- "arkhe-mmr",
+ "arkhe-mmr 0.3.0",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
@@ -3265,7 +3280,7 @@ dependencies = [
  "arkhe-evidence-client",
  "arkhe-evidence-service",
  "arkhe-governance",
- "arkhe-mmr",
+ "arkhe-mmr 0.2.0",
  "arkhe-rfc0002-attestation",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-verify",
