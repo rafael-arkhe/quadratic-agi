@@ -1,8 +1,8 @@
-# AGIEVM Verifier (Stage 0)
+# AGIEVM Verifier (S3 — Zero-`web3`, Zero-`arkhe`)
 
-Cliente Python leve (S1/S3) e verificador independente de recibos do **AGIEVM Stage 0** usando JSON-RPC puro (`urllib.request`) e apenas duas dependências criptográficas mínimas (`eth-hash[pycryptodome]` e `eth-keys`), sem `web3`, sem Rust e sem `maturin`.
+Verificador independente **S3** de recibos do **AGIEVM** usando JSON-RPC puro (`urllib.request`) e apenas duas dependências criptográficas mínimas (`eth-hash[pycryptodome]` e `eth-keys`), sem `web3`, sem `arkhe`, sem Rust e sem `maturin`.
 
-Os contratos Solidity canônicos (`IChatModel`, `ActionGate`, `ModelRegistry`, `ECDSAVerifier`, `SafetyPlaneStub`) permanecem exclusivamente em `rafael-arkhe/arkhe-chain/contracts/agievm/`.
+Os contratos Solidity canônicos permanecem exclusivamente em `rafael-arkhe/arkhe-chain/contracts/agievm/`. Os 7 artefatos ABI `agievm-abi-v1` sincronizados em `src/agievm_verifier/abi/` derivam automaticamente todos os seletores e tópicos de eventos e são validados contra drift por `scripts/check_agievm_abi_drift.py`.
 
 ## Instalação
 
@@ -10,18 +10,33 @@ Os contratos Solidity canônicos (`IChatModel`, `ActionGate`, `ModelRegistry`, `
 pip install -e tools/agievm_verifier[dev]
 ```
 
-## Execução dos Testes do Caminho de Portão (S1/S2/S3)
+## Execução dos Testes
 
 ```bash
 pytest tools/agievm_verifier/tests/test_gate_path.py -v
 ```
 
-## Verificação Independente de Recibos (`verify_receipt.py`)
+## Verificador Unificado S3 (`verify_receipt.py`)
 
-O script `tools/agievm_verifier/verify_receipt.py` é autocontido e não importa nenhum módulo `arkhe`. Ele consulta `eth_getTransactionReceipt` e `eth_call` diretamente via JSON-RPC, rederiva `chat_seed` e `model_id` do evento `ReceiptAnchored`, resolve o endereço do modelo no `ModelRegistry` e valida `IChatModel.replay(bytes, bytes32)`:
+`tools/agievm_verifier/verify_receipt.py` é o único verificador CLI S3 do repositório e suporta 4 modos via `--mode`:
+
+1. **`stage0` (padrão)**: `ActionGate` Stage 0 (`ReceiptAnchored` 8 campos + `ModelRegistry.resolve` + `IChatModel.replay`).
+2. **`stage1`**: `WormGraphReceiptAnchor` (`ReceiptAnchored` 6 campos via `eth_getLogs` + cadeia `parentHash` + MMR Keccak-256 + `IChatModel.replay`).
+3. **`stage3`**: `ActionGate` Stage 3 (`executeAction` skill-bound 10 campos ou `executeTypedAction` 11 campos via `ActionReceiptAnchored` + `IChatModel.replay`).
+4. **`offline-mmr`**: verificação offline de bundle de recibo `ActionGate` + prova de inclusão AKG-MMR-v2 (BLAKE3-256 em Python puro).
+
+Exemplos de uso:
 
 ```bash
-python3 tools/agievm_verifier/verify_receipt.py \
-  --rpc-url http://127.0.0.1:8545 \
-  --receipt /caminho/para/recibo.json
+# Stage 0 (padrão)
+python3 tools/agievm_verifier/verify_receipt.py --mode stage0 --rpc-url http://127.0.0.1:8545 --receipt recibo.json
+
+# Stage 1 (WormGraphReceiptAnchor)
+python3 tools/agievm_verifier/verify_receipt.py --mode stage1 --rpc-url http://127.0.0.1:8545 --anchor-address 0x...
+
+# Stage 3 (skill-bound 10 campos ou typed 11 campos)
+python3 tools/agievm_verifier/verify_receipt.py --mode stage3 --rpc-url http://127.0.0.1:8545 --receipt recibo_stage3.json
+
+# Offline AKG-MMR-v2 (sem RPC)
+python3 tools/agievm_verifier/verify_receipt.py --mode offline-mmr --bundle bundle_mmr.json
 ```

@@ -1,31 +1,23 @@
-[tool.uv]
-# `boolcrypt` é uma dependência de pesquisa (SageMath/fora do PyPI) declarada
-# como extra opcional em `quadratic-agi`; excluí-la da resolução do uv mantém
-# `uv.lock` reproduzível sem remover o extra `[boolcrypt]` do pacote.
-exclude-dependencies = ["boolcrypt"]
-
-[tool.uv.workspace]
-members = [
-    "packages/agi-core",
-    "packages/agievm-client",
-    "packages/arkhe-attestation",
-    "packages/q-agi",
-    "packages/quadratic-agi",
-    "tools/cross_verification",
-    "tools/agievm_verifier",
-    "causal-topological-blockchain",
+[project]
+name = "quadratic-agi-python-consumer"
+version = "0.1.0"
+description = "Consumidor versionado da camada Python unificada (arkhe-ecosystem + arkhe-native) publicada por rafael-arkhe/arkhe-chain."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "arkhe-ecosystem>=0.1.0,<0.2.0",
 ]
+
+[project.optional-dependencies]
+cpsat = ["arkhe-ecosystem[cpsat]>=0.1.0,<0.2.0"]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+
+[tool.uv.sources]
+arkhe-ecosystem = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", tag = "v0.1.0" }
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
-
-[dependency-groups]
-dev = [
-    "blake3>=1.0.0",
-    "mypy==2.4.1",
-    "pytest>=8.0",
-    "ruff==0.17.6",
-    "scipy>=1.15.3",
+markers = [
+    "anvil_integration: testes de integração AGI-N1 contra bytecode real de arkhe-chain em Anvil (requer Foundry).",
 ]
 
 [tool.mypy]

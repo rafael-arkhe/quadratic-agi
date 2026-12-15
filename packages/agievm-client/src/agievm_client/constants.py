@@ -1,6 +1,8 @@
-"""Constantes canônicas do protocolo AGIEVM Stage 0."""
+"""Constantes canônicas do protocolo AGIEVM (Stages 0 a 3)."""
 
 from __future__ import annotations
+
+from enum import IntEnum
 
 from web3 import Web3
 
@@ -12,26 +14,46 @@ ARBITRUM_SEPOLIA_CHAIN_ID: int = 421614
 ANVIL_DEFAULT_CHAIN_ID: int = 31337
 
 
+class ActionType(IntEnum):
+    """Espelho canônico do enum `ActionGate.ActionType`."""
+
+    CHAT = 0
+    TOOL_CALL = 1
+
+
 def _keccak_str(value: str) -> bytes:
     return bytes(Web3.keccak(text=value))
 
 
 class ReasonCodes:
-    """Códigos de decisão e esquemas de assinatura idênticos a ReasonCodes.sol."""
+    """Códigos de decisão e esquemas de assinatura idênticos a `ReasonCodes.sol`."""
 
     APPROVED: bytes = _keccak_str("APPROVED")
+    SAFETY_VETO: bytes = _keccak_str("SAFETY_VETO")
     REJECTED_SAFETY_PLANE: bytes = _keccak_str("REJECTED_SAFETY_PLANE")
+    REJECTED_GUARDIAN_PAUSED: bytes = _keccak_str("REJECTED_GUARDIAN_PAUSED")
+    REJECTED_RATE_LIMIT: bytes = _keccak_str("REJECTED_RATE_LIMIT")
+    REJECTED_POLICY_VIOLATION: bytes = _keccak_str("REJECTED_POLICY_VIOLATION")
+    REJECTED_MODEL_NOT_ALLOWED: bytes = _keccak_str("REJECTED_MODEL_NOT_ALLOWED")
+    REJECTED_CIRCUIT_BREAKER: bytes = _keccak_str("REJECTED_CIRCUIT_BREAKER")
+    REJECTED_INDETERMINATE: bytes = _keccak_str("REJECTED_INDETERMINATE")
     REJECTED_UNSUPPORTED_SIGNATURE_SCHEME: bytes = _keccak_str(
         "REJECTED_UNSUPPORTED_SIGNATURE_SCHEME"
     )
     REJECTED_INVALID_SIGNATURE: bytes = _keccak_str("REJECTED_INVALID_SIGNATURE")
+    REJECTED_HIGH_S_SIGNATURE: bytes = _keccak_str("REJECTED_HIGH_S_SIGNATURE")
     REJECTED_REPLAY_NONCE: bytes = _keccak_str("REJECTED_REPLAY_NONCE")
     REJECTED_UNKNOWN_MODEL: bytes = _keccak_str("REJECTED_UNKNOWN_MODEL")
+    REJECTED_UNPINNED_SKILL: bytes = _keccak_str("REJECTED_UNPINNED_SKILL")
+    REJECTED_REVOKED_SKILL: bytes = _keccak_str("REJECTED_REVOKED_SKILL")
+    REJECTED_SKILL_HASH_MISMATCH: bytes = _keccak_str("REJECTED_SKILL_HASH_MISMATCH")
 
     SCHEME_ECDSA_SECP256K1: bytes = _keccak_str("ECDSA_SECP256K1")
+    SCHEME_EIP1271: bytes = _keccak_str("EIP1271")
+    SCHEME_P256_SECP256R1: bytes = _keccak_str("P256_SECP256R1")
     SCHEME_ED25519: bytes = _keccak_str("ED25519")
 
 
-DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage0-v0.1.0")
-DEFAULT_POLICY_ID: bytes = _keccak_str("policy-stage0-default")
+DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage3-v1.0.0")
+DEFAULT_POLICY_ID: bytes = _keccak_str("policy-stage3-default")
 DEFAULT_MODEL_ID: bytes = _keccak_str("chatevm-mock-v0")

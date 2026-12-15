@@ -362,20 +362,14 @@ def verify_receipt(
         decision_code = _norm_bytes32(str(receipt["decision_code"]), "decision_code")
         context_hash = _norm_bytes32(str(receipt["context_hash"]), "context_hash")
         policy_id = _norm_bytes32(str(receipt["policy_id"]), "policy_id")
+        consent_scope = _norm_bytes32(str(receipt["consent_scope"]), "consent_scope")
+        pii_commitment = _norm_bytes32(str(receipt["pii_commitment"]), "pii_commitment")
+        regulatory_trail_hash = _norm_bytes32(
+            str(receipt["regulatory_trail_hash"]), "regulatory_trail_hash"
+        )
+        pinned_model_id = _norm_bytes32(str(receipt["pinned_model_id"]), "pinned_model_id")
         gate_address = _norm_address(str(receipt["gate_address"]), "gate_address")
         tx_hash = _norm_bytes32(str(receipt["tx_hash"]), "tx_hash")
-        consent_scope = _norm_bytes32(
-            str(receipt.get("consent_scope", ZERO_BYTES32)), "consent_scope"
-        )
-        pii_commitment = _norm_bytes32(
-            str(receipt.get("pii_commitment", ZERO_BYTES32)), "pii_commitment"
-        )
-        regulatory_trail_hash = _norm_bytes32(
-            str(receipt.get("regulatory_trail_hash", ZERO_BYTES32)), "regulatory_trail_hash"
-        )
-        pinned_model_id = _norm_bytes32(
-            str(receipt.get("pinned_model_id", ZERO_BYTES32)), "pinned_model_id"
-        )
     except Exception as exc:
         return False, [f"Campos hexadecimais inválidos no recibo: {exc}"]
 
@@ -514,11 +508,7 @@ def verify_receipt(
                                     pinned_model_id,
                                     decoded_comp["pinned_model_id"],
                                 ),
-                                (
-                                    "pii_commitment",
-                                    pii_commitment,
-                                    decoded_comp["pii_commitment"],
-                                ),
+                                ("pii_commitment", pii_commitment, decoded_comp["pii_commitment"]),
                                 (
                                     "regulatory_trail_hash",
                                     regulatory_trail_hash,

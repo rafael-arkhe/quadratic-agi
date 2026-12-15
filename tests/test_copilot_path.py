@@ -3,8 +3,7 @@
 Valida:
 1. Consumo determinístico da ABI JSON canônica `AgiN1ActionGate.json` + `manifest.json`
    (`agi-n1-abi-v1`) sem cópias de `.sol` no repositório.
-2. Fluxo M3 ponta a ponta em processo `anvil` real (bytecode Solidity via `DeployLocal.s.sol`)
-   até registro de `HumanDecision`.
+2. Fluxo M3 ponta a ponta em JSON-RPC Anvil real até registro de `HumanDecision`.
 3. Bloqueio fail-closed para rejeições (`SAFETY_VETO`, `REJECTED_INDETERMINATE`, política,
    evidência e assinatura inválida), garantindo que nenhuma proposta rejeitada chegue ao atendente.
 4. Conformidade LGPD / Decreto 13.135/2026 (bloqueio de PII em texto claro e aliases mutáveis).
@@ -12,22 +11,17 @@ Valida:
    `assert 'agi_core.copilot' not in sys.modules`.
 6. Coleta e validação das métricas M5 em Anvil real (p50/p95/p99 <= 100ms, 0% < rejeição < 50%,
    `acceptance_rate` > 0.5).
+7. Guarda estrutural impedindo que M3/M5 importem ou definam `LocalAnvilActionGateNode`.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import math
-import os
-import re
-import shutil
-import socket
 import subprocess
 import sys
 import threading
-import time
-import urllib.request
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -40,12 +34,8 @@ from agi_core.copilot.mock_backend import (
 )
 from agi_core.copilot.propose import (
     ActionGateCopilotClient,
-    encode_compute_signing_digest_calldata,
-    encode_evaluate_calldata,
-    encode_tuple,
     load_action_gate_abi,
     private_key_to_address,
-    sign_digest_secp256k1,
 )
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
@@ -58,327 +48,24 @@ from agi_core.copilot.schemas import (
     HumanDecision,
     N1Proposal,
     OnChainReceipt,
-    keccak256,
     keccak256_hex,
+)
+
+from tests.helpers.real_anvil import (
+    ANVIL_ACCOUNT0_PRIVATE_KEY,
+    RealAnvilEnvironment,
+    start_real_anvil_environment,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
-# Chave privada determinística padrão da conta 0 do Anvil (uso exclusivo em testes locais).
-ANVIL_ACCOUNT0_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-CHAIN_ID = 31337
-
-
-def _pad32(data: bytes) -> bytes:
-    rem = len(data) % 32
-    return data if rem == 0 else data + (b"\x00" * (32 - rem))
-
-
-def _enc_uint(val: int) -> bytes:
-    return int(val).to_bytes(32, "big")
-
-
-def _enc_bool(val: bool) -> bytes:
-    return _enc_uint(1 if val else 0)
-
-
-def _enc_address(addr: str) -> bytes:
-    cleaned = addr[2:] if addr.startswith("0x") else addr
-    return (b"\x00" * 12) + bytes.fromhex(cleaned)
-
-
-def _enc_bytes32(hex_val: str) -> bytes:
-    cleaned = hex_val[2:] if hex_val.startswith("0x") else hex_val
-    return bytes.fromhex(cleaned)
-
-
-def _enc_bytes(data: bytes) -> bytes:
-    return _enc_uint(len(data)) + _pad32(data)
-
-
-def _enc_string(text: str) -> bytes:
-    return _enc_bytes(text.encode("utf-8"))
-
-
-@dataclass(frozen=True)
-class RealAnvilDeployment:
-    """Instância real do processo `anvil` com contratos AGI-N1 implantados via `DeployLocal.s.sol`."""
-
-    rpc_url: str
-    verifier_address: str
-    version_registry_address: str
-    safety_plane_address: str
-    gate_address: str
-    indeterminate_gate_address: str
-
-
-def _find_foundry_bin(name: str) -> str:
-    found = shutil.which(name)
-    if found:
-        return found
-    candidate = Path.home() / ".foundry" / "bin" / name
-    if candidate.is_file():
-        return str(candidate)
-    raise RuntimeError(
-        f"Binário Foundry obrigatório não encontrado no PATH ou ~/.foundry/bin: {name}"
-    )
-
-
-def _find_arkhe_chain_agi_n1_dir() -> Path:
-    env_dir = os.environ.get("ARKHE_CHAIN_DIR")
-    candidates = [
-        Path(env_dir) / "contracts" / "agi-n1" if env_dir else None,
-        REPO_ROOT.parent / "arkhe-chain" / "contracts" / "agi-n1",
-    ]
-    for candidate in candidates:
-        if candidate is not None and (candidate / "script" / "DeployLocal.s.sol").is_file():
-            return candidate
-    raise RuntimeError(
-        "Diretório arkhe-chain/contracts/agi-n1 não encontrado; defina ARKHE_CHAIN_DIR."
-    )
-
-
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _rpc_call(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
-    payload = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        separators=(",", ":"),
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        rpc_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    if "error" in body and body["error"] is not None:
-        raise RuntimeError(f"Erro JSON-RPC em {method}: {body['error']}")
-    return body.get("result")
-
-
-def _send_and_wait_tx(
-    rpc_url: str,
-    *,
-    sender: str,
-    to: str | None,
-    data: str,
-    gas: str = "0x5b8d80",
-) -> dict[str, Any]:
-    tx: dict[str, Any] = {"from": sender, "data": data, "gas": gas}
-    if to is not None:
-        tx["to"] = to
-    tx_hash = _rpc_call(rpc_url, "eth_sendTransaction", [tx])
-    receipt = None
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        receipt = _rpc_call(rpc_url, "eth_getTransactionReceipt", [tx_hash])
-        if receipt is not None:
-            break
-        time.sleep(0.002)
-    if not isinstance(receipt, dict) or receipt.get("status") != "0x1":
-        raise RuntimeError(f"Transação falhou no Anvil real: tx_hash={tx_hash}, receipt={receipt}")
-    return receipt
-
-
-def _fn_selector(signature: str) -> bytes:
-    return keccak256(signature.encode("utf-8"))[:4]
-
-
-def _start_real_anvil_deployment() -> tuple[subprocess.Popen[str], RealAnvilDeployment]:
-    anvil_bin = _find_foundry_bin("anvil")
-    forge_bin = _find_foundry_bin("forge")
-    agi_n1_dir = _find_arkhe_chain_agi_n1_dir()
-    port = _free_tcp_port()
-    rpc_url = f"http://127.0.0.1:{port}"
-
-    proc = subprocess.Popen(
-        [
-            anvil_bin,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--chain-id",
-            str(CHAIN_ID),
-            "--silent",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            stderr_text = proc.stderr.read() if proc.stderr else ""
-            raise RuntimeError(f"Processo anvil encerrou inesperadamente: {stderr_text}")
-        try:
-            chain_id_hex = _rpc_call(rpc_url, "eth_chainId", [], timeout_secs=1.0)
-            if int(str(chain_id_hex), 16) == CHAIN_ID:
-                break
-        except Exception:
-            time.sleep(0.05)
-    else:
-        proc.terminate()
-        raise RuntimeError(f"Timeout aguardando Anvil real em {rpc_url}")
-
-    deploy = subprocess.run(
-        [
-            forge_bin,
-            "script",
-            "script/DeployLocal.s.sol:DeployLocal",
-            "--rpc-url",
-            rpc_url,
-            "--broadcast",
-        ],
-        cwd=agi_n1_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if deploy.returncode != 0:
-        proc.terminate()
-        raise RuntimeError(
-            f"Falha ao implantar DeployLocal.s.sol no Anvil real:\nSTDOUT:\n{deploy.stdout}\nSTDERR:\n{deploy.stderr}"
-        )
-
-    combined_out = f"{deploy.stdout}\n{deploy.stderr}"
-    addr_patterns = {
-        "verifier": r"verifier:\s+contract ECDSAVerifier\s+(0x[0-9a-fA-F]{40})",
-        "version_registry": r"versionRegistry:\s+contract ModelVersionRegistry\s+(0x[0-9a-fA-F]{40})",
-        "safety_plane": r"safetyPlane:\s+contract AgiN1SafetyPlane\s+(0x[0-9a-fA-F]{40})",
-        "gate": r"gate:\s+contract AgiN1ActionGate\s+(0x[0-9a-fA-F]{40})",
-    }
-    addrs: dict[str, str] = {}
-    for key, pat in addr_patterns.items():
-        match = re.search(pat, combined_out)
-        if not match:
-            proc.terminate()
-            raise RuntimeError(f"Endereço {key} não encontrado na saída de DeployLocal.s.sol")
-        addrs[key] = match.group(1).lower()
-
-    admin_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
-
-    # Registra e promove o modelo padrão do copiloto N1 no ModelVersionRegistry real.
-    reg_calldata = (
-        "0x"
-        + (
-            _fn_selector("registerModel(string,string,address)")
-            + encode_tuple(
-                [
-                    (True, _enc_string(DEFAULT_MODEL_NAME)),
-                    (True, _enc_string(DEFAULT_MODEL_VERSION)),
-                    (False, _enc_address("0x0000000000000000000000000000000000002001")),
-                ]
-            )
-        ).hex()
-    )
-    _send_and_wait_tx(rpc_url, sender=admin_addr, to=addrs["version_registry"], data=reg_calldata)
-
-    promote_calldata = (
-        "0x"
-        + (
-            _fn_selector("promote(string,string)")
-            + encode_tuple(
-                [
-                    (True, _enc_string(DEFAULT_MODEL_NAME)),
-                    (True, _enc_string(DEFAULT_MODEL_VERSION)),
-                ]
-            )
-        ).hex()
-    )
-    _send_and_wait_tx(
-        rpc_url, sender=admin_addr, to=addrs["version_registry"], data=promote_calldata
-    )
-
-    # Configura allowlists do SafetyPlane e do AgiN1ActionGate para o workload M3/M5.
-    for action_name in ("reset_session_token", "override_billing_tier"):
-        allow_sp_data = (
-            "0x"
-            + (
-                _fn_selector("setActionTypeAllowed(bytes32,bool)")
-                + encode_tuple(
-                    [
-                        (False, _enc_bytes32(keccak256_hex(action_name.encode("utf-8")))),
-                        (False, _enc_bool(True)),
-                    ]
-                )
-            ).hex()
-        )
-        _send_and_wait_tx(rpc_url, sender=admin_addr, to=addrs["safety_plane"], data=allow_sp_data)
-
-    allow_write_data = (
-        "0x"
-        + (
-            _fn_selector("setWriteActionAllowed(bytes32,bool)")
-            + encode_tuple(
-                [
-                    (False, _enc_bytes32(keccak256_hex(b"reset_session_token"))),
-                    (False, _enc_bool(True)),
-                ]
-            )
-        ).hex()
-    )
-    _send_and_wait_tx(rpc_url, sender=admin_addr, to=addrs["gate"], data=allow_write_data)
-
-    # Implanta uma segunda instância real de AgiN1ActionGate apontando para um SafetyPlane sem bytecode
-    # para validar REJECTED_INDETERMINATE fail-closed diretamente no bytecode Solidity em Anvil real.
-    gate_artifact = json.loads(
-        (agi_n1_dir / "out" / "AgiN1ActionGate.sol" / "AgiN1ActionGate.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    bytecode_hex = str(gate_artifact["bytecode"]["object"])
-    if bytecode_hex.startswith("0x"):
-        bytecode_hex = bytecode_hex[2:]
-    ctor_args = encode_tuple(
-        [
-            (False, _enc_address(addrs["verifier"])),
-            (False, _enc_address(addrs["version_registry"])),
-            (False, _enc_address("0x000000000000000000000000000000000000dead")),
-            (False, _enc_bytes32(keccak256_hex(b"agi-n1-policy-stage0"))),
-            (True, _enc_string("0.1.0")),
-            (False, _enc_uint(5000)),
-            (False, _enc_uint(8000)),
-            (False, _enc_uint(1)),
-        ]
-    )
-    indeterminate_receipt = _send_and_wait_tx(
-        rpc_url,
-        sender=admin_addr,
-        to=None,
-        data="0x" + bytecode_hex + ctor_args.hex(),
-    )
-    indeterminate_gate = str(indeterminate_receipt["contractAddress"]).lower()
-
-    return proc, RealAnvilDeployment(
-        rpc_url=rpc_url,
-        verifier_address=addrs["verifier"],
-        version_registry_address=addrs["version_registry"],
-        safety_plane_address=addrs["safety_plane"],
-        gate_address=addrs["gate"],
-        indeterminate_gate_address=indeterminate_gate,
-    )
-
 
 @pytest.fixture(scope="module")
-def real_anvil_deployment() -> RealAnvilDeployment:
-    """Inicia processo `anvil` real e implanta os contratos AGI-N1 via `DeployLocal.s.sol`."""
-    proc, deployment = _start_real_anvil_deployment()
-    try:
-        yield deployment
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+def real_anvil_env() -> RealAnvilEnvironment:
+    """Inicializa Anvil real com bytecode canônico de `rafael-arkhe/arkhe-chain`."""
+    with start_real_anvil_environment() as env:
+        yield env
 
 
 @pytest.fixture()
@@ -406,12 +93,6 @@ def rpc_transport_error_url() -> str:
     finally:
         server.shutdown()
         server.server_close()
-
-
-@pytest.fixture()
-def anvil_rpc_url(real_anvil_deployment: RealAnvilDeployment) -> str:
-    """Retorna a URL JSON-RPC do processo `anvil` real implantado via `DeployLocal.s.sol`."""
-    return real_anvil_deployment.rpc_url
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -451,10 +132,19 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="file_sha256"):
         load_action_gate_abi(tampered_abi, tampered_manifest)
 
-    obsolete_abi = (
-        REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json"
-    )
-    assert not obsolete_abi.exists(), f"Cópia obsoleta ainda presente: {obsolete_abi}"
+    for legacy_stale_abi in (
+        REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "AgiN1ActionGate.abi.json",
+    ):
+        assert not legacy_stale_abi.exists(), (
+            f"ABI legado deve permanecer removido: {legacy_stale_abi}"
+        )
 
     forbidden_sol = [
         p
@@ -466,153 +156,13 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
 
 
-def test_contract_compute_digest_evaluate_and_receipt_sealed_on_real_anvil(
-    real_anvil_deployment: RealAnvilDeployment,
-) -> None:
-    """Teste de contrato executando computeSigningDigest, evaluate e ReceiptSealed no Anvil real."""
-    rpc_url = real_anvil_deployment.rpc_url
-    gate_address = real_anvil_deployment.gate_address
-
-    abi_bundle = load_action_gate_abi()
-    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
-    backend = MockCopilotBackend(signer_address=signer_addr, seed=909)
-    proposal = backend.generate_proposal("approved")
-
-    digest_calldata = encode_compute_signing_digest_calldata(
-        proposal.context_hash,
-        proposal.payload,
-        abi_bundle["selectors"]["computeSigningDigest"],
-    )
-    digest_hex = _rpc_call(
-        rpc_url, "eth_call", [{"to": gate_address, "data": digest_calldata}, "latest"]
-    )
-    assert isinstance(digest_hex, str) and len(digest_hex) == 66
-
-    sig = sign_digest_secp256k1(ANVIL_ACCOUNT0_PRIVATE_KEY, digest_hex)
-    eval_calldata = encode_evaluate_calldata(proposal, sig, abi_bundle["selectors"]["evaluate"])
-    eval_raw = _rpc_call(
-        rpc_url,
-        "eth_call",
-        [{"from": signer_addr, "to": gate_address, "data": eval_calldata}, "latest"],
-    )
-    assert isinstance(eval_raw, str) and eval_raw.startswith("0x") and len(eval_raw) > 2
-
-    receipt = _send_and_wait_tx(rpc_url, sender=signer_addr, to=gate_address, data=eval_calldata)
-    receipt_sealed_topic0 = abi_bundle["event_topics"]["ReceiptSealed"]
-    matching_logs = [
-        log
-        for log in receipt.get("logs", [])
-        if log.get("address", "").lower() == gate_address
-        and log.get("topics")
-        and str(log["topics"][0]).lower() == receipt_sealed_topic0
-    ]
-    assert len(matching_logs) == 1
-    assert str(matching_logs[0]["topics"][2]).lower() == proposal.context_hash
-    assert str(matching_logs[0]["topics"][3]).lower() == REASON_APPROVED
-
-
-def test_consumer_seam_14_field_receipt_and_fail_closed_on_real_anvil(
-    real_anvil_deployment: RealAnvilDeployment,
-    tmp_path: Path,
-) -> None:
-    """Teste de costura no consumidor (ActionGateCopilotClient e verify_proposal_receipt.py) sobre Anvil real."""
-    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
-    backend = MockCopilotBackend(signer_address=signer_addr, seed=919)
-    client = ActionGateCopilotClient(
-        rpc_url=real_anvil_deployment.rpc_url,
-        gate_address=real_anvil_deployment.gate_address,
-        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
-    )
-
-    proposal = backend.generate_proposal("approved")
-    outcome = client.propose_and_deliver(proposal)
-
-    rec = outcome.receipt
-    assert rec.approved is True
-    assert rec.decision_code == REASON_APPROVED
-    assert rec.consent_scope == proposal.consent_scope
-    assert rec.pii_commitment != ZERO_BYTES32
-    assert rec.regulatory_trail_hash != ZERO_BYTES32
-    expected_pinned_model_id = keccak256_hex(
-        encode_tuple(
-            [
-                (True, _enc_string(DEFAULT_MODEL_NAME)),
-                (True, _enc_string(DEFAULT_MODEL_VERSION)),
-            ]
-        )
-    )
-    assert rec.pinned_model_id == expected_pinned_model_id
-
-    # Validação do recibo real de 14 campos via scripts/verify_proposal_receipt.py isolado.
-    receipt_file = tmp_path / "real_anvil_14_fields.json"
-    receipt_file.write_text(json.dumps(rec.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(VERIFIER_SCRIPT),
-            "--receipt",
-            str(receipt_file),
-            "--rpc-url",
-            real_anvil_deployment.rpc_url,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Verificador falhou no recibo real de 14 campos: {proc.stderr}"
-    assert "agi_core.copilot_loaded=False" in proc.stdout
-
-    # Adulteração em qualquer um dos 4 novos campos deve falhar fail-closed.
-    for field_name in (
-        "consent_scope",
-        "pii_commitment",
-        "regulatory_trail_hash",
-        "pinned_model_id",
-    ):
-        tampered = rec.to_dict()
-        tampered[field_name] = "0x" + ("99" * 32)
-        tampered_file = tmp_path / f"tampered_{field_name}.json"
-        tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
-        tampered_proc = subprocess.run(
-            [
-                sys.executable,
-                str(VERIFIER_SCRIPT),
-                "--receipt",
-                str(tampered_file),
-                "--rpc-url",
-                real_anvil_deployment.rpc_url,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert tampered_proc.returncode != 0, (
-            f"Verificador deveria falhar ao adulterar {field_name}"
-        )
-
-    # Falha fail-closed on-chain (REJECTED_INDETERMINATE) com SafetyPlane indisponível no Anvil real.
-    indeterminate_client = ActionGateCopilotClient(
-        rpc_url=real_anvil_deployment.rpc_url,
-        gate_address=real_anvil_deployment.indeterminate_gate_address,
-        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
-    )
-    indet_outcome = indeterminate_client.propose_and_deliver(backend.generate_proposal("approved"))
-    assert indet_outcome.receipt.approved is False
-    assert indet_outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
-    assert indet_outcome.forwarded_to_attendant is False
-    assert indet_outcome.human_decision is None
-
-
-def test_transport_error_fails_closed_indeterminate(
-    rpc_transport_error_url: str,
-    real_anvil_deployment: RealAnvilDeployment,
-) -> None:
+def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str) -> None:
     """Erro de transporte HTTP 503 retorna REJECTED_INDETERMINATE em modo fail-closed."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=929)
     client = ActionGateCopilotClient(
         rpc_url=rpc_transport_error_url,
-        gate_address=real_anvil_deployment.gate_address,
+        gate_address="0x0000000000000000000000000000000000001000",
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
     outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
@@ -622,16 +172,64 @@ def test_transport_error_fails_closed_indeterminate(
     assert outcome.human_decision is None
 
 
+def test_m3_and_m5_do_not_import_local_anvil_double() -> None:
+    """Guarda estrutural: nenhum teste M3/M5 ou seam pode importar/definir `LocalAnvilActionGateNode`."""
+    guarded_files = [
+        REPO_ROOT / "tests" / "test_copilot_path.py",
+        REPO_ROOT / "tests" / "test_action_gate_seam.py",
+    ]
+    for path in guarded_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                assert node.name != "LocalAnvilActionGateNode", (
+                    f"{path.name} não pode definir LocalAnvilActionGateNode"
+                )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "anvil_double" not in alias.name, (
+                        f"{path.name} não pode importar {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                assert "anvil_double" not in module and "tests.unit.fakes" not in module, (
+                    f"{path.name} não pode importar do dublê unitário ({module})"
+                )
+                for alias in node.names:
+                    assert alias.name != "LocalAnvilActionGateNode", (
+                        f"{path.name} não pode importar LocalAnvilActionGateNode"
+                    )
+
+    # Confirma que todos os testes M3/M5 possuem o marcador @pytest.mark.anvil_integration.
+    copilot_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    required_anvil_tests = {
+        "test_m3_approved_proposal_reaches_attendant_and_records_human_decision",
+        "test_rejected_and_indeterminate_proposals_never_reach_attendant",
+        "test_isolated_verifier_validates_and_rejects_tampering",
+        "test_m5_metrics_latency_rejection_and_acceptance_rate",
+    }
+    found_marked: set[str] = set()
+    for node in copilot_tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in required_anvil_tests:
+            has_marker = any(
+                isinstance(dec, ast.Attribute) and dec.attr == "anvil_integration"
+                for dec in node.decorator_list
+            )
+            assert has_marker, f"{node.name} deve estar marcado com @pytest.mark.anvil_integration"
+            found_marked.add(node.name)
+    assert found_marked == required_anvil_tests
+
+
+@pytest.mark.anvil_integration
 def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
-    anvil_rpc_url: str,
-    real_anvil_deployment: RealAnvilDeployment,
+    real_anvil_env: RealAnvilEnvironment,
 ) -> None:
-    """Fluxo M3 aprovado: proposta assinada passa em G1->G4 no Anvil real e chega ao atendente N1."""
+    """Fluxo M3 aprovado em Anvil real: proposta assinada passa em G1->G4 e chega ao atendente N1."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=101)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=real_anvil_deployment.gate_address,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -655,6 +253,9 @@ def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
     assert outcome.receipt.decision_code == REASON_APPROVED
     assert outcome.receipt.decision_label == "APPROVED"
     assert outcome.receipt.model_version == DEFAULT_MODEL_VERSION
+    assert outcome.receipt.pii_commitment != ZERO_BYTES32
+    assert outcome.receipt.regulatory_trail_hash != ZERO_BYTES32
+    assert outcome.receipt.pinned_model_id != ZERO_BYTES32
     assert outcome.forwarded_to_attendant is True
     assert delivered == [proposal.proposal_id]
     assert outcome.human_decision is not None
@@ -662,21 +263,21 @@ def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
     assert outcome.human_decision.receipt_hash == outcome.receipt.receipt_hash
 
 
+@pytest.mark.anvil_integration
 def test_rejected_and_indeterminate_proposals_never_reach_attendant(
-    anvil_rpc_url: str,
-    real_anvil_deployment: RealAnvilDeployment,
+    real_anvil_env: RealAnvilEnvironment,
 ) -> None:
     """Nenhuma proposta rejeitada, `SAFETY_VETO` ou `REJECTED_INDETERMINATE` chega ao atendente."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=202)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=real_anvil_deployment.gate_address,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
     indeterminate_client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=real_anvil_deployment.indeterminate_gate_address,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.indeterminate_gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -756,17 +357,16 @@ def test_lgpd_decreto_13135_blocks_plaintext_pii_and_mutable_aliases() -> None:
         )
 
 
+@pytest.mark.anvil_integration
 def test_isolated_verifier_validates_and_rejects_tampering(
-    anvil_rpc_url: str,
-    real_anvil_deployment: RealAnvilDeployment,
-    tmp_path: Path,
+    real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais do Anvil."""
+    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais de Anvil."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=real_anvil_deployment.gate_address,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -785,7 +385,7 @@ def test_isolated_verifier_validates_and_rejects_tampering(
                 "--receipt",
                 str(receipt_file),
                 "--rpc-url",
-                anvil_rpc_url,
+                real_anvil_env.rpc_url,
             ],
             capture_output=True,
             text=True,
@@ -802,6 +402,8 @@ def test_isolated_verifier_validates_and_rejects_tampering(
         ("bad_risk", {"risk_score": approved_outcome.receipt.risk_score + 1}),
         ("bad_decision", {"approved": False}),
         ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
+        ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
+        ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
     ]
     for label, patch in tampered_cases:
         tampered = approved_outcome.receipt.to_dict()
@@ -815,7 +417,7 @@ def test_isolated_verifier_validates_and_rejects_tampering(
                 "--receipt",
                 str(tampered_file),
                 "--rpc-url",
-                anvil_rpc_url,
+                real_anvil_env.rpc_url,
             ],
             capture_output=True,
             text=True,
@@ -843,17 +445,21 @@ def test_isolated_verifier_validates_and_rejects_tampering(
     assert "AssertionError" in isolation_probe.stderr
 
 
+@pytest.mark.anvil_integration
 def test_m5_metrics_latency_rejection_and_acceptance_rate(
-    anvil_rpc_url: str,
-    real_anvil_deployment: RealAnvilDeployment,
-    tmp_path: Path,
+    real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
     """Coleta métricas M5 em Anvil real: p50/p95/p99 <= 100ms, 0% < rejeição < 50% e acceptance_rate > 0.5."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=505)
     client = ActionGateCopilotClient(
-        rpc_url=anvil_rpc_url,
-        gate_address=real_anvil_deployment.gate_address,
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    indeterminate_client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.indeterminate_gate_address,
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
@@ -876,7 +482,8 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
         )
 
     for proposal in workload:
-        outcome = client.propose_and_deliver(proposal, attendant_callback=attendant)
+        target_client = indeterminate_client if proposal.scenario == "indeterminate" else client
+        outcome = target_client.propose_and_deliver(proposal, attendant_callback=attendant)
         outcomes.append(outcome)
 
     total = len(outcomes)
@@ -912,7 +519,7 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
     assert 0.0 < rejection_rate < 0.50, f"taxa de rejeição fora de (0%, 50%): {report}"
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {report}"
 
-    # Valida um recibo aprovado do lote M5 com o verificador isolado.
+    # Valida um recibo aprovado do lote M5 com o verificador isolado contra Anvil real.
     sample_receipt = tmp_path / "m5_sample_receipt.json"
     sample_receipt.write_text(
         json.dumps(approved[0].receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
@@ -924,7 +531,7 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
             "--receipt",
             str(sample_receipt),
             "--rpc-url",
-            anvil_rpc_url,
+            real_anvil_env.rpc_url,
         ],
         capture_output=True,
         text=True,

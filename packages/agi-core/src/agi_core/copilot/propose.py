@@ -39,6 +39,7 @@ from agi_core.copilot.schemas import (
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
 DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1ActionGate.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
+DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
 
 # Parâmetros da curva secp256k1 (Ethereum ECDSA).

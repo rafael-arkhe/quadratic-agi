@@ -353,7 +353,7 @@ class SafetyDecision:
 
 @dataclass(frozen=True)
 class OnChainReceipt:
-    """Recibo selado on-chain pelo contrato `ActionGate` com metadados de auditoria."""
+    """Recibo selado on-chain pelo contrato `AgiN1ActionGate` com 14 campos de `SealedReceipt`."""
 
     approved: bool
     decision_code: str
