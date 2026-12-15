@@ -29,6 +29,7 @@ pub use lease::{
 };
 
 pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
+pub const DEFAULT_MAX_CONCURRENT_EVALS: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
@@ -42,6 +43,8 @@ pub enum SidecarError {
     Timeout,
     #[error("invalid sidecar IPC frame length: {0}")]
     InvalidFrame(usize),
+    #[error("sidecar blocking evaluation task failed: {0}")]
+    BlockingTaskFailed(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +199,15 @@ impl SafetyPlaneSidecar {
                 .to_vec();
             SidecarEvalResponse::Rejected(receipt)
         }
+    }
+
+    /// Evaluates `intent` asynchronously via the blocking evaluation interface.
+    pub async fn evaluate_blocking(
+        self: &Arc<Self>,
+        intent: WorkIntent,
+        policy_digest: ContentHash,
+    ) -> Result<SidecarEvalResponse, SidecarError> {
+        Ok(self.evaluate(&intent, &policy_digest))
     }
 }
 
