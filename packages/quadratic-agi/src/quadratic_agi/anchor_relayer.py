@@ -9,6 +9,10 @@ Responsabilidades:
    suporte a `x/feepay` (`--fees 0ujuno` e `wallet_limit = 100`), tratando esgotamento de
    patrocínio em modo fail-closed (`REJECTED_SPONSOR_EXHAUSTED`).
 5. Expor telemetria estruturada de rejeições para auditoria operacional.
+
+Nota de manutenção:
+    Manter três cópias de `anchor_relayer.py` neste repositório é uma medida temporária de
+    contenção até que uma consolidação futura remova os arquivos duplicados.
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ REJECTED_DUPLICATE_RECEIPT = "REJECTED_DUPLICATE_RECEIPT"
 REJECTED_UNKNOWN_EMITTER = "REJECTED_UNKNOWN_EMITTER"
 REJECTED_INVALID_SIGNATURE = "REJECTED_INVALID_SIGNATURE"
 REJECTED_SPONSOR_EXHAUSTED = "REJECTED_SPONSOR_EXHAUSTED"
+REJECTED_AXELAR_NOT_CONFIGURED = "REJECTED_AXELAR_NOT_CONFIGURED"
 
 CANONICAL_REJECTION_CODES = frozenset(
     {
@@ -53,6 +58,7 @@ CANONICAL_REJECTION_CODES = frozenset(
         REJECTED_UNKNOWN_EMITTER,
         REJECTED_INVALID_SIGNATURE,
         REJECTED_SPONSOR_EXHAUSTED,
+        REJECTED_AXELAR_NOT_CONFIGURED,
     }
 )
 
@@ -295,77 +301,146 @@ class TrustDeclarationValidationResult:
 
 
 def validate_trust_declaration(declaration: Mapping[str, Any]) -> TrustDeclarationValidationResult:
-    """Valida em modo fail-closed a declaração de confiança Axelar GMP (50 validadores,
-    `quadratic_voting`, quórum 2/3, `cw_hooks_enabled = False`, `feepay_wallet_limit = 100`)."""
-    if declaration.get("bridge_protocol") != "axelar-gmp":
+    """Valida em modo fail-closed o manifesto canônico `axelar-trust-declaration.v1.json`
+    (50 validadores, `quadratic_voting`, quórum 2/3, `uni-7`/`juno-1`, `feepay_wallet_limit = 100`
+    e `cw_hooks` fora de escopo)."""
+    if declaration.get("cw_hooks_enabled", False) is not False:
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="bridge_protocol deve ser 'axelar-gmp'",
+            details="cw_hooks_enabled deve ser False ou omitido (Proposta 380 da Juno)",
         )
 
-    if declaration.get("cw_hooks_enabled") is not False:
+    if declaration.get("schema_version") != "1.0.0":
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="cw_hooks_enabled deve ser False (Proposta 380 da Juno)",
+            details=f"schema_version deve ser '1.0.0'; obtido {declaration.get('schema_version')!r}",
         )
 
-    consensus = declaration.get("axelar_consensus_trust")
-    if not isinstance(consensus, Mapping):
+    if declaration.get("contract") != "contracts/cosmwasm/receipt-anchor":
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="bloco axelar_consensus_trust ausente",
+            details=(
+                "contract deve ser 'contracts/cosmwasm/receipt-anchor'; "
+                f"obtido {declaration.get('contract')!r}"
+            ),
         )
 
-    if consensus.get("validator_set_size") != 50:
+    if declaration.get("transport_mode") != "direct_relayer_with_staged_axelar_gmp":
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details=f"validator_set_size deve ser 50; obtido {consensus.get('validator_set_size')}",
+            details=(
+                "transport_mode deve ser 'direct_relayer_with_staged_axelar_gmp'; "
+                f"obtido {declaration.get('transport_mode')!r}"
+            ),
         )
 
-    if consensus.get("voting_model") != "quadratic_voting":
+    trust_assumption = declaration.get("direct_relayer_trust_assumption")
+    if not isinstance(trust_assumption, str) or len(trust_assumption.strip()) < 20:
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details=f"voting_model deve ser 'quadratic_voting'; obtido {consensus.get('voting_model')}",
+            details="direct_relayer_trust_assumption ausente ou muito curto",
         )
 
-    quorum = consensus.get("quorum_threshold")
+    target = declaration.get("target_network")
+    if not isinstance(target, Mapping):
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details="bloco target_network ausente",
+        )
+
+    if target.get("testnet_chain_id") != "uni-7" or target.get("mainnet_chain_id") != "juno-1":
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=(
+                "target_network deve declarar testnet_chain_id='uni-7' e mainnet_chain_id='juno-1'"
+            ),
+        )
+
+    wallet_limit = target.get("feepay_wallet_limit")
+    if isinstance(wallet_limit, bool) or wallet_limit != DEFAULT_FEEPAY_WALLET_LIMIT:
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=f"x/feepay deve declarar feepay_wallet_limit == {DEFAULT_FEEPAY_WALLET_LIMIT}",
+        )
+
+    profile = declaration.get("axelar_gmp_profile")
+    if not isinstance(profile, Mapping):
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details="bloco axelar_gmp_profile ausente",
+        )
+
+    if profile.get("status") not in ("inactive_until_governance_activation", "active"):
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=f"status Axelar GMP inválido: {profile.get('status')!r}",
+        )
+
+    validator_set_size = profile.get("validator_set_size")
+    if isinstance(validator_set_size, bool) or validator_set_size != 50:
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=f"validator_set_size deve ser 50; obtido {validator_set_size}",
+        )
+
+    if profile.get("voting_mechanism") != "quadratic_voting":
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details=(
+                f"voting_mechanism deve ser 'quadratic_voting'; "
+                f"obtido {profile.get('voting_mechanism')!r}"
+            ),
+        )
+
+    threshold = profile.get("threshold")
     if (
-        not isinstance(quorum, Mapping)
-        or quorum.get("numerator") != 2
-        or quorum.get("denominator") != 3
+        not isinstance(threshold, Mapping)
+        or isinstance(threshold.get("numerator"), bool)
+        or isinstance(threshold.get("denominator"), bool)
+        or threshold.get("numerator") != 2
+        or threshold.get("denominator") != 3
     ):
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="quorum_threshold deve ser 2/3",
+            details="threshold deve ser 2/3",
         )
 
-    networks = declaration.get("destination_networks")
-    if not isinstance(networks, list) or not networks:
+    activation_procedure = profile.get("activation_procedure")
+    if (
+        not isinstance(activation_procedure, list)
+        or len(activation_procedure) < 2
+        or not all(isinstance(step, str) and step.strip() for step in activation_procedure)
+    ):
         return TrustDeclarationValidationResult(
             valid=False,
             reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-            details="destination_networks deve listar ao menos uma rede Juno",
+            details="activation_procedure deve listar ao menos 2 etapas não vazias",
         )
 
-    for net in networks:
-        if not isinstance(net, Mapping):
-            return TrustDeclarationValidationResult(
-                valid=False,
-                reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-                details="entrada inválida em destination_networks",
-            )
-        if net.get("feepay_enabled") is not True or net.get("feepay_wallet_limit") != 100:
-            return TrustDeclarationValidationResult(
-                valid=False,
-                reason_code=REJECTED_INVALID_TRUST_DECLARATION,
-                details="x/feepay deve estar habilitado com feepay_wallet_limit == 100",
-            )
+    reason_codes = declaration.get("reason_codes")
+    if (
+        not isinstance(reason_codes, list)
+        or len(reason_codes) < 5
+        or not all(isinstance(code, str) and code.strip() for code in reason_codes)
+    ):
+        return TrustDeclarationValidationResult(
+            valid=False,
+            reason_code=REJECTED_INVALID_TRUST_DECLARATION,
+            details="reason_codes deve listar ao menos 5 códigos de rejeição",
+        )
 
     return TrustDeclarationValidationResult(valid=True, details="ok")
 

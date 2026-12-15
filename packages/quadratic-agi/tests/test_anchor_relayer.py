@@ -50,35 +50,41 @@ validate_trust_declaration = _relayer_mod.validate_trust_declaration
 
 def _valid_trust_declaration() -> dict[str, Any]:
     return {
+        "$schema": "./axelar-trust-declaration.schema.json",
         "schema_version": "1.0.0",
-        "contract_name": "crates.io:receipt-anchor",
-        "bridge_protocol": "axelar-gmp",
-        "destination_networks": [
-            {
-                "chain_id": "juno-1",
-                "environment": "mainnet",
-                "feepay_enabled": True,
-                "feepay_wallet_limit": 100,
-            },
-            {
-                "chain_id": "uni-7",
-                "environment": "testnet",
-                "feepay_enabled": True,
-                "feepay_wallet_limit": 100,
-            },
-        ],
-        "axelar_consensus_trust": {
-            "axelar_chain_id": "axelar-dojo-1",
+        "contract": "contracts/cosmwasm/receipt-anchor",
+        "target_network": {
+            "testnet_chain_id": "uni-7",
+            "mainnet_chain_id": "juno-1",
+            "feepay_wallet_limit": 100,
+        },
+        "transport_mode": "direct_relayer_with_staged_axelar_gmp",
+        "direct_relayer_trust_assumption": (
+            "Enquanto o hook Axelar GMP permanecer inativo, o modo de relayer direto depende de "
+            "chaves de relayer gerenciadas pelo operador e listadas em allowed_relayers para "
+            "vivacidade de transporte; a integridade criptográfica permanece garantida pela "
+            "assinatura secp256k1 low-s do emissor ActionGate verificada on-chain."
+        ),
+        "axelar_gmp_profile": {
+            "status": "inactive_until_governance_activation",
             "validator_set_size": 50,
-            "voting_model": "quadratic_voting",
-            "quorum_threshold": {
+            "voting_mechanism": "quadratic_voting",
+            "threshold": {
                 "numerator": 2,
                 "denominator": 3,
-                "decimal": 0.6666666667,
             },
+            "activation_procedure": [
+                "ExecuteMsg::AddAllowedRelayer com o endereço do contrato receptor Axelar GMP",
+                "ExecuteMsg::ConfigureGmpReceiver com enabled=true sem migração de estado",
+            ],
         },
-        "cw_hooks_enabled": False,
-        "cw_hooks_exclusion_reason": "Neutralizado pela Proposta 380 da Juno.",
+        "reason_codes": [
+            "REJECTED_HIGH_S_SIGNATURE",
+            "REJECTED_RATE_LIMIT_EXCEEDED",
+            "REJECTED_UNAUTHORIZED_RELAYER",
+            "REJECTED_SPONSOR_EXHAUSTED",
+            "REJECTED_GMP_INACTIVE",
+        ],
     }
 
 
@@ -221,7 +227,7 @@ class TestAnchorRelayer(unittest.TestCase):
         self.assertTrue(validate_trust_declaration(valid).valid)
 
         bad_validators = _valid_trust_declaration()
-        bad_validators["axelar_consensus_trust"]["validator_set_size"] = 49
+        bad_validators["axelar_gmp_profile"]["validator_set_size"] = 49
         res = validate_trust_declaration(bad_validators)
         self.assertFalse(res.valid)
         self.assertEqual(res.reason_code, REJECTED_INVALID_TRUST_DECLARATION)
@@ -233,8 +239,12 @@ class TestAnchorRelayer(unittest.TestCase):
         self.assertEqual(res_hooks.reason_code, REJECTED_INVALID_TRUST_DECLARATION)
 
         bad_quorum = _valid_trust_declaration()
-        bad_quorum["axelar_consensus_trust"]["quorum_threshold"]["numerator"] = 1
+        bad_quorum["axelar_gmp_profile"]["threshold"]["numerator"] = 1
         self.assertFalse(validate_trust_declaration(bad_quorum).valid)
+
+        bad_limit = _valid_trust_declaration()
+        bad_limit["target_network"]["feepay_wallet_limit"] = 999
+        self.assertFalse(validate_trust_declaration(bad_limit).valid)
 
     def test_evm_event_watcher_decodes_and_deduplicates_logs(self) -> None:
         receipt_hash = "0x" + ("11" * 32)

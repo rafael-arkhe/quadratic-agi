@@ -18,7 +18,10 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from agievm.anchor_relayer import (  # noqa: E402
+    DEFAULT_CHAIN_ID,
     FEEPAY_ZERO_FEE,
+    REJECTED_AXELAR_NOT_CONFIGURED,
+    REJECTED_DUPLICATE_RECEIPT,
     REJECTED_HIGH_S_SIGNATURE,
     REJECTED_INVALID_SIGNATURE,
     REJECTED_RATE_LIMIT_EXCEEDED,
@@ -53,7 +56,7 @@ def _make_config(*, max_retries: int = 3, normalize_signature: bool = True) -> J
     return JunoRelayerConfig(
         contract_address="juno1receiptanchorcontract0000000000000000000000000",
         from_key="arkhe-relayer",
-        chain_id="uni-6",
+        chain_id=DEFAULT_CHAIN_ID,
         node="https://rpc.uni.junonetwork.io:443",
         max_retries=max_retries,
         retry_backoff_seconds=0.1,
@@ -453,6 +456,66 @@ def test_missing_or_empty_emitter_or_signature_fails_closed_before_broadcast(
             REJECTED_RATE_LIMIT_EXCEEDED,
             [RuntimeError("contract rejected: REJECTED_RATE_LIMIT_EXCEEDED")],
         ),
+        (
+            "stderr_duplicate_receipt",
+            REJECTED_DUPLICATE_RECEIPT,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_DUPLICATE_RECEIPT",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_duplicate_receipt",
+            REJECTED_DUPLICATE_RECEIPT,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_DUPLICATE_RECEIPT",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_duplicate_receipt",
+            REJECTED_DUPLICATE_RECEIPT,
+            [RuntimeError("contract rejected: REJECTED_DUPLICATE_RECEIPT")],
+        ),
+        (
+            "stderr_axelar_not_configured",
+            REJECTED_AXELAR_NOT_CONFIGURED,
+            [
+                _completed(
+                    returncode=1,
+                    stderr="Error: execute wasm contract failed: REJECTED_AXELAR_NOT_CONFIGURED",
+                )
+            ],
+        ),
+        (
+            "json_raw_log_axelar_not_configured",
+            REJECTED_AXELAR_NOT_CONFIGURED,
+            [
+                _completed(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "code": 5,
+                            "raw_log": "failed to execute message: REJECTED_AXELAR_NOT_CONFIGURED",
+                        }
+                    ),
+                )
+            ],
+        ),
+        (
+            "exception_axelar_not_configured",
+            REJECTED_AXELAR_NOT_CONFIGURED,
+            [RuntimeError("contract rejected: REJECTED_AXELAR_NOT_CONFIGURED")],
+        ),
     ],
 )
 def test_fail_closed_rejections_return_false_immediately_without_retrying(
@@ -590,6 +653,13 @@ def test_high_level_anchor_receipt_helper_and_validation() -> None:
         == REJECTED_RATE_LIMIT_EXCEEDED
     )
     assert (
+        classify_fail_closed_rejection("REJECTED_DUPLICATE_RECEIPT") == REJECTED_DUPLICATE_RECEIPT
+    )
+    assert (
+        classify_fail_closed_rejection("REJECTED_AXELAR_NOT_CONFIGURED")
+        == REJECTED_AXELAR_NOT_CONFIGURED
+    )
+    assert (
         classify_fail_closed_rejection("x/feepay: sponsor exhausted") == REJECTED_SPONSOR_EXHAUSTED
     )
     assert classify_fail_closed_rejection("connection timed out") is None
@@ -658,6 +728,8 @@ def test_is_low_s_and_normalize_low_s_helpers() -> None:
     high_max = _make_sig_bytes(r_val, SECP256K1_N - 1)
     zero_s = _make_sig_bytes(r_val, 0)
     overflow_s = _make_sig_bytes(r_val, SECP256K1_N)
+    zero_r = _make_sig_bytes(0, 1)
+    overflow_r = _make_sig_bytes(SECP256K1_N, 1)
 
     assert is_low_s(low_boundary) is True
     assert is_low_s(low_one) is True
@@ -665,6 +737,8 @@ def test_is_low_s_and_normalize_low_s_helpers() -> None:
     assert is_low_s(high_max) is False
     assert is_low_s(zero_s) is False
     assert is_low_s(overflow_s) is False
+    assert is_low_s(zero_r) is False
+    assert is_low_s(overflow_r) is False
     assert is_low_s(b"\x11" * 63) is False
     assert is_low_s(b"\x11" * 65) is False
 
@@ -683,7 +757,16 @@ def test_is_low_s_and_normalize_low_s_helpers() -> None:
     with pytest.raises(ValueError, match=REJECTED_HIGH_S_SIGNATURE):
         normalize_low_s(high_boundary, normalize=False)
 
-    for bad_sig in (b"", b"\x11" * 32, b"\x11" * 63, b"\x11" * 65, zero_s, overflow_s):
+    for bad_sig in (
+        b"",
+        b"\x11" * 32,
+        b"\x11" * 63,
+        b"\x11" * 65,
+        zero_s,
+        overflow_s,
+        zero_r,
+        overflow_r,
+    ):
         with pytest.raises(ValueError):
             normalize_low_s(bad_sig)
 
@@ -767,6 +850,11 @@ def test_high_s_signature_fails_closed_before_rpc_when_normalization_disabled(
         (
             "s_ge_n",
             base64.b64encode(_make_sig_bytes(1, SECP256K1_N)).decode("ascii"),
+        ),
+        ("zero_r", base64.b64encode(_make_sig_bytes(0, 1)).decode("ascii")),
+        (
+            "r_ge_n",
+            base64.b64encode(_make_sig_bytes(SECP256K1_N, 1)).decode("ascii"),
         ),
     ],
 )

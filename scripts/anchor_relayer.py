@@ -15,6 +15,10 @@ Fronteira de confiança (modo de relayer direto):
     permanece garantida pela verificação on-chain da assinatura secp256k1 low-`s` do emissor
     `ActionGate` e pela publicação da declaração de confiança Axelar (50 validadores, votação
     quadrática, limiar 2/3) para futura ativação do GMP sem migração de estado.
+
+Nota de manutenção:
+    Manter três cópias de `anchor_relayer.py` neste repositório é uma medida temporária de
+    contenção até que uma consolidação futura remova os arquivos duplicados.
 """
 
 from __future__ import annotations
@@ -44,7 +48,7 @@ REJECTED_SPONSOR_EXHAUSTED = "REJECTED_SPONSOR_EXHAUSTED"
 REJECTED_DUPLICATE_RECEIPT = "REJECTED_DUPLICATE_RECEIPT"
 REJECTED_UNKNOWN_EMITTER = "REJECTED_UNKNOWN_EMITTER"
 REJECTED_INVALID_SIGNATURE = "REJECTED_INVALID_SIGNATURE"
-REJECTED_GMP_INACTIVE = "REJECTED_GMP_INACTIVE"
+REJECTED_AXELAR_NOT_CONFIGURED = "REJECTED_AXELAR_NOT_CONFIGURED"
 
 KNOWN_REJECTION_CODES: tuple[str, ...] = (
     REJECTED_HIGH_S_SIGNATURE,
@@ -54,7 +58,7 @@ KNOWN_REJECTION_CODES: tuple[str, ...] = (
     REJECTED_DUPLICATE_RECEIPT,
     REJECTED_UNKNOWN_EMITTER,
     REJECTED_INVALID_SIGNATURE,
-    REJECTED_GMP_INACTIVE,
+    REJECTED_AXELAR_NOT_CONFIGURED,
 )
 
 # Parâmetros da curva secp256k1.
@@ -66,7 +70,7 @@ SECP256K1_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B
 
 # Topic0 de ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32) em WormGraphReceiptAnchor.sol.
 # keccak256("ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)")
-RECEIPT_ANCHORED_TOPIC0 = "0x36c77df4e43c92df6be409f9fb651e8d6155fd3db0b3632e10e305b6d835d24c"
+RECEIPT_ANCHORED_TOPIC0 = "0x9abe0d28dfaef3bc523ecadacf2e1259334157d7b30a9d68e486d56e6e2c5b82"
 
 DEFAULT_FEEPAY_WALLET_LIMIT = 100
 DEFAULT_AXELAR_VALIDATOR_SET_SIZE = 50
@@ -213,11 +217,12 @@ def compute_canonical_receipt_digest(source_chain: str, receipt_hash: str, times
 
 
 def is_low_s(signature: bytes) -> bool:
-    """Verifica `1 <= s <= SECP256K1_HALF_N` para assinatura compacta de 64 bytes (`r || s`)."""
+    """Verifica `1 <= r < SECP256K1_N` e `1 <= s <= SECP256K1_HALF_N` para assinatura compacta de 64 bytes (`r || s`)."""
     if len(signature) != 64:
         return False
+    r = int.from_bytes(signature[0:32], "big")
     s = int.from_bytes(signature[32:64], "big")
-    return 1 <= s <= SECP256K1_HALF_N
+    return 1 <= r < SECP256K1_N and 1 <= s <= SECP256K1_HALF_N
 
 
 def verify_secp256k1_low_s(

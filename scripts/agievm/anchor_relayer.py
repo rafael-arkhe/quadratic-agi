@@ -25,7 +25,12 @@ Endurecimento de segurança v1.3:
     `REJECTED_SPONSOR_EXHAUSTED`;
   - a resposta ou erro contiver `REJECTED_UNKNOWN_EMITTER`,
     `REJECTED_INVALID_SIGNATURE`, `REJECTED_UNAUTHORIZED_RELAYER`,
-    `REJECTED_HIGH_S_SIGNATURE` ou `REJECTED_RATE_LIMIT_EXCEEDED`.
+    `REJECTED_HIGH_S_SIGNATURE`, `REJECTED_RATE_LIMIT_EXCEEDED`,
+    `REJECTED_DUPLICATE_RECEIPT` ou `REJECTED_AXELAR_NOT_CONFIGURED`.
+
+Nota de manutenção:
+    Manter três cópias de `anchor_relayer.py` neste repositório é uma medida temporária de
+    contenção até que uma consolidação futura remova os arquivos duplicados.
 """
 
 from __future__ import annotations
@@ -60,16 +65,20 @@ REJECTED_INVALID_SIGNATURE = "REJECTED_INVALID_SIGNATURE"
 REJECTED_UNAUTHORIZED_RELAYER = "REJECTED_UNAUTHORIZED_RELAYER"
 REJECTED_HIGH_S_SIGNATURE = "REJECTED_HIGH_S_SIGNATURE"
 REJECTED_RATE_LIMIT_EXCEEDED = "REJECTED_RATE_LIMIT_EXCEEDED"
+REJECTED_DUPLICATE_RECEIPT = "REJECTED_DUPLICATE_RECEIPT"
+REJECTED_AXELAR_NOT_CONFIGURED = "REJECTED_AXELAR_NOT_CONFIGURED"
 FAIL_CLOSED_REJECTION_CODES: tuple[str, ...] = (
     REJECTED_UNKNOWN_EMITTER,
     REJECTED_INVALID_SIGNATURE,
     REJECTED_UNAUTHORIZED_RELAYER,
     REJECTED_HIGH_S_SIGNATURE,
     REJECTED_RATE_LIMIT_EXCEEDED,
+    REJECTED_DUPLICATE_RECEIPT,
+    REJECTED_AXELAR_NOT_CONFIGURED,
 )
 
 DEFAULT_JUNOD_BIN = "junod"
-DEFAULT_CHAIN_ID = "uni-6"
+DEFAULT_CHAIN_ID = "uni-7"
 DEFAULT_NODE = "https://rpc.uni.junonetwork.io:443"
 DEFAULT_GAS = "auto"
 DEFAULT_BROADCAST_MODE = "sync"
@@ -101,13 +110,14 @@ def compute_anchor_receipt_digest(
 
 
 def is_low_s(sig_bytes: bytes) -> bool:
-    """Retorna `True` se `sig_bytes` for uma assinatura compacta de 64 bytes com `1 <= s <= N/2`."""
+    """Retorna `True` se `sig_bytes` for uma assinatura compacta de 64 bytes com `1 <= r < N` e `1 <= s <= N/2`."""
     if not isinstance(sig_bytes, (bytes, bytearray)):
         return False
     if len(sig_bytes) != COMPACT_SIGNATURE_LENGTH:
         return False
+    r = int.from_bytes(sig_bytes[:32], "big")
     s = int.from_bytes(sig_bytes[32:], "big")
-    return 1 <= s <= SECP256K1_N_DIV_2
+    return 1 <= r < SECP256K1_N and 1 <= s <= SECP256K1_N_DIV_2
 
 
 def normalize_low_s(sig_bytes: bytes, *, normalize: bool = True) -> bytes:
@@ -118,7 +128,7 @@ def normalize_low_s(sig_bytes: bytes, *, normalize: bool = True) -> bytes:
     - com `normalize=False`, falha de forma fechada lançando `ValueError`
       contendo `REJECTED_HIGH_S_SIGNATURE`.
 
-    Assinaturas que não sejam bytes de 64 bytes ou com `s` fora de `[1, N-1]`
+    Assinaturas que não sejam bytes de 64 bytes ou com `r` ou `s` fora de `[1, N-1]`
     lançam `ValueError`.
     """
     if not isinstance(sig_bytes, (bytes, bytearray)):
@@ -129,6 +139,9 @@ def normalize_low_s(sig_bytes: bytes, *, normalize: bool = True) -> bytes:
             f"Assinatura compacta secp256k1 deve ter {COMPACT_SIGNATURE_LENGTH} bytes "
             f"(recebido: {len(raw)})."
         )
+    r = int.from_bytes(raw[:32], "big")
+    if r == 0 or r >= SECP256K1_N:
+        raise ValueError("Componente r da assinatura secp256k1 fora do intervalo [1, N-1].")
     s = int.from_bytes(raw[32:], "big")
     if s == 0 or s >= SECP256K1_N:
         raise ValueError("Componente s da assinatura secp256k1 fora do intervalo [1, N-1].")
