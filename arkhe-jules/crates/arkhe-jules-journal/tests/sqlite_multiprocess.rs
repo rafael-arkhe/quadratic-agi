@@ -284,14 +284,14 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     let params = ContentHash::hash(b"params-hardening");
     let policy = ContentHash::hash(b"policy-hardening");
     let clearance = ContentHash::hash(b"clearance-hardening");
-    let no_lease = LeaseToken::from_persisted("no-lease").unwrap();
-    let lease_ok = LeaseToken::from_persisted("lease-ok").unwrap();
-    let lease_bad = LeaseToken::from_persisted("lease-bad").unwrap();
-    let now_secs = std::time::SystemTime::now()
+    let evidence = ContentHash::hash(b"evidence-hardening");
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let expiry = now_secs + 300;
+    let no_lease = LeaseToken::from_persisted("no-lease").unwrap();
+    let lease_ok = LeaseToken::from_persisted("lease-ok").unwrap();
+    let lease_bad = LeaseToken::from_persisted("lease-bad").unwrap();
 
     // 1. Write-once set_request_payload in Admitted state, and forbidden direct Admitted -> Completed/AwaitingReview.
     let op_abort = ContentHash::hash(b"op-abort");
@@ -322,7 +322,13 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     journal.admit_operation(op_lease, params).unwrap();
     journal
         .acquire_lease(
-            op_lease, params, &lease_ok, policy, clearance, evidence, expiry,
+            op_lease,
+            params,
+            &lease_ok,
+            policy,
+            clearance,
+            evidence,
+            now + 300,
         )
         .unwrap();
     assert!(matches!(
@@ -331,7 +337,11 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     ));
     assert!(matches!(
         journal.mark_completed(op_lease, &lease_bad, b"done".to_vec()),
-        Err(JournalError::InvalidTransition { .. })
+        Err(JournalError::InvalidTransition {
+            from: Status::Leased,
+            to: Status::Completed,
+            ..
+        })
     ));
     assert!(matches!(
         journal.mark_failed(op_lease, &lease_bad),
@@ -385,7 +395,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             policy,
             clearance,
             evidence,
-            now_secs + 10,
+            now + 10,
         )
         .unwrap();
     let entry = journal.get_entry(&op_crash_admitted).unwrap().unwrap();
@@ -423,7 +433,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             policy,
             clearance,
             evidence,
-            expiry,
+            now + 300,
         )
         .unwrap();
 
@@ -439,7 +449,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             policy,
             clearance,
             evidence,
-            now_secs + 5,
+            now + 5,
         )
         .unwrap();
     let exp2 = journal

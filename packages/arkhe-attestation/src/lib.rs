@@ -1,4 +1,4 @@
-use arkhe_verify_core::attestation::{self, AttestationRecord};
+use arkhe_core::rfc0002::{self as attestation, AttestationRecord};
 use arkhe_verify_core::hash::blake3_256;
 use arkhe_verify_core::mmr::{
     self,
@@ -184,7 +184,7 @@ fn attestation_digest(
         mldsa65_public_key,
         mldsa65_signature,
     );
-    hex::encode(rec.compute_digest().0)
+    hex::encode(rec.compute_digest())
 }
 
 #[pyfunction]
@@ -254,8 +254,7 @@ fn attestation_signing_message<'py>(
 fn generate_ed25519_keypair<'py>(
     py: Python<'py>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let (pk, sk) = attestation::generate_ed25519_keypair()
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (pk, sk) = attestation::generate_ed25519_keypair();
     Ok((PyBytes::new(py, &pk), PyBytes::new(py, &sk)))
 }
 
@@ -334,7 +333,7 @@ fn canonicalize_rfc0002_object<'py>(
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((
         PyBytes::new(py, &cbor),
-        hex::encode(digest.0),
+        hex::encode(digest),
         PyBytes::new(py, &sig_msg),
     ))
 }
@@ -419,7 +418,11 @@ fn mmr_v2_leaf_hash<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
 }
 
 #[pyfunction]
-fn mmr_v2_node_hash<'py>(py: Python<'py>, left: &[u8], right: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+fn mmr_v2_node_hash<'py>(
+    py: Python<'py>,
+    left: &[u8],
+    right: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
     let l = parse_digest32(left, "left")?;
     let r = parse_digest32(right, "right")?;
     let mut buf = Vec::with_capacity(65);
@@ -480,7 +483,10 @@ fn mmr_v2_peaks<'py>(py: Python<'py>, leaves: Vec<Vec<u8>>) -> Vec<Bound<'py, Py
     for leaf in &leaves {
         mmr.append_bytes(leaf);
     }
-    mmr.peaks().into_iter().map(|p| PyBytes::new(py, &p)).collect()
+    mmr.peaks()
+        .into_iter()
+        .map(|p| PyBytes::new(py, &p))
+        .collect()
 }
 
 #[pyfunction]
@@ -594,10 +600,7 @@ fn mmr_v2_verify_consistency_proof(
         Err(_) => return Ok(false),
     };
     let parse_vec = |items: &[String]| -> Option<Vec<[u8; 32]>> {
-        items
-            .iter()
-            .map(|h| parse_hex32(h, "hash").ok())
-            .collect()
+        items.iter().map(|h| parse_hex32(h, "hash").ok()).collect()
     };
     let (Some(old_peaks), Some(right_siblings), Some(new_peaks)) = (
         parse_vec(&dto.old_peaks),

@@ -6,11 +6,11 @@ e com os contratos `ProofSchemeRouter`, `ModelRegistry`, `ActionGate` e `ArkheVa
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from enum import Enum
 import hashlib
 import hmac
-from typing import Mapping, Optional, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 
 import blake3
 
@@ -25,7 +25,7 @@ REJECTED_UNSUPPORTED_PROOF_SCHEME = "REJECTED_UNSUPPORTED_PROOF_SCHEME"
 REJECTED_INVALID_PROOF = "REJECTED_INVALID_PROOF"
 
 
-class ProofSchemeId(str, Enum):
+class ProofSchemeId(StrEnum):
     """Identificadores canônicos de esquemas de prova ZK/PQ."""
 
     BN254_GROTH16 = "PROOF_SCHEME_BN254_GROTH16"
@@ -33,7 +33,7 @@ class ProofSchemeId(str, Enum):
     PQ_STARK_HASH = "PROOF_SCHEME_PQ_STARK_HASH"
 
 
-class ProofSchemeStatus(str, Enum):
+class ProofSchemeStatus(StrEnum):
     """Estado de ciclo de vida de um esquema de prova."""
 
     ACTIVE = "ACTIVE"
@@ -95,7 +95,7 @@ class CoAttestedProofBundle:
     model_id: str
     action_digest: bytes
     envelope: SchemeProofEnvelope
-    tee_attestation: Optional[WavsSgxTeeAttestation]
+    tee_attestation: WavsSgxTeeAttestation | None
 
 
 def derive_co_attestation_report_data(

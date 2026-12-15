@@ -283,7 +283,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
     }
 
     // Phase 3: Second restart — reconcile through ContainmentGate and complete.
-    {
+    let rec_permit = {
         let reopened = Arc::new(SqliteJournal::open(guard.path()).unwrap());
         let reconciled_gate = build_gate(
             policy_digest,
@@ -349,7 +349,8 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
         reopened
             .reconcile_to_completed(op_id, &commit_proof, b"{\"done\":true}".to_vec())
             .unwrap();
-    }
+        rec_permit
+    };
 
     // Phase 4: Third restart — completed status is durable and blocks replay.
     {
@@ -361,7 +362,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
         );
         assert_eq!(
-            final_gate.verify_execution(&intent, &permit, Some(&wer)),
+            final_gate.verify_execution(&intent, &rec_permit, Some(&wer)),
             GateDecision::Reject(ContainmentRejection::JournalAlreadyCompleted)
         );
     }
