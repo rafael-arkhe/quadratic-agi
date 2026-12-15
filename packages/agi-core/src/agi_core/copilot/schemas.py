@@ -127,6 +127,8 @@ REASON_REJECTED_INSUFFICIENT_EVIDENCE = keccak256_hex(b"REJECTED_INSUFFICIENT_EV
 REASON_REJECTED_INDETERMINATE = keccak256_hex(b"REJECTED_INDETERMINATE")
 REASON_REJECTED_MODEL_NOT_PINNED = keccak256_hex(b"REJECTED_MODEL_NOT_PINNED")
 REASON_REJECTED_COMPLIANCE_VIOLATION = keccak256_hex(b"REJECTED_COMPLIANCE_VIOLATION")
+REASON_REJECTED_UNAUTHORIZED_SIGNER = keccak256_hex(b"REJECTED_UNAUTHORIZED_SIGNER")
+REASON_REJECTED_REPLAY_NONCE = keccak256_hex(b"REJECTED_REPLAY_NONCE")
 
 SCHEME_ECDSA_SECP256K1 = keccak256_hex(b"ECDSA_SECP256K1")
 
@@ -140,6 +142,8 @@ REASON_CODE_LABELS: dict[str, str] = {
     REASON_REJECTED_INDETERMINATE: "REJECTED_INDETERMINATE",
     REASON_REJECTED_MODEL_NOT_PINNED: "REJECTED_MODEL_NOT_PINNED",
     REASON_REJECTED_COMPLIANCE_VIOLATION: "REJECTED_COMPLIANCE_VIOLATION",
+    REASON_REJECTED_UNAUTHORIZED_SIGNER: "REJECTED_UNAUTHORIZED_SIGNER",
+    REASON_REJECTED_REPLAY_NONCE: "REJECTED_REPLAY_NONCE",
 }
 
 # Padrões de detecção de dados pessoais em texto claro (LGPD / Decreto 13.135/2026).
@@ -251,10 +255,10 @@ class ComplianceContext:
     consent_scope: str = ZERO_BYTES32
     pii_commitment: str = ZERO_BYTES32
     regulatory_trail_hash: str = ZERO_BYTES32
-    has_prohibited_pii: bool = False
+    pii_exposed: bool = False
     pii_sanitized: bool = True
-    requires_human_oversight: bool = True
-    human_oversight_attested: bool = True
+    decree13135_human_oversight: bool = True
+    lgpd_anonymization_opinion: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -290,6 +294,7 @@ class N1Proposal:
     pubkey: str = ZERO_ADDRESS
     signature_scheme: str = SCHEME_ECDSA_SECP256K1
     scenario: str = "approved"
+    nonce: int = 1
     action_type_hash: str = field(init=False)
     proposal_hash: str = field(init=False)
     model_id: str = field(init=False)
@@ -313,6 +318,8 @@ class N1Proposal:
             raise ValueError(
                 f"evidence_coverage fora do intervalo [0, {MAX_BPS}]: {self.evidence_coverage}"
             )
+        if self.nonce < 1:
+            raise ValueError(f"nonce deve ser >= 1: {self.nonce}")
 
         object.__setattr__(
             self, "context_hash", normalize_bytes32(self.context_hash, "context_hash")
@@ -364,6 +371,7 @@ class N1Proposal:
             "pubkey": self.pubkey,
             "signature_scheme": self.signature_scheme,
             "scenario": self.scenario,
+            "nonce": self.nonce,
         }
 
 
@@ -524,10 +532,6 @@ class OnChainReceipt:
             evidence_coverage=int(data["evidence_coverage"]),
             risk_score=int(data["risk_score"]),
             safety_plane_decision=SafetyDecision.from_dict(data["safety_plane_decision"]),
-            consent_scope=str(data.get("consent_scope", ZERO_BYTES32)),
-            pii_commitment=str(data.get("pii_commitment", ZERO_BYTES32)),
-            regulatory_trail_hash=str(data.get("regulatory_trail_hash", ZERO_BYTES32)),
-            pinned_model_id=str(data.get("pinned_model_id", ZERO_BYTES32)),
             chain_id=int(data["chain_id"]),
             gate_address=str(data["gate_address"]),
             tx_hash=str(data["tx_hash"]),
@@ -537,6 +541,10 @@ class OnChainReceipt:
             action_type=str(data["action_type"]),
             signing_digest=str(data["signing_digest"]),
             signature=str(data["signature"]),
+            consent_scope=str(data.get("consent_scope", ZERO_BYTES32)),
+            pii_commitment=str(data.get("pii_commitment", ZERO_BYTES32)),
+            regulatory_trail_hash=str(data.get("regulatory_trail_hash", ZERO_BYTES32)),
+            pinned_model_id=str(data.get("pinned_model_id", ZERO_BYTES32)),
         )
 
 

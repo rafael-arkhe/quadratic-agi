@@ -26,6 +26,19 @@
     },
     {
       "inputs": [],
+      "name": "MAX_HEARTBEAT_FUTURE_SKEW_SECONDS",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "VETO_REASON_CONSENT_SCOPE_EXPIRED",
       "outputs": [
         {
@@ -1679,6 +1692,22 @@
       "type": "event"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedTimestamp",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "maxAllowedTimestamp",
+          "type": "uint64"
+        }
+      ],
+      "name": "FutureHeartbeatTimestamp",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "InvalidHeartbeat",
       "type": "error"
@@ -1732,6 +1761,22 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedTimestamp",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastTimestamp",
+          "type": "uint64"
+        }
+      ],
+      "name": "StaleHeartbeatTimestamp",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "Unauthorized",
       "type": "error"
@@ -1742,7 +1787,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "4fa1277bfa0c6830505d86b6a29492a98f07f7d2779a43321dbe3475c5b4277d",
+  "abi_sha256": "aba6a127d2d043a11db3172509787109d281210bc5045d2dfa1998fa1f201009",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",

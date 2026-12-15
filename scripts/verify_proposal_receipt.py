@@ -193,7 +193,7 @@ def _abi_encode_fields(fields: list[tuple[bool, bytes]]) -> bytes:
 
 
 def rederive_receipt_hash(receipt: dict[str, Any]) -> str:
-    """Re-deriva `receiptHash` exatamente conforme `AgiN1GateFacade._sealAndEmit`."""
+    """Re-deriva `receiptHash` exatamente conforme `AgiN1GateFacade._finalize` (19 campos)."""
     safety = receipt["safety_plane_decision"]
     encoded = _abi_encode_fields(
         [
