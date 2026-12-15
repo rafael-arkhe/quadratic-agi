@@ -69,7 +69,7 @@ jobs:
 
   publish-toolchain:
     name: Publish Hermetic CI Toolchain Image
-    needs: [build-and-publish-toolchain]
+    needs: [build-toolchain]
     # Never grant package publishing authority to pull request execution.
     if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-24.04
