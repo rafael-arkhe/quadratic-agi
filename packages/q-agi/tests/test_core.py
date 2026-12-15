@@ -627,9 +627,7 @@ def test_cli_verify_exits_nonzero_on_falsified_assumptions(tmp_path, capsys):
     fixtures_file.write_text(json.dumps(bad_fixtures), encoding="utf-8")
 
     # 1. Plain verify without --attestation-out
-    rc_plain = cli_main(
-        ["verify", "--model", "mitigations", "--fixtures-dir", str(fixtures_file)]
-    )
+    rc_plain = cli_main(["verify", "--model", "mitigations", "--fixtures-dir", str(fixtures_file)])
     assert rc_plain == 1
     report_plain = json.loads(capsys.readouterr().out)
     assert report_plain["pacts.bip322_signing"]["status"] == "falsified"
