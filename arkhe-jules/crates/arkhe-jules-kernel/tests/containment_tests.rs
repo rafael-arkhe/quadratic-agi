@@ -2014,8 +2014,8 @@ fn authorize_dispatch_fails_closed_without_safety_plane_key_or_clearance() {
         no_safety_keys.clone(),
     );
     assert_eq!(
-        gate_no_safety_key.err(),
-        Some(ContainmentGateInitError::MissingSafetyPlaneKey)
+        gate_no_safety_key.as_ref().err(),
+        Some(&ContainmentGateInitError::MissingSafetyPlaneKey)
     );
 
     // Even with a registered SafetyPlane key, missing clearance in store fails closed.
