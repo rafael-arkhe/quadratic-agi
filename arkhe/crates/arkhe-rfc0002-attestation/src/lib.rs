@@ -1,68 +1,68 @@
-//! Crate de domínio para atestação RFC-0002 (`AKG-CBOR-v1`, digests BLAKE3
-//! separados por domínio e assinaturas Ed25519 / FIPS 204 ML-DSA-65).
+//! Reexportação enxuta do kernel canônico de atestação RFC-0002 em [`arkhe_core::rfc0002`].
+//!
+//! Toda a implementação normativa (`AKG-CBOR-v1`, digests BLAKE3 separados por domínio,
+//! `AttestationRecord` com assinaturas únicas e híbridas Ed25519 + FIPS 204 ML-DSA-65 e
+//! conformidade RFC-0002) reside em `arkhe-chain/kernel/arkhe-core/src/rfc0002.rs`.
 
-pub mod canonical;
-pub mod digest;
-pub mod evidence;
+pub use arkhe_core::canonical::{decode_canonical, Cbor, DecodeError};
+pub use arkhe_core::rfc0002 as evidence;
+pub use arkhe_core::rfc0002::*;
+pub use arkhe_core::Digest32;
 
-use std::fmt;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-use serde::de::{self, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[test]
+    fn reexported_attestation_record_supports_hybrid_cbor_roundtrip() {
+        let mut rec = AttestationRecord {
+            name: "arkhe-rfc0002-reexport-test".into(),
+            item_count: 2,
+            falsifier_count: 2,
+            status: "verified".into(),
+            artifact_hash: "a".repeat(64),
+            tree_commit: "b".repeat(40),
+            counterexamples_executed: 4,
+            counterexamples_survived: 0,
+            counterexamples_equivalent: 0,
+            record_hash: None,
+            signature_algorithm: None,
+            signer_public_key: None,
+            signature: None,
+            ed25519_public_key: None,
+            ed25519_signature: None,
+            mldsa65_public_key: None,
+            mldsa65_signature: None,
+        };
 
-/// Erro estruturado de codificação/decodificação canônica `AKG-CBOR-v1`.
-pub type CanonicalError = canonical::Error;
+        let digest = rec.compute_digest();
+        let msg = rec.signing_message();
+        let (ed_pk, ed_sk) = generate_ed25519_keypair();
+        let ed_sig = sign_ed25519(&ed_sk, &msg).unwrap();
+        let (pq_pk, pq_sk) = generate_mldsa65_keypair().unwrap();
+        let pq_sig = sign_mldsa65(&pq_sk, &msg).unwrap();
 
-/// Identificador de conteúdo criptográfico de 32 bytes (BLAKE3).
-/// Serializado em `AKG-CBOR-v1` como byte string (Major Type 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ContentHash(pub [u8; 32]);
+        rec.record_hash = Some(hex::encode(digest));
+        rec.ed25519_public_key = Some(ed_pk.to_vec());
+        rec.ed25519_signature = Some(ed_sig.to_vec());
+        rec.mldsa65_public_key = Some(pq_pk.clone());
+        rec.mldsa65_signature = Some(pq_sig.clone());
 
-impl Serialize for ContentHash {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for ContentHash {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ContentHashVisitor;
-
-        impl<'de> Visitor<'de> for ContentHashVisitor {
-            type Value = ContentHash;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a 32-byte ContentHash")
-            }
-
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                let arr: [u8; 32] = v
-                    .try_into()
-                    .map_err(|_| E::invalid_length(v.len(), &self))?;
-                Ok(ContentHash(arr))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut arr = [0u8; 32];
-                for (i, slot) in arr.iter_mut().enumerate() {
-                    *slot = seq
-                        .next_element()?
-                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
-                }
-                if seq.next_element::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::invalid_length(33, &self));
-                }
-                Ok(ContentHash(arr))
-            }
-        }
-
-        deserializer.deserialize_bytes(ContentHashVisitor)
-    }
-}
-
-impl ContentHash {
-    /// Calcula o digest BLAKE3 canônico de 32 bytes sobre `data`.
-    pub fn blake3(data: &[u8]) -> Self {
-        Self(*blake3::hash(data).as_bytes())
+        let cbor = rec.to_canonical_cbor();
+        let decoded = AttestationRecord::from_canonical_cbor(&cbor).unwrap();
+        assert_eq!(decoded, rec);
+        assert_eq!(decoded.compute_digest(), digest);
+        assert!(verify_ed25519(
+            &ed_pk,
+            &decoded.signing_message(),
+            &ed_sig,
+            &[ed_pk.to_vec()]
+        ));
+        assert!(verify_mldsa65(
+            &pq_pk,
+            &decoded.signing_message(),
+            &pq_sig,
+            std::slice::from_ref(&pq_pk)
+        ));
     }
 }
