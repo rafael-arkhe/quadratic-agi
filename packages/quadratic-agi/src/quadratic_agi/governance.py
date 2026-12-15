@@ -15,6 +15,7 @@ import atexit
 import copy
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
@@ -54,6 +55,7 @@ except ImportError:  # pragma: no cover - ambiente sem extensão PyO3 compilada
 _DOMAIN_CHECKPOINT = b"AKG:COGNITIVE:CHECKPOINT:v1\0"
 _DOMAIN_LAYER_STATE = b"AKG:COGNITIVE:LAYER-STATE:v1\0"
 _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
+GATE_LEASE_DOMAIN = b"ARKHE:GOVERNANCE:GATE_LEASE:v1:"
 _RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 _RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 _VALID_RECEIPT_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
@@ -1598,28 +1600,19 @@ class CognitionBridgeClient:
 
         self._seq += 1
         policy_digest = self.config.policy.digest()
-        ledger_entry_hash = blake3_hex(
-            canonical_json_bytes(
-                {
-                    "accumulator_hash": verified["accumulator_hash"],
-                    "action": decision.action,
-                    "anchor": decision.anchor,
-                    "benchmark_suite_digest": benchmark_suite_digest,
-                    "checkpoint_digest": checkpoint_digest,
-                    "evaluator_receipt_hash": evaluator_receipt_hash,
-                    "lease_id": lease_id,
-                    "policy_digest": policy_digest,
-                    "runtime_id": self.config.runtime_id,
-                }
-            )
+        lease_id = str(verified_lease["lease_id"])
+        steps = (
+            evidence_bundle.get("steps", [])
+            if isinstance(evidence_bundle, Mapping)
+            else []
         )
         return GateVerificationResult(
             allowed=True,
             checkpoint_digest=checkpoint_digest,
-            accumulator_hash=str(verified_lease.get("evidence_hash", "")),
-            winding_index=len(steps) if isinstance(steps, Sequence) else 0,
+            accumulator_hash=str(verified_lease.get("evidence_hash", verified["accumulator_hash"])),
+            winding_index=len(steps) if isinstance(steps, Sequence) else int(verified.get("winding_index", 0)),
             cognitive_decision=decision,
-            lease_id=str(verified_lease["lease_id"]),
+            lease_id=lease_id,
             ledger_entry_hash=str(verified_lease["ledger_entry_hash"]),
             policy_digest=policy_digest,
             evaluator_receipt_hash=evaluator_receipt_hash,

@@ -118,23 +118,6 @@ def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code:
 
 
 def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Substitui `verify_rsi_evidence` para isolar a lógica da ponte cognitiva."""
-    monkeypatch.setattr(
-        gov_mod,
-        "verify_rsi_evidence",
-        lambda bundle, *, trusted_pubkeys=None, bounds=None, policy=None, bridge_config=None: {
-            "accumulator_hash": "a" * 64,
-            "winding_index": 1,
-            "invariant_roots_count": 1,
-        },
-        "issued_at": now,
-        "expires_at": expires_at,
-        "ledger_entry_hash": ledger_entry_hash,
-        "signature_hex": sig_hex,
-    }
-
-
-def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fornece uma autoridade de teste assinada com Ed25519 real para isolar a lógica cognitiva."""
     sk = Ed25519PrivateKey.generate()
     pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
