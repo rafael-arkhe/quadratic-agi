@@ -413,7 +413,7 @@ def _decode_safety_decision(buf: bytes) -> SafetyDecision:
 
 
 def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
-    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate` (`struct GateDecision`)."""
+    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate` (`struct GateDecision`, 14 campos)."""
     cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
     data = bytes.fromhex(cleaned)
     root_offset = _read_uint(data, 0)
@@ -424,7 +424,8 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     receipt_offset = _read_uint(gate_buf, 2)
     rec_buf = gate_buf[receipt_offset:]
 
-    model_name = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 0)).decode("utf-8")
+    model_name_offset = _read_uint(rec_buf, 0)
+    model_name = _read_dynamic_bytes(rec_buf, model_name_offset).decode("utf-8")
     model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 1)).decode("utf-8")
     policy_id = _read_bytes32(rec_buf, 2)
     policy_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 3)).decode("utf-8")
@@ -435,6 +436,18 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     safety_decision = _decode_safety_decision(rec_buf[safety_offset:])
     decision_code = _read_bytes32(rec_buf, 8)
     receipt_hash = _read_bytes32(rec_buf, 9)
+
+    if model_name_offset >= 14 * 32:
+        consent_scope = _read_bytes32(rec_buf, 10)
+        pii_commitment = _read_bytes32(rec_buf, 11)
+        regulatory_trail_hash = _read_bytes32(rec_buf, 12)
+        pinned_model_id = _read_bytes32(rec_buf, 13)
+    else:
+        # Compatibilidade transitória com dublê legado de 10 palavras (removida no Passo 4).
+        consent_scope = ZERO_BYTES32
+        pii_commitment = ZERO_BYTES32
+        regulatory_trail_hash = ZERO_BYTES32
+        pinned_model_id = ZERO_BYTES32
 
     return {
         "approved": approved,
@@ -449,6 +462,10 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
         "safety_plane_decision": safety_decision,
         "decision_code": decision_code,
         "receipt_hash": receipt_hash,
+        "consent_scope": consent_scope,
+        "pii_commitment": pii_commitment,
+        "regulatory_trail_hash": regulatory_trail_hash,
+        "pinned_model_id": pinned_model_id,
     }
 
 
@@ -534,6 +551,10 @@ class ActionGateCopilotClient:
             action_type=proposal.action_type,
             signing_digest=signing_digest,
             signature=signature_hex,
+            consent_scope=proposal.consent_scope,
+            pii_commitment=ZERO_BYTES32,
+            regulatory_trail_hash=ZERO_BYTES32,
+            pinned_model_id=ZERO_BYTES32,
         )
 
     def submit_proposal(
@@ -660,6 +681,10 @@ class ActionGateCopilotClient:
                 action_type=proposal.action_type,
                 signing_digest=signing_digest,
                 signature=signature_hex,
+                consent_scope=decoded["consent_scope"],
+                pii_commitment=decoded["pii_commitment"],
+                regulatory_trail_hash=decoded["regulatory_trail_hash"],
+                pinned_model_id=decoded["pinned_model_id"],
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)

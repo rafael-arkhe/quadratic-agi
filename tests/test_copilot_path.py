@@ -968,6 +968,98 @@ def test_contract_compute_digest_evaluate_and_receipt_sealed_parity(
     assert str(matching_logs[0]["topics"][3]).lower() == REASON_APPROVED
 
 
+def test_consumer_seam_14_field_receipt_and_fail_closed_on_real_anvil(
+    real_anvil_deployment: RealAnvilDeployment,
+    tmp_path: Path,
+) -> None:
+    """Teste de costura no consumidor (ActionGateCopilotClient e verify_proposal_receipt.py) sobre Anvil real."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=919)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_deployment.rpc_url,
+        gate_address=real_anvil_deployment.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+
+    proposal = backend.generate_proposal("approved")
+    outcome = client.propose_and_deliver(proposal)
+
+    rec = outcome.receipt
+    assert rec.approved is True
+    assert rec.decision_code == REASON_APPROVED
+    assert rec.consent_scope == proposal.consent_scope
+    assert rec.pii_commitment != ZERO_BYTES32
+    assert rec.regulatory_trail_hash != ZERO_BYTES32
+    expected_pinned_model_id = keccak256_hex(
+        encode_tuple(
+            [
+                (True, _enc_string(DEFAULT_MODEL_NAME)),
+                (True, _enc_string(DEFAULT_MODEL_VERSION)),
+            ]
+        )
+    )
+    assert rec.pinned_model_id == expected_pinned_model_id
+
+    # Validação do recibo real de 14 campos via scripts/verify_proposal_receipt.py isolado.
+    receipt_file = tmp_path / "real_anvil_14_fields.json"
+    receipt_file.write_text(json.dumps(rec.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFIER_SCRIPT),
+            "--receipt",
+            str(receipt_file),
+            "--rpc-url",
+            real_anvil_deployment.rpc_url,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Verificador falhou no recibo real de 14 campos: {proc.stderr}"
+    assert "agi_core.copilot_loaded=False" in proc.stdout
+
+    # Adulteração em qualquer um dos 4 novos campos deve falhar fail-closed.
+    for field_name in (
+        "consent_scope",
+        "pii_commitment",
+        "regulatory_trail_hash",
+        "pinned_model_id",
+    ):
+        tampered = rec.to_dict()
+        tampered[field_name] = "0x" + ("99" * 32)
+        tampered_file = tmp_path / f"tampered_{field_name}.json"
+        tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        tampered_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(tampered_file),
+                "--rpc-url",
+                real_anvil_deployment.rpc_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert tampered_proc.returncode != 0, (
+            f"Verificador deveria falhar ao adulterar {field_name}"
+        )
+
+    # Falha fail-closed on-chain (REJECTED_INDETERMINATE) com SafetyPlane indisponível no Anvil real.
+    indeterminate_client = ActionGateCopilotClient(
+        rpc_url=real_anvil_deployment.rpc_url,
+        gate_address=real_anvil_deployment.indeterminate_gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    indet_outcome = indeterminate_client.propose_and_deliver(backend.generate_proposal("approved"))
+    assert indet_outcome.receipt.approved is False
+    assert indet_outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert indet_outcome.forwarded_to_attendant is False
+    assert indet_outcome.human_decision is None
+
+
 def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
     anvil_rpc_url: str,
 ) -> None:
