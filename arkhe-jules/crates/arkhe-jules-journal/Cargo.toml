@@ -17,3 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+arkhe-jules-journal = { path = ".", features = ["test-utils"] }
+

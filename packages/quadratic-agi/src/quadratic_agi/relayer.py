@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -33,7 +33,7 @@ REJECTED_INVALID_TEE_ATTESTATION = "REJECTED_INVALID_TEE_ATTESTATION"
 REJECTED_INVALID_ZK_PROOF = "REJECTED_INVALID_ZK_PROOF"
 
 
-class ProofSchemeStatus(str, Enum):
+class ProofSchemeStatus(StrEnum):
     """Estados canônicos do ciclo de vida de um esquema de prova."""
 
     ACTIVE = "ACTIVE"

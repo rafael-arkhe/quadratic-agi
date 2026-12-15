@@ -79,7 +79,8 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
         60,
     ));
 
-    let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash()).unwrap();
+    let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash())
+        .expect("non-zero model weights hash");
     keys.register(
         "sidecar-1",
         SignerRole::SafetyPlane,

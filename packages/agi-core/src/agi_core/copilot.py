@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from cryptography.hazmat.primitives import serialization
@@ -41,7 +41,7 @@ SCHEMA_VERSION = "agi-n1-receipt/v1"
 COPILOT_FINAL_AUTHORITY = False
 
 
-class AdaptiveMode(str, Enum):
+class AdaptiveMode(StrEnum):
     """Os 4 modos adaptativos do copiloto AGI-N1 (Estágio 2)."""
 
     OBSERVE_ONLY = "OBSERVE_ONLY"
@@ -90,9 +90,7 @@ class AdaptiveTelemetry:
     vetoed_cases: int = 0
     escalated_cases: int = 0
     pii_leak_events: int = 0
-    mode_counts: dict[str, int] = field(
-        default_factory=lambda: {m.value: 0 for m in AdaptiveMode}
-    )
+    mode_counts: dict[str, int] = field(default_factory=lambda: {m.value: 0 for m in AdaptiveMode})
     baseline_aht_total_ms: int = 0
     observed_aht_total_ms: int = 0
     human_decisions_count: int = 0
@@ -135,9 +133,7 @@ class LocalModelVersionRegistry:
 
     def register(self, model_name: str, model_version: str) -> str:
         if not model_name or is_mutable_version_alias(model_version):
-            raise ValueError(
-                f"Versão de modelo inválida ou alias mutável: {model_version!r}"
-            )
+            raise ValueError(f"Versão de modelo inválida ou alias mutável: {model_version!r}")
         model_id = compute_pinned_model_id(model_name, model_version)
         self._registered[(model_name, model_version)] = model_id
         return model_id
@@ -299,16 +295,12 @@ class AdaptiveN1Orchestrator:
 
         mode = self.select_adaptive_mode(case)
         context_hash = sha256_hex(
-            canonical_json_bytes(
-                {"case_id": case.case_id, "consent_scope": case.consent_scope}
-            )
+            canonical_json_bytes({"case_id": case.case_id, "consent_scope": case.consent_scope})
         )
         consent_record = self.consent_registry.get(case.consent_scope)
 
         # G1: Resolução exata de versão fixada (pin) no ModelRegistry.
-        pinned_model_id = self.model_registry.resolve(
-            case.model_name, case.model_version
-        )
+        pinned_model_id = self.model_registry.resolve(case.model_name, case.model_version)
         if pinned_model_id is None:
             return self._emit_rejected(
                 case=case,
@@ -356,10 +348,7 @@ class AdaptiveN1Orchestrator:
             )
 
         # G4: Evidências obrigatórias e cobertura mínima.
-        if (
-            not case.evidence_refs
-            or case.evidence_coverage_bps < self.min_evidence_coverage_bps
-        ):
+        if not case.evidence_refs or case.evidence_coverage_bps < self.min_evidence_coverage_bps:
             return self._emit_rejected(
                 case=case,
                 mode=mode,
@@ -487,16 +476,10 @@ class AdaptiveN1Orchestrator:
 
         Falha fechada se o recibo não foi aprovado, não foi ancorado ou teve consentimento revogado.
         """
-        if receipt.decision_code != "APPROVED" or not receipt.safety_decision.get(
-            "approved"
-        ):
-            raise PermissionError(
-                "Proposta vetada ou não aprovada nunca pode gerar HumanDecision"
-            )
+        if receipt.decision_code != "APPROVED" or not receipt.safety_decision.get("approved"):
+            raise PermissionError("Proposta vetada ou não aprovada nunca pode gerar HumanDecision")
         if receipt.receipt_hash not in self.wormgraph.anchored_receipts:
-            raise PermissionError(
-                "Recibo não ancorado no WormGraph não pode gerar HumanDecision"
-            )
+            raise PermissionError("Recibo não ancorado no WormGraph não pode gerar HumanDecision")
 
         now = int(time.time()) if now_epoch is None else now_epoch
         consent_record = self.consent_registry.get(receipt.consent_scope)

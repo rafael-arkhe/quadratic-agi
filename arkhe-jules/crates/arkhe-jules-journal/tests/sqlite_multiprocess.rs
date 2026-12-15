@@ -1,5 +1,8 @@
 use arkhe_jules_core::ContentHash;
-use arkhe_jules_journal::{AdmissionResult, JournalError, LeaseToken, SqliteJournal, Status};
+use arkhe_jules_journal::{
+    AdmissionResult, JournalError, LeaseToken, ReconciliationCommitProof, SessionPromotionProof,
+    SqliteJournal, Status,
+};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,10 +49,11 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         .acquire_lease(op, params, &lease_1, policy, clearance, evidence, expiry)
         .unwrap();
     assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Leased));
+    let proof_1 = SessionPromotionProof::for_test(op, lease_1.clone(), policy, clearance);
     journal
         .record_session(
             op,
-            &lease_1,
+            &proof_1,
             "sessions/wal-1",
             Some("https://jules.example/sessions/wal-1"),
         )
@@ -143,11 +147,12 @@ fn multiprocess_worker_entry() {
         match journal.admit_operation(op, params).unwrap() {
             AdmissionResult::New => {
                 let lease = LeaseToken::from_persisted(format!("lease-w{worker_id}-s{i}")).unwrap();
+                let proof = SessionPromotionProof::for_test(op, lease.clone(), policy, clearance);
                 journal
                     .acquire_lease(op, params, &lease, policy, clearance, evidence, expiry)
                     .unwrap();
                 journal
-                    .record_session(op, &lease, &format!("sessions/shared-{i}"), None)
+                    .record_session(op, &proof, &format!("sessions/shared-{i}"), None)
                     .unwrap();
                 println!("SHARED_NEW:{i}:{worker_id}");
             }
@@ -168,11 +173,12 @@ fn multiprocess_worker_entry() {
             AdmissionResult::New
         );
         let lease = LeaseToken::from_persisted(format!("lease-w{worker_id}-u{j}")).unwrap();
+        let proof = SessionPromotionProof::for_test(op, lease.clone(), policy, clearance);
         journal
             .acquire_lease(op, params, &lease, policy, clearance, evidence, expiry)
             .unwrap();
         journal
-            .record_session(op, &lease, &format!("sessions/u-{worker_id}-{j}"), None)
+            .record_session(op, &proof, &format!("sessions/u-{worker_id}-{j}"), None)
             .unwrap();
         journal
             .mark_completed(op, &lease, format!("done-{worker_id}-{j}").into_bytes())
@@ -278,6 +284,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     let params = ContentHash::hash(b"params-hardening");
     let policy = ContentHash::hash(b"policy-hardening");
     let clearance = ContentHash::hash(b"clearance-hardening");
+    let evidence = ContentHash::hash(b"evidence-hardening");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -312,7 +319,6 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
     // 2. Mismatched lease_id rejected on all Leased/InFlight and reconciliation transitions.
     let op_lease = ContentHash::hash(b"op-lease");
     journal.admit_operation(op_lease, params).unwrap();
-    let pre_dispatch_evidence = ContentHash::hash(b"pre-dispatch-evidence");
     journal
         .acquire_lease(
             op_lease,
@@ -320,7 +326,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_ok,
             policy,
             clearance,
-            pre_dispatch_evidence,
+            evidence,
             now + 300,
         )
         .unwrap();
@@ -348,23 +354,27 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         journal.mark_manual_reconciliation(op_lease, &lease_bad),
         Err(JournalError::LeaseMismatch { .. })
     ));
+    let promo_ok = SessionPromotionProof::for_test(op_lease, lease_ok.clone(), policy, clearance);
     journal
-        .record_session(op_lease, &lease_ok, "sessions/s1", None)
+        .record_session(op_lease, &promo_ok, "sessions/s1", None)
         .unwrap();
+    let rec_bad =
+        ReconciliationCommitProof::for_test(op_lease, lease_bad.clone(), policy, clearance);
+    let rec_ok = ReconciliationCommitProof::for_test(op_lease, lease_ok.clone(), policy, clearance);
     assert!(matches!(
-        journal.reconcile_to_completed(op_lease, &lease_bad, b"done".to_vec()),
+        journal.reconcile_to_completed(op_lease, &rec_bad, b"done".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.reconcile_to_awaiting_review(op_lease, &lease_bad, b"rev".to_vec()),
+        journal.reconcile_to_awaiting_review(op_lease, &rec_bad, b"rev".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.reconcile_to_failed(op_lease, &lease_bad, "fail"),
+        journal.reconcile_to_failed(op_lease, &rec_bad, "fail"),
         Err(JournalError::LeaseMismatch { .. })
     ));
     journal
-        .reconcile_to_completed(op_lease, &lease_ok, b"done".to_vec())
+        .reconcile_to_completed(op_lease, &rec_ok, b"done".to_vec())
         .unwrap();
     assert_eq!(
         journal.get_status(&op_lease).unwrap(),
@@ -383,7 +393,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_1,
             policy,
             clearance,
-            pre_dispatch_evidence,
+            evidence,
             now + 10,
         )
         .unwrap();
@@ -421,7 +431,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_recovered_2,
             policy,
             clearance,
-            pre_dispatch_evidence,
+            evidence,
             now + 300,
         )
         .unwrap();
@@ -437,7 +447,7 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
             &lease_crash_2,
             policy,
             clearance,
-            pre_dispatch_evidence,
+            evidence,
             now + 5,
         )
         .unwrap();

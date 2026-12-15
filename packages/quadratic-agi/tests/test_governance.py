@@ -1219,7 +1219,7 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
 
     with pytest.raises(
         GovernanceLeaseError,
-        match="rafael-arkhe/quadratic-agi/crates/arkhe-ann-py",
+        match="rafael-arkhe/arkhe-chain/governance/arkhe-ann-py",
     ):
         gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=[pinned_key])
 
