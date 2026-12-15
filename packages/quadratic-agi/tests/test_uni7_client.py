@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -166,3 +168,57 @@ def test_fixed_point_decay_parity_and_monotonicity() -> None:
         assert curr <= 1_000_000
         assert curr <= prev
         prev = curr
+
+
+def test_governance_ipc_isolation_strips_juno_urls_and_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Falsificador de isolamento IPC: `bridge_worker` nunca recebe URLs Juno nem credenciais de rede."""
+    from quadratic_agi.governance import CognitionBridgeClient, CognitionBridgeConfig
+
+    monkeypatch.setenv("JUNO_RPC_URL", "https://rpc.uni.junonetwork.io")
+    monkeypatch.setenv("JUNO_REST_URL", "https://api.uni.junonetwork.io")
+    monkeypatch.setenv("JUNO_CHAIN_ID", "uni-7")
+    monkeypatch.setenv("ARKHE_API_KEY", "secret-token-must-not-leak")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+
+    pkg_dir = tmp_path / "arkhe_runtime"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "bridge_worker.py").write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "sys.stdin.read()",
+                "payload = {",
+                "    'anchor': 'NOMINAL_ACTIVE',",
+                "    'action': 'MAINTAIN_STEADY_STATE',",
+                "    'saturation': 0.1,",
+                "    'goal': 'MAINTAIN_STABILITY',",
+                "    'prediction_error': 0.01,",
+                "    'horizon': 1,",
+                "    'env_keys_seen': sorted(os.environ.keys()),",
+                "}",
+                "sys.stdout.write(json.dumps(payload))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="ipc-isolation-uni7",
+            python_bin=sys.executable,
+            runtime_dir=str(pkg_dir.parent),
+        )
+    )
+    decision = client.query_cognition({"cpu_usage": 15.0})
+
+    seen = set(decision.env_keys_seen)
+    assert "JUNO_RPC_URL" not in seen
+    assert "JUNO_REST_URL" not in seen
+    assert "JUNO_CHAIN_ID" not in seen
+    assert "ARKHE_API_KEY" not in seen
+    assert "HTTPS_PROXY" not in seen
+    assert {"PYTHONPATH", "ARKHE_BRIDGE_CPU_LIMIT_SECS", "PYTHONNOUSERSITE"}.issubset(seen)
+

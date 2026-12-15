@@ -231,3 +231,85 @@ def test_juno_client_rejects_wrong_chain_id_or_code_id() -> None:
 
     with pytest.raises(McpDiscoveryError, match="codeId"):
         JunoSkillRegistryClient(code_id=9999)
+
+
+def test_aegis_policy_registry_abi_rejects_legacy_contract_name_and_loads_sibling_export() -> None:
+    """Rejeita contrato legado `PinnedSkillRegistry` e valida o JSON canônico de `arkhe-chain` quando presente."""
+    payload = json.loads(FIXTURE_ABI_PATH.read_text(encoding="utf-8"))
+    payload["contract"] = "PinnedSkillRegistry"
+    with pytest.raises(McpDiscoveryError, match="AegisPolicyRegistry"):
+        AegisPolicyRegistryAbi(payload)
+
+    sibling_abi = (
+        Path(__file__).resolve().parents[4]
+        / "arkhe-chain"
+        / "contracts"
+        / "agievm"
+        / "abi"
+        / "AegisPolicyRegistry.json"
+    )
+    if sibling_abi.is_file():
+        real_abi = AegisPolicyRegistryAbi.from_file(sibling_abi)
+        assert real_abi.schema_version == "agievm-abi-v1"
+        assert real_abi.verify_skill_selector == "0x373d8e40"
+
+
+def test_pin_verifier_fails_closed_on_rpc_error_malformed_return_and_inconsistent_reason() -> None:
+    """Falha fechada em erro RPC, retorno ABI malformado ou `allowed=True` sem `APPROVED`."""
+    abi = AegisPolicyRegistryAbi.from_file(FIXTURE_ABI_PATH)
+    skill_id = compute_skill_id("juno.swap.v1")
+    skill_hash = compute_skill_hash({"name": "juno.swap.v1", "version": 1})
+
+    # 1. Erro de transporte RPC gera McpDiscoveryError fail-closed.
+    def failing_rpc(_url: str, _method: str, _params: list[Any], _timeout: float) -> str:
+        raise RuntimeError("RPC_UNAVAILABLE")
+
+    client = SkillDiscoveryMcpClient.from_abi_path(
+        abi_path=FIXTURE_ABI_PATH,
+        registry_address=REGISTRY_ADDR,
+        evm_rpc_url="http://127.0.0.1:8545",
+        rpc_call=failing_rpc,
+    )
+    with pytest.raises(McpDiscoveryError, match="RPC_UNAVAILABLE"):
+        client.pin_verifier.verify_skill(skill_id, skill_hash)
+
+    # 2. Retorno ABI malformado gera McpDiscoveryError fail-closed.
+    with pytest.raises(McpDiscoveryError, match="Retorno ABI inválido"):
+        abi.decode_verify_skill_result(
+            "0x1234",
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            registry_address=REGISTRY_ADDR,
+        )
+
+    # 3. Defesa em profundidade: allowed=True com reasonCode != APPROVED força allowed=False.
+    inconsistent_raw = _encode_verify_skill_return(True, REASON_CODE_REVOKED_SKILL)
+    status = abi.decode_verify_skill_result(
+        inconsistent_raw,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        registry_address=REGISTRY_ADDR,
+    )
+    assert status.allowed is False
+    assert status.reason_name == "REJECTED_REVOKED_SKILL"
+
+
+def test_package_init_exports_canonical_mcp_discovery_symbols() -> None:
+    """Garante que `quadratic_agi.__all__` exporta os símbolos canônicos de `mcp_discovery` sem duplicatas."""
+    import quadratic_agi
+
+    assert len(quadratic_agi.__all__) == len(set(quadratic_agi.__all__))
+    for symbol in quadratic_agi.__all__:
+        assert hasattr(quadratic_agi, symbol), f"Símbolo ausente em quadratic_agi: {symbol}"
+    for expected in (
+        "AegisPolicyRegistryAbi",
+        "AegisSkillPinVerifier",
+        "JunoSkillRegistryClient",
+        "SkillDiscoveryMcpClient",
+        "SkillPinStatus",
+        "McpDiscoveryError",
+        "keccak256",
+        "keccak256_hex",
+    ):
+        assert expected in quadratic_agi.__all__
+
