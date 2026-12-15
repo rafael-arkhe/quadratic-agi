@@ -10,24 +10,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-AGI_CORE_PATH = REPO_ROOT / "packages" / "agi-core"
-if str(AGI_CORE_PATH) not in sys.path:
-    sys.path.insert(0, str(AGI_CORE_PATH))
-
-from agi_core.abi_client import AgiN1ABIRegistry  # noqa: E402
-from agi_core.compliance import (  # noqa: E402
+from agi_n1_stages.abi_client import AgiN1ABIRegistry
+from agi_n1_stages.compliance import (
     export_independent_audit_trail,
     validate_m6_compliance,
 )
-from agi_core.episodic import (  # noqa: E402
+from agi_n1_stages.episodic import (
     REASON_REJECTED_INDETERMINATE,
     HumanDecision,
     InMemoryN1EpisodicReader,
     N1Episode,
 )
-from agi_core.model_registry import ModelVersionRegistryClient  # noqa: E402
-from agi_core.safety import (  # noqa: E402
+from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.safety import (
     REASON_APPROVED,
     REASON_SAFETY_VETO,
     VETO_CONSENT_SCOPE_EXPIRED,
@@ -40,6 +35,8 @@ from agi_core.safety import (  # noqa: E402
     N1SafetyPlaneGuard,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 def _h(seed: str) -> str:
     return "0x" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
@@ -47,7 +44,9 @@ def _h(seed: str) -> str:
 
 class AgiN1StagesAndM6Test(unittest.TestCase):
     def test_no_solidity_duplication_and_published_abis_verified(self) -> None:
-        sol_files = list((REPO_ROOT / "packages" / "agi-core").rglob("*.sol"))
+        sol_files = list((REPO_ROOT / "packages" / "agi-core").rglob("*.sol")) + list(
+            (REPO_ROOT / "packages" / "agi-n1-stages").rglob("*.sol")
+        )
         self.assertEqual(sol_files, [], "quadratic-agi não deve duplicar contratos Solidity")
 
         registry = AgiN1ABIRegistry()
@@ -135,7 +134,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertEqual(offline_res.episodes, ())
 
     def test_stage2_adaptive_modes_escalation_and_aht_reduction(self) -> None:
-        from agi_core.copilot import AdaptiveMode, run_stage2_simulation
+        from agi_n1_stages.orchestrator import AdaptiveMode, run_stage2_simulation
 
         sim = run_stage2_simulation(num_tickets=100)
         summary = sim.telemetry
