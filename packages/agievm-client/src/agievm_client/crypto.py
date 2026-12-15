@@ -138,7 +138,7 @@ def compute_typed_message_hash(
     dapp_name: str,
     skill_hash: bytes | str,
 ) -> bytes:
-    """Calcula o digest separado por domínio de `ActionGate.computeTypedMessageHash`."""
+    """Calcula o digest separado por domínio de `ActionGate.computeTypedMessageHash` (11 campos)."""
     if chain_id < 0:
         raise ValueError("chain_id deve ser não negativo")
     if nonce < 0:

@@ -14,15 +14,15 @@ ARBITRUM_SEPOLIA_CHAIN_ID: int = 421614
 ANVIL_DEFAULT_CHAIN_ID: int = 31337
 
 
-def _keccak_str(value: str) -> bytes:
-    return bytes(Web3.keccak(text=value))
-
-
 class ActionType(IntEnum):
-    """Espelho canônico de `ActionGate.ActionType`."""
+    """Espelho canônico do enum `ActionGate.ActionType`."""
 
     CHAT = 0
     TOOL_CALL = 1
+
+
+def _keccak_str(value: str) -> bytes:
+    return bytes(Web3.keccak(text=value))
 
 
 class ReasonCodes:
@@ -39,6 +39,7 @@ class ReasonCodes:
         "REJECTED_UNSUPPORTED_SIGNATURE_SCHEME"
     )
     REJECTED_INVALID_SIGNATURE: bytes = _keccak_str("REJECTED_INVALID_SIGNATURE")
+    REJECTED_HIGH_S_SIGNATURE: bytes = _keccak_str("REJECTED_HIGH_S_SIGNATURE")
     REJECTED_REPLAY_NONCE: bytes = _keccak_str("REJECTED_REPLAY_NONCE")
     REJECTED_UNKNOWN_MODEL: bytes = _keccak_str("REJECTED_UNKNOWN_MODEL")
 

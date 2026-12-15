@@ -650,6 +650,36 @@ class ActionGateClient:
             skill_hash=zero,
         )
 
+    def encode_execute_action(self, request: SignedActionRequest | SignedSkillActionRequest) -> str:
+        """Codifica calldata S1 para `ActionGate.executeAction` (8 ou 10 campos com skill)."""
+        if isinstance(request, SignedSkillActionRequest):
+            fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_SKILL_SIG)
+            return str(
+                fn(
+                    request.proposal_hash,
+                    request.model_id,
+                    request.nonce,
+                    request.prompt,
+                    request.skill_id,
+                    request.skill_hash,
+                    request.signature,
+                    request.pubkey,
+                    request.signature_scheme,
+                )._encode_transaction_data()
+            )
+        fn = self.contract.get_function_by_signature(_EXECUTE_ACTION_8_SIG)
+        return str(
+            fn(
+                request.proposal_hash,
+                request.model_id,
+                request.nonce,
+                request.prompt,
+                request.signature,
+                request.pubkey,
+                request.signature_scheme,
+            )._encode_transaction_data()
+        )
+
     def execute_action_call(self, request: SignedActionRequest) -> GateExecutionResult:
         """Executa `ActionGate.executeAction` (8 campos) via `eth_call` após `SafetyPlane.evaluateAction`."""
         allowed, safety_reason = self._check_safety_plane(

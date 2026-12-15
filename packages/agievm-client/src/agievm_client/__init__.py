@@ -2,11 +2,13 @@
 
 from agievm_client.abis import (
     CANONICAL_CONTRACTS,
+    EXPECTED_ABI_SCHEMA_VERSION,
     EXPECTED_SCHEMA_VERSION,
     canonical_abi_hashes,
     compare_abi_manifests,
     compute_artifact_hashes,
     load_abi,
+    load_abi_artifact,
     load_abi_manifest,
     verify_pinned_abis,
 )
@@ -60,6 +62,7 @@ __all__ = [
     "DEFAULT_GATE_VERSION",
     "DEFAULT_MODEL_ID",
     "DEFAULT_POLICY_ID",
+    "EXPECTED_ABI_SCHEMA_VERSION",
     "EXPECTED_SCHEMA_VERSION",
     "SECP256K1_HALF_N",
     "SECP256K1_N",
@@ -90,6 +93,7 @@ __all__ = [
     "compute_typed_receipt_hash",
     "is_low_s_signature",
     "load_abi",
+    "load_abi_artifact",
     "load_abi_manifest",
     "make_malleable_high_s_signature",
     "normalize_low_s",

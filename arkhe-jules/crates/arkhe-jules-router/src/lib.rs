@@ -502,7 +502,7 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF),
+            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
             ReviewDecision::AutoReject
         );
     }

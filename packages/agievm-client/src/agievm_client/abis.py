@@ -11,6 +11,7 @@ from typing import Any
 from web3 import Web3
 
 EXPECTED_SCHEMA_VERSION = "agievm-abi-v1"
+EXPECTED_ABI_SCHEMA_VERSION = EXPECTED_SCHEMA_VERSION
 CANONICAL_CONTRACTS: tuple[str, ...] = (
     "ActionGate",
     "AegisPolicyRegistry",
@@ -23,7 +24,7 @@ CANONICAL_CONTRACTS: tuple[str, ...] = (
 
 
 def load_abi_manifest() -> dict[str, Any]:
-    """Carrega o manifesto de ABIs fixados sincronizados de `rafael-arkhe/arkhe-chain`."""
+    """Carrega o manifesto `agievm-abi-v1` sincronizado de `rafael-arkhe/arkhe-chain`."""
     manifest_file = resources.files("agievm_client.abi").joinpath("manifest.json")
     return json.loads(manifest_file.read_text(encoding="utf-8"))
 
@@ -35,14 +36,23 @@ def _read_abi_artifact_bytes(file_name: str) -> bytes:
     return abi_file.read_bytes()
 
 
-def load_abi(contract_name: str) -> list[dict[str, Any]]:
-    """Carrega a lista ABI JSON fixada de um contrato AGIEVM (`agievm-abi-v1`)."""
+def load_abi_artifact(contract_name: str) -> dict[str, Any]:
+    """Carrega o envelope JSON `agievm-abi-v1` de um contrato AGIEVM."""
     raw = _read_abi_artifact_bytes(f"{contract_name}.json")
     parsed = json.loads(raw.decode("utf-8"))
-    if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list):
-        return parsed["abi"]
     if isinstance(parsed, list):
+        return {"contract": contract_name, "abi": parsed}
+    if isinstance(parsed, dict):
         return parsed
+    raise ValueError(f"Formato inválido de artefato ABI para contrato: {contract_name}")
+
+
+def load_abi(contract_name: str) -> list[dict[str, Any]]:
+    """Carrega a lista ABI JSON fixada de um contrato AGIEVM (`agievm-abi-v1`)."""
+    artifact = load_abi_artifact(contract_name)
+    abi = artifact.get("abi")
+    if isinstance(abi, list):
+        return abi
     raise ValueError(f"Formato inválido de artefato ABI para contrato: {contract_name}")
 
 

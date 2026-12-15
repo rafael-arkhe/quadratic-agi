@@ -183,8 +183,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "e479b494d1c68f6f0eb6cbdf8ac69a33c02a3abd62db4d64cdebc16f31e30444",
-            "f00ef65e1871ebf56bcba5164317a3ec976a6619cf7032bb7dd286c97cc512a9",
+            "b19299d4a116ec0577b12c144fa9c0f498e25c77220f3604df0510f55dcb138c",
+            "2a72e8d8fd1519aedb675f53aef96e1c4c7166aeb4f22d34d91d1e42b96d29cc",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -607,3 +607,30 @@ def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
         assert pkg_forbidden == [], (
             f"Importações proibidas 'arkhe*' encontradas em {py_file.name}: {pkg_forbidden}"
         )
+
+
+def test_action_gate_abi_includes_skill_receipt_anchored_and_preserves_stage0_selector() -> None:
+    abi = load_abi("ActionGate")
+    events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
+    assert "SkillReceiptAnchored" in events
+    skill_inputs = [(i["name"], i["type"]) for i in events["SkillReceiptAnchored"]["inputs"]]
+    assert ("skillId", "bytes32") in skill_inputs
+    assert ("skillHash", "bytes32") in skill_inputs
+
+    # Preserva compatibilidade do seletor Stage 0 de 7 argumentos em ActionGateClient.
+    client = _build_client()
+    request = client.sign_action(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=1,
+        prompt=PROMPT,
+    )
+    encoded = client.encode_execute_action(request)
+    expected_selector = (
+        "0x"
+        + Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")[
+            :4
+        ].hex()
+    )
+    assert encoded.startswith(expected_selector)
