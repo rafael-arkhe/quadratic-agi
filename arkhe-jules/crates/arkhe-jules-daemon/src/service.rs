@@ -761,6 +761,25 @@ impl ReconcileActor {
     }
 }
 
+struct ReconcileOperationGuard {
+    reconciling: Arc<Mutex<HashSet<ContentHash>>>,
+    op_id: ContentHash,
+}
+
+impl Drop for ReconcileOperationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.reconciling.lock() {
+            guard.remove(&self.op_id);
+        }
+    }
+}
+
+enum ReconcileClaim {
+    ActiveInDaemon,
+    AlreadyReconciling,
+    Claimed(ReconcileOperationGuard),
+}
+
 #[derive(Debug, Error)]
 pub enum DaemonInitError {
     #[error("trust root verification failed: {0}")]
@@ -926,7 +945,7 @@ impl DaemonService {
             tracing::warn!(
                 journal_mode = %journal_mode,
                 expired_lease_count = expired_leases.len(),
-                "expired stale pre-session Leased journal entries during daemon startup"
+                "expired stale pre-session Admitted/Leased journal entries during daemon startup"
             );
         }
         let expired_admitted = journal
@@ -955,6 +974,7 @@ impl DaemonService {
                     {
                         startup_quarantined_count += 1;
                     }
+                    startup_quarantined_count += 1;
                     pending_reconciliation_count += 1;
                 }
                 Status::ManualReconciliationRequired => {
@@ -1464,7 +1484,7 @@ impl DaemonService {
         let store_for_gate = store.clone();
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
-        let gate_decision = match self
+        let gate_result = match self
             .journal
             .run_with_writer(move |journal| {
                 let gate = ContainmentGate::try_new(
@@ -1497,7 +1517,7 @@ impl DaemonService {
             }
         };
 
-        let permit = match gate_decision {
+        let permit = match gate_result {
             GateDecision::Permit(permit) => permit,
             GateDecision::Reject(rejection) => {
                 let msg = format!("pre-dispatch gate rejected: {rejection}");
@@ -2274,7 +2294,7 @@ impl ReconcileRowContext {
                 reason: "no persisted lease_id; operator resolution required".into(),
             });
         };
-        let lease_token = match LeaseToken::from_persisted(&lease_id) {
+        let lease_token = match LeaseToken::from_persisted(&lease_id_raw) {
             Ok(token) => token,
             Err(err) => {
                 return Ok(ReconcileOutcome::RequiresOperatorResolution {
@@ -2327,6 +2347,35 @@ impl ReconcileRowContext {
                         journal_policy, self.policy_digest
                     ),
                 };
+            }
+        }
+
+        if stored_req.policy_digest != self.policy_digest {
+            return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                operation_id: op_hex,
+                reason: format!(
+                    "stored request policy_digest mismatch: active {}, stored {}",
+                    self.policy_digest, stored_req.policy_digest
+                ),
+            });
+        }
+        match row.policy_digest {
+            Some(row_policy) if row_policy == self.policy_digest => {}
+            Some(row_policy) => {
+                return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: format!(
+                        "journal row policy_digest mismatch: active {}, journal {}",
+                        self.policy_digest, row_policy
+                    ),
+                });
+            }
+            None => {
+                return Ok(ReconcileOutcome::RequiresOperatorResolution {
+                    operation_id: op_hex,
+                    reason: "journal row is missing policy_digest; operator resolution required"
+                        .into(),
+                });
             }
         }
 
@@ -2506,12 +2555,10 @@ impl ReconcileRowContext {
                             .await;
                         return Ok(ReconcileOutcome::Failed {
                             operation_id: op_hex,
-                            session_name,
                             reason,
                         };
                     }
-                    GateDecision::Permit(_) => {
-                        let reason = "unexpected Permit during verify_execution".to_string();
+                    ReconcileGateResult::VerifyRejected(reason) => {
                         let _ = self
                             .journal
                             .reconcile_to_failed(op_id, &lease_token, &reason)
@@ -2662,5 +2709,235 @@ impl ReconcileRowContext {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_jules_journal::LeaseToken;
+    use arkhe_jules_kernel::{SafetyClearance, TrustRootKeyEntry};
+    use arkhe_jules_worker::SignedDigest;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    struct CountingSigner {
+        key: SigningKey,
+        sign_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WorkerSigner for CountingSigner {
+        fn key_version(&self) -> &str {
+            "v1"
+        }
+
+        async fn verifying_key(&self) -> Result<VerifyingKey, WorkerSignerError> {
+            Ok(self.key.verifying_key())
+        }
+
+        async fn sign_digest(&self, digest: &[u8]) -> Result<SignedDigest, WorkerSignerError> {
+            self.sign_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SignedDigest {
+                signature: self.key.sign(digest).to_bytes().to_vec(),
+                key_version: "v1".into(),
+            })
+        }
+    }
+
+    struct CountingExecutor {
+        poll_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SessionExecutor for CountingExecutor {
+        async fn create_session(
+            &self,
+            _permit: &DispatchPermit,
+            _prompt: &str,
+            _repo: &str,
+            _branch: &str,
+        ) -> Result<CreatedSession, SessionExecutionError> {
+            unreachable!("not used in poison unit test")
+        }
+
+        async fn wait_for_completion(
+            &self,
+            _session_name: &str,
+        ) -> Result<ExecutedSession, SessionExecutionError> {
+            unreachable!("not used in poison unit test")
+        }
+
+        async fn poll_session(
+            &self,
+            session_name: &str,
+        ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+            self.poll_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RemoteSessionStatus::Running {
+                state: format!("RUNNING:{session_name}"),
+            })
+        }
+    }
+
+    struct DummySafetyPlane;
+
+    #[async_trait]
+    impl AsyncSafetyPlane for DummySafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            _intent: &WorkIntent,
+            _policy_digest: &ContentHash,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            Err(ContainmentRejection::MissingSafetyClearance)
+        }
+    }
+
+    async fn build_poison_test_service(
+        label: &str,
+    ) -> (
+        DaemonService,
+        Arc<CountingExecutor>,
+        Arc<CountingSigner>,
+        ContentHash,
+        std::path::PathBuf,
+    ) {
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-jules-daemon-poison-{label}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+        let root_key = SigningKey::from_bytes(&[1u8; 32]);
+        let worker_key = SigningKey::from_bytes(&[2u8; 32]);
+        let safety_plane_key = SigningKey::from_bytes(&[3u8; 32]);
+        let manifest = TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::now(),
+            vec![
+                TrustRootKeyEntry {
+                    key_id: JULES_MODULE_ID.into(),
+                    role: SignerRole::Worker,
+                    verifying_key_hex: hex::encode(worker_key.verifying_key().as_bytes()),
+                    kms_key_version: Some("v1".into()),
+                },
+                TrustRootKeyEntry {
+                    key_id: "safety-plane-1".into(),
+                    role: SignerRole::SafetyPlane,
+                    verifying_key_hex: hex::encode(safety_plane_key.verifying_key().as_bytes()),
+                    kms_key_version: None,
+                },
+            ],
+            ContentHash::hash(b"poison-model-weights"),
+            &root_key,
+        )
+        .unwrap();
+
+        let policy_digest = ContentHash::hash(b"poison-policy");
+        let journal = Arc::new(AsyncSqliteJournal::open(&path).unwrap());
+        let op_id = ContentHash::hash(b"poison-op");
+        let params_digest = ContentHash::hash(b"poison-params");
+        let lease = LeaseToken::generate();
+        journal.admit_operation(op_id, params_digest).await.unwrap();
+        journal
+            .acquire_lease(
+                op_id,
+                params_digest,
+                &lease,
+                policy_digest,
+                ContentHash::hash(b"poison-clearance"),
+                ContentHash::hash(b"poison-evidence"),
+                Timestamp::now().0 + 300,
+            )
+            .await
+            .unwrap();
+        journal
+            .record_session(op_id, &lease, "sessions/poison-1", None)
+            .await
+            .unwrap();
+        journal
+            .mark_manual_reconciliation(op_id, &lease)
+            .await
+            .unwrap();
+
+        let signer = Arc::new(CountingSigner {
+            key: worker_key,
+            sign_calls: AtomicUsize::new(0),
+        });
+        let executor = Arc::new(CountingExecutor {
+            poll_calls: AtomicUsize::new(0),
+        });
+        let service = DaemonService::try_new(
+            &manifest,
+            &root_key.verifying_key(),
+            policy_digest,
+            journal,
+            signer.clone(),
+            executor.clone(),
+            Some(Arc::new(DummySafetyPlane)),
+        )
+        .await
+        .unwrap();
+
+        (service, executor, signer, op_id, path)
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_closed_when_active_operations_mutex_is_poisoned() {
+        let (service, executor, signer, op_id, path) = build_poison_test_service("active").await;
+        let poisoned = Arc::clone(&service.active_operations);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("intentional poison of active_operations");
+        })
+        .join();
+
+        let resp = service.handle_reconcile().await;
+        let outcomes = match resp {
+            DaemonResponse::Reconciled { outcomes } => outcomes,
+            other => panic!("expected Reconciled response, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            &outcomes[0],
+            ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
+                if *operation_id == op_id.to_hex() && reason.contains("active_operations mutex poisoned")
+        ));
+        assert_eq!(executor.poll_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_closed_when_reconciling_operations_mutex_is_poisoned() {
+        let (service, executor, signer, op_id, path) =
+            build_poison_test_service("reconciling").await;
+        let poisoned = Arc::clone(&service.reconciling_operations);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("intentional poison of reconciling_operations");
+        })
+        .join();
+
+        let resp = service.handle_reconcile().await;
+        let outcomes = match resp {
+            DaemonResponse::Reconciled { outcomes } => outcomes,
+            other => panic!("expected Reconciled response, got {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            &outcomes[0],
+            ReconcileOutcome::RequiresOperatorResolution { operation_id, reason }
+                if *operation_id == op_id.to_hex() && reason.contains("reconciling_operations mutex poisoned")
+        ));
+        assert_eq!(executor.poll_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

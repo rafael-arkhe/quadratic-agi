@@ -901,15 +901,18 @@ impl SqliteJournal {
         pending_reconciliation_count_from_conn(&conn)
     }
 
-    /// Expires stale `Leased` rows whose `lease_expires_at <= now_unix_secs` cleanly to `Failed`,
-    /// writing an audit event for each expired lease without hitting `MissingSessionName`.
+    /// Expires stale `Leased` rows whose `lease_expires_at <= now_unix_secs` and stale
+    /// `Admitted` rows older than `DEFAULT_ADMISSION_TTL_SECS` cleanly to `Failed`,
+    /// writing an audit event for each transition without hitting `MissingSessionName`.
     pub fn expire_stale_leases(
         &self,
         now_unix_secs: i64,
     ) -> Result<Vec<ContentHash>, JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reason = "pre-session lease expired before session creation";
+        let lease_reason = "pre-session lease expired before session creation";
+        let admission_reason = "admission TTL expired before lease acquisition";
+        let admission_cutoff = now_unix_secs.saturating_sub(DEFAULT_ADMISSION_TTL_SECS);
 
         struct StaleLeaseRow {
             op_hex: String,
@@ -919,7 +922,7 @@ impl SqliteJournal {
             evidence_hex: Option<String>,
         }
 
-        let stale_rows: Vec<StaleLeaseRow> = {
+        let stale_leased_rows: Vec<StaleLeaseRow> = {
             let mut stmt = tx.prepare(
                 "SELECT operation_id, lease_id, policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest \
                  FROM operations \
@@ -939,14 +942,34 @@ impl SqliteJournal {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
-        let mut expired = Vec::with_capacity(stale_rows.len());
+        let stale_admitted_rows: Vec<StaleLeaseRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT operation_id, lease_id, policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest \
+                 FROM operations \
+                 WHERE conflicted = 0 AND status = 'Admitted' \
+                   AND updated_at <= ?1 \
+                 ORDER BY created_at ASC",
+            )?;
+            let mapped = stmt.query_map(params![admission_cutoff], |row| {
+                Ok(StaleLeaseRow {
+                    op_hex: row.get::<_, String>(0)?,
+                    lease_id: row.get::<_, Option<String>>(1)?,
+                    policy_hex: row.get::<_, Option<String>>(2)?,
+                    clearance_hex: row.get::<_, Option<String>>(3)?,
+                    evidence_hex: row.get::<_, Option<String>>(4)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut expired = Vec::with_capacity(stale_leased_rows.len() + stale_admitted_rows.len());
         for StaleLeaseRow {
             op_hex,
             lease_id,
             policy_hex,
             clearance_hex,
             evidence_hex,
-        } in stale_rows
+        } in stale_leased_rows
         {
             let op_id = decode_hash(&op_hex, "operation_id")?;
             let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
@@ -955,7 +978,12 @@ impl SqliteJournal {
             tx.execute(
                 "UPDATE operations SET status = ?2, failure_reason = ?3, updated_at = ?4 \
                  WHERE operation_id = ?1 AND status = 'Leased' AND conflicted = 0",
-                params![op_hex, status_to_str(Status::Failed), reason, now_unix_secs],
+                params![
+                    op_hex,
+                    status_to_str(Status::Failed),
+                    lease_reason,
+                    now_unix_secs
+                ],
             )?;
             record_event(
                 &tx,
@@ -966,7 +994,44 @@ impl SqliteJournal {
                 policy_digest.as_ref(),
                 clearance_hash.as_ref(),
                 evidence_digest.as_ref(),
-                Some(reason),
+                Some(lease_reason),
+                now_unix_secs,
+            )?;
+            expired.push(op_id);
+        }
+
+        for StaleLeaseRow {
+            op_hex,
+            lease_id,
+            policy_hex,
+            clearance_hex,
+            evidence_hex,
+        } in stale_admitted_rows
+        {
+            let op_id = decode_hash(&op_hex, "operation_id")?;
+            let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
+            let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
+            let evidence_digest = decode_opt_hash(evidence_hex, "pre_dispatch_evidence_digest")?;
+            tx.execute(
+                "UPDATE operations SET status = ?2, failure_reason = ?3, updated_at = ?4 \
+                 WHERE operation_id = ?1 AND status = 'Admitted' AND conflicted = 0",
+                params![
+                    op_hex,
+                    status_to_str(Status::Failed),
+                    admission_reason,
+                    now_unix_secs
+                ],
+            )?;
+            record_event(
+                &tx,
+                &op_hex,
+                Some(Status::Admitted),
+                Status::Failed,
+                lease_id.as_deref(),
+                policy_digest.as_ref(),
+                clearance_hash.as_ref(),
+                evidence_digest.as_ref(),
+                Some(admission_reason),
                 now_unix_secs,
             )?;
             expired.push(op_id);

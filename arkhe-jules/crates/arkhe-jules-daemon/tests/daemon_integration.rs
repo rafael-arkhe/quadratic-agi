@@ -1885,7 +1885,7 @@ async fn daemon_try_new_rejects_manifest_without_safety_plane_key_or_pinned_weig
         DaemonInitError::TrustRoot(TrustRootError::ZeroPinnedModelWeightsHash)
     ));
 
-    // 3. Manifest omitting SignerRole::SafetyPlane key
+    // 2. Manifest omitting SignerRole::SafetyPlane key
     let keys_without_safety: Vec<TrustRootKeyEntry> = env
         .manifest
         .keys
@@ -2080,6 +2080,7 @@ struct DelayedPollExecutor {
     delays: Mutex<HashMap<String, Duration>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    poll_count: AtomicUsize,
 }
 
 impl DelayedPollExecutor {
@@ -2089,6 +2090,7 @@ impl DelayedPollExecutor {
             delays: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            poll_count: AtomicUsize::new(0),
         }
     }
 
@@ -2103,9 +2105,14 @@ impl DelayedPollExecutor {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
+    fn poll_calls(&self) -> usize {
+        self.poll_count.load(Ordering::SeqCst)
+    }
+
     fn reset_concurrency_metrics(&self) {
         self.in_flight.store(0, Ordering::SeqCst);
         self.max_in_flight.store(0, Ordering::SeqCst);
+        self.poll_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -2139,6 +2146,7 @@ impl SessionExecutor for DelayedPollExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        self.poll_count.fetch_add(1, Ordering::SeqCst);
         let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
         while active > prev_max {

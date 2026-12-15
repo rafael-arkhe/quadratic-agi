@@ -104,6 +104,11 @@ enum WriteCommand {
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
+    QuarantineUnleasedInflight {
+        operation_id: ContentHash,
+        reason: String,
+        reply: oneshot::Sender<Result<(), JournalError>>,
+    },
     ExpireStaleLeasesNow {
         reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
     },
@@ -368,6 +373,15 @@ impl AsyncSqliteJournal {
                                     &lease,
                                     &reason,
                                 ));
+                        }
+                        WriteCommand::QuarantineUnleasedInflight {
+                            operation_id,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                writer_journal.quarantine_unleased_inflight(operation_id, &reason),
+                            );
                         }
                         WriteCommand::ExpireStaleLeasesNow { reply } => {
                             let _ = reply.send(writer_journal.expire_stale_leases_now());
@@ -805,6 +819,20 @@ impl AsyncSqliteJournal {
         self.send_write(|reply| WriteCommand::MarkManualReconciliationWithReason {
             operation_id,
             lease,
+            reason,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn quarantine_unleased_inflight(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::QuarantineUnleasedInflight {
+            operation_id,
             reason,
             reply,
         })
