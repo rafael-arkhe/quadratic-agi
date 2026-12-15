@@ -235,8 +235,7 @@ dependencies = [
 name = "arkhe-attestation-native"
 version = "0.1.0"
 dependencies = [
- "arkhe-core",
- "arkhe-verify-core",
+ "arkhe-rfc0002-attestation",
  "hex",
  "pyo3",
  "serde",

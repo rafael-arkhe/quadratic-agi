@@ -824,6 +824,14 @@ class CognitionBridgeConfig:
         trusted_rsi_pubkeys = tuple(
             entry.strip().lower() for entry in raw_rsi_pubkeys.split(",") if entry.strip()
         )
+        raw_eval_pubkeys = os.environ.get("ARKHE_TRUSTED_EVALUATOR_PUBKEYS", "").strip()
+        trusted_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_eval_pubkeys.split(",") if entry.strip()
+        )
+        raw_revoked_eval_pubkeys = os.environ.get("ARKHE_REVOKED_EVALUATOR_PUBKEYS", "").strip()
+        revoked_evaluator_pubkeys = tuple(
+            entry.strip().lower() for entry in raw_revoked_eval_pubkeys.split(",") if entry.strip()
+        )
 
         return cls(
             runtime_id=runtime_id,
@@ -836,6 +844,8 @@ class CognitionBridgeConfig:
             max_prediction_error=max_prediction_error,
             trusted_nostr_pubkeys=trusted_nostr_pubkeys,
             trusted_rsi_pubkeys=trusted_rsi_pubkeys,
+            trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
+            revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
         )
 
 

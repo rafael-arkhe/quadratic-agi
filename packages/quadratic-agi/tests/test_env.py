@@ -101,15 +101,18 @@ def test_verify_strict_boolean_parsing():
     assert verify(task_false, 0) == 0.0
 
 
-def test_task_generator_clean_import_and_reload():
+def test_tasks_module_imports_and_resolves_type_hints_without_name_error():
     import importlib
+    import typing
 
-    import quadratic_agi.env.tasks as tasks_mod
+    from quadratic_agi.env import tasks as tasks_mod
 
     reloaded = importlib.reload(tasks_mod)
     assert hasattr(reloaded, "TaskGenerator")
     gen = reloaded.TaskGenerator(seed=0)
     assert isinstance(gen, reloaded.TaskGenerator)
+    hints = typing.get_type_hints(reloaded.TaskGenerator._sample_bounded_pool)
+    assert hints["return"] == list[dict]
 
 
 def test_quadratic_agi_public_submodules_import_cleanly():
