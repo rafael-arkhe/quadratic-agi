@@ -1,6 +1,8 @@
 pub mod sqlite;
 
-pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal, SqliteJournalReader};
+pub use sqlite::{
+    JournalEvent, LegacyImportReport, SqliteJournal, SqliteJournalReader, DEFAULT_ADMITTED_TTL_SECS,
+};
 
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
@@ -58,6 +60,134 @@ impl AsRef<str> for LeaseToken {
     }
 }
 
+/// Sealed capability proof issued exclusively by `ContainmentGate::authorize_dispatch_with_clearance`
+/// authorizing a `Leased -> InFlight` session promotion in the journal.
+///
+/// Private fields prevent external callers from forging a proof without passing through
+/// `ContainmentGate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPromotionProof {
+    operation_id: ContentHash,
+    lease_token: LeaseToken,
+    policy_digest: ContentHash,
+    safety_clearance_hash: ContentHash,
+}
+
+impl SessionPromotionProof {
+    pub fn operation_id(&self) -> ContentHash {
+        self.operation_id
+    }
+
+    pub fn lease_token(&self) -> &LeaseToken {
+        &self.lease_token
+    }
+
+    pub fn policy_digest(&self) -> ContentHash {
+        self.policy_digest
+    }
+
+    pub fn safety_clearance_hash(&self) -> ContentHash {
+        self.safety_clearance_hash
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(
+        operation_id: ContentHash,
+        lease_token: LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+    ) -> Self {
+        Self {
+            operation_id,
+            lease_token,
+            policy_digest,
+            safety_clearance_hash,
+        }
+    }
+}
+
+/// Sealed capability proof issued exclusively by `ContainmentGate::authorize_reconciliation`
+/// or `ContainmentGate::verify_execution` authorizing a reconciliation commit transition
+/// (`reconcile_to_awaiting_review`, `reconcile_to_completed`, `reconcile_to_failed`).
+///
+/// Private fields prevent external callers from forging a proof without passing through
+/// `ContainmentGate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationCommitProof {
+    operation_id: ContentHash,
+    lease_token: LeaseToken,
+    policy_digest: ContentHash,
+    safety_clearance_hash: ContentHash,
+}
+
+impl ReconciliationCommitProof {
+    pub fn operation_id(&self) -> ContentHash {
+        self.operation_id
+    }
+
+    pub fn lease_token(&self) -> &LeaseToken {
+        &self.lease_token
+    }
+
+    pub fn policy_digest(&self) -> ContentHash {
+        self.policy_digest
+    }
+
+    pub fn safety_clearance_hash(&self) -> ContentHash {
+        self.safety_clearance_hash
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(
+        operation_id: ContentHash,
+        lease_token: LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+    ) -> Self {
+        Self {
+            operation_id,
+            lease_token,
+            policy_digest,
+            safety_clearance_hash,
+        }
+    }
+}
+
+/// Internal minting hook reserved exclusively for `arkhe-jules-kernel::containment::ContainmentGate`.
+/// Do not call directly from outside `ContainmentGate`.
+#[doc(hidden)]
+pub mod __containment_internal {
+    use super::{ContentHash, LeaseToken, ReconciliationCommitProof, SessionPromotionProof};
+
+    pub fn mint_session_promotion_proof(
+        operation_id: ContentHash,
+        lease_token: LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+    ) -> SessionPromotionProof {
+        SessionPromotionProof {
+            operation_id,
+            lease_token,
+            policy_digest,
+            safety_clearance_hash,
+        }
+    }
+
+    pub fn mint_reconciliation_commit_proof(
+        operation_id: ContentHash,
+        lease_token: LeaseToken,
+        policy_digest: ContentHash,
+        safety_clearance_hash: ContentHash,
+    ) -> ReconciliationCommitProof {
+        ReconciliationCommitProof {
+            operation_id,
+            lease_token,
+            policy_digest,
+            safety_clearance_hash,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum JournalError {
     #[error("journal lock poisoned")]
@@ -84,6 +214,14 @@ pub enum JournalError {
         "policy digest mismatch for operation {operation_id}: expected {expected}, found {found}"
     )]
     PolicyDigestMismatch {
+        operation_id: ContentHash,
+        expected: ContentHash,
+        found: ContentHash,
+    },
+    #[error(
+        "safety clearance hash mismatch for operation {operation_id}: expected {expected}, found {found}"
+    )]
+    SafetyClearanceMismatch {
         operation_id: ContentHash,
         expected: ContentHash,
         found: ContentHash,
@@ -472,12 +610,6 @@ fn resume_for_reconciliation_in_map(
         }
     }
     match entry.status {
-        Status::InFlight => {
-            entry.lease_expires_at = None;
-            entry.policy_digest = Some(policy_digest);
-            entry.safety_clearance_hash = Some(safety_clearance_hash);
-            Ok(())
-        }
         Status::ManualReconciliationRequired => {
             entry.status = Status::InFlight;
             entry.lease_expires_at = None;
@@ -546,11 +678,14 @@ fn transition_in_map(
 fn record_session_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     operation_id: ContentHash,
-    lease: &LeaseToken,
+    proof: &SessionPromotionProof,
     session_name: String,
     session_url: Option<String>,
     now_unix_secs: i64,
 ) -> Result<(), JournalError> {
+    if proof.operation_id() != operation_id {
+        return Err(JournalError::LeaseMismatch { operation_id });
+    }
     let entry = map
         .get_mut(&operation_id)
         .ok_or(JournalError::OperationNotFound { operation_id })?;
@@ -571,7 +706,7 @@ fn record_session_in_map(
             to: Status::InFlight,
         });
     }
-    if entry.lease_id.as_deref() != Some(lease.as_str()) {
+    if entry.lease_id.as_deref() != Some(proof.lease_token().as_str()) {
         return Err(JournalError::LeaseMismatch { operation_id });
     }
     match entry.lease_expires_at {
@@ -655,6 +790,7 @@ fn expire_stale_leases_in_map(
                 .is_some_and(|exp| exp <= now_unix_secs)
         {
             entry.status = Status::Failed;
+            entry.lease_expires_at = None;
             entry.failure_reason = Some("pre-session lease expired before session creation".into());
             expired.push(op_id);
         }
@@ -749,13 +885,13 @@ impl InMemoryJournal {
     pub fn record_session(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &SessionPromotionProof,
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
         self.record_session_at(
             operation_id,
-            lease,
+            proof,
             session_name,
             session_url,
             Utc::now().timestamp(),
@@ -765,7 +901,7 @@ impl InMemoryJournal {
     pub(crate) fn record_session_at(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &SessionPromotionProof,
         session_name: &str,
         session_url: Option<&str>,
         now_unix_secs: i64,
@@ -774,7 +910,7 @@ impl InMemoryJournal {
         record_session_in_map(
             &mut g,
             operation_id,
-            lease,
+            proof,
             session_name.to_owned(),
             session_url.map(ToOwned::to_owned),
             now_unix_secs,
@@ -1243,13 +1379,13 @@ impl FileJournal {
     pub fn record_session(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &SessionPromotionProof,
         session_name: &str,
         session_url: Option<&str>,
     ) -> Result<(), JournalError> {
         self.record_session_at(
             operation_id,
-            lease,
+            proof,
             session_name,
             session_url,
             Utc::now().timestamp(),
@@ -1259,7 +1395,7 @@ impl FileJournal {
     pub(crate) fn record_session_at(
         &self,
         operation_id: ContentHash,
-        lease: &LeaseToken,
+        proof: &SessionPromotionProof,
         session_name: &str,
         session_url: Option<&str>,
         now_unix_secs: i64,
@@ -1268,7 +1404,7 @@ impl FileJournal {
             record_session_in_map(
                 map,
                 operation_id,
-                lease,
+                proof,
                 session_name.to_owned(),
                 session_url.map(ToOwned::to_owned),
                 now_unix_secs,
@@ -1552,6 +1688,10 @@ mod tests {
         ContentHash::hash(b"clearance-v1")
     }
 
+    fn test_promo_proof(op: ContentHash, lease: &LeaseToken) -> SessionPromotionProof {
+        SessionPromotionProof::for_test(op, lease.clone(), test_policy(), test_clearance())
+    }
+
     fn test_evidence_digest() -> ContentHash {
         ContentHash::hash(b"pre-dispatch-evidence-v1")
     }
@@ -1598,8 +1738,9 @@ mod tests {
                 future_expiry(),
             )
             .unwrap();
+        let proof_done = test_promo_proof(op_done, &lease_done);
         journal
-            .record_session(op_done, &lease_done, "sessions/done", None)
+            .record_session(op_done, &proof_done, "sessions/done", None)
             .unwrap();
         journal
             .mark_completed(op_done, &lease_done, b"{\"ok\":true}".to_vec())
@@ -1720,8 +1861,9 @@ mod tests {
             journal.mark_failed(op_unleased, &any_lease),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_unleased
         ));
+        let any_proof = test_promo_proof(op_unleased, &any_lease);
         assert!(matches!(
-            journal.record_session(op_unleased, &any_lease, "sessions/1", None),
+            journal.record_session(op_unleased, &any_proof, "sessions/1", None),
             Err(JournalError::LeaseMismatch { operation_id }) if operation_id == op_unleased
         ));
 
@@ -1740,8 +1882,9 @@ mod tests {
                 future_expiry(),
             )
             .unwrap();
+        let proof_done = test_promo_proof(op_done, &lease_done);
         journal
-            .record_session(op_done, &lease_done, "sessions/done", None)
+            .record_session(op_done, &proof_done, "sessions/done", None)
             .unwrap();
         journal
             .mark_completed(op_done, &lease_done, b"ok".to_vec())
@@ -1908,8 +2051,9 @@ mod tests {
                     future_expiry(),
                 )
                 .unwrap();
+            let p1 = test_promo_proof(op_completed, &l1);
             journal
-                .record_session(op_completed, &l1, "sessions/c1", None)
+                .record_session(op_completed, &p1, "sessions/c1", None)
                 .unwrap();
             journal
                 .mark_completed(op_completed, &l1, b"cached-payload".to_vec())
@@ -2106,9 +2250,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(j2.get_status(&op_review).unwrap(), Some(Status::Leased));
+        let proof_review = test_promo_proof(op_review, &lease_review);
         j1.record_session(
             op_review,
-            &lease_review,
+            &proof_review,
             "sessions/review-1",
             Some("https://jules.example/sessions/review-1"),
         )
@@ -2149,9 +2294,10 @@ mod tests {
             future_expiry(),
         )
         .unwrap();
+        let proof_reconcile = test_promo_proof(op_reconcile, &lease_reconcile);
         j1.record_session(
             op_reconcile,
-            &lease_reconcile,
+            &proof_reconcile,
             "sessions/rec-1",
             Some("https://jules.example/sessions/rec-1"),
         )
@@ -2246,8 +2392,10 @@ mod tests {
                 future_expiry(),
             )
             .unwrap();
+        let proof =
+            SessionPromotionProof::for_test(op, lease.clone(), test_policy(), test_clearance());
         journal
-            .record_session(op, &lease, "sessions/promote-1", None)
+            .record_session(op, &proof, "sessions/promote-1", None)
             .unwrap();
 
         // Cannot promote while InFlight.
@@ -2321,8 +2469,14 @@ mod tests {
                 .unwrap();
             if let Some(sname) = maybe_session {
                 let url = format!("https://jules/{sname}");
+                let proof = SessionPromotionProof::for_test(
+                    op,
+                    lease.clone(),
+                    test_policy(),
+                    test_clearance(),
+                );
                 journal
-                    .record_session(op, &lease, sname, Some(&url))
+                    .record_session(op, &proof, sname, Some(&url))
                     .unwrap();
             }
             journal.mark_manual_reconciliation(op, &lease).unwrap();
@@ -2428,6 +2582,8 @@ mod tests {
         let mem = InMemoryJournal::new();
         let op_exp = ContentHash::hash(b"mem-op-exp");
         let lease_exp = LeaseToken::generate();
+        let proof_exp =
+            SessionPromotionProof::for_test(op_exp, lease_exp.clone(), policy, clearance);
         mem.admit_operation(op_exp, params).unwrap();
         mem.acquire_lease(
             op_exp, params, &lease_exp, policy, clearance, evidence, 1_000,
@@ -2435,11 +2591,11 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            mem.record_session_at(op_exp, &lease_exp, "sessions/expired-eq", None, 1_000),
+            mem.record_session_at(op_exp, &proof_exp, "sessions/expired-eq", None, 1_000),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
         ));
         assert!(matches!(
-            mem.record_session_at(op_exp, &lease_exp, "sessions/expired-gt", None, 1_001),
+            mem.record_session_at(op_exp, &proof_exp, "sessions/expired-gt", None, 1_001),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_exp
         ));
         let still_leased = mem.get_entry(&op_exp).unwrap().unwrap();
@@ -2449,6 +2605,8 @@ mod tests {
         // Missing lease_expires_at on a Leased entry must fail closed with LeaseExpired.
         let op_none = ContentHash::hash(b"mem-op-none-exp");
         let lease_none = LeaseToken::generate();
+        let proof_none =
+            SessionPromotionProof::for_test(op_none, lease_none.clone(), policy, clearance);
         mem.admit_operation(op_none, params).unwrap();
         mem.acquire_lease(
             op_none,
@@ -2467,12 +2625,12 @@ mod tests {
             .unwrap()
             .lease_expires_at = None;
         assert!(matches!(
-            mem.record_session_at(op_none, &lease_none, "sessions/none-exp", None, 1_000),
+            mem.record_session_at(op_none, &proof_none, "sessions/none-exp", None, 1_000),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_none
         ));
 
         // Valid lease (now < expiry) promotes to InFlight and clears lease_expires_at.
-        mem.record_session_at(op_exp, &lease_exp, "sessions/valid", None, 999)
+        mem.record_session_at(op_exp, &proof_exp, "sessions/valid", None, 999)
             .unwrap();
         let inflight = mem.get_entry(&op_exp).unwrap().unwrap();
         assert_eq!(inflight.status, Status::InFlight);
@@ -2488,6 +2646,8 @@ mod tests {
 
         let op_file = ContentHash::hash(b"file-op-exp");
         let lease_file = LeaseToken::generate();
+        let proof_file =
+            SessionPromotionProof::for_test(op_file, lease_file.clone(), policy, clearance);
         file.admit_operation(op_file, params).unwrap();
         file.acquire_lease(
             op_file,
@@ -2500,16 +2660,16 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            file.record_session_at(op_file, &lease_file, "sessions/file-exp", None, 1_500),
+            file.record_session_at(op_file, &proof_file, "sessions/file-exp", None, 1_500),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_file
         ));
         assert!(matches!(
-            file.record_session_at(op_file, &lease_file, "sessions/file-exp", None, 1_501),
+            file.record_session_at(op_file, &proof_file, "sessions/file-exp", None, 1_501),
             Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_file
         ));
         assert_eq!(file.get_status(&op_file).unwrap(), Some(Status::Leased));
 
-        file.record_session_at(op_file, &lease_file, "sessions/file-ok", None, 1_499)
+        file.record_session_at(op_file, &proof_file, "sessions/file-ok", None, 1_499)
             .unwrap();
         let file_inflight = file.get_entry(&op_file).unwrap().unwrap();
         assert_eq!(file_inflight.status, Status::InFlight);
