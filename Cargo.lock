@@ -370,9 +370,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-mmr 0.2.0",
  "blake3",
+ "der 0.7.10",
  "ed25519-dalek",
  "fips204",
  "hex",
+ "p256 0.13.2",
  "rand 0.8.8",
  "rcgen",
  "rustls",
@@ -380,8 +382,10 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "thiserror 1.0.69",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
