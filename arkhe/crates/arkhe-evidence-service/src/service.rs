@@ -519,6 +519,7 @@ mod tests {
             pinned_public_key_hex: signer.public_key_hex(),
             trusted_witnesses: vec![],
             witness_quorum_threshold: 1,
+            pinned_vendor_root_certs_der_hex: vec![],
         };
         let quorum = Arc::new(WitnessQuorumAnchor::new(vec![witness], 1, trust).unwrap());
         let svc = Arc::new(TeeEvidentialService::open(wal_path, signer, quorum).unwrap());
@@ -599,6 +600,7 @@ mod tests {
                 w3.trusted_descriptor(),
             ],
             witness_quorum_threshold: 2,
+            pinned_vendor_root_certs_der_hex: vec![],
         };
         let witnesses_dyn: Vec<Arc<dyn crate::witness::RemoteWitness>> = vec![
             Arc::clone(&w1) as _,

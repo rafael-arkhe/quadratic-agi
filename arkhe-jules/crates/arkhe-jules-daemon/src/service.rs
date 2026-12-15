@@ -2344,13 +2344,13 @@ impl ReconcileRowContext {
             };
         };
 
-        let Some(lease_id_raw) = row.lease_id.clone() else {
+        let Some(lease_id_raw) = row.lease_id.as_deref() else {
             return ReconcileOutcome::RequiresOperatorResolution {
                 operation_id: op_hex,
                 reason: "no persisted lease_id; operator resolution required".into(),
             };
         };
-        let lease_token = match LeaseToken::from_persisted(&lease_id_raw) {
+        let lease_token = match LeaseToken::from_persisted(lease_id_raw) {
             Ok(token) => token,
             Err(err) => {
                 return ReconcileOutcome::RequiresOperatorResolution {
@@ -2546,6 +2546,12 @@ impl ReconcileRowContext {
                         };
                     }
                 };
+                let Some(failure_proof) = permit.reconciliation_commit_proof().cloned() else {
+                    return ReconcileOutcome::RequiresOperatorResolution {
+                        operation_id: op_hex,
+                        reason: "reconciliation permit missing commit proof".into(),
+                    };
+                };
 
                 let policy_digest = stored_req.policy_digest;
                 let keys_for_gate = self.keys.clone();
@@ -2593,12 +2599,10 @@ impl ReconcileRowContext {
                     GateDecision::Allow { commit_proof, .. } => commit_proof,
                     GateDecision::Reject(r) => {
                         let reason = format!("post-execution gate rejected: {r}");
-                        if let Some(fail_proof) = permit.reconciliation_commit_proof() {
-                            let _ = self
-                                .journal
-                                .reconcile_to_failed(op_id, fail_proof, &reason)
-                                .await;
-                        }
+                        let _ = self
+                            .journal
+                            .reconcile_to_failed(op_id, &failure_proof, &reason)
+                            .await;
                         return ReconcileOutcome::Failed {
                             operation_id: op_hex,
                             session_name,
@@ -2753,7 +2757,6 @@ impl ReconcileRowContext {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
