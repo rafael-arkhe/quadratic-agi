@@ -38,7 +38,7 @@ jobs:
         run: python3 -B -m unittest discover -s tests -p "test_containment_secondary_audit.py" -v
 
       - name: Run arkhe-jules-kernel containment tests (CG-3, CG-7)
-        run: cargo test --manifest-path arkhe-jules/Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture
+        run: cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture
 
   containment-secondary-attest:
     name: Publish keyless OIDC Sigstore ContainmentGateSecondary bundle
