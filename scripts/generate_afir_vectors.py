@@ -19,7 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGET_FILE = REPO_ROOT / "tests" / "vectors" / "afir_mldsa65_v1.json"
-MANIFEST_PATH = REPO_ROOT / "arkhe" / "Cargo.toml"
+MANIFEST_PATH = REPO_ROOT / "Cargo.toml"
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,10 +28,10 @@ import generate_vectors  # noqa: E402
 
 
 def _resolve_fips204_helper() -> list[str]:
-    debug_bin = REPO_ROOT / "arkhe" / "target" / "debug" / "generate_fips204_vectors"
+    debug_bin = REPO_ROOT / "target" / "debug" / "generate_fips204_vectors"
     if debug_bin.is_file():
         return [str(debug_bin)]
-    release_bin = REPO_ROOT / "arkhe" / "target" / "release" / "generate_fips204_vectors"
+    release_bin = REPO_ROOT / "target" / "release" / "generate_fips204_vectors"
     if release_bin.is_file():
         return [str(release_bin)]
     return [
