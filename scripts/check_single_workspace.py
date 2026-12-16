@@ -42,9 +42,27 @@ def find_workspaces(repo_root: Path) -> list[str]:
     return sorted(found)
 
 
+def load_allowed_exceptions(repo_root: Path) -> set[str]:
+    """Lê exceções de workspace documentadas em `architecture-registry.toml`."""
+    registry_path = repo_root / "architecture-registry.toml"
+    if not registry_path.is_file():
+        return set()
+    data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+    ws_entry = data.get("workspaces", {}).get("rafael-arkhe/quadratic-agi", {})
+    allowed: set[str] = set()
+    for exc in ws_entry.get("exceptions", []):
+        rel_dir = str(exc.get("path", "")).strip().strip("/")
+        if rel_dir:
+            allowed.add(f"{rel_dir}/Cargo.toml")
+    return allowed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Valida que existe exatamente um manifesto Cargo.toml com [workspace] na raiz."
+        description=(
+            "Valida que o manifesto Cargo.toml raiz declara [workspace] e que "
+            "não existem workspaces adicionais fora das exceções registradas."
+        )
     )
     parser.add_argument(
         "--repo-root",
@@ -55,15 +73,21 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(args.repo_root).resolve()
 
     workspaces = find_workspaces(repo_root)
-    if len(workspaces) != 1 or workspaces[0] != "Cargo.toml":
+    allowed_exceptions = load_allowed_exceptions(repo_root)
+    unexpected = [ws for ws in workspaces if ws != "Cargo.toml" and ws not in allowed_exceptions]
+
+    if "Cargo.toml" not in workspaces or unexpected:
         print(
             f"::error::Violação da política de workspace único: encontrados {len(workspaces)} "
-            f"manifestos com [workspace]: {workspaces}. Esperado exatamente ['Cargo.toml'].",
+            f"manifestos com [workspace]: {workspaces}. Não registrados: {unexpected}.",
             file=sys.stderr,
         )
         return 1
 
-    print("OK: exatamente 1 manifesto Cargo.toml com [workspace] na raiz do repositório.")
+    print(
+        f"OK: workspace Cargo raiz válido e {len(workspaces) - 1} exceção(ões) "
+        f"documentada(s) em architecture-registry.toml."
+    )
     return 0
 
 

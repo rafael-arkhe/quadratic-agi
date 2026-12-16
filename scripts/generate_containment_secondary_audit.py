@@ -16,7 +16,7 @@ import platform
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,7 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def resolve_git_head_sha(repo_root: Path = REPO_ROOT) -> str:
@@ -86,7 +86,7 @@ def build_containment_secondary_report(
         cargo or "cargo",
         "test",
         "--manifest-path",
-        "arkhe-jules/Cargo.toml",
+        "Cargo.toml",
         "-p",
         "arkhe-jules-kernel",
         "--test",
@@ -128,7 +128,7 @@ def build_containment_secondary_report(
             "wave": 1,
             "evidence": {
                 "files": primary_files,
-                "command": "cargo test --manifest-path arkhe-jules/Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture",
+                "command": "cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture",
                 "output_excerpt": output[-400:],
             },
         }

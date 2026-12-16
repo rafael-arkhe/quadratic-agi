@@ -7,9 +7,8 @@ from __future__ import annotations
 
 import fnmatch
 import sys
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WORKSPACE_DIR = ROOT
@@ -23,6 +22,80 @@ def _normalize_entry(entry: str) -> str:
     return cleaned.rstrip("/")
 
 
+def _find_duplicates(entries: list[str]) -> list[str]:
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for entry in entries:
+        if entry in seen and entry not in duplicates:
+            duplicates.append(entry)
+        seen.add(entry)
+    return duplicates
+
+
+def _resolve_member_manifests(
+    workspace_dir: Path,
+    normalized_members: list[str],
+    normalized_exclude: list[str],
+) -> list[tuple[str, Path]]:
+    resolved: dict[str, Path] = {}
+    for pattern in normalized_members:
+        if any(ch in pattern for ch in "*?["):
+            for candidate in sorted(workspace_dir.glob(pattern)):
+                if not candidate.is_dir():
+                    continue
+                rel_path = candidate.relative_to(workspace_dir).as_posix()
+                if any(fnmatch.fnmatch(rel_path, excl) for excl in normalized_exclude):
+                    continue
+                manifest = candidate / "Cargo.toml"
+                if manifest.is_file():
+                    resolved[rel_path] = manifest
+        else:
+            manifest = workspace_dir / pattern / "Cargo.toml"
+            if manifest.is_file():
+                resolved[pattern] = manifest
+    return sorted(resolved.items())
+
+
+def _validate_workspace_config(
+    workspace_dir: Path,
+    normalized_members: list[str],
+    normalized_exclude: list[str],
+) -> None:
+    errors: list[str] = []
+
+    duplicate_members = _find_duplicates(normalized_members)
+    if duplicate_members:
+        errors.append("Entradas duplicadas em workspace.members: " + ", ".join(duplicate_members))
+
+    duplicate_exclude = _find_duplicates(normalized_exclude)
+    if duplicate_exclude:
+        errors.append("Entradas duplicadas em workspace.exclude: " + ", ".join(duplicate_exclude))
+
+    overlap = sorted(set(normalized_members) & set(normalized_exclude))
+    if overlap:
+        errors.append(
+            "Entradas presentes simultaneamente em workspace.members e workspace.exclude: "
+            + ", ".join(overlap)
+        )
+
+    nested_workspaces: list[str] = []
+    for rel_path, member_manifest in _resolve_member_manifests(
+        workspace_dir, normalized_members, normalized_exclude
+    ):
+        member_data = tomllib.loads(member_manifest.read_text(encoding="utf-8"))
+        if "workspace" in member_data:
+            nested_workspaces.append(rel_path)
+
+    if nested_workspaces:
+        errors.append(
+            "Membro(s) de workspace.members declaram tabela [workspace] própria: "
+            + ", ".join(nested_workspaces)
+        )
+
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
 def find_undeclared_crates(workspace_dir: Path) -> tuple[list[str], list[str]]:
     """Retorna `(all_crates, missing_crates)` como caminhos POSIX relativos ao workspace raiz."""
     manifest_path = workspace_dir / "Cargo.toml"
@@ -34,7 +107,12 @@ def find_undeclared_crates(workspace_dir: Path) -> tuple[list[str], list[str]]:
     raw_members = workspace.get("members", [])
     raw_exclude = workspace.get("exclude", [])
 
-    declared_patterns = [_normalize_entry(item) for item in (*raw_members, *raw_exclude)]
+    normalized_members = [_normalize_entry(item) for item in raw_members]
+    normalized_exclude = [_normalize_entry(item) for item in raw_exclude]
+
+    _validate_workspace_config(workspace_dir, normalized_members, normalized_exclude)
+
+    declared_patterns = [*normalized_members, *normalized_exclude]
 
     crates_dir = workspace_dir / ARKHE_CRATES_SUBDIR
     all_crates: list[str] = []
@@ -58,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         all_crates, missing_crates = find_undeclared_crates(workspace_dir)
-    except (FileNotFoundError, tomllib.TOMLDecodeError) as exc:
+    except (FileNotFoundError, tomllib.TOMLDecodeError, ValueError) as exc:
         print(f"ERRO: {exc}", file=sys.stderr)
         return 1
 

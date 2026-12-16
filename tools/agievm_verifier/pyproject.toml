@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agievm-verifier"
-version = "0.1.0"
-description = "Cliente Python S1/S3 e verificador independente de recibos AGIEVM Stage 0 via JSON-RPC puro"
+version = "0.2.0"
+description = "Verificador independente S3 (zero-web3, zero-arkhe) de recibos AGIEVM Stage 0, Stage 1, Stage 3 e AKG-MMR-v2 offline"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -21,3 +21,6 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+agievm_verifier = ["abi/*.json"]

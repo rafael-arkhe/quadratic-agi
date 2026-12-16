@@ -260,10 +260,23 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             GateDecision::Allow { .. }
         ));
 
-        // Persist session and move to ManualReconciliationRequired before a second restart.
+        // Persist session using the sealed SessionPromotionProof and move to ManualReconciliationRequired.
+        let promo_proof = permit
+            .session_promotion_proof()
+            .expect("dispatch permit must carry SessionPromotionProof");
+        assert!(permit.reconciliation_commit_proof().is_none());
         reopened
-            .record_session(op_id, permit.lease_token(), "sessions/seam-1", None)
+            .record_session(op_id, promo_proof, "sessions/seam-1", None)
             .unwrap();
+        assert!(
+            reopened
+                .get_entry(&op_id)
+                .unwrap()
+                .unwrap()
+                .lease_expires_at
+                .is_none(),
+            "lease_expires_at must be cleared on InFlight promotion"
+        );
         reopened
             .mark_manual_reconciliation(op_id, permit.lease_token())
             .unwrap();
@@ -316,17 +329,25 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             other => panic!("expected Permit on reconciliation, got {other:?}"),
         };
         assert_eq!(rec_permit.evidence_refs(), &[approval_hash]);
+        assert!(rec_permit.session_promotion_proof().is_none());
+        assert!(rec_permit.reconciliation_commit_proof().is_some());
 
-        assert_eq!(
-            reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer)),
+        let commit_proof = match reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer))
+        {
             GateDecision::Allow {
-                evidence_refs: vec![approval_hash, wer.record_hash],
-                policy_digest,
+                evidence_refs,
+                policy_digest: pd,
+                commit_proof,
+            } => {
+                assert_eq!(evidence_refs, vec![approval_hash, wer.record_hash]);
+                assert_eq!(pd, policy_digest);
+                commit_proof
             }
-        );
+            other => panic!("expected Allow on reconciled verify_execution, got {other:?}"),
+        };
 
         reopened
-            .mark_completed(op_id, rec_permit.lease_token(), b"{\"done\":true}".to_vec())
+            .reconcile_to_completed(op_id, &commit_proof, b"{\"done\":true}".to_vec())
             .unwrap();
         rec_permit
     };
@@ -423,7 +444,12 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
             other => panic!("expected Permit, got {other:?}"),
         };
         journal
-            .record_session(op_id, permit.lease_token(), "sessions/seam-rec-1", None)
+            .record_session(
+                op_id,
+                permit.session_promotion_proof().unwrap(),
+                "sessions/seam-rec-1",
+                None,
+            )
             .unwrap();
         journal
             .mark_manual_reconciliation(op_id, permit.lease_token())

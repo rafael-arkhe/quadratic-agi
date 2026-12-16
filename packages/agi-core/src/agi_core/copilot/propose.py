@@ -1,6 +1,6 @@
-"""Cliente JSON-RPC do copiloto AGI-N1 para `ActionGate` em Anvil.
+"""Cliente JSON-RPC do copiloto AGI-N1 para `AgiN1ActionGate` em Anvil.
 
-Consome exclusivamente o ABI JSON determinístico publicado no padrão `agievm-abi-v1`
+Consome exclusivamente o ABI JSON determinístico publicado no padrão `agi-n1-abi-v1`
 (sem duplicar contratos `.sol`), assina o digest da proposta em secp256k1 (low-s)
 e bloqueia em modo fail-closed qualquer proposta rejeitada, `REJECTED_INDETERMINATE`
 ou `SAFETY_VETO` antes de alcançar o atendente N1.
@@ -36,7 +36,8 @@ from agi_core.copilot.schemas import (
     normalize_bytes32,
 )
 
-DEFAULT_ABI_PATH = Path(__file__).resolve().parent / "abi" / "ActionGate.json"
+DEFAULT_ABI_PATH = Path(__file__).resolve().parent / "abi" / "AgiN1ActionGate.json"
+DEFAULT_ABI_MANIFEST_PATH = Path(__file__).resolve().parent / "abi" / "manifest.json"
 
 # Parâmetros da curva secp256k1 (Ethereum ECDSA).
 _SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -183,21 +184,46 @@ def _abi_entry_signature(entry: dict[str, Any]) -> str:
 
 
 def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
-    """Carrega e valida a integridade SHA-256 do ABI JSON determinístico de `ActionGate`."""
+    """Carrega e valida a integridade SHA-256 do ABI JSON determinístico `agi-n1-abi-v1`."""
     target = Path(abi_path) if abi_path is not None else DEFAULT_ABI_PATH
-    raw = json.loads(target.read_text(encoding="utf-8"))
-    if raw.get("schema_version") != "agievm-abi-v1":
+    raw_bytes = target.read_bytes()
+    raw = json.loads(raw_bytes.decode("utf-8"))
+    if raw.get("schema_version") != "agi-n1-abi-v1":
         raise ValueError(f"schema_version inesperado na ABI: {raw.get('schema_version')!r}")
     abi = raw.get("abi")
     if not isinstance(abi, list) or not abi:
-        raise ValueError("Campo 'abi' ausente ou inválido em ActionGate.json")
+        raise ValueError(f"Campo 'abi' ausente ou inválido em {target.name}")
     canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
     actual_sha256 = hashlib.sha256(canonical).hexdigest()
     expected_sha256 = raw.get("abi_sha256")
     if actual_sha256 != expected_sha256:
         raise ValueError(
-            f"Deriva de integridade na ABI ActionGate.json: esperado {expected_sha256}, obtido {actual_sha256}"
+            f"Deriva de integridade na ABI {target.name}: esperado {expected_sha256}, obtido {actual_sha256}"
         )
+
+    manifest_path = target.parent / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("schema_version") != "agi-n1-abi-v1":
+            raise ValueError(
+                f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
+            )
+        contract_meta = (manifest.get("contracts") or {}).get(
+            raw.get("contract", "AgiN1ActionGate")
+        )
+        if not isinstance(contract_meta, dict):
+            raise ValueError("Contrato ausente em manifest.json da ABI AGI-N1")
+        if contract_meta.get("abi_sha256") != actual_sha256:
+            raise ValueError(
+                f"Divergência abi_sha256 entre {target.name} e manifest.json: "
+                f"{actual_sha256} != {contract_meta.get('abi_sha256')}"
+            )
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        if contract_meta.get("file_sha256") != file_sha256:
+            raise ValueError(
+                f"Divergência file_sha256 entre {target.name} e manifest.json: "
+                f"{file_sha256} != {contract_meta.get('file_sha256')}"
+            )
 
     functions: dict[str, bytes] = {}
     events: dict[str, str] = {}
@@ -210,16 +236,26 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
             sig = _abi_entry_signature(entry)
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-    for required_fn in ("computeSigningDigest", "evaluate"):
+    contract_name = str(raw.get("contract", "AgiN1ActionGate"))
+    if contract_name == "AgiN1GateFacade":
+        required_functions: tuple[str, ...] = ("computeSigningDigest", "evaluateProposal")
+        required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
+    else:
+        required_functions = ("computeSigningDigest", "evaluate")
+        required_events = ("ReceiptSealed", "ReceiptComplianceSealed")
+
+    for required_fn in required_functions:
         if required_fn not in functions:
             raise ValueError(f"Função obrigatória ausente na ABI: {required_fn}")
-    if "ReceiptSealed" not in events:
-        raise ValueError("Evento obrigatório ausente na ABI: ReceiptSealed")
+    for required_ev in required_events:
+        if required_ev not in events:
+            raise ValueError(f"Evento obrigatório ausente na ABI: {required_ev}")
 
     return {
-        "contract": raw.get("contract", "AgiN1ActionGate"),
+        "contract": contract_name,
         "schema_version": raw["schema_version"],
         "abi_sha256": actual_sha256,
+        "file_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "abi": abi,
         "selectors": functions,
         "event_topics": events,
@@ -367,7 +403,7 @@ def _decode_safety_decision(buf: bytes) -> SafetyDecision:
 
 
 def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
-    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate` (`struct GateDecision`)."""
+    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate` (`struct GateDecision`, 14 campos)."""
     cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
     data = bytes.fromhex(cleaned)
     root_offset = _read_uint(data, 0)
@@ -389,6 +425,10 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     safety_decision = _decode_safety_decision(rec_buf[safety_offset:])
     decision_code = _read_bytes32(rec_buf, 8)
     receipt_hash = _read_bytes32(rec_buf, 9)
+    consent_scope = _read_bytes32(rec_buf, 10)
+    pii_commitment = _read_bytes32(rec_buf, 11)
+    regulatory_trail_hash = _read_bytes32(rec_buf, 12)
+    pinned_model_id = _read_bytes32(rec_buf, 13)
 
     return {
         "approved": approved,
@@ -403,6 +443,10 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
         "safety_plane_decision": safety_decision,
         "decision_code": decision_code,
         "receipt_hash": receipt_hash,
+        "consent_scope": consent_scope,
+        "pii_commitment": pii_commitment,
+        "regulatory_trail_hash": regulatory_trail_hash,
+        "pinned_model_id": pinned_model_id,
     }
 
 
@@ -488,6 +532,10 @@ class ActionGateCopilotClient:
             action_type=proposal.action_type,
             signing_digest=signing_digest,
             signature=signature_hex,
+            consent_scope=proposal.consent_scope,
+            pii_commitment=ZERO_BYTES32,
+            regulatory_trail_hash=ZERO_BYTES32,
+            pinned_model_id=ZERO_BYTES32,
         )
 
     def submit_proposal(
@@ -554,6 +602,16 @@ class ActionGateCopilotClient:
                 [tx_hash],
                 timeout_secs=self.timeout_secs,
             )
+            if tx_receipt is None:
+                poll_deadline = time.monotonic() + min(self.timeout_secs, 2.0)
+                while tx_receipt is None and time.monotonic() < poll_deadline:
+                    time.sleep(0.005)
+                    tx_receipt = _json_rpc(
+                        self.rpc_url,
+                        "eth_getTransactionReceipt",
+                        [tx_hash],
+                        timeout_secs=self.timeout_secs,
+                    )
             if not isinstance(tx_receipt, dict) or tx_receipt.get("status") != "0x1":
                 return self._fail_closed_indeterminate_receipt(
                     proposal,
@@ -614,6 +672,10 @@ class ActionGateCopilotClient:
                 action_type=proposal.action_type,
                 signing_digest=signing_digest,
                 signature=signature_hex,
+                consent_scope=decoded["consent_scope"],
+                pii_commitment=decoded["pii_commitment"],
+                regulatory_trail_hash=decoded["regulatory_trail_hash"],
+                pinned_model_id=decoded["pinned_model_id"],
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
