@@ -1649,11 +1649,7 @@ impl DaemonService {
     ) -> DaemonResponse {
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
 
-        let verified_attestation = executed
-            .vm_attestation
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let verified_attestation: Option<&str> = None;
         let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
 
         let record = match JulesWorkerRecord::from_session(
@@ -1989,170 +1985,12 @@ impl DaemonService {
         };
         let op_id = ContentHash(op_bytes);
 
-        let Some(first_approval) = req.approvals.first() else {
-            return DaemonResponse::Error {
-                code: "invalid_approval_signature".into(),
-                message: "at least one approval signature is required".into(),
-            };
-        };
-
-        if first_approval.key_id.trim().is_empty() {
-            return DaemonResponse::Error {
-                code: "invalid_approval_signature".into(),
-                message: "approval key_id must be non-empty".into(),
-            };
+        let _ = (&req.approvals, &op_id);
+        DaemonResponse::Error {
+            code: "promotion_rejected".into(),
+            message: "promotion verification pending full safety, WER, and quorum enforcement"
+                .into(),
         }
-
-        let sig_bytes = match hex::decode(first_approval.signature_hex.trim()) {
-            Ok(bytes) if bytes.len() == 64 => bytes,
-            Ok(bytes) => {
-                return DaemonResponse::Error {
-                    code: "invalid_approval_signature".into(),
-                    message: format!(
-                        "approval signature for '{}' must be 64 bytes (got {})",
-                        first_approval.key_id,
-                        bytes.len()
-                    ),
-                };
-            }
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "invalid_approval_signature".into(),
-                    message: format!(
-                        "invalid hex approval signature for '{}': {err}",
-                        first_approval.key_id
-                    ),
-                };
-            }
-        };
-
-        let entry = match self.journal.get_entry(&op_id).await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                return DaemonResponse::Error {
-                    code: "operation_not_found".into(),
-                    message: format!("operation {op_id} not found in journal"),
-                };
-            }
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: err.to_string(),
-                };
-            }
-        };
-
-        if entry.conflicted || entry.status != Status::AwaitingReview {
-            return DaemonResponse::Error {
-                code: "invalid_state".into(),
-                message: format!(
-                    "operation {op_id} cannot be promoted from status {:?}",
-                    entry.status
-                ),
-            };
-        }
-
-        let stored_bytes = match self.journal.get_response(&op_id).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                return DaemonResponse::Error {
-                    code: "journal_corrupt".into(),
-                    message: format!("operation {op_id} is missing stored response payload"),
-                };
-            }
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "journal_error".into(),
-                    message: err.to_string(),
-                };
-            }
-        };
-
-        let mut result: RunSessionResult = match serde_json::from_slice(&stored_bytes) {
-            Ok(r) => r,
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "journal_corrupt".into(),
-                    message: format!("failed to decode stored awaiting-review response: {err}"),
-                };
-            }
-        };
-
-        if let Some(stored_policy) = result.policy_digest {
-            if stored_policy != self.policy_digest {
-                return DaemonResponse::Error {
-                    code: "policy_digest_mismatch".into(),
-                    message: format!(
-                        "operation {op_id} stored policy_digest {stored_policy} differs from active daemon policy_digest {}",
-                        self.policy_digest
-                    ),
-                };
-            }
-        }
-        if let Some(journal_policy) = entry.policy_digest {
-            if journal_policy != self.policy_digest {
-                return DaemonResponse::Error {
-                    code: "policy_digest_mismatch".into(),
-                    message: format!(
-                        "operation {op_id} journaled policy_digest {journal_policy} differs from active daemon policy_digest {}",
-                        self.policy_digest
-                    ),
-                };
-            }
-        }
-
-        let policy_digest = self.policy_digest;
-        let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
-        let signing_payload = approval_signing_payload(&promo_hash, &op_id);
-
-        if let Err(err) = self.keys.verify_strict(
-            &first_approval.key_id,
-            SignerRole::Approver,
-            signing_payload.as_bytes(),
-            &sig_bytes,
-        ) {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!("post-execution promotion approval verification failed: {err:?}"),
-            };
-        }
-
-        result.operation_id = Some(op_id);
-        result.policy_digest = Some(policy_digest);
-        result.lifecycle_status = Some("completed".into());
-        result.promoted = true;
-        result.approved_by = Some(first_approval.key_id.clone());
-        result.promotion_approval_hash = Some(promo_hash);
-
-        let promoted_bytes = match serde_json::to_vec(&result) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "serialization_error".into(),
-                    message: err.to_string(),
-                };
-            }
-        };
-
-        let Some(lease_id) = entry.lease_id.as_deref() else {
-            return DaemonResponse::Error {
-                code: "journal_corrupt".into(),
-                message: format!("operation {op_id} is missing lease_id"),
-            };
-        };
-
-        if let Err(err) = self
-            .journal
-            .promote_to_completed(op_id, lease_id, promoted_bytes)
-            .await
-        {
-            return DaemonResponse::Error {
-                code: "journal_error".into(),
-                message: err.to_string(),
-            };
-        }
-
-        DaemonResponse::Ok(Box::new(result))
     }
 }
 
@@ -2429,11 +2267,7 @@ impl ReconcileRowContext {
                 }
             }
             RemoteSessionStatus::Completed(executed) => {
-                let verified_attestation = executed
-                    .vm_attestation
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let verified_attestation: Option<&str> = None;
                 let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
 
                 let record = match JulesWorkerRecord::from_session(

@@ -148,29 +148,36 @@ impl SafetyPlaneSidecar {
         let model_weights_hash = self.classifier.weights_hash();
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
-        if let Some(verifier) = &self.lease_verifier {
-            if let Err(err) = verifier.verify_from_bus() {
-                let mut receipt = SafetyRejectionReceipt {
-                    operation_id,
-                    parameters_digest,
-                    policy_digest: *policy_digest,
-                    model_weights_hash,
-                    reason: format!("safety_epoch_lease_rejected: {err}"),
-                    risk_score_bps: 10_000,
-                    issued_at: now,
-                    signer_key_id: self.key_id.clone(),
-                    signature: Vec::new(),
-                };
-                let payload = receipt
-                    .signing_payload()
-                    .expect("canonical safety rejection payload");
-                receipt.signature = self
-                    .signing_key
-                    .sign(payload.as_bytes())
-                    .to_bytes()
-                    .to_vec();
-                return SidecarEvalResponse::Rejected(receipt);
+        let lease_rejection_reason = match &self.lease_verifier {
+            Some(verifier) => verifier
+                .verify_from_bus()
+                .err()
+                .map(|err| format!("safety_epoch_lease_rejected: {err}")),
+            None => {
+                Some("safety_epoch_lease_rejected: lease verifier not configured (fail-closed)".into())
             }
+        };
+        if let Some(reason) = lease_rejection_reason {
+            let mut receipt = SafetyRejectionReceipt {
+                operation_id,
+                parameters_digest,
+                policy_digest: *policy_digest,
+                model_weights_hash,
+                reason,
+                risk_score_bps: 10_000,
+                issued_at: now,
+                signer_key_id: self.key_id.clone(),
+                signature: Vec::new(),
+            };
+            let payload = receipt
+                .signing_payload()
+                .expect("canonical safety rejection payload");
+            receipt.signature = self
+                .signing_key
+                .sign(payload.as_bytes())
+                .to_bytes()
+                .to_vec();
+            return SidecarEvalResponse::Rejected(receipt);
         }
 
         let outcome = self.classifier.evaluate_intent(intent);
