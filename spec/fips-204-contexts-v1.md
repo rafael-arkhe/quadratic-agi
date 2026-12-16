@@ -24,6 +24,8 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 | `receipt-envelope-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-receipt-envelope-v1"`) | `"arkhe-receipt-envelope-v1"` | `"61726b68652d726563656970742d656e76656c6f70652d7631"` | `25` |
 | `hybrid-pqc-v1` | `arkhe-crypto-pqc/src/signature.rs` (`b"arkhe-hybrid-pqc-v1"`) | `"arkhe-hybrid-pqc-v1"` | `"61726b68652d6879627269642d7071632d7631"` | `19` |
 | `pqc-mldsa87-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-pqc-mldsa87-v1"`) | `"arkhe-pqc-mldsa87-v1"` | `"61726b68652d7071632d6d6c64736138372d7631"` | `20` |
+| `arkhe-pqc-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-pqc-v1"`) | `"arkhe-pqc-v1"` | `"61726b68652d7071632d7631"` | `12` |
+| `arkhe-identity-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-identity-v1"`) | `"arkhe-identity-v1"` | `"61726b68652d6964656e746974792d7631"` | `17` |
 
 ## Notas de Implementação
 

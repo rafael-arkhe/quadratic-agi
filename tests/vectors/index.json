@@ -78,6 +78,18 @@
       "source": "arkhe-verify-primitives/src/signature.rs",
       "ascii": "arkhe-pqc-mldsa87-v1",
       "fips204_context_hex": "61726b68652d7071632d6d6c64736138372d7631"
+    },
+    {
+      "id": "arkhe-pqc-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-pqc-v1",
+      "fips204_context_hex": "61726b68652d7071632d7631"
+    },
+    {
+      "id": "arkhe-identity-v1",
+      "source": "arkhe-verify-primitives/src/signature.rs",
+      "ascii": "arkhe-identity-v1",
+      "fips204_context_hex": "61726b68652d6964656e746974792d7631"
     }
   ],
   "manifests": [

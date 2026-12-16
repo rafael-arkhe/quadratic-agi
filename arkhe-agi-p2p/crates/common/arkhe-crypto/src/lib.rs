@@ -1,11 +1,14 @@
 use arkhe_core::Digest32;
+use arkhe_pqc_core::{
+    generate_ml_dsa_65_keypair, verify_ml_dsa_65, MlDsa65PrivateKey as CoreMlDsa65PrivateKey,
+    MlDsa65PublicKey as CoreMlDsa65PublicKey, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN,
+};
+use arkhe_verify_primitives::Fips204Context;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 pub use ed25519_dalek::{
     Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
     VerifyingKey as Ed25519VerifyingKey,
 };
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use k256::schnorr::{Signature as SchnorrSignature, VerifyingKey as SchnorrVerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -53,10 +56,10 @@ pub fn verify_ed25519_against(
 }
 
 /// Byte length of a FIPS 204 ML-DSA-65 public key.
-pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = ML_DSA_65_PK_LEN;
 
 /// Byte length of a FIPS 204 ML-DSA-65 signature.
-pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+pub const MLDSA65_SIGNATURE_LEN: usize = ML_DSA_65_SIG_LEN;
 
 /// Byte length of a BIP-340 x-only secp256k1 public key.
 pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
@@ -64,8 +67,8 @@ pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
 /// Byte length of a BIP-340 Schnorr signature.
 pub const BIP340_SIGNATURE_LEN: usize = 64;
 
-/// Empty domain-separation context for FIPS 204 ML-DSA-65 signing/verification.
-const ML_DSA_CONTEXT: &[u8] = &[];
+/// Registered non-empty FIPS 204 domain-separation context (`b"arkhe-hybrid-pqc-v1"`).
+const ML_DSA_CONTEXT: &[u8] = Fips204Context::HybridPqcV1.as_bytes();
 
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,20 +84,21 @@ pub struct MlDsa65PublicKey {
 
 /// ML-DSA-65 (FIPS 204) keypair.
 ///
-/// Retains `fips204::ml_dsa_65::PrivateKey`, which derives `ZeroizeOnDrop` so
-/// secret key material is automatically scrubbed when dropped.
+/// Retains `arkhe_pqc_core::MlDsa65PrivateKey`, which zeroes secret key material
+/// automatically when dropped.
 pub struct MlDsa65KeyPair {
     pub public: MlDsa65PublicKey,
-    private: ml_dsa_65::PrivateKey,
+    private: CoreMlDsa65PrivateKey,
 }
 
 impl MlDsa65KeyPair {
     pub fn generate() -> Self {
-        let (pk, sk) = ml_dsa_65::try_keygen().expect("FIPS 204 ML-DSA-65 key generation failed");
+        let (pk, sk) =
+            generate_ml_dsa_65_keypair().expect("FIPS 204 ML-DSA-65 key generation failed");
 
         Self {
             public: MlDsa65PublicKey {
-                key_bytes: pk.into_bytes().to_vec(),
+                key_bytes: pk.to_bytes().to_vec(),
             },
             private: sk,
         }
@@ -103,7 +107,7 @@ impl MlDsa65KeyPair {
     pub fn sign(&self, message: &[u8]) -> MlDsa65Signature {
         let sig = self
             .private
-            .try_sign(message, ML_DSA_CONTEXT)
+            .sign(message, ML_DSA_CONTEXT)
             .expect("FIPS 204 ML-DSA-65 signing failed");
         MlDsa65Signature {
             sig_bytes: sig.to_vec(),
@@ -113,22 +117,13 @@ impl MlDsa65KeyPair {
 
 impl MlDsa65PublicKey {
     pub fn verify(&self, message: &[u8], signature: &MlDsa65Signature) -> bool {
-        let Ok(pk_bytes): Result<[u8; ml_dsa_65::PK_LEN], _> = self.key_bytes.as_slice().try_into()
-        else {
-            return false;
-        };
-
-        let Ok(sig_bytes): Result<[u8; ml_dsa_65::SIG_LEN], _> =
-            signature.sig_bytes.as_slice().try_into()
-        else {
-            return false;
-        };
-
-        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes) else {
-            return false;
-        };
-
-        pk.verify(message, &sig_bytes, ML_DSA_CONTEXT)
+        verify_ml_dsa_65(
+            &self.key_bytes,
+            message,
+            &signature.sig_bytes,
+            ML_DSA_CONTEXT,
+        )
+        .is_ok()
     }
 }
 
@@ -262,12 +257,7 @@ impl TrustRootRegistry {
     }
 
     pub fn register_mldsa65(&mut self, key: MlDsa65PublicKey) -> Result<(), CryptoError> {
-        let pk_bytes: [u8; ml_dsa_65::PK_LEN] = key
-            .key_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
-        ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
+        CoreMlDsa65PublicKey::from_bytes(&key.key_bytes)
             .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
         if !self.mldsa65_keys.contains(&key) {
             self.mldsa65_keys.push(key);
@@ -575,16 +565,20 @@ mod tests {
     #[test]
     fn test_mldsa65_flow_and_lengths() {
         let keypair = MlDsa65KeyPair::generate();
-        assert_eq!(keypair.public.key_bytes.len(), ml_dsa_65::PK_LEN);
+        assert_eq!(keypair.public.key_bytes.len(), ML_DSA_65_PK_LEN);
         assert_eq!(keypair.public.key_bytes.len(), 1952);
 
         let msg = b"arkhe inference receipt";
         let sig = keypair.sign(msg);
-        assert_eq!(sig.sig_bytes.len(), ml_dsa_65::SIG_LEN);
+        assert_eq!(sig.sig_bytes.len(), ML_DSA_65_SIG_LEN);
         assert_eq!(sig.sig_bytes.len(), 3309);
 
         assert!(keypair.public.verify(msg, &sig));
         assert!(!keypair.public.verify(b"different msg", &sig));
+        assert!(matches!(
+            verify_ml_dsa_65(&keypair.public.key_bytes, msg, &sig.sig_bytes, &[]),
+            Err(arkhe_pqc_core::PqcError::EmptyContext)
+        ));
     }
 
     #[test]
@@ -605,10 +599,10 @@ mod tests {
         assert!(!keypair.public.verify(msg, &legacy_sig));
 
         // Attempt 2: exact 3309-byte forged signature constructed without private key
-        let mut exact_len_forged = vec![0u8; ml_dsa_65::SIG_LEN];
+        let mut exact_len_forged = vec![0u8; ML_DSA_65_SIG_LEN];
         exact_len_forged[..10].copy_from_slice(b"ML-DSA-65:");
         exact_len_forged[42..74].copy_from_slice(msg_digest.as_bytes());
-        exact_len_forged[74..74 + ml_dsa_65::PK_LEN].copy_from_slice(&keypair.public.key_bytes);
+        exact_len_forged[74..74 + ML_DSA_65_PK_LEN].copy_from_slice(&keypair.public.key_bytes);
         let exact_len_sig = MlDsa65Signature {
             sig_bytes: exact_len_forged,
         };
@@ -639,7 +633,7 @@ mod tests {
 
         // Short and long signatures
         let short_sig = MlDsa65Signature {
-            sig_bytes: sig.sig_bytes[..ml_dsa_65::SIG_LEN - 1].to_vec(),
+            sig_bytes: sig.sig_bytes[..ML_DSA_65_SIG_LEN - 1].to_vec(),
         };
         assert!(!keypair.public.verify(msg, &short_sig));
 

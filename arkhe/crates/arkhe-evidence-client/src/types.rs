@@ -3,10 +3,9 @@
 
 use std::collections::HashSet;
 
+use arkhe_pqc_core::{verify_ml_dsa_65, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN};
 use der::{referenced::OwnedToRef, Decode, Encode};
 use ed25519_dalek::{Signature as Ed25519Signature, Verifier as Ed25519Verifier, VerifyingKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier as MlDsaVerifier};
 use p256::ecdsa::{
     DerSignature as P256DerSignature, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
 };
@@ -670,23 +669,25 @@ impl SignedCheckpoint {
         // 3. Verify ML-DSA-65 signature using ONLY the pinned public key.
         let pk_bytes = hex::decode(&trust.pinned_public_key_hex)
             .map_err(|e| EvidentialError::Crypto(format!("invalid pinned public key hex: {e}")))?;
-        let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_bytes
-            .try_into()
-            .map_err(|_| EvidentialError::Crypto("invalid ML-DSA-65 public key len".to_string()))?;
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
-            .map_err(|e| EvidentialError::Crypto(format!("invalid ML-DSA-65 public key: {e}")))?;
+        if pk_bytes.len() != ML_DSA_65_PK_LEN {
+            return Err(EvidentialError::Crypto(
+                "invalid ML-DSA-65 public key len".to_string(),
+            ));
+        }
 
         let sig_bytes = hex::decode(&self.signature_hex)
             .map_err(|e| EvidentialError::Crypto(format!("invalid signature hex: {e}")))?;
-        let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_bytes
-            .try_into()
-            .map_err(|_| EvidentialError::Crypto("invalid ML-DSA-65 signature len".to_string()))?;
+        if sig_bytes.len() != ML_DSA_65_SIG_LEN {
+            return Err(EvidentialError::Crypto(
+                "invalid ML-DSA-65 signature len".to_string(),
+            ));
+        }
 
         let mmr_root = decode_32(&self.mmr_root_hex)?;
         let latest_hash = decode_32(&self.latest_record_hash_hex)?;
         let msg = Self::signing_bytes(self.tree_size, &mmr_root, &latest_hash, self.timestamp);
 
-        if !pk.verify(&msg, &sig_arr, ML_DSA_65_CTX) {
+        if verify_ml_dsa_65(&pk_bytes, &msg, &sig_bytes, ML_DSA_65_CTX).is_err() {
             return Err(EvidentialError::Crypto(
                 "ML-DSA-65 checkpoint signature verification failed against pinned key".to_string(),
             ));

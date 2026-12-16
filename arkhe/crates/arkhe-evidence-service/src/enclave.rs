@@ -3,9 +3,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use arkhe_pqc_core::{generate_ml_dsa_65_keypair, MlDsa65PrivateKey, ML_DSA_65_SIG_LEN};
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey as Ed25519SigningKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Signer as MlDsaSigner};
 
 use arkhe_evidence_client::{
     derive_enclave_report_data, EvidentialError, TeeAttestationEvidence, TeePlatform, ML_DSA_65_CTX,
@@ -20,7 +19,7 @@ pub trait EnclaveSigner: Send + Sync {
     fn platform(&self) -> TeePlatform;
     fn public_key_hex(&self) -> String;
     fn attestation(&self) -> TeeAttestationEvidence;
-    fn sign_checkpoint(&self, message: &[u8]) -> Result<[u8; ml_dsa_65::SIG_LEN], EvidentialError>;
+    fn sign_checkpoint(&self, message: &[u8]) -> Result<[u8; ML_DSA_65_SIG_LEN], EvidentialError>;
 }
 
 /// Enclave-sealed `ML-DSA-65` signer whose private key remains strictly private
@@ -30,7 +29,7 @@ pub struct SealedEnclaveSigner {
     platform: TeePlatform,
     public_key_hex: String,
     /// Never exported outside the enclave boundary.
-    private_key: ml_dsa_65::PrivateKey,
+    private_key: MlDsa65PrivateKey,
     attestation: TeeAttestationEvidence,
 }
 
@@ -43,9 +42,9 @@ impl SealedEnclaveSigner {
         enclave_measurement_hex: impl Into<String>,
         attestation_root_sk: &Ed25519SigningKey,
     ) -> Result<Self, EvidentialError> {
-        let (pk, sk) = ml_dsa_65::try_keygen()
+        let (pk, sk) = generate_ml_dsa_65_keypair()
             .map_err(|e| EvidentialError::Crypto(format!("ML-DSA-65 keygen failed: {e}")))?;
-        let pk_bytes = pk.into_bytes();
+        let pk_bytes = pk.to_bytes();
         let public_key_hex = hex::encode(pk_bytes);
         let measurement_hex = enclave_measurement_hex.into();
         let report_data_hex = hex::encode(derive_enclave_report_data(&pk_bytes));
@@ -84,9 +83,9 @@ impl EnclaveSigner for SealedEnclaveSigner {
         self.attestation.clone()
     }
 
-    fn sign_checkpoint(&self, message: &[u8]) -> Result<[u8; ml_dsa_65::SIG_LEN], EvidentialError> {
+    fn sign_checkpoint(&self, message: &[u8]) -> Result<[u8; ML_DSA_65_SIG_LEN], EvidentialError> {
         self.private_key
-            .try_sign(message, ML_DSA_65_CTX)
+            .sign(message, ML_DSA_65_CTX)
             .map_err(|e| EvidentialError::Crypto(format!("ML-DSA-65 enclave sign failed: {e}")))
     }
 }
