@@ -64,6 +64,7 @@ arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev =
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 
 # Dependências externas unificadas
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1.5"

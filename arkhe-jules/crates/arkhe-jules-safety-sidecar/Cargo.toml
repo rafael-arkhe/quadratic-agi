@@ -16,6 +16,7 @@ arkhe-jules-core = { workspace = true }
 arkhe-jules-kernel = { workspace = true }
 arkhe-safety-protocol = { workspace = true }
 arkhe-supervisor = { workspace = true }
+aho-corasick = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
