@@ -8,7 +8,7 @@ use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use async_trait::async_trait;
 use std::collections::HashSet;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,12 +85,22 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Binds a restricted (`0o600`) Unix domain socket for the out-of-process safety sidecar.
+/// Binds a restricted (`0o600`) Unix domain socket for the out-of-process safety sidecar,
+/// securing the socket parent directory with mode `0o700` prior to `bind`.
 /// No network sockets are ever opened (CG-7 isolation).
 pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, SidecarError> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let current_uid = std::fs::metadata("/proc/self")?.uid();
+            if std::fs::metadata(parent)?.uid() == current_uid {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
     }
     if socket_path.exists() {
@@ -118,7 +128,22 @@ async fn handle_sidecar_connection(
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) {
-    let _ = &auth;
+    let cred = match stream.peer_cred() {
+        Ok(cred) => cred,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read SO_PEERCRED on sidecar Unix socket");
+            return;
+        }
+    };
+    let peer_uid = cred.uid();
+    if !auth.is_allowed(peer_uid) {
+        tracing::warn!(
+            peer_uid,
+            peer_pid = ?cred.pid(),
+            "rejected unauthorized IPC peer on arkhe-jules-safety-sidecar"
+        );
+        return;
+    }
     let mut first = [0u8; 1];
     let read_first = tokio::time::timeout(io_timeout, stream.read_exact(&mut first)).await;
     if !matches!(read_first, Ok(Ok(_))) {

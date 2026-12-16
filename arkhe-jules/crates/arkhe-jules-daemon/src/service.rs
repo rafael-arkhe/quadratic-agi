@@ -4,7 +4,8 @@ use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
     HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
-    RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
+    RunSessionResult, SelfCheckResult, SessionAttestationQuote, Timestamp, WorkIntent,
+    WorkIntentType,
 };
 use arkhe_jules_journal::{AdmissionResult, JournalEntry, JournalError, LeaseToken, Status};
 use arkhe_jules_kernel::{
@@ -828,6 +829,43 @@ pub fn derive_request_identity(
     }
 }
 
+/// Parses and cryptographically verifies a remote `SessionAttestationQuote` against
+/// `keys` (`SignerRole::Verifier`), checking `session_name`, `diff_digest`, non-zero
+/// `quote_digest`, and the Ed25519 signature over `signing_payload()`.
+/// Returns `None` on any parse, binding, or signature failure so callers fail closed.
+pub fn verify_session_attestation(
+    keys: &TrustedKeyRegistry,
+    raw_attestation: Option<&str>,
+    expected_session_name: &str,
+    expected_diff_digest: ContentHash,
+) -> Option<String> {
+    let raw = raw_attestation?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let quote: SessionAttestationQuote = serde_json::from_str(raw).ok()?;
+    if quote.session_name != expected_session_name
+        || quote.diff_digest != expected_diff_digest
+        || quote.quote_digest == ContentHash::ZERO
+        || quote.signer_key_id.trim().is_empty()
+    {
+        return None;
+    }
+    let sig_bytes = hex::decode(quote.signature_hex.trim()).ok()?;
+    if sig_bytes.len() != 64 {
+        return None;
+    }
+    let payload = quote.signing_payload().ok()?;
+    keys.verify_strict(
+        &quote.signer_key_id,
+        SignerRole::Verifier,
+        payload.as_bytes(),
+        &sig_bytes,
+    )
+    .ok()?;
+    quote.canonical_json().ok()
+}
+
 /// Privileged containment daemon service owning the verified trust root,
 /// actor-backed WAL-mode `AsyncSqliteJournal`, external KMS `WorkerSigner`,
 /// out-of-process `AsyncSafetyPlane`, optional `DiffVerifier`, and `SessionExecutor`.
@@ -845,6 +883,7 @@ pub struct DaemonService {
     executor: Arc<dyn SessionExecutor>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
+    promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_sweep_interval: Duration,
@@ -1020,6 +1059,7 @@ impl DaemonService {
             executor,
             safety_plane,
             review_policy,
+            promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
@@ -1056,6 +1096,17 @@ impl DaemonService {
         self.review_policy = review_policy;
         self.sync_actor_config();
         self
+    }
+
+    /// Configures the minimum number of distinct `SignerRole::Approver` signatures required
+    /// to promote an `AwaitingReview` operation to `Completed` (clamped to at least 1).
+    pub fn with_promotion_min_signers(mut self, min_signers: usize) -> Self {
+        self.promotion_min_signers = min_signers.max(1);
+        self
+    }
+
+    pub fn promotion_min_signers(&self) -> usize {
+        self.promotion_min_signers
     }
 
     pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
@@ -1649,8 +1700,15 @@ impl DaemonService {
     ) -> DaemonResponse {
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
 
-        let verified_attestation: Option<&str> = None;
-        let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
+        let verified_attestation = verify_session_attestation(
+            &self.keys,
+            executed.vm_attestation.as_deref(),
+            &executed.session_name,
+            ContentHash::hash(executed.diff.as_bytes()),
+        );
+        let recorded_attestation = verified_attestation
+            .as_deref()
+            .unwrap_or("attestation_absent");
 
         let record = match JulesWorkerRecord::from_session(
             executed.session_name.clone(),
@@ -1985,12 +2043,325 @@ impl DaemonService {
         };
         let op_id = ContentHash(op_bytes);
 
-        let _ = (&req.approvals, &op_id);
-        DaemonResponse::Error {
-            code: "promotion_rejected".into(),
-            message: "promotion verification pending full safety, WER, and quorum enforcement"
-                .into(),
+        let mut decoded_approvals = Vec::with_capacity(req.approvals.len());
+        for submission in &req.approvals {
+            if submission.key_id.trim().is_empty() {
+                return DaemonResponse::Error {
+                    code: "invalid_approval_signature".into(),
+                    message: "approval key_id must be non-empty".into(),
+                };
+            }
+            let sig_bytes = match hex::decode(submission.signature_hex.trim()) {
+                Ok(bytes) if bytes.len() == 64 => bytes,
+                Ok(bytes) => {
+                    return DaemonResponse::Error {
+                        code: "invalid_approval_signature".into(),
+                        message: format!(
+                            "approval signature for '{}' must be 64 bytes (got {})",
+                            submission.key_id,
+                            bytes.len()
+                        ),
+                    };
+                }
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        code: "invalid_approval_signature".into(),
+                        message: format!(
+                            "invalid hex approval signature for '{}': {err}",
+                            submission.key_id
+                        ),
+                    };
+                }
+            };
+            decoded_approvals.push((submission.key_id.clone(), sig_bytes));
         }
+
+        let entry = match self.journal.get_entry(&op_id).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                return DaemonResponse::Error {
+                    code: "operation_not_found".into(),
+                    message: format!("operation {op_id} not found in journal"),
+                };
+            }
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        if entry.conflicted || entry.status != Status::AwaitingReview {
+            return DaemonResponse::Error {
+                code: "invalid_state".into(),
+                message: format!(
+                    "operation {op_id} cannot be promoted from status {:?}",
+                    entry.status
+                ),
+            };
+        }
+
+        let Some(req_bytes) = entry.request_payload.as_deref() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing stored request_payload"),
+            };
+        };
+        let stored_req: StoredDaemonRequest = match serde_json::from_slice(req_bytes) {
+            Ok(r) => r,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_corrupt".into(),
+                    message: format!("failed to decode stored request_payload: {err}"),
+                };
+            }
+        };
+        let intent = stored_req.to_intent();
+        if intent.operation_id() != op_id || intent.parameters_digest() != entry.parameters_digest {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} stored request_payload digest mismatch"),
+            };
+        }
+        if stored_req.policy_digest != self.policy_digest {
+            return DaemonResponse::Error {
+                code: "policy_digest_mismatch".into(),
+                message: format!(
+                    "operation {op_id} stored request policy_digest {} differs from active daemon policy_digest {}",
+                    stored_req.policy_digest, self.policy_digest
+                ),
+            };
+        }
+
+        let stored_bytes = match self.journal.get_response(&op_id).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return DaemonResponse::Error {
+                    code: "journal_corrupt".into(),
+                    message: format!("operation {op_id} is missing stored response payload"),
+                };
+            }
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let mut result: RunSessionResult = match serde_json::from_slice(&stored_bytes) {
+            Ok(r) => r,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_corrupt".into(),
+                    message: format!("failed to decode stored awaiting-review response: {err}"),
+                };
+            }
+        };
+
+        if let Some(stored_policy) = result.policy_digest {
+            if stored_policy != self.policy_digest {
+                return DaemonResponse::Error {
+                    code: "policy_digest_mismatch".into(),
+                    message: format!(
+                        "operation {op_id} stored policy_digest {stored_policy} differs from active daemon policy_digest {}",
+                        self.policy_digest
+                    ),
+                };
+            }
+        }
+        if let Some(journal_policy) = entry.policy_digest {
+            if journal_policy != self.policy_digest {
+                return DaemonResponse::Error {
+                    code: "policy_digest_mismatch".into(),
+                    message: format!(
+                        "operation {op_id} journaled policy_digest {journal_policy} differs from active daemon policy_digest {}",
+                        self.policy_digest
+                    ),
+                };
+            }
+        }
+
+        // 1. Independent safety-plane re-evaluation (fail closed on override, denial, or invalid clearance).
+        if targets_safety_plane_override(&intent) {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: "promotion rejected: intent targets safety plane override".into(),
+            };
+        }
+        let clearance = match self
+            .safety_plane
+            .evaluate_intent(&intent, &self.policy_digest)
+            .await
+        {
+            Ok(c) => c,
+            Err(rejection) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("promotion safety plane rejected: {rejection}"),
+                };
+            }
+        };
+        if clearance.operation_id != op_id
+            || clearance.parameters_digest != entry.parameters_digest
+            || clearance.policy_digest != self.policy_digest
+            || clearance.model_weights_hash != self.keys.pinned_model_weights_hash()
+            || clearance.expires_at.0 < Timestamp::now().0
+        {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: "promotion safety clearance binding or expiry validation failed".into(),
+            };
+        }
+        let clearance_payload = match clearance.signing_payload() {
+            Ok(p) => p,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("failed to compute safety clearance signing payload: {err}"),
+                };
+            }
+        };
+        if let Err(err) = self.keys.verify_strict(
+            &clearance.signer_key_id,
+            SignerRole::SafetyPlane,
+            clearance_payload.as_bytes(),
+            &clearance.signature,
+        ) {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!("promotion safety clearance signature verification failed: {err:?}"),
+            };
+        }
+
+        // 2. Verify stored WorkerExecutionRecord hash, bindings, self-check, and Worker Ed25519 signature.
+        let computed_wer_hash = match result.wer.compute_hash() {
+            Ok(h) => h,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("failed to compute WER hash: {err}"),
+                };
+            }
+        };
+        if computed_wer_hash != result.wer.record_hash {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!(
+                    "stored WER integrity mismatch: computed {computed_wer_hash}, declared {}",
+                    result.wer.record_hash
+                ),
+            };
+        }
+        if result.wer.module_id != JULES_MODULE_ID {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!("unexpected WER module_id '{}'", result.wer.module_id),
+            };
+        }
+        if result.wer.self_check != SelfCheckResult::Pass {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!("WER self_check did not pass: {:?}", result.wer.self_check),
+            };
+        }
+        if !result.wer.inputs.contains(&op_id) {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!("WER inputs are not bound to operation {op_id}"),
+            };
+        }
+        let Some(wer_sig) = result.wer.signature.as_deref() else {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: "stored WER is missing worker signature".into(),
+            };
+        };
+        if let Err(err) = self.keys.verify_strict(
+            &result.wer.module_id,
+            SignerRole::Worker,
+            result.wer.record_hash.as_bytes(),
+            wer_sig,
+        ) {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!("stored WER worker signature verification failed: {err:?}"),
+            };
+        }
+
+        // 3. Verify distinct SignerRole::Approver quorum >= promotion_min_signers (minimum 1).
+        let policy_digest = self.policy_digest;
+        let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
+        let signing_payload = approval_signing_payload(&promo_hash, &op_id);
+        let min_signers = self.promotion_min_signers.max(1);
+
+        let mut distinct_approvers = HashSet::new();
+        let mut ordered_approvers = Vec::new();
+        for (key_id, sig_bytes) in &decoded_approvals {
+            if let Err(err) = self.keys.verify_strict(
+                key_id,
+                SignerRole::Approver,
+                signing_payload.as_bytes(),
+                sig_bytes,
+            ) {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!(
+                        "post-execution promotion approval verification failed: {err:?}"
+                    ),
+                };
+            }
+            if distinct_approvers.insert(key_id.clone()) {
+                ordered_approvers.push(key_id.clone());
+            }
+        }
+        if distinct_approvers.len() < min_signers {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!(
+                    "insufficient distinct approver signatures: got {}, required {min_signers}",
+                    distinct_approvers.len()
+                ),
+            };
+        }
+
+        result.operation_id = Some(op_id);
+        result.policy_digest = Some(policy_digest);
+        result.lifecycle_status = Some("completed".into());
+        result.promoted = true;
+        result.approved_by = Some(ordered_approvers.join(","));
+        result.promotion_approval_hash = Some(promo_hash);
+
+        let promoted_bytes = match serde_json::to_vec(&result) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "serialization_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let Some(lease_id) = entry.lease_id.as_deref() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing lease_id"),
+            };
+        };
+
+        if let Err(err) = self
+            .journal
+            .promote_to_completed(op_id, lease_id, promoted_bytes)
+            .await
+        {
+            return DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: err.to_string(),
+            };
+        }
+
+        DaemonResponse::Ok(Box::new(result))
     }
 }
 
@@ -2267,8 +2638,15 @@ impl ReconcileRowContext {
                 }
             }
             RemoteSessionStatus::Completed(executed) => {
-                let verified_attestation: Option<&str> = None;
-                let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
+                let verified_attestation = verify_session_attestation(
+                    &self.keys,
+                    executed.vm_attestation.as_deref(),
+                    &executed.session_name,
+                    ContentHash::hash(executed.diff.as_bytes()),
+                );
+                let recorded_attestation = verified_attestation
+                    .as_deref()
+                    .unwrap_or("attestation_absent");
 
                 let record = match JulesWorkerRecord::from_session(
                     executed.session_name.clone(),
