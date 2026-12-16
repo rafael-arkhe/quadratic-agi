@@ -92,16 +92,17 @@ class AgiN1ABIRegistry:
             abi_file_key = meta.get("file") or meta.get("abi_file")
             if not abi_file_key:
                 raise ValueError(f"Campo 'file' ausente no manifesto de ABI para {name}")
-            abi_file = self.abi_dir / str(abi_file_key)
+            abi_file = (self.abi_dir / str(abi_file_key)).resolve()
             if not abi_file.is_file():
                 raise FileNotFoundError(f"Arquivo ABI ausente para {name}: {abi_file}")
             raw_bytes = abi_file.read_bytes()
             raw_payload = json.loads(raw_bytes.decode("utf-8"))
-            raw_abi = (
-                raw_payload["abi"]
-                if isinstance(raw_payload, dict) and isinstance(raw_payload.get("abi"), list)
-                else raw_payload
-            )
+            if isinstance(raw_payload, dict) and isinstance(raw_payload.get("abi"), list):
+                raw_abi = raw_payload["abi"]
+            elif isinstance(raw_payload, list):
+                raw_abi = raw_payload
+            else:
+                raise TypeError(f"Formato ABI inválido para {name}: {abi_file}")
             canonical = json.dumps(raw_abi, separators=(",", ":"), sort_keys=True)
             actual_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             expected_sha256 = str(meta.get("abi_sha256") or meta.get("sha256") or "")

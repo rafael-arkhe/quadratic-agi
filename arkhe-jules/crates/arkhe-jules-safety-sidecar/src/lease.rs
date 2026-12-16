@@ -2,7 +2,7 @@
 //! `arkhe-jules-safety-sidecar`.
 //!
 //! Byte-for-byte compatible with `arkhe_kernel::safety_lease` and Python
-//! `lib/safety_epoch_lease.py` (`ARKHE:SAFETY:EPOCH_LEASE:v1\0`).
+//! `lib/safety_epoch_lease.py` (`ARKHE:SAFETY:EPOCH_LEASE:v2\0`).
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,8 @@ use std::{
 };
 use thiserror::Error;
 
-pub const SAFETY_EPOCH_LEASE_DOMAIN: &[u8] = b"ARKHE:SAFETY:EPOCH_LEASE:v1\0";
-pub const SAFETY_EPOCH_LEASE_VERSION: u32 = 1;
+pub const SAFETY_EPOCH_LEASE_DOMAIN: &[u8] = b"ARKHE:SAFETY:EPOCH_LEASE:v2\0";
+pub const SAFETY_EPOCH_LEASE_VERSION: u32 = 2;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 5;
 pub const DEFAULT_SAFETY_LEASE_BUS_PATH: &str = "/dev/shm/arkhe-safety-epoch-lease.json";
 pub const SAFETY_LEASE_BUS_PATH_ENV: &str = "ARKHE_SAFETY_LEASE_PATH";
@@ -104,14 +104,20 @@ impl SafetyEpochLease {
     /// Produces the exact canonical binary signing payload shared across `arkhe-chain`,
     /// `quadratic-agi`, and `arkhe`.
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
+        let revocation_reason_bytes = self
+            .revocation_reason
+            .as_deref()
+            .map(str::as_bytes)
+            .unwrap_or(&[]);
         let mut buf = Vec::with_capacity(
             SAFETY_EPOCH_LEASE_DOMAIN.len()
                 + 4
                 + 8 * 6
-                + 4 * 3
-                + 2
+                + 4 * 4
+                + 3
                 + self.juno_block_hash.len()
-                + self.evm_proof_hash.len(),
+                + self.evm_proof_hash.len()
+                + revocation_reason_bytes.len(),
         );
         buf.extend_from_slice(SAFETY_EPOCH_LEASE_DOMAIN);
         buf.extend_from_slice(&self.version.to_le_bytes());
@@ -124,6 +130,9 @@ impl SafetyEpochLease {
         buf.extend_from_slice(self.evm_proof_hash.as_bytes());
         buf.push(u8::from(self.global_estop));
         buf.push(u8::from(self.safety_veto_active));
+        buf.push(u8::from(self.local_estop_revoked));
+        buf.extend_from_slice(&(revocation_reason_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(revocation_reason_bytes);
         buf.extend_from_slice(&self.issued_at_unix_secs.to_le_bytes());
         buf.extend_from_slice(&self.ttl_secs.to_le_bytes());
         buf.extend_from_slice(&self.max_clock_skew_secs.to_le_bytes());
@@ -244,20 +253,6 @@ impl SafetyEpochLeaseVerifier {
         if lease.version != SAFETY_EPOCH_LEASE_VERSION {
             return Err(SafetyLeaseError::UnsupportedVersion(lease.version));
         }
-        if lease.local_estop_revoked {
-            return Err(SafetyLeaseError::LocalEStopRevoked(
-                lease
-                    .revocation_reason
-                    .clone()
-                    .unwrap_or_else(|| "local_estop".into()),
-            ));
-        }
-        if lease.global_estop {
-            return Err(SafetyLeaseError::GlobalEStopActive);
-        }
-        if lease.safety_veto_active {
-            return Err(SafetyLeaseError::OnChainVetoActive);
-        }
         if lease.juno_block_height == 0 || lease.juno_block_time_secs == 0 {
             return Err(SafetyLeaseError::InvalidAnchor(
                 "juno block height/time must be non-zero".into(),
@@ -326,6 +321,21 @@ impl SafetyEpochLeaseVerifier {
                 got: valid_sigs,
                 required: required_threshold,
             });
+        }
+
+        if lease.local_estop_revoked {
+            return Err(SafetyLeaseError::LocalEStopRevoked(
+                lease
+                    .revocation_reason
+                    .clone()
+                    .unwrap_or_else(|| "local_estop".into()),
+            ));
+        }
+        if lease.global_estop {
+            return Err(SafetyLeaseError::GlobalEStopActive);
+        }
+        if lease.safety_veto_active {
+            return Err(SafetyLeaseError::OnChainVetoActive);
         }
 
         if now_unix_secs.saturating_add(lease.max_clock_skew_secs) < lease.issued_at_unix_secs {

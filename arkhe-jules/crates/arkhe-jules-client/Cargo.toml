@@ -14,4 +14,5 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 arkhe-jules-journal = { workspace = true }
+arkhe-jules-kernel = { workspace = true, features = ["test-support"] }
 ed25519-dalek = { workspace = true }

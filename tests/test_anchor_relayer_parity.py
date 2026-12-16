@@ -1,9 +1,9 @@
-"""Testes de paridade cruzada entre os shims e o módulo canônico `anchor_relayer.py`.
+"""Testes de paridade cruzada entre os shims e o pacote canônico `arkhe-juno-relayer`.
 
 Garante que `scripts/anchor_relayer.py`, `scripts/agievm/anchor_relayer.py` e
-`packages/quadratic-agi/src/quadratic_agi/anchor_relayer.py` permaneçam
-alinhados aos contratos canônicos em `rafael-arkhe/arkhe-chain`
-(`WormGraphReceiptAnchor.sol`, `error.rs` e `axelar-trust-declaration.v1.json`).
+`packages/arkhe-juno-relayer` permaneçam alinhados aos contratos canônicos em
+`rafael-arkhe/arkhe-chain` (`WormGraphReceiptAnchor.sol`, `error.rs` e
+`axelar-trust-declaration.v1.json`).
 """
 
 from __future__ import annotations
@@ -22,10 +22,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_RELAYER_PATH = ROOT / "scripts" / "anchor_relayer.py"
 AGIEVM_RELAYER_PATH = ROOT / "scripts" / "agievm" / "anchor_relayer.py"
-PACKAGE_RELAYER_PATH = (
-    ROOT / "packages" / "quadratic-agi" / "src" / "quadratic_agi" / "anchor_relayer.py"
-)
-PACKAGE_PYPROJECT_PATH = ROOT / "packages" / "quadratic-agi" / "pyproject.toml"
+PACKAGE_SRC_PATH = ROOT / "packages" / "arkhe-juno-relayer" / "src"
+PACKAGE_PYPROJECT_PATH = ROOT / "packages" / "arkhe-juno-relayer" / "pyproject.toml"
 SIBLING_ARKHE_CHAIN_MANIFEST = (
     ROOT.parent
     / "arkhe-chain"
@@ -111,9 +109,12 @@ def _load_module(module_name: str, file_path: Path) -> ModuleType:
 
 @pytest.fixture(scope="module")
 def relayer_modules() -> tuple[ModuleType, ModuleType, ModuleType]:
+    if str(PACKAGE_SRC_PATH) not in sys.path:
+        sys.path.insert(0, str(PACKAGE_SRC_PATH))
+    import arkhe_juno_relayer as package_mod
+
     scripts_mod = _load_module("_parity_scripts_anchor_relayer", SCRIPTS_RELAYER_PATH)
     agievm_mod = _load_module("_parity_agievm_anchor_relayer", AGIEVM_RELAYER_PATH)
-    package_mod = _load_module("_parity_package_anchor_relayer", PACKAGE_RELAYER_PATH)
     return scripts_mod, agievm_mod, package_mod
 
 
@@ -210,7 +211,7 @@ def test_canonical_rejection_codes_parity(
     for name, codes in (
         ("scripts/anchor_relayer.py", scripts_codes),
         ("scripts/agievm/anchor_relayer.py", agievm_codes),
-        ("packages/quadratic-agi/src/quadratic_agi/anchor_relayer.py", package_codes),
+        ("packages/arkhe-juno-relayer", package_codes),
     ):
         missing = REQUIRED_SHARED_REJECTION_CODES - codes
         assert not missing, f"{name} está sem os códigos canônicos: {sorted(missing)}"
@@ -278,5 +279,5 @@ def test_feepay_limits_and_cryptography_dependency_declared(
     pyproject = tomllib.loads(PACKAGE_PYPROJECT_PATH.read_text(encoding="utf-8"))
     deps = pyproject.get("project", {}).get("dependencies", [])
     assert any(dep.strip().lower().startswith("cryptography") for dep in deps), (
-        "packages/quadratic-agi/pyproject.toml deve declarar a dependência cryptography"
+        "packages/arkhe-juno-relayer/pyproject.toml deve declarar a dependência cryptography"
     )

@@ -1,14 +1,15 @@
 """Bateria M3/M5 do copiloto AGI-N1 em Anvil real com verificador isolado.
 
 Valida:
-1. Consumo determinístico do ABI JSON `AgiN1GateFacade.json` (`agi-n1-abi-v1`) sem cópias `.sol`.
+1. Consumo determinístico da ABI JSON canônica `AgiN1GateFacade.json` + `manifest.json`
+   (`agi-n1-abi-v1`) sem cópias `.sol` no repositório.
 2. Fluxo M3 ponta a ponta em JSON-RPC Anvil real até registro de `HumanDecision`.
 3. Bloqueio fail-closed para rejeições (`SAFETY_VETO`, `REJECTED_INDETERMINATE`, política,
    evidência e assinatura inválida), garantindo que nenhuma proposta rejeitada chegue ao atendente.
 4. Conformidade LGPD / Decreto 13.135/2026 (bloqueio de PII em texto claro e aliases mutáveis).
 5. Auditoria independente via `scripts/verify_proposal_receipt.py` com
    `assert 'agi_core.copilot' not in sys.modules`.
-6. Coleta e validação das métricas M5 (p50/p95/p99 <= 100ms, 0% < rejeição < 50%,
+6. Coleta e validação das métricas M5 em Anvil real (p50/p95/p99 <= 100ms, 0% < rejeição < 50%,
    `acceptance_rate` > 0.5).
 7. Guarda estrutural impedindo que M3/M5 importem ou definam `LocalAnvilActionGateNode`.
 """
@@ -20,20 +21,32 @@ import json
 import math
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
-from agi_core.copilot.mock_backend import (
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_AGI_CORE_SRC = REPO_ROOT / "packages" / "agi-core" / "src"
+if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
+    sys.path.insert(0, str(_AGI_CORE_SRC))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agi_core.copilot.mock_backend import (  # noqa: E402
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_VERSION,
     MockCopilotBackend,
 )
-from agi_core.copilot.propose import (
+from agi_core.copilot.propose import (  # noqa: E402
     ActionGateCopilotClient,
     load_action_gate_abi,
     private_key_to_address,
 )
-from agi_core.copilot.schemas import (
+from agi_core.copilot.schemas import (  # noqa: E402
     REASON_APPROVED,
     REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
@@ -47,21 +60,50 @@ from agi_core.copilot.schemas import (
     keccak256_hex,
 )
 
-from tests.helpers.real_anvil import (
+from tests.helpers.real_anvil import (  # noqa: E402
     ANVIL_ACCOUNT0_PRIVATE_KEY,
     RealAnvilEnvironment,
     start_real_anvil_environment,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
 
 @pytest.fixture(scope="module")
-def real_anvil_env() -> RealAnvilEnvironment:
+def real_anvil_env() -> Iterator[RealAnvilEnvironment]:
     """Inicializa Anvil real com bytecode canônico de `rafael-arkhe/arkhe-chain`."""
-    with start_real_anvil_environment() as env:
-        yield env
+    try:
+        with start_real_anvil_environment() as env:
+            yield env
+    except FileNotFoundError as exc:
+        pytest.skip(f"Ambiente Anvil/Foundry ou arkhe-chain indisponível: {exc}")
+
+
+@pytest.fixture()
+def rpc_transport_error_url() -> Iterator[str]:
+    """Dublê mínimo de erro de transporte HTTP 503 (exclusivo para testar falha de rede fail-closed)."""
+
+    class _UnavailableHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            body = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"RPC unavailable"}}'
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _UnavailableHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -71,15 +113,35 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return sorted_values[rank]
 
 
-def test_abi_integrity_and_no_solidity_duplication() -> None:
-    """Confirma ABI JSON válida (`agi-n1-abi-v1`) e ausência de cópias `.sol` no repositório."""
+def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
+    """Confirma ABI JSON válida (`agi-n1-abi-v1`), `manifest.json` íntegro e ausência de cópias `.sol`."""
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
     assert bundle["contract"] == "AgiN1GateFacade"
+    assert len(bundle["abi_sha256"]) == 64
+    assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
     assert "evaluateProposal" in bundle["selectors"]
     assert "evaluateProposalWithCompliance" in bundle["selectors"]
     assert "AgiN1ReceiptSealed" in bundle["event_topics"]
+
+    abi_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi"
+    manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == "agi-n1-abi-v1"
+    entry = manifest["contracts"]["AgiN1GateFacade"]
+    assert entry["file"] == "AgiN1GateFacade.json"
+    assert entry["abi_sha256"] == bundle["abi_sha256"]
+    assert entry["file_sha256"] == bundle["file_sha256"]
+
+    # Adulteração em manifest.json deve ser rejeitada pelo loader.
+    tampered_abi = tmp_path / "AgiN1GateFacade.json"
+    tampered_abi.write_bytes((abi_dir / "AgiN1GateFacade.json").read_bytes())
+    tampered_manifest = tmp_path / "manifest.json"
+    bad_manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
+    bad_manifest["contracts"]["AgiN1GateFacade"]["file_sha256"] = "0" * 64
+    tampered_manifest.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="file_sha256"):
+        load_action_gate_abi(tampered_abi, tampered_manifest)
 
     for legacy_stale_abi in (
         REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
@@ -99,10 +161,26 @@ def test_abi_integrity_and_no_solidity_duplication() -> None:
         p
         for p in REPO_ROOT.rglob("*.sol")
         if p.name
-        in {"ActionGate.sol", "SafetyPlane.sol", "AgiN1ActionGate.sol", "AgiN1SafetyPlane.sol"}
+        in {"ActionGate.sol", "AgiN1ActionGate.sol", "SafetyPlane.sol", "AgiN1SafetyPlane.sol"}
         and "archive" not in p.parts
     ]
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
+
+
+def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str) -> None:
+    """Erro de transporte HTTP 503 retorna REJECTED_INDETERMINATE em modo fail-closed."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=929)
+    client = ActionGateCopilotClient(
+        rpc_url=rpc_transport_error_url,
+        gate_address="0x0000000000000000000000000000000000001000",
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
+    assert outcome.receipt.approved is False
+    assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert outcome.forwarded_to_attendant is False
+    assert outcome.human_decision is None
 
 
 def test_m3_and_m5_do_not_import_local_anvil_double() -> None:

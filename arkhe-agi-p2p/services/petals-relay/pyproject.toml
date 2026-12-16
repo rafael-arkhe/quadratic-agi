@@ -1,0 +1,11 @@
+[project]
+name = "petals-relay"
+version = "0.1.0"
+description = "Petals layer relay fallback service for arkhe-agi-p2p"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "pydantic>=2.0.0"
+]

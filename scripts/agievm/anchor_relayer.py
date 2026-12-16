@@ -1,71 +1,195 @@
 #!/usr/bin/env python3
-"""Thin shim delegating `scripts.agievm.anchor_relayer` to `quadratic_agi.anchor_relayer`."""
+"""Shim fino de compatibilidade delegando ao pacote canônico `arkhe_juno_relayer`."""
 
 from __future__ import annotations
 
-import importlib.util
+import logging
 import subprocess
 import sys
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import ModuleType
+
+_RELAYER_SRC = Path(__file__).resolve().parents[2] / "packages" / "arkhe-juno-relayer" / "src"
+if _RELAYER_SRC.is_dir() and str(_RELAYER_SRC) not in sys.path:
+    sys.path.insert(0, str(_RELAYER_SRC))
+
+from arkhe_juno_relayer import (  # noqa: E402
+    CANONICAL_REJECTION_CODES,
+    COMPACT_SIGNATURE_LENGTH,
+    DEFAULT_BROADCAST_MODE,
+    DEFAULT_CHAIN_ID,
+    DEFAULT_GAS,
+    DEFAULT_JUNOD_BIN,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_NODE,
+    DEFAULT_RETRY_BACKOFF_SECONDS,
+    DEFAULT_TIMEOUT_SECONDS,
+    FAIL_CLOSED_REJECTION_CODES,
+    FEEPAY_ZERO_FEE,
+    RECEIPT_ANCHORED_TOPIC0,
+    REJECTED_AXELAR_NOT_CONFIGURED,
+    REJECTED_DUPLICATE_RECEIPT,
+    REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_INVALID_SIGNATURE,
+    REJECTED_RATE_LIMIT_EXCEEDED,
+    REJECTED_SPONSOR_EXHAUSTED,
+    REJECTED_UNAUTHORIZED_RELAYER,
+    REJECTED_UNKNOWN_EMITTER,
+    SECP256K1_N,
+    SECP256K1_N_DIV_2,
+    SPONSOR_EXHAUSTED_MARKERS,
+    AnchorReceiptPayload,
+    CommandResult,
+    CommandRunner,
+    JunoRelayerConfig,
+    build_anchor_receipt_msg,
+    build_junod_execute_cmd,
+    classify_fail_closed_rejection,
+    compute_anchor_receipt_digest,
+    is_low_s,
+    is_sponsor_exhausted,
+    run_cli,
+    validate_trust_declaration,
+)
+from arkhe_juno_relayer import (  # noqa: E402
+    JunoAnchorRelayer as _ArkheJunoAnchorRelayer,
+)
+from arkhe_juno_relayer import (  # noqa: E402
+    anchor_receipt as _arkhe_anchor_receipt,
+)
+from arkhe_juno_relayer import (  # noqa: E402
+    normalize_low_s as _arkhe_normalize_low_s,
+)
 
 
-def _load_canonical() -> ModuleType:
-    try:
-        from quadratic_agi import anchor_relayer as mod
+def _default_runner(cmd: Sequence[str], timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+        check=False,
+    )
 
-        return mod
-    except (ImportError, SyntaxError):
-        path = (
-            Path(__file__).resolve().parents[2]
-            / "packages"
-            / "quadratic-agi"
-            / "src"
-            / "quadratic_agi"
-            / "anchor_relayer.py"
+
+def normalize_low_s(sig_bytes: bytes, *, normalize: bool = True) -> bytes:
+    """Delega normalização low-`s` a `arkhe_juno_relayer.normalize_low_s` retornando `bytes`."""
+    normalized, _ = _arkhe_normalize_low_s(sig_bytes, normalize=normalize)
+    return normalized
+
+
+class JunoAnchorRelayer(_ArkheJunoAnchorRelayer):
+    """Subclasse fina preservando o ponto de injeção `subprocess.run` do módulo legado."""
+
+    def __init__(
+        self,
+        config: JunoRelayerConfig,
+        *,
+        runner: CommandRunner | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        super().__init__(
+            config,
+            runner=runner or _default_runner,
+            sleep_fn=sleep_fn,
+            logger=logger,
         )
-        spec = importlib.util.spec_from_file_location("quadratic_agi_anchor_relayer", path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules.setdefault("quadratic_agi_anchor_relayer", mod)
-        spec.loader.exec_module(mod)
-        return mod
 
 
-_canonical = _load_canonical()
+def anchor_receipt(
+    *,
+    contract_address: str,
+    from_key: str,
+    source_chain: str,
+    receipt_hash: str,
+    timestamp: int,
+    emitter_address: str | None = None,
+    signature: str | None = None,
+    chain_id: str = DEFAULT_CHAIN_ID,
+    node: str = DEFAULT_NODE,
+    junod_bin: str = DEFAULT_JUNOD_BIN,
+    gas: str = DEFAULT_GAS,
+    broadcast_mode: str = DEFAULT_BROADCAST_MODE,
+    keyring_backend: str | None = None,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    normalize_signature: bool = True,
+    runner: CommandRunner | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Delega submissão `anchor_receipt` ao pacote canônico `arkhe_juno_relayer`."""
+    return _arkhe_anchor_receipt(
+        contract_address=contract_address,
+        from_key=from_key,
+        source_chain=source_chain,
+        receipt_hash=receipt_hash,
+        timestamp=timestamp,
+        emitter_address=emitter_address,
+        signature=signature,
+        chain_id=chain_id,
+        node=node,
+        junod_bin=junod_bin,
+        gas=gas,
+        broadcast_mode=broadcast_mode,
+        keyring_backend=keyring_backend,
+        max_retries=max_retries,
+        retry_backoff_seconds=retry_backoff_seconds,
+        timeout_seconds=timeout_seconds,
+        normalize_signature=normalize_signature,
+        runner=runner or _default_runner,
+        sleep_fn=sleep_fn,
+    )
 
-CANONICAL_REJECTION_CODES = _canonical.CANONICAL_REJECTION_CODES
-COMPACT_SIGNATURE_LENGTH = _canonical.COMPACT_SIGNATURE_LENGTH
-DEFAULT_CHAIN_ID = _canonical.DEFAULT_CHAIN_ID
-FAIL_CLOSED_REJECTION_CODES = _canonical.FAIL_CLOSED_REJECTION_CODES
-FEEPAY_ZERO_FEE = _canonical.FEEPAY_ZERO_FEE
-RECEIPT_ANCHORED_TOPIC0 = _canonical.RECEIPT_ANCHORED_TOPIC0
-REJECTED_AXELAR_NOT_CONFIGURED = _canonical.REJECTED_AXELAR_NOT_CONFIGURED
-REJECTED_DUPLICATE_RECEIPT = _canonical.REJECTED_DUPLICATE_RECEIPT
-REJECTED_HIGH_S_SIGNATURE = _canonical.REJECTED_HIGH_S_SIGNATURE
-REJECTED_INVALID_SIGNATURE = _canonical.REJECTED_INVALID_SIGNATURE
-REJECTED_RATE_LIMIT_EXCEEDED = _canonical.REJECTED_RATE_LIMIT_EXCEEDED
-REJECTED_SPONSOR_EXHAUSTED = _canonical.REJECTED_SPONSOR_EXHAUSTED
-REJECTED_UNAUTHORIZED_RELAYER = _canonical.REJECTED_UNAUTHORIZED_RELAYER
-REJECTED_UNKNOWN_EMITTER = _canonical.REJECTED_UNKNOWN_EMITTER
-SECP256K1_N = _canonical.SECP256K1_N
-SECP256K1_N_DIV_2 = _canonical.SECP256K1_N_DIV_2
-SPONSOR_EXHAUSTED_MARKERS = _canonical.SPONSOR_EXHAUSTED_MARKERS
-AnchorReceiptPayload = _canonical.AnchorReceiptPayload
-JunoAnchorRelayer = _canonical.JunoAnchorRelayer
-JunoRelayerConfig = _canonical.JunoRelayerConfig
-anchor_receipt = _canonical.anchor_receipt
-build_anchor_receipt_msg = _canonical.build_anchor_receipt_msg
-build_junod_execute_cmd = _canonical.build_junod_execute_cmd
-classify_fail_closed_rejection = _canonical.classify_fail_closed_rejection
-compute_anchor_receipt_digest = _canonical.compute_anchor_receipt_digest
-is_low_s = _canonical.is_low_s
-is_sponsor_exhausted = _canonical.is_sponsor_exhausted
-normalize_low_s = _canonical.normalize_compact_low_s
-validate_trust_declaration = _canonical.validate_trust_declaration
-main = _canonical.main
 
-__all__ = ["subprocess"]
+def main(argv: Sequence[str] | None = None) -> int:
+    """Delega a CLI legada `scripts/agievm/anchor_relayer.py` a `arkhe_juno_relayer.cli.run_cli`."""
+    return run_cli(argv, runner=_default_runner)
+
+
+__all__ = [
+    "CANONICAL_REJECTION_CODES",
+    "COMPACT_SIGNATURE_LENGTH",
+    "DEFAULT_BROADCAST_MODE",
+    "DEFAULT_CHAIN_ID",
+    "DEFAULT_GAS",
+    "DEFAULT_JUNOD_BIN",
+    "DEFAULT_MAX_RETRIES",
+    "DEFAULT_NODE",
+    "DEFAULT_RETRY_BACKOFF_SECONDS",
+    "DEFAULT_TIMEOUT_SECONDS",
+    "FAIL_CLOSED_REJECTION_CODES",
+    "FEEPAY_ZERO_FEE",
+    "RECEIPT_ANCHORED_TOPIC0",
+    "REJECTED_AXELAR_NOT_CONFIGURED",
+    "REJECTED_DUPLICATE_RECEIPT",
+    "REJECTED_HIGH_S_SIGNATURE",
+    "REJECTED_INVALID_SIGNATURE",
+    "REJECTED_RATE_LIMIT_EXCEEDED",
+    "REJECTED_SPONSOR_EXHAUSTED",
+    "REJECTED_UNAUTHORIZED_RELAYER",
+    "REJECTED_UNKNOWN_EMITTER",
+    "SECP256K1_N",
+    "SECP256K1_N_DIV_2",
+    "SPONSOR_EXHAUSTED_MARKERS",
+    "AnchorReceiptPayload",
+    "CommandResult",
+    "CommandRunner",
+    "JunoAnchorRelayer",
+    "JunoRelayerConfig",
+    "anchor_receipt",
+    "build_anchor_receipt_msg",
+    "build_junod_execute_cmd",
+    "classify_fail_closed_rejection",
+    "compute_anchor_receipt_digest",
+    "is_low_s",
+    "is_sponsor_exhausted",
+    "main",
+    "normalize_low_s",
+    "validate_trust_declaration",
+]
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))

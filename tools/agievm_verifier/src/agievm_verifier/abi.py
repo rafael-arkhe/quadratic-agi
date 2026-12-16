@@ -258,41 +258,33 @@ SELECTOR_CARD: bytes = selector_from_abi("IChatModel", "card")
 SELECTOR_RESOLVE: bytes = selector_from_abi("ModelRegistry", "resolve")
 SELECTOR_SET_MODEL: bytes = selector_from_abi("ModelRegistry", "setModel")
 
-# ActionGate
+# ActionGate (Stage 0 + V2 consolidado no manifesto; legados Stage 3 preservados por assinatura)
 SELECTOR_COMPUTE_MESSAGE_HASH: bytes = selector_from_abi(
     "ActionGate",
     "computeMessageHash",
     input_types=("bytes32", "bytes32", "uint256", "bytes"),
 )
-SELECTOR_COMPUTE_SKILL_MESSAGE_HASH: bytes = selector_from_abi(
-    "ActionGate",
-    "computeMessageHash",
-    input_types=("bytes32", "bytes32", "uint256", "bytes", "bytes32", "bytes32"),
+SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH: bytes = selector_from_abi(
+    "ActionGate", "computeRequestV2MessageHash"
 )
-SELECTOR_COMPUTE_TYPED_MESSAGE_HASH: bytes = selector_from_abi(
-    "ActionGate", "computeTypedMessageHash"
+SELECTOR_COMPUTE_SKILL_MESSAGE_HASH: bytes = function_selector(
+    "computeMessageHash(bytes32,bytes32,uint256,bytes,bytes32,bytes32)"
+)
+SELECTOR_COMPUTE_TYPED_MESSAGE_HASH: bytes = function_selector(
+    "computeTypedMessageHash(bytes32,bytes32,uint256,bytes,uint8,string,bytes32)"
 )
 SELECTOR_EXECUTE_ACTION: bytes = selector_from_abi(
     "ActionGate",
     "executeAction",
     input_types=("bytes32", "bytes32", "uint256", "bytes", "bytes", "bytes", "bytes32"),
 )
-SELECTOR_EXECUTE_SKILL_ACTION: bytes = selector_from_abi(
-    "ActionGate",
-    "executeAction",
-    input_types=(
-        "bytes32",
-        "bytes32",
-        "uint256",
-        "bytes",
-        "bytes32",
-        "bytes32",
-        "bytes",
-        "bytes",
-        "bytes32",
-    ),
+SELECTOR_EXECUTE_REQUEST_V2: bytes = selector_from_abi("ActionGate", "executeRequestV2")
+SELECTOR_EXECUTE_SKILL_ACTION: bytes = function_selector(
+    "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
 )
-SELECTOR_EXECUTE_TYPED_ACTION: bytes = selector_from_abi("ActionGate", "executeTypedAction")
+SELECTOR_EXECUTE_TYPED_ACTION: bytes = function_selector(
+    "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
+)
 SELECTOR_SAFETY_PLANE: bytes = selector_from_abi("ActionGate", "safetyPlane")
 SELECTOR_SIGNATURE_VERIFIER: bytes = selector_from_abi("ActionGate", "signatureVerifier")
 SELECTOR_MODEL_REGISTRY: bytes = selector_from_abi("ActionGate", "modelRegistry")
@@ -313,10 +305,14 @@ SELECTOR_VERIFY: bytes = function_selector("verify(bytes32,bytes,bytes,bytes32)"
 # Eventos (ActionGate + WormGraphReceiptAnchor)
 RECEIPT_ANCHORED_SIGNATURE: str = signature_from_abi("ActionGate", "event", "ReceiptAnchored")
 RECEIPT_ANCHORED_TOPIC: bytes = event_topic_from_abi("ActionGate", "ReceiptAnchored")
-ACTION_RECEIPT_ANCHORED_SIGNATURE: str = signature_from_abi(
-    "ActionGate", "event", "ActionReceiptAnchored"
+ACTION_RECEIPT_V2_ANCHORED_SIGNATURE: str = signature_from_abi(
+    "ActionGate", "event", "ActionReceiptV2Anchored"
 )
-ACTION_RECEIPT_ANCHORED_TOPIC: bytes = event_topic_from_abi("ActionGate", "ActionReceiptAnchored")
+ACTION_RECEIPT_V2_ANCHORED_TOPIC: bytes = event_topic_from_abi(
+    "ActionGate", "ActionReceiptV2Anchored"
+)
+ACTION_RECEIPT_ANCHORED_SIGNATURE: str = "ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+ACTION_RECEIPT_ANCHORED_TOPIC: bytes = event_topic(ACTION_RECEIPT_ANCHORED_SIGNATURE)
 WORMGRAPH_RECEIPT_ANCHORED_SIGNATURE: str = (
     "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
 )
@@ -486,6 +482,29 @@ class ActionReceiptAnchoredEvent:
     gate_version: bytes
     policy_id: bytes
     signature_scheme: bytes
+    emitter: str | None = None
+
+
+@dataclass(frozen=True)
+class ActionReceiptV2AnchoredEvent:
+    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (15 campos no hash)."""
+
+    receipt_hash: bytes
+    proposal_hash: bytes
+    model_id: bytes
+    nonce: int
+    chat_seed: bytes
+    reply_hash: bytes
+    gate_version: bytes
+    policy_id: bytes
+    signature_scheme: bytes
+    capability_flags: int
+    action_type: int
+    dapp_name: str
+    skill_id: bytes
+    skill_hash: bytes
+    proof_scheme_id: bytes
+    proof_digest: bytes
     emitter: str | None = None
 
 
@@ -694,6 +713,45 @@ def compute_typed_receipt_hash(
         + encode_uint256(int(action_type))
         + keccak256(dapp_name.encode("utf-8"))
         + encode_bytes32(skill_hash)
+    )
+    return keccak256(payload)
+
+
+def compute_receipt_hash_v2(
+    *,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    chat_seed: bytes | str,
+    reply_hash: bytes | str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    signature_scheme: bytes | str,
+    capability_flags: int = 0,
+    action_type: int = 0,
+    dapp_name: str = "",
+    skill_id: bytes | str = b"\x00" * 32,
+    skill_hash: bytes | str = b"\x00" * 32,
+    proof_scheme_id: bytes | str = b"\x00" * 32,
+    proof_digest: bytes | str = b"\x00" * 32,
+) -> bytes:
+    """Calcula `receiptHash` V2 (15 campos) idêntico a `ActionGate._computeReceiptHashV2`."""
+    payload = (
+        encode_bytes32(proposal_hash)
+        + encode_bytes32(model_id)
+        + encode_uint256(nonce)
+        + encode_bytes32(chat_seed)
+        + encode_bytes32(reply_hash)
+        + encode_bytes32(gate_version)
+        + encode_bytes32(policy_id)
+        + encode_bytes32(signature_scheme)
+        + encode_uint256(capability_flags)
+        + encode_uint256(int(action_type))
+        + keccak256(dapp_name.encode("utf-8"))
+        + encode_bytes32(skill_id)
+        + encode_bytes32(skill_hash)
+        + encode_bytes32(proof_scheme_id)
+        + encode_bytes32(proof_digest)
     )
     return keccak256(payload)
 
@@ -937,6 +995,98 @@ def decode_action_receipt_anchored_log(log: dict[str, Any]) -> ActionReceiptAnch
         gate_version=gate_version,
         policy_id=policy_id,
         signature_scheme=signature_scheme,
+        emitter=str(emitter).lower() if emitter is not None else None,
+    )
+
+
+def encode_action_receipt_v2_anchored_log(
+    event: ActionReceiptV2AnchoredEvent, emitter: str
+) -> dict[str, Any]:
+    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptV2Anchored` (V2)."""
+    dapp_tail = encode_string_tail(event.dapp_name)
+    # 13 palavras no cabeçalho (13 * 32 = 416 bytes); campo 8 (`dappName`) é dinâmico.
+    data = (
+        encode_uint256(event.nonce)
+        + encode_bytes32(event.chat_seed)
+        + encode_bytes32(event.reply_hash)
+        + encode_bytes32(event.gate_version)
+        + encode_bytes32(event.policy_id)
+        + encode_bytes32(event.signature_scheme)
+        + encode_uint256(event.capability_flags)
+        + encode_uint256(int(event.action_type))
+        + encode_uint256(416)
+        + encode_bytes32(event.skill_id)
+        + encode_bytes32(event.skill_hash)
+        + encode_bytes32(event.proof_scheme_id)
+        + encode_bytes32(event.proof_digest)
+        + dapp_tail
+    )
+    return {
+        "address": emitter.lower(),
+        "topics": [
+            bytes_to_hex(ACTION_RECEIPT_V2_ANCHORED_TOPIC),
+            bytes_to_hex(event.receipt_hash),
+            bytes_to_hex(event.proposal_hash),
+            bytes_to_hex(event.model_id),
+        ],
+        "data": bytes_to_hex(data),
+    }
+
+
+def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV2AnchoredEvent:
+    """Decodifica um log JSON-RPC do evento V2 `ActionReceiptV2Anchored`."""
+    topics = log.get("topics")
+    if not isinstance(topics, list) or len(topics) != 4:
+        raise AbiDecodingError("Log ActionReceiptV2Anchored deve possuir exatamente 4 tópicos")
+    topic0 = hex_to_bytes(topics[0], expected_len=32)
+    if topic0 != ACTION_RECEIPT_V2_ANCHORED_TOPIC:
+        raise AbiDecodingError("topic0 não corresponde ao evento ActionReceiptV2Anchored")
+
+    receipt_hash = hex_to_bytes(topics[1], expected_len=32)
+    proposal_hash = hex_to_bytes(topics[2], expected_len=32)
+    model_id = hex_to_bytes(topics[3], expected_len=32)
+
+    data = hex_to_bytes(log.get("data", "0x"))
+    if len(data) < 416:
+        raise AbiDecodingError(
+            f"Dados do evento ActionReceiptV2Anchored truncados: mínimo 416 bytes, obtido {len(data)}"
+        )
+
+    nonce = decode_uint256(data, 0)
+    chat_seed = decode_bytes32(data, 32)
+    reply_hash = decode_bytes32(data, 64)
+    gate_version = decode_bytes32(data, 96)
+    policy_id = decode_bytes32(data, 128)
+    signature_scheme = decode_bytes32(data, 160)
+    capability_flags = decode_uint256(data, 192)
+    action_type = decode_uint256(data, 224)
+    if action_type >= 256:
+        raise AbiDecodingError(f"actionType uint8 fora dos limites: {action_type}")
+    dapp_offset = decode_uint256(data, 256)
+    skill_id = decode_bytes32(data, 288)
+    skill_hash = decode_bytes32(data, 320)
+    proof_scheme_id = decode_bytes32(data, 352)
+    proof_digest = decode_bytes32(data, 384)
+    dapp_name = decode_string_at(data, dapp_offset)
+
+    emitter = log.get("address")
+    return ActionReceiptV2AnchoredEvent(
+        receipt_hash=receipt_hash,
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=nonce,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=gate_version,
+        policy_id=policy_id,
+        signature_scheme=signature_scheme,
+        capability_flags=capability_flags,
+        action_type=action_type,
+        dapp_name=dapp_name,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
         emitter=str(emitter).lower() if emitter is not None else None,
     )
 
