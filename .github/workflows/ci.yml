@@ -34,9 +34,9 @@ jobs:
           import sys
 
           workspaces = [
-              "arkhe",
-              "arkhe-jules",
-              "arkhe-linux/verify/arkhe-verify-host",
+              ".",
+              "crates/arkhe-ann-spec",
+              "crates/arkhe-ann-py",
           ]
           for ws in workspaces:
               proc = subprocess.run(
