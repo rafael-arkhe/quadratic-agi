@@ -1,0 +1,199 @@
+name: AGI-Core Versioned Wheel Release
+
+on:
+  push:
+    tags:
+      - "agi-core-v*"
+  pull_request:
+    paths:
+      - "packages/agi-core/**"
+      - "tests/test_agi_n1_stages_and_m6.py"
+      - "tests/unit/test_copilot_unit.py"
+      - "tests/unit/fakes/anvil_double.py"
+      - ".github/workflows/agi-core-release.yml"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publicar release privada no GitHub com wheel e SHA256SUMS"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Tag da release (ex.: agi-core-v0.2.0; vazio usa agi-core-v<versao>)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: agi-core-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify-wheel:
+    name: Build Deterministic agi-core Wheel & Verify SHA-256
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      package_version: ${{ steps.meta.outputs.package_version }}
+      wheel_filename: ${{ steps.build.outputs.wheel_filename }}
+      wheel_sha256: ${{ steps.build.outputs.wheel_sha256 }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Read package version and resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag || '' }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          cfg = tomllib.loads(pathlib.Path("packages/agi-core/pyproject.toml").read_text(encoding="utf-8"))
+          version = str(cfg["project"]["version"]).strip()
+          if not version:
+              raise SystemExit("FAIL_CLOSED: version ausente em packages/agi-core/pyproject.toml")
+          expected_tag = f"agi-core-v{version}"
+          if os.environ.get("REF_TYPE") == "tag":
+              tag = os.environ["REF_NAME"]
+              if tag != expected_tag:
+                  raise SystemExit(f"FAIL_CLOSED: tag {tag!r} diverge da versao do pacote {expected_tag!r}")
+          else:
+              tag = os.environ.get("INPUT_TAG", "").strip() or expected_tag
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"package_version={version}\n")
+              fh.write(f"release_tag={tag}\n")
+          PY
+
+      - name: Install pinned wheel build toolchain
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir pip==25.0.1 setuptools==75.8.2 wheel==0.45.1 pytest==8.3.5
+
+      - name: Build deterministic agi-core wheel and SHA256SUMS
+        id: build
+        env:
+          SOURCE_DATE_EPOCH: "1700000000"
+        run: |
+          set -euo pipefail
+          rm -rf dist/agi-core
+          mkdir -p dist/agi-core
+          python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir dist/agi-core packages/agi-core
+          python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          dist_dir = pathlib.Path("dist/agi-core")
+          wheels = sorted(dist_dir.glob("agi_core-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"FAIL_CLOSED: esperado exatamente 1 wheel, obtido {wheels}")
+          whl = wheels[0]
+          tmp_whl = whl.with_suffix(".whl.tmp")
+          with zipfile.ZipFile(whl, "r") as zin, zipfile.ZipFile(
+              tmp_whl, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+          ) as zout:
+              for info in sorted(zin.infolist(), key=lambda i: i.filename):
+                  data = zin.read(info.filename)
+                  new_info = zipfile.ZipInfo(
+                      filename=info.filename,
+                      date_time=(2023, 11, 14, 22, 13, 20),
+                  )
+                  new_info.compress_type = zipfile.ZIP_DEFLATED
+                  new_info.external_attr = 0o644 << 16
+                  new_info.create_system = 3
+                  zout.writestr(new_info, data)
+          tmp_whl.replace(whl)
+          sha256 = hashlib.sha256(whl.read_bytes()).hexdigest()
+          (dist_dir / "SHA256SUMS").write_text(f"{sha256}  {whl.name}\n", encoding="utf-8")
+          (dist_dir / f"{whl.name}.sha256").write_text(f"{sha256}  {whl.name}\n", encoding="utf-8")
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"wheel_filename={whl.name}\n")
+              fh.write(f"wheel_sha256={sha256}\n")
+          print(f"Built deterministic wheel: {whl.name} sha256={sha256}")
+          PY
+
+      - name: Verify hash-locked wheel installation and AGI-N1 tests
+        env:
+          PACKAGE_VERSION: ${{ steps.meta.outputs.package_version }}
+          WHEEL_SHA256: ${{ steps.build.outputs.wheel_sha256 }}
+        run: |
+          set -euo pipefail
+          (cd dist/agi-core && sha256sum -c SHA256SUMS)
+          python3 -m venv "${RUNNER_TEMP}/agi-core-verify-venv"
+          printf 'agi-core==%s --hash=sha256:%s\n' "${PACKAGE_VERSION}" "${WHEEL_SHA256}" > "${RUNNER_TEMP}/agi-core.lock"
+          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pip install --no-cache-dir --no-deps --require-hashes --no-index --find-links dist/agi-core -r "${RUNNER_TEMP}/agi-core.lock"
+          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pip install --no-cache-dir pytest==8.3.5
+          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m unittest tests/test_agi_n1_stages_and_m6.py -v
+          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_agi_n1_receipts.py
+          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pytest tests/unit/test_copilot_unit.py -v
+
+      - name: Upload verified agi-core wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agi-core-wheel-${{ steps.meta.outputs.package_version }}
+          path: |
+            dist/agi-core/agi_core-*.whl
+            dist/agi-core/SHA256SUMS
+            dist/agi-core/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish Private GitHub Release (agi-core)
+    needs: [build-and-verify-wheel]
+    if: startsWith(github.ref, 'refs/tags/agi-core-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified agi-core wheel artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agi-core-wheel-${{ needs.build-and-verify-wheel.outputs.package_version }}
+          path: dist/agi-core
+
+      - name: Verify checksums before publishing release
+        run: |
+          set -euo pipefail
+          (cd dist/agi-core && sha256sum -c SHA256SUMS)
+
+      - name: Publish versioned agi-core wheel to private GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build-and-verify-wheel.outputs.release_tag }}
+          PACKAGE_VERSION: ${{ needs.build-and-verify-wheel.outputs.package_version }}
+          WHEEL_FILENAME: ${{ needs.build-and-verify-wheel.outputs.wheel_filename }}
+          WHEEL_SHA256: ${{ needs.build-and-verify-wheel.outputs.wheel_sha256 }}
+          TARGET_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          NOTES="Release imutavel do pacote agi-core ${PACKAGE_VERSION} (ABI AgiN1GateFacade). Wheel: ${WHEEL_FILENAME} | SHA-256: ${WHEEL_SHA256}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              "dist/agi-core/${WHEEL_FILENAME}" \
+              "dist/agi-core/SHA256SUMS" \
+              "dist/agi-core/${WHEEL_FILENAME}.sha256" \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              "dist/agi-core/${WHEEL_FILENAME}" \
+              "dist/agi-core/SHA256SUMS" \
+              "dist/agi-core/${WHEEL_FILENAME}.sha256" \
+              --target "${TARGET_COMMIT}" \
+              --title "agi-core ${PACKAGE_VERSION}" \
+              --notes "${NOTES}"
+          fi
