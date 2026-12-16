@@ -15,7 +15,10 @@ dev = [
     "pytest>=8.0",
 ]
 governance = [
+    "blake3>=1.0",
     "cryptography>=42.0",
+    "grpcio>=1.60",
+    "protobuf>=5.0",
 ]
 
 [tool.setuptools]
