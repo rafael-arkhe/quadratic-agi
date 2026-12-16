@@ -100,6 +100,7 @@ impl SafetyPlaneSidecar {
         signing_key: SigningKey,
         classifier: PinnedSemanticClassifier,
         clearance_ttl_secs: i64,
+        lease_verifier: Arc<SafetyEpochLeaseVerifier>,
     ) -> Self {
         let clamped_ttl = clearance_ttl_secs.clamp(1, MAX_SAFETY_CLEARANCE_TTL_SECS);
         Self {
@@ -107,7 +108,7 @@ impl SafetyPlaneSidecar {
             signing_key,
             classifier,
             clearance_ttl_secs: clamped_ttl,
-            lease_verifier: None,
+            lease_verifier: Some(lease_verifier),
         }
     }
 

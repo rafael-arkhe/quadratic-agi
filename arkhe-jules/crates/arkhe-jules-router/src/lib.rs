@@ -169,6 +169,7 @@ impl ReviewRouter {
         keys: &TrustedKeyRegistry,
         diff: &str,
         expected_operation_id: ContentHash,
+        raw_attestation: Option<&str>,
     ) -> ReviewDecision {
         if record.session_id.is_empty()
             || record.record_hash == ContentHash::ZERO
