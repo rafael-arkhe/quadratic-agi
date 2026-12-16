@@ -80,6 +80,31 @@ jobs:
         working-directory: .
         run: bash scripts/verify_golden_vectors.sh
 
+  verify-p2p-unified-vectors:
+    name: Verify P2P Unified Golden Vectors (ML-DSA-65 / AKG-MMR-v2 / AKG-CBOR-v1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: arkhe-agi-p2p
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: arkhe-agi-p2p
+
+      - name: Run P2P unified golden vectors
+        run: cargo test -p arkhe-crypto --test unified_golden_vectors
+
   check-federated-vectors:
     name: Check Federated Domain Vectors & Conformance
     runs-on: ubuntu-latest
@@ -103,5 +128,5 @@ jobs:
       - name: Run Rust unified vector conformance tests
         run: |
           cargo test --locked -p arkhe-crypto --test federated_vectors
-          cargo test -p arkhe-rfc0002-attestation --test federated_conformance
-          cargo test -p arkhe-rfc0002-attestation --features legacy-empty-ctx-verify
+          cargo test --locked -p arkhe-rfc0002-attestation --test federated_conformance
+          cargo test --locked -p arkhe-rfc0002-attestation --features legacy-empty-ctx-verify

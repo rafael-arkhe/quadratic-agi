@@ -1,7 +1,9 @@
 pub mod sqlite;
 pub mod state_machine;
 
-pub use sqlite::{JournalEvent, LegacyImportReport, SqliteJournal, SqliteJournalReader};
+pub use sqlite::{
+    JournalEvent, LegacyImportReport, SqliteEvidenceStore, SqliteJournal, SqliteJournalReader,
+};
 
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
