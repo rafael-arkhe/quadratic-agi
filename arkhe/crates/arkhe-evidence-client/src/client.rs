@@ -1,28 +1,36 @@
-//! Remote mTLS + SPIFFE/SPIRE client for `EvidentialLogClient` (fail-closed).
+//! Cliente remoto mTLS + SPIFFE/SPIRE para [`EvidentialLogClient`] com falha fechada,
+//! verificação de X.509-SVID durante o handshake TLS, recibos selados [`VerifiedReceipt`]
+//! e rastreamento monotônico de âncora contra replay e rollback.
 
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
-use crate::mmr::{record_leaf_digest, verify_inclusion_proof_checked, MmrConsistencyProof};
-use crate::spiffe::{extract_spiffe_ids_from_cert_der, SpiffeIdentity};
-use crate::types::{
-    decode_32, EvidentialError, EvidentialReceipt, EvidentialRecord, PinnedEnclaveTrust,
-    RpcRequest, RpcResponse, SignedCheckpoint,
+use arkhe_evidence_verify::{
+    extract_spiffe_id_from_cert_der, AnchorSnapshot, EvidenceVerifyError, MmrConsistencyProof,
+    MonotonicAnchorState, SpiffeIdentity, SpiffeServerCertVerifier, VerifiedReceipt,
 };
 
-/// Append-only client trait used by operational runtimes (`ArkheKernel`,
-/// `Executor`, `AgentOrchestrator`).
+use crate::types::{
+    EvidentialError, EvidentialRecord, PinnedEnclaveTrust, RpcRequest, RpcResponse,
+    SignedCheckpoint,
+};
+
+/// Trait de cliente append-only utilizada pelos runtimes operacionais.
 ///
-/// Timestamps are NEVER supplied by the untrusted operational host; they are
-/// issued monotonically by the remote TEE enclave upon receipt.
+/// Carimbos de tempo NUNCA são fornecidos pelo host operacional não confiável;
+/// eles são emitidos monotonicamente pelo enclave TEE remoto no recebimento.
+/// Todo `append` bem-sucedido retorna um [`VerifiedReceipt`] selado que já
+/// passou por verificação de checkpoint fixado, vínculo de payload, integridade
+/// do registro, prova de inclusão `AKG-MMR-v2` e monotonicidade de âncora.
 #[allow(clippy::len_without_is_empty)]
 pub trait EvidentialLogClient: Send + Sync {
-    fn append(&self, payload: Vec<u8>) -> Result<EvidentialReceipt, EvidentialError>;
+    fn append(&self, payload: Vec<u8>) -> Result<VerifiedReceipt, EvidentialError>;
     fn len(&self) -> Result<usize, EvidentialError>;
     fn all_records(&self) -> Result<Vec<EvidentialRecord>, EvidentialError>;
     fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, EvidentialError>;
@@ -34,7 +42,7 @@ pub trait EvidentialLogClient: Send + Sync {
     fn public_key_hex(&self) -> Result<String, EvidentialError>;
 }
 
-/// Client that always fails closed with [`EvidentialError::Unavailable`].
+/// Cliente que sempre falha fechado com [`EvidentialError::Unavailable`].
 #[derive(Debug, Clone)]
 pub struct FailClosedErrorClient {
     reason: String,
@@ -49,7 +57,7 @@ impl FailClosedErrorClient {
 }
 
 impl EvidentialLogClient for FailClosedErrorClient {
-    fn append(&self, _payload: Vec<u8>) -> Result<EvidentialReceipt, EvidentialError> {
+    fn append(&self, _payload: Vec<u8>) -> Result<VerifiedReceipt, EvidentialError> {
         Err(EvidentialError::Unavailable(self.reason.clone()))
     }
     fn len(&self) -> Result<usize, EvidentialError> {
@@ -73,8 +81,8 @@ impl EvidentialLogClient for FailClosedErrorClient {
     }
 }
 
-/// Configuration for [`MtlsEvidentialLogClient`] authenticated with SPIFFE/SPIRE
-/// workload certificates and pinned TEE enclave trust.
+/// Configuração do [`MtlsEvidentialLogClient`] autenticado com certificados de
+/// workload SPIFFE/SPIRE e confiança fixada no enclave TEE.
 #[derive(Debug, Clone)]
 pub struct MtlsClientConfig {
     pub endpoint: String,
@@ -89,17 +97,20 @@ pub struct MtlsClientConfig {
     pub rpc_timeout: Duration,
 }
 
-/// Synchronous mTLS + SPIFFE/SPIRE client to the remote TEE evidential service.
+/// Cliente síncrono mTLS + SPIFFE/SPIRE para o serviço evidencial remoto em TEE.
 ///
-/// Holds NO signing keys, NO WAL file handles, and verifies every returned
-/// [`SignedCheckpoint`] against [`PinnedEnclaveTrust`] (hardware attestation +
-/// pinned `ML-DSA-65` public key + remote witness quorum).
+/// Não detém chaves de assinatura nem descritores de WAL. Valida a identidade
+/// SPIFFE X.509-SVID do servidor durante o handshake TLS via
+/// [`SpiffeServerCertVerifier`], verifica integralmente cada recibo via
+/// [`VerifiedReceipt::verify`] e rastreia estado monotônico de âncora via
+/// [`MonotonicAnchorState`] para rejeitar replay ou rollback.
 pub struct MtlsEvidentialLogClient {
     endpoint: String,
     server_name: ServerName<'static>,
-    expected_server_spiffe_id: SpiffeIdentity,
     pinned_trust: PinnedEnclaveTrust,
     tls_config: Arc<ClientConfig>,
+    anchor_state: MonotonicAnchorState,
+    verify_consistency_on_advance: bool,
     connect_timeout: Duration,
     rpc_timeout: Duration,
 }
@@ -110,65 +121,81 @@ impl MtlsEvidentialLogClient {
         let mut ca_cursor = Cursor::new(&cfg.ca_bundle_pem);
         let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_cursor)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| EvidentialError::Crypto(format!("invalid CA bundle PEM: {e}")))?;
+            .map_err(|e| EvidentialError::Crypto(format!("CA bundle PEM inválido: {e}")))?;
         if ca_certs.is_empty() {
             return Err(EvidentialError::Crypto(
-                "CA bundle PEM contains no certificates".to_string(),
+                "CA bundle PEM não contém certificados".to_string(),
             ));
         }
         for cert in ca_certs {
             root_store
                 .add(cert)
-                .map_err(|e| EvidentialError::Crypto(format!("failed to add CA cert: {e}")))?;
+                .map_err(|e| EvidentialError::Crypto(format!("falha ao adicionar CA: {e}")))?;
         }
 
         let mut cert_cursor = Cursor::new(&cfg.client_cert_pem);
         let client_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_cursor)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| EvidentialError::Crypto(format!("invalid client cert PEM: {e}")))?;
+            .map_err(|e| {
+                EvidentialError::Crypto(format!("certificado cliente PEM inválido: {e}"))
+            })?;
         if client_certs.is_empty() {
             return Err(EvidentialError::Crypto(
-                "client cert PEM contains no certificates".to_string(),
+                "certificado cliente PEM não contém certificados".to_string(),
             ));
         }
-        // Verify that our own workload certificate matches the declared SPIFFE ID.
-        let local_spiffe_ids = extract_spiffe_ids_from_cert_der(client_certs[0].as_ref());
-        if !local_spiffe_ids
-            .iter()
-            .any(|id| id == cfg.workload_spiffe_id.as_str())
-        {
+
+        // Valida que o certificado do próprio workload é um X.509-SVID SPIFFE único e compatível.
+        let local_spiffe = extract_spiffe_id_from_cert_der(client_certs[0].as_ref())?;
+        if local_spiffe != cfg.workload_spiffe_id {
             return Err(EvidentialError::SpiffeIdentityMismatch(format!(
-                "workload certificate does not carry declared SPIFFE ID `{}` (found {:?})",
-                cfg.workload_spiffe_id.as_str(),
-                local_spiffe_ids
+                "certificado do workload possui SPIFFE ID `{}`, esperado `{}`",
+                local_spiffe.as_str(),
+                cfg.workload_spiffe_id.as_str()
             )));
         }
 
         let mut key_cursor = Cursor::new(&cfg.client_key_pem);
         let client_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_cursor)
-            .map_err(|e| EvidentialError::Crypto(format!("invalid client key PEM: {e}")))?
+            .map_err(|e| {
+                EvidentialError::Crypto(format!("chave privada cliente PEM inválida: {e}"))
+            })?
             .ok_or_else(|| {
-                EvidentialError::Crypto("client key PEM contains no private key".to_string())
+                EvidentialError::Crypto("chave privada cliente PEM ausente".to_string())
             })?;
 
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let base_verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(root_store),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|e| EvidentialError::Crypto(format!("erro no verificador WebPKI: {e}")))?;
+
+        let spiffe_verifier = Arc::new(SpiffeServerCertVerifier::new(
+            base_verifier,
+            cfg.expected_server_spiffe_id,
+        ));
+
         let tls_config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| EvidentialError::Crypto(format!("TLS protocol config error: {e}")))?
-            .with_root_certificates(root_store)
+            .map_err(|e| EvidentialError::Crypto(format!("erro de protocolo TLS: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(spiffe_verifier)
             .with_client_auth_cert(client_certs, client_key)
-            .map_err(|e| EvidentialError::Crypto(format!("mTLS client auth config error: {e}")))?;
+            .map_err(|e| EvidentialError::Crypto(format!("erro de autenticação mTLS: {e}")))?;
 
         let server_name = ServerName::try_from(cfg.server_name.clone())
-            .map_err(|e| EvidentialError::Crypto(format!("invalid TLS server name: {e}")))?;
+            .map_err(|e| EvidentialError::Crypto(format!("nome de servidor TLS inválido: {e}")))?;
 
         Ok(Self {
             endpoint: cfg.endpoint,
             server_name,
-            expected_server_spiffe_id: cfg.expected_server_spiffe_id,
             pinned_trust: cfg.pinned_trust,
             tls_config: Arc::new(tls_config),
+            anchor_state: MonotonicAnchorState::new(),
+            verify_consistency_on_advance: false,
             connect_timeout: cfg.connect_timeout,
             rpc_timeout: cfg.rpc_timeout,
         })
@@ -178,19 +205,31 @@ impl MtlsEvidentialLogClient {
         &self.pinned_trust
     }
 
+    /// Retorna um instantâneo do estado monotônico de âncora observado por este cliente.
+    pub fn anchor_snapshot(&self) -> AnchorSnapshot {
+        self.anchor_state.snapshot()
+    }
+
+    /// Habilita verificação automática de [`MmrConsistencyProof`] sempre que
+    /// `tree_size` avançar em chamadas `append`.
+    pub fn with_consistency_proof_verification(mut self, enabled: bool) -> Self {
+        self.verify_consistency_on_advance = enabled;
+        self
+    }
+
     fn resolve_addr(&self) -> Result<SocketAddr, EvidentialError> {
         self.endpoint
             .to_socket_addrs()
             .map_err(|e| {
                 EvidentialError::Unavailable(format!(
-                    "cannot resolve evidential endpoint `{}`: {e}",
+                    "não foi possível resolver o endpoint evidencial `{}`: {e}",
                     self.endpoint
                 ))
             })?
             .next()
             .ok_or_else(|| {
                 EvidentialError::Unavailable(format!(
-                    "evidential endpoint `{}` resolved to no addresses",
+                    "endpoint evidencial `{}` não resolveu nenhum endereço",
                     self.endpoint
                 ))
             })
@@ -198,12 +237,12 @@ impl MtlsEvidentialLogClient {
 
     fn rpc(&self, req: RpcRequest) -> Result<RpcResponse, EvidentialError> {
         let addr = self.resolve_addr()?;
-        let tcp = TcpStream::connect_timeout(&addr, self.connect_timeout).map_err(|e| {
+        let mut tcp = TcpStream::connect_timeout(&addr, self.connect_timeout).map_err(|e| {
             if e.kind() == std::io::ErrorKind::TimedOut {
-                EvidentialError::Timeout(format!("connect to `{}` timed out: {e}", self.endpoint))
+                EvidentialError::Timeout(format!("conexão a `{}` expirou: {e}", self.endpoint))
             } else {
                 EvidentialError::Unavailable(format!(
-                    "cannot connect to evidential service at `{}`: {e}",
+                    "não foi possível conectar ao serviço evidencial em `{}`: {e}",
                     self.endpoint
                 ))
             }
@@ -214,36 +253,15 @@ impl MtlsEvidentialLogClient {
             .map_err(|e| EvidentialError::Io(e.to_string()))?;
 
         let mut conn =
-            ClientConnection::new(Arc::clone(&self.tls_config), self.server_name.clone())
-                .map_err(|e| EvidentialError::Crypto(format!("TLS client init failed: {e}")))?;
+            ClientConnection::new(Arc::clone(&self.tls_config), self.server_name.clone()).map_err(
+                |e| EvidentialError::Crypto(format!("falha ao iniciar cliente TLS: {e}")),
+            )?;
 
-        let mut tcp = tcp;
-        // Complete TLS handshake before verifying peer SPIFFE identity.
+        // O verificador customizado `SpiffeServerCertVerifier` valida a cadeia WebPKI e
+        // o URI SAN único SPIFFE X.509-SVID durante o handshake antes de qualquer byte RPC.
         while conn.is_handshaking() {
             conn.complete_io(&mut tcp)
                 .map_err(|e| map_io_error("mTLS handshake", e))?;
-        }
-
-        let peer_certs = conn.peer_certificates().ok_or_else(|| {
-            EvidentialError::SpiffeIdentityMismatch(
-                "remote evidential service presented no TLS certificate".to_string(),
-            )
-        })?;
-        let leaf = peer_certs.first().ok_or_else(|| {
-            EvidentialError::SpiffeIdentityMismatch(
-                "remote evidential service certificate chain is empty".to_string(),
-            )
-        })?;
-        let peer_spiffe_ids = extract_spiffe_ids_from_cert_der(leaf.as_ref());
-        if !peer_spiffe_ids
-            .iter()
-            .any(|id| id == self.expected_server_spiffe_id.as_str())
-        {
-            return Err(EvidentialError::SpiffeIdentityMismatch(format!(
-                "remote server SPIFFE ID mismatch: expected `{}`, got {:?}",
-                self.expected_server_spiffe_id.as_str(),
-                peer_spiffe_ids
-            )));
         }
 
         let mut tls_stream = StreamOwned::new(conn, tcp);
@@ -264,7 +282,7 @@ impl MtlsEvidentialLogClient {
             .map_err(|e| map_io_error("mTLS read", e))?;
         if n == 0 {
             return Err(EvidentialError::Unavailable(
-                "evidential service closed connection without response".to_string(),
+                "serviço evidencial encerrou a conexão sem resposta".to_string(),
             ));
         }
         serde_json::from_str(line.trim()).map_err(|e| EvidentialError::Serialization(e.to_string()))
@@ -276,91 +294,56 @@ fn map_io_error(phase: &str, err: std::io::Error) -> EvidentialError {
         err.kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
     ) {
-        EvidentialError::Timeout(format!("{phase} timed out: {err}"))
-    } else {
-        EvidentialError::Unavailable(format!("{phase} failed: {err}"))
-    }
-}
-
-fn verify_append_receipt(
-    expected_payload_hash: &blake3::Hash,
-    receipt: &EvidentialReceipt,
-    pinned_trust: &PinnedEnclaveTrust,
-) -> Result<(), EvidentialError> {
-    // Verify hardware attestation + pinned ML-DSA-65 key + witness quorum.
-    receipt.checkpoint.verify_pinned(pinned_trust)?;
-
-    let rec = &receipt.record;
-    if rec.timestamp == 0 {
-        return Err(EvidentialError::ChainIntegrity(
-            "enclave returned zero timestamp".to_string(),
-        ));
-    }
-    if blake3::hash(&rec.payload) != *expected_payload_hash {
-        return Err(EvidentialError::ChainIntegrity(
-            "receipt payload does not match submitted payload".to_string(),
-        ));
-    }
-    if EvidentialRecord::compute_hash(&rec.prev_hash, &rec.payload) != rec.hash {
-        return Err(EvidentialError::ChainIntegrity(
-            "receipt record hash does not match computed hash".to_string(),
-        ));
-    }
-    if EvidentialRecord::compute_record_hash(rec.index, rec.timestamp, &rec.prev_hash, &rec.payload)
-        != rec.record_hash
-    {
-        return Err(EvidentialError::ChainIntegrity(
-            "receipt record_hash does not match computed record_hash".to_string(),
-        ));
-    }
-    if receipt.tree_size != receipt.checkpoint.tree_size {
-        return Err(EvidentialError::ChainIntegrity(format!(
-            "receipt tree_size ({}) does not match checkpoint tree_size ({})",
-            receipt.tree_size, receipt.checkpoint.tree_size
-        )));
-    }
-    if receipt.mmr_root_hex != receipt.checkpoint.mmr_root_hex {
-        return Err(EvidentialError::ChainIntegrity(
-            "receipt mmr_root_hex does not match checkpoint mmr_root_hex".to_string(),
-        ));
-    }
-    if rec.index >= receipt.tree_size {
-        return Err(EvidentialError::ChainIntegrity(format!(
-            "receipt record index ({}) is out of bounds for tree_size ({})",
-            rec.index, receipt.tree_size
-        )));
-    }
-    if receipt.inclusion_proof.leaf_index != rec.index {
-        return Err(EvidentialError::ChainIntegrity(format!(
-            "inclusion proof leaf_index ({}) does not match record index ({})",
-            receipt.inclusion_proof.leaf_index, rec.index
-        )));
-    }
-    if receipt.inclusion_proof.total_leaves != receipt.tree_size {
-        return Err(EvidentialError::ChainIntegrity(format!(
-            "inclusion proof total_leaves ({}) does not match tree_size ({})",
-            receipt.inclusion_proof.total_leaves, receipt.tree_size
-        )));
+        return EvidentialError::Timeout(format!("{phase} timed out: {err}"));
     }
 
-    let leaf_digest = record_leaf_digest(&rec.mmr_leaf_bytes());
-    let mmr_root = decode_32(&receipt.checkpoint.mmr_root_hex)?;
-    verify_inclusion_proof_checked(&leaf_digest, &receipt.inclusion_proof, &mmr_root).map_err(
-        |e| {
-            EvidentialError::ChainIntegrity(format!("MMR inclusion proof verification failed: {e}"))
-        },
-    )?;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(e) = cur {
+        if let Some(verify_err) = e.downcast_ref::<EvidenceVerifyError>() {
+            if matches!(verify_err, EvidenceVerifyError::SpiffeIdentityMismatch(_)) {
+                return EvidentialError::SpiffeIdentityMismatch(verify_err.to_string());
+            }
+        }
+        if let Some(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other))) =
+            e.downcast_ref::<rustls::Error>()
+        {
+            if let Some(verify_err) = other.0.downcast_ref::<EvidenceVerifyError>() {
+                if matches!(verify_err, EvidenceVerifyError::SpiffeIdentityMismatch(_)) {
+                    return EvidentialError::SpiffeIdentityMismatch(verify_err.to_string());
+                }
+            }
+        }
+        cur = e.source();
+    }
 
-    Ok(())
+    EvidentialError::Unavailable(format!("{phase} failed: {err}"))
 }
 
 impl EvidentialLogClient for MtlsEvidentialLogClient {
-    fn append(&self, payload: Vec<u8>) -> Result<EvidentialReceipt, EvidentialError> {
-        let expected_payload_hash = blake3::hash(&payload);
-        match self.rpc(RpcRequest::Append { payload })? {
+    fn append(&self, payload: Vec<u8>) -> Result<VerifiedReceipt, EvidentialError> {
+        let pre_append_snapshot = self.anchor_state.snapshot();
+        match self.rpc(RpcRequest::Append {
+            payload: payload.clone(),
+        })? {
             RpcResponse::Receipt(receipt) => {
-                verify_append_receipt(&expected_payload_hash, &receipt, &self.pinned_trust)?;
-                Ok(receipt)
+                let verified = VerifiedReceipt::verify(receipt, &payload, &self.pinned_trust)?;
+                let consistency_proof = if self.verify_consistency_on_advance
+                    && pre_append_snapshot.tree_size > 0
+                    && verified.checkpoint.tree_size > pre_append_snapshot.tree_size
+                {
+                    Some(self.consistency_proof(
+                        pre_append_snapshot.tree_size,
+                        verified.checkpoint.tree_size,
+                    )?)
+                } else {
+                    None
+                };
+                self.anchor_state.observe_receipt(
+                    pre_append_snapshot,
+                    &verified,
+                    consistency_proof.as_ref(),
+                )?;
+                Ok(verified)
             }
             RpcResponse::Err(e) => Err(EvidentialError::Rejected(e)),
             _ => Err(EvidentialError::Rejected("unexpected response".to_string())),
@@ -387,6 +370,7 @@ impl EvidentialLogClient for MtlsEvidentialLogClient {
         match self.rpc(RpcRequest::LatestCheckpoint)? {
             RpcResponse::Checkpoint(Some(cp)) => {
                 cp.verify_pinned(&self.pinned_trust)?;
+                self.anchor_state.observe_readonly_checkpoint(&cp)?;
                 Ok(Some(cp))
             }
             RpcResponse::Checkpoint(None) => Ok(None),
@@ -415,7 +399,7 @@ impl EvidentialLogClient for MtlsEvidentialLogClient {
             RpcResponse::PublicKeyHex(pk) => {
                 if pk != self.pinned_trust.pinned_public_key_hex {
                     return Err(EvidentialError::Crypto(
-                        "remote public key does not match pinned enclave key".to_string(),
+                        "chave pública remota diverge da chave fixada do enclave".to_string(),
                     ));
                 }
                 Ok(pk)
@@ -426,92 +410,91 @@ impl EvidentialLogClient for MtlsEvidentialLogClient {
     }
 }
 
-#[cfg(all(test, feature = "local-dev-simulator", debug_assertions))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::simulator::LocalDevSimulatorClient;
+    use crate::types::EvidentialReceipt;
 
-    fn sample_receipt() -> (blake3::Hash, EvidentialReceipt, PinnedEnclaveTrust) {
+    fn sample_receipt() -> (Vec<u8>, EvidentialReceipt, PinnedEnclaveTrust) {
         let sim = LocalDevSimulatorClient::new();
         let _ = sim.append(b"first-entry".to_vec()).expect("append 1");
         let payload = b"second-entry-payload".to_vec();
-        let expected_hash = blake3::hash(&payload);
-        let receipt = sim.append(payload).expect("append 2");
-        (expected_hash, receipt, sim.pinned_trust().clone())
+        let receipt = sim.append(payload.clone()).expect("append 2").into_inner();
+        (payload, receipt, sim.pinned_trust().clone())
     }
 
     #[test]
     fn accepts_valid_append_receipt() {
-        let (expected_hash, receipt, trust) = sample_receipt();
-        assert!(verify_append_receipt(&expected_hash, &receipt, &trust).is_ok());
+        let (payload, receipt, trust) = sample_receipt();
+        assert!(VerifiedReceipt::verify(receipt, &payload, &trust).is_ok());
     }
 
     #[test]
     fn rejects_tampered_payload() {
-        let (_expected_hash, receipt, trust) = sample_receipt();
-        let different_hash = blake3::hash(b"different-submitted-payload");
+        let (_payload, receipt, trust) = sample_receipt();
         assert!(matches!(
-            verify_append_receipt(&different_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, b"different-submitted-payload", &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
         ));
     }
 
     #[test]
     fn rejects_mutated_record_hashes() {
-        let (expected_hash, mut receipt, trust) = sample_receipt();
+        let (payload, mut receipt, trust) = sample_receipt();
         receipt.record.hash[0] ^= 0xFF;
         assert!(matches!(
-            verify_append_receipt(&expected_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::Chain(_))
         ));
 
-        let (expected_hash, mut receipt, trust) = sample_receipt();
+        let (payload, mut receipt, trust) = sample_receipt();
         receipt.record.record_hash[0] ^= 0xFF;
         assert!(matches!(
-            verify_append_receipt(&expected_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::Chain(_))
         ));
     }
 
     #[test]
     fn rejects_mismatched_checkpoint_metadata() {
-        let (expected_hash, mut receipt, trust) = sample_receipt();
+        let (payload, mut receipt, trust) = sample_receipt();
         receipt.tree_size += 1;
         assert!(matches!(
-            verify_append_receipt(&expected_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
         ));
 
-        let (expected_hash, mut receipt, trust) = sample_receipt();
+        let (payload, mut receipt, trust) = sample_receipt();
         receipt.mmr_root_hex = "00".repeat(32);
         assert!(matches!(
-            verify_append_receipt(&expected_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
         ));
 
-        let (expected_hash, mut receipt, trust) = sample_receipt();
+        let (payload, mut receipt, trust) = sample_receipt();
         receipt.inclusion_proof.leaf_index = 0;
         assert!(matches!(
-            verify_append_receipt(&expected_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
         ));
 
-        let (expected_hash, mut receipt, trust) = sample_receipt();
+        let (payload, mut receipt, trust) = sample_receipt();
         receipt.inclusion_proof.total_leaves += 1;
         assert!(matches!(
-            verify_append_receipt(&expected_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
         ));
     }
 
     #[test]
     fn rejects_invalid_inclusion_proof() {
-        let (expected_hash, mut receipt, trust) = sample_receipt();
+        let (payload, mut receipt, trust) = sample_receipt();
         assert!(!receipt.inclusion_proof.hashes.is_empty());
         receipt.inclusion_proof.hashes[0][0] ^= 0x01;
         assert!(matches!(
-            verify_append_receipt(&expected_hash, &receipt, &trust),
-            Err(EvidentialError::ChainIntegrity(_))
+            VerifiedReceipt::verify(receipt, &payload, &trust),
+            Err(EvidenceVerifyError::AnchorMismatch(_))
         ));
     }
 }

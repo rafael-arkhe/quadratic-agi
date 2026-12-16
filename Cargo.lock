@@ -351,7 +351,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-verify-primitives",
  "blake3",
  "ed25519-dalek",
@@ -368,13 +368,11 @@ dependencies = [
 name = "arkhe-evidence-client"
 version = "0.1.0"
 dependencies = [
- "arkhe-mmr 0.2.0",
+ "arkhe-evidence-verify",
  "blake3",
- "der 0.7.10",
  "ed25519-dalek",
  "fips204",
  "hex",
- "p256 0.13.2",
  "rand 0.8.8",
  "rcgen",
  "rustls",
@@ -382,10 +380,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
  "thiserror 1.0.69",
- "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -413,6 +408,24 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "arkhe-evidence-verify"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
+dependencies = [
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b)",
+ "arkhe-pqc-core",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "subtle",
+ "thiserror 1.0.69",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -567,6 +580,7 @@ dependencies = [
 name = "arkhe-jules-safety-sidecar"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arkhe-health",
  "arkhe-jules-core",
@@ -621,7 +635,7 @@ name = "arkhe-jules-wormgraph"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "hex",
 ]
 
@@ -639,6 +653,16 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "arkhe-mmr"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
 ]
 
 [[package]]
@@ -3281,7 +3305,7 @@ dependencies = [
  "arkhe-evidence-service",
  "arkhe-governance",
  "arkhe-l10n",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-rfc0002-attestation",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-verify",
