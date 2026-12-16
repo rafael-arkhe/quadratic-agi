@@ -1,0 +1,32 @@
+name: Guarda de Sincronização de Pins Git
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  git-pin-sync-guard:
+    name: Validar sincronização de pins Git canônicos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar pins Git de arkhe-verify-primitives, arkhe-verify-core e arkhe-mmr
+        run: python3 scripts/check_git_pin_sync.py --repo-root .
+
+      - name: Executar testes unitários do guarda de pins e manifesto MCP
+        run: python3 -m unittest scripts/tests/test_git_pin_sync.py scripts/tests/test_mcp_federated_manifest.py -v
