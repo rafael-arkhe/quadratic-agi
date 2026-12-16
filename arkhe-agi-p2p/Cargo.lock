@@ -41,6 +41,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "k256",
  "rand",
