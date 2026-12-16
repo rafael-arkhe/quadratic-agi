@@ -80,10 +80,11 @@ def _resolve_member_manifests(
 ) -> list[tuple[str, Path]]:
     root_manifest_resolved = (workspace_dir / "Cargo.toml").resolve()
     resolved: dict[str, Path] = {}
+    ws_resolved = workspace_dir.resolve()
     for pattern in normalized_members:
         if _has_glob_magic(pattern):
             for candidate in sorted(workspace_dir.glob(pattern)):
-                if not candidate.is_dir():
+                if not candidate.is_dir() or candidate.resolve() == ws_resolved:
                     continue
                 rel_path = candidate.relative_to(workspace_dir).as_posix()
                 if _matches_any(rel_path, normalized_exclude):
@@ -92,7 +93,10 @@ def _resolve_member_manifests(
                 if manifest.is_file() and manifest.resolve() != root_manifest_resolved:
                     resolved[rel_path] = manifest
         else:
-            manifest = workspace_dir / pattern / "Cargo.toml"
+            candidate = workspace_dir / pattern
+            if candidate.resolve() == ws_resolved:
+                continue
+            manifest = candidate / "Cargo.toml"
             if manifest.is_file() and manifest.resolve() != root_manifest_resolved:
                 resolved[pattern] = manifest
     return sorted(resolved.items())
@@ -120,7 +124,7 @@ def _resolve_excluded_manifests(
     return sorted(resolved.items())
 
 
-def _collect_workspace_config_errors(
+def _collect_workspace_structure_errors(
     workspace_dir: Path,
     normalized_members: list[str],
     normalized_exclude: list[str],
@@ -168,12 +172,29 @@ def _collect_workspace_config_errors(
     return errors
 
 
+def validate_workspace_structure(workspace_dir: Path) -> list[str]:
+    """Valida a integridade estrutural de `[workspace]` em `Cargo.toml`.
+
+    Verifica:
+    1. Ausência de entradas duplicadas em `workspace.members` e `workspace.exclude`.
+    2. Ausência de sobreposição entre `workspace.members` e `workspace.exclude`.
+    3. Ausência de seção `[workspace]` aninhada em qualquer crate listada em `workspace.members`.
+    4. Exigência de `[workspace]` em crates excluídas que mantêm `Cargo.lock` próprio.
+    """
+    normalized_members, normalized_exclude = _load_workspace_lists(workspace_dir)
+    return _collect_workspace_structure_errors(
+        workspace_dir, normalized_members, normalized_exclude
+    )
+
+
 def _validate_workspace_config(
     workspace_dir: Path,
     normalized_members: list[str],
     normalized_exclude: list[str],
 ) -> None:
-    errors = _collect_workspace_config_errors(workspace_dir, normalized_members, normalized_exclude)
+    errors = _collect_workspace_structure_errors(
+        workspace_dir, normalized_members, normalized_exclude
+    )
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -213,7 +234,9 @@ def validate_workspace_invariants(workspace_dir: Path) -> tuple[list[str], list[
     """
     normalized_members, normalized_exclude = _load_workspace_lists(workspace_dir)
     manifest_display = workspace_dir / "Cargo.toml"
-    errors = _collect_workspace_config_errors(workspace_dir, normalized_members, normalized_exclude)
+    errors = _collect_workspace_structure_errors(
+        workspace_dir, normalized_members, normalized_exclude
+    )
     declared_patterns = [*normalized_members, *normalized_exclude]
 
     crates_dir = workspace_dir / ARKHE_CRATES_SUBDIR
@@ -241,10 +264,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERRO: {exc}", file=sys.stderr)
         return 1
 
+    manifest_display = workspace_dir / "Cargo.toml"
     crates_display = workspace_dir / ARKHE_CRATES_SUBDIR
     if errors:
         print(
-            f"ERRO: violações de invariantes do workspace em '{workspace_dir / 'Cargo.toml'}':",
+            f"ERRO: violações de invariantes do workspace em '{manifest_display}':",
             file=sys.stderr,
         )
         for err in errors:
@@ -253,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: todos os {len(all_crates)} membros de '{crates_display}' "
-        f"estão declarados sem conflitos em '{workspace_dir / 'Cargo.toml'}'."
+        f"estão declarados sem conflitos estruturais em '{manifest_display}'."
     )
     return 0
 

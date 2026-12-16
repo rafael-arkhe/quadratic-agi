@@ -1,0 +1,14 @@
+[features]
+"network.experimental_transport" = true
+"moe.receipt_tree" = true
+"audit.bundle_v2" = false
+"cal.anchor_batching" = true
+"inference.zk_sampling" = true
+"mcp.action_tools" = false
+"governance.proposals" = true
+
+# Safety Guardrails: Flags are strictly prohibited from disabling core security gates:
+# - signature_check
+# - hash_check
+# - mmr_append_only
+# - role_separation

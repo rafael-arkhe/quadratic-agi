@@ -23,6 +23,7 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 
 from agievm_verifier.abi import (  # noqa: E402
     ActionReceiptAnchoredEvent,
+    ActionReceiptV2AnchoredEvent,
     bytes_to_hex,
     hex_to_bytes,
 )
@@ -230,7 +231,16 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         "replay_reply_hex": bytes_to_hex(res.replay_answer.reply),
         "receipt_hash_rederived": res.computed_receipt_hash is not None,
     }
-    if isinstance(res.event, ActionReceiptAnchoredEvent):
+    if isinstance(res.event, ActionReceiptV2AnchoredEvent):
+        payload["nonce"] = res.event.nonce
+        payload["capability_flags"] = res.event.capability_flags
+        payload["action_type"] = res.event.action_type
+        payload["dapp_name"] = res.event.dapp_name
+        payload["skill_id"] = bytes_to_hex(res.event.skill_id)
+        payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)
+        payload["proof_scheme_id"] = bytes_to_hex(res.event.proof_scheme_id)
+        payload["proof_digest"] = bytes_to_hex(res.event.proof_digest)
+    elif isinstance(res.event, ActionReceiptAnchoredEvent):
         payload["action_type"] = res.event.action_type
         payload["dapp_name"] = res.event.dapp_name
         payload["skill_hash"] = bytes_to_hex(res.event.skill_hash)

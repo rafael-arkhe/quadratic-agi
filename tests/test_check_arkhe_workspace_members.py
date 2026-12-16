@@ -88,6 +88,9 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            errors = guard.validate_workspace_structure(ws)
+            self.assertTrue(any("workspace.members" in err for err in errors))
+
             with self.assertRaisesRegex(ValueError, "workspace.members.*arkhe/crates/crate-a"):
                 guard.find_undeclared_crates(ws)
 
@@ -336,6 +339,17 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("[workspace]", stderr.getvalue())
             self.assertIn("arkhe/crates/crate-nested", stderr.getvalue())
+
+    def test_real_arkhe_workspace_passes_main(self) -> None:
+        self.assertEqual(guard.validate_workspace_structure(ROOT), [])
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = guard.main([str(ROOT)])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn("OK:", stdout.getvalue())
 
 
 if __name__ == "__main__":
