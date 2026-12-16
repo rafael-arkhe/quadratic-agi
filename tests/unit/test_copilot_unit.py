@@ -6,6 +6,10 @@ Usa exclusivamente o dublê isolado em `tests/unit/fakes/anvil_double.py` (alinh
 
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+
 import pytest
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_VERSION, MockCopilotBackend
 from agi_core.copilot.propose import (
@@ -40,6 +44,113 @@ def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     assert bundle["contract"] == "AgiN1ActionGate"
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
+
+
+def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) -> None:
+    facade_abi = [
+        {
+            "type": "function",
+            "name": "computeSigningDigest",
+            "inputs": [{"name": "proposalHash", "type": "bytes32"}],
+            "outputs": [{"name": "", "type": "bytes32"}],
+        },
+        {
+            "type": "function",
+            "name": "evaluateProposal",
+            "inputs": [
+                {"name": "proposalHash", "type": "bytes32"},
+                {"name": "signature", "type": "bytes"},
+            ],
+            "outputs": [{"name": "approved", "type": "bool"}],
+        },
+        {
+            "type": "event",
+            "name": "AgiN1ReceiptSealed",
+            "anonymous": False,
+            "inputs": [{"name": "receiptHash", "type": "bytes32", "indexed": True}],
+        },
+    ]
+    canonical = json.dumps(facade_abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    abi_sha256 = hashlib.sha256(canonical).hexdigest()
+    abi_payload = (
+        json.dumps(
+            {
+                "schema_version": "agi-n1-abi-v1",
+                "contract": "AgiN1GateFacade",
+                "abi_sha256": abi_sha256,
+                "abi": facade_abi,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    abi_file = tmp_path / "AgiN1GateFacade.json"
+    abi_file.write_text(abi_payload, encoding="utf-8")
+    file_sha256 = hashlib.sha256(abi_file.read_bytes()).hexdigest()
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agi-n1-abi-v1",
+                "contracts": {
+                    "AgiN1GateFacade": {
+                        "file": "AgiN1GateFacade.json",
+                        "abi_sha256": abi_sha256,
+                        "file_sha256": file_sha256,
+                    }
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bundle = load_action_gate_abi(abi_file)
+    assert bundle["contract"] == "AgiN1GateFacade"
+    assert bundle["abi_sha256"] == abi_sha256
+    assert "computeSigningDigest" in bundle["selectors"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
+
+    incomplete_abi = [entry for entry in facade_abi if entry["name"] != "evaluateProposal"]
+    incomplete_sha = hashlib.sha256(
+        json.dumps(incomplete_abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    bad_file = tmp_path / "IncompleteFacade.json"
+    bad_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "agi-n1-abi-v1",
+                "contract": "AgiN1GateFacade",
+                "abi_sha256": incomplete_sha,
+                "abi": incomplete_abi,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_file_sha256 = hashlib.sha256(bad_file.read_bytes()).hexdigest()
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agi-n1-abi-v1",
+                "contracts": {
+                    "AgiN1GateFacade": {
+                        "file": "IncompleteFacade.json",
+                        "abi_sha256": incomplete_sha,
+                        "file_sha256": bad_file_sha256,
+                    }
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="evaluateProposal"):
+        load_action_gate_abi(bad_file)
 
 
 def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: str) -> None:

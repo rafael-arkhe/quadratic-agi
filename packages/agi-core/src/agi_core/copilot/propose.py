@@ -253,12 +253,19 @@ def load_action_gate_abi(
             sig = _abi_entry_signature(entry)
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-    for required_fn in ("computeSigningDigest", "evaluate"):
+    if contract_name == "AgiN1GateFacade":
+        required_functions: tuple[str, ...] = ("computeSigningDigest", "evaluateProposal")
+        required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
+    else:
+        required_functions = ("computeSigningDigest", "evaluate")
+        required_events = ("ReceiptSealed", "ReceiptComplianceSealed")
+
+    for required_fn in required_functions:
         if required_fn not in functions:
             raise ValueError(f"Função obrigatória ausente na ABI: {required_fn}")
-    for required_evt in ("ReceiptSealed", "ReceiptComplianceSealed"):
-        if required_evt not in events:
-            raise ValueError(f"Evento obrigatório ausente na ABI: {required_evt}")
+    for required_ev in required_events:
+        if required_ev not in events:
+            raise ValueError(f"Evento obrigatório ausente na ABI: {required_ev}")
 
     return {
         "contract": contract_name,

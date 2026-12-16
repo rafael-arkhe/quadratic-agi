@@ -126,10 +126,10 @@ fn build_promote_request(
     decode_fixed_hex::<64>(&approval_signature, "approval_signature")?;
     Ok(DaemonRequest::Promote(PromoteRequest {
         operation_id: operation_id.trim().to_string(),
-        approval: ApprovalSubmission {
+        approvals: vec![ApprovalSubmission {
             key_id: approval_signer,
             signature_hex: approval_signature.trim().to_string(),
-        },
+        }],
     }))
 }
 
