@@ -243,6 +243,8 @@ class N1Proposal:
     signature_scheme: str = SCHEME_ECDSA_SECP256K1
     scenario: str = "approved"
     action_type_hash: str = field(init=False)
+    proposal_hash: str = field(init=False)
+    model_id: str = field(init=False)
 
     def __post_init__(self) -> None:
         if not self.proposal_id.strip():
@@ -282,6 +284,21 @@ class N1Proposal:
         object.__setattr__(
             self, "action_type_hash", keccak256_hex(self.action_type.encode("utf-8"))
         )
+        object.__setattr__(
+            self,
+            "proposal_hash",
+            keccak256_hex(f"{self.proposal_id}:{self.context_hash}".encode()),
+        )
+        name_bytes = self.model_name.encode("utf-8")
+        ver_bytes = self.model_version.encode("utf-8")
+        name_padded = name_bytes + b"\x00" * ((32 - len(name_bytes) % 32) % 32)
+        ver_padded = ver_bytes + b"\x00" * ((32 - len(ver_bytes) % 32) % 32)
+        name_enc = len(name_bytes).to_bytes(32, "big") + name_padded
+        ver_enc = len(ver_bytes).to_bytes(32, "big") + ver_padded
+        model_id_abi = (
+            (64).to_bytes(32, "big") + (64 + len(name_enc)).to_bytes(32, "big") + name_enc + ver_enc
+        )
+        object.__setattr__(self, "model_id", keccak256_hex(model_id_abi))
 
         # Salvaguarda LGPD / Decreto 13.135/2026: bloqueia PII em texto claro no payload.
         payload_text = self.payload.decode("utf-8", errors="replace")
@@ -353,7 +370,7 @@ class SafetyDecision:
 
 @dataclass(frozen=True)
 class OnChainReceipt:
-    """Recibo selado on-chain pelo contrato `AgiN1ActionGate` com 14 campos de `SealedReceipt`."""
+    """Recibo selado on-chain pelo contrato `AgiN1GateFacade` (19 campos em `receiptHash`)."""
 
     approved: bool
     decision_code: str
@@ -380,6 +397,8 @@ class OnChainReceipt:
     pii_commitment: str = ZERO_BYTES32
     regulatory_trail_hash: str = ZERO_BYTES32
     pinned_model_id: str = ZERO_BYTES32
+    proposal_hash: str = ZERO_BYTES32
+    model_id: str = ZERO_BYTES32
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -414,6 +433,10 @@ class OnChainReceipt:
         object.__setattr__(
             self, "pinned_model_id", normalize_bytes32(self.pinned_model_id, "pinned_model_id")
         )
+        object.__setattr__(
+            self, "proposal_hash", normalize_bytes32(self.proposal_hash, "proposal_hash")
+        )
+        object.__setattr__(self, "model_id", normalize_bytes32(self.model_id, "model_id"))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -422,6 +445,8 @@ class OnChainReceipt:
             "decision_code": self.decision_code,
             "decision_label": self.decision_label,
             "receipt_hash": self.receipt_hash,
+            "proposal_hash": self.proposal_hash,
+            "model_id": self.model_id,
             "model_name": self.model_name,
             "model_version": self.model_version,
             "policy_id": self.policy_id,
@@ -473,6 +498,8 @@ class OnChainReceipt:
             pii_commitment=str(data.get("pii_commitment", ZERO_BYTES32)),
             regulatory_trail_hash=str(data.get("regulatory_trail_hash", ZERO_BYTES32)),
             pinned_model_id=str(data.get("pinned_model_id", ZERO_BYTES32)),
+            proposal_hash=str(data.get("proposal_hash", ZERO_BYTES32)),
+            model_id=str(data.get("model_id", ZERO_BYTES32)),
         )
 
 

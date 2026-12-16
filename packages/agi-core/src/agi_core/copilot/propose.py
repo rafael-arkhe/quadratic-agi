@@ -36,8 +36,8 @@ from agi_core.copilot.schemas import (
     normalize_bytes32,
 )
 
-DEFAULT_ABI_PATH = Path(__file__).resolve().parent / "abi" / "AgiN1ActionGate.json"
-DEFAULT_ABI_MANIFEST_PATH = Path(__file__).resolve().parent / "abi" / "manifest.json"
+DEFAULT_ABI_PATH = Path(__file__).resolve().parent.parent / "abi" / "AgiN1GateFacade.json"
+DEFAULT_ABI_MANIFEST_PATH = Path(__file__).resolve().parent.parent / "abi" / "manifest.json"
 
 # Parâmetros da curva secp256k1 (Ethereum ECDSA).
 _SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -236,15 +236,19 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
             sig = _abi_entry_signature(entry)
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-    for required_fn in ("computeSigningDigest", "evaluate"):
+    for required_fn in (
+        "computeSigningDigest",
+        "evaluateProposal",
+        "evaluateProposalWithCompliance",
+    ):
         if required_fn not in functions:
             raise ValueError(f"Função obrigatória ausente na ABI: {required_fn}")
-    for required_ev in ("ReceiptSealed", "ReceiptComplianceSealed"):
+    for required_ev in ("AgiN1ReceiptSealed",):
         if required_ev not in events:
             raise ValueError(f"Evento obrigatório ausente na ABI: {required_ev}")
 
     return {
-        "contract": raw.get("contract", "AgiN1ActionGate"),
+        "contract": raw.get("contract", "AgiN1GateFacade"),
         "schema_version": raw["schema_version"],
         "abi_sha256": actual_sha256,
         "file_sha256": hashlib.sha256(raw_bytes).hexdigest(),
@@ -301,46 +305,55 @@ def encode_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
     return b"".join(head_parts) + b"".join(tail_parts)
 
 
-def encode_compute_signing_digest_calldata(
-    context_hash: str, payload: bytes, selector: bytes
-) -> str:
-    """Codifica calldata de `computeSigningDigest(bytes32,bytes)`."""
-    body = encode_tuple(
-        [
-            (False, _enc_bytes32(context_hash)),
-            (True, _enc_bytes(payload)),
-        ]
-    )
-    return "0x" + (selector + body).hex()
-
-
-def encode_proposal_tuple(proposal: N1Proposal) -> bytes:
-    """Codifica a struct `Proposal` conforme `AgiN1Types.sol`."""
+def encode_proposal_tuple(proposal: N1Proposal, *, nonce: int = 1) -> bytes:
+    """Codifica a struct `AgiN1GateFacade.Proposal`."""
     pubkey_bytes = bytes.fromhex(proposal.pubkey[2:])
     return encode_tuple(
         [
+            (False, _enc_bytes32(proposal.proposal_hash)),
+            (False, _enc_bytes32(proposal.model_id)),
             (True, _enc_string(proposal.model_name)),
             (True, _enc_string(proposal.model_version)),
             (False, _enc_bytes32(proposal.context_hash)),
             (True, _enc_bytes(proposal.payload)),
             (False, _enc_bytes32(proposal.action_type_hash)),
-            (False, _enc_bool(proposal.is_write_action)),
             (False, _enc_uint(proposal.risk_score)),
+            (False, _enc_bool(proposal.is_write_action)),
             (True, _enc_bytes32_array(proposal.evidence_refs)),
             (False, _enc_uint(proposal.evidence_coverage)),
-            (False, _enc_bool(proposal.pii_exposed)),
-            (False, _enc_bytes32(proposal.consent_scope)),
             (True, _enc_bytes(pubkey_bytes)),
             (False, _enc_bytes32(proposal.signature_scheme)),
+            (False, _enc_uint(nonce)),
         ]
     )
 
 
-def encode_evaluate_calldata(proposal: N1Proposal, signature: bytes, selector: bytes) -> str:
-    """Codifica calldata de `evaluate(Proposal,bytes)`."""
+def encode_compute_signing_digest_calldata(
+    proposal: N1Proposal, selector: bytes, *, nonce: int = 1
+) -> str:
+    """Codifica calldata de `AgiN1GateFacade.computeSigningDigest(Proposal)`."""
+    body = encode_tuple([(True, encode_proposal_tuple(proposal, nonce=nonce))])
+    return "0x" + (selector + body).hex()
+
+
+def encode_evaluate_calldata(
+    proposal: N1Proposal, signature: bytes, selector: bytes, *, nonce: int = 1
+) -> str:
+    """Codifica calldata de `AgiN1GateFacade.evaluateProposalWithCompliance(Proposal,ComplianceContext,bytes)`."""
+    pii_commitment = keccak256_hex(b"pii-commitment:" + proposal.payload)
+    regulatory_trail_hash = keccak256_hex(
+        f"reg-trail:{proposal.proposal_id}:{proposal.context_hash}".encode()
+    )
     body = encode_tuple(
         [
-            (True, encode_proposal_tuple(proposal)),
+            (True, encode_proposal_tuple(proposal, nonce=nonce)),
+            (False, _enc_bytes32(proposal.consent_scope)),
+            (False, _enc_bytes32(pii_commitment)),
+            (False, _enc_bytes32(regulatory_trail_hash)),
+            (False, _enc_bool(proposal.pii_exposed)),
+            (False, _enc_bool(not proposal.pii_exposed)),
+            (False, _enc_bool(True)),
+            (False, _enc_bool(False)),
             (True, _enc_bytes(signature)),
         ]
     )
@@ -395,7 +408,7 @@ def _decode_safety_decision(buf: bytes) -> SafetyDecision:
 
 
 def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
-    """Decodifica o retorno ABI de `AgiN1ActionGate.evaluate` (`struct GateDecision`, 14 campos)."""
+    """Decodifica o retorno ABI de `AgiN1GateFacade` (`struct FacadeDecision`, 18 campos em `SealedReceipt`)."""
     cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
     data = bytes.fromhex(cleaned)
     root_offset = _read_uint(data, 0)
@@ -406,25 +419,38 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     receipt_offset = _read_uint(gate_buf, 2)
     rec_buf = gate_buf[receipt_offset:]
 
-    model_name = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 0)).decode("utf-8")
-    model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 1)).decode("utf-8")
-    policy_id = _read_bytes32(rec_buf, 2)
-    policy_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 3)).decode("utf-8")
-    context_hash = _read_bytes32(rec_buf, 4)
-    evidence_coverage = _read_uint(rec_buf, 5)
-    risk_score = _read_uint(rec_buf, 6)
-    safety_offset = _read_uint(rec_buf, 7)
-    safety_decision = _decode_safety_decision(rec_buf[safety_offset:])
-    decision_code = _read_bytes32(rec_buf, 8)
-    receipt_hash = _read_bytes32(rec_buf, 9)
-    consent_scope = _read_bytes32(rec_buf, 10)
-    pii_commitment = _read_bytes32(rec_buf, 11)
-    regulatory_trail_hash = _read_bytes32(rec_buf, 12)
-    pinned_model_id = _read_bytes32(rec_buf, 13)
+    proposal_hash = _read_bytes32(rec_buf, 0)
+    model_id = _read_bytes32(rec_buf, 1)
+    model_name = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 2)).decode("utf-8")
+    model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 3)).decode("utf-8")
+    policy_id = _read_bytes32(rec_buf, 4)
+    policy_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 5)).decode("utf-8")
+    context_hash = _read_bytes32(rec_buf, 6)
+    evidence_coverage = _read_uint(rec_buf, 7)
+    risk_score = _read_uint(rec_buf, 8)
+    safety_approved = _read_uint(rec_buf, 9) != 0
+    safety_reason_code = _read_bytes32(rec_buf, 10)
+    safety_veto_hash = _read_bytes32(rec_buf, 11)
+    decision_code = _read_bytes32(rec_buf, 12)
+    receipt_hash = _read_bytes32(rec_buf, 13)
+    consent_scope = _read_bytes32(rec_buf, 14)
+    pii_commitment = _read_bytes32(rec_buf, 15)
+    regulatory_trail_hash = _read_bytes32(rec_buf, 16)
+    pinned_model_id = _read_bytes32(rec_buf, 17)
+
+    safety_decision = SafetyDecision(
+        approved=safety_approved,
+        reason_code=safety_reason_code,
+        veto_hash=safety_veto_hash,
+        signature="0x",
+        safety_signer=ZERO_ADDRESS,
+    )
 
     return {
         "approved": approved,
         "reason_code": reason_code,
+        "proposal_hash": proposal_hash,
+        "model_id": model_id,
         "model_name": model_name,
         "model_version": model_version,
         "policy_id": policy_id,
@@ -485,8 +511,11 @@ class ActionGateCopilotClient:
         self.timeout_secs = float(timeout_secs)
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
-        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluate"]
-        self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["ReceiptSealed"]
+        self._evaluate_selector: bytes = self.abi_bundle["selectors"][
+            "evaluateProposalWithCompliance"
+        ]
+        self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
+        self._nonce = 0
 
     def _fail_closed_indeterminate_receipt(
         self,
@@ -528,6 +557,8 @@ class ActionGateCopilotClient:
             pii_commitment=ZERO_BYTES32,
             regulatory_trail_hash=ZERO_BYTES32,
             pinned_model_id=ZERO_BYTES32,
+            proposal_hash=proposal.proposal_hash,
+            model_id=proposal.model_id,
         )
 
     def submit_proposal(
@@ -544,10 +575,12 @@ class ActionGateCopilotClient:
             )
             chain_id = int(chain_id_hex, 16) if isinstance(chain_id_hex, str) else int(chain_id_hex)
 
+            self._nonce += 1
+            nonce = self._nonce
             digest_calldata = encode_compute_signing_digest_calldata(
-                proposal.context_hash,
-                proposal.payload,
+                proposal,
                 self._compute_digest_selector,
+                nonce=nonce,
             )
             digest_hex = _json_rpc(
                 self.rpc_url,
@@ -563,7 +596,9 @@ class ActionGateCopilotClient:
             )
             signature_hex = "0x" + signature.hex()
 
-            eval_calldata = encode_evaluate_calldata(proposal, signature, self._evaluate_selector)
+            eval_calldata = encode_evaluate_calldata(
+                proposal, signature, self._evaluate_selector, nonce=nonce
+            )
             call_raw = _json_rpc(
                 self.rpc_url,
                 "eth_call",
@@ -668,6 +703,8 @@ class ActionGateCopilotClient:
                 pii_commitment=decoded["pii_commitment"],
                 regulatory_trail_hash=decoded["regulatory_trail_hash"],
                 pinned_model_id=decoded["pinned_model_id"],
+                proposal_hash=decoded["proposal_hash"],
+                model_id=decoded["model_id"],
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
