@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-ann-spec.workspace = true
-arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
+arkhe-core.workspace = true
 arkhe-crypto.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true

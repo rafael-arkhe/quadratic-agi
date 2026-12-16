@@ -1,0 +1,864 @@
+"""Relayer unificado de ancoragem de recibos EVM -> Juno `ReceiptAnchor`.
+
+Suporta:
+- `AnchorRelayer`: orquestrador com telemetria, `x/feepay` (`wallet_limit = 100`, `--fees 0ujuno`),
+  validação fail-closed da declaração de confiança Axelar GMP e submissão tanto em modo
+  `axelar_gmp` (`ExecuteMsg::ExecuteAxelarGmp`) quanto em modo `direct` (`ExecuteMsg::AnchorReceipt`).
+- `JunoAnchorRelayer` / `anchor_receipt`: cliente fail-closed via `junod tx wasm execute` com
+  normalização/validação `low-s`, retry apenas para falhas transitórias e retorno imediato para
+  todas as rejeições terminais de `error.rs` (incluindo `REJECTED_DUPLICATE_RECEIPT` e
+  `REJECTED_AXELAR_NOT_CONFIGURED`).
+- `DirectAnchorRelayer`: orquestrador direto ponta a ponta com confirmação `GetReceipt` /
+  `GetAnchorState`.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import logging
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
+
+from .crypto import (
+    canonical_receipt_digest,
+    is_low_s,
+    normalize_low_s,
+    verify_secp256k1_low_s,
+)
+from .errors import (
+    REJECTED_HIGH_S_SIGNATURE,
+    REJECTED_INVALID_SIGNATURE,
+    REJECTED_SPONSOR_EXHAUSTED,
+    RelayerRejectionError,
+    classify_fail_closed_rejection,
+    extract_rejection_reason_code,
+)
+from .transport import (
+    DEFAULT_BROADCAST_MODE,
+    DEFAULT_CHAIN_ID,
+    DEFAULT_FEEPAY_ZERO_FEE,
+    DEFAULT_GAS,
+    DEFAULT_JUNOD_BIN,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_NODE,
+    DEFAULT_RETRY_BACKOFF_SECONDS,
+    DEFAULT_TIMEOUT_SECONDS,
+    CommandResult,
+    CommandRunner,
+    JunoAxelarTransport,
+    JunoReceiptAnchorClient,
+    JunoReceiptTransport,
+    JunoRelayerConfig,
+    build_anchor_receipt_msg,
+    build_axelar_gmp_execute_msg,
+    build_junod_execute_cmd,
+    default_command_runner,
+)
+from .trust import DEFAULT_FEEPAY_WALLET_LIMIT, validate_trust_declaration
+from .watcher import EvmActionGateWatcher, EvmAnchoredReceiptEvent, EvmReceiptEvent
+
+LOGGER = logging.getLogger("arkhe.juno_relayer")
+
+
+# ---------------------------------------------------------------------------
+# Telemetria estruturada e resultados
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RejectionEvent:
+    """Registro estruturado de telemetria para qualquer rejeição do relayer ou contrato."""
+
+    timestamp_secs: int
+    reason_code: str
+    receipt_hash: str
+    source_chain: str
+    relayer_address: str
+    details: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp_secs": self.timestamp_secs,
+            "reason_code": self.reason_code,
+            "receipt_hash": self.receipt_hash,
+            "source_chain": self.source_chain,
+            "relayer_address": self.relayer_address,
+            "details": self.details,
+        }
+
+
+class RelayerTelemetry:
+    """Coletor de telemetria estruturada de ancoragens e rejeições."""
+
+    def __init__(self) -> None:
+        self.anchored_total: int = 0
+        self.normalized_low_s_total: int = 0
+        self.rejection_counts: Counter[str] = Counter()
+        self.rejection_events: list[RejectionEvent] = []
+
+    def record_anchored(self) -> None:
+        self.anchored_total += 1
+
+    def record_low_s_normalized(self) -> None:
+        self.normalized_low_s_total += 1
+
+    def record_rejection(
+        self,
+        *,
+        reason_code: str,
+        receipt_hash: str,
+        source_chain: str,
+        relayer_address: str,
+        details: str,
+    ) -> RejectionEvent:
+        self.rejection_counts[reason_code] += 1
+        event = RejectionEvent(
+            timestamp_secs=int(time.time()),
+            reason_code=reason_code,
+            receipt_hash=receipt_hash,
+            source_chain=source_chain,
+            relayer_address=relayer_address,
+            details=details,
+        )
+        self.rejection_events.append(event)
+        return event
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "anchored_total": self.anchored_total,
+            "normalized_low_s_total": self.normalized_low_s_total,
+            "rejection_counts": dict(self.rejection_counts),
+            "recent_rejections": [e.to_dict() for e in self.rejection_events[-50:]],
+        }
+
+
+@dataclass(frozen=True)
+class RelaySubmissionResult:
+    """Resultado determinístico da submissão de um recibo ao `ReceiptAnchor` na Juno."""
+
+    status: str  # "ANCHORED" | "REJECTED" | "PENDING_SPONSOR"
+    receipt_hash: str
+    juno_tx_hash: str | None = None
+    juno_sequence: int | None = None
+    juno_mmr_root: str | None = None
+    reason_code: str | None = None
+    details: str = ""
+    fee_paid: str = DEFAULT_FEEPAY_ZERO_FEE
+
+
+@dataclass(frozen=True)
+class RelayVerificationResult:
+    """Resultado ponta a ponta da ancoragem e verificação pós-consulta no contrato Juno."""
+
+    receipt_hash: str
+    sequence: int
+    mmr_root: str
+    tx_hash: str
+    verified: bool
+    reason_code: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Relayer unificado (`AnchorRelayer`: direto + Axelar GMP)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AnchorRelayerConfig:
+    """Configuração operacional do relayer unificado EVM -> Juno `ReceiptAnchor`."""
+
+    juno_contract_address: str
+    relayer_address: str
+    trust_declaration: Mapping[str, Any]
+    juno_chain_id: str = DEFAULT_CHAIN_ID
+    feepay_wallet_limit: int = DEFAULT_FEEPAY_WALLET_LIMIT
+    auto_normalize_low_s: bool = True
+    require_zero_fee_feepay: bool = True
+    transport_mode: Literal["axelar_gmp", "direct"] = "axelar_gmp"
+
+
+class AnchorRelayer:
+    """Relayer off-chain unificado (direto e Axelar GMP) com low-`s`, `x/feepay` e telemetria."""
+
+    def __init__(
+        self,
+        *,
+        config: AnchorRelayerConfig,
+        transport: JunoAxelarTransport | JunoReceiptTransport,
+        telemetry: RelayerTelemetry | None = None,
+    ) -> None:
+        validation = validate_trust_declaration(config.trust_declaration)
+        if not validation.valid:
+            raise ValueError(f"{validation.reason_code}: {validation.details}")
+        if config.feepay_wallet_limit < 1 or config.feepay_wallet_limit > 1_000_000:
+            raise ValueError(
+                f"feepay_wallet_limit fora do intervalo [1, 1000000]: {config.feepay_wallet_limit}"
+            )
+        if config.transport_mode not in ("axelar_gmp", "direct"):
+            raise ValueError(f"transport_mode inválido: {config.transport_mode!r}")
+        self.config = config
+        self.transport = transport
+        self.telemetry = telemetry or RelayerTelemetry()
+        self.feepay_tx_count: int = 0
+        self.pending_queue: list[tuple[EvmReceiptEvent, str, bytes]] = []
+        self.tracked_receipts: dict[str, RelaySubmissionResult] = {}
+
+    def build_anchor_receipt_execute_msg(
+        self,
+        *,
+        event: EvmReceiptEvent,
+        emitter_pubkey_hex: str,
+        signature_64b: bytes,
+    ) -> dict[str, Any]:
+        """Monta `ExecuteMsg::AnchorReceipt` no formato exato de `msg.rs:L58-L70`."""
+        return build_anchor_receipt_msg(
+            source_chain=event.source_chain,
+            receipt_hash=event.receipt_hash,
+            timestamp=event.timestamp,
+            emitter_address=emitter_pubkey_hex,
+            signature=signature_64b,
+            model_id=event.model_id,
+            chat_seed=event.chat_seed,
+        )
+
+    def build_axelar_gmp_execute_msg(
+        self,
+        *,
+        event: EvmReceiptEvent,
+        emitter_pubkey_hex: str,
+        signature_64b: bytes,
+    ) -> dict[str, Any]:
+        """Monta `ExecuteMsg::ExecuteAxelarGmp` no formato exato de `msg.rs:L75-L79`."""
+        return build_axelar_gmp_execute_msg(
+            source_chain=event.source_chain,
+            source_address=event.source_address,
+            receipt_hash=event.receipt_hash,
+            timestamp=event.timestamp,
+            emitter_address=emitter_pubkey_hex,
+            signature=signature_64b,
+            model_id=event.model_id,
+            chat_seed=event.chat_seed,
+        )
+
+    def relay_event(
+        self,
+        *,
+        event: EvmReceiptEvent,
+        emitter_pubkey_hex: str,
+        signature: bytes,
+    ) -> RelaySubmissionResult:
+        """Valida/normaliza low-`s`, aplica `wallet_limit` do `x/feepay` e submete à Juno."""
+        # 1. Verificação/normalização low-s antes de submeter.
+        raw_sig = signature[:64] if len(signature) == 65 else signature
+        if not is_low_s(raw_sig):
+            if self.config.auto_normalize_low_s:
+                try:
+                    raw_sig, was_normalized = normalize_low_s(raw_sig, normalize=True)
+                    if was_normalized:
+                        self.telemetry.record_low_s_normalized()
+                except (TypeError, ValueError) as exc:
+                    self.telemetry.record_rejection(
+                        reason_code=REJECTED_INVALID_SIGNATURE,
+                        receipt_hash=event.receipt_hash,
+                        source_chain=event.source_chain,
+                        relayer_address=self.config.relayer_address,
+                        details=str(exc),
+                    )
+                    res = RelaySubmissionResult(
+                        status="REJECTED",
+                        receipt_hash=event.receipt_hash,
+                        reason_code=REJECTED_INVALID_SIGNATURE,
+                        details=str(exc),
+                    )
+                    self.tracked_receipts[event.receipt_hash] = res
+                    return res
+            else:
+                self.telemetry.record_rejection(
+                    reason_code=REJECTED_HIGH_S_SIGNATURE,
+                    receipt_hash=event.receipt_hash,
+                    source_chain=event.source_chain,
+                    relayer_address=self.config.relayer_address,
+                    details="assinatura high-s rejeitada localmente antes do envio",
+                )
+                res = RelaySubmissionResult(
+                    status="REJECTED",
+                    receipt_hash=event.receipt_hash,
+                    reason_code=REJECTED_HIGH_S_SIGNATURE,
+                    details="assinatura high-s rejeitada localmente antes do envio",
+                )
+                self.tracked_receipts[event.receipt_hash] = res
+                return res
+
+        # 2. Proteção local contra esgotamento de `wallet_limit` do `x/feepay` (fail-closed).
+        if (
+            self.config.require_zero_fee_feepay
+            and self.feepay_tx_count >= self.config.feepay_wallet_limit
+        ):
+            details = (
+                f"limite x/feepay atingido ({self.feepay_tx_count}/{self.config.feepay_wallet_limit}); "
+                "recibo preservado na fila pendente em modo fail-closed"
+            )
+            self.pending_queue.append((event, emitter_pubkey_hex, raw_sig))
+            self.telemetry.record_rejection(
+                reason_code=REJECTED_SPONSOR_EXHAUSTED,
+                receipt_hash=event.receipt_hash,
+                source_chain=event.source_chain,
+                relayer_address=self.config.relayer_address,
+                details=details,
+            )
+            res = RelaySubmissionResult(
+                status="PENDING_SPONSOR",
+                receipt_hash=event.receipt_hash,
+                reason_code=REJECTED_SPONSOR_EXHAUSTED,
+                details=details,
+            )
+            self.tracked_receipts[event.receipt_hash] = res
+            return res
+
+        # 3. Submeter via modo direto (`AnchorReceipt`) ou Axelar GMP (`ExecuteAxelarGmp`).
+        try:
+            if self.config.transport_mode == "direct":
+                execute_msg = self.build_anchor_receipt_execute_msg(
+                    event=event,
+                    emitter_pubkey_hex=emitter_pubkey_hex,
+                    signature_64b=raw_sig,
+                )
+                tx_resp = self.transport.submit_anchor_receipt(  # type: ignore[union-attr]
+                    contract_address=self.config.juno_contract_address,
+                    sender_address=self.config.relayer_address,
+                    execute_msg=execute_msg,
+                    fee=DEFAULT_FEEPAY_ZERO_FEE,
+                )
+            else:
+                execute_msg = self.build_axelar_gmp_execute_msg(
+                    event=event,
+                    emitter_pubkey_hex=emitter_pubkey_hex,
+                    signature_64b=raw_sig,
+                )
+                tx_resp = self.transport.submit_axelar_gmp(
+                    contract_address=self.config.juno_contract_address,
+                    sender_address=self.config.relayer_address,
+                    execute_msg=execute_msg,
+                    fee=DEFAULT_FEEPAY_ZERO_FEE,
+                )
+        except Exception as exc:
+            err_msg = str(exc)
+            reason_code = extract_rejection_reason_code(err_msg, default=REJECTED_INVALID_SIGNATURE)
+            self.telemetry.record_rejection(
+                reason_code=reason_code,
+                receipt_hash=event.receipt_hash,
+                source_chain=event.source_chain,
+                relayer_address=self.config.relayer_address,
+                details=err_msg,
+            )
+            if reason_code == REJECTED_SPONSOR_EXHAUSTED:
+                self.pending_queue.append((event, emitter_pubkey_hex, raw_sig))
+                status = "PENDING_SPONSOR"
+            else:
+                status = "REJECTED"
+            res = RelaySubmissionResult(
+                status=status,
+                receipt_hash=event.receipt_hash,
+                reason_code=reason_code,
+                details=err_msg,
+            )
+            self.tracked_receipts[event.receipt_hash] = res
+            return res
+
+        self.feepay_tx_count += 1
+        self.telemetry.record_anchored()
+
+        state = self.transport.query_anchor_state(
+            contract_address=self.config.juno_contract_address
+        )
+        res = RelaySubmissionResult(
+            status="ANCHORED",
+            receipt_hash=event.receipt_hash,
+            juno_tx_hash=str(tx_resp.get("tx_hash", "")),
+            juno_sequence=int(state.get("sequence", 0)),
+            juno_mmr_root=str(state.get("mmr_root", "")),
+            fee_paid=DEFAULT_FEEPAY_ZERO_FEE,
+        )
+        self.tracked_receipts[event.receipt_hash] = res
+        return res
+
+
+# ---------------------------------------------------------------------------
+# Relayer direto CLI (`JunoAnchorRelayer` + `anchor_receipt`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AnchorReceiptPayload:
+    """Payload canônico para execução de `anchor_receipt` no `ReceiptAnchor`."""
+
+    source_chain: str
+    receipt_hash: str
+    timestamp: int
+    emitter_address: str
+    signature: str
+    model_id: str | None = None
+    chat_seed: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source_chain, str) or not self.source_chain.strip():
+            raise ValueError("source_chain deve ser uma string não vazia.")
+        if not isinstance(self.receipt_hash, str) or not self.receipt_hash.strip():
+            raise ValueError("receipt_hash deve ser uma string não vazia.")
+        if (
+            isinstance(self.timestamp, bool)
+            or not isinstance(self.timestamp, int)
+            or self.timestamp < 0
+        ):
+            raise ValueError("timestamp deve ser um inteiro não negativo.")
+        if not isinstance(self.emitter_address, str) or not self.emitter_address.strip():
+            raise ValueError("emitter_address deve ser uma string não vazia.")
+        if not isinstance(self.signature, str) or not self.signature.strip():
+            raise ValueError("signature deve ser uma string não vazia.")
+
+    def to_execute_msg(self) -> dict[str, dict[str, Any]]:
+        """Serializa o payload no formato `ExecuteMsg::AnchorReceipt` do `ReceiptAnchor`."""
+        return build_anchor_receipt_msg(
+            source_chain=self.source_chain,
+            receipt_hash=self.receipt_hash,
+            timestamp=self.timestamp,
+            emitter_address=self.emitter_address,
+            signature=self.signature,
+            model_id=self.model_id,
+            chat_seed=self.chat_seed,
+        )
+
+
+def _prepare_signature_b64(signature: str, *, normalize: bool = True) -> tuple[str, bool]:
+    stripped = signature.strip()
+    try:
+        decoded = base64.b64decode(stripped, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Assinatura base64 malformada: {exc}") from exc
+
+    normalized_bytes, was_normalized = normalize_low_s(decoded, normalize=normalize)
+    encoded = base64.b64encode(normalized_bytes).decode("ascii")
+    return encoded, was_normalized
+
+
+def _coerce_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _missing_emitter_fields(
+    *,
+    emitter_address: str | None,
+    signature: str | None,
+) -> list[str]:
+    missing: list[str] = []
+    if not isinstance(emitter_address, str) or not emitter_address.strip():
+        missing.append("emitter_address")
+    if not isinstance(signature, str) or not signature.strip():
+        missing.append("signature")
+    return missing
+
+
+def _extract_exception_text(exc: BaseException) -> str:
+    parts = [str(exc)]
+    stdout = getattr(exc, "stdout", None)
+    stderr = getattr(exc, "stderr", None)
+    if stdout:
+        parts.append(_coerce_text(stdout))
+    if stderr:
+        parts.append(_coerce_text(stderr))
+    return "\n".join(part for part in parts if part)
+
+
+def _parse_json_object(text: str) -> dict[str, Any] | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+class JunoAnchorRelayer:
+    """Relayer fail-closed via `junod` para ancoragem de recibos na Juno com `x/feepay`."""
+
+    def __init__(
+        self,
+        config: JunoRelayerConfig,
+        *,
+        runner: CommandRunner | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.config = config
+        self._runner = runner or default_command_runner
+        self._sleep = sleep_fn
+        self._logger = logger or LOGGER
+
+    def submit_receipt(self, payload: AnchorReceiptPayload) -> bool:
+        """Submete `AnchorReceiptPayload` ao `ReceiptAnchor` na Juno em modo fail-closed."""
+        missing = _missing_emitter_fields(
+            emitter_address=getattr(payload, "emitter_address", None),
+            signature=getattr(payload, "signature", None),
+        )
+        if missing:
+            self._logger.error(
+                "Falha fechada antes do broadcast ao ancorar recibo %s "
+                "(source_chain=%s): campos obrigatórios ausentes ou vazios: %s",
+                getattr(payload, "receipt_hash", ""),
+                getattr(payload, "source_chain", ""),
+                ", ".join(missing),
+            )
+            return False
+
+        try:
+            prepared_sig, was_normalized = _prepare_signature_b64(
+                payload.signature,
+                normalize=self.config.normalize_signature,
+            )
+        except ValueError as exc:
+            self._logger.error(
+                "Falha fechada antes do broadcast ao ancorar recibo %s "
+                "(source_chain=%s): assinatura inválida: %s",
+                payload.receipt_hash,
+                payload.source_chain,
+                exc,
+            )
+            return False
+
+        if was_normalized:
+            self._logger.info(
+                "Assinatura high-S normalizada para forma canônica low-S antes do "
+                "broadcast para o recibo %s (source_chain=%s).",
+                payload.receipt_hash,
+                payload.source_chain,
+            )
+
+        effective_payload = (
+            replace(payload, signature=prepared_sig)
+            if prepared_sig != payload.signature
+            else payload
+        )
+        msg = effective_payload.to_execute_msg()
+        cmd = build_junod_execute_cmd(self.config, msg)
+        total_attempts = 1 + self.config.max_retries
+
+        for attempt in range(1, total_attempts + 1):
+            try:
+                result = self._runner(cmd, self.config.timeout_seconds)
+            except Exception as exc:
+                detail = _extract_exception_text(exc)
+                rejection = classify_fail_closed_rejection(detail)
+                if rejection is not None:
+                    self._logger.error(
+                        "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
+                        rejection,
+                        payload.receipt_hash,
+                        payload.source_chain,
+                        detail,
+                    )
+                    return False
+
+                self._logger.warning(
+                    "Erro transitório na tentativa %d/%d ao ancorar recibo %s: %s",
+                    attempt,
+                    total_attempts,
+                    payload.receipt_hash,
+                    detail,
+                )
+            else:
+                outcome, detail = self._evaluate_result(result)
+                if outcome == "ok":
+                    self._logger.info(
+                        "Recibo %s ancorado com sucesso na Juno (source_chain=%s, tentativa=%d/%d).",
+                        payload.receipt_hash,
+                        payload.source_chain,
+                        attempt,
+                        total_attempts,
+                    )
+                    return True
+
+                if outcome != "transient":
+                    self._logger.error(
+                        "%s: falha fechada ao ancorar recibo %s (source_chain=%s): %s",
+                        outcome,
+                        payload.receipt_hash,
+                        payload.source_chain,
+                        detail,
+                    )
+                    return False
+
+                self._logger.warning(
+                    "Falha transitória na tentativa %d/%d ao ancorar recibo %s: %s",
+                    attempt,
+                    total_attempts,
+                    payload.receipt_hash,
+                    detail,
+                )
+
+            if attempt < total_attempts and self.config.retry_backoff_seconds > 0:
+                backoff = self.config.retry_backoff_seconds * (2 ** (attempt - 1))
+                self._sleep(backoff)
+
+        self._logger.error(
+            "Tentativas esgotadas (%d/%d) ao ancorar recibo %s (source_chain=%s).",
+            total_attempts,
+            total_attempts,
+            payload.receipt_hash,
+            payload.source_chain,
+        )
+        return False
+
+    def anchor_receipt(
+        self,
+        *,
+        source_chain: str,
+        receipt_hash: str,
+        timestamp: int,
+        emitter_address: str | None = None,
+        signature: str | None = None,
+    ) -> bool:
+        """Valida campos obrigatórios e submete `anchor_receipt` ao `ReceiptAnchor`."""
+        missing = _missing_emitter_fields(
+            emitter_address=emitter_address,
+            signature=signature,
+        )
+        if missing:
+            self._logger.error(
+                "Falha fechada antes do broadcast ao ancorar recibo %s "
+                "(source_chain=%s): campos obrigatórios ausentes ou vazios: %s",
+                receipt_hash,
+                source_chain,
+                ", ".join(missing),
+            )
+            return False
+
+        assert emitter_address is not None
+        assert signature is not None
+        payload = AnchorReceiptPayload(
+            source_chain=source_chain,
+            receipt_hash=receipt_hash,
+            timestamp=timestamp,
+            emitter_address=emitter_address,
+            signature=signature,
+        )
+        return self.submit_receipt(payload)
+
+    @staticmethod
+    def _evaluate_result(result: CommandResult) -> tuple[str, str]:
+        stdout = _coerce_text(result.stdout)
+        stderr = _coerce_text(result.stderr)
+        combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+
+        parsed = _parse_json_object(stdout)
+        if parsed is not None:
+            raw_log = str(parsed.get("raw_log", "") or "")
+            error_msg = str(parsed.get("error", "") or "")
+            code = parsed.get("code")
+            tx_failed = (code not in (None, 0, "0")) or bool(error_msg)
+            diagnostic = "\n".join(part for part in (raw_log, error_msg, combined) if part).strip()
+
+            rejection = classify_fail_closed_rejection(diagnostic)
+            if rejection is not None:
+                return rejection, diagnostic
+            if result.returncode != 0 or tx_failed:
+                return (
+                    "transient",
+                    diagnostic or f"returncode={result.returncode}, code={code}",
+                )
+            return "ok", stdout
+
+        rejection = classify_fail_closed_rejection(combined)
+        if rejection is not None:
+            return rejection, combined
+        if result.returncode != 0:
+            return "transient", combined or f"returncode={result.returncode}"
+        return "ok", combined
+
+
+def anchor_receipt(
+    *,
+    contract_address: str,
+    from_key: str,
+    source_chain: str,
+    receipt_hash: str,
+    timestamp: int,
+    emitter_address: str | None = None,
+    signature: str | None = None,
+    chain_id: str = DEFAULT_CHAIN_ID,
+    node: str = DEFAULT_NODE,
+    junod_bin: str = DEFAULT_JUNOD_BIN,
+    gas: str = DEFAULT_GAS,
+    broadcast_mode: str = DEFAULT_BROADCAST_MODE,
+    keyring_backend: str | None = None,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    normalize_signature: bool = True,
+    runner: CommandRunner | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Função utilitária de alto nível para submeter `anchor_receipt` via `x/feepay`."""
+    config = JunoRelayerConfig(
+        contract_address=contract_address,
+        from_key=from_key,
+        chain_id=chain_id,
+        node=node,
+        junod_bin=junod_bin,
+        gas=gas,
+        broadcast_mode=broadcast_mode,
+        keyring_backend=keyring_backend,
+        max_retries=max_retries,
+        retry_backoff_seconds=retry_backoff_seconds,
+        timeout_seconds=timeout_seconds,
+        normalize_signature=normalize_signature,
+    )
+    relayer = JunoAnchorRelayer(config, runner=runner, sleep_fn=sleep_fn)
+    return relayer.anchor_receipt(
+        source_chain=source_chain,
+        receipt_hash=receipt_hash,
+        timestamp=timestamp,
+        emitter_address=emitter_address,
+        signature=signature,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Orquestrador direto ponta a ponta (`DirectAnchorRelayer`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DirectRelayerConfig:
+    """Configuração operacional do relayer direto EVM -> Juno `ReceiptAnchor`."""
+
+    evm_rpc_url: str
+    evm_anchor_address: str
+    source_chain: str
+    juno_lcd_url: str
+    juno_rpc_url: str
+    juno_contract_address: str
+    juno_chain_id: str = DEFAULT_CHAIN_ID
+    relayer_key_name: str = "arkhe-relayer"
+    feepay_wallet_limit: int = DEFAULT_FEEPAY_WALLET_LIMIT
+    timeout_secs: float = 15.0
+    axelar_trust_manifest_path: str | None = None
+
+
+@dataclass
+class DirectAnchorRelayer:
+    """Relayer direto com verificação criptográfica local e confirmação pós-ancoragem na Juno."""
+
+    watcher: EvmActionGateWatcher
+    juno_client: JunoReceiptAnchorClient
+    pending_receipts: list[EvmAnchoredReceiptEvent] = field(default_factory=list)
+    rejection_log: list[dict[str, Any]] = field(default_factory=list)
+
+    def _record_rejection(self, receipt_hash: str, reason_code: str, detail: str) -> None:
+        entry = {
+            "receipt_hash": receipt_hash,
+            "reason_code": reason_code,
+            "detail": detail,
+        }
+        self.rejection_log.append(entry)
+        LOGGER.warning(
+            "Recibo rejeitado na ancoragem Juno: reason_code=%s receipt_hash=%s detail=%s",
+            reason_code,
+            receipt_hash,
+            detail,
+        )
+
+    def relay_event(self, event: EvmAnchoredReceiptEvent) -> RelayVerificationResult:
+        """Verifica assinatura low-`s`, envia `AnchorReceipt` à Juno e valida o estado ancorado."""
+        digest = canonical_receipt_digest(
+            event.source_chain,
+            event.receipt_hash,
+            event.timestamp,
+        )
+        try:
+            verify_secp256k1_low_s(digest, event.signature, event.emitter_address)
+        except RelayerRejectionError as exc:
+            self._record_rejection(event.receipt_hash, exc.reason_code, exc.detail)
+            return RelayVerificationResult(
+                receipt_hash=event.receipt_hash,
+                sequence=event.sequence,
+                mmr_root=event.mmr_root,
+                tx_hash="",
+                verified=False,
+                reason_code=exc.reason_code,
+            )
+
+        try:
+            tx_hash = self.juno_client.submit_anchor_receipt(
+                source_chain=event.source_chain,
+                receipt_hash=event.receipt_hash,
+                timestamp=event.timestamp,
+                emitter_address=event.emitter_address,
+                signature=event.signature,
+            )
+        except RelayerRejectionError as exc:
+            self._record_rejection(event.receipt_hash, exc.reason_code, exc.detail)
+            if exc.reason_code == REJECTED_SPONSOR_EXHAUSTED:
+                self.pending_receipts.append(event)
+            return RelayVerificationResult(
+                receipt_hash=event.receipt_hash,
+                sequence=event.sequence,
+                mmr_root=event.mmr_root,
+                tx_hash="",
+                verified=False,
+                reason_code=exc.reason_code,
+            )
+
+        anchored = self.juno_client.query_receipt(event.receipt_hash)
+        anchor_state = self.juno_client.query_anchor_state()
+        if anchored is None:
+            detail = "recibo não encontrado em GetReceipt após broadcast"
+            self._record_rejection(event.receipt_hash, "REJECTED_ANCHOR_MISMATCH", detail)
+            return RelayVerificationResult(
+                receipt_hash=event.receipt_hash,
+                sequence=event.sequence,
+                mmr_root=event.mmr_root,
+                tx_hash=tx_hash,
+                verified=False,
+                reason_code="REJECTED_ANCHOR_MISMATCH",
+            )
+
+        matches = (
+            anchored.get("receipt_hash") == event.receipt_hash
+            and int(anchored.get("sequence", -1)) == event.sequence
+            and str(anchored.get("mmr_root", "")).lower() == event.mmr_root.lower()
+            and int(anchor_state.get("sequence", -1)) >= event.sequence
+        )
+        if not matches:
+            detail = (
+                f"divergência pós-ancoragem: esperado seq={event.sequence} mmr={event.mmr_root}, "
+                f"obtido seq={anchored.get('sequence')} mmr={anchored.get('mmr_root')}"
+            )
+            self._record_rejection(event.receipt_hash, "REJECTED_ANCHOR_MISMATCH", detail)
+            return RelayVerificationResult(
+                receipt_hash=event.receipt_hash,
+                sequence=int(anchored.get("sequence", 0)),
+                mmr_root=str(anchored.get("mmr_root", "")),
+                tx_hash=tx_hash,
+                verified=False,
+                reason_code="REJECTED_ANCHOR_MISMATCH",
+            )
+
+        return RelayVerificationResult(
+            receipt_hash=event.receipt_hash,
+            sequence=int(anchored["sequence"]),
+            mmr_root=str(anchored["mmr_root"]),
+            tx_hash=tx_hash,
+            verified=True,
+            reason_code=None,
+        )

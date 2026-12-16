@@ -9,14 +9,17 @@ from .abi import (
     SELECTOR_MODEL_REGISTRY,
     WORMGRAPH_RECEIPT_ANCHORED_TOPIC,
     ActionReceiptAnchoredEvent,
+    ActionReceiptV2AnchoredEvent,
     Answer,
     ReceiptAnchoredEvent,
     WormGraphReceiptAnchoredEvent,
     bytes_to_hex,
     compute_receipt_hash,
+    compute_receipt_hash_v2,
     compute_skill_bound_receipt_hash,
     compute_typed_receipt_hash,
     decode_action_receipt_anchored_log,
+    decode_action_receipt_v2_anchored_log,
     decode_address,
     decode_answer,
     decode_receipt_anchored_log,
@@ -206,13 +209,13 @@ class Stage1VerificationResult:
 
 @dataclass(frozen=True)
 class Stage3VerificationResult:
-    """Resultado da verificação Stage 3 (`executeAction` 10 campos ou `executeTypedAction` 11 campos)."""
+    """Resultado da verificação Stage 3 / V2 (`ActionReceiptV2Anchored` 15 campos, `ActionReceiptAnchored` 11 campos ou `ReceiptAnchored` 10 campos)."""
 
     tx_hash: str
     variant: str
     gate_address: str
     model_address: str
-    event: ReceiptAnchoredEvent | ActionReceiptAnchoredEvent
+    event: ReceiptAnchoredEvent | ActionReceiptAnchoredEvent | ActionReceiptV2AnchoredEvent
     replay_answer: Answer
     computed_reply_hash: bytes
     computed_receipt_hash: bytes | None
@@ -231,8 +234,8 @@ class OfflineMmrVerificationResult:
 def extract_stage3_event(
     tx_receipt: dict[str, Any],
     gate_address: str | None = None,
-) -> tuple[str, ReceiptAnchoredEvent | ActionReceiptAnchoredEvent]:
-    """Extrai `ActionReceiptAnchored` (tipado, 11 campos) ou `ReceiptAnchored` (skill-bound, 10 campos)."""
+) -> tuple[str, ReceiptAnchoredEvent | ActionReceiptAnchoredEvent | ActionReceiptV2AnchoredEvent]:
+    """Extrai `ActionReceiptV2Anchored` (V2, 15 campos), `ActionReceiptAnchored` (tipado, 11 campos) ou `ReceiptAnchored` (skill-bound, 10 campos)."""
     status = tx_receipt.get("status")
     if status is not None and int(status, 16) != 1:
         raise ReceiptVerificationError(f"Transação falhou on-chain (status={status!r})")
@@ -242,6 +245,7 @@ def extract_stage3_event(
     if not isinstance(logs, list):
         raise ReceiptVerificationError("Campo 'logs' ausente ou inválido no recibo")
 
+    fallback_typed: ActionReceiptAnchoredEvent | None = None
     fallback_receipt: ReceiptAnchoredEvent | None = None
     for log in logs:
         if not isinstance(log, dict):
@@ -250,20 +254,28 @@ def extract_stage3_event(
         if target_gate is not None and emitter != target_gate:
             continue
         try:
-            return "typed-11", decode_action_receipt_anchored_log(log)
+            return "v2-15", decode_action_receipt_v2_anchored_log(log)
         except Exception:
             pass
+        if fallback_typed is None:
+            try:
+                fallback_typed = decode_action_receipt_anchored_log(log)
+                continue
+            except Exception:
+                pass
         if fallback_receipt is None:
             try:
                 fallback_receipt = decode_receipt_anchored_log(log)
             except Exception:
                 continue
 
+    if fallback_typed is not None:
+        return "typed-11", fallback_typed
     if fallback_receipt is not None:
         return "skill-bound-10", fallback_receipt
 
     raise ReceiptVerificationError(
-        "Evento ActionReceiptAnchored ou ReceiptAnchored não encontrado nos logs da transação"
+        "Evento ActionReceiptV2Anchored, ActionReceiptAnchored ou ReceiptAnchored não encontrado nos logs da transação"
     )
 
 
@@ -388,7 +400,48 @@ def verify_stage3_receipt(
             )
 
     computed_receipt: bytes | None = None
-    if isinstance(event, ActionReceiptAnchoredEvent):
+    if isinstance(event, ActionReceiptV2AnchoredEvent):
+        if nonce is not None and event.nonce != nonce:
+            raise ReceiptVerificationError(
+                f"Divergência em nonce: esperado {nonce}, ancorado {event.nonce}"
+            )
+        if skill_id is not None:
+            exp_skill_id = hex_to_bytes(skill_id, expected_len=32)
+            if event.skill_id != exp_skill_id:
+                raise ReceiptVerificationError(
+                    f"Divergência em skill_id: esperado {bytes_to_hex(exp_skill_id)}, "
+                    f"ancorado {bytes_to_hex(event.skill_id)}"
+                )
+        if skill_hash is not None:
+            exp_skill_hash = hex_to_bytes(skill_hash, expected_len=32)
+            if event.skill_hash != exp_skill_hash:
+                raise ReceiptVerificationError(
+                    f"Divergência em skill_hash: esperado {bytes_to_hex(exp_skill_hash)}, "
+                    f"ancorado {bytes_to_hex(event.skill_hash)}"
+                )
+        computed_receipt = compute_receipt_hash_v2(
+            proposal_hash=event.proposal_hash,
+            model_id=event.model_id,
+            nonce=event.nonce,
+            chat_seed=event.chat_seed,
+            reply_hash=event.reply_hash,
+            gate_version=event.gate_version,
+            policy_id=event.policy_id,
+            signature_scheme=event.signature_scheme,
+            capability_flags=event.capability_flags,
+            action_type=event.action_type,
+            dapp_name=event.dapp_name,
+            skill_id=event.skill_id,
+            skill_hash=event.skill_hash,
+            proof_scheme_id=event.proof_scheme_id,
+            proof_digest=event.proof_digest,
+        )
+        if computed_receipt != event.receipt_hash:
+            raise ReceiptVerificationError(
+                f"receiptHash V2 rederivado ({bytes_to_hex(computed_receipt)}) "
+                f"diverge do ancorado ({bytes_to_hex(event.receipt_hash)})"
+            )
+    elif isinstance(event, ActionReceiptAnchoredEvent):
         if skill_hash is not None:
             exp_skill_hash = hex_to_bytes(skill_hash, expected_len=32)
             if event.skill_hash != exp_skill_hash:

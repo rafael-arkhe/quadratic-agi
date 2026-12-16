@@ -1,0 +1,10 @@
+# Global Code Owners
+* @arkhe-core-team
+
+# Layer Specific
+/crates/l1-distribution/ @arkhe-l1-team
+/crates/l2-provenance/ @arkhe-l2-team
+/crates/l3-evidence/ @arkhe-mobile-team
+/crates/l4-governance/ @arkhe-governance-team
+/mobile/ @arkhe-mobile-team
+/contracts/ @arkhe-contracts-team

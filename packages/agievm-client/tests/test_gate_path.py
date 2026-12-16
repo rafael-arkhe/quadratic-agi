@@ -11,6 +11,9 @@ from typing import Any
 import pytest
 from agievm_client import (
     ARBITRUM_SEPOLIA_CHAIN_ID,
+    CAP_DUAL_FACTOR_BN254_TEE,
+    CAP_SKILL_PIN,
+    CAP_TYPED_ACTION,
     DEFAULT_GATE_VERSION,
     DEFAULT_POLICY_ID,
     SECP256K1_HALF_N,
@@ -23,6 +26,7 @@ from agievm_client import (
     SafetyPlaneClient,
     compute_message_hash,
     compute_receipt_hash,
+    compute_receipt_hash_v2,
     compute_signer_key,
     compute_skill_bound_receipt_hash,
     compute_typed_receipt_hash,
@@ -516,14 +520,7 @@ def test_s2_unsupported_scheme_and_replay_nonce_never_call_chat() -> None:
     assert sim.chat_call_count == 0
 
 
-def test_action_gate_abi_includes_skill_receipt_anchored_and_preserves_stage0_selector() -> None:
-    abi = load_abi("ActionGate")
-    events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
-    assert "SkillReceiptAnchored" in events
-    skill_inputs = [(i["name"], i["type"]) for i in events["SkillReceiptAnchored"]["inputs"]]
-    assert ("skillId", "bytes32") in skill_inputs
-    assert ("skillHash", "bytes32") in skill_inputs
-
+def test_action_gate_abi_preserves_stage0_selector() -> None:
     # Preserva compatibilidade do seletor Stage 0 de 7 argumentos em ActionGateClient.
     client = _build_client()
     request = client.sign_action(
@@ -553,6 +550,39 @@ def _collect_imported_modules(file_path: Path) -> list[str]:
         elif isinstance(node, ast.ImportFrom) and node.module:
             imports.append(node.module)
     return imports
+
+
+def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
+    abi = load_abi("ActionGate")
+    execute_functions = sorted(
+        (entry["name"], len(entry.get("inputs", [])))
+        for entry in abi
+        if entry.get("type") == "function" and entry.get("name", "").startswith("execute")
+    )
+    assert execute_functions == [("executeAction", 7), ("executeRequestV2", 1)]
+
+    events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
+    assert "ReceiptAnchored" in events
+    assert "ActionReceiptV2Anchored" in events
+    v2_event_fields = [inp["name"] for inp in events["ActionReceiptV2Anchored"]["inputs"]]
+    assert v2_event_fields == [
+        "receiptHash",
+        "proposalHash",
+        "modelId",
+        "nonce",
+        "chatSeed",
+        "replyHash",
+        "gateVersion",
+        "policyId",
+        "signatureScheme",
+        "capabilityFlags",
+        "actionType",
+        "dappName",
+        "skillId",
+        "skillHash",
+        "proofSchemeId",
+        "proofDigest",
+    ]
 
 
 def test_agievm_client_has_zero_arkhe_imports_ast() -> None:
@@ -667,21 +697,20 @@ def test_seam_action_gate_client_stage3_abi_bindings() -> None:
         "0x" + Web3.keccak(text="evaluateAction(bytes32,bytes32,bytes32)")[:4].hex()
     )
 
-    # 10-field skill-bound executeAction overload presente no ActionGate ABI
-    skill_fn = client.contract.get_function_by_signature(
-        "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
+    # Entrypoint Stage 0 (7 argumentos) e entrypoint consolidado V2 presentes no ActionGate ABI
+    stage0_fn = client.contract.get_function_by_signature(
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
     )
-    assert skill_fn is not None
+    assert stage0_fn is not None
 
-    # 11-field executeTypedAction presente no ActionGate ABI
-    typed_fn = client.contract.get_function_by_signature(
-        "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
-    )
-    assert typed_fn is not None
+    v2_fn = client.contract.get_function_by_name("executeRequestV2")
+    assert v2_fn is not None
+    v2_msg_hash_fn = client.contract.get_function_by_name("computeRequestV2MessageHash")
+    assert v2_msg_hash_fn is not None
 
 
 def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
-    """Valida assinatura S1 e codificação ABI de 10 campos, 11 campos e SafetyPlane.evaluateAction."""
+    """Valida assinatura S1 e codificação ABI V2 (`executeRequestV2`) e SafetyPlane.evaluateAction."""
     safety_addr = Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3")
     client = ActionGateClient(
         Web3(),
@@ -693,26 +722,48 @@ def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
     )
     skill_id = bytes(Web3.keccak(text="skill-swap-v1"))
     skill_hash = bytes(Web3.keccak(text="sha256-skill-bundle-v1"))
+    proof_scheme_id = bytes(Web3.keccak(text="PROOF_SCHEME_BN254_GROTH16_TEE_V1"))
+    proof_digest = bytes(Web3.keccak(text="dual-factor-proof-digest-v1"))
 
-    # 10-field skill-bound executeAction
-    skill_req = client.sign_action(
+    # Requisição V2 consolidada combinando CAP_SKILL_PIN | CAP_TYPED_ACTION | CAP_DUAL_FACTOR_BN254_TEE
+    v2_flags = CAP_SKILL_PIN | CAP_TYPED_ACTION | CAP_DUAL_FACTOR_BN254_TEE
+    v2_req = client.sign_request_v2(
         private_key=SIGNER_PK,
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
         nonce=42,
         prompt=PROMPT,
+        capability_flags=v2_flags,
         skill_id=skill_id,
         skill_hash=skill_hash,
+        action_type=ActionType.TOOL_CALL,
+        dapp_name="arkhe-dex",
+        proof_scheme_id=proof_scheme_id,
     )
-    assert skill_req.is_skill_bound is True
-    assert is_low_s_signature(skill_req.signature)
-    skill_cd = client.encode_execute_action(skill_req)
-    assert skill_cd.startswith(
-        "0x"
-        + Web3.keccak(
-            text="executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
-        )[:4].hex()
+    assert is_low_s_signature(v2_req.signature)
+    v2_cd = client.encode_execute_request_v2(v2_req)
+    assert v2_cd.startswith("0x") and len(v2_cd) > 10
+
+    v2_receipt_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=42,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=v2_flags,
+        action_type=ActionType.TOOL_CALL,
+        dapp_name="arkhe-dex",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
     )
+    assert len(v2_receipt_hash) == 32
+
+    # Helpers legados de hash continuam determinísticos
     skill_receipt_hash = compute_skill_bound_receipt_hash(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
@@ -727,25 +778,6 @@ def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
     )
     assert len(skill_receipt_hash) == 32
 
-    # 11-field executeTypedAction
-    typed_req = client.sign_typed_action(
-        private_key=SIGNER_PK,
-        proposal_hash=PROPOSAL_HASH,
-        model_id=MODEL_ID,
-        nonce=43,
-        prompt=PROMPT,
-        action_type=ActionType.TOOL_CALL,
-        dapp_name="arkhe-dex",
-        skill_hash=skill_hash,
-    )
-    assert is_low_s_signature(typed_req.signature)
-    typed_cd = client.encode_execute_typed_action(typed_req)
-    assert typed_cd.startswith(
-        "0x"
-        + Web3.keccak(
-            text="executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
-        )[:4].hex()
-    )
     typed_receipt_hash = compute_typed_receipt_hash(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
@@ -762,7 +794,7 @@ def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
     assert len(typed_receipt_hash) == 32
 
     # SafetyPlaneClient.evaluateAction fail-closed sem provider RPC conectado
-    signer_key = compute_signer_key(typed_req.signature_scheme, typed_req.pubkey)
+    signer_key = compute_signer_key(v2_req.signature_scheme, v2_req.pubkey)
     plane = SafetyPlaneClient(Web3(), safety_addr)
     assert plane.encode_evaluate_action(
         proposal_hash=PROPOSAL_HASH,
