@@ -631,6 +631,25 @@ fn run_journal_store_contract<J: ContractJournalHarness>(journal: &J) {
         ),
         Err(ContainmentRejection::LeaseExpired)
     );
+    // Expired lease cannot be promoted to InFlight via record_session.
+    assert!(matches!(
+        journal.try_record_session_for(
+            op_expired,
+            &lease_expired,
+            policy_digest,
+            clearance_1,
+            "sessions/expired-bypass",
+        ),
+        Err(JournalError::LeaseExpired { operation_id }) if operation_id == op_expired
+    ));
+    assert_eq!(
+        journal.lookup(&op_expired),
+        JournalLookup::Admitted {
+            operation_id: op_expired,
+            parameters_digest: params,
+            status: JournalStatus::Leased,
+        }
+    );
 
     // 4. Reconciliation lease resume from ManualReconciliationRequired and InFlight.
     let op_rec = ContentHash::hash(b"contract-op-reconcile");
