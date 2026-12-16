@@ -6,15 +6,17 @@ use arkhe_jules_core::{
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, default_model_weights_hash, run_sidecar_unix_server_with_shutdown,
-    AsyncSafetyPlane, SafetyPlaneSidecar, SidecarEvalRequest, SidecarEvalResponse,
-    UnixSafetyPlaneClient,
+    AsyncSafetyPlane, PeerAuthPolicy, SafetyEpochLease, SafetyEpochLeaseVerifier,
+    SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalRequest, SidecarEvalResponse,
+    UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
+use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use ed25519_dalek::SigningKey;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 fn build_benign_intent(seed: &[u8]) -> WorkIntent {
@@ -34,19 +36,54 @@ fn build_benign_intent(seed: &[u8]) -> WorkIntent {
     }
 }
 
+fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &SigningKey) {
+    let now = Timestamp::now().0 as u64;
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 1_000,
+        juno_block_time_secs: now,
+        juno_block_hash: "juno_hash_health_test".into(),
+        evm_proof_hash: "ab".repeat(32),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    lease.sign_with(key_id, lease_key);
+    SharedMemoryLeaseBus::new(lease_path)
+        .write_lease(&lease)
+        .expect("write signed safety epoch lease");
+}
+
 #[tokio::test]
 async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
     let dir = std::env::temp_dir().join(format!("arkhe-sidecar-health-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let socket_path = dir.join("safety.sock");
+    let lease_path = dir.join("lease.json");
+    let lease_key = SigningKey::from_bytes(&[0x62u8; 32]);
+    write_nominal_lease(&lease_path, "health-lease-v1", &lease_key);
+    let lease_verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("health-lease-v1", lease_key.verifying_key())
+            .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
+    );
 
-    let sidecar = Arc::new(SafetyPlaneSidecar::new(
-        "safety-plane-health-v1",
-        SigningKey::from_bytes(&[0x61u8; 32]),
-        PinnedSemanticClassifier::load_default().unwrap(),
-        60,
-    ));
+    let sidecar = Arc::new(
+        SafetyPlaneSidecar::new(
+            "safety-plane-health-v1",
+            SigningKey::from_bytes(&[0x61u8; 32]),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+        )
+        .with_lease_verifier(lease_verifier),
+    );
     let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
     let mode = std::fs::metadata(&socket_path)
         .unwrap()
@@ -55,10 +92,12 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
     let (shutdown_trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
     let server_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
+        auth,
         shutdown,
         Duration::from_secs(5),
     ));
@@ -99,18 +138,15 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         intent: build_benign_intent(b"health-drain-2"),
         policy_digest,
     };
-    let payload = serde_json::to_vec(&req).unwrap();
-    let len = u32::try_from(payload.len()).unwrap();
-    inflight.write_all(&len.to_be_bytes()).await.unwrap();
+    let payload = encode_json_line(&req).unwrap();
     inflight.write_all(&payload).await.unwrap();
     inflight.flush().await.unwrap();
 
-    let mut len_buf = [0u8; 4];
-    inflight.read_exact(&mut len_buf).await.unwrap();
-    let resp_len = u32::from_be_bytes(len_buf) as usize;
-    let mut resp_buf = vec![0u8; resp_len];
-    inflight.read_exact(&mut resp_buf).await.unwrap();
-    let eval_resp: SidecarEvalResponse = serde_json::from_slice(&resp_buf).unwrap();
+    let mut reader = BufReader::new(inflight);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await.unwrap();
+    assert!(n > 0);
+    let eval_resp: SidecarEvalResponse = decode_json_line(&resp_line).unwrap();
     assert!(matches!(eval_resp, SidecarEvalResponse::Cleared(_)));
 
     let report = server_handle
@@ -137,6 +173,10 @@ async fn out_of_process_sidecar_answers_health_opens_zero_tcp_sockets_and_exits_
 
     let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
     let key_hex = hex::encode(signing_key.to_bytes());
+    let lease_path = dir.join("lease.json");
+    let lease_key = SigningKey::from_bytes(&[0x78u8; 32]);
+    let lease_vk_hex = hex::encode(lease_key.verifying_key().to_bytes());
+    write_nominal_lease(&lease_path, "sigterm-lease-v1", &lease_key);
     let weights_hash = default_model_weights_hash();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"))
@@ -148,6 +188,12 @@ async fn out_of_process_sidecar_answers_health_opens_zero_tcp_sockets_and_exits_
         .arg(&key_hex)
         .arg("--expected-weights-hash")
         .arg(weights_hash.to_string())
+        .arg("--lease-path")
+        .arg(&lease_path)
+        .arg("--lease-key-id")
+        .arg("sigterm-lease-v1")
+        .arg("--lease-verifying-key-hex")
+        .arg(&lease_vk_hex)
         .spawn()
         .expect("spawn arkhe-jules-safety-sidecar binary");
 
