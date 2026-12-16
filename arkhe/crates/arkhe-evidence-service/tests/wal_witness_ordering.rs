@@ -39,7 +39,6 @@ fn unwritable_wal_path_preserves_witness_state_and_allows_clean_recovery() {
             w3.trusted_descriptor(),
         ],
         witness_quorum_threshold: 2,
-        pinned_vendor_root_certs_der_hex: vec![],
     };
     let quorum = Arc::new(
         WitnessQuorumAnchor::new(
@@ -116,7 +115,6 @@ fn quorum_rejects_equivocating_checkpoint_across_all_witnesses() {
             w3.trusted_descriptor(),
         ],
         witness_quorum_threshold: 2,
-        pinned_vendor_root_certs_der_hex: vec![],
     };
     let quorum = WitnessQuorumAnchor::new(
         vec![

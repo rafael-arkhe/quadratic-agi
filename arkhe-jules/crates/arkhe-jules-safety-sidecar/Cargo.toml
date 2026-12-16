@@ -15,6 +15,7 @@ arkhe-health = { workspace = true }
 arkhe-jules-core = { workspace = true }
 arkhe-jules-kernel = { workspace = true }
 arkhe-safety-lease-core = { workspace = true }
+arkhe-safety-protocol = { workspace = true }
 arkhe-supervisor = { workspace = true }
 aho-corasick = { workspace = true }
 anyhow = { workspace = true }

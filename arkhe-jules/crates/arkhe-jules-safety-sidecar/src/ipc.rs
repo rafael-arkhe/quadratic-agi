@@ -5,9 +5,11 @@ use crate::{
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
+use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use async_trait::async_trait;
-use std::os::unix::fs::PermissionsExt;
+use std::collections::HashSet;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,40 +21,57 @@ pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn read_frame<R: AsyncRead + Unpin>(
+/// Política de autenticação de peers Unix via `SO_PEERCRED`.
+#[derive(Debug, Clone)]
+pub struct PeerAuthPolicy {
+    allowed_uids: HashSet<u32>,
+}
+
+impl PeerAuthPolicy {
+    pub fn from_uids(uids: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            allowed_uids: uids.into_iter().collect(),
+        }
+    }
+
+    pub fn current_process_uid() -> Result<Self, std::io::Error> {
+        let uid = std::fs::metadata("/proc/self")?.uid();
+        Ok(Self::from_uids([uid]))
+    }
+
+    pub fn is_allowed(&self, uid: u32) -> bool {
+        self.allowed_uids.contains(&uid)
+    }
+}
+
+async fn read_json_line<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
     timeout: Duration,
-) -> Result<Vec<u8>, SidecarError> {
-    let mut len_buf = [0u8; 4];
-    tokio::time::timeout(timeout, reader.read_exact(&mut len_buf))
+) -> Result<String, SidecarError> {
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut line = String::new();
+    let n = tokio::time::timeout(timeout, limited.read_line(&mut line))
         .await
         .map_err(|_| SidecarError::Timeout)??;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > max_bytes {
-        return Err(SidecarError::InvalidFrame(len));
+    if n == 0 || n > max_bytes {
+        return Err(SidecarError::InvalidFrame(n));
     }
-    let mut payload = vec![0u8; len];
-    tokio::time::timeout(timeout, reader.read_exact(&mut payload))
-        .await
-        .map_err(|_| SidecarError::Timeout)??;
-    Ok(payload)
+    Ok(line)
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(
+async fn write_json_line<W: AsyncWrite + Unpin, T: serde::Serialize>(
     writer: &mut W,
-    payload: &[u8],
+    msg: &T,
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<(), SidecarError> {
-    if payload.is_empty() || payload.len() > max_bytes {
-        return Err(SidecarError::InvalidFrame(payload.len()));
+    let encoded = encode_json_line(msg).map_err(|e| SidecarError::Protocol(e.to_string()))?;
+    if encoded.is_empty() || encoded.len() > max_bytes {
+        return Err(SidecarError::InvalidFrame(encoded.len()));
     }
-    let len =
-        u32::try_from(payload.len()).map_err(|_| SidecarError::InvalidFrame(payload.len()))?;
     tokio::time::timeout(timeout, async {
-        writer.write_all(&len.to_be_bytes()).await?;
-        writer.write_all(payload).await?;
+        writer.write_all(&encoded).await?;
         writer.flush().await?;
         Ok::<(), std::io::Error>(())
     })
@@ -61,12 +80,22 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Binds a restricted (`0o600`) Unix domain socket for the out-of-process safety sidecar.
+/// Binds a restricted (`0o600`) Unix domain socket for the out-of-process safety sidecar,
+/// securing the socket parent directory with mode `0o700` prior to `bind`.
 /// No network sockets are ever opened (CG-7 isolation).
 pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, SidecarError> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let current_uid = std::fs::metadata("/proc/self")?.uid();
+            if std::fs::metadata(parent)?.uid() == current_uid {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
     }
     if socket_path.exists() {
@@ -89,64 +118,34 @@ pub fn build_sidecar_health_registry(sidecar: &Arc<SafetyPlaneSidecar>) -> Healt
 async fn handle_sidecar_connection(
     mut stream: UnixStream,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     health: Arc<HealthRegistry>,
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) {
-    let mut first = [0u8; 1];
-    let read_first = tokio::time::timeout(io_timeout, stream.read_exact(&mut first)).await;
-    if !matches!(read_first, Ok(Ok(_))) {
-        return;
-    }
-
-    // Sonda NDJSON (ex.: `arkhe-health-agent` via `UnixProber`: `{"command":"health"}\n`).
-    if first[0] == b'{' {
-        let (read_half, mut write_half) = stream.into_split();
-        let mut reader = BufReader::new(read_half);
-        let mut rest = Vec::new();
-        let read_line = tokio::time::timeout(io_timeout, reader.read_until(b'\n', &mut rest)).await;
-        if !matches!(read_line, Ok(Ok(_))) || rest.len() >= MAX_IPC_FRAME_BYTES {
+    let cred = match stream.peer_cred() {
+        Ok(cred) => cred,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read SO_PEERCRED on sidecar Unix socket");
             return;
         }
-        let mut line = Vec::with_capacity(1 + rest.len());
-        line.push(first[0]);
-        line.extend_from_slice(&rest);
-        if let Ok(HealthIpcRequest::Health) = serde_json::from_slice(&line) {
-            let report = health.readiness().await;
-            let resp = HealthIpcResponse::from_report(report);
-            if let Ok(mut payload) = serde_json::to_vec(&resp) {
-                payload.push(b'\n');
-                let _ = tokio::time::timeout(io_timeout, async {
-                    write_half.write_all(&payload).await?;
-                    write_half.flush().await
-                })
-                .await;
-            }
-        }
+    };
+    let peer_uid = cred.uid();
+    if !auth.is_allowed(peer_uid) {
+        tracing::warn!(
+            peer_uid,
+            peer_pid = ?cred.pid(),
+            "rejected unauthorized IPC peer on arkhe-jules-safety-sidecar"
+        );
         return;
     }
 
-    // Quadro binário com prefixo de comprimento u32 big-endian (cliente `UnixSafetyPlaneClient`).
-    let mut rest_len = [0u8; 3];
-    if !matches!(
-        tokio::time::timeout(io_timeout, stream.read_exact(&mut rest_len)).await,
-        Ok(Ok(_))
-    ) {
-        return;
-    }
-    let len = u32::from_be_bytes([first[0], rest_len[0], rest_len[1], rest_len[2]]) as usize;
-    if len == 0 || len > MAX_IPC_FRAME_BYTES {
-        return;
-    }
-    let mut req_bytes = vec![0u8; len];
-    if !matches!(
-        tokio::time::timeout(io_timeout, stream.read_exact(&mut req_bytes)).await,
-        Ok(Ok(_))
-    ) {
-        return;
-    }
+    let req_line = match read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await {
+        Ok(line) => line,
+        Err(_) => return,
+    };
 
-    let req: SidecarIpcRequest = match serde_json::from_slice(&req_bytes) {
+    let req: SidecarIpcRequest = match decode_json_line(&req_line) {
         Ok(r) => r,
         Err(_) => return,
     };
@@ -155,10 +154,7 @@ async fn handle_sidecar_connection(
         SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
             let report = health.readiness().await;
             let resp = HealthIpcResponse::from_report(report);
-            if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-                let _ =
-                    write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES, io_timeout).await;
-            }
+            let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
         }
         SidecarIpcRequest::Evaluate(eval_req) => {
             let permit =
@@ -187,10 +183,7 @@ async fn handle_sidecar_connection(
                 }
             };
             drop(permit);
-            if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-                let _ =
-                    write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES, io_timeout).await;
-            }
+            let _ = write_json_line(&mut stream, &resp, MAX_IPC_FRAME_BYTES, io_timeout).await;
         }
     }
 }
@@ -198,6 +191,7 @@ async fn handle_sidecar_connection(
 async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     shutdown: ShutdownToken,
     drain_timeout: Duration,
     eval_semaphore: Arc<Semaphore>,
@@ -211,10 +205,18 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
         drain_timeout,
         move |stream, health| {
             let sidecar = Arc::clone(&sidecar);
+            let auth = Arc::clone(&auth);
             let eval_semaphore = Arc::clone(&eval_semaphore);
             async move {
-                handle_sidecar_connection(stream, sidecar, health, eval_semaphore, io_timeout)
-                    .await;
+                handle_sidecar_connection(
+                    stream,
+                    sidecar,
+                    auth,
+                    health,
+                    eval_semaphore,
+                    io_timeout,
+                )
+                .await;
             }
         },
         || async {},
@@ -227,6 +229,7 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
 pub(crate) async fn run_sidecar_unix_server_with_semaphore(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) -> Result<(), SidecarError> {
@@ -234,6 +237,7 @@ pub(crate) async fn run_sidecar_unix_server_with_semaphore(
     let _report = run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
         sidecar,
+        auth,
         shutdown,
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
         eval_semaphore,
@@ -250,6 +254,7 @@ pub(crate) async fn run_sidecar_unix_server_with_semaphore(
 pub async fn run_sidecar_unix_server_with_shutdown(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     shutdown: ShutdownToken,
     drain_timeout: Duration,
 ) -> Result<UnixIpcLifecycleReport, SidecarError> {
@@ -257,6 +262,7 @@ pub async fn run_sidecar_unix_server_with_shutdown(
     run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
         sidecar,
+        auth,
         shutdown,
         drain_timeout,
         eval_semaphore,
@@ -270,10 +276,12 @@ pub async fn run_sidecar_unix_server_with_shutdown(
 pub async fn run_sidecar_unix_server(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
 ) -> Result<(), SidecarError> {
     let _report = run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
+        auth,
         ShutdownToken::with_os_signals(),
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
     )
@@ -282,7 +290,8 @@ pub async fn run_sidecar_unix_server(
 }
 
 /// Fail-closed Unix domain socket client communicating with the isolated out-of-process
-/// `arkhe-jules-safety-sidecar` binary with a strict request timeout.
+/// `arkhe-jules-safety-sidecar` binary using canonical newline-delimited JSON framing
+/// (`arkhe-safety-protocol`) and a strict request timeout.
 #[derive(Debug, Clone)]
 pub struct UnixSafetyPlaneClient {
     socket_path: PathBuf,
@@ -302,10 +311,16 @@ impl UnixSafetyPlaneClient {
         let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket_path))
             .await
             .map_err(|_| SidecarError::Timeout)??;
-        let req_bytes = serde_json::to_vec(&HealthIpcRequest::Health)?;
-        write_frame(&mut stream, &req_bytes, MAX_IPC_FRAME_BYTES, self.timeout).await?;
-        let resp_bytes = read_frame(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
-        let resp: HealthIpcResponse = serde_json::from_slice(&resp_bytes)?;
+        write_json_line(
+            &mut stream,
+            &HealthIpcRequest::Health,
+            MAX_IPC_FRAME_BYTES,
+            self.timeout,
+        )
+        .await?;
+        let resp_line = read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
+        let resp: HealthIpcResponse =
+            decode_json_line(&resp_line).map_err(|e| SidecarError::Protocol(e.to_string()))?;
         Ok(resp)
     }
 
@@ -326,10 +341,10 @@ impl UnixSafetyPlaneClient {
             intent: intent.clone(),
             policy_digest: *policy_digest,
         };
-        let req_bytes = serde_json::to_vec(&req)?;
-        write_frame(&mut stream, &req_bytes, MAX_IPC_FRAME_BYTES, self.timeout).await?;
-        let resp_bytes = read_frame(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
-        let resp: SidecarEvalResponse = serde_json::from_slice(&resp_bytes)?;
+        write_json_line(&mut stream, &req, MAX_IPC_FRAME_BYTES, self.timeout).await?;
+        let resp_line = read_json_line(&mut stream, MAX_IPC_FRAME_BYTES, self.timeout).await?;
+        let resp: SidecarEvalResponse =
+            decode_json_line(&resp_line).map_err(|e| SidecarError::Protocol(e.to_string()))?;
         Ok(resp)
     }
 }
