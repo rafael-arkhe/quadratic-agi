@@ -64,6 +64,7 @@ arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491
 arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "dfc13f3308da2f2d35baa3dc3cf66ea1a90a4265" }
 
 # Dependências externas unificadas
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1.5"
