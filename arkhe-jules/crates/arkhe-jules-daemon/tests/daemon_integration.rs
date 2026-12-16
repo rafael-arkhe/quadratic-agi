@@ -172,6 +172,7 @@ struct MockSessionExecutor {
     wait_started: Option<Arc<Notify>>,
     wait_release: Option<Arc<Notify>>,
     poll_statuses: Mutex<HashMap<String, RemoteSessionStatus>>,
+    vm_attestation_override: Mutex<Option<Option<String>>>,
 }
 
 #[allow(dead_code)]
@@ -186,7 +187,12 @@ impl MockSessionExecutor {
             wait_started: None,
             wait_release: None,
             poll_statuses: Mutex::new(HashMap::new()),
+            vm_attestation_override: Mutex::new(None),
         }
+    }
+
+    fn set_vm_attestation_override(&self, value: Option<Option<String>>) {
+        *self.vm_attestation_override.lock().unwrap() = value;
     }
 
     fn set_create_mode(&self, mode: CreateMode) {
@@ -252,7 +258,13 @@ impl SessionExecutor for MockSessionExecutor {
             release.notified().await;
         }
         match self.wait_mode.lock().unwrap().clone() {
-            WaitMode::Ok => Ok(mock_executed_session(session_name)),
+            WaitMode::Ok => {
+                let mut executed = mock_executed_session(session_name);
+                if let Some(override_att) = self.vm_attestation_override.lock().unwrap().clone() {
+                    executed.vm_attestation = override_att;
+                }
+                Ok(executed)
+            }
             WaitMode::PostDispatchError(msg) => Err(SessionExecutionError::PostDispatchFailed(msg)),
         }
     }
@@ -271,9 +283,11 @@ impl SessionExecutor for MockSessionExecutor {
         {
             return Ok(status);
         }
-        Ok(RemoteSessionStatus::Completed(mock_executed_session(
-            session_name,
-        )))
+        let mut executed = mock_executed_session(session_name);
+        if let Some(override_att) = self.vm_attestation_override.lock().unwrap().clone() {
+            executed.vm_attestation = override_att;
+        }
+        Ok(RemoteSessionStatus::Completed(executed))
     }
 }
 
@@ -328,6 +342,7 @@ struct MockDiffVerifier {
     verifier_key: SigningKey,
     should_pass: AtomicBool,
     tamper_diff_digest: AtomicBool,
+    fail_with_error: AtomicBool,
 }
 
 impl MockDiffVerifier {
@@ -336,6 +351,7 @@ impl MockDiffVerifier {
             verifier_key,
             should_pass: AtomicBool::new(true),
             tamper_diff_digest: AtomicBool::new(false),
+            fail_with_error: AtomicBool::new(false),
         }
     }
 }
@@ -346,6 +362,11 @@ impl DiffVerifier for MockDiffVerifier {
         &self,
         req: &VerificationRequest,
     ) -> Result<VerificationBundle, VerifierError> {
+        if self.fail_with_error.load(Ordering::SeqCst) {
+            return Err(VerifierError::CommandExecFailed(
+                "mock diff verifier command failure".into(),
+            ));
+        }
         let passed = self.should_pass.load(Ordering::SeqCst);
         let diff_digest = if self.tamper_diff_digest.load(Ordering::SeqCst) {
             ContentHash::hash(b"forged-other-diff")

@@ -8,7 +8,7 @@ use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use async_trait::async_trait;
 use std::collections::HashSet;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +20,7 @@ pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Peer authentication policy enforced on sidecar Unix domain socket connections via `SO_PEERCRED`.
+/// Política de autenticação de peers Unix via `SO_PEERCRED`.
 #[derive(Debug, Clone)]
 pub struct PeerAuthPolicy {
     allowed_uids: HashSet<u32>,
@@ -90,8 +90,16 @@ async fn write_frame<W: AsyncWrite + Unpin>(
 pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, SidecarError> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let current_uid = std::fs::metadata("/proc/self")?.uid();
+            if std::fs::metadata(parent)?.uid() == current_uid {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
             let mode = std::fs::metadata(parent)?.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 return Err(SidecarError::Io(std::io::Error::new(
@@ -146,7 +154,6 @@ async fn handle_sidecar_connection(
         );
         return;
     }
-
     let mut first = [0u8; 1];
     let read_first = tokio::time::timeout(io_timeout, stream.read_exact(&mut first)).await;
     if !matches!(read_first, Ok(Ok(_))) {
@@ -290,10 +297,10 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
 pub(crate) async fn run_sidecar_unix_server_with_semaphore(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    peer_auth: Arc<PeerAuthPolicy>,
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) -> Result<(), SidecarError> {
-    let peer_auth = Arc::new(PeerAuthPolicy::current_process_uid()?);
     let (_trigger, shutdown) = ShutdownToken::pair();
     let _report = run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
@@ -332,17 +339,16 @@ pub async fn run_sidecar_unix_server_with_peer_auth(
 }
 
 /// Executa o servidor IPC Unix do sidecar sob `arkhe_supervisor::serve_unix_ipc_with_lifecycle`,
-/// garantindo autenticação `SO_PEERCRED` (UID do processo atual), rastreamento `JoinSet`,
-/// drenagem limitada, limpeza de socket verificada por inode e isolamento completo sem TCP (CG-7).
+/// garantindo autenticação `SO_PEERCRED`, rastreamento `JoinSet`, drenagem limitada,
+/// limpeza de socket verificada por inode e isolamento completo sem TCP (CG-7).
 pub async fn run_sidecar_unix_server_with_shutdown(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     shutdown: ShutdownToken,
     drain_timeout: Duration,
 ) -> Result<UnixIpcLifecycleReport, SidecarError> {
-    let peer_auth = Arc::new(PeerAuthPolicy::current_process_uid()?);
-    run_sidecar_unix_server_with_peer_auth(listener, sidecar, peer_auth, shutdown, drain_timeout)
-        .await
+    run_sidecar_unix_server_with_peer_auth(listener, sidecar, auth, shutdown, drain_timeout).await
 }
 
 /// Runs the Unix domain socket accept loop for the out-of-process safety-plane sidecar
@@ -350,10 +356,12 @@ pub async fn run_sidecar_unix_server_with_shutdown(
 pub async fn run_sidecar_unix_server(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
 ) -> Result<(), SidecarError> {
     let _report = run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
+        auth,
         ShutdownToken::with_os_signals(),
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
     )

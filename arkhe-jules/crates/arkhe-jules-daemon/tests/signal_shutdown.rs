@@ -1,7 +1,8 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
     DaemonRequest, DaemonResponse, Did, ExecutedTestSummary, RequestIdentity, RunSessionRequest,
-    Timestamp, VerificationBundle, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
+    SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
+    MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, bind_restricted_unix_listener, derive_request_identity, read_frame,
@@ -15,8 +16,9 @@ use arkhe_jules_kernel::{
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, default_model_weights_hash, run_sidecar_unix_server,
-    SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus,
-    DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    PeerAuthPolicy as SidecarPeerAuthPolicy, SafetyEpochLease, SafetyEpochLeaseVerifier,
+    SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    SAFETY_EPOCH_LEASE_VERSION,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -99,6 +101,48 @@ impl DiffVerifier for MockDiffVerifier {
 struct DelayedExecutor {
     entered: Arc<Notify>,
     release: Arc<Notify>,
+    verifier_key: SigningKey,
+}
+
+fn signed_attestation(session_name: &str, diff: &str, verifier_key: &SigningKey) -> String {
+    let mut quote = SessionAttestationQuote {
+        session_name: session_name.to_string(),
+        provider: "jules-mock-tee".into(),
+        quote_digest: ContentHash::hash(format!("quote:{session_name}").as_bytes()),
+        diff_digest: ContentHash::hash(diff.as_bytes()),
+        issued_at: Timestamp::now(),
+        signer_key_id: VERIFIER_ID.into(),
+        signature_hex: String::new(),
+    };
+    let payload = quote.signing_payload().unwrap();
+    let sig = verifier_key.sign(payload.as_bytes());
+    quote.signature_hex = hex::encode(sig.to_bytes());
+    quote.canonical_json().unwrap()
+}
+
+fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &SigningKey) {
+    let now = Timestamp::now().0 as u64;
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 1_000,
+        juno_block_time_secs: now,
+        juno_block_hash: "juno_hash_sigterm_test".into(),
+        evm_proof_hash: "ab".repeat(32),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    lease.sign_with(key_id, lease_key);
+    SharedMemoryLeaseBus::new(lease_path)
+        .write_lease(&lease)
+        .expect("write signed safety epoch lease");
 }
 
 #[async_trait]
@@ -122,10 +166,12 @@ impl SessionExecutor for DelayedExecutor {
     ) -> Result<ExecutedSession, SessionExecutionError> {
         self.entered.notify_waiters();
         self.release.notified().await;
+        let diff = "diff --git a/a b/a\n+ok\n".to_string();
+        let attestation = signed_attestation(session_name, &diff, &self.verifier_key);
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "ok"}),
-            diff: "diff --git a/a b/a\n+ok\n".into(),
+            diff,
             diff_source: "mock".into(),
             tests: vec![JulesTestResult {
                 command: "cargo test".into(),
@@ -133,7 +179,7 @@ impl SessionExecutor for DelayedExecutor {
                 stderr: String::new(),
                 exit_code: 0,
             }],
-            vm_attestation: Some("mock".into()),
+            vm_attestation: Some(attestation),
             completed_at: Timestamp::from_secs(1_700_000_050),
         })
     }
@@ -142,13 +188,15 @@ impl SessionExecutor for DelayedExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
+        let diff = "diff --git a/a b/a\n+ok\n".to_string();
+        let attestation = signed_attestation(session_name, &diff, &self.verifier_key);
         Ok(RemoteSessionStatus::Completed(ExecutedSession {
             session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "ok"}),
-            diff: "diff --git a/a b/a\n+ok\n".into(),
+            diff,
             diff_source: "mock".into(),
             tests: vec![],
-            vm_attestation: Some("mock".into()),
+            vm_attestation: Some(attestation),
             completed_at: Timestamp::from_secs(1_700_000_050),
         }))
     }
@@ -166,46 +214,24 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let sp_dir = std::env::temp_dir().join(format!("{unique}-sp"));
     std::fs::create_dir_all(&sp_dir).unwrap();
     let safety_plane_socket_path = sp_dir.join("safety-plane.sock");
+    let lease_path = sp_dir.join("safety-epoch-lease.json");
 
     let root_key = SigningKey::from_bytes(&[11u8; 32]);
     let approver_key = SigningKey::from_bytes(&[22u8; 32]);
     let worker_key = SigningKey::from_bytes(&[33u8; 32]);
     let verifier_key = SigningKey::from_bytes(&[44u8; 32]);
     let safety_plane_key = SigningKey::from_bytes(&[55u8; 32]);
-    let lease_key = SigningKey::from_bytes(&[0x91u8; 32]);
+    let lease_key = SigningKey::from_bytes(&[66u8; 32]);
     let policy_digest = ContentHash::hash(b"v1");
 
-    let lease_path = sp_dir.join("safety-epoch-lease.json");
-    let lease_bus = SharedMemoryLeaseBus::new(&lease_path);
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let mut lease = SafetyEpochLease {
-        version: SAFETY_EPOCH_LEASE_VERSION,
-        epoch_id: 1,
-        juno_block_height: 100,
-        juno_block_time_secs: now_secs,
-        juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
-            .into(),
-        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
-        global_estop: false,
-        safety_veto_active: false,
-        local_estop_revoked: false,
-        revocation_reason: None,
-        issued_at_unix_secs: now_secs,
-        ttl_secs: 600,
-        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
-        threshold: 1,
-        signatures: vec![],
-    };
-    lease.sign_with("lease-signer-v1", &lease_key);
-    lease_bus.write_lease(&lease).unwrap();
+    write_nominal_lease(&lease_path, "juno-validator-sigterm-1", &lease_key);
     let lease_verifier = Arc::new(
-        SafetyEpochLeaseVerifier::with_single_key("lease-signer-v1", lease_key.verifying_key())
-            .with_bus(lease_bus),
+        SafetyEpochLeaseVerifier::with_single_key(
+            "juno-validator-sigterm-1",
+            lease_key.verifying_key(),
+        )
+        .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
     );
-
     let sidecar = Arc::new(SafetyPlaneSidecar::new(
         SAFETY_PLANE_ID,
         safety_plane_key.clone(),
@@ -215,7 +241,12 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     ));
 
     let sp_listener = bind_sidecar_unix_listener(&safety_plane_socket_path).unwrap();
-    let _sidecar_server = tokio::spawn(run_sidecar_unix_server(sp_listener, sidecar.clone()));
+    let sp_auth = Arc::new(SidecarPeerAuthPolicy::current_process_uid().unwrap());
+    let _sidecar_server = tokio::spawn(run_sidecar_unix_server(
+        sp_listener,
+        sidecar.clone(),
+        sp_auth,
+    ));
     let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &safety_plane_socket_path,
         DEFAULT_SAFETY_PLANE_TIMEOUT,
@@ -260,6 +291,7 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let executor = Arc::new(DelayedExecutor {
         entered: entered.clone(),
         release: release.clone(),
+        verifier_key: verifier_key.clone(),
     });
     let diff_verifier = Arc::new(MockDiffVerifier { verifier_key });
     let journal = Arc::new(AsyncSqliteJournal::open(&journal_path).unwrap());
@@ -367,6 +399,8 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
         "Unix socket file must be deleted after SIGTERM"
     );
 
+    let _ = std::fs::remove_file(&lease_path);
+    let _ = std::fs::remove_file(&safety_plane_socket_path);
     let _ = std::fs::remove_file(&journal_path);
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));

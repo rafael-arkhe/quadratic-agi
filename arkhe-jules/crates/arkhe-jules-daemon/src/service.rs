@@ -852,6 +852,32 @@ pub fn derive_request_identity(
     }
 }
 
+/// Parses and cryptographically verifies a remote `SessionAttestationQuote` against
+/// `keys` (`SignerRole::Verifier`), checking `session_name`, `diff_digest`, non-zero
+/// `quote_digest`, and the Ed25519 signature over `signing_payload()`.
+/// Returns `None` on any parse, binding, or signature failure so callers fail closed.
+pub fn verify_session_attestation(
+    keys: &TrustedKeyRegistry,
+    raw_attestation: Option<&str>,
+    expected_session_name: &str,
+    expected_diff_digest: ContentHash,
+) -> Option<String> {
+    let raw = raw_attestation?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let quote: SessionAttestationQuote = serde_json::from_str(raw).ok()?;
+    verify_session_attestation_quote(
+        &quote,
+        expected_session_name,
+        expected_diff_digest,
+        keys,
+        Timestamp::now(),
+    )
+    .ok()?;
+    quote.canonical_json().ok()
+}
+
 /// Privileged containment daemon service owning the verified trust root,
 /// actor-backed WAL-mode `AsyncSqliteJournal`, external KMS `WorkerSigner`,
 /// out-of-process `AsyncSafetyPlane`, optional `DiffVerifier`, and `SessionExecutor`.
@@ -1084,11 +1110,16 @@ impl DaemonService {
         self
     }
 
+    /// Configures the minimum number of distinct `SignerRole::Approver` signatures required
+    /// to promote an `AwaitingReview` operation to `Completed` (clamped to at least 1).
     pub fn with_promotion_min_signers(mut self, min_signers: usize) -> Self {
         self.promotion_min_signers = min_signers.max(1);
         self
     }
 
+    pub fn promotion_min_signers(&self) -> usize {
+        self.promotion_min_signers
+    }
     pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
         self.reconcile_poll_timeout = timeout;
         self.sync_actor_config();
@@ -2059,7 +2090,6 @@ impl DaemonService {
                 signature: sig_bytes,
             });
         }
-
         let entry = match self.journal.get_entry(&op_id).await {
             Ok(Some(entry)) => entry,
             Ok(None) => {
@@ -2082,6 +2112,38 @@ impl DaemonService {
                 message: format!(
                     "operation {op_id} cannot be promoted from status {:?}",
                     entry.status
+                ),
+            };
+        }
+
+        let Some(req_bytes) = entry.request_payload.as_deref() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing stored request_payload"),
+            };
+        };
+        let stored_req: StoredDaemonRequest = match serde_json::from_slice(req_bytes) {
+            Ok(r) => r,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_corrupt".into(),
+                    message: format!("failed to decode stored request_payload: {err}"),
+                };
+            }
+        };
+        let intent = stored_req.to_intent();
+        if intent.operation_id() != op_id || intent.parameters_digest() != entry.parameters_digest {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} stored request_payload digest mismatch"),
+            };
+        }
+        if stored_req.policy_digest != self.policy_digest {
+            return DaemonResponse::Error {
+                code: "policy_digest_mismatch".into(),
+                message: format!(
+                    "operation {op_id} stored request policy_digest {} differs from active daemon policy_digest {}",
+                    stored_req.policy_digest, self.policy_digest
                 ),
             };
         }
@@ -2152,37 +2214,6 @@ impl DaemonService {
             }
         };
 
-        let Some(req_bytes) = entry.request_payload.as_deref() else {
-            return DaemonResponse::Error {
-                code: "journal_corrupt".into(),
-                message: format!("operation {op_id} is missing stored request_payload"),
-            };
-        };
-        let stored_req: StoredDaemonRequest = match serde_json::from_slice(req_bytes) {
-            Ok(r) => r,
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "journal_corrupt".into(),
-                    message: format!("failed to decode stored request_payload: {err}"),
-                };
-            }
-        };
-        if stored_req.policy_digest != policy_digest {
-            return DaemonResponse::Error {
-                code: "policy_digest_mismatch".into(),
-                message: format!(
-                    "operation {op_id} stored request policy_digest {} differs from active daemon policy_digest {policy_digest}",
-                    stored_req.policy_digest
-                ),
-            };
-        }
-        let intent = stored_req.to_intent();
-        if intent.operation_id() != op_id || intent.parameters_digest() != entry.parameters_digest {
-            return DaemonResponse::Error {
-                code: "journal_corrupt".into(),
-                message: format!("operation {op_id} stored request_payload digest mismatch"),
-            };
-        }
         if targets_safety_plane_override(&intent) {
             return DaemonResponse::Error {
                 code: "promotion_rejected".into(),

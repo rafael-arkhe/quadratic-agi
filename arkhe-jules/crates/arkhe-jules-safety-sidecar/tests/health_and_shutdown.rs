@@ -6,9 +6,9 @@ use arkhe_jules_core::{
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, default_model_weights_hash, run_sidecar_unix_server_with_shutdown,
-    AsyncSafetyPlane, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyPlaneSidecar,
-    SharedMemoryLeaseBus, SidecarEvalRequest, SidecarEvalResponse, UnixSafetyPlaneClient,
-    DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    AsyncSafetyPlane, PeerAuthPolicy, SafetyEpochLease, SafetyEpochLeaseVerifier,
+    SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalRequest, SidecarEvalResponse,
+    UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
 use ed25519_dalek::SigningKey;
 use std::os::unix::fs::PermissionsExt;
@@ -35,45 +35,29 @@ fn build_benign_intent(seed: &[u8]) -> WorkIntent {
     }
 }
 
-fn write_test_lease(
-    dir: &std::path::Path,
-) -> (
-    std::path::PathBuf,
-    SigningKey,
-    Arc<SafetyEpochLeaseVerifier>,
-) {
-    let lease_key = SigningKey::from_bytes(&[0x91u8; 32]);
-    let lease_path = dir.join("safety-epoch-lease.json");
-    let bus = SharedMemoryLeaseBus::new(&lease_path);
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &SigningKey) {
+    let now = Timestamp::now().0 as u64;
     let mut lease = SafetyEpochLease {
         version: SAFETY_EPOCH_LEASE_VERSION,
         epoch_id: 1,
-        juno_block_height: 100,
-        juno_block_time_secs: now_secs,
-        juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
-            .into(),
-        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        juno_block_height: 1_000,
+        juno_block_time_secs: now,
+        juno_block_hash: "juno_hash_health_test".into(),
+        evm_proof_hash: "ab".repeat(32),
         global_estop: false,
         safety_veto_active: false,
         local_estop_revoked: false,
         revocation_reason: None,
-        issued_at_unix_secs: now_secs,
-        ttl_secs: 600,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
         max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
         threshold: 1,
-        signatures: vec![],
+        signatures: Vec::new(),
     };
-    lease.sign_with("lease-signer-v1", &lease_key);
-    bus.write_lease(&lease).unwrap();
-    let verifier = Arc::new(
-        SafetyEpochLeaseVerifier::with_single_key("lease-signer-v1", lease_key.verifying_key())
-            .with_bus(bus),
-    );
-    (lease_path, lease_key, verifier)
+    lease.sign_with(key_id, lease_key);
+    SharedMemoryLeaseBus::new(lease_path)
+        .write_lease(&lease)
+        .expect("write signed safety epoch lease");
 }
 
 #[tokio::test]
@@ -82,7 +66,13 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let socket_path = dir.join("safety.sock");
-    let (_lease_path, _lease_key, lease_verifier) = write_test_lease(&dir);
+    let lease_path = dir.join("lease.json");
+    let lease_key = SigningKey::from_bytes(&[0x62u8; 32]);
+    write_nominal_lease(&lease_path, "health-lease-v1", &lease_key);
+    let lease_verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("health-lease-v1", lease_key.verifying_key())
+            .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
+    );
 
     let sidecar = Arc::new(SafetyPlaneSidecar::new(
         "safety-plane-health-v1",
@@ -99,10 +89,12 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
     let (shutdown_trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
     let server_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
+        auth,
         shutdown,
         Duration::from_secs(5),
     ));
@@ -181,9 +173,11 @@ async fn out_of_process_sidecar_answers_health_opens_zero_tcp_sockets_and_exits_
 
     let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
     let key_hex = hex::encode(signing_key.to_bytes());
+    let lease_path = dir.join("lease.json");
+    let lease_key = SigningKey::from_bytes(&[0x78u8; 32]);
+    let lease_vk_hex = hex::encode(lease_key.verifying_key().to_bytes());
+    write_nominal_lease(&lease_path, "sigterm-lease-v1", &lease_key);
     let weights_hash = default_model_weights_hash();
-    let (lease_path, lease_key, _verifier) = write_test_lease(&dir);
-    let lease_vk_hex = hex::encode(lease_key.verifying_key().as_bytes());
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"))
         .arg("--socket")
@@ -196,6 +190,8 @@ async fn out_of_process_sidecar_answers_health_opens_zero_tcp_sockets_and_exits_
         .arg(weights_hash.to_string())
         .arg("--lease-path")
         .arg(&lease_path)
+        .arg("--lease-key-id")
+        .arg("sigterm-lease-v1")
         .arg("--lease-verifying-key-hex")
         .arg(&lease_vk_hex)
         .spawn()

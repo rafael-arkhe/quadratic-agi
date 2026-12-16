@@ -629,7 +629,8 @@ mod tests {
         let socket_path = socket_dir.join("safety.sock");
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
-        let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar));
+        let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar, auth));
 
         let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
         let policy_digest = ContentHash::hash(b"policy-v1");
@@ -678,11 +679,13 @@ mod tests {
         let socket_path = socket_dir.join("safety.sock");
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
         let (trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
         let server_handle = tokio::spawn(async move {
             run_sidecar_unix_server_with_shutdown(
                 listener,
                 sidecar,
+                auth,
                 shutdown,
                 Duration::from_secs(2),
             )
@@ -1203,7 +1206,8 @@ mod tests {
         let sidecar = Arc::new(base_sidecar.with_lease_verifier(verifier));
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
-        let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar));
+        let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+        let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar, auth));
 
         let client = UnixSafetyPlaneClient::new(&socket_path, DEFAULT_SIDECAR_TIMEOUT);
         let policy_digest = ContentHash::hash(b"policy-lag-v1");
@@ -1316,9 +1320,11 @@ mod tests {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let _held_permit = semaphore.clone().acquire_owned().await.unwrap();
 
+        let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
         let server_handle = tokio::spawn(ipc::run_sidecar_unix_server_with_semaphore(
             listener,
             sidecar,
+            auth,
             semaphore,
             Duration::from_millis(50),
         ));

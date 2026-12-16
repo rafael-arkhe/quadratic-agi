@@ -1,7 +1,8 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
     DaemonResponse, Did, ExecutedTestSummary, PromoteRequest, RequestIdentity, RunSessionRequest,
-    Timestamp, VerificationBundle, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
+    SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
+    MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, derive_request_identity, read_frame, write_frame, AsyncSafetyPlane,
@@ -130,6 +131,23 @@ impl DiffVerifier for FastMockVerifier {
 
 struct FastMockExecutor {
     counter: AtomicUsize,
+    verifier_key: SigningKey,
+}
+
+fn signed_attestation(session_name: &str, diff: &str, verifier_key: &SigningKey) -> String {
+    let mut quote = SessionAttestationQuote {
+        session_name: session_name.to_string(),
+        provider: "jules-mock-tee".into(),
+        quote_digest: ContentHash::hash(format!("quote:{session_name}").as_bytes()),
+        diff_digest: ContentHash::hash(diff.as_bytes()),
+        issued_at: Timestamp::now(),
+        signer_key_id: VERIFIER_ID.into(),
+        signature_hex: String::new(),
+    };
+    let payload = quote.signing_payload().unwrap();
+    let sig = verifier_key.sign(payload.as_bytes());
+    quote.signature_hex = hex::encode(sig.to_bytes());
+    quote.canonical_json().unwrap()
 }
 
 #[async_trait]
@@ -152,10 +170,12 @@ impl SessionExecutor for FastMockExecutor {
         &self,
         session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n".to_string();
+        let attestation = signed_attestation(session_name, &diff, &self.verifier_key);
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "ok"}),
-            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n".into(),
+            diff,
             diff_source: "mock".into(),
             tests: vec![JulesTestResult {
                 command: "cargo test".into(),
@@ -163,7 +183,7 @@ impl SessionExecutor for FastMockExecutor {
                 stderr: String::new(),
                 exit_code: 0,
             }],
-            vm_attestation: Some("mock".into()),
+            vm_attestation: Some(attestation),
             completed_at: Timestamp::now(),
         })
     }
@@ -234,6 +254,7 @@ impl AsyncTestHarness {
         let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-sp.sock"));
         let lease_path = std::env::temp_dir().join(format!("{unique}-lease.json"));
         let _ = std::fs::remove_file(&safety_plane_socket_path);
+        let _ = std::fs::remove_file(&lease_path);
 
         let root_key = SigningKey::from_bytes(&[11u8; 32]);
         let approver_key = SigningKey::from_bytes(&[22u8; 32]);
@@ -345,6 +366,7 @@ impl AsyncTestHarness {
                 Arc::new(MockKmsSigner { key: worker_key }),
                 Arc::new(FastMockExecutor {
                     counter: AtomicUsize::new(0),
+                    verifier_key: verifier_key.clone(),
                 }),
                 Some(safety_plane),
             )
