@@ -9,6 +9,7 @@ members = [
     "arkhe/crates/arkhe-verify",
     "arkhe/crates/arkhe-crypto",
     "arkhe/crates/arkhe-boot",
+    "arkhe/crates/arkhe-rfc0002-attestation",
     "arkhe/crates/integration-tests",
 
     # Crates de runtime de agentes (antes em arkhe-jules/)
@@ -58,10 +59,11 @@ arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", r
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["ipc", "heartbeat"] }
 arkhe-supervisor = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["unix-ipc"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", features = ["ml-dsa-65"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 
 # Dependências externas unificadas
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1.5"
@@ -94,8 +96,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # Cargo que impede `[patch]` de apontar para a mesma URL canônica de origem
 # (rust-lang/cargo#5478). Deve ser removido na próxima atualização de arkhe-chain.
 [patch."https://github.com/rafael-arkhe/arkhe"]
-arkhe-pqc-core = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
-arkhe-verify-primitives = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
+arkhe-pqc-core = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae" }
+arkhe-verify-primitives = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae" }
 
 [patch."https://github.com/rafael-arkhe/arkhe-chain.git"]
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }

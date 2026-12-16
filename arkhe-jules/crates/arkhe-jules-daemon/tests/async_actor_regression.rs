@@ -1,7 +1,8 @@
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ApprovalSubmission, ContentHash,
     DaemonResponse, Did, ExecutedTestSummary, PromoteRequest, RequestIdentity, RunSessionRequest,
-    Timestamp, VerificationBundle, WorkIntent, WorkIntentType, MAX_IPC_FRAME_BYTES,
+    SessionAttestationQuote, Timestamp, VerificationBundle, WorkIntent, WorkIntentType,
+    MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
     approval_evidence_hash, derive_request_identity, read_frame, write_frame, AsyncSafetyPlane,
@@ -15,7 +16,9 @@ use arkhe_jules_kernel::{
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalRequest,
+    default_model_weights_hash, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyPlaneSidecar,
+    SharedMemoryLeaseBus, SidecarEvalRequest, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    SAFETY_EPOCH_LEASE_VERSION,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -128,6 +131,48 @@ impl DiffVerifier for FastMockVerifier {
 
 struct FastMockExecutor {
     counter: AtomicUsize,
+    verifier_key: SigningKey,
+}
+
+fn signed_attestation(session_name: &str, diff: &str, verifier_key: &SigningKey) -> String {
+    let mut quote = SessionAttestationQuote {
+        session_name: session_name.to_string(),
+        provider: "jules-mock-tee".into(),
+        quote_digest: ContentHash::hash(format!("quote:{session_name}").as_bytes()),
+        diff_digest: ContentHash::hash(diff.as_bytes()),
+        issued_at: Timestamp::now(),
+        signer_key_id: VERIFIER_ID.into(),
+        signature_hex: String::new(),
+    };
+    let payload = quote.signing_payload().unwrap();
+    let sig = verifier_key.sign(payload.as_bytes());
+    quote.signature_hex = hex::encode(sig.to_bytes());
+    quote.canonical_json().unwrap()
+}
+
+fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &SigningKey) {
+    let now = Timestamp::now().0 as u64;
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 1_000,
+        juno_block_time_secs: now,
+        juno_block_hash: "juno_hash_async_reg_test".into(),
+        evm_proof_hash: "ab".repeat(32),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    lease.sign_with(key_id, lease_key);
+    SharedMemoryLeaseBus::new(lease_path)
+        .write_lease(&lease)
+        .expect("write signed safety epoch lease");
 }
 
 #[async_trait]
@@ -150,10 +195,12 @@ impl SessionExecutor for FastMockExecutor {
         &self,
         session_name: &str,
     ) -> Result<ExecutedSession, SessionExecutionError> {
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n".to_string();
+        let attestation = signed_attestation(session_name, &diff, &self.verifier_key);
         Ok(ExecutedSession {
             session_name: session_name.to_string(),
             plan: serde_json::json!({"plan": "ok"}),
-            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}\n".into(),
+            diff,
             diff_source: "mock".into(),
             tests: vec![JulesTestResult {
                 command: "cargo test".into(),
@@ -161,7 +208,7 @@ impl SessionExecutor for FastMockExecutor {
                 stderr: String::new(),
                 exit_code: 0,
             }],
-            vm_attestation: Some("mock".into()),
+            vm_attestation: Some(attestation),
             completed_at: Timestamp::now(),
         })
     }
@@ -179,6 +226,7 @@ impl SessionExecutor for FastMockExecutor {
 struct AsyncTestHarness {
     journal_path: PathBuf,
     safety_plane_socket_path: PathBuf,
+    lease_path: PathBuf,
     approver_key: SigningKey,
     policy_digest: ContentHash,
     journal: Arc<AsyncSqliteJournal>,
@@ -196,21 +244,34 @@ impl AsyncTestHarness {
         );
         let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
         let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-sp.sock"));
+        let lease_path = std::env::temp_dir().join(format!("{unique}-lease.json"));
         let _ = std::fs::remove_file(&safety_plane_socket_path);
+        let _ = std::fs::remove_file(&lease_path);
 
         let root_key = SigningKey::from_bytes(&[11u8; 32]);
         let approver_key = SigningKey::from_bytes(&[22u8; 32]);
         let worker_key = SigningKey::from_bytes(&[33u8; 32]);
         let verifier_key = SigningKey::from_bytes(&[44u8; 32]);
         let safety_plane_key = SigningKey::from_bytes(&[55u8; 32]);
+        let lease_key = SigningKey::from_bytes(&[66u8; 32]);
         let policy_digest = ContentHash::hash(b"v1");
 
-        let sidecar = Arc::new(SafetyPlaneSidecar::new(
-            SAFETY_PLANE_ID,
-            safety_plane_key.clone(),
-            PinnedSemanticClassifier::load_default().unwrap(),
-            60,
-        ));
+        write_nominal_lease(&lease_path, "juno-validator-async-reg-1", &lease_key);
+        let sidecar = Arc::new(
+            SafetyPlaneSidecar::new(
+                SAFETY_PLANE_ID,
+                safety_plane_key.clone(),
+                PinnedSemanticClassifier::load_default().unwrap(),
+                60,
+            )
+            .with_lease_verifier(Arc::new(
+                SafetyEpochLeaseVerifier::with_single_key(
+                    "juno-validator-async-reg-1",
+                    lease_key.verifying_key(),
+                )
+                .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
+            )),
+        );
 
         let sidecar_clone = sidecar.clone();
         let sock_for_sidecar = safety_plane_socket_path.clone();
@@ -306,6 +367,7 @@ impl AsyncTestHarness {
                 Arc::new(MockKmsSigner { key: worker_key }),
                 Arc::new(FastMockExecutor {
                     counter: AtomicUsize::new(0),
+                    verifier_key: verifier_key.clone(),
                 }),
                 Some(safety_plane),
             )
@@ -321,6 +383,7 @@ impl AsyncTestHarness {
         Self {
             journal_path,
             safety_plane_socket_path,
+            lease_path,
             approver_key,
             policy_digest,
             journal,
@@ -375,6 +438,7 @@ impl Drop for AsyncTestHarness {
             let _ = handle.join();
         }
         let _ = std::fs::remove_file(&self.safety_plane_socket_path);
+        let _ = std::fs::remove_file(&self.lease_path);
         let _ = std::fs::remove_file(&self.journal_path);
         let _ = std::fs::remove_file(format!("{}-wal", self.journal_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", self.journal_path.display()));
@@ -579,10 +643,10 @@ async fn bounded_queue_backpressure_and_fail_closed_channel_closure() {
         .service
         .handle_promote(PromoteRequest {
             operation_id: ContentHash::hash(b"closed-op").to_hex(),
-            approval: ApprovalSubmission {
+            approvals: vec![ApprovalSubmission {
                 key_id: APPROVER_ID.into(),
                 signature_hex: "00".repeat(64),
-            },
+            }],
         })
         .await;
     assert!(
