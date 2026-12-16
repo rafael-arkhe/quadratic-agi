@@ -603,6 +603,40 @@
     {
       "inputs": [
         {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        },
+        {
+          "internalType": "address",
+          "name": "modelAddress",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "registerModelVersionWithScheme",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "modelId",
           "type": "bytes32"
@@ -1415,6 +1449,17 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelProofSchemeAlreadyBound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "string",
           "name": "modelName",
           "type": "string"
@@ -1497,7 +1542,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "8933df624925d737fcd2f19793d5b281a436a421e46f40654cc1ef67c95b996c",
+  "abi_sha256": "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

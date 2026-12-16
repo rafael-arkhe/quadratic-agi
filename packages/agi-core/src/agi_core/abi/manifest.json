@@ -9,9 +9,9 @@
     },
     "ModelRegistry": {
       "abi_file": "../../../../agievm-client/src/agievm_client/abi/ModelRegistry.json",
-      "abi_sha256": "8933df624925d737fcd2f19793d5b281a436a421e46f40654cc1ef67c95b996c",
-      "file_sha256": "65b448961665723368c50a3db1a7a2c36ed3592ee830f507c6f1d31567910b36",
-      "sha256": "8933df624925d737fcd2f19793d5b281a436a421e46f40654cc1ef67c95b996c",
+      "abi_sha256": "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",
+      "file_sha256": "de6e103c0aa46696dcc5694b90d9f3d35b98aa2319dded4831b9d742201ebe7a",
+      "sha256": "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",
       "source": "contracts/agievm/src/ModelRegistry.sol"
     },
     "N1EpisodeAnchor": {
