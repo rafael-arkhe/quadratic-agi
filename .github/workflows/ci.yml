@@ -6,6 +6,7 @@ on:
       - main
       - create-quadratic-agi-repo-10910192364603196741
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -34,10 +35,12 @@ jobs:
           import subprocess
           import sys
 
-          workspaces = ["."]
+          workspaces = [
+              ".",
+              "arkhe-linux/verify/arkhe-verify-host",
+          ]
           if (Path("packages/arkhe-attestation") / "Cargo.toml").is_file():
               workspaces.append("packages/arkhe-attestation")
-
           for ws in workspaces:
               proc = subprocess.run(
                   ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"],
