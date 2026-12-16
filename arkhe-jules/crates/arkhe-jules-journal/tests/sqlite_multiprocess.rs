@@ -30,7 +30,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     let journal = SqliteJournal::open(&path).unwrap();
     assert_eq!(journal.journal_mode().unwrap().to_lowercase(), "wal");
-    assert_eq!(journal.schema_version().unwrap(), 4);
+    assert_eq!(journal.schema_version().unwrap(), 5);
 
     let op = ContentHash::hash(b"op-wal-1");
     let params = ContentHash::hash(b"params-wal-1");
@@ -62,7 +62,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     // Re-open to verify durability and idempotent migrations.
     drop(journal);
     let reopened = SqliteJournal::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     let entry = reopened.get_entry(&op).unwrap().unwrap();
     assert_eq!(entry.status, Status::InFlight);
     assert_eq!(entry.lease_id.as_deref(), Some("lease-1"));
@@ -101,11 +101,11 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         AdmissionResult::AwaitingReview { .. }
     ));
     assert!(matches!(
-        reopened.promote_to_completed(op, "wrong-lease", b"{\"promoted\":true}".to_vec()),
+        reopened.promote_to_completed(op, "wrong-lease", policy, b"{\"promoted\":true}".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     reopened
-        .promote_to_completed(op, "lease-1", b"{\"promoted\":true}".to_vec())
+        .promote_to_completed(op, "lease-1", policy, b"{\"promoted\":true}".to_vec())
         .unwrap();
     assert_eq!(reopened.get_status(&op).unwrap(), Some(Status::Completed));
     assert_eq!(
@@ -363,19 +363,19 @@ fn sqlite_enforces_lease_mismatch_write_once_payload_and_pre_session_lease_recla
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.reconcile_to_completed(op_lease, &rec_bad, b"done".to_vec()),
+        journal.reconcile_to_completed(op_lease, &rec_bad, 0, b"done".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.reconcile_to_awaiting_review(op_lease, &rec_bad, b"rev".to_vec()),
+        journal.reconcile_to_awaiting_review(op_lease, &rec_bad, 0, b"rev".to_vec()),
         Err(JournalError::LeaseMismatch { .. })
     ));
     assert!(matches!(
-        journal.reconcile_to_failed(op_lease, &rec_bad, "fail"),
+        journal.reconcile_to_failed(op_lease, &rec_bad, 0, "fail"),
         Err(JournalError::LeaseMismatch { .. })
     ));
     journal
-        .reconcile_to_completed(op_lease, &rec_ok, b"done".to_vec())
+        .reconcile_to_completed(op_lease, &rec_ok, 0, b"done".to_vec())
         .unwrap();
     assert_eq!(
         journal.get_status(&op_lease).unwrap(),

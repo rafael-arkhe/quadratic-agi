@@ -52,7 +52,9 @@ pub enum SafetyLeaseError {
     FutureIssued,
     #[error("block height replay detected: provided={provided}, last_seen={last_seen}")]
     BlockHeightReplay { provided: u64, last_seen: u64 },
-    #[error("epoch replay detected at height {height}: provided={provided}, last_seen={last_seen}")]
+    #[error(
+        "epoch replay detected at height {height}: provided={provided}, last_seen={last_seen}"
+    )]
     EpochReplay {
         height: u64,
         provided: u64,
