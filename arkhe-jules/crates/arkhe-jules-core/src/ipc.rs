@@ -29,11 +29,12 @@ pub struct RunSessionRequest {
     pub approvals: Vec<ApprovalSubmission>,
 }
 
-/// Request to promote an `AwaitingReview` operation to `Completed` using a verified approver signature.
+/// Request to promote an `AwaitingReview` operation to `Completed` using verified approver signatures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromoteRequest {
     pub operation_id: String,
-    pub approval: ApprovalSubmission,
+    #[serde(default)]
+    pub approvals: Vec<ApprovalSubmission>,
 }
 
 /// Outcome for a single journal entry processed during `DaemonRequest::Reconcile`.
