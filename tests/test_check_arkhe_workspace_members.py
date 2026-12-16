@@ -71,33 +71,7 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("OK:", stdout.getvalue())
 
-    def test_fails_when_crate_in_both_members_and_exclude(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir)
-            for name in ("crate-a", "crate-overlap"):
-                crate_dir = ws / "arkhe" / "crates" / name
-                crate_dir.mkdir(parents=True)
-                (crate_dir / "Cargo.toml").write_text(
-                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
-                    encoding="utf-8",
-                )
-
-            (ws / "Cargo.toml").write_text(
-                '[workspace]\nmembers = ["arkhe/crates/crate-a", "arkhe/crates/crate-overlap"]\n'
-                'exclude = ["arkhe/crates/crate-overlap"]\n',
-                encoding="utf-8",
-            )
-
-            stderr = io.StringIO()
-            stdout = io.StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                code = guard.main([str(ws)])
-
-            self.assertEqual(code, 1)
-            self.assertIn("arkhe/crates/crate-overlap", stderr.getvalue())
-            self.assertIn("sobreposição", stderr.getvalue())
-
-    def test_fails_when_workspace_members_or_exclude_contain_duplicates(self) -> None:
+    def test_rejects_duplicate_entries_in_workspace_members(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             crate_dir = ws / "arkhe" / "crates" / "crate-a"
@@ -106,10 +80,38 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
                 '[package]\nname = "crate-a"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
-
             (ws / "Cargo.toml").write_text(
-                '[workspace]\nmembers = ["arkhe/crates/crate-a", "./arkhe/crates/crate-a/"]\n'
-                'exclude = ["packages/dup", "packages/dup"]\n',
+                "[workspace]\nmembers = [\n"
+                '    "arkhe/crates/crate-a",\n'
+                '    "./arkhe/crates/crate-a/",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(ValueError, "workspace.members.*arkhe/crates/crate-a"):
+                guard.find_undeclared_crates(ws)
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("workspace.members", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-a", stderr.getvalue())
+
+    def test_rejects_duplicate_entries_in_workspace_exclude(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-excluded"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-excluded"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (ws / "Cargo.toml").write_text(
+                "[workspace]\nmembers = []\n"
+                'exclude = ["arkhe/crates/crate-excluded", "arkhe/crates/crate-excluded/"]\n',
                 encoding="utf-8",
             )
 
@@ -119,9 +121,84 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
                 code = guard.main([str(ws)])
 
             self.assertEqual(code, 1)
-            self.assertIn("arkhe/crates/crate-a", stderr.getvalue())
-            self.assertIn("packages/dup", stderr.getvalue())
-            self.assertIn("duplicada", stderr.getvalue())
+            self.assertIn("workspace.exclude", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-excluded", stderr.getvalue())
+
+    def test_rejects_overlap_between_members_and_exclude(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-overlap"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-overlap"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/crate-overlap"]\n'
+                'exclude = ["./arkhe/crates/crate-overlap"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("simultaneamente", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-overlap", stderr.getvalue())
+
+    def test_rejects_member_declaring_nested_workspace_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-standalone"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-standalone"\nversion = "0.1.0"\n\n[workspace]\n',
+                encoding="utf-8",
+            )
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/crate-standalone"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("[workspace]", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-standalone", stderr.getvalue())
+
+    def test_accepts_standalone_workspace_when_excluded_from_glob_members(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            member_dir = ws / "arkhe" / "crates" / "crate-a"
+            member_dir.mkdir(parents=True)
+            (member_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-a"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            standalone_dir = ws / "arkhe" / "crates" / "crate-standalone"
+            standalone_dir.mkdir(parents=True)
+            (standalone_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-standalone"\nversion = "0.1.0"\n\n[workspace]\n',
+                encoding="utf-8",
+            )
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/*"]\n'
+                'exclude = ["arkhe/crates/crate-standalone"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 0)
+            self.assertIn("OK:", stdout.getvalue())
 
 
 if __name__ == "__main__":
