@@ -83,7 +83,7 @@ def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
     """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 independentemente do copiloto."""
     if receipt.get("dependency_unavailable"):
         return "REJECTED_INDETERMINATE"
-    if not receipt.get("signature_valid", True):
+    if receipt.get("signature_valid") is not True:
         return "REJECTED_INVALID_SIGNATURE"
     model_version = str(receipt.get("model_version", ""))
     if not model_version or model_version in FORBIDDEN_MODEL_ALIASES:
@@ -127,8 +127,8 @@ def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
             errors.append(f"Estágio 1: episódio #{idx} quebrou encadeamento parent_hash")
 
         hd = ep.get("human_decision")
-        if not isinstance(hd, dict) or not hd.get("signature_verified"):
-            errors.append(f"Estágio 1: episódio #{idx} sem HumanDecision assinada/verificada")
+        if not isinstance(hd, dict) or not hd.get("signature") or not hd.get("operator_pubkey"):
+            errors.append(f"Estágio 1: episódio #{idx} sem assinatura criptográfica de HumanDecision")
         elif hd.get("proposal_hash") != ep.get("proposal_hash"):
             errors.append(
                 f"Estágio 1: episódio #{idx} com proposal_hash divergente em HumanDecision"

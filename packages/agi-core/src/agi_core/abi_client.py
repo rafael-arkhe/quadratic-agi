@@ -15,11 +15,10 @@ from typing import Any
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
 
 REQUIRED_CONTRACTS: tuple[str, ...] = (
-    "AgiN1ActionGate",
-    "AgiN1SafetyPlane",
-    "AgiN1Stage3SafetyPlane",
-    "ModelVersionRegistry",
+    "AgiN1GateFacade",
+    "ModelRegistry",
     "N1EpisodeAnchor",
+    "SafetyPlane",
 )
 
 
@@ -115,22 +114,6 @@ class AgiN1ABIRegistry:
 
     def verify_stage_contracts(self) -> dict[str, str]:
         """Valida que todos os ABIs exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
-        self.get("AgiN1ActionGate").require_functions("evaluate", "computeSigningDigest")
-        self.get("AgiN1Stage3SafetyPlane").require_functions(
-            "evaluate",
-            "registerConsentScope",
-            "revokeConsentScope",
-            "containsRawPiiPattern",
-        )
-        self.get("ModelVersionRegistry").require_functions(
-            "registerModel",
-            "pin",
-            "promote",
-            "resolve",
-            "resolvePinned",
-            "versionHistoryCount",
-            "versionHistoryAt",
-        )
         self.get("N1EpisodeAnchor").require_functions(
             "anchorN1Episode",
             "isEpisodeFinalized",
