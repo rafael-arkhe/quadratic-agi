@@ -323,10 +323,19 @@ fn spawn_safety_plane_server(
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                use arkhe_safety_protocol::{decode_json_line, encode_json_line};
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+                let (read_half, mut write_half) = stream.split();
+                let mut reader = BufReader::new(read_half.take((MAX_IPC_FRAME_BYTES + 1) as u64));
+                let mut req_line = String::new();
+                let Ok(n) = reader.read_line(&mut req_line).await else {
                     return;
                 };
-                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
+                if n == 0 || n > MAX_IPC_FRAME_BYTES {
+                    return;
+                }
+                let Ok(req) = decode_json_line::<SidecarEvalRequest>(&req_line) else {
                     return;
                 };
                 let resp = if force_veto {
@@ -344,8 +353,9 @@ fn spawn_safety_plane_server(
                 } else {
                     sidecar_ref.evaluate(&req.intent, &req.policy_digest)
                 };
-                if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-                    let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
+                if let Ok(resp_line) = encode_json_line(&resp) {
+                    let _ = write_half.write_all(&resp_line).await;
+                    let _ = write_half.flush().await;
                 }
             });
         }

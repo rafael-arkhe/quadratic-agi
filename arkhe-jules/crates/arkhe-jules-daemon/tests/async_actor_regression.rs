@@ -5,10 +5,9 @@ use arkhe_jules_core::{
     MAX_IPC_FRAME_BYTES,
 };
 use arkhe_jules_daemon::{
-    approval_evidence_hash, derive_request_identity, read_frame, write_frame, AsyncSafetyPlane,
-    AsyncSqliteJournal, CreatedSession, DaemonService, ExecutedSession, JournalActorConfig,
-    RemoteSessionStatus, SessionExecutionError, SessionExecutor, UnixSafetyPlaneClient,
-    DEFAULT_SAFETY_PLANE_TIMEOUT,
+    approval_evidence_hash, derive_request_identity, AsyncSafetyPlane, AsyncSqliteJournal,
+    CreatedSession, DaemonService, ExecutedSession, JournalActorConfig, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor, UnixSafetyPlaneClient, DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 use arkhe_jules_kernel::{
     approval_signing_payload, DispatchPermit, SignerRole, TrustRootKeyEntry, TrustRootManifest,
@@ -24,12 +23,14 @@ use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
     JulesTestResult, SignedDigest, WorkerSigner, WorkerSignerError, JULES_MODULE_ID,
 };
+use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
 fn serial_guard() -> &'static tokio::sync::Mutex<()> {
@@ -295,18 +296,30 @@ impl AsyncTestHarness {
                                 let Ok((mut stream, _)) = accepted else { break };
                                 let sc = sidecar_clone.clone();
                                 tokio::spawn(async move {
-                                    let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                                    let mut limited = BufReader::new(
+                                        (&mut stream).take((MAX_IPC_FRAME_BYTES + 1) as u64),
+                                    );
+                                    let mut line = String::new();
+                                    let Ok(n) = limited.read_line(&mut line).await else {
                                         return;
                                     };
-                                    let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
+                                    if n == 0 || n > MAX_IPC_FRAME_BYTES {
+                                        return;
+                                    }
+                                    let Ok(req) = decode_json_line::<SidecarEvalRequest>(&line) else {
                                         return;
                                     };
                                     if !safety_plane_delay.is_zero() {
                                         tokio::time::sleep(safety_plane_delay).await;
                                     }
                                     let resp = sc.evaluate(&req.intent, &req.policy_digest);
-                                    if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-                                        let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
+                                    if let Ok(encoded) = encode_json_line(&resp) {
+                                        if !encoded.is_empty()
+                                            && encoded.len() <= MAX_IPC_FRAME_BYTES
+                                        {
+                                            let _ = stream.write_all(&encoded).await;
+                                            let _ = stream.flush().await;
+                                        }
                                     }
                                 });
                             }
