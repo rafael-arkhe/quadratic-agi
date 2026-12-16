@@ -71,6 +71,58 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("OK:", stdout.getvalue())
 
+    def test_fails_when_crate_in_both_members_and_exclude(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            for name in ("crate-a", "crate-overlap"):
+                crate_dir = ws / "arkhe" / "crates" / name
+                crate_dir.mkdir(parents=True)
+                (crate_dir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
+                    encoding="utf-8",
+                )
+
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/crate-a", "arkhe/crates/crate-overlap"]\n'
+                'exclude = ["arkhe/crates/crate-overlap"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("arkhe/crates/crate-overlap", stderr.getvalue())
+            self.assertIn("sobreposição", stderr.getvalue())
+
+    def test_fails_when_workspace_members_or_exclude_contain_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-a"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-a"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/crate-a", "./arkhe/crates/crate-a/"]\n'
+                'exclude = ["packages/dup", "packages/dup"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("arkhe/crates/crate-a", stderr.getvalue())
+            self.assertIn("packages/dup", stderr.getvalue())
+            self.assertIn("duplicada", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
