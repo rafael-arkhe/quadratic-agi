@@ -324,8 +324,6 @@ def verify_successor_manifest_in_head(manifest_path: str, raw_bytes: bytes, data
 valid_supersessions: dict[tuple[str, str], list[tuple[str, str | None, str]]] = {}
 
 for head_manifest in head_manifests:
-    if head_manifest in sealed_base_manifests:
-        continue
     raw_head = git_blob_bytes(head_commit, head_manifest)
     if raw_head is None:
         continue

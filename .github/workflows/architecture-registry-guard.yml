@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c - <<'EOF'
-          5f7f5e2c7b40a06dee2bec3a8dbc4934ab9b356984b13d8c7c1e1eb58f894e31  architecture-registry.toml
+          bafa4348d8b18d79d18083c4e2037622d50c7d1bd9a72180a9f61ebfe6ed1f40  architecture-registry.toml
           9c9f006222d88fc79e8e2b313469e7d9354acdcac8581fc5d615d6e782bfe916  scripts/check_architecture_registry.py
           EOF
 

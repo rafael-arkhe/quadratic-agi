@@ -136,6 +136,14 @@ license = "Apache-2.0 OR MIT"
 layer = "evidence"
 description = "Grafo de evidências WORM e trilha de proveniência canônica"
 
+[reserved_crates.arkhe-evidential-daemon]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "evidence/arkhe-evidential-daemon"
+min_rev = "e35055a005f960f3cf2e58d653cb85e0fa473611"
+license = "Apache-2.0 OR MIT"
+layer = "evidence"
+description = "Daemon evidencial isolado fora do processo envolvendo arkhe-wormgraph sobre socket Unix 0o600 com SO_PEERCRED, chaves ML-DSA-65 fixadas e rollback atômico âncora-antes-do-WAL"
+
 [reserved_crates.arkhe-runtime]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "orchestration/arkhe-runtime"

@@ -11,10 +11,12 @@
 //!   an existing `record_hash`, while preserving the original committed record.
 //! - Instance isolation: distinct `WormGraph` instances never share or leak records.
 //!
-//! Out-of-process daemon isolation tests (`arkhe-evidential-daemon`, `SO_PEERCRED`
-//! UID/PID enforcement, pinned `ML-DSA-65` daemon keys, and anchor-before-WAL
-//! rollback) now belong in `rafael-arkhe/arkhe-chain`, which is the canonical owner
-//! of `arkhe-wormgraph` and its runtime daemon binaries.
+//! Out-of-process daemon isolation tests (`arkhe-evidential-daemon`, `0o600` Unix
+//! socket, `SO_PEERCRED` UID/PID enforcement, pinned `ML-DSA-65` daemon keys, and
+//! anchor-before-WAL atomic rollback) are owned and executed in
+//! `rafael-arkhe/arkhe-chain` at crate `evidence/arkhe-evidential-daemon`
+//! (test target: `cargo test --locked -p arkhe-evidential-daemon --test evidential_daemon_e2e`),
+//! registered under `[reserved_crates.arkhe-evidential-daemon]` in `architecture-registry.toml`.
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
 use arkhe_core::Digest32;
