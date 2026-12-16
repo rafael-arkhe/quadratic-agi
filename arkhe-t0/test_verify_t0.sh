@@ -652,6 +652,40 @@ EOF
     FIX14_EXTRA_EDIT_SHA="$(git -C "$FIX14" rev-parse HEAD)"
     assert_fail "sealed-diff rejects PR modifying non-superseded T0 artifact alongside valid T3" \
         "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_BASE_SHA" --head-ref "$FIX14_EXTRA_EDIT_SHA"
+
+    # 14f. Regression: T0 and T3 are both already sealed in base_ref, but spec/mmr-profile-v1.md
+    # drifted back to T0 bytes in base_ref and is restored to T3 bytes in head_ref.
+    git -C "$FIX14" checkout -q "$FIX14_T3_HEAD_SHA"
+    printf 'original english spec v1\n' > "$FIX14/spec/mmr-profile-v1.md"
+    git -C "$FIX14" add spec/mmr-profile-v1.md
+    git -C "$FIX14" commit -q --no-gpg-sign -m "simulate merge regression to T0 spec bytes"
+    FIX14_DRIFTED_BASE_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+
+    printf 'especificacao pt-BR v1\n' > "$FIX14/spec/mmr-profile-v1.md"
+    git -C "$FIX14" add spec/mmr-profile-v1.md
+    git -C "$FIX14" commit -q --no-gpg-sign -m "restore T3 sealed spec bytes"
+    FIX14_RESTORED_T3_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+
+    assert_pass "sealed-diff allows restoring T3-superseded artifact when both T0 and T3 are sealed in base_ref" \
+        "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_DRIFTED_BASE_SHA" --head-ref "$FIX14_RESTORED_T3_SHA"
+    assert_pass "T3 verification passes after restoring T3 sealed bytes (--hashes-only)" \
+        env T0_DIR="$FIX14/arkhe-t3" MANIFEST_FILE="T3.json" "$VERIFY_SCRIPT" --hashes-only
+    assert_pass "T0 passes with --superseded-by ../arkhe-t3/T3.json after restoring T3 sealed bytes (--hashes-only)" \
+        env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --superseded-by ../arkhe-t3/T3.json --hashes-only
+    if command -v cosign >/dev/null 2>&1; then
+        assert_pass "full crypto T3 verification passes after restoring T3 sealed bytes" \
+            env T0_DIR="$FIX14/arkhe-t3" MANIFEST_FILE="T3.json" "$VERIFY_SCRIPT"
+        assert_pass "full crypto T0 verification passes with --superseded-by ../arkhe-t3/T3.json after restore" \
+            env T0_DIR="$FIX14/arkhe-t0" "$VERIFY_SCRIPT" --superseded-by ../arkhe-t3/T3.json
+    fi
+
+    # Negative: altering spec/mmr-profile-v1.md to arbitrary bytes from drifted base_ref still fails closed
+    printf 'arbitrary unsealed bytes\n' > "$FIX14/spec/mmr-profile-v1.md"
+    git -C "$FIX14" add spec/mmr-profile-v1.md
+    git -C "$FIX14" commit -q --no-gpg-sign -m "tamper spec to arbitrary bytes"
+    FIX14_ARBITRARY_SHA="$(git -C "$FIX14" rev-parse HEAD)"
+    assert_fail "sealed-diff rejects modifying drifted superseded artifact to arbitrary bytes" \
+        "$DIFF_SCRIPT" --repo-root "$FIX14" --base-ref "$FIX14_DRIFTED_BASE_SHA" --head-ref "$FIX14_ARBITRARY_SHA"
 fi
 
 echo ""

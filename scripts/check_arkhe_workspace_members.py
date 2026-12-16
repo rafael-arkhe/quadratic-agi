@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verifica se cada crate em `arkhe/crates/*/Cargo.toml` está declarada em
-`workspace.members` ou `workspace.exclude` do `Cargo.toml` raiz.
+`workspace.members` ou `workspace.exclude` do `Cargo.toml` raiz e valida
+invariantes do workspace Cargo.
 """
 
 from __future__ import annotations
@@ -72,10 +73,117 @@ def _crate_declares_workspace(crate_manifest: Path) -> bool:
     return isinstance(data.get("workspace"), dict)
 
 
+def _resolve_member_manifests(
+    workspace_dir: Path,
+    normalized_members: list[str],
+    normalized_exclude: list[str],
+) -> list[tuple[str, Path]]:
+    root_manifest_resolved = (workspace_dir / "Cargo.toml").resolve()
+    resolved: dict[str, Path] = {}
+    for pattern in normalized_members:
+        if _has_glob_magic(pattern):
+            for candidate in sorted(workspace_dir.glob(pattern)):
+                if not candidate.is_dir():
+                    continue
+                rel_path = candidate.relative_to(workspace_dir).as_posix()
+                if _matches_any(rel_path, normalized_exclude):
+                    continue
+                manifest = candidate / "Cargo.toml"
+                if manifest.is_file() and manifest.resolve() != root_manifest_resolved:
+                    resolved[rel_path] = manifest
+        else:
+            manifest = workspace_dir / pattern / "Cargo.toml"
+            if manifest.is_file() and manifest.resolve() != root_manifest_resolved:
+                resolved[pattern] = manifest
+    return sorted(resolved.items())
+
+
+def _resolve_excluded_manifests(
+    workspace_dir: Path,
+    normalized_exclude: list[str],
+) -> list[tuple[str, Path]]:
+    root_manifest_resolved = (workspace_dir / "Cargo.toml").resolve()
+    resolved: dict[str, Path] = {}
+    for pattern in normalized_exclude:
+        if _has_glob_magic(pattern):
+            for candidate in sorted(workspace_dir.glob(pattern)):
+                if not candidate.is_dir():
+                    continue
+                rel_path = candidate.relative_to(workspace_dir).as_posix()
+                manifest = candidate / "Cargo.toml"
+                if manifest.is_file() and manifest.resolve() != root_manifest_resolved:
+                    resolved[rel_path] = manifest
+        else:
+            manifest = workspace_dir / pattern / "Cargo.toml"
+            if manifest.is_file() and manifest.resolve() != root_manifest_resolved:
+                resolved[pattern] = manifest
+    return sorted(resolved.items())
+
+
+def _collect_workspace_config_errors(
+    workspace_dir: Path,
+    normalized_members: list[str],
+    normalized_exclude: list[str],
+) -> list[str]:
+    errors: list[str] = []
+
+    duplicate_members = _find_duplicates(normalized_members)
+    if duplicate_members:
+        errors.append("Entradas duplicadas em workspace.members: " + ", ".join(duplicate_members))
+
+    duplicate_exclude = _find_duplicates(normalized_exclude)
+    if duplicate_exclude:
+        errors.append("Entradas duplicadas em workspace.exclude: " + ", ".join(duplicate_exclude))
+
+    overlap = sorted(set(normalized_members) & set(normalized_exclude))
+    if overlap:
+        errors.append(
+            "sobreposição: entradas presentes simultaneamente em workspace.members e "
+            "workspace.exclude: " + ", ".join(overlap)
+        )
+
+    nested_workspaces: list[str] = []
+    for rel_path, member_manifest in _resolve_member_manifests(
+        workspace_dir, normalized_members, normalized_exclude
+    ):
+        if _crate_declares_workspace(member_manifest):
+            nested_workspaces.append(rel_path)
+
+    if nested_workspaces:
+        errors.append(
+            "Membro(s) de workspace.members declaram tabela [workspace] própria: "
+            + ", ".join(nested_workspaces)
+        )
+
+    for rel_path, excluded_manifest in _resolve_excluded_manifests(
+        workspace_dir, normalized_exclude
+    ):
+        has_lockfile = (excluded_manifest.parent / "Cargo.lock").is_file()
+        if has_lockfile and not _crate_declares_workspace(excluded_manifest):
+            errors.append(
+                f"crate excluída '{rel_path}' mantém Cargo.lock próprio, mas não "
+                f"declara [workspace] em '{rel_path}/Cargo.toml'"
+            )
+
+    return errors
+
+
+def _validate_workspace_config(
+    workspace_dir: Path,
+    normalized_members: list[str],
+    normalized_exclude: list[str],
+) -> None:
+    errors = _collect_workspace_config_errors(workspace_dir, normalized_members, normalized_exclude)
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
 def find_undeclared_crates(workspace_dir: Path) -> tuple[list[str], list[str]]:
     """Retorna `(all_crates, missing_crates)` como caminhos POSIX relativos ao workspace raiz."""
-    members, exclude = _load_workspace_lists(workspace_dir)
-    declared_patterns = [*members, *exclude]
+    normalized_members, normalized_exclude = _load_workspace_lists(workspace_dir)
+    _validate_workspace_config(workspace_dir, normalized_members, normalized_exclude)
+
+    declared_patterns = [*normalized_members, *normalized_exclude]
 
     crates_dir = workspace_dir / ARKHE_CRATES_SUBDIR
     all_crates: list[str] = []
@@ -103,99 +211,22 @@ def validate_workspace_invariants(workspace_dir: Path) -> tuple[list[str], list[
     4. Proibição de `[workspace]` aninhado em crates declaradas como membros.
     5. Exigência de `[workspace]` em crates excluídas que mantêm `Cargo.lock` próprio.
     """
-    members, exclude = _load_workspace_lists(workspace_dir)
+    normalized_members, normalized_exclude = _load_workspace_lists(workspace_dir)
     manifest_display = workspace_dir / "Cargo.toml"
-    errors: list[str] = []
-
-    for dup in _find_duplicates(members):
-        errors.append(f"entrada duplicada em workspace.members de '{manifest_display}': {dup}")
-
-    for dup in _find_duplicates(exclude):
-        errors.append(f"entrada duplicada em workspace.exclude de '{manifest_display}': {dup}")
-
-    direct_overlap = sorted(set(members) & set(exclude))
-    for item in direct_overlap:
-        errors.append(
-            f"sobreposição entre workspace.members e workspace.exclude em '{manifest_display}': {item}"
-        )
-    reported_overlap = set(direct_overlap)
+    errors = _collect_workspace_config_errors(workspace_dir, normalized_members, normalized_exclude)
+    declared_patterns = [*normalized_members, *normalized_exclude]
 
     crates_dir = workspace_dir / ARKHE_CRATES_SUBDIR
     all_crates: list[str] = []
-    checked_member_manifests: set[Path] = set()
-    checked_excluded_manifests: set[Path] = set()
-
     if crates_dir.is_dir():
         for crate_manifest in sorted(crates_dir.glob("*/Cargo.toml")):
             rel_path = crate_manifest.parent.relative_to(workspace_dir).as_posix()
             all_crates.append(rel_path)
-            in_members = _matches_any(rel_path, members)
-            in_exclude = _matches_any(rel_path, exclude)
-
-            if not in_members and not in_exclude:
+            if not _matches_any(rel_path, declared_patterns):
                 errors.append(
                     f"crate em '{workspace_dir / ARKHE_CRATES_SUBDIR}' ausente de "
                     f"workspace.members ou workspace.exclude em '{manifest_display}': {rel_path}"
                 )
-                continue
-
-            if in_members and in_exclude and rel_path not in reported_overlap:
-                reported_overlap.add(rel_path)
-                errors.append(
-                    f"sobreposição entre workspace.members e workspace.exclude em "
-                    f"'{manifest_display}': {rel_path}"
-                )
-
-            if in_members:
-                checked_member_manifests.add(crate_manifest.resolve())
-                if _crate_declares_workspace(crate_manifest):
-                    errors.append(
-                        f"membro '{rel_path}' declara [workspace] aninhado em "
-                        f"'{rel_path}/Cargo.toml' (proibido para membros do workspace raiz)"
-                    )
-
-            if in_exclude:
-                checked_excluded_manifests.add(crate_manifest.resolve())
-                has_lockfile = (crate_manifest.parent / "Cargo.lock").is_file()
-                if has_lockfile and not _crate_declares_workspace(crate_manifest):
-                    errors.append(
-                        f"crate excluída '{rel_path}' mantém Cargo.lock próprio, mas não "
-                        f"declara [workspace] em '{rel_path}/Cargo.toml'"
-                    )
-
-    root_manifest_resolved = manifest_display.resolve()
-    for entry in members:
-        if _has_glob_magic(entry):
-            continue
-        member_manifest = workspace_dir / entry / "Cargo.toml"
-        if not member_manifest.is_file():
-            continue
-        resolved = member_manifest.resolve()
-        if resolved == root_manifest_resolved or resolved in checked_member_manifests:
-            continue
-        checked_member_manifests.add(resolved)
-        if _crate_declares_workspace(member_manifest):
-            errors.append(
-                f"membro '{entry}' declara [workspace] aninhado em "
-                f"'{entry}/Cargo.toml' (proibido para membros do workspace raiz)"
-            )
-
-    for entry in exclude:
-        if _has_glob_magic(entry):
-            continue
-        excluded_manifest = workspace_dir / entry / "Cargo.toml"
-        if not excluded_manifest.is_file():
-            continue
-        resolved = excluded_manifest.resolve()
-        if resolved == root_manifest_resolved or resolved in checked_excluded_manifests:
-            continue
-        checked_excluded_manifests.add(resolved)
-        has_lockfile = (excluded_manifest.parent / "Cargo.lock").is_file()
-        if has_lockfile and not _crate_declares_workspace(excluded_manifest):
-            errors.append(
-                f"crate excluída '{entry}' mantém Cargo.lock próprio, mas não "
-                f"declara [workspace] em '{entry}/Cargo.toml'"
-            )
 
     return all_crates, errors
 
@@ -206,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         all_crates, errors = validate_workspace_invariants(workspace_dir)
-    except (FileNotFoundError, tomllib.TOMLDecodeError) as exc:
+    except (FileNotFoundError, tomllib.TOMLDecodeError, ValueError) as exc:
         print(f"ERRO: {exc}", file=sys.stderr)
         return 1
 
