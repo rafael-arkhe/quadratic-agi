@@ -77,6 +77,17 @@ python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 
 Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
+## Verificação Local de Contenção Secundária (`ContainmentGateSecondary`)
+
+Workflow de CI: `.github/workflows/humanoid-containment-secondary.yml` (jobs `containment-secondary-check` e `containment-secondary-attest`).
+
+Para validar localmente os testes unitários do gerador de relatório e a suíte de contenção de `arkhe-jules-kernel` usando o manifesto raiz `Cargo.toml`, execute na raiz do repositório:
+
+```bash
+python3 -B -m unittest discover -s tests -p "test_containment_secondary_audit.py" -v
+cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture
+```
+
 ## Guardrails de Python (Ruff em toda a árvore)
 
 Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
