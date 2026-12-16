@@ -14,6 +14,13 @@ from typing import Any
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
 
+CANONICAL_CONTRACTS: tuple[str, ...] = (
+    "AgiN1GateFacade",
+    "ModelRegistry",
+    "N1EpisodeAnchor",
+    "SafetyPlane",
+)
+
 REQUIRED_CONTRACTS: tuple[str, ...] = (
     "AgiN1ActionGate",
     "AgiN1SafetyPlane",
@@ -50,6 +57,11 @@ class PublishedContractABI:
         missing = [name for name in names if name not in self.function_names]
         if missing:
             raise ValueError(f"ABI '{self.name}' não expõe funções obrigatórias: {missing}")
+
+    def require_events(self, *names: str) -> None:
+        missing = [name for name in names if name not in self.event_names]
+        if missing:
+            raise ValueError(f"ABI '{self.name}' não expõe eventos obrigatórios: {missing}")
 
 
 class AgiN1ABIRegistry:

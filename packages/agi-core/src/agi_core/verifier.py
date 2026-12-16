@@ -56,6 +56,44 @@ FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
     }
 )
 
+# Schema canônico de 19 campos do hash de recibo em `AgiN1GateFacade._finalize`.
+AGI_N1_RECEIPT_HASH_FIELDS: tuple[str, ...] = (
+    "chain_id",
+    "gate_address",
+    "proposal_hash",
+    "model_id",
+    "model_name",
+    "model_version",
+    "policy_id",
+    "policy_version",
+    "context_hash",
+    "evidence_coverage",
+    "risk_score",
+    "safety_approved",
+    "safety_reason_code",
+    "safety_veto_hash",
+    "decision_code",
+    "consent_scope",
+    "pii_commitment",
+    "regulatory_trail_hash",
+    "pinned_model_id",
+)
+
+AGI_N1_RECEIPT_SEALED_SIGNATURE: str = (
+    "AgiN1ReceiptSealed("
+    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
+    "uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+)
+
+HUMAN_DECISION_TYPE_TO_INT: dict[str, int] = {
+    "APPROVE": 0,
+    "EDIT_AND_APPROVE": 1,
+    "ESCALATE": 2,
+    "REJECT": 3,
+}
+
+SCHEME_ECDSA_SECP256K1_LABEL: str = "ECDSA_SECP256K1"
+
 
 @dataclass(frozen=True)
 class IndependentVerificationReport:

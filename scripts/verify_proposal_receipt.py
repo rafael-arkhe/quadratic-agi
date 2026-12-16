@@ -126,6 +126,38 @@ def keccak256_hex(data: bytes) -> str:
 
 
 APPROVED_CODE = keccak256_hex(b"APPROVED")
+AGI_N1_RECEIPT_HASH_FIELDS: tuple[str, ...] = (
+    "chain_id",
+    "gate_address",
+    "proposal_hash",
+    "model_id",
+    "model_name",
+    "model_version",
+    "policy_id",
+    "policy_version",
+    "context_hash",
+    "evidence_coverage",
+    "risk_score",
+    "safety_approved",
+    "safety_reason_code",
+    "safety_veto_hash",
+    "decision_code",
+    "consent_scope",
+    "pii_commitment",
+    "regulatory_trail_hash",
+    "pinned_model_id",
+)
+AGI_N1_RECEIPT_SEALED_SIGNATURE = (
+    "AgiN1ReceiptSealed("
+    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
+    "uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+)
+AGI_N1_RECEIPT_SEALED_TOPIC0 = keccak256_hex(AGI_N1_RECEIPT_SEALED_SIGNATURE.encode("utf-8"))
+AGI_N1_RECEIPT_SEALED_INDEXED_TOPICS: tuple[str, ...] = (
+    "receipt_hash",
+    "proposal_hash",
+    "decision_code",
+)
 RECEIPT_SEALED_SIGNATURE = (
     "ReceiptSealed("
     "bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
