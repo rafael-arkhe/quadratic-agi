@@ -1,3 +1,5 @@
+#![deny(unused_must_use)]
+
 use anyhow::{Context, Result};
 use arkhe_jules_core::{ContentHash, DaemonResponse, DEFAULT_DAEMON_SOCKET_PATH};
 use arkhe_jules_daemon::{
