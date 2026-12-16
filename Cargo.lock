@@ -688,6 +688,7 @@ name = "arkhe-rfc0002-attestation"
 version = "0.1.0"
 dependencies = [
  "arkhe-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b196b3b2b1ad0be9043c8968412)",
+ "arkhe-verify-primitives",
  "blake3",
  "fips204",
  "hex",
