@@ -92,39 +92,39 @@ async fn main() -> Result<()> {
         (None, None) => PinnedSemanticClassifier::load_default()?,
     };
 
-    let mut sidecar = SafetyPlaneSidecar::new(
+    let lease_path = cli
+        .lease_path
+        .or_else(|| {
+            std::env::var("ARKHE_SAFETY_LEASE_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .context("--lease-path ou ARKHE_SAFETY_LEASE_PATH é obrigatório (fail-closed)")?;
+    let vk_hex = cli
+        .lease_verifying_key_hex
+        .or_else(|| std::env::var("ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX").ok())
+        .filter(|s| !s.trim().is_empty())
+        .context("--lease-verifying-key-hex ou ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX é obrigatório (fail-closed)")?;
+    let lease_key_id = cli
+        .lease_key_id
+        .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "lease-signer-v1".to_string());
+    let vk_bytes = decode_32_hex(&vk_hex, "lease_verifying_key_hex")?;
+    let vk = VerifyingKey::from_bytes(&vk_bytes)
+        .map_err(|e| anyhow::anyhow!("chave pública Ed25519 de lease inválida: {e}"))?;
+    let verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key(lease_key_id, vk)
+            .with_bus(SharedMemoryLeaseBus::new(lease_path)),
+    );
+    let sidecar = Arc::new(SafetyPlaneSidecar::new(
         cli.key_id,
         signing_key,
         classifier,
         cli.clearance_ttl_secs,
-    );
-    let lease_path = cli.lease_path.or_else(|| {
-        std::env::var("ARKHE_SAFETY_LEASE_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-    });
-    if let Some(lease_path) = lease_path {
-        let vk_hex = cli
-            .lease_verifying_key_hex
-            .or_else(|| std::env::var("ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX").ok())
-            .filter(|s| !s.trim().is_empty())
-            .context("--lease-verifying-key-hex ou ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX obrigatório com --lease-path")?;
-        let lease_key_id = cli
-            .lease_key_id
-            .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "lease-signer-v1".to_string());
-        let vk_bytes = decode_32_hex(&vk_hex, "lease_verifying_key_hex")?;
-        let vk = VerifyingKey::from_bytes(&vk_bytes)
-            .map_err(|e| anyhow::anyhow!("chave pública Ed25519 de lease inválida: {e}"))?;
-        let verifier = Arc::new(
-            SafetyEpochLeaseVerifier::with_single_key(lease_key_id, vk)
-                .with_bus(SharedMemoryLeaseBus::new(lease_path)),
-        );
-        sidecar = sidecar.with_lease_verifier(verifier);
-    }
-    let sidecar = Arc::new(sidecar);
+        verifier,
+    ));
 
     let listener = bind_sidecar_unix_listener(&cli.socket)?;
     tracing::info!(

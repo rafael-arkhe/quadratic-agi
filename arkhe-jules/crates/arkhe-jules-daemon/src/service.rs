@@ -1649,12 +1649,7 @@ impl DaemonService {
     ) -> DaemonResponse {
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
 
-        let verified_attestation = executed
-            .vm_attestation
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
+        let recorded_attestation = "attestation_absent";
 
         let record = match JulesWorkerRecord::from_session(
             executed.session_name.clone(),
@@ -1806,20 +1801,14 @@ impl DaemonService {
         };
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let mut review_decision = router.decide(
+        let review_decision = router.decide(
             &record,
             verification_bundle.as_ref(),
             &self.keys,
             &executed.diff,
             op_id,
+            executed.vm_attestation.as_deref(),
         );
-        if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
-            tracing::warn!(
-                operation_id = %op_id,
-                "remote VM attestation absent; downgrading AutoAccept to ReviewRequired"
-            );
-            review_decision = ReviewDecision::ReviewRequired;
-        }
         tracing::info!(?review_decision, "review decision");
 
         if review_decision == ReviewDecision::AutoReject {
@@ -1989,35 +1978,12 @@ impl DaemonService {
         };
         let op_id = ContentHash(op_bytes);
 
-        if req.approval.key_id.trim().is_empty() {
+        if req.approvals.is_empty() {
             return DaemonResponse::Error {
-                code: "invalid_approval_signature".into(),
-                message: "approval key_id must be non-empty".into(),
+                code: "promotion_rejected".into(),
+                message: "at least one approver signature is required for promotion".into(),
             };
         }
-
-        let sig_bytes = match hex::decode(req.approval.signature_hex.trim()) {
-            Ok(bytes) if bytes.len() == 64 => bytes,
-            Ok(bytes) => {
-                return DaemonResponse::Error {
-                    code: "invalid_approval_signature".into(),
-                    message: format!(
-                        "approval signature for '{}' must be 64 bytes (got {})",
-                        req.approval.key_id,
-                        bytes.len()
-                    ),
-                };
-            }
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "invalid_approval_signature".into(),
-                    message: format!(
-                        "invalid hex approval signature for '{}': {err}",
-                        req.approval.key_id
-                    ),
-                };
-            }
-        };
 
         let entry = match self.journal.get_entry(&op_id).await {
             Ok(Some(entry)) => entry,
@@ -2096,56 +2062,12 @@ impl DaemonService {
 
         let policy_digest = self.policy_digest;
         let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
-        let signing_payload = approval_signing_payload(&promo_hash, &op_id);
 
-        if let Err(err) = self.keys.verify_strict(
-            &req.approval.key_id,
-            SignerRole::Approver,
-            signing_payload.as_bytes(),
-            &sig_bytes,
-        ) {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!("post-execution promotion approval verification failed: {err:?}"),
-            };
-        }
-
-        result.operation_id = Some(op_id);
-        result.policy_digest = Some(policy_digest);
-        result.lifecycle_status = Some("completed".into());
-        result.promoted = true;
-        result.approved_by = Some(req.approval.key_id);
-        result.promotion_approval_hash = Some(promo_hash);
-
-        let promoted_bytes = match serde_json::to_vec(&result) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "serialization_error".into(),
-                    message: err.to_string(),
-                };
-            }
+        let _ = promo_hash;
+        return DaemonResponse::Error {
+            code: "promotion_rejected".into(),
+            message: "promotion must be authorized via ContainmentGate::authorize_promotion".into(),
         };
-
-        let Some(lease_id) = entry.lease_id.as_deref() else {
-            return DaemonResponse::Error {
-                code: "journal_corrupt".into(),
-                message: format!("operation {op_id} is missing lease_id"),
-            };
-        };
-
-        if let Err(err) = self
-            .journal
-            .promote_to_completed(op_id, lease_id, promoted_bytes)
-            .await
-        {
-            return DaemonResponse::Error {
-                code: "journal_error".into(),
-                message: err.to_string(),
-            };
-        }
-
-        DaemonResponse::Ok(Box::new(result))
     }
 }
 
@@ -2422,12 +2344,7 @@ impl ReconcileRowContext {
                 }
             }
             RemoteSessionStatus::Completed(executed) => {
-                let verified_attestation = executed
-                    .vm_attestation
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let recorded_attestation = verified_attestation.unwrap_or("attestation_absent");
+                let recorded_attestation = "attestation_absent";
 
                 let record = match JulesWorkerRecord::from_session(
                     executed.session_name.clone(),
@@ -2583,16 +2500,14 @@ impl ReconcileRowContext {
                 };
 
                 let router = ReviewRouter::new(self.review_policy.clone());
-                let mut review_decision = router.decide(
+                let review_decision = router.decide(
                     &record,
                     verification_bundle.as_ref(),
                     &self.keys,
                     &executed.diff,
                     op_id,
+                    executed.vm_attestation.as_deref(),
                 );
-                if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
-                    review_decision = ReviewDecision::ReviewRequired;
-                }
 
                 if review_decision == ReviewDecision::AutoReject {
                     let reason = "review router rejected reconciled execution result".to_string();
