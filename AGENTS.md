@@ -63,7 +63,7 @@ Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workf
 
 ## Guardrails de Python (Ruff em toda a árvore)
 
-Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` e `.github/workflows/ci-quadratic.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
+Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
 
 ```bash
 pip install ruff==0.17.6 mypy==2.4.1
@@ -84,3 +84,19 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Verificação de integridade SHA-256 para instaladores e binários:** Não execute scripts remotos via pipe não verificado (`curl ... | sh`) nem compile dependências a partir de `git clone` sem commit SHA fixado. Todo artefato baixado em etapas de shell deve apontar para uma versão ou commit fixado e ter seu resumo `SHA-256` validado com `sha256sum -c -` antes da execução.
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.
+
+<!-- BEGIN: guardrail-ci-parity -->
+## Guardrails Python de CI (Paridade Local)
+
+Comandos gerenciados automaticamente por `sync_guardrail_parity.py` para manter paridade local com `.github/workflows/*.yml`:
+
+```bash
+python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_manifests.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+python3 scripts/check_docs_i18n_parity.py --mode strict
+python3 scripts/check_pt_br_locale.py
+python3 scripts/check_telemetry_deps.py
+```
+<!-- END: guardrail-ci-parity -->
