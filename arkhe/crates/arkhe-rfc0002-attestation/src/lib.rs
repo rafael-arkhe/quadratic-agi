@@ -4,8 +4,6 @@
 //! `AttestationRecord` com assinaturas únicas e híbridas Ed25519 + FIPS 204 ML-DSA-65 e
 //! conformidade RFC-0002) reside em `arkhe-chain/kernel/arkhe-core/src/rfc0002.rs`.
 
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes as _, Verifier as _};
 use serde::{Deserialize, Serialize};
 
 pub use arkhe_core::canonical::{decode_canonical, Cbor, DecodeError};
@@ -92,16 +90,14 @@ pub fn verify_mldsa65_with_policy(
     {
         return rejected;
     }
-    let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
-        return rejected;
-    };
-    let Ok(sig_arr): Result<[u8; MLDSA65_SIGNATURE_LEN], _> = signature.try_into() else {
-        return rejected;
-    };
-    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-        return rejected;
-    };
-    if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
+    if arkhe_verify_primitives::verify_ml_dsa_65_with_context_bytes(
+        message,
+        signature,
+        public_key,
+        FIPS204_CTX_RFC0002_V1,
+    )
+    .is_ok()
+    {
         return VerificationOutcome {
             verified: true,
             warnings: Vec::new(),
@@ -109,16 +105,25 @@ pub fn verify_mldsa65_with_policy(
     }
 
     #[cfg(feature = "legacy-fips204-context-audit")]
-    if matches!(policy, ContextPolicy::LegacyAudit) && pk.verify(message, &sig_arr, &[]) {
-        return VerificationOutcome {
-            verified: true,
-            warnings: vec![LegacyContextWarning {
-                code: RFC0002_LEGACY_EMPTY_CONTEXT_USED.to_string(),
-                message: "Verified pre-cutover RFC-0002 ML-DSA-65 signature using legacy empty FIPS 204 context (&[]); expected arkhe-rfc0002-v1.".to_string(),
-                sunset_date: LEGACY_FIPS204_CONTEXT_SUNSET_DATE.to_string(),
-                removal_ticket: LEGACY_FIPS204_CONTEXT_REMOVAL_TICKET.to_string(),
-            }],
-        };
+    if matches!(policy, ContextPolicy::LegacyAudit) {
+        let audit = arkhe_core::rfc0002::verify_mldsa65_with_policy(
+            public_key,
+            message,
+            signature,
+            trusted_keys,
+            arkhe_core::rfc0002::ContextPolicy::LegacyAudit,
+        );
+        if audit.verified {
+            return VerificationOutcome {
+                verified: true,
+                warnings: vec![LegacyContextWarning {
+                    code: RFC0002_LEGACY_EMPTY_CONTEXT_USED.to_string(),
+                    message: "Verified pre-cutover RFC-0002 ML-DSA-65 signature using legacy empty FIPS 204 context (&[]); expected arkhe-rfc0002-v1.".to_string(),
+                    sunset_date: LEGACY_FIPS204_CONTEXT_SUNSET_DATE.to_string(),
+                    removal_ticket: LEGACY_FIPS204_CONTEXT_REMOVAL_TICKET.to_string(),
+                }],
+            };
+        }
     }
 
     let _ = policy;
@@ -163,6 +168,8 @@ impl TrustStorePolicyExt for TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fips204::ml_dsa_65;
+    use fips204::traits::SerDes as _;
 
     #[test]
     fn reexported_attestation_record_supports_hybrid_cbor_roundtrip() {
