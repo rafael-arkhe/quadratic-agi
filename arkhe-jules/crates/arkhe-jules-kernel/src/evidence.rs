@@ -374,6 +374,8 @@ impl TrustedKeyRegistry {
     }
 }
 
+pub use arkhe_jules_journal::SqliteEvidenceStore;
+
 pub trait EvidenceStore: Send + Sync {
     fn get(&self, hash: &ContentHash) -> Option<Evidence>;
 }
@@ -400,6 +402,33 @@ impl EvidenceStore for ContentAddressedEvidenceStore {
     fn get(&self, hash: &ContentHash) -> Option<Evidence> {
         let bytes = self.get_raw(hash).ok()??;
         Evidence::from_canonical_bytes(&bytes).ok()
+    }
+}
+
+/// Typed append-only persistence extension for `SqliteEvidenceStore`.
+pub trait SqliteEvidenceStoreExt {
+    fn insert_evidence(
+        &self,
+        hash: ContentHash,
+        ev: &Evidence,
+    ) -> Result<bool, arkhe_jules_journal::JournalError>;
+}
+
+impl SqliteEvidenceStoreExt for SqliteEvidenceStore {
+    fn insert_evidence(
+        &self,
+        hash: ContentHash,
+        ev: &Evidence,
+    ) -> Result<bool, arkhe_jules_journal::JournalError> {
+        let bytes = serde_json::to_vec(ev)?;
+        self.insert_raw(&hash, &bytes)
+    }
+}
+
+impl EvidenceStore for SqliteEvidenceStore {
+    fn get(&self, hash: &ContentHash) -> Option<Evidence> {
+        let raw = self.get_raw(hash).ok().flatten()?;
+        serde_json::from_slice(&raw).ok()
     }
 }
 
@@ -609,5 +638,90 @@ mod tests {
             ev_verification.canonical_bytes().unwrap()
         );
         assert!(store.get(&ContentHash::hash(b"missing")).is_none());
+    }
+
+    #[test]
+    fn sqlite_evidence_store_durability_and_append_only_contract() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-jules-evidence-contract-{}-{}.db",
+            std::process::id(),
+            Timestamp::now().0
+        ));
+        let _ = std::fs::remove_file(&db_path);
+
+        let op_id = ContentHash::hash(b"contract-op-1");
+        let approval_hash = ContentHash::hash(b"contract-approval-1");
+        let approval_ev = Evidence::Approval {
+            record_hash: approval_hash,
+            operation_id: op_id,
+            approvals: vec![SignerAttestation {
+                key_id: "approver-1".into(),
+                signature: vec![0xAB; 64],
+            }],
+        };
+
+        // Write evidence in first process instance
+        {
+            let store = SqliteEvidenceStore::open(&db_path).expect("open sqlite evidence store");
+            assert!(store
+                .insert_evidence(approval_hash, &approval_ev)
+                .expect("insert approval evidence"));
+            // Idempotent re-insert returns false and preserves original record
+            let replacement = Evidence::Approval {
+                record_hash: approval_hash,
+                operation_id: op_id,
+                approvals: vec![SignerAttestation {
+                    key_id: "attacker-1".into(),
+                    signature: vec![0xCD; 64],
+                }],
+            };
+            assert!(!store
+                .insert_evidence(approval_hash, &replacement)
+                .expect("idempotent re-insert"));
+            match store.get(&approval_hash) {
+                Some(Evidence::Approval {
+                    record_hash,
+                    operation_id,
+                    approvals,
+                }) => {
+                    assert_eq!(record_hash, approval_hash);
+                    assert_eq!(operation_id, op_id);
+                    assert_eq!(approvals.len(), 1);
+                    assert_eq!(approvals[0].key_id, "approver-1");
+                }
+                other => panic!("expected original Approval evidence, got {other:?}"),
+            }
+        }
+
+        // Reopen in fresh instance (simulating daemon restart) -> evidence persists verbatim
+        {
+            let reopened =
+                SqliteEvidenceStore::open(&db_path).expect("reopen sqlite evidence store");
+            match reopened.get(&approval_hash) {
+                Some(Evidence::Approval {
+                    record_hash,
+                    operation_id,
+                    approvals,
+                }) => {
+                    assert_eq!(record_hash, approval_hash);
+                    assert_eq!(operation_id, op_id);
+                    assert_eq!(approvals.len(), 1);
+                    assert_eq!(approvals[0].key_id, "approver-1");
+                }
+                other => panic!("expected persisted Approval evidence after reopen, got {other:?}"),
+            }
+            assert!(reopened.get(&ContentHash::hash(b"missing")).is_none());
+
+            // Corrupted payload fails closed returning None
+            let corrupt_hash = ContentHash::hash(b"corrupt-evidence");
+            assert!(reopened
+                .insert_raw(&corrupt_hash, b"{not valid json")
+                .expect("insert raw corrupt bytes"));
+            assert!(reopened.get(&corrupt_hash).is_none());
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }

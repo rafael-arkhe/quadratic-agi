@@ -1236,7 +1236,7 @@ mod tests {
         );
 
         let (base_sidecar, _keys) = test_sidecar();
-        let sidecar = base_sidecar.with_lease_verifier(verifier);
+        let sidecar = base_sidecar.with_lease_verifier(verifier.clone());
         let policy_digest = ContentHash::hash(b"policy-v1");
         let benign = make_session_intent("Fix off-by-one error in parser.rs");
 
@@ -1349,24 +1349,52 @@ mod tests {
 
         // 8. Stripping local_estop_revoked or altering revocation_reason invalidates v2 signature
         assert_eq!(SAFETY_EPOCH_LEASE_VERSION, 2);
-        let mut stripped = make_lease(105, 7, now, 30, false, true, "dist-v1", &lease_key);
-        assert!(stripped
+        let mut tampered_unrevoke = make_lease(105, 7, now, 30, false, true, "dist-v1", &lease_key);
+        assert!(tampered_unrevoke
             .canonical_signing_bytes()
             .starts_with(b"ARKHE:SAFETY:EPOCH_LEASE:v2\0"));
-        stripped.local_estop_revoked = false;
-        stripped.revocation_reason = None;
-        bus.write_lease(&stripped).unwrap();
+        tampered_unrevoke.local_estop_revoked = false;
+        tampered_unrevoke.revocation_reason = None;
+        assert!(matches!(
+            verifier.verify_lease_at(&tampered_unrevoke, now, std::time::Instant::now()),
+            Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
+        ));
+        bus.write_lease(&tampered_unrevoke).unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("invalid lease signature")
         ));
 
+        let nominal_for_revoke = make_lease(105, 7, now, 30, false, false, "dist-v1", &lease_key);
+        let mut tampered_revoke = nominal_for_revoke.clone();
+        tampered_revoke.local_estop_revoked = true;
+        assert_ne!(
+            tampered_revoke.canonical_signing_bytes(),
+            nominal_for_revoke.canonical_signing_bytes()
+        );
+        assert!(matches!(
+            verifier.verify_lease_at(&tampered_revoke, now, std::time::Instant::now()),
+            Err(crate::lease::SafetyLeaseError::LocalEStopRevoked(_))
+        ));
+
         let mut altered_reason = make_lease(106, 8, now, 30, false, false, "dist-v1", &lease_key);
         altered_reason.revocation_reason = Some("forged_reason".into());
+        assert!(matches!(
+            verifier.verify_lease_at(&altered_reason, now, std::time::Instant::now()),
+            Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
+        ));
         bus.write_lease(&altered_reason).unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("invalid lease signature")
+        ));
+
+        // 9. Legacy v1 lease rejected fail-closed with UnsupportedVersion(1)
+        let mut legacy_v1 = make_lease(106, 8, now, 30, false, false, "dist-v1", &lease_key);
+        legacy_v1.version = 1;
+        assert!(matches!(
+            verifier.verify_lease_at(&legacy_v1, now, std::time::Instant::now()),
+            Err(crate::lease::SafetyLeaseError::UnsupportedVersion(1))
         ));
 
         let _ = std::fs::remove_file(&lease_path);

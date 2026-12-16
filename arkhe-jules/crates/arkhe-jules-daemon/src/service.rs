@@ -1533,25 +1533,19 @@ impl DaemonService {
         let _active_op_guard =
             ActiveOperationGuard::new(self.reconcile_actor.active_op_tx.clone(), op_id);
 
-        let store = Arc::clone(&self.evidence_store);
-        if !attestations.is_empty() {
+        let approval_evidence = if !attestations.is_empty() {
             let approval_hash = approval_evidence_hash(&op_id, &params_digest, &self.policy_digest);
-            if let Err(err) = put_evidence(
-                &store,
+            Some((
                 approval_hash,
-                &Evidence::Approval {
+                Evidence::Approval {
                     record_hash: approval_hash,
                     operation_id: op_id,
                     approvals: attestations,
                 },
-            ) {
-                let _ = self.journal.fail_admitted(op_id, &err.to_string()).await;
-                return DaemonResponse::Error {
-                    code: "evidence_store_error".into(),
-                    message: err.to_string(),
-                };
-            }
-        }
+            ))
+        } else {
+            None
+        };
 
         // Phase 1a: Deterministic override check BEFORE safety-plane IPC.
         if targets_safety_plane_override(&intent) {
@@ -1582,47 +1576,60 @@ impl DaemonService {
                 return DaemonResponse::Error { code, message: msg };
             }
         };
-        let clearance_key =
-            safety_clearance_evidence_hash(&op_id, &params_digest, &self.policy_digest);
-        if let Err(err) = put_evidence(
-            &store,
-            clearance_key,
-            &Evidence::SafetyClearance(clearance.clone()),
-        ) {
-            let _ = self.journal.fail_admitted(op_id, &err.to_string()).await;
-            return DaemonResponse::Error {
-                code: "evidence_store_error".into(),
-                message: err.to_string(),
-            };
-        }
+        let clearance_evidence = (
+            safety_clearance_evidence_hash(&op_id, &params_digest, &self.policy_digest),
+            Evidence::SafetyClearance(clearance.clone()),
+        );
 
-        // Phase 1c: Authorize dispatch with clearance on the dedicated SQLite writer actor thread.
+        // Phase 1c: Persist evidence durably and authorize dispatch with clearance on the dedicated SQLite writer actor thread.
+        let store_for_gate = Arc::clone(&self.evidence_store);
         let policy_digest = self.policy_digest;
-        let store_for_gate = store.clone();
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
         let gate_result = match self
             .journal
             .run_with_writer(move |journal| {
-                let gate = ContainmentGate::try_new(
+                if let Some((hash, ev)) = approval_evidence {
+                    if let Err(err) = put_evidence(&store_for_gate, hash, &ev) {
+                        return Err(err);
+                    }
+                }
+                if let Err(err) =
+                    put_evidence(&store_for_gate, clearance_evidence.0, &clearance_evidence.1)
+                {
+                    return Err(err);
+                }
+                let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
                     store_for_gate,
                     journal.clone(),
                     keys_for_gate,
-                )?;
-                Ok::<_, ContainmentGateInitError>(
-                    gate.authorize_dispatch_with_clearance(&intent_for_gate, &clearance),
-                )
+                ) {
+                    Ok(gate) => gate,
+                    Err(err) => return Ok(Err(err)),
+                };
+                Ok(Ok(gate.authorize_dispatch_with_clearance(
+                    &intent_for_gate,
+                    &clearance,
+                )))
             })
             .await
         {
-            Ok(Ok(decision)) => decision,
-            Ok(Err(err)) => {
+            Ok(Ok(Ok(decision))) => decision,
+            Ok(Ok(Err(err))) => {
                 let msg = format!("containment gate initialization failed: {err}");
                 let _ = self.journal.fail_admitted(op_id, &msg).await;
                 return DaemonResponse::Error {
                     code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
+                    message: msg,
+                };
+            }
+            Ok(Err(err)) => {
+                let msg = format!("evidence store persistence failed: {err}");
+                let _ = self.journal.fail_admitted(op_id, &msg).await;
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
                     message: msg,
                 };
             }
@@ -1766,7 +1773,6 @@ impl DaemonService {
             &req.branch,
             &intent,
             &permit,
-            &store,
             executed,
         )
         .await
@@ -1781,7 +1787,6 @@ impl DaemonService {
         branch: &str,
         intent: &WorkIntent,
         permit: &DispatchPermit,
-        store: &Arc<ContentAddressedEvidenceStore>,
         executed: ExecutedSession,
     ) -> DaemonResponse {
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
@@ -1846,27 +1851,8 @@ impl DaemonService {
             }
         };
 
-        if let Err(err) = put_evidence(
-            store,
-            signed_wer.record.record_hash,
-            &Evidence::WorkerExecution(signed_wer.record.clone()),
-        ) {
-            let _ = self
-                .journal
-                .mark_manual_reconciliation_with_reason(
-                    op_id,
-                    permit.lease_token(),
-                    &err.to_string(),
-                )
-                .await;
-            return DaemonResponse::Error {
-                code: "evidence_store_error".into(),
-                message: err.to_string(),
-            };
-        }
-
-        // Phase 2a: Post-execution verification against the sealed DispatchPermit on the writer actor.
-        let store_for_gate = store.clone();
+        // Phase 2a: Persist worker execution record and run post-execution verification on the writer actor.
+        let store_for_gate = Arc::clone(&self.evidence_store);
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
         let permit_for_gate = permit.clone();
@@ -1874,23 +1860,33 @@ impl DaemonService {
         let verify_decision = match self
             .journal
             .run_with_writer(move |journal| {
-                let gate = ContainmentGate::try_new(
+                if let Err(err) = put_evidence(
+                    &store_for_gate,
+                    wer_for_gate.record_hash,
+                    &Evidence::WorkerExecution(wer_for_gate.clone()),
+                ) {
+                    return Err(err);
+                }
+                let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
                     store_for_gate,
                     journal.clone(),
                     keys_for_gate,
-                )?;
-                Ok::<_, ContainmentGateInitError>(gate.verify_execution(
+                ) {
+                    Ok(gate) => gate,
+                    Err(err) => return Ok(Err(err)),
+                };
+                Ok(Ok(gate.verify_execution(
                     &intent_for_gate,
                     &permit_for_gate,
                     Some(&wer_for_gate),
-                ))
+                )))
             })
             .await
         {
-            Ok(Ok(decision)) => decision,
-            Ok(Err(err)) => {
+            Ok(Ok(Ok(decision))) => decision,
+            Ok(Ok(Err(err))) => {
                 let msg = format!("containment gate initialization failed: {err}");
                 let _ = self
                     .journal
@@ -1904,6 +1900,17 @@ impl DaemonService {
                     .await;
                 return DaemonResponse::Error {
                     code: ContainmentGate::REJECTED_AUTHORITY_VIOLATION.into(),
+                    message: msg,
+                };
+            }
+            Ok(Err(err)) => {
+                let msg = format!("evidence store persistence failed: {err}");
+                let _ = self
+                    .journal
+                    .mark_manual_reconciliation_with_reason(op_id, permit.lease_token(), &msg)
+                    .await;
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
                     message: msg,
                 };
             }
@@ -2551,19 +2558,13 @@ impl ReconcileRowContext {
         lease_token: &LeaseToken,
         expected_fencing_epoch: u64,
         extra_evidence: Option<(ContentHash, Evidence)>,
-    ) -> Result<(DispatchPermit, Arc<ContentAddressedEvidenceStore>), String> {
-        let store = Arc::clone(&self.evidence_store);
-        if let Some((hash, ev)) = extra_evidence {
-            put_evidence(&store, hash, &ev)
-                .map_err(|err| format!("evidence store error during reconciliation: {err}"))?;
-        }
-        if !stored_req.approvals.is_empty() {
+    ) -> Result<DispatchPermit, String> {
+        let approval_evidence = if !stored_req.approvals.is_empty() {
             let approval_hash =
                 approval_evidence_hash(&op_id, &parameters_digest, &self.policy_digest);
-            put_evidence(
-                &store,
+            Some((
                 approval_hash,
-                &Evidence::Approval {
+                Evidence::Approval {
                     record_hash: approval_hash,
                     operation_id: op_id,
                     approvals: stored_req
@@ -2575,9 +2576,10 @@ impl ReconcileRowContext {
                         })
                         .collect(),
                 },
-            )
-            .map_err(|err| format!("evidence store error during reconciliation: {err}"))?;
-        }
+            ))
+        } else {
+            None
+        };
         if targets_safety_plane_override(intent) {
             return Err(format!(
                 "reconciliation safety plane rejected: {}",
@@ -2591,53 +2593,66 @@ impl ReconcileRowContext {
             .map_err(|r| format!("reconciliation safety plane rejected: {r}"))?;
         let clearance_key =
             safety_clearance_evidence_hash(&op_id, &parameters_digest, &self.policy_digest);
-        let effective_clearance_key = match store.get_raw(&clearance_key) {
-            Ok(Some(_)) => clearance
-                .content_hash()
-                .map_err(|err| format!("reconciliation clearance hash error: {err}"))?,
-            Ok(None) => clearance_key,
-            Err(err) => {
-                return Err(format!("evidence store error during reconciliation: {err}"));
-            }
-        };
-        put_evidence(
-            &store,
-            effective_clearance_key,
-            &Evidence::SafetyClearance(clearance.clone()),
-        )
-        .map_err(|err| format!("evidence store error during reconciliation: {err}"))?;
+        let clearance_content_hash = clearance
+            .content_hash()
+            .map_err(|err| format!("reconciliation clearance hash error: {err}"))?;
+        let clearance_ev = Evidence::SafetyClearance(clearance.clone());
 
+        let store_for_gate = Arc::clone(&self.evidence_store);
         let policy_digest = self.policy_digest;
-        let store_for_gate = store.clone();
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
         let lease_for_gate = lease_token.clone();
         let gate_res = self
             .journal
             .run_with_writer(move |journal| {
-                let gate = ContainmentGate::try_new(
+                if let Some((hash, ev)) = extra_evidence {
+                    if let Err(err) = put_evidence(&store_for_gate, hash, &ev) {
+                        return Err(err);
+                    }
+                }
+                if let Some((hash, ev)) = approval_evidence {
+                    if let Err(err) = put_evidence(&store_for_gate, hash, &ev) {
+                        return Err(err);
+                    }
+                }
+                let effective_clearance_key = match store_for_gate.get_raw(&clearance_key) {
+                    Ok(Some(_)) => clearance_content_hash,
+                    Ok(None) => clearance_key,
+                    Err(err) => return Err(err),
+                };
+                if let Err(err) =
+                    put_evidence(&store_for_gate, effective_clearance_key, &clearance_ev)
+                {
+                    return Err(err);
+                }
+                let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
                     store_for_gate,
                     journal.clone(),
                     keys_for_gate,
-                )?;
-                Ok::<_, ContainmentGateInitError>(gate.authorize_reconciliation(
+                ) {
+                    Ok(gate) => gate,
+                    Err(err) => return Ok(Err(err)),
+                };
+                Ok(Ok(gate.authorize_reconciliation(
                     &intent_for_gate,
                     &lease_for_gate,
                     &clearance,
                     expected_fencing_epoch,
-                ))
+                )))
             })
             .await
-            .map_err(|err| format!("journal error during reconciliation authorization: {err}"))?;
+            .map_err(|err| format!("journal error during reconciliation authorization: {err}"))?
+            .map_err(|err| format!("evidence store persistence failed during reconcile: {err}"))?;
 
         let decision = gate_res.map_err(|err| {
             format!("containment gate initialization failed during reconcile: {err}")
         })?;
 
         match decision {
-            GateDecision::Permit(permit) => Ok((permit, store)),
+            GateDecision::Permit(permit) => Ok(permit),
             GateDecision::Reject(r) => {
                 Err(format!("reconciliation lease authorization rejected: {r}"))
             }
@@ -2810,7 +2825,7 @@ impl ReconcileRowContext {
                 state,
             },
             RemoteSessionStatus::Failed { reason } => {
-                let (permit, _store) = match self
+                let permit = match self
                     .authorize_reconciliation_row(
                         op_id,
                         row.parameters_digest,
@@ -2822,7 +2837,7 @@ impl ReconcileRowContext {
                     )
                     .await
                 {
-                    Ok(v) => v,
+                    Ok(permit) => permit,
                     Err(err_reason) => {
                         return ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
@@ -2834,7 +2849,7 @@ impl ReconcileRowContext {
                 let Some(commit_proof) = permit.reconciliation_commit_proof() else {
                     return ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
-                        reason: "reconciliation permit missing commit proof".into(),
+                        reason: "missing reconciliation commit proof from containment gate".into(),
                     };
                 };
                 if let Err(err) = self
@@ -2897,7 +2912,7 @@ impl ReconcileRowContext {
                     }
                 };
 
-                let (permit, store) = match self
+                let permit = match self
                     .authorize_reconciliation_row(
                         op_id,
                         row.parameters_digest,
@@ -2924,10 +2939,11 @@ impl ReconcileRowContext {
                 let Some(failure_proof) = permit.reconciliation_commit_proof().cloned() else {
                     return ReconcileOutcome::RequiresOperatorResolution {
                         operation_id: op_hex,
-                        reason: "reconciliation permit missing commit proof".into(),
+                        reason: "missing reconciliation commit proof from containment gate".into(),
                     };
                 };
 
+                let store_for_gate = Arc::clone(&self.evidence_store);
                 let policy_digest = self.policy_digest;
                 let keys_for_gate = self.keys.clone();
                 let intent_for_gate = intent.clone();
@@ -2939,7 +2955,7 @@ impl ReconcileRowContext {
                         let gate = ContainmentGate::try_new(
                             policy_digest,
                             Box::new(JulesPolicy::new(policy_digest)),
-                            store,
+                            store_for_gate,
                             journal.clone(),
                             keys_for_gate,
                         )?;
@@ -2993,7 +3009,8 @@ impl ReconcileRowContext {
                     GateDecision::Permit(_) => {
                         return ReconcileOutcome::RequiresOperatorResolution {
                             operation_id: op_hex,
-                            reason: "unexpected Permit during post-execution verification".into(),
+                            reason: "unexpected Permit during reconciliation verify_execution"
+                                .into(),
                         };
                     }
                 };
