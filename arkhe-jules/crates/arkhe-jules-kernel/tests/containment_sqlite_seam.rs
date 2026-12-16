@@ -324,6 +324,7 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
                 &intent,
                 permit.lease_token(),
                 &fresh_clearance,
+                0,
             ),
             GateDecision::Reject(ContainmentRejection::MissingEvidence {
                 hash: approval_hash,
@@ -338,13 +339,26 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             &intent,
             permit.lease_token(),
             &fresh_clearance,
+            0,
         ) {
             GateDecision::Permit(p) => p,
             other => panic!("expected Permit on reconciliation, got {other:?}"),
         };
+        assert_eq!(rec_permit.fencing_epoch(), 1);
         assert_eq!(rec_permit.evidence_refs(), &[approval_hash]);
         assert!(rec_permit.session_promotion_proof().is_none());
         assert!(rec_permit.reconciliation_commit_proof().is_some());
+
+        // Replaying reconciliation while already InFlight must fail closed as defense in depth.
+        assert_eq!(
+            reconciled_gate.authorize_reconciliation(
+                &intent,
+                permit.lease_token(),
+                &fresh_clearance,
+                0,
+            ),
+            GateDecision::Reject(ContainmentRejection::JournalInFlight)
+        );
 
         let commit_proof = match reconciled_gate.verify_execution(&intent, &rec_permit, Some(&wer))
         {
@@ -360,8 +374,22 @@ fn containment_gate_sqlite_lease_acquisition_verification_and_restart_durability
             other => panic!("expected Allow on reconciled verify_execution, got {other:?}"),
         };
 
+        // Stale permit from initial dispatch (epoch 0) fails verify_execution after reconciliation bumped epoch to 1.
+        assert_eq!(
+            reconciled_gate.verify_execution(&intent, &permit, Some(&wer)),
+            GateDecision::Reject(ContainmentRejection::FencingEpochMismatch {
+                expected: 1,
+                found: 0,
+            })
+        );
+
         reopened
-            .reconcile_to_completed(op_id, &commit_proof, b"{\"done\":true}".to_vec())
+            .reconcile_to_completed(
+                op_id,
+                &commit_proof,
+                rec_permit.fencing_epoch(),
+                b"{\"done\":true}".to_vec(),
+            )
             .unwrap();
         rec_permit
     };
@@ -485,7 +513,7 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
         let fresh_clearance =
             sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
         assert_eq!(
-            gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance),
+            gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance, 0),
             GateDecision::Reject(ContainmentRejection::MissingEvidence {
                 hash: original_approval_hash,
             })
@@ -523,7 +551,7 @@ fn containment_gate_sqlite_restart_rejects_missing_or_substituted_reconciliation
         let fresh_clearance =
             sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
         assert_eq!(
-            gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance),
+            gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance, 0),
             GateDecision::Reject(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
                 expected: pre_dispatch_evidence_digest(&[original_approval_hash]),
                 found: pre_dispatch_evidence_digest(&[substituted_approval_hash]),

@@ -10,12 +10,13 @@ use arkhe_jules_safety_sidecar::{
     SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalRequest, SidecarEvalResponse,
     UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
+use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use ed25519_dalek::SigningKey;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 fn build_benign_intent(seed: &[u8]) -> WorkIntent {
@@ -135,18 +136,15 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         intent: build_benign_intent(b"health-drain-2"),
         policy_digest,
     };
-    let payload = serde_json::to_vec(&req).unwrap();
-    let len = u32::try_from(payload.len()).unwrap();
-    inflight.write_all(&len.to_be_bytes()).await.unwrap();
+    let payload = encode_json_line(&req).unwrap();
     inflight.write_all(&payload).await.unwrap();
     inflight.flush().await.unwrap();
 
-    let mut len_buf = [0u8; 4];
-    inflight.read_exact(&mut len_buf).await.unwrap();
-    let resp_len = u32::from_be_bytes(len_buf) as usize;
-    let mut resp_buf = vec![0u8; resp_len];
-    inflight.read_exact(&mut resp_buf).await.unwrap();
-    let eval_resp: SidecarEvalResponse = serde_json::from_slice(&resp_buf).unwrap();
+    let mut reader = BufReader::new(inflight);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await.unwrap();
+    assert!(n > 0);
+    let eval_resp: SidecarEvalResponse = decode_json_line(&resp_line).unwrap();
     assert!(matches!(eval_resp, SidecarEvalResponse::Cleared(_)));
 
     let report = server_handle

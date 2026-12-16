@@ -130,6 +130,7 @@ impl JournalStore for StaticJournalStore {
         _policy_digest: &ContentHash,
         _safety_clearance_hash: &ContentHash,
         _pre_dispatch_evidence_digest: &ContentHash,
+        _expected_fencing_epoch: u64,
     ) -> Result<(), ContainmentRejection> {
         Ok(())
     }
@@ -1790,16 +1791,21 @@ fn sqlite_journal_atomic_lease_prevents_double_dispatch_and_verifies_lease_id() 
     // Wrong lease token fails closed with LeaseMismatch.
     let wrong_lease = LeaseToken::from_persisted("wrong-lease-id").unwrap();
     assert_eq!(
-        gate.authorize_reconciliation(&fx.intent, &wrong_lease, &fresh_clearance),
+        gate.authorize_reconciliation(&fx.intent, &wrong_lease, &fresh_clearance, 0),
         GateDecision::Reject(ContainmentRejection::LeaseMismatch)
     );
 
     // Matching lease token + valid clearance resumes to InFlight and passes verify_execution.
-    let recovered =
-        match gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance) {
-            GateDecision::Permit(p) => p,
-            other => panic!("expected recovered Permit, got {other:?}"),
-        };
+    let recovered = match gate.authorize_reconciliation(
+        &fx.intent,
+        permit.lease_token(),
+        &fresh_clearance,
+        0,
+    ) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected recovered Permit, got {other:?}"),
+    };
+    assert_eq!(recovered.fencing_epoch(), 1);
     assert_eq!(recovered.evidence_refs(), &[fx.approval_hash]);
     assert!(matches!(
         gate.verify_execution(&fx.intent, &recovered, Some(&wer)),
@@ -2116,7 +2122,20 @@ fn trust_root_manifest_requires_safety_plane_key_and_nonzero_pinned_weights_hash
         TrustRootError::ZeroPinnedModelWeightsHash
     );
 
-    // 2. Omitting SignerRole::SafetyPlane key fails closed.
+    // 2. Setting pinned_model_weights_hash to ContentHash::ZERO via alias also fails closed.
+    assert_eq!(
+        TrustRootManifest::sign_with_model_weights_hash(
+            1,
+            Timestamp::from_secs(1_700_000_000),
+            vec![worker_entry.clone(), safety_entry.clone()],
+            ContentHash::ZERO,
+            &root_key,
+        )
+        .unwrap_err(),
+        TrustRootError::ZeroPinnedModelWeightsHash
+    );
+
+    // 3. Omitting SignerRole::SafetyPlane key fails closed.
     let manifest_no_safety_key = TrustRootManifest::sign_with_model_weights_hash(
         1,
         Timestamp::from_secs(1_700_000_000),
@@ -2235,6 +2254,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
             &fx.intent,
             permit.lease_token(),
             &fresh_clearance,
+            0,
         ),
         GateDecision::Reject(ContainmentRejection::ModelWeightsHashMismatch {
             expected: ContentHash::hash(b"other-pinned-model-v2"),
@@ -2282,6 +2302,7 @@ fn authorize_dispatch_and_reconciliation_unconditionally_require_clearance_pinne
             &fx.intent,
             permit.lease_token(),
             &new_policy_clearance,
+            0,
         ),
         GateDecision::Reject(ContainmentRejection::PolicyDigestMismatch {
             expected: fx.policy_digest,
@@ -2334,7 +2355,12 @@ fn authorize_reconciliation_rejects_missing_invalid_or_substituted_approvals_wit
     )
     .unwrap();
     assert_eq!(
-        missing_gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance),
+        missing_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            &fresh_clearance,
+            0
+        ),
         GateDecision::Reject(ContainmentRejection::MissingEvidence {
             hash: fx.approval_hash,
         })
@@ -2373,7 +2399,12 @@ fn authorize_reconciliation_rejects_missing_invalid_or_substituted_approvals_wit
     )
     .unwrap();
     assert_eq!(
-        bad_sig_gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance),
+        bad_sig_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            &fresh_clearance,
+            0
+        ),
         GateDecision::Reject(ContainmentRejection::InvalidSignature {
             key_id: APPROVER_1.into(),
         })
@@ -2416,7 +2447,7 @@ fn authorize_reconciliation_rejects_missing_invalid_or_substituted_approvals_wit
     )
     .unwrap();
     assert_eq!(
-        sub_gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance),
+        sub_gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance, 0),
         GateDecision::Reject(ContainmentRejection::PreDispatchEvidenceDigestMismatch {
             expected: pre_dispatch_evidence_digest(&[fx.approval_hash]),
             found: pre_dispatch_evidence_digest(&[substituted_approval_hash]),
@@ -2481,7 +2512,12 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
     let empty_store = Arc::new(InMemoryEvidenceStore::new());
     let missing_gate = make_reconcile_gate(empty_store, 1);
     assert_eq!(
-        missing_gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance),
+        missing_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            &fresh_clearance,
+            0,
+        ),
         GateDecision::Reject(ContainmentRejection::MissingEvidence {
             hash: fx.approval_hash,
         })
@@ -2532,7 +2568,12 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
         })
     );
     assert_eq!(
-        tampered_gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance),
+        tampered_gate.authorize_reconciliation(
+            &fx.intent,
+            permit.lease_token(),
+            &fresh_clearance,
+            0,
+        ),
         expected_sig_rejection
     );
     assert_eq!(
@@ -2575,6 +2616,7 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
             &fx.intent,
             permit.lease_token(),
             &fresh_clearance,
+            0,
         ),
         expected_quorum_rejection
     );
@@ -2584,11 +2626,15 @@ fn authorize_reconciliation_verifies_predispatch_evidence_and_preserves_provenan
     );
 
     // 4. Valid pre-dispatch approval succeeds, preserves approval hash, and verify_execution emits both pre-dispatch and post-execution hashes.
-    let recovered =
-        match gate.authorize_reconciliation(&fx.intent, permit.lease_token(), &fresh_clearance) {
-            GateDecision::Permit(p) => p,
-            other => panic!("expected recovered Permit, got {other:?}"),
-        };
+    let recovered = match gate.authorize_reconciliation(
+        &fx.intent,
+        permit.lease_token(),
+        &fresh_clearance,
+        0,
+    ) {
+        GateDecision::Permit(p) => p,
+        other => panic!("expected recovered Permit, got {other:?}"),
+    };
     assert_eq!(recovered.evidence_refs(), &[fx.approval_hash]);
 
     let wer = fx.make_signed_wer();

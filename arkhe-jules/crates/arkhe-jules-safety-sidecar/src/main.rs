@@ -37,6 +37,10 @@ struct SidecarCli {
     /// Tempo de vida em segundos dos tokens SafetyClearance emitidos.
     #[arg(long, default_value_t = DEFAULT_CLEARANCE_TTL_SECS)]
     clearance_ttl_secs: i64,
+    /// Socket Unix opcional do arkhe-safety-daemon canônico para acoplamento fail-closed de E-stop
+    /// (ou variável ARKHE_SAFETY_DAEMON_SOCKET).
+    #[arg(long)]
+    safety_daemon_socket: Option<PathBuf>,
     /// Caminho do barramento local em memória compartilhada para `SafetyEpochLease`.
     #[arg(long)]
     lease_path: Option<PathBuf>,
@@ -95,18 +99,33 @@ async fn main() -> Result<()> {
         (None, None) => PinnedSemanticClassifier::load_default()?,
     };
 
+    let safety_daemon_socket = cli.safety_daemon_socket.or_else(|| {
+        std::env::var("ARKHE_SAFETY_DAEMON_SOCKET")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
     let verifier = resolve_sidecar_lease_verifier(
         cli.lease_path,
         cli.lease_verifying_key_hex,
         cli.lease_key_id,
     )?;
-    let sidecar = Arc::new(SafetyPlaneSidecar::new(
+    let mut sidecar = SafetyPlaneSidecar::new(
         cli.key_id,
         signing_key,
         classifier,
         cli.clearance_ttl_secs,
         verifier,
-    ));
+    );
+    if let Some(daemon_socket) = safety_daemon_socket {
+        sidecar = sidecar.with_safety_daemon_socket(
+            daemon_socket,
+            arkhe_jules_safety_sidecar::DEFAULT_SIDECAR_TIMEOUT,
+        );
+    }
+    let sidecar = Arc::new(sidecar);
 
     let peer_auth = if cli.allowed_peer_uids.is_empty() {
         Arc::new(

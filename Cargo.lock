@@ -516,6 +516,7 @@ dependencies = [
  "arkhe-jules-verifier",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
+ "arkhe-safety-protocol",
  "arkhe-telemetry",
  "async-trait",
  "chrono",
@@ -585,6 +586,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-jules-core",
  "arkhe-jules-kernel",
+ "arkhe-safety-protocol",
  "arkhe-supervisor",
  "async-trait",
  "clap",
@@ -718,6 +720,19 @@ source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b
 dependencies = [
  "arkhe-safety-core",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "arkhe-safety-protocol"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=5834bac68bf8f543b1c29929b5fa88da4e352cbb#5834bac68bf8f543b1c29929b5fa88da4e352cbb"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
