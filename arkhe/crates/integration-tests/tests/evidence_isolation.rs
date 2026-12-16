@@ -16,7 +16,9 @@
 //! anchor-before-WAL atomic rollback) are owned and executed in
 //! `rafael-arkhe/arkhe-chain` at crate `evidence/arkhe-evidential-daemon`
 //! (test target: `cargo test --locked -p arkhe-evidential-daemon --test evidential_daemon_e2e`),
-//! registered under `[reserved_crates.arkhe-evidential-daemon]` in `architecture-registry.toml`.
+//! registered under `[reserved_crates.arkhe-evidential-daemon]` in `architecture-registry.toml`
+//! (with complementary attestation-daemon isolation coverage in
+//! `orchestration/arkhe-attestation-daemon/tests/evidential_isolation.rs`).
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
 use arkhe_core::Digest32;

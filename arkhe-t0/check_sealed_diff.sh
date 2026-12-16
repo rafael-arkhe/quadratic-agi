@@ -240,8 +240,6 @@ head_manifests = sorted(
     if MANIFEST_RE.match(line.strip())
 )
 
-sealed_base_manifests = set(manifests) - unsealed_base_manifests
-
 
 def verify_successor_manifest_in_head(manifest_path: str, raw_bytes: bytes, data: dict) -> tuple[bool, str]:
     """Fail-closed validation of a newly sealed T(n+1) manifest in head_commit."""
