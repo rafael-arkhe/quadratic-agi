@@ -2,7 +2,7 @@
 
 > **Escopo Exclusivo de Pesquisa e Protocolo**
 >
-> Este repositório (`rafael-arkhe/quadratic-agi`) concentra exclusivamente ativos de **pesquisa matemática**, **auditoria formal CP-SAT**, **artefatos criptograficamente selados (`arkhe-t0`, `arkhe-t1`)** e **crates de especificação e protocolo** (`crates/arkhe-mmr`).
+> Este repositório (`rafael-arkhe/quadratic-agi`) concentra exclusivamente ativos de **pesquisa matemática**, **auditoria formal CP-SAT**, **artefatos criptograficamente selados (`arkhe-t0`, `arkhe-t1`)** e o **crate de especificação `crates/arkhe-mmr`**.
 >
 > **Runtime Cognitivo e P2P Canônico**: Qualquer integração de runtime cognitivo Python ou serviços P2P de produção deve utilizar exclusivamente **`rafael-arkhe/arkhe-chain`** como fonte canônica única:
 > - Runtime cognitivo Python: [`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime)
@@ -24,7 +24,7 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 ### 2. Crates de Especificação e Protocolo (`crates/`)
 - **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).
 - **Governança RSI (`arkhe-ann-spec` e `arkhe-ann-py`)**: Consolidada em [`rafael-arkhe/arkhe-chain/governance/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/governance) conforme `architecture-registry.toml`.
-- **Camada P2P (`arkhe-openclaw` e crates L1–L4)**: Consolidada em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) (crates em [`rafael-arkhe/arkhe-chain/p2p/crates/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p/crates)) conforme `architecture-registry.toml`; o histórico anterior do workspace P2P permanece preservado exclusivamente no histórico do Git.
+- **Camada P2P (`arkhe-openclaw`, crates L1–L4, serviços, contratos Solidity e guest zkVM)**: Consolidada em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) (crates em [`rafael-arkhe/arkhe-chain/p2p/crates/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p/crates)) conforme `architecture-registry.toml`; o histórico anterior do workspace P2P permanece preservado exclusivamente no histórico do Git.
 
 ### 3. Artefatos Selados (`arkhe-t0/`, `arkhe-t1/`)
 - **`arkhe-t0/`**: Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), com scripts de verificação (`verify_t0.sh` e `test_verify_t0.sh`).
