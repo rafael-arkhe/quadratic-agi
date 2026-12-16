@@ -15,10 +15,14 @@ Salvaguardas estruturais:
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from urllib import error as urllib_error
+from urllib import request as urllib_request
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -642,3 +646,104 @@ class AdaptiveN1Orchestrator:
             receipt=receipt,
             sanitized_suggestion=None,
         )
+
+
+class CognitionHandoffError(RuntimeError):
+    """Erro fail-closed disparado quando o handoff HTTP ao arkhe-runtime falha."""
+
+
+class CognitionHandoffHttpClient:
+    """Cliente HTTP mínimo para `POST /v1/cognition/handoff` no `arkhe-runtime`.
+
+    Utiliza token Bearer estático compartilhado (`ARKHE_API_TOKEN` com fallback
+    para `ARKHE_RUNTIME_TOKEN`).
+
+    **Isolamento de rede obrigatório**: o uso de token estático compartilhado
+    exige isolamento em rede privada (VPC, malha interna ou loopback) até a
+    adoção futura de tokens delegados de curta duração ou mTLS ponta a ponta.
+    """
+
+    def __init__(
+        self,
+        runtime_url: str | None = None,
+        api_token: str | None = None,
+        timeout_secs: float = 15.0,
+    ) -> None:
+        raw_url = (
+            runtime_url if runtime_url is not None else os.environ.get("ARKHE_RUNTIME_URL", "")
+        )
+        self.runtime_url = raw_url.strip().rstrip("/")
+        if api_token is not None:
+            self.api_token = api_token.strip()
+        else:
+            self.api_token = (
+                os.environ.get("ARKHE_API_TOKEN", "").strip()
+                or os.environ.get("ARKHE_RUNTIME_TOKEN", "").strip()
+            )
+        self.timeout_secs = timeout_secs
+
+    def submit_handoff(
+        self,
+        worker_record: dict[str, Any],
+        *,
+        telemetry_attestation: dict[str, Any] | None = None,
+        review_decision: dict[str, Any] | None = None,
+        human_review: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Envia o envelope cognitivo para `POST /v1/cognition/handoff` (fail-closed)."""
+        if not self.runtime_url:
+            raise CognitionHandoffError(
+                "ARKHE_RUNTIME_URL ausente; handoff bloqueado em modo fail-closed"
+            )
+        if not self.api_token:
+            raise CognitionHandoffError(
+                "ARKHE_API_TOKEN / ARKHE_RUNTIME_TOKEN ausente; handoff bloqueado em modo fail-closed"
+            )
+
+        envelope: dict[str, Any] = {"worker_record": worker_record}
+        if telemetry_attestation is not None:
+            envelope["telemetry_attestation"] = telemetry_attestation
+        if review_decision is not None:
+            envelope["review_decision"] = review_decision
+        if human_review is not None:
+            envelope["human_review"] = human_review
+
+        url = f"{self.runtime_url}/v1/cognition/handoff"
+        body_bytes = json.dumps(envelope).encode("utf-8")
+        req = urllib_request.Request(
+            url,
+            data=body_bytes,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self.api_token}",
+            },
+        )
+        try:
+            with urllib_request.urlopen(req, timeout=self.timeout_secs) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8")
+        except urllib_error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise CognitionHandoffError(
+                f"arkhe-runtime rejeitou /v1/cognition/handoff com HTTP {exc.code}: {err_body}"
+            ) from exc
+        except (urllib_error.URLError, TimeoutError, OSError) as exc:
+            raise CognitionHandoffError(
+                f"arkhe-runtime inacessível em {url} (fail-closed): {exc}"
+            ) from exc
+
+        if status < 200 or status >= 300:
+            raise CognitionHandoffError(
+                f"arkhe-runtime retornou status inesperado HTTP {status}: {raw}"
+            )
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CognitionHandoffError(f"resposta JSON inválida do arkhe-runtime: {exc}") from exc
+        if not isinstance(parsed, dict) or not parsed.get("record_hash"):
+            raise CognitionHandoffError(
+                "resposta do arkhe-runtime sem campo obrigatório record_hash"
+            )
+        return parsed
