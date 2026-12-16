@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const RSI_ENVELOPE_DOMAIN: &str = "ARKHE:RSI:EVIDENCE_ENVELOPE:v1";
-
 /// Versioned canonical RSI step-delta schema identifier shared with `arkhe-rsi-jax`.
 pub const RSI_STEP_DELTA_SCHEMA_VERSION: &str = "arkhe.rsi.step_delta.v2";
 
@@ -976,7 +975,6 @@ pub fn verify_signed_rsi_evidence_envelope(
         nostr_allowlist,
     )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

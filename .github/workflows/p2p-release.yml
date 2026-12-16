@@ -1,0 +1,26 @@
+name: Arkhe AGI P2P Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build, Attest & Publish P2P Release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-rust-release.yml@cb00eb621db512357df41b1340c77d5c6a050e04
+    with:
+      working_directory: "arkhe-agi-p2p"
+      binaries: "omninode-service,hyperspace-node-service"
+      release_tag: ${{ github.ref_name }}
