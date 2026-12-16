@@ -1,8 +1,7 @@
 use std::env;
 use std::process;
 
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use arkhe_verify_primitives::pqc::keygen_ml_dsa_65_from_seed;
 
 fn decode_hex_32(label: &str, value: &str) -> [u8; 32] {
     let bytes = hex::decode(value).unwrap_or_else(|e| {
@@ -26,7 +25,7 @@ fn main() {
     }
 
     let keygen_seed = decode_hex_32("keygen_seed", &args[1]);
-    let sign_seed = decode_hex_32("sign_seed", &args[2]);
+    let _sign_seed = decode_hex_32("sign_seed", &args[2]);
     let message = hex::decode(&args[3]).unwrap_or_else(|e| {
         eprintln!("hex inválido em message: {e}");
         process::exit(2);
@@ -36,22 +35,21 @@ fn main() {
         process::exit(2);
     });
 
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&keygen_seed);
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&keygen_seed);
     let sig = sk
-        .try_sign_with_seed(&sign_seed, &message, &context)
+        .sign_deterministic(&message, &context)
         .unwrap_or_else(|e| {
             eprintln!("falha ao assinar ML-DSA-65: {e}");
             process::exit(1);
         });
-    let verified = pk.verify(&message, &sig, &context);
-    if !verified {
+    if pk.verify(&message, &sig, &context).is_err() {
         eprintln!("autoverificação ML-DSA-65 falhou");
         process::exit(1);
     }
 
     println!(
         "{{\"public_key_hex\":\"{}\",\"signature_hex\":\"{}\",\"verified\":true}}",
-        hex::encode(pk.into_bytes()),
+        hex::encode(pk.to_bytes()),
         hex::encode(sig),
     );
 }

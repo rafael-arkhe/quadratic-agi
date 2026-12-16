@@ -22,8 +22,8 @@ name = "arkhe-crypto"
 version = "0.2.0"
 dependencies = [
  "arkhe-p2p-core",
+ "arkhe-verify-primitives",
  "ed25519-dalek",
- "fips204",
  "hex",
  "k256",
  "rand",
@@ -59,6 +59,27 @@ dependencies = [
  "hex",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "arkhe-pqc-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7a397dd775181643c43058c597bbd9e9e6238e52#7a397dd775181643c43058c597bbd9e9e6238e52"
+dependencies = [
+ "fips204",
+ "fips205",
+]
+
+[[package]]
+name = "arkhe-verify-primitives"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7a397dd775181643c43058c597bbd9e9e6238e52#7a397dd775181643c43058c597bbd9e9e6238e52"
+dependencies = [
+ "arkhe-pqc-core",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -419,6 +440,18 @@ name = "fips204"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
+name = "fips205"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f5626bf5534df4ebdbd2536465d7eaa8a9dc2cdeb7e036e0ecf291dcc80ffb6"
 dependencies = [
  "rand_core 0.6.4",
  "sha2 0.10.9",

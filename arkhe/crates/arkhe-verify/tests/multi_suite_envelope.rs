@@ -5,7 +5,7 @@ use arkhe_verify::{
     Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy,
     RECEIPT_ENVELOPE_VERSION_V1,
 };
-use fips204::traits::{KeyGen, SerDes, Signer};
+use arkhe_verify_primitives::pqc::keygen_ml_dsa_65_from_seed;
 
 #[test]
 fn verifies_ml_dsa_65_envelope_and_rejects_downgrade() {
@@ -15,8 +15,8 @@ fn verifies_ml_dsa_65_envelope_and_rejects_downgrade() {
         leaf_index: 1,
         total_leaves: 4,
     });
-    let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x65u8; 32]);
-    let pk_bytes = pk.into_bytes();
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&[0x65u8; 32]);
+    let pk_bytes = pk.to_bytes();
 
     let mut env = ReceiptEnvelope::new_ml_dsa_65(
         Fips204Context::ReceiptEnvelopeV1,
@@ -26,7 +26,7 @@ fn verifies_ml_dsa_65_envelope_and_rejects_downgrade() {
     );
     let digest = env.canonical_digest();
     env.signature = sk
-        .try_sign_with_seed(&[0u8; 32], &digest, env.context.as_bytes())
+        .sign_deterministic(&digest, env.context.as_bytes())
         .expect("sign 65")
         .to_vec();
 
@@ -65,4 +65,39 @@ fn verifies_ml_dsa_65_envelope_and_rejects_downgrade() {
             suite: SuiteId::Ed25519
         })
     );
+}
+
+#[cfg(feature = "slh-dsa")]
+#[test]
+fn verifies_slh_dsa_sha2_128s_envelope_under_pqc_policy() {
+    use arkhe_verify_primitives::pqc::keygen_slh_dsa_sha2_128s_from_seed;
+
+    let payload_digest = blake3_bytes(b"arkhe-slh-dsa-128s-envelope-v1");
+    let (pk, sk) =
+        keygen_slh_dsa_sha2_128s_from_seed(&[0x77u8; 48]).expect("keygen slh-dsa-128s");
+    let mut env = ReceiptEnvelope {
+        version: RECEIPT_ENVELOPE_VERSION_V1,
+        suite: SuiteId::SlhDsaSha2_128s,
+        context: Fips204Context::ReceiptEnvelopeV1,
+        payload_digest,
+        mmr_proof: None,
+        signature: Vec::new(),
+    };
+    let digest = env.canonical_digest();
+    env.signature = sk
+        .sign_deterministic(&digest, env.context.as_bytes())
+        .expect("sign slh-dsa-128s")
+        .to_vec();
+
+    // Rejeitado sob política ml-dsa-65 estrita, aceito sob política que inclui SlhDsaSha2_128s.
+    assert_eq!(
+        verify_receipt_envelope(&env, &pk.to_bytes(), &SuitePolicy::mldsa65_only()),
+        Err(EnvelopeError::DisallowedSuite {
+            suite: SuiteId::SlhDsaSha2_128s
+        })
+    );
+    let slh_policy = SuitePolicy::from_allowed(&[SuiteId::MlDsa65, SuiteId::SlhDsaSha2_128s]);
+    let verified = verify_receipt_envelope(&env, &pk.to_bytes(), &slh_policy)
+        .expect("slh-dsa-sha2-128s must verify");
+    assert_eq!(verified, digest);
 }

@@ -1,6 +1,5 @@
 use arkhe_rfc0002_attestation::evidence::FIPS204_CTX_RFC0002_V1;
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier};
+use arkhe_verify_primitives::pqc::MlDsa65PublicKey;
 use serde_json::Value;
 
 const VECTORS_JSON: &str =
@@ -13,24 +12,17 @@ fn federated_conformance_mldsa65_rfc0002_and_tee_blake3() {
     assert_eq!(doc["profile"]["signature"], "ML-DSA-65");
     assert_eq!(doc["profile"]["mmr"], "AKG-MMR-v2");
 
-    let pk_bytes: [u8; ml_dsa_65::PK_LEN] =
-        hex::decode(doc["ml_dsa_65"]["public_key_hex"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-    let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).expect("valid ML-DSA-65 pk");
+    let pk_bytes = hex::decode(doc["ml_dsa_65"]["public_key_hex"].as_str().unwrap()).unwrap();
+    let pk = MlDsa65PublicKey::from_bytes(&pk_bytes).expect("valid ML-DSA-65 pk");
 
     let mut saw_rfc0002 = false;
     for entry in doc["ml_dsa_65"]["valid_vectors"].as_array().unwrap() {
         let ctx = hex::decode(entry["context_hex"].as_str().unwrap()).unwrap();
         let msg = hex::decode(entry["message_hex"].as_str().unwrap()).unwrap();
-        let sig: [u8; ml_dsa_65::SIG_LEN] = hex::decode(entry["signature_hex"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let sig = hex::decode(entry["signature_hex"].as_str().unwrap()).unwrap();
         assert!(!ctx.is_empty());
         assert!(
-            pk.verify(&msg, &sig, &ctx),
+            pk.verify(&msg, &sig, &ctx).is_ok(),
             "valid vector {} must verify",
             entry["id"]
         );
@@ -43,14 +35,11 @@ fn federated_conformance_mldsa65_rfc0002_and_tee_blake3() {
     for entry in doc["ml_dsa_65"]["invalid_vectors"].as_array().unwrap() {
         let ctx = hex::decode(entry["context_hex"].as_str().unwrap()).unwrap();
         let msg = hex::decode(entry["message_hex"].as_str().unwrap()).unwrap();
-        let sig: [u8; ml_dsa_65::SIG_LEN] = hex::decode(entry["signature_hex"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let sig = hex::decode(entry["signature_hex"].as_str().unwrap()).unwrap();
         if entry["reason"] == "context_mismatch" {
-            assert!(!pk.verify(&msg, &sig, &ctx));
+            assert!(pk.verify(&msg, &sig, &ctx).is_err());
         } else if entry["reason"] == "empty_context_rejected_by_default" {
-            assert!(!pk.verify(&msg, &sig, FIPS204_CTX_RFC0002_V1));
+            assert!(pk.verify(&msg, &sig, FIPS204_CTX_RFC0002_V1).is_err());
         }
     }
 
