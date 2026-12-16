@@ -14,7 +14,7 @@ arkhe-mmr.workspace = true
 blake3.workspace = true
 der = { version = "0.7.10", features = ["alloc", "oid"] }
 ed25519-dalek.workspace = true
-fips204.workspace = true
+arkhe-verify-primitives = { workspace = true, features = ["sign-pqc"] }
 hex.workspace = true
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "sha256"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

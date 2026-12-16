@@ -1131,6 +1131,103 @@ def validate_repository(
     # 15. Validar alcançabilidade de `min_rev` na branch principal.
     errors.extend(validate_min_rev_reachability(repo_root, repo_name, registry))
 
+    # 16. Validar consolidação PQC (sem fips203/204/205 diretos fora de arkhe-pqc-core, pinos e [patch]).
+    errors.extend(validate_pqc_consolidation(repo_name, registry, parsed_manifests))
+
+    return errors
+
+
+FORBIDDEN_DIRECT_PQC_DEPS = ("fips204", "fips203", "fips205")
+PQC_CONSOLIDATED_CRATES = ("arkhe-verify-primitives", "arkhe-pqc-core")
+
+
+def _iter_manifest_dep_tables(data: dict) -> list[tuple[str, dict]]:
+    tables: list[tuple[str, dict]] = []
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        table = data.get(section)
+        if isinstance(table, dict):
+            tables.append((section, table))
+    ws = data.get("workspace")
+    if isinstance(ws, dict) and isinstance(ws.get("dependencies"), dict):
+        tables.append(("workspace.dependencies", ws["dependencies"]))
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for target_cfg, target_body in targets.items():
+            if not isinstance(target_body, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                table = target_body.get(section)
+                if isinstance(table, dict):
+                    tables.append((f"target.{target_cfg}.{section}", table))
+    return tables
+
+
+def validate_pqc_consolidation(
+    repo_name: str,
+    registry: dict,
+    parsed_manifests: list[tuple[str | None, str, dict]],
+) -> list[str]:
+    """Falha fechado em violações da consolidação PQC (fips203/204/205 diretos, pinos obsoletos ou [patch] www.github.com)."""
+    errors: list[str] = []
+    reserved = registry.get("reserved_crates", {})
+    pqc_core_spec = reserved.get("arkhe-pqc-core", {})
+    pqc_owner = pqc_core_spec.get("owner_repo", "rafael-arkhe/arkhe")
+    pqc_path = str(
+        pqc_core_spec.get("canonical_path", "safe-core-monorepo/crates/arkhe-pqc-core")
+    ).strip().rstrip("/")
+
+    for _crate_name, rel_dir, data in parsed_manifests:
+        if not isinstance(data, dict):
+            continue
+        manifest_label = "Cargo.toml" if rel_dir == "." else f"{rel_dir}/Cargo.toml"
+        is_pqc_core = repo_name == pqc_owner and rel_dir == pqc_path
+
+        for section_name, dep_table in _iter_manifest_dep_tables(data):
+            for dep_key, dep_val in dep_table.items():
+                pkg_name = (
+                    dep_val.get("package", dep_key)
+                    if isinstance(dep_val, dict)
+                    else dep_key
+                )
+                if not is_pqc_core and pkg_name in FORBIDDEN_DIRECT_PQC_DEPS:
+                    errors.append(
+                        f"Dependência PQC direta proibida {pkg_name!r} em {repo_name}:{manifest_label} "
+                        f"([{section_name}]); utilize a fachada canônica 'arkhe-verify-primitives' "
+                        f"(único proprietário de fips203/fips204/fips205: {pqc_owner}:{pqc_path})"
+                    )
+                if pkg_name in PQC_CONSOLIDATED_CRATES and isinstance(dep_val, dict) and "git" in dep_val:
+                    git_url = str(dep_val.get("git", ""))
+                    if "www.github.com" in git_url:
+                        errors.append(
+                            f"URL Git não canônica com 'www.github.com' proibida para {pkg_name!r} "
+                            f"em {repo_name}:{manifest_label} ([{section_name}]): {git_url!r}"
+                        )
+                    expected_min_rev = reserved.get(pkg_name, {}).get("min_rev")
+                    if isinstance(expected_min_rev, str) and expected_min_rev.strip():
+                        pinned_rev = dep_val.get("rev")
+                        if not isinstance(pinned_rev, str) or pinned_rev.strip() != expected_min_rev.strip():
+                            errors.append(
+                                f"Pino Git obsoleto ou ausente para {pkg_name!r} em {repo_name}:{manifest_label} "
+                                f"([{section_name}]): encontrado rev={pinned_rev!r}, "
+                                f"esperado min_rev={expected_min_rev.strip()!r}"
+                            )
+
+        patches = data.get("patch")
+        if isinstance(patches, dict):
+            for patch_source, patch_table in patches.items():
+                if "www.github.com" in str(patch_source):
+                    errors.append(
+                        f"Bloco [patch] proibido com 'www.github.com' em {repo_name}:{manifest_label}: "
+                        f"{patch_source!r}"
+                    )
+                if isinstance(patch_table, dict):
+                    for p_name, p_val in patch_table.items():
+                        if isinstance(p_val, dict) and "www.github.com" in str(p_val.get("git", "")):
+                            errors.append(
+                                f"Bloco [patch.{patch_source}.{p_name}] proibido com 'www.github.com' "
+                                f"em {repo_name}:{manifest_label}"
+                            )
+
     return errors
 
 

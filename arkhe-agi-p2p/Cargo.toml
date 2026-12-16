@@ -19,7 +19,7 @@ arkhe-ann-spec = { path = "crates/l4-governance/arkhe-ann-spec" }
 blake3 = "1.5"
 ciborium = "0.2"
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
-fips204 = "=0.4.6"
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "7a397dd775181643c43058c597bbd9e9e6238e52", features = ["ml-dsa-65"] }
 hex = "0.4"
 k256 = { version = "0.14", features = ["schnorr"] }
 rand = "0.8"

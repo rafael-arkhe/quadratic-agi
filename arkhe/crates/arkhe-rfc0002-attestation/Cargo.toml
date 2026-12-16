@@ -13,11 +13,11 @@ legacy-empty-ctx-verify = ["arkhe-core/legacy-empty-ctx-verify"]
 # created with an empty FIPS 204 context (`&[]`).
 # Sunset date: 2027-06-30 | Removal ticket: ARKHE-FIPS204-LEGACY-SUNSET
 # MUST NOT be enabled in default production builds or release manifests.
-legacy-fips204-context-audit = []
+legacy-fips204-context-audit = ["arkhe-verify-primitives/legacy-empty-ctx-verify"]
 
 [dependencies]
 arkhe-core = { workspace = true, features = ["rfc0002-attestation"] }
-fips204.workspace = true
+arkhe-verify-primitives = { workspace = true, features = ["sign-pqc"] }
 serde.workspace = true
 
 [dev-dependencies]

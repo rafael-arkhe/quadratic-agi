@@ -164,6 +164,22 @@ license = "MIT OR Apache-2.0"
 layer = "evidence"
 description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
 
+[reserved_crates.arkhe-pqc-core]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-pqc-core"
+min_rev = "7a397dd775181643c43058c597bbd9e9e6238e52"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Núcleo canônico único das primitivas criptográficas pós-quânticas (ML-DSA-44/65, ML-KEM-768, SLH-DSA)"
+
+[reserved_crates.arkhe-verify-primitives]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-primitives"
+min_rev = "7a397dd775181643c43058c597bbd9e9e6238e52"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Fachada criptográfica pós-quântica canônica (verificação no_std/WASM e assinatura opt-in via sign-pqc)"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
