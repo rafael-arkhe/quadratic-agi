@@ -71,6 +71,117 @@ class TestCheckArkheWorkspaceMembers(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("OK:", stdout.getvalue())
 
+    def test_fails_on_duplicate_member_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-a"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-a"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            (ws / "Cargo.toml").write_text(
+                "[workspace]\nmembers = [\n"
+                '    "arkhe/crates/crate-a",\n'
+                '    "./arkhe/crates/crate-a/",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("duplicada", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-a", stderr.getvalue())
+
+    def test_fails_on_duplicate_exclude_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-a"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-a"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/crate-a"]\n'
+                'exclude = ["packages/ext", "./packages/ext/"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("workspace.exclude", stderr.getvalue())
+            self.assertIn("packages/ext", stderr.getvalue())
+
+    def test_fails_on_members_and_exclude_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-overlap"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-overlap"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/crate-overlap"]\n'
+                'exclude = ["arkhe/crates/crate-overlap"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("sobreposição", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-overlap", stderr.getvalue())
+
+    def test_fails_on_nested_workspace_in_member(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            crate_dir = ws / "arkhe" / "crates" / "crate-nested"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "crate-nested"\nversion = "0.1.0"\n\n[workspace]\n',
+                encoding="utf-8",
+            )
+
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["arkhe/crates/crate-nested"]\n',
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = guard.main([str(ws)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("[workspace]", stderr.getvalue())
+            self.assertIn("arkhe/crates/crate-nested/Cargo.toml", stderr.getvalue())
+
+    def test_real_arkhe_workspace_passes_main(self) -> None:
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = guard.main([str(ROOT)])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn("OK:", stdout.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
