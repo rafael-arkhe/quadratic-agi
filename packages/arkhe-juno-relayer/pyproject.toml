@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arkhe-juno-relayer"
+version = "0.1.0"
+description = "Relayer off-chain canônico de ancoragem de recibos EVM ActionGate para Juno ReceiptAnchor (x/feepay e Axelar GMP)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=42.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+arkhe-anchor-relayer = "arkhe_juno_relayer.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

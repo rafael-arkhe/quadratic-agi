@@ -10,12 +10,15 @@ pub use containment::{
     IndependentSafetyPlane, JournalLookup, JournalStatus, JournalStore,
     PRE_DISPATCH_EVIDENCE_DIGEST_DOMAIN,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use evidence::InMemoryEvidenceStore;
 pub use evidence::{
     approval_signing_payload, safety_clearance_evidence_hash, verification_signing_payload,
     verify_session_attestation_quote, AttestationVerificationError, Evidence, EvidenceStore,
-    InMemoryEvidenceStore, KeyVerificationError, SafetyClearance, SafetyRejectionReceipt,
-    SignerAttestation, SignerRole, TrustedKey, TrustedKeyRegistry, ZeroModelWeightsHashError,
-    MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN, SAFETY_REJECTION_DOMAIN,
+    KeyVerificationError, SafetyClearance, SafetyRejectionReceipt, SignerAttestation, SignerRole,
+    SqliteEvidenceStore, SqliteEvidenceStoreExt, TrustedKey, TrustedKeyRegistry,
+    ZeroModelWeightsHashError, MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN,
+    SAFETY_REJECTION_DOMAIN,
 };
 pub use policy::{
     Binding, EvidenceKindRequirement, GatePhase, PolicyError, PolicyEvaluator, RequiredEvidence,
