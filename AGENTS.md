@@ -79,13 +79,27 @@ Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workf
 
 ## Guardrails de Python (Ruff em toda a árvore)
 
-Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` e `.github/workflows/ci-quadratic.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
+Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
 
 ```bash
 pip install ruff==0.17.6 mypy==2.4.1
 ruff check .
 ruff format --check .
 mypy packages/quadratic-agi/src
+```
+
+### Guardrails Python Locais e `pre-commit`
+
+Execute os verificadores rápidos de CI localmente (ou via `pre-commit run --all-files`) antes de abrir um pull request:
+
+```bash
+python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_manifests.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+python3 scripts/check_docs_i18n_parity.py --mode strict
+python3 scripts/check_pt_br_locale.py
+python3 scripts/check_telemetry_deps.py
 ```
 
 ## Camada P2P Consolidada (`rafael-arkhe/arkhe-chain/p2p/`)
