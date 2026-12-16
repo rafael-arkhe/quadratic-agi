@@ -10,8 +10,10 @@ use arkhe_jules_kernel::{
     ContainmentRejection, SafetyRejectionReceipt, SignerRole, TrustedKeyRegistry,
 };
 use arkhe_jules_safety_sidecar::{
-    classifier::PinnedSemanticClassifier, AsyncSafetyPlane, SafetyPlaneSidecar, SidecarEvalRequest,
-    SidecarEvalResponse, UnixSafetyPlaneClient,
+    classifier::PinnedSemanticClassifier, AsyncSafetyPlane, SafetyEpochLease,
+    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalRequest,
+    SidecarEvalResponse, UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    SAFETY_EPOCH_LEASE_VERSION,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::io::{Read, Write};
@@ -72,12 +74,38 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
     let classifier =
         PinnedSemanticClassifier::load_default().expect("load default pinned classifier");
     let sidecar_key = SigningKey::from_bytes(&[0x33u8; 32]);
-    let sidecar = Arc::new(SafetyPlaneSidecar::new(
-        "sidecar-1",
-        sidecar_key,
-        classifier,
-        60,
-    ));
+    let lease_path = gw_socket.with_extension("lease.json");
+    let lease_key = SigningKey::from_bytes(&[0x34u8; 32]);
+    let now = Timestamp::now().0 as u64;
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 1_000,
+        juno_block_time_secs: now,
+        juno_block_hash: "juno_hash_gw_compat".into(),
+        evm_proof_hash: "ab".repeat(32),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    lease.sign_with("gw-lease-v1", &lease_key);
+    SharedMemoryLeaseBus::new(&lease_path)
+        .write_lease(&lease)
+        .expect("write signed safety epoch lease");
+    let lease_verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("gw-lease-v1", lease_key.verifying_key())
+            .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
+    );
+    let sidecar = Arc::new(
+        SafetyPlaneSidecar::new("sidecar-1", sidecar_key, classifier, 60)
+            .with_lease_verifier(lease_verifier),
+    );
 
     let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash())
         .expect("non-zero model weights hash");
@@ -157,6 +185,7 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
 
     server_thread.join().expect("server thread finished");
     let _ = std::fs::remove_file(&gw_socket);
+    let _ = std::fs::remove_file(&lease_path);
 
     // 3. Gateway encerrado abruptamente: cliente falha fechado com SafetyPlaneUnavailable.
     let crashed = client
