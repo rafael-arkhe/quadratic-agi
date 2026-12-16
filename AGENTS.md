@@ -28,6 +28,22 @@ python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
 
+## Validação Local de Workspaces Cargo (`Cargo.toml`)
+
+Antes de abrir um pull request que altere `Cargo.toml`, `Cargo.lock` ou qualquer manifesto `**/Cargo.toml`, valide a resolução do workspace raiz, a declaração de membros/exclusões e a cobertura de CI localmente a partir da raiz do repositório:
+
+```bash
+cargo metadata --no-deps --manifest-path Cargo.toml --format-version 1
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+```
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute também o validador centralizado de workspaces Cargo:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_cargo_workspaces.py --repo-root .
+```
+
 ## Validação Local de Workflows e Filtros de Caminhos Cargo (`.github/workflows/**`)
 
 Workflow de CI: `.github/workflows/workflow-lint.yml` (job `workflow-lint`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
@@ -61,6 +77,17 @@ python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 
 Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
+## Verificação Local de Contenção Secundária (`ContainmentGateSecondary`)
+
+Workflow de CI: `.github/workflows/humanoid-containment-secondary.yml` (jobs `containment-secondary-check` e `containment-secondary-attest`).
+
+Para validar localmente os testes unitários do gerador de relatório e a suíte de contenção de `arkhe-jules-kernel` usando o manifesto raiz `Cargo.toml`, execute na raiz do repositório:
+
+```bash
+python3 -B -m unittest discover -s tests -p "test_containment_secondary_audit.py" -v
+cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture
+```
+
 ## Guardrails de Python (Ruff em toda a árvore)
 
 Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
@@ -70,6 +97,20 @@ pip install ruff==0.17.6 mypy==2.4.1
 ruff check .
 ruff format --check .
 mypy packages/quadratic-agi/src
+```
+
+### Guardrails Python Locais e `pre-commit`
+
+Execute os verificadores rápidos de CI localmente (ou via `pre-commit run --all-files`) antes de abrir um pull request:
+
+```bash
+python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_manifests.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+python3 scripts/check_docs_i18n_parity.py --mode strict
+python3 scripts/check_pt_br_locale.py
+python3 scripts/check_telemetry_deps.py
 ```
 
 ## Camada P2P Consolidada (`rafael-arkhe/arkhe-chain/p2p/`)

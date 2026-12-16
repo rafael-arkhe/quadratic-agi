@@ -25,6 +25,31 @@ repos:
         entry: python3 scripts/check_pt_br_locale.py
         language: system
         pass_filenames: false
+      - id: arkhe-workspace-members
+        name: Verificador de membros do workspace Cargo arkhe
+        entry: python3 scripts/check_arkhe_workspace_members.py
+        language: system
+        pass_filenames: false
+      - id: cargo-workspace-ci-coverage
+        name: Cobertura de CI para membros do workspace Cargo
+        entry: python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+        language: system
+        pass_filenames: false
+      - id: docs-i18n-parity
+        name: Verificador de paridade i18n da documentação
+        entry: python3 scripts/check_docs_i18n_parity.py --mode strict
+        language: system
+        pass_filenames: false
+      - id: telemetry-deps
+        name: Verificador de dependências arkhe-telemetry
+        entry: python3 scripts/check_telemetry_deps.py
+        language: system
+        pass_filenames: false
+      - id: workflow-permissions
+        name: Guarda de permissões mínimas em workflows
+        entry: python3 scripts/check_workflow_permissions.py
+        language: system
+        pass_filenames: false
       - id: rustfmt-arkhe
         name: rustfmt (arkhe)
         entry: bash -c 'cd arkhe && cargo fmt --check'
