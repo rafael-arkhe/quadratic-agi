@@ -642,3 +642,230 @@ class AdaptiveN1Orchestrator:
             receipt=receipt,
             sanitized_suggestion=None,
         )
+
+
+FEDERATION_PROTOCOL_VERSION = "arkhe.federation.v1"
+_DOMAIN_WORK_INTENT = b"AKG:FEDERATION:WORKINTENT:v1\0"
+_DOMAIN_HOST_TELEMETRY = b"AKG:FEDERATION:HOST-TELEMETRY:v1\0"
+
+
+def _push_len_prefixed(buf: bytearray, data: bytes) -> None:
+    buf.extend(len(data).to_bytes(4, "big"))
+    buf.extend(data)
+
+
+def _push_str(buf: bytearray, text: str) -> None:
+    _push_len_prefixed(buf, text.encode("utf-8"))
+
+
+def _push_u64(buf: bytearray, value: int) -> None:
+    buf.extend(int(value).to_bytes(8, "big", signed=False))
+
+
+def _push_i64(buf: bytearray, value: int) -> None:
+    buf.extend(int(value).to_bytes(8, "big", signed=True))
+
+
+def _push_u32(buf: bytearray, value: int) -> None:
+    buf.extend(int(value).to_bytes(4, "big", signed=False))
+
+
+def _blake3_domain(domain: bytes, payload: bytes) -> bytes:
+    import blake3 as _blake3
+
+    h = _blake3.blake3()
+    h.update(domain)
+    h.update(payload)
+    return h.digest()
+
+
+def _sign_work_intent_pb(intent: Any, signing_key_bytes: bytes) -> bytes:
+    buf = bytearray()
+    _push_str(buf, intent.protocol_version)
+    _push_str(buf, intent.requested_by)
+    _push_str(buf, intent.intent_type)
+    _push_len_prefixed(buf, intent.target_digest)
+    _push_len_prefixed(buf, intent.parameters_digest)
+    _push_u32(buf, len(intent.context_refs))
+    for ref in intent.context_refs:
+        _push_len_prefixed(buf, ref)
+    _push_len_prefixed(buf, intent.request_identity)
+    _push_i64(buf, intent.claimed_created_at)
+    _push_str(buf, intent.prompt)
+    digest = _blake3_domain(_DOMAIN_WORK_INTENT, bytes(buf))
+    priv = Ed25519PrivateKey.from_private_bytes(signing_key_bytes)
+    pub = priv.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    sig = priv.sign(_DOMAIN_WORK_INTENT + digest)
+    intent.canonical_digest = digest
+    intent.signer_public_key = pub
+    intent.signature = sig
+    return digest
+
+
+def _sign_host_telemetry_pb(bundle: Any, signing_key_bytes: bytes) -> bytes:
+    buf = bytearray()
+    _push_str(buf, bundle.protocol_version)
+    _push_len_prefixed(buf, bundle.intent_digest)
+    _push_u64(buf, bundle.prev_safety_e6)
+    _push_u64(buf, bundle.prev_utility_e6)
+    _push_u64(buf, bundle.prev_capability_e6)
+    _push_u64(buf, bundle.next_safety_e6)
+    _push_u64(buf, bundle.next_utility_e6)
+    _push_u64(buf, bundle.next_capability_e6)
+    _push_i64(buf, bundle.issued_at)
+    _push_str(buf, bundle.payload_json)
+    digest = _blake3_domain(_DOMAIN_HOST_TELEMETRY, bytes(buf))
+    priv = Ed25519PrivateKey.from_private_bytes(signing_key_bytes)
+    pub = priv.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    sig = priv.sign(_DOMAIN_HOST_TELEMETRY + digest)
+    bundle.canonical_digest = digest
+    bundle.signer_public_key = pub
+    bundle.signature = sig
+    return digest
+
+
+@dataclass(frozen=True)
+class GovernanceGrpcConfig:
+    """Configuração mTLS gRPC para comunicação direta do copiloto AGI-N1 com `arkhe-runtime`."""
+
+    runtime_target: str
+    server_domain: str
+    ca_cert_path: str
+    client_cert_path: str
+    client_key_path: str
+    signing_key_bytes: bytes
+    tenant_id: str = "default"
+    timeout_secs: float = 5.0
+
+    @classmethod
+    def from_env(cls) -> GovernanceGrpcConfig | None:
+        import os
+
+        target = (
+            os.environ.get("ARKHE_RUNTIME_GRPC_ENDPOINT")
+            or os.environ.get("ARKHE_RUNTIME_GRPC_TARGET")
+            or ""
+        ).strip()
+        if not target:
+            return None
+        ca_path = os.environ.get("ARKHE_MTLS_CA_CERT", "").strip()
+        cert_path = os.environ.get("ARKHE_MTLS_CERT", "").strip()
+        key_path = os.environ.get("ARKHE_MTLS_KEY", "").strip()
+        signing_hex = os.environ.get("ARKHE_SIGNING_KEY_HEX", "").strip()
+        if not (ca_path and cert_path and key_path and signing_hex):
+            raise ValueError(
+                "FAIL_CLOSED: ARKHE_MTLS_CA_CERT, ARKHE_MTLS_CERT, ARKHE_MTLS_KEY e "
+                "ARKHE_SIGNING_KEY_HEX são obrigatórios para malha mTLS gRPC."
+            )
+        target_addr = target.removeprefix("https://").removeprefix("http://")
+        return cls(
+            runtime_target=target_addr,
+            server_domain=os.environ.get("ARKHE_RUNTIME_SERVER_DOMAIN", "arkhe-runtime.local"),
+            ca_cert_path=ca_path,
+            client_cert_path=cert_path,
+            client_key_path=key_path,
+            signing_key_bytes=bytes.fromhex(signing_hex),
+            tenant_id=os.environ.get("ARKHE_TENANT_ID", "default"),
+            timeout_secs=float(os.environ.get("ARKHE_RPC_TIMEOUT_SECS", "5.0")),
+        )
+
+
+class GovernanceGrpcClient:
+    """Cliente `grpcio` mTLS canônico apontando para `WorkSubmissionService` e `EvidenceQueryService`."""
+
+    def __init__(self, config: GovernanceGrpcConfig) -> None:
+        self.config = config
+
+    def _channel(self) -> Any:
+        from pathlib import Path
+        import grpc
+
+        ca_pem = Path(self.config.ca_cert_path).read_bytes()
+        cert_pem = Path(self.config.client_cert_path).read_bytes()
+        key_pem = Path(self.config.client_key_path).read_bytes()
+        creds = grpc.ssl_channel_credentials(
+            root_certificates=ca_pem,
+            private_key=key_pem,
+            certificate_chain=cert_pem,
+        )
+        return grpc.secure_channel(
+            self.config.runtime_target,
+            creds,
+            options=[("grpc.ssl_target_name_override", self.config.server_domain)],
+        )
+
+    def submit_work(
+        self,
+        *,
+        prompt: str,
+        capability: str = "simulate",
+        telemetry: dict[str, Any] | None = None,
+        requested_by: str = "quadratic-agi.local",
+    ) -> Any:
+        import json
+        import uuid
+        import blake3 as _blake3
+
+        from agi_core.proto.arkhe.federation.v1 import (
+            federation_pb2 as pb,
+            federation_pb2_grpc as pb_grpc,
+        )
+
+        now_unix = int(time.time())
+        intent = pb.WorkIntent(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            requested_by=requested_by,
+            intent_type=capability,
+            target_digest=_blake3.blake3(prompt.encode("utf-8")).digest(),
+            parameters_digest=_blake3.blake3(capability.encode("utf-8")).digest(),
+            request_identity=uuid.uuid4().bytes,
+            claimed_created_at=now_unix,
+            prompt=prompt,
+        )
+        intent_digest = _sign_work_intent_pb(intent, self.config.signing_key_bytes)
+
+        bundle = pb.SignedHostTelemetryBundle(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            intent_digest=intent_digest,
+            prev_safety_e6=900_000,
+            prev_utility_e6=850_000,
+            prev_capability_e6=800_000,
+            next_safety_e6=920_000,
+            next_utility_e6=870_000,
+            next_capability_e6=820_000,
+            issued_at=now_unix,
+            payload_json=json.dumps(telemetry or {}, sort_keys=True),
+        )
+        _sign_host_telemetry_pb(bundle, self.config.signing_key_bytes)
+
+        req = pb.SubmitWorkRequest(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            intent=intent,
+            telemetry_attestation=bundle,
+            capability=capability,
+            tenant_id=self.config.tenant_id,
+        )
+        with self._channel() as ch:
+            stub = pb_grpc.WorkSubmissionServiceStub(ch)
+            return stub.SubmitWork(req, timeout=self.config.timeout_secs)
+
+    def get_object(self, *, kind: int, digest: bytes) -> Any:
+        from agi_core.proto.arkhe.federation.v1 import (
+            federation_pb2 as pb,
+            federation_pb2_grpc as pb_grpc,
+        )
+
+        req = pb.GetObjectRequest(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            tenant_id=self.config.tenant_id,
+            kind=kind,
+            digest=digest,
+        )
+        with self._channel() as ch:
+            stub = pb_grpc.EvidenceQueryServiceStub(ch)
+            return stub.GetObject(req, timeout=self.config.timeout_secs)
+
