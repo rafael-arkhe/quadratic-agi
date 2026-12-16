@@ -19,9 +19,14 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
     def test_generates_pass_predicate_with_cg3_and_cg7(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
-            with mock.patch.object(cg_sec, "_run_cmd", return_value=(True, "test result: ok.")):
+            with mock.patch.object(
+                cg_sec, "_run_cmd", return_value=(True, "test result: ok.")
+            ) as run_cmd_mock:
                 rc = cg_sec.main(["--output-dir", str(out_dir)])
             self.assertEqual(rc, 0)
+            called_cmd = run_cmd_mock.call_args.args[0]
+            manifest_idx = called_cmd.index("--manifest-path")
+            self.assertEqual(called_cmd[manifest_idx + 1], "Cargo.toml")
 
             report_path = out_dir / "containment_secondary_conformance_report.json"
             self.assertTrue(report_path.is_file())
@@ -47,7 +52,8 @@ class ContainmentSecondaryAuditTests(unittest.TestCase):
             )
             self.assertTrue(
                 all(
-                    "--manifest-path Cargo.toml" in inv["evidence"]["command"]
+                    inv["evidence"]["command"]
+                    == "cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture"
                     for inv in report["invariants"]
                 )
             )

@@ -15,7 +15,6 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 | `wormgraph-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-wormgraph-v1"`) | `"arkhe-wormgraph-v1"` | `"61726b68652d776f726d67726170682d7631"` | `18` |
 | `evidential-v2` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-evidential-v2"`) | `"arkhe-evidential-v2"` | `"61726b68652d65766964656e7469616c2d7632"` | `19` |
 | `evidential-v3` | `arkhe-evidence-client/src/types.rs` (`b"arkhe-evidential-v3"`) | `"arkhe-evidential-v3"` | `"61726b68652d65766964656e7469616c2d7633"` | `19` |
-| `hybrid-pqc-v1` | `arkhe-crypto-pqc/src/signature.rs` (`b"arkhe-hybrid-pqc-v1"`) | `"arkhe-hybrid-pqc-v1"` | `"61726b68652d6879627269642d7071632d7631"` | `19` |
 | `afir-v2` | `arkhe-afir/src/signer.rs` (`b"arkhe-afir-v2"`) | `"arkhe-afir-v2"` | `"61726b68652d616669722d7632"` | `13` |
 | `rfc0002-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-rfc0002-v1"`) | `"arkhe-rfc0002-v1"` | `"61726b68652d726663303030322d7631"` | `16` |
 | `c2pa-claim-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-c2pa-claim-v1"`) | `"arkhe-c2pa-claim-v1"` | `"61726b68652d633270612d636c61696d2d7631"` | `19` |
@@ -23,8 +22,8 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 | `rbb-attest-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"ARKHE_RBB_ATTEST_V1"`) | `"ARKHE_RBB_ATTEST_V1"` | `"41524b48455f5242425f4154544553545f5631"` | `19` |
 | `chain-mldsa65-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"AKG:CHAIN:MLDSA65:v1"`) | `"AKG:CHAIN:MLDSA65:v1"` | `"414b473a434841494e3a4d4c44534136353a7631"` | `20` |
 | `receipt-envelope-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-receipt-envelope-v1"`) | `"arkhe-receipt-envelope-v1"` | `"61726b68652d726563656970742d656e76656c6f70652d7631"` | `25` |
-| `arkhe-pqc-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-pqc-v1"`) | `"arkhe-pqc-v1"` | `"61726b68652d7071632d7631"` | `12` |
-| `arkhe-identity-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-identity-v1"`) | `"arkhe-identity-v1"` | `"61726b68652d6964656e746974792d7631"` | `17` |
+| `hybrid-pqc-v1` | `arkhe-crypto-pqc/src/signature.rs` (`b"arkhe-hybrid-pqc-v1"`) | `"arkhe-hybrid-pqc-v1"` | `"61726b68652d6879627269642d7071632d7631"` | `19` |
+| `pqc-mldsa87-v1` | `arkhe-verify-primitives/src/signature.rs` (`b"arkhe-pqc-mldsa87-v1"`) | `"arkhe-pqc-mldsa87-v1"` | `"61726b68652d7071632d6d6c64736138372d7631"` | `20` |
 
 ## Notas de Implementação
 
