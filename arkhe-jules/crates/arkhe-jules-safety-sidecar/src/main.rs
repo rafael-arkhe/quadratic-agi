@@ -95,12 +95,8 @@ async fn main() -> Result<()> {
         (None, None) => PinnedSemanticClassifier::load_default()?,
     };
 
-    let sidecar = SafetyPlaneSidecar::new(
-        cli.key_id,
-        signing_key,
-        classifier,
-        cli.clearance_ttl_secs,
-    );
+    let sidecar =
+        SafetyPlaneSidecar::new(cli.key_id, signing_key, classifier, cli.clearance_ttl_secs);
     let lease_path = cli
         .lease_path
         .or_else(|| {

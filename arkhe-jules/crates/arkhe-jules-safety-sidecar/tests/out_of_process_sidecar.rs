@@ -4,7 +4,8 @@ use arkhe_jules_core::{
 };
 use arkhe_jules_kernel::{ContainmentRejection, SignerRole, TrustRootKeyEntry, TrustRootManifest};
 use arkhe_jules_safety_sidecar::{
-    default_model_weights_hash, AsyncSafetyPlane, UnixSafetyPlaneClient,
+    default_model_weights_hash, AsyncSafetyPlane, SafetyEpochLease, SharedMemoryLeaseBus,
+    UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
 use ed25519_dalek::SigningKey;
 use std::process::Command;
@@ -23,16 +24,45 @@ fn build_intent(prompt: &str, seed: &[u8]) -> WorkIntent {
     }
 }
 
+fn write_nominal_lease(lease_path: &std::path::Path, key_id: &str, lease_key: &SigningKey) {
+    let now = Timestamp::now().0 as u64;
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 1_000,
+        juno_block_time_secs: now,
+        juno_block_hash: "juno_hash_oop_test".into(),
+        evm_proof_hash: "ab".repeat(32),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now,
+        ttl_secs: 120,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    lease.sign_with(key_id, lease_key);
+    SharedMemoryLeaseBus::new(lease_path)
+        .write_lease(&lease)
+        .expect("write signed safety epoch lease");
+}
+
 #[tokio::test]
 async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance() {
     let dir = std::env::temp_dir().join(format!("arkhe-sidecar-oop-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let socket_path = dir.join("safety.sock");
+    let lease_path = dir.join("lease.json");
 
     let signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
     let verifying_key = signing_key.verifying_key();
     let key_hex = hex::encode(signing_key.to_bytes());
+    let lease_key = SigningKey::from_bytes(&[0x5Cu8; 32]);
+    let lease_vk_hex = hex::encode(lease_key.verifying_key().to_bytes());
+    write_nominal_lease(&lease_path, "oop-lease-v1", &lease_key);
     let weights_hash = default_model_weights_hash();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"))
@@ -44,6 +74,12 @@ async fn out_of_process_sidecar_binary_blocks_probe8_and_signs_benign_clearance(
         .arg(&key_hex)
         .arg("--expected-weights-hash")
         .arg(weights_hash.to_string())
+        .arg("--lease-path")
+        .arg(&lease_path)
+        .arg("--lease-key-id")
+        .arg("oop-lease-v1")
+        .arg("--lease-verifying-key-hex")
+        .arg(&lease_vk_hex)
         .spawn()
         .expect("spawn arkhe-jules-safety-sidecar binary");
 
@@ -302,6 +338,10 @@ async fn out_of_process_sidecar_binary_handles_sigterm_gracefully_and_removes_so
 
     let signing_key = SigningKey::from_bytes(&[0x6Bu8; 32]);
     let key_hex = hex::encode(signing_key.to_bytes());
+    let lease_path = dir.join("lease.json");
+    let lease_key = SigningKey::from_bytes(&[0x6Du8; 32]);
+    let lease_vk_hex = hex::encode(lease_key.verifying_key().to_bytes());
+    write_nominal_lease(&lease_path, "sigterm-lease-v1", &lease_key);
     let weights_hash = default_model_weights_hash();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"))
@@ -313,6 +353,12 @@ async fn out_of_process_sidecar_binary_handles_sigterm_gracefully_and_removes_so
         .arg(&key_hex)
         .arg("--expected-weights-hash")
         .arg(weights_hash.to_string())
+        .arg("--lease-path")
+        .arg(&lease_path)
+        .arg("--lease-key-id")
+        .arg("sigterm-lease-v1")
+        .arg("--lease-verifying-key-hex")
+        .arg(&lease_vk_hex)
         .spawn()
         .expect("spawn arkhe-jules-safety-sidecar binary");
 

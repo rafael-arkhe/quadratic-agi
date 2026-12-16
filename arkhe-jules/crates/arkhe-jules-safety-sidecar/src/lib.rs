@@ -92,6 +92,8 @@ pub struct SafetyPlaneSidecar {
     classifier: PinnedSemanticClassifier,
     clearance_ttl_secs: i64,
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
+    #[cfg(test)]
+    allow_missing_lease_for_test: bool,
 }
 
 impl SafetyPlaneSidecar {
@@ -108,7 +110,15 @@ impl SafetyPlaneSidecar {
             classifier,
             clearance_ttl_secs: clamped_ttl,
             lease_verifier: None,
+            #[cfg(test)]
+            allow_missing_lease_for_test: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_missing_lease_allowed_for_test(mut self) -> Self {
+        self.allow_missing_lease_for_test = true;
+        self
     }
 
     /// Attaches a fail-closed [`SafetyEpochLeaseVerifier`] backed by local shared memory so
@@ -154,7 +164,18 @@ impl SafetyPlaneSidecar {
                 .err()
                 .map(|err| format!("safety_epoch_lease_rejected: {err}")),
             None => {
-                Some("safety_epoch_lease_rejected: lease verifier not configured (fail-closed)".into())
+                #[cfg(test)]
+                let skip_for_test = self.allow_missing_lease_for_test;
+                #[cfg(not(test))]
+                let skip_for_test = false;
+                if skip_for_test {
+                    None
+                } else {
+                    Some(
+                        "safety_epoch_lease_rejected: lease verifier not configured (fail-closed)"
+                            .into(),
+                    )
+                }
             }
         };
         if let Some(reason) = lease_rejection_reason {
@@ -292,7 +313,8 @@ mod tests {
     fn test_sidecar() -> (SafetyPlaneSidecar, TrustedKeyRegistry) {
         let key = SigningKey::from_bytes(&[77u8; 32]);
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let sidecar = SafetyPlaneSidecar::new("safety-sidecar-1", key, classifier, 60);
+        let sidecar = SafetyPlaneSidecar::new("safety-sidecar-1", key, classifier, 60)
+            .with_missing_lease_allowed_for_test();
         let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash()).unwrap();
         keys.register(
             "safety-sidecar-1",
@@ -996,8 +1018,10 @@ mod tests {
         };
 
         // 2. Nominal lease -> cleared
-        bus.write_lease(&make_lease(100, 1, now, 30, false, false, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            100, 1, now, 30, false, false, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Cleared(_)
@@ -1021,32 +1045,40 @@ mod tests {
         ));
 
         // 4. Unknown signer key -> rejected
-        bus.write_lease(&make_lease(102, 3, now, 30, false, false, "rogue", &rogue_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            102, 3, now, 30, false, false, "rogue", &rogue_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("unknown lease signer")
         ));
 
         // 5. Block height replay (height 99 < 100) -> rejected
-        bus.write_lease(&make_lease(99, 4, now, 30, false, false, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            99, 4, now, 30, false, false, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("replay")
         ));
 
         // 6. On-chain SAFETY_VETO -> rejected
-        bus.write_lease(&make_lease(103, 5, now, 30, true, false, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            103, 5, now, 30, true, false, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("SAFETY_VETO")
         ));
 
         // 7. Host-local E-stop revocation -> rejected immediately
-        bus.write_lease(&make_lease(104, 6, now, 30, false, true, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            104, 6, now, 30, false, true, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("local host E-stop")
@@ -1242,5 +1274,97 @@ mod tests {
 
         server_handle.abort();
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn sidecar_rejects_none_lease_and_bad_uid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. SafetyPlaneSidecar::new without a lease verifier fails closed with a signed rejection receipt.
+        let key = SigningKey::from_bytes(&[0x88u8; 32]);
+        let classifier = PinnedSemanticClassifier::load_default().unwrap();
+        let sidecar_no_lease = SafetyPlaneSidecar::new("safety-no-lease-1", key, classifier, 60);
+        let mut keys = TrustedKeyRegistry::try_new(sidecar_no_lease.model_weights_hash()).unwrap();
+        keys.register(
+            "safety-no-lease-1",
+            SignerRole::SafetyPlane,
+            sidecar_no_lease.verifying_key(),
+        );
+
+        let policy_digest = ContentHash::hash(b"policy-fail-closed");
+        let benign = make_session_intent("Fix typo in parser.rs and add unit tests.");
+        match sidecar_no_lease.evaluate(&benign, &policy_digest) {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert!(
+                    receipt.reason.contains("safety_epoch_lease_rejected"),
+                    "expected lease rejection reason, got: {}",
+                    receipt.reason
+                );
+                assert_eq!(receipt.risk_score_bps, 10_000);
+                let payload = receipt.signing_payload().unwrap();
+                keys.verify_strict(
+                    &receipt.signer_key_id,
+                    SignerRole::SafetyPlane,
+                    payload.as_bytes(),
+                    &receipt.signature,
+                )
+                .expect("fail-closed rejection receipt must carry valid Ed25519 signature");
+            }
+            SidecarEvalResponse::Cleared(_) => {
+                panic!("SafetyPlaneSidecar without lease verifier MUST NOT clear requests");
+            }
+        }
+
+        // 2. bind_sidecar_unix_listener secures parent directory to 0o700 and run_sidecar_unix_server
+        //    rejects unauthorized peer UIDs via SO_PEERCRED.
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(format!("arkhe-sidecar-bad-uid-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let socket_path = dir.join("safety.sock");
+
+        let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let parent_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            parent_mode, 0o700,
+            "sidecar socket parent directory must be secured with mode 0o700"
+        );
+        let sock_mode = std::fs::metadata(&socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "sidecar Unix socket must have mode 0o600");
+
+        let (sidecar, _) = test_sidecar();
+        let sidecar = Arc::new(sidecar);
+        // Authorize only a non-matching UID so current process peer is rejected via SO_PEERCRED.
+        let current_uid =
+            std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        let unauthorized_only = PeerAuthPolicy::from_uids([current_uid.wrapping_add(1)]);
+        let server_handle = tokio::spawn(run_sidecar_unix_server(
+            listener,
+            sidecar,
+            Arc::new(unauthorized_only),
+        ));
+
+        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+        let err = client
+            .evaluate_intent(&benign, &policy_digest)
+            .await
+            .expect_err("unauthorized peer UID must be rejected by SO_PEERCRED check");
+        assert!(
+            matches!(err, ContainmentRejection::SafetyPlaneUnavailable(_)),
+            "expected SafetyPlaneUnavailable when sidecar drops unauthorized peer, got: {err:?}"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
