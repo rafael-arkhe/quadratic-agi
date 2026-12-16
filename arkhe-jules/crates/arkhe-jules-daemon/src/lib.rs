@@ -1,3 +1,5 @@
+#![deny(unused_must_use)]
+
 pub mod ipc;
 pub mod journal_actor;
 pub mod kms;
@@ -22,9 +24,9 @@ pub use safety_plane::{
     DEFAULT_SAFETY_PLANE_TIMEOUT,
 };
 pub use service::{
-    derive_request_identity, CreatedSession, DaemonInitError, DaemonService, ExecutedSession,
-    JulesSessionExecutor, RemoteSessionStatus, SessionExecutionError, SessionExecutor,
-    CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_ADMITTED_TTL, DEFAULT_RECONCILE_CONCURRENCY,
-    DEFAULT_RECONCILE_POLL_TIMEOUT, DEFAULT_RECONCILE_QUEUE_CAPACITY,
-    DEFAULT_RECONCILE_SWEEP_INTERVAL,
+    derive_request_identity, verify_session_attestation, CreatedSession, DaemonInitError,
+    DaemonService, ExecutedSession, JulesSessionExecutor, RemoteSessionStatus,
+    SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_ADMITTED_TTL,
+    DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_RECONCILE_POLL_TIMEOUT,
+    DEFAULT_RECONCILE_QUEUE_CAPACITY, DEFAULT_RECONCILE_SWEEP_INTERVAL,
 };
