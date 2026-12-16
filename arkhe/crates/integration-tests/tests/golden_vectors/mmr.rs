@@ -260,15 +260,16 @@ async fn wormgraph_anchors_golden_mmr_prefixes_and_verifies_consistency() {
             "offline consistency proof failed for golden prefix size={old_size}"
         );
 
-        let record_hash = Digest32::blake3(b"quadratic-agi:golden-mmr-prefix:v1\0", &old_root);
-        let envelope = EvidenceEnvelope {
-            record_hash,
+        let mut envelope = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
             kind: format!("golden-mmr-prefix:{old_size}"),
             subject: Digest32(final_root),
             payload_digest: Digest32(old_root),
             policy_digest: None,
             causal_parents: previous_record.into_iter().collect(),
         };
+        let record_hash = WormGraph::compute_record_hash(&envelope);
+        envelope.record_hash = record_hash;
 
         let committed = graph.append_verified(envelope.clone()).await.unwrap();
         assert_eq!(committed, record_hash);

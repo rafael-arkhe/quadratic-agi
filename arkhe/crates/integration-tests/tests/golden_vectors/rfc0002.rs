@@ -1,7 +1,7 @@
 //! Categoria 10: vetores normativos de conformidade RFC-0002 (Apêndice B.1).
 
 use arkhe_core::Digest32;
-use arkhe_rfc0002_attestation::evidence::{
+use arkhe_core::rfc0002::{
     canonicalize_rfc0002_object, evaluate_rfc0002_conformance, sign_ed25519,
 };
 use ed25519_dalek::SigningKey;

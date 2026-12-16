@@ -10,7 +10,7 @@ use arkhe_mmr::{
     verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof, Mmr,
     PROFILE_ID,
 };
-use arkhe_verify::Fips204Context;
+use arkhe_verify_primitives::Fips204Context;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier as PqcVerifier};
 use serde::{Deserialize, Serialize};

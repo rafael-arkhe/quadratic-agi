@@ -10,18 +10,17 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
-arkhe-core.workspace = true
+arkhe-core = { workspace = true, features = ["rfc0002-attestation"] }
 arkhe-evidence-client = { path = "../arkhe-evidence-client", features = ["local-dev-simulator"] }
 arkhe-evidence-service = { path = "../arkhe-evidence-service" }
 arkhe-governance.workspace = true
 arkhe-l10n = { path = "../arkhe-l10n" }
 arkhe-wormgraph.workspace = true
 arkhe-verify-core.workspace = true
+arkhe-verify-primitives.workspace = true
 async-trait = "0.1"
-arkhe-verify = { path = "../arkhe-verify" }
 arkhe-crypto = { path = "../arkhe-crypto" }
-arkhe-rfc0002-attestation = { path = "../arkhe-rfc0002-attestation" }
-arkhe-tee.workspace = true
+arkhe-tee = { workspace = true, features = ["tdx"] }
 arkhe-mmr = { workspace = true, features = ["wasm"] }
 rand.workspace = true
 ed25519-dalek.workspace = true
