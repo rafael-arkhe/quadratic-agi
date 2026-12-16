@@ -1,10 +1,16 @@
 """Testes unitários rápidos (Nível 1) do copiloto AGI-N1 sem dependência de Foundry.
 
 Usa exclusivamente o dublê isolado em `tests/unit/fakes/anvil_double.py` (alinhado à ABI
-`agi-n1-abi-v1` de 14 campos) para fornecer feedback local imediato em segundos.
+canônica `AgiN1GateFacade` / `agi-n1-abi-v1` de 19 campos e evento `AgiN1ReceiptSealed`)
+para fornecer feedback local imediato em segundos.
 """
 
 from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_VERSION, MockCopilotBackend
@@ -26,6 +32,8 @@ from agi_core.copilot.schemas import (
 from tests.unit.fakes.anvil_double import GATE_ADDRESS, serve_local_anvil_double
 
 UNIT_TEST_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VERIFIER_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
 
 
 @pytest.fixture()
@@ -37,7 +45,9 @@ def unit_double_rpc() -> str:
 def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
 
@@ -95,3 +105,86 @@ def test_unit_unreachable_rpc_fails_closed_indeterminate() -> None:
     assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
     assert outcome.forwarded_to_attendant is False
     assert outcome.human_decision is None
+
+
+def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering(
+    unit_double_rpc: str, tmp_path: Path
+) -> None:
+    """Valida `scripts/verify_proposal_receipt.py` contra evento `AgiN1ReceiptSealed` de 19 campos."""
+    signer_addr = private_key_to_address(UNIT_TEST_PK)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=33)
+    client = ActionGateCopilotClient(
+        rpc_url=unit_double_rpc,
+        gate_address=GATE_ADDRESS,
+        private_key=UNIT_TEST_PK,
+    )
+
+    approved = client.propose_and_deliver(backend.generate_proposal("approved"))
+    veto = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
+
+    for label, receipt in (("approved", approved.receipt), ("veto", veto.receipt)):
+        receipt_file = tmp_path / f"unit_{label}.json"
+        receipt_file.write_text(
+            json.dumps(receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(receipt_file),
+                "--rpc-url",
+                unit_double_rpc,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Verificador falhou para {label}: {proc.stderr}"
+        assert "agi_core.copilot_loaded=False" in proc.stdout
+
+    for label, patch in (
+        ("bad_receipt_hash", {"receipt_hash": "0x" + "11" * 32}),
+        ("bad_proposal_hash", {"proposal_hash": "0x" + "22" * 32}),
+        ("bad_model_id", {"model_id": "0x" + "33" * 32}),
+        ("bad_pii_commitment", {"pii_commitment": "0x" + "44" * 32}),
+        ("bad_pinned_model_id", {"pinned_model_id": "0x" + "55" * 32}),
+        ("bad_tx_hash", {"tx_hash": "0x" + "66" * 32}),
+    ):
+        tampered = approved.receipt.to_dict()
+        tampered.update(patch)
+        tampered_file = tmp_path / f"unit_tampered_{label}.json"
+        tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(tampered_file),
+                "--rpc-url",
+                unit_double_rpc,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Verificador deveria rejeitar adulteração em {label}"
+
+    # Confirma guarda constitucional: pré-carregar agi_core.copilot dispara AssertionError.
+    isolation_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, agi_core.copilot; "
+                f"spec = importlib.util.spec_from_file_location('v', {str(VERIFIER_SCRIPT)!r}); "
+                "mod = importlib.util.module_from_spec(spec); "
+                "spec.loader.exec_module(mod)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert isolation_probe.returncode != 0
+    assert "AssertionError" in isolation_probe.stderr

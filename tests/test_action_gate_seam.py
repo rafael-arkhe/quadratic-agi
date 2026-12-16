@@ -43,7 +43,7 @@ def real_anvil_env() -> RealAnvilEnvironment:
 
 @pytest.mark.anvil_integration
 def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvironment) -> None:
-    """Valida a costura completa de `ActionGateCopilotClient` contra o `AgiN1ActionGate` real."""
+    """Valida a costura completa de `ActionGateCopilotClient` contra o `AgiN1GateFacade` real."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=707)
     client = ActionGateCopilotClient(
@@ -97,7 +97,7 @@ def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvir
 def test_verifier_seam_against_real_anvil_and_tamper_rejection(
     real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Valida `scripts/verify_proposal_receipt.py` contra logs reais `ReceiptSealed` e `ReceiptComplianceSealed`."""
+    """Valida `scripts/verify_proposal_receipt.py` contra logs reais `AgiN1ReceiptSealed`."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=808)
     client = ActionGateCopilotClient(

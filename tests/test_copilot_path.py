@@ -1,7 +1,7 @@
 """Bateria M3/M5 do copiloto AGI-N1 em Anvil real com verificador isolado.
 
 Valida:
-1. Consumo determinístico do ABI JSON `AgiN1ActionGate.json` (`agi-n1-abi-v1`) sem cópias `.sol`.
+1. Consumo determinístico do ABI JSON `AgiN1GateFacade.json` (`agi-n1-abi-v1`) sem cópias `.sol`.
 2. Fluxo M3 ponta a ponta em JSON-RPC Anvil real até registro de `HumanDecision`.
 3. Bloqueio fail-closed para rejeições (`SAFETY_VETO`, `REJECTED_INDETERMINATE`, política,
    evidência e assinatura inválida), garantindo que nenhuma proposta rejeitada chegue ao atendente.
@@ -75,11 +75,11 @@ def test_abi_integrity_and_no_solidity_duplication() -> None:
     """Confirma ABI JSON válida (`agi-n1-abi-v1`) e ausência de cópias `.sol` no repositório."""
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluate" in bundle["selectors"]
-    assert "ReceiptSealed" in bundle["event_topics"]
-    assert "ReceiptComplianceSealed" in bundle["event_topics"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
     for legacy_stale_abi in (
         REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
@@ -332,6 +332,8 @@ def test_isolated_verifier_validates_and_rejects_tampering(
     # Testa adulterações: cada recibo adulterado deve falhar com código != 0.
     tampered_cases = [
         ("bad_hash", {"receipt_hash": "0x" + ("11" * 32)}),
+        ("bad_proposal_hash", {"proposal_hash": "0x" + ("55" * 32)}),
+        ("bad_model_id", {"model_id": "0x" + ("66" * 32)}),
         ("bad_risk", {"risk_score": approved_outcome.receipt.risk_score + 1}),
         ("bad_decision", {"approved": False}),
         ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),

@@ -143,15 +143,15 @@ def _load_bytecode(out_dir: Path, sol_file: str, contract_name: str) -> str:
 
 
 def ensure_agi_n1_artifacts(arkhe_chain_dir: Path) -> Path:
-    """Garante que os artefatos compilados de `contracts/agi-n1/out` existam."""
-    agi_n1_dir = arkhe_chain_dir / "contracts" / "agi-n1"
-    out_dir = agi_n1_dir / "out"
+    """Garante que os artefatos compilados de `contracts/agievm/out` existam."""
+    agievm_dir = arkhe_chain_dir / "contracts" / "agievm"
+    out_dir = agievm_dir / "out"
     required = [
         ("ECDSAVerifier.sol", "ECDSAVerifier"),
         ("ModelRegistry.sol", "ModelRegistry"),
-        ("ModelVersionRegistry.sol", "ModelVersionRegistry"),
-        ("AgiN1SafetyPlane.sol", "AgiN1SafetyPlane"),
-        ("AgiN1ActionGate.sol", "AgiN1ActionGate"),
+        ("AegisPolicyRegistry.sol", "AegisPolicyRegistry"),
+        ("SafetyPlane.sol", "SafetyPlane"),
+        ("AgiN1GateFacade.sol", "AgiN1GateFacade"),
     ]
     if all((out_dir / sol / f"{name}.json").is_file() for sol, name in required):
         return out_dir
@@ -159,7 +159,7 @@ def ensure_agi_n1_artifacts(arkhe_chain_dir: Path) -> Path:
     forge_bin = _find_binary("forge")
     subprocess.run(
         [forge_bin, "build"],
-        cwd=agi_n1_dir,
+        cwd=agievm_dir,
         check=True,
         capture_output=True,
         text=True,
@@ -266,37 +266,17 @@ def start_real_anvil_environment(
         model_registry_addr = _deploy(
             rpc_url, _load_bytecode(out_dir, "ModelRegistry.sol", "ModelRegistry")
         )
-        version_registry_addr = _deploy(
-            rpc_url,
-            _load_bytecode(out_dir, "ModelVersionRegistry.sol", "ModelVersionRegistry"),
-            encode_tuple([(False, _enc_address(model_registry_addr))]),
+        policy_registry_addr = _deploy(
+            rpc_url, _load_bytecode(out_dir, "AegisPolicyRegistry.sol", "AegisPolicyRegistry")
         )
 
-        # Vincula ModelVersionRegistry ao ModelRegistry e promove versão canônica do copiloto.
+        # Registra e fixa (pin) a versão exata canônica do copiloto no ModelRegistry.
         _send_tx(
             rpc_url,
             to=model_registry_addr,
             data="0x"
             + (
-                _selector("setGateAdapter(address)")
-                + encode_tuple([(False, _enc_address(version_registry_addr))])
-            ).hex(),
-        )
-        _send_tx(
-            rpc_url,
-            to=version_registry_addr,
-            data="0x"
-            + (
-                _selector("setMetacognitiveGate(address)")
-                + encode_tuple([(False, _enc_address(ANVIL_ACCOUNT0_ADDRESS))])
-            ).hex(),
-        )
-        _send_tx(
-            rpc_url,
-            to=version_registry_addr,
-            data="0x"
-            + (
-                _selector("registerModel(string,string,address)")
+                _selector("registerModelVersion(string,string,address)")
                 + encode_tuple(
                     [
                         (True, _enc_string(DEFAULT_MODEL_NAME)),
@@ -308,10 +288,10 @@ def start_real_anvil_environment(
         )
         _send_tx(
             rpc_url,
-            to=version_registry_addr,
+            to=model_registry_addr,
             data="0x"
             + (
-                _selector("promote(string,string)")
+                _selector("pinModelVersion(string,string)")
                 + encode_tuple(
                     [
                         (True, _enc_string(DEFAULT_MODEL_NAME)),
@@ -321,39 +301,48 @@ def start_real_anvil_environment(
             ).hex(),
         )
 
-        # Implanta AgiN1SafetyPlane e configura ações permitidas.
+        # Implanta SafetyPlane canônico e configura políticas/modelos permitidos.
         safety_plane_addr = _deploy(
             rpc_url,
-            _load_bytecode(out_dir, "AgiN1SafetyPlane.sol", "AgiN1SafetyPlane"),
+            _load_bytecode(out_dir, "SafetyPlane.sol", "SafetyPlane"),
+            encode_tuple([(False, _enc_address(policy_registry_addr))]),
+        )
+        _send_tx(
+            rpc_url,
+            to=safety_plane_addr,
+            data="0x"
+            + (
+                _selector("setSignatureVerifier(address)")
+                + encode_tuple([(False, _enc_address(verifier_addr))])
+            ).hex(),
+        )
+        model_id = keccak256_hex(
             encode_tuple(
                 [
-                    (False, _enc_address(verifier_addr)),
-                    (False, _enc_address(SAFETY_SIGNER_ADDRESS)),
-                    (False, _enc_uint(DEFAULT_SAFETY_MAX_RISK)),
+                    (True, _enc_string(DEFAULT_MODEL_NAME)),
+                    (True, _enc_string(DEFAULT_MODEL_VERSION)),
                 ]
-            ),
-        )
-        for action_name in ("reset_session_token", "override_billing_tier"):
-            action_hash = keccak256_hex(action_name.encode("utf-8"))
-            _send_tx(
-                rpc_url,
-                to=safety_plane_addr,
-                data="0x"
-                + (
-                    _selector("setActionTypeAllowed(bytes32,bool)")
-                    + encode_tuple([(False, _enc_bytes32(action_hash)), (False, _enc_bool(True))])
-                ).hex(),
             )
+        )
+        _send_tx(
+            rpc_url,
+            to=safety_plane_addr,
+            data="0x"
+            + (
+                _selector("setModelAllowed(bytes32,bool)")
+                + encode_tuple([(False, _enc_bytes32(model_id)), (False, _enc_bool(True))])
+            ).hex(),
+        )
 
-        # Implanta AgiN1ActionGate principal.
-        gate_bytecode = _load_bytecode(out_dir, "AgiN1ActionGate.sol", "AgiN1ActionGate")
+        # Implanta AgiN1GateFacade principal.
+        gate_bytecode = _load_bytecode(out_dir, "AgiN1GateFacade.sol", "AgiN1GateFacade")
         gate_addr = _deploy(
             rpc_url,
             gate_bytecode,
             encode_tuple(
                 [
                     (False, _enc_address(verifier_addr)),
-                    (False, _enc_address(version_registry_addr)),
+                    (False, _enc_address(model_registry_addr)),
                     (False, _enc_address(safety_plane_addr)),
                     (False, _enc_bytes32(DEFAULT_POLICY_ID)),
                     (True, _enc_string(DEFAULT_POLICY_VERSION)),
@@ -362,6 +351,24 @@ def start_real_anvil_environment(
                     (False, _enc_uint(DEFAULT_MIN_EVIDENCE_REFS)),
                 ]
             ),
+        )
+        scheme_ecdsa = keccak256_hex(b"ECDSA_SECP256K1")
+        signer_pubkey_bytes = bytes.fromhex(ANVIL_ACCOUNT0_ADDRESS[2:])
+        signer_pubkey_enc = _enc_uint(len(signer_pubkey_bytes)) + _pad32(signer_pubkey_bytes)
+        _send_tx(
+            rpc_url,
+            to=gate_addr,
+            data="0x"
+            + (
+                _selector("setAuthorizedSigner(bytes32,bytes,bool)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(scheme_ecdsa)),
+                        (True, signer_pubkey_enc),
+                        (False, _enc_bool(True)),
+                    ]
+                )
+            ).hex(),
         )
         _send_tx(
             rpc_url,
@@ -378,7 +385,7 @@ def start_real_anvil_environment(
             ).hex(),
         )
 
-        # Implanta um segundo AgiN1ActionGate apontando para endereço sem bytecode no SafetyPlane
+        # Implanta um segundo AgiN1GateFacade apontando para endereço sem bytecode no SafetyPlane
         # para exercitar a rota fail-closed real `REJECTED_INDETERMINATE`.
         indeterminate_gate_addr = _deploy(
             rpc_url,
@@ -386,7 +393,7 @@ def start_real_anvil_environment(
             encode_tuple(
                 [
                     (False, _enc_address(verifier_addr)),
-                    (False, _enc_address(version_registry_addr)),
+                    (False, _enc_address(model_registry_addr)),
                     (False, _enc_address(EMPTY_CODE_SAFETY_PLANE_ADDRESS)),
                     (False, _enc_bytes32(DEFAULT_POLICY_ID)),
                     (True, _enc_string(DEFAULT_POLICY_VERSION)),
@@ -396,6 +403,21 @@ def start_real_anvil_environment(
                 ]
             ),
         )
+        _send_tx(
+            rpc_url,
+            to=indeterminate_gate_addr,
+            data="0x"
+            + (
+                _selector("setAuthorizedSigner(bytes32,bytes,bool)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(scheme_ecdsa)),
+                        (True, signer_pubkey_enc),
+                        (False, _enc_bool(True)),
+                    ]
+                )
+            ).hex(),
+        )
 
         yield RealAnvilEnvironment(
             rpc_url=rpc_url,
@@ -403,7 +425,7 @@ def start_real_anvil_environment(
             gate_address=gate_addr,
             indeterminate_gate_address=indeterminate_gate_addr,
             safety_plane_address=safety_plane_addr,
-            model_version_registry_address=version_registry_addr,
+            model_version_registry_address=model_registry_addr,
             policy_id=DEFAULT_POLICY_ID,
             policy_version=DEFAULT_POLICY_VERSION,
         )

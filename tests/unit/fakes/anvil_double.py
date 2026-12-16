@@ -219,23 +219,54 @@ class LocalAnvilActionGateNode:
 
         abi_bundle = load_action_gate_abi()
         self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
-        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluate"]
-        self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["ReceiptSealed"]
-        self.receipt_compliance_topic0: str = abi_bundle["event_topics"]["ReceiptComplianceSealed"]
+        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluateProposalWithCompliance"]
+        self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
         self._lock = threading.Lock()
         self._block_number = 0
         self._tx_receipts: dict[str, dict[str, Any]] = {}
         self._logs: list[dict[str, Any]] = []
 
-    def compute_signing_digest(self, context_hash: str, payload: bytes) -> str:
+    def _decode_proposal_tuple(self, pbuf: bytes) -> dict[str, Any]:
+        return {
+            "proposal_hash": _read_bytes32(pbuf, 0),
+            "model_id": _read_bytes32(pbuf, 1),
+            "model_name": _read_dyn_bytes(pbuf, _read_uint(pbuf, 2)).decode("utf-8"),
+            "model_version": _read_dyn_bytes(pbuf, _read_uint(pbuf, 3)).decode("utf-8"),
+            "context_hash": _read_bytes32(pbuf, 4),
+            "payload": _read_dyn_bytes(pbuf, _read_uint(pbuf, 5)),
+            "action_type": _read_bytes32(pbuf, 6),
+            "risk_score": _read_uint(pbuf, 7),
+            "is_write_action": _read_uint(pbuf, 8) != 0,
+            "evidence_refs": _read_bytes32_array(pbuf, _read_uint(pbuf, 9)),
+            "evidence_coverage": _read_uint(pbuf, 10),
+            "pubkey": "0x" + _read_dyn_bytes(pbuf, _read_uint(pbuf, 11)).hex(),
+            "signature_scheme": _read_bytes32(pbuf, 12),
+            "nonce": _read_uint(pbuf, 13),
+        }
+
+    def compute_signing_digest(self, proposal: dict[str, Any]) -> str:
+        ev_packed = b"".join(_enc_bytes32(r) for r in proposal["evidence_refs"])
+        pubkey_bytes = bytes.fromhex(proposal["pubkey"][2:])
         encoded = encode_tuple(
             [
                 (False, _enc_uint(self.chain_id)),
                 (False, _enc_address(self.gate_address)),
                 (False, _enc_bytes32(self.policy_id)),
-                (False, _enc_bytes32(context_hash)),
-                (False, _enc_bytes32(keccak256_hex(payload))),
+                (False, _enc_bytes32(proposal["proposal_hash"])),
+                (False, _enc_bytes32(proposal["model_id"])),
+                (False, _enc_bytes32(keccak256_hex(proposal["model_name"].encode("utf-8")))),
+                (False, _enc_bytes32(keccak256_hex(proposal["model_version"].encode("utf-8")))),
+                (False, _enc_bytes32(proposal["context_hash"])),
+                (False, _enc_bytes32(keccak256_hex(proposal["payload"]))),
+                (False, _enc_bytes32(proposal["action_type"])),
+                (False, _enc_uint(proposal["risk_score"])),
+                (False, _enc_bool(proposal["is_write_action"])),
+                (False, _enc_bytes32(keccak256_hex(ev_packed))),
+                (False, _enc_uint(proposal["evidence_coverage"])),
+                (False, _enc_bytes32(keccak256_hex(pubkey_bytes))),
+                (False, _enc_bytes32(proposal["signature_scheme"])),
+                (False, _enc_uint(proposal["nonce"])),
             ]
         )
         return keccak256_hex(encoded)
@@ -243,25 +274,17 @@ class LocalAnvilActionGateNode:
     def _decode_evaluate_calldata(self, calldata: bytes) -> tuple[dict[str, Any], bytes]:
         body = calldata[4:]
         prop_offset = _read_uint(body, 0)
-        sig_offset = _read_uint(body, 1)
+        consent_scope = _read_bytes32(body, 1)
+        pii_commitment = _read_bytes32(body, 2)
+        regulatory_trail_hash = _read_bytes32(body, 3)
+        pii_exposed = _read_uint(body, 4) != 0
+        sig_offset = _read_uint(body, 8)
         sig_bytes = _read_dyn_bytes(body, sig_offset)
-        pbuf = body[prop_offset:]
-
-        proposal = {
-            "model_name": _read_dyn_bytes(pbuf, _read_uint(pbuf, 0)).decode("utf-8"),
-            "model_version": _read_dyn_bytes(pbuf, _read_uint(pbuf, 1)).decode("utf-8"),
-            "context_hash": _read_bytes32(pbuf, 2),
-            "payload": _read_dyn_bytes(pbuf, _read_uint(pbuf, 3)),
-            "action_type": _read_bytes32(pbuf, 4),
-            "is_write_action": _read_uint(pbuf, 5) != 0,
-            "risk_score": _read_uint(pbuf, 6),
-            "evidence_refs": _read_bytes32_array(pbuf, _read_uint(pbuf, 7)),
-            "evidence_coverage": _read_uint(pbuf, 8),
-            "pii_exposed": _read_uint(pbuf, 9) != 0,
-            "consent_scope": _read_bytes32(pbuf, 10),
-            "pubkey": "0x" + _read_dyn_bytes(pbuf, _read_uint(pbuf, 11)).hex(),
-            "signature_scheme": _read_bytes32(pbuf, 12),
-        }
+        proposal = self._decode_proposal_tuple(body[prop_offset:])
+        proposal["consent_scope"] = consent_scope
+        proposal["pii_commitment"] = pii_commitment
+        proposal["regulatory_trail_hash"] = regulatory_trail_hash
+        proposal["pii_exposed"] = pii_exposed
         return proposal, sig_bytes
 
     def _evaluate_proposal(self, proposal: dict[str, Any], signature: bytes) -> dict[str, Any]:
@@ -274,7 +297,7 @@ class LocalAnvilActionGateNode:
         }
 
         # G1: Verificação ECDSA secp256k1 + resolução exata de versão de modelo.
-        digest = self.compute_signing_digest(proposal["context_hash"], proposal["payload"])
+        digest = self.compute_signing_digest(proposal)
         recovered = _ecrecover_address(digest, signature)
         if recovered is None or recovered.lower() != proposal["pubkey"].lower():
             return self._build_decision(
@@ -405,52 +428,38 @@ class LocalAnvilActionGateNode:
         exact_version: str,
         pinned_model_id: str,
     ) -> dict[str, Any]:
-        pii_commitment = keccak256_hex(
-            encode_tuple(
-                [
-                    (True, _enc_string("AGI_N1_SANITIZED_PII_COMMITMENT")),
-                    (False, _enc_bytes32(proposal["context_hash"])),
-                    (False, _enc_bool(proposal["pii_exposed"])),
-                    (False, _enc_bytes32(proposal["consent_scope"])),
-                ]
-            )
-        )
-        regulatory_trail_hash = keccak256_hex(
-            encode_tuple(
-                [
-                    (False, _enc_bytes32(DEFAULT_DECREE_13135_POLICY_DOMAIN)),
-                    (False, _enc_bytes32(self.policy_id)),
-                    (True, _enc_string(self.policy_version)),
-                    (False, _enc_bytes32(proposal["consent_scope"])),
-                ]
-            )
-        )
+        pii_commitment = proposal["pii_commitment"]
+        regulatory_trail_hash = proposal["regulatory_trail_hash"]
         receipt_hash = keccak256_hex(
             encode_tuple(
                 [
                     (False, _enc_uint(self.chain_id)),
                     (False, _enc_address(self.gate_address)),
+                    (False, _enc_bytes32(proposal["proposal_hash"])),
+                    (False, _enc_bytes32(proposal["model_id"])),
                     (True, _enc_string(proposal["model_name"])),
                     (True, _enc_string(exact_version)),
-                    (False, _enc_bytes32(pinned_model_id)),
                     (False, _enc_bytes32(self.policy_id)),
                     (True, _enc_string(self.policy_version)),
                     (False, _enc_bytes32(proposal["context_hash"])),
-                    (False, _enc_bytes32(proposal["consent_scope"])),
-                    (False, _enc_bytes32(pii_commitment)),
-                    (False, _enc_bytes32(regulatory_trail_hash)),
                     (False, _enc_uint(proposal["evidence_coverage"])),
                     (False, _enc_uint(proposal["risk_score"])),
                     (False, _enc_bool(safety["approved"])),
                     (False, _enc_bytes32(safety["reason_code"])),
                     (False, _enc_bytes32(safety["veto_hash"])),
                     (False, _enc_bytes32(decision_code)),
+                    (False, _enc_bytes32(proposal["consent_scope"])),
+                    (False, _enc_bytes32(pii_commitment)),
+                    (False, _enc_bytes32(regulatory_trail_hash)),
+                    (False, _enc_bytes32(pinned_model_id)),
                 ]
             )
         )
         return {
             "approved": decision_code == REASON_APPROVED,
             "reason_code": decision_code,
+            "proposal_hash": proposal["proposal_hash"],
+            "model_id": proposal["model_id"],
             "model_name": proposal["model_name"],
             "model_version": exact_version,
             "policy_id": self.policy_id,
@@ -467,20 +476,11 @@ class LocalAnvilActionGateNode:
             "pinned_model_id": pinned_model_id,
         }
 
-    def _encode_safety(self, safety: dict[str, Any]) -> bytes:
-        return encode_tuple(
-            [
-                (False, _enc_bool(safety["approved"])),
-                (False, _enc_bytes32(safety["reason_code"])),
-                (False, _enc_bytes32(safety["veto_hash"])),
-                (True, _enc_bytes(safety["signature"])),
-                (False, _enc_address(safety["safety_signer"])),
-            ]
-        )
-
     def _encode_gate_decision(self, decision: dict[str, Any]) -> str:
         sealed = encode_tuple(
             [
+                (False, _enc_bytes32(decision["proposal_hash"])),
+                (False, _enc_bytes32(decision["model_id"])),
                 (True, _enc_string(decision["model_name"])),
                 (True, _enc_string(decision["model_version"])),
                 (False, _enc_bytes32(decision["policy_id"])),
@@ -488,7 +488,9 @@ class LocalAnvilActionGateNode:
                 (False, _enc_bytes32(decision["context_hash"])),
                 (False, _enc_uint(decision["evidence_coverage"])),
                 (False, _enc_uint(decision["risk_score"])),
-                (True, self._encode_safety(decision["safety"])),
+                (False, _enc_bool(decision["safety"]["approved"])),
+                (False, _enc_bytes32(decision["safety"]["reason_code"])),
+                (False, _enc_bytes32(decision["safety"]["veto_hash"])),
                 (False, _enc_bytes32(decision["decision_code"])),
                 (False, _enc_bytes32(decision["receipt_hash"])),
                 (False, _enc_bytes32(decision["consent_scope"])),
@@ -509,22 +511,19 @@ class LocalAnvilActionGateNode:
     def _encode_receipt_sealed_log_data(self, decision: dict[str, Any]) -> str:
         encoded = encode_tuple(
             [
+                (False, _enc_bytes32(decision["model_id"])),
                 (True, _enc_string(decision["model_name"])),
                 (True, _enc_string(decision["model_version"])),
                 (False, _enc_bytes32(decision["policy_id"])),
                 (True, _enc_string(decision["policy_version"])),
                 (False, _enc_uint(decision["evidence_coverage"])),
                 (False, _enc_uint(decision["risk_score"])),
-                (True, self._encode_safety(decision["safety"])),
-            ]
-        )
-        return "0x" + encoded.hex()
-
-    def _encode_receipt_compliance_log_data(self, decision: dict[str, Any]) -> str:
-        encoded = encode_tuple(
-            [
+                (False, _enc_bytes32(decision["safety"]["reason_code"])),
+                (False, _enc_bytes32(decision["safety"]["veto_hash"])),
+                (False, _enc_bytes32(decision["consent_scope"])),
                 (False, _enc_bytes32(decision["pii_commitment"])),
                 (False, _enc_bytes32(decision["regulatory_trail_hash"])),
+                (False, _enc_bytes32(decision["pinned_model_id"])),
             ]
         )
         return "0x" + encoded.hex()
@@ -543,9 +542,9 @@ class LocalAnvilActionGateNode:
             selector = calldata[:4]
             if selector == self.compute_digest_selector:
                 body = calldata[4:]
-                context_hash = _read_bytes32(body, 0)
-                payload = _read_dyn_bytes(body, _read_uint(body, 1))
-                return self.compute_signing_digest(context_hash, payload)
+                prop_offset = _read_uint(body, 0)
+                proposal = self._decode_proposal_tuple(body[prop_offset:])
+                return self.compute_signing_digest(proposal)
             if selector == self.evaluate_selector:
                 proposal, sig = self._decode_evaluate_calldata(calldata)
                 decision = self._evaluate_proposal(proposal, sig)
@@ -557,7 +556,9 @@ class LocalAnvilActionGateNode:
             raw_data = str(tx.get("data", "0x"))
             calldata = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
             if calldata[:4] != self.evaluate_selector:
-                raise ValueError("Transação deve invocar ActionGate.evaluate")
+                raise ValueError(
+                    "Transação deve invocar AgiN1GateFacade.evaluateProposalWithCompliance"
+                )
             proposal, sig = self._decode_evaluate_calldata(calldata)
             decision = self._evaluate_proposal(proposal, sig)
             with self._lock:
@@ -572,32 +573,18 @@ class LocalAnvilActionGateNode:
                     "topics": [
                         self.receipt_sealed_topic0,
                         decision["receipt_hash"],
-                        decision["context_hash"],
+                        decision["proposal_hash"],
                         decision["decision_code"],
                     ],
                     "data": self._encode_receipt_sealed_log_data(decision),
                 }
-                compliance_log_entry = {
-                    "address": self.gate_address,
-                    "blockNumber": hex(block_num),
-                    "transactionHash": tx_hash,
-                    "logIndex": "0x1",
-                    "topics": [
-                        self.receipt_compliance_topic0,
-                        decision["receipt_hash"],
-                        decision["consent_scope"],
-                        decision["pinned_model_id"],
-                    ],
-                    "data": self._encode_receipt_compliance_log_data(decision),
-                }
                 self._logs.append(log_entry)
-                self._logs.append(compliance_log_entry)
                 self._tx_receipts[tx_hash] = {
                     "transactionHash": tx_hash,
                     "blockNumber": hex(block_num),
                     "status": "0x1",
                     "to": self.gate_address,
-                    "logs": [log_entry, compliance_log_entry],
+                    "logs": [log_entry],
                 }
             return tx_hash
 
