@@ -28,6 +28,22 @@ python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
 
+## Validação Local de Workspaces Cargo (`Cargo.toml`)
+
+Antes de abrir um pull request que altere `Cargo.toml`, `Cargo.lock` ou qualquer manifesto `**/Cargo.toml`, valide a resolução do workspace raiz, a declaração de membros/exclusões e a cobertura de CI localmente a partir da raiz do repositório:
+
+```bash
+cargo metadata --no-deps --manifest-path Cargo.toml --format-version 1
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+```
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute também o validador centralizado de workspaces Cargo:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_cargo_workspaces.py --repo-root .
+```
+
 ## Validação Local de Workflows e Filtros de Caminhos Cargo (`.github/workflows/**`)
 
 Workflow de CI: `.github/workflows/workflow-lint.yml` (job `workflow-lint`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
@@ -61,9 +77,20 @@ python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 
 Workflows de CI: job `actionlint` em `.github/workflows/ci.yml` e `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
 
+## Verificação Local de Contenção Secundária (`ContainmentGateSecondary`)
+
+Workflow de CI: `.github/workflows/humanoid-containment-secondary.yml` (jobs `containment-secondary-check` e `containment-secondary-attest`).
+
+Para validar localmente os testes unitários do gerador de relatório e a suíte de contenção de `arkhe-jules-kernel` usando o manifesto raiz `Cargo.toml`, execute na raiz do repositório:
+
+```bash
+python3 -B -m unittest discover -s tests -p "test_containment_secondary_audit.py" -v
+cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture
+```
+
 ## Guardrails de Python (Ruff em toda a árvore)
 
-Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` e `.github/workflows/ci-quadratic.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
+Workflows de CI: gate único do Ruff em `.github/workflows/python-ruff.yml` (fixado em `ruff_version: "0.17.6"`) e checagem estática de tipos (`mypy`) em `.github/workflows/ci-python.yml` (configuração na raiz em `pyproject.toml`, seções `[tool.ruff]`, `[tool.ruff.lint]` e `[tool.mypy]`, mirando Python 3.10).
 
 ```bash
 pip install ruff==0.17.6 mypy==2.4.1
@@ -72,9 +99,23 @@ ruff format --check .
 mypy packages/quadratic-agi/src
 ```
 
-## Workspace P2P Arquivado (`archive/arkhe-agi-p2p/`)
+### Guardrails Python Locais e `pre-commit`
 
-Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Os artefatos históricos restantes permanecem somente para consulta em `archive/arkhe-agi-p2p/`, sem manifesto `Cargo.toml` raiz e sem workflows ativos de Cargo ou `maturin` neste repositório.
+Execute os verificadores rápidos de CI localmente (ou via `pre-commit run --all-files`) antes de abrir um pull request:
+
+```bash
+python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_manifests.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+python3 scripts/check_docs_i18n_parity.py --mode strict
+python3 scripts/check_pt_br_locale.py
+python3 scripts/check_telemetry_deps.py
+```
+
+## Camada P2P Consolidada (`rafael-arkhe/arkhe-chain/p2p/`)
+
+Os crates Rust P2P (L1–L4), serviços P2P e workflows de CI P2P foram consolidados em `rafael-arkhe/arkhe-chain/p2p/` conforme `architecture-registry.toml`. Não há workspace P2P nem workflows ativos de Cargo ou `maturin` para P2P neste repositório; qualquer artefato histórico anterior deve ser consultado exclusivamente no histórico do Git.
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
@@ -85,21 +126,18 @@ Toda edição ou criação de workflows do GitHub Actions neste repositório dev
 - **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
 - **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.
 
-## Detecção Dinâmica de Crates Cargo Afetados (`cargo-affected-changes`)
+<!-- BEGIN: guardrail-ci-parity -->
+## Guardrails Python de CI (Paridade Local)
 
-O workflow `.github/workflows/integration.yml` (jobs `changes` e `integration-gate`) utiliza a ação composta compartilhada `rafael-arkhe/arkhe/.github/actions/cargo-affected-changes` fixada por SHA de commit de 40 caracteres para resolver automaticamente dependências locais de `packages/arkhe-attestation/Cargo.toml` juntamente com os pacotes Python e testes de verificação cruzada.
-
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente na raiz do repositório antes de enviar alterações:
+Comandos gerenciados automaticamente por `sync_guardrail_parity.py` para manter paridade local com `.github/workflows/*.yml`:
 
 ```bash
-python3 ../arkhe/.github/actions/cargo-affected-changes/cargo_affected_changes.py \
-  --manifest packages/arkhe-attestation/Cargo.toml \
-  --extra-path 'packages/quadratic-agi/**' \
-  --extra-path 'packages/q-agi/**' \
-  --extra-path 'packages/arkhe-attestation/**' \
-  --extra-path 'tools/cross_verification/**' \
-  --extra-path 'uv.lock' \
-  --extra-path '.github/workflows/integration.yml' \
-  --base-ref origin/HEAD \
-  --head-ref HEAD
+python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_manifests.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+python3 scripts/check_docs_i18n_parity.py --mode strict
+python3 scripts/check_pt_br_locale.py
+python3 scripts/check_telemetry_deps.py
 ```
+<!-- END: guardrail-ci-parity -->
