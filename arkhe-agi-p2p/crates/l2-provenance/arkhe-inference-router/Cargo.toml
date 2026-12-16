@@ -1,0 +1,27 @@
+[package]
+name = "arkhe-inference-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arkhe-core.workspace = true
+arkhe-crypto.workspace = true
+arkhe-afir.workspace = true
+arkhe-spice.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[features]
+default = []
+pccs = ["arkhe-spice/pccs"]
+zkml-halo2 = ["arkhe-spice/zkml-halo2"]
+zkml-risc0 = ["arkhe-spice/zkml-risc0"]
+
+[dev-dependencies]
+arkhe-tee.workspace = true
+async-trait.workspace = true
+dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }

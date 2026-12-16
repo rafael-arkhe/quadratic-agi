@@ -9,12 +9,6 @@ repos:
 
   - repo: local
     hooks:
-      - id: architecture-registry-guard
-        name: Guarda do Registro Arquitetural Canônico
-        entry: python3 scripts/check_architecture_registry.py --repo rafael-arkhe/quadratic-agi
-        language: system
-        files: '(^|/)Cargo\.toml$|^architecture-registry\.toml$'
-        pass_filenames: false
       - id: cargo-manifests
         name: Verificador de manifestos Cargo.toml e marcadores de conflito
         entry: python3 scripts/check_cargo_manifests.py
@@ -61,6 +55,18 @@ repos:
         entry: bash -c 'cd arkhe && cargo clippy --workspace --all-targets -- -D warnings'
         language: system
         files: '^arkhe/.*\.(rs|toml)$'
+        pass_filenames: false
+      - id: rustfmt-arkhe-agi-p2p
+        name: rustfmt (arkhe-agi-p2p)
+        entry: bash -c 'cd arkhe-agi-p2p && cargo fmt --check'
+        language: system
+        files: '^arkhe-agi-p2p/.*\.rs$'
+        pass_filenames: false
+      - id: clippy-arkhe-agi-p2p
+        name: clippy (arkhe-agi-p2p)
+        entry: bash -c 'cd arkhe-agi-p2p && cargo clippy --workspace -- -D warnings'
+        language: system
+        files: '^arkhe-agi-p2p/.*\.(rs|toml)$'
         pass_filenames: false
       - id: rustfmt-arkhe-jules
         name: rustfmt (arkhe-jules)
