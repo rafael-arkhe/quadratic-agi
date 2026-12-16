@@ -209,7 +209,7 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
                 f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
             )
         contract_meta = (manifest.get("contracts") or {}).get(
-            raw.get("contract", "AgiN1ActionGate")
+            raw.get("contract", "AgiN1GateFacade")
         )
         if not isinstance(contract_meta, dict):
             raise ValueError("Contrato ausente em manifest.json da ABI AGI-N1")
@@ -236,6 +236,12 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
             sig = _abi_entry_signature(entry)
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
+    contract_name = str(raw.get("contract", "AgiN1GateFacade"))
+    if contract_name != "AgiN1GateFacade":
+        raise ValueError(
+            f"Contrato ABI não canônico: {contract_name!r} (esperado 'AgiN1GateFacade')"
+        )
+
     for required_fn in (
         "computeSigningDigest",
         "evaluateProposal",
@@ -248,7 +254,7 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
             raise ValueError(f"Evento obrigatório ausente na ABI: {required_ev}")
 
     return {
-        "contract": raw.get("contract", "AgiN1GateFacade"),
+        "contract": contract_name,
         "schema_version": raw["schema_version"],
         "abi_sha256": actual_sha256,
         "file_sha256": hashlib.sha256(raw_bytes).hexdigest(),
