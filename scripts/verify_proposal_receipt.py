@@ -24,22 +24,30 @@ from typing import Any
 assert "agi_core.copilot" not in sys.modules
 
 _ALLOWED_AGI_CORE_MODULES: frozenset[str] = frozenset({"agi_core", "agi_core.receipt_kernel"})
+_FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
+    "arkhe_runtime",
+    "agi_n1_copilot",
+    "agi_core.copilot",
+)
 
 _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"),
+    re.compile(r"(?i)\bcpf\s*[:=#]?\s*\d{11}\b"),
+    re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b"),
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
     re.compile(r"(?:\+?55\s?)?\(?\d{2}\)?\s?9?\d{4}-\d{4}\b"),
 )
 
 
 def _assert_isolation() -> None:
-    """Garante em tempo de execução que `agi_core.copilot` e módulos proibidos não foram importados."""
+    """Garante em tempo de execução que módulos do copiloto não foram importados."""
     assert "agi_core.copilot" not in sys.modules
     leaked = [
         mod
         for mod in sys.modules
-        if mod == "agi_core.copilot"
-        or mod.startswith("agi_core.copilot.")
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.") for prefix in _FORBIDDEN_MODULE_PREFIXES
+        )
         or (mod.startswith("agi_core.") and mod not in _ALLOWED_AGI_CORE_MODULES)
     ]
     if leaked:
@@ -317,6 +325,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="URL JSON-RPC do nó Anvil local para validar o evento AgiN1ReceiptSealed on-chain.",
     )
+    parser.add_argument(
+        "--timeout-secs",
+        type=float,
+        default=10.0,
+        help="Tempo limite de chamada JSON-RPC em segundos.",
+    )
     args = parser.parse_args(argv)
 
     receipt_path = Path(args.receipt)
@@ -330,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERRO: JSON inválido em {receipt_path}: {exc}", file=sys.stderr)
         return 1
 
-    ok, errors = verify_receipt(receipt_data, rpc_url=args.rpc_url)
+    ok, errors = verify_receipt(receipt_data, rpc_url=args.rpc_url, timeout_secs=args.timeout_secs)
     _assert_isolation()
 
     if not ok:

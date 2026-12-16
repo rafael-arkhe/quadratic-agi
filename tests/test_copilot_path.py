@@ -285,7 +285,7 @@ def test_isolated_verifier_cli_golden_vectors_and_rpc_isolation(tmp_path: Path) 
             )
             assert bad_proc.returncode != 0, f"Verificador deveria falhar para {label}"
 
-        # Confirma AssertionError quando agi_core.copilot está em sys.modules.
+        # Confirma AssertionError quando agi_core.copilot ou arkhe_runtime está em sys.modules.
         isolation_probe = subprocess.run(
             [
                 sys.executable,
@@ -303,6 +303,25 @@ def test_isolated_verifier_cli_golden_vectors_and_rpc_isolation(tmp_path: Path) 
         )
         assert isolation_probe.returncode != 0
         assert "AssertionError" in isolation_probe.stderr
+
+        arkhe_runtime_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import importlib.util, sys, types; "
+                    "sys.modules['arkhe_runtime'] = types.ModuleType('arkhe_runtime'); "
+                    f"spec = importlib.util.spec_from_file_location('v', {str(VERIFIER_SCRIPT)!r}); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod)"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert arkhe_runtime_probe.returncode != 0
+        assert "AssertionError" in arkhe_runtime_probe.stderr
     finally:
         server.shutdown()
         server.server_close()
