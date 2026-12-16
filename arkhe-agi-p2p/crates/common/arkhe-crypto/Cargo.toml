@@ -6,8 +6,9 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { package = "arkhe-p2p-core", path = "../arkhe-p2p-core" }
+arkhe-pqc-core.workspace = true
+arkhe-verify-primitives.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
 k256.workspace = true
 sha2.workspace = true
 hex.workspace = true

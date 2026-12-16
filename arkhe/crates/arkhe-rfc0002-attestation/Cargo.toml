@@ -17,7 +17,7 @@ legacy-fips204-context-audit = []
 
 [dependencies]
 arkhe-core = { workspace = true, features = ["rfc0002-attestation"] }
-fips204.workspace = true
+arkhe-pqc-core.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

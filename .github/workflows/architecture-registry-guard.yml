@@ -27,8 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c - <<'EOF'
-          5f7f5e2c7b40a06dee2bec3a8dbc4934ab9b356984b13d8c7c1e1eb58f894e31  architecture-registry.toml
-          9c9f006222d88fc79e8e2b313469e7d9354acdcac8581fc5d615d6e782bfe916  scripts/check_architecture_registry.py
+          9682ff4d845b207e52fb60a609a8af00ce3cfe9c91bbb42ac92cb756ba6f37b0  architecture-registry.toml
+          9da42a4b5098e8c19e914efeb77d34877753b13cf33b13839ba294e27ab6b00b  scripts/check_architecture_registry.py
           EOF
 
       - name: Verificar registro arquitetural canônico e manifesto constitucional
