@@ -7,27 +7,128 @@ Re-deriva todas as decisões mantendo estritamente `assert 'agi_core.copilot' no
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
+from agi_core.receipt_kernel import (
+    APPROVED_CODE,
+    SCHEME_ECDSA_SECP256K1,
+    ZERO_BYTES32,
+    compute_human_decision_digest,
+    compute_mmr_root,
+    keccak256_hex,
+    private_key_to_address,
+    rederive_receipt_hash,
+    sign_digest_secp256k1,
+)
 from agi_core.verifier import assert_copilot_not_loaded, verify_all_stages
+
+# Chave determinística de referência (Anvil Account #0 — uso exclusivo em testes/referência).
+_REFERENCE_OPERATOR_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+_REFERENCE_CHAIN_ID = 31337
+_REFERENCE_GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+_REFERENCE_ANCHOR_ADDRESS = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512"
 
 
 def _h(seed: str) -> str:
-    return "0x" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    return keccak256_hex(seed.encode("utf-8"))
+
+
+def _make_stage0_receipt(
+    *,
+    seed: str,
+    decision_code: str,
+    signature_valid: bool,
+    safety_approved: bool,
+    safety_reason_code: str,
+    safety_veto_hash: str,
+    risk_score: int,
+    evidence_coverage: int,
+    dependency_unavailable: bool = False,
+) -> dict[str, Any]:
+    model_id = _h("model:arkhe-agi-n1:1.0.0")
+    receipt: dict[str, Any] = {
+        "chain_id": _REFERENCE_CHAIN_ID,
+        "gate_address": _REFERENCE_GATE_ADDRESS,
+        "proposal_hash": _h(f"proposal:{seed}"),
+        "model_id": model_id,
+        "model_name": "arkhe-agi-n1",
+        "model_version": "1.0.0",
+        "policy_id": _h("agi-n1-stage0-policy-v1"),
+        "policy_version": "2026.01-stage0",
+        "context_hash": _h(f"context:{seed}"),
+        "evidence_coverage": evidence_coverage,
+        "evidence_refs_count": 1,
+        "risk_score": risk_score,
+        "signature_valid": signature_valid,
+        "safety_plane_decision": {
+            "approved": safety_approved,
+            "reason_code": safety_reason_code,
+            "veto_hash": safety_veto_hash,
+        },
+        "decision_code": decision_code,
+        "consent_scope": _h("consent-n1-atendimento-v1"),
+        "pii_commitment": _h(f"pii-sanitized:{seed}"),
+        "regulatory_trail_hash": _h(f"trail:{seed}"),
+        "pinned_model_id": model_id,
+    }
+    if dependency_unavailable:
+        receipt["dependency_unavailable"] = True
+    receipt["receipt_hash"] = rederive_receipt_hash(receipt)
+    return receipt
+
+
+def _make_signed_human_decision(
+    *,
+    receipt_hash: str,
+    proposal_hash: str,
+    decision_type: str,
+    operator_id_hash: str,
+    rationale_hash: str,
+    consent_scope: str,
+    decided_at: int,
+) -> dict[str, Any]:
+    operator_pubkey = private_key_to_address(_REFERENCE_OPERATOR_PK)
+    digest = compute_human_decision_digest(
+        chain_id=_REFERENCE_CHAIN_ID,
+        anchor_address=_REFERENCE_ANCHOR_ADDRESS,
+        receipt_hash=receipt_hash,
+        proposal_hash=proposal_hash,
+        decision_type=decision_type,
+        operator_id_hash=operator_id_hash,
+        rationale_hash=rationale_hash,
+        consent_scope=consent_scope,
+        decided_at=decided_at,
+    )
+    signature = sign_digest_secp256k1(_REFERENCE_OPERATOR_PK, digest)
+    return {
+        "chain_id": _REFERENCE_CHAIN_ID,
+        "anchor_address": _REFERENCE_ANCHOR_ADDRESS,
+        "proposal_hash": proposal_hash,
+        "decision_type": decision_type,
+        "operator_id_hash": operator_id_hash,
+        "rationale_hash": rationale_hash,
+        "consent_scope": consent_scope,
+        "decided_at": decided_at,
+        "operator_pubkey": operator_pubkey,
+        "signature_scheme": SCHEME_ECDSA_SECP256K1,
+        "signature": signature,
+    }
 
 
 def build_reference_bundle() -> dict[str, Any]:
     """Constrói um pacote canônico de recibos cobrindo Estágios 0 a 3 sem importar `agi_core.copilot`."""
     assert "agi_core.copilot" not in sys.modules
 
+    consent_scope = _h("consent-n1-atendimento-v1")
     r1 = _h("stage1-receipt-001")
     r2 = _h("stage1-receipt-002")
     p1 = _h("stage1-proposal-001")
     p2 = _h("stage1-proposal-002")
+    mmr1 = compute_mmr_root([r1])
+    mmr2 = compute_mmr_root([r1, r2])
 
     stage2_records: list[dict[str, Any]] = []
     modes_distribution = (
@@ -51,70 +152,74 @@ def build_reference_bundle() -> dict[str, Any]:
 
     return {
         "stage0_receipts": [
-            {
-                "model_name": "arkhe-agi-n1",
-                "model_version": "1.0.0",
-                "signature_valid": True,
-                "safety_plane_decision": {
-                    "approved": True,
-                    "veto_hash": "0x" + "00" * 32,
-                },
-                "risk_score": 2500,
-                "evidence_coverage": 9000,
-                "evidence_refs_count": 1,
-                "decision_code": "APPROVED",
-                "receipt_hash": _h("stage0-approved"),
-            },
-            {
-                "model_name": "arkhe-agi-n1",
-                "model_version": "1.0.0",
-                "signature_valid": True,
-                "safety_plane_decision": {
-                    "approved": False,
-                    "veto_hash": _h("veto-001"),
-                },
-                "risk_score": 9200,
-                "evidence_coverage": 9000,
-                "evidence_refs_count": 1,
-                "decision_code": "REJECTED_SAFETY_VETO",
-                "receipt_hash": _h("stage0-veto"),
-            },
-            {
-                "model_name": "arkhe-agi-n1",
-                "model_version": "1.0.0",
-                "dependency_unavailable": True,
-                "decision_code": "REJECTED_INDETERMINATE",
-                "receipt_hash": _h("stage0-indeterminate"),
-            },
+            _make_stage0_receipt(
+                seed="stage0-approved",
+                decision_code="APPROVED",
+                signature_valid=True,
+                safety_approved=True,
+                safety_reason_code=APPROVED_CODE,
+                safety_veto_hash=ZERO_BYTES32,
+                risk_score=2500,
+                evidence_coverage=9000,
+            ),
+            _make_stage0_receipt(
+                seed="stage0-veto",
+                decision_code="REJECTED_SAFETY_VETO",
+                signature_valid=True,
+                safety_approved=False,
+                safety_reason_code=_h("SAFETY_VETO"),
+                safety_veto_hash=_h("veto-001"),
+                risk_score=9200,
+                evidence_coverage=9000,
+            ),
+            _make_stage0_receipt(
+                seed="stage0-indeterminate",
+                decision_code="REJECTED_INDETERMINATE",
+                signature_valid=False,
+                safety_approved=False,
+                safety_reason_code=ZERO_BYTES32,
+                safety_veto_hash=ZERO_BYTES32,
+                risk_score=0,
+                evidence_coverage=0,
+                dependency_unavailable=True,
+            ),
         ],
         "stage1_episodes": [
             {
                 "sequence": 1,
                 "receipt_hash": r1,
-                "parent_hash": "0x" + "00" * 32,
+                "parent_hash": ZERO_BYTES32,
                 "proposal_hash": p1,
-                "mmr_root": r1,
+                "mmr_root": mmr1,
                 "evm_tx_hash": _h("tx-001"),
                 "finalized_onchain": True,
-                "human_decision": {
-                    "proposal_hash": p1,
-                    "decision_type": "APPROVE",
-                    "signature_verified": True,
-                },
+                "human_decision": _make_signed_human_decision(
+                    receipt_hash=r1,
+                    proposal_hash=p1,
+                    decision_type="APPROVE",
+                    operator_id_hash=_h("operator-001"),
+                    rationale_hash=_h("rationale-001"),
+                    consent_scope=consent_scope,
+                    decided_at=1_760_000_001,
+                ),
             },
             {
                 "sequence": 2,
                 "receipt_hash": r2,
                 "parent_hash": r1,
                 "proposal_hash": p2,
-                "mmr_root": _h(r1 + r2),
+                "mmr_root": mmr2,
                 "evm_tx_hash": _h("tx-002"),
                 "finalized_onchain": True,
-                "human_decision": {
-                    "proposal_hash": p2,
-                    "decision_type": "ESCALATE",
-                    "signature_verified": True,
-                },
+                "human_decision": _make_signed_human_decision(
+                    receipt_hash=r2,
+                    proposal_hash=p2,
+                    decision_type="ESCALATE",
+                    operator_id_hash=_h("operator-002"),
+                    rationale_hash=_h("rationale-002"),
+                    consent_scope=consent_scope,
+                    decided_at=1_760_000_002,
+                ),
             },
         ],
         "stage2_telemetry": {"records": stage2_records},

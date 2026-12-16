@@ -50,6 +50,11 @@ class PublishedContractABI:
         if missing:
             raise ValueError(f"ABI '{self.name}' não expõe funções obrigatórias: {missing}")
 
+    def require_events(self, *names: str) -> None:
+        missing = [name for name in names if name not in self.event_names]
+        if missing:
+            raise ValueError(f"ABI '{self.name}' não expõe eventos obrigatórios: {missing}")
+
 
 class AgiN1ABIRegistry:
     """Registro somente leitura dos ABIs canônicos publicados pelo `arkhe-chain`."""
@@ -78,7 +83,10 @@ class AgiN1ABIRegistry:
                 raise ValueError(f"Contrato obrigatório ausente no manifesto de ABI: {name}")
 
         for name, meta in contracts_meta.items():
-            abi_file = self.abi_dir / str(meta["abi_file"])
+            rel_file = meta.get("abi_file") or meta.get("file")
+            if not rel_file:
+                raise ValueError(f"Caminho ABI ausente no manifesto para {name}")
+            abi_file = (self.abi_dir / str(rel_file)).resolve()
             if not abi_file.is_file():
                 raise FileNotFoundError(f"Arquivo ABI ausente para {name}: {abi_file}")
             raw_payload = json.loads(abi_file.read_text(encoding="utf-8"))
@@ -89,7 +97,7 @@ class AgiN1ABIRegistry:
             )
             canonical = json.dumps(raw_abi, separators=(",", ":"), sort_keys=True)
             actual_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            expected_sha256 = str(meta["sha256"])
+            expected_sha256 = str(meta.get("sha256") or meta.get("abi_sha256") or "")
             if actual_sha256 != expected_sha256:
                 raise ValueError(
                     f"Divergência SHA-256 no ABI '{name}': esperado={expected_sha256}, obtido={actual_sha256}"
@@ -114,11 +122,36 @@ class AgiN1ABIRegistry:
 
     def verify_stage_contracts(self) -> dict[str, str]:
         """Valida que todos os ABIs exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
+        facade = self.get("AgiN1GateFacade")
+        facade.require_functions(
+            "evaluateProposal",
+            "evaluateProposalWithCompliance",
+            "computeSigningDigest",
+        )
+        facade.require_events("AgiN1ReceiptSealed")
+
+        self.get("SafetyPlane").require_functions(
+            "evaluateAction",
+            "evaluateCompliance",
+            "registerConsentScope",
+            "revokeConsentScope",
+            "containsRawPiiPattern",
+        )
+        self.get("ModelRegistry").require_functions(
+            "registerModel",
+            "pinModelVersion",
+            "promote",
+            "resolve",
+            "resolvePinned",
+            "versionHistoryCount",
+            "versionHistoryAt",
+        )
         self.get("N1EpisodeAnchor").require_functions(
             "anchorN1Episode",
             "isEpisodeFinalized",
             "verifyFinalizedEpisode",
             "getFinalizedEpisode",
             "getFinalizedEpisodeByReceipt",
+            "computeHumanDecisionDigest",
         )
         return {name: contract.sha256 for name, contract in sorted(self._contracts.items())}

@@ -16,6 +16,15 @@ from typing import Any
 
 from agi_core.abi_client import AgiN1ABIRegistry
 from agi_core.compliance import validate_m6_compliance
+from agi_core.receipt_kernel import (
+    FORBIDDEN_MODEL_ALIASES,
+    SCHEME_ECDSA_SECP256K1,
+    ZERO_BYTES32,
+    compute_mmr_root,
+    normalize_bytes32,
+    rederive_receipt_hash,
+    verify_human_decision_signature,
+)
 from agi_core.safety import detect_raw_pii
 from agi_core.telemetry import (
     MAX_ESCALATION_RATE_PCT,
@@ -39,20 +48,6 @@ VALID_MODES: frozenset[str] = frozenset(
         "GUIDED_DRAFT",
         "VERIFICATION_REQUIRED",
         "HUMAN_ESCALATION",
-    }
-)
-FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
-    {
-        "latest",
-        "current",
-        "stable",
-        "prod",
-        "production",
-        "default",
-        "canary",
-        "staging",
-        "head",
-        "main",
     }
 )
 
@@ -108,33 +103,96 @@ def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
 
 
 def _verify_stage1_mmr(episodes: list[dict[str, Any]]) -> list[str]:
-    """Re-deriva a finalização on-chain, vínculo `HumanDecision` e cadeia `parent_hash` do Estágio 1."""
+    """Re-deriva a finalização on-chain, raiz MMR, assinatura `HumanDecision` e `parent_hash` do Estágio 1."""
     errors: list[str] = []
     if not episodes:
         return ["Estágio 1: lista de episódios vazia"]
 
-    prev_receipt = "0x" + "00" * 32
+    prev_receipt = ZERO_BYTES32
+    seen_leaves: list[str] = []
     for idx, ep in enumerate(episodes):
-        if not ep.get("finalized_onchain"):
+        if ep.get("finalized_onchain") is not True:
             errors.append(f"Estágio 1: episódio #{idx} não finalizado on-chain")
-        tx = str(ep.get("evm_tx_hash", ""))
-        if not (tx.startswith("0x") and len(tx) == 66):
+        try:
+            normalize_bytes32(str(ep.get("evm_tx_hash", "")), "evm_tx_hash")
+        except ValueError:
             errors.append(f"Estágio 1: episódio #{idx} com evm_tx_hash inválido")
-        mmr = str(ep.get("mmr_root", ""))
-        if not (mmr.startswith("0x") and len(mmr) == 66):
-            errors.append(f"Estágio 1: episódio #{idx} com mmr_root inválido")
-        if ep.get("parent_hash") != prev_receipt:
+
+        try:
+            receipt_hash = normalize_bytes32(str(ep.get("receipt_hash", "")), "receipt_hash")
+        except ValueError:
+            errors.append(f"Estágio 1: episódio #{idx} com receipt_hash inválido")
+            receipt_hash = ""
+
+        try:
+            parent_hash = normalize_bytes32(str(ep.get("parent_hash", "")), "parent_hash")
+        except ValueError:
+            parent_hash = str(ep.get("parent_hash", ""))
+        if parent_hash != prev_receipt:
             errors.append(f"Estágio 1: episódio #{idx} quebrou encadeamento parent_hash")
 
+        if receipt_hash:
+            seen_leaves.append(receipt_hash)
+            expected_mmr = compute_mmr_root(seen_leaves)
+            try:
+                declared_mmr = normalize_bytes32(str(ep.get("mmr_root", "")), "mmr_root")
+            except ValueError:
+                errors.append(f"Estágio 1: episódio #{idx} com mmr_root inválido")
+            else:
+                if declared_mmr != expected_mmr:
+                    errors.append(
+                        f"Estágio 1: episódio #{idx} com mmr_root divergente "
+                        f"(declarado={declared_mmr}, esperado={expected_mmr})"
+                    )
+        else:
+            errors.append(f"Estágio 1: episódio #{idx} sem receipt_hash para recomputar MMR")
+
         hd = ep.get("human_decision")
-        if not isinstance(hd, dict) or not hd.get("signature") or not hd.get("operator_pubkey"):
-            errors.append(f"Estágio 1: episódio #{idx} sem assinatura criptográfica de HumanDecision")
+        if not isinstance(hd, dict):
+            errors.append(f"Estágio 1: episódio #{idx} sem HumanDecision assinada/verificada")
         elif hd.get("proposal_hash") != ep.get("proposal_hash"):
             errors.append(
                 f"Estágio 1: episódio #{idx} com proposal_hash divergente em HumanDecision"
             )
+        else:
+            required_hd_fields = (
+                "chain_id",
+                "anchor_address",
+                "decision_type",
+                "operator_id_hash",
+                "rationale_hash",
+                "consent_scope",
+                "decided_at",
+                "operator_pubkey",
+                "signature",
+            )
+            missing_hd = [field for field in required_hd_fields if field not in hd]
+            if missing_hd or not receipt_hash:
+                errors.append(
+                    f"Estágio 1: episódio #{idx} sem prova criptográfica completa de HumanDecision "
+                    f"(ausentes={missing_hd})"
+                )
+            else:
+                sig_ok = verify_human_decision_signature(
+                    chain_id=int(hd["chain_id"]),
+                    anchor_address=str(hd["anchor_address"]),
+                    receipt_hash=receipt_hash,
+                    proposal_hash=str(hd["proposal_hash"]),
+                    decision_type=hd["decision_type"],
+                    operator_id_hash=str(hd["operator_id_hash"]),
+                    rationale_hash=str(hd["rationale_hash"]),
+                    consent_scope=str(hd["consent_scope"]),
+                    decided_at=int(hd["decided_at"]),
+                    operator_pubkey=str(hd["operator_pubkey"]),
+                    signature=str(hd["signature"]),
+                    signature_scheme=str(hd.get("signature_scheme", SCHEME_ECDSA_SECP256K1)),
+                )
+                if not sig_ok:
+                    errors.append(
+                        f"Estágio 1: episódio #{idx} com assinatura criptográfica de HumanDecision inválida"
+                    )
 
-        prev_receipt = str(ep.get("receipt_hash", ""))
+        prev_receipt = receipt_hash
     return errors
 
 
@@ -256,6 +314,20 @@ def verify_all_stages(
                 )
             if not rec.get("receipt_hash"):
                 stage0_errors.append(f"Estágio 0: recibo #{idx} sem receipt_hash")
+            else:
+                try:
+                    declared_hash = normalize_bytes32(str(rec["receipt_hash"]), "receipt_hash")
+                    expected_hash = rederive_receipt_hash(rec)
+                except (KeyError, TypeError, ValueError) as exc:
+                    stage0_errors.append(
+                        f"Estágio 0: recibo #{idx} incompleto ou inválido para re-derivação de 19 campos: {exc}"
+                    )
+                else:
+                    if declared_hash != expected_hash:
+                        stage0_errors.append(
+                            f"Estágio 0: recibo #{idx} com receipt_hash adulterado "
+                            f"(declarado={declared_hash}, re-derivado={expected_hash})"
+                        )
 
     # Estágio 1
     stage1_errors = _verify_stage1_mmr(bundle.get("stage1_episodes", []))
