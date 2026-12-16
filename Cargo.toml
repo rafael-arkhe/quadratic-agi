@@ -53,6 +53,7 @@ arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
 
 # Dependências git canônicas fixadas
 arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-kernel = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
 arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
 arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
 arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }

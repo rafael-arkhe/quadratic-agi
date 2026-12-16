@@ -11,6 +11,7 @@ serde_json = "1.0"
 
 [dev-dependencies]
 arkhe-core.workspace = true
+arkhe-kernel.workspace = true
 arkhe-evidence-client = { path = "../arkhe-evidence-client", features = ["local-dev-simulator"] }
 arkhe-evidence-service = { path = "../arkhe-evidence-service" }
 arkhe-governance.workspace = true
