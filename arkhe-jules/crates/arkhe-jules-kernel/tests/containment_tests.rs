@@ -74,6 +74,11 @@ impl PolicyEvaluator for TestPolicy {
         match phase {
             GatePhase::PreDispatch => Ok(self.pre_reqs.clone()),
             GatePhase::PostExecution => Ok(self.post_reqs.clone()),
+            GatePhase::Promotion => {
+                let mut reqs = self.post_reqs.clone();
+                reqs.extend(self.pre_reqs.clone());
+                Ok(reqs)
+            }
         }
     }
 }

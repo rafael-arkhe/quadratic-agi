@@ -87,8 +87,9 @@ pub fn resolve_sidecar_lease_verifier(
         .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "lease-signer-v1".to_string());
-    let vk_vec = hex::decode(vk_hex.trim())
-        .map_err(|e| SidecarError::InvalidLeaseConfig(format!("lease_verifying_key_hex inválido: {e}")))?;
+    let vk_vec = hex::decode(vk_hex.trim()).map_err(|e| {
+        SidecarError::InvalidLeaseConfig(format!("lease_verifying_key_hex inválido: {e}"))
+    })?;
     let vk_bytes: [u8; 32] = vk_vec.try_into().map_err(|v: Vec<u8>| {
         SidecarError::InvalidLeaseConfig(format!(
             "lease_verifying_key_hex deve ter 32 bytes (recebido {})",
@@ -335,10 +336,51 @@ mod tests {
         }
     }
 
+    fn test_lease_verifier() -> Arc<SafetyEpochLeaseVerifier> {
+        static LEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = LEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let lease_key = SigningKey::from_bytes(&[0x88u8; 32]);
+        let lease_path = std::env::temp_dir().join(format!(
+            "arkhe-sidecar-unit-lease-{}-{seq}.json",
+            std::process::id()
+        ));
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        let now = Timestamp::now().0 as u64;
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 100,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_hash_unit_test".into(),
+            evm_proof_hash: "ab".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 600,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("unit-lease-v1", &lease_key);
+        bus.write_lease(&lease).unwrap();
+        Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("unit-lease-v1", lease_key.verifying_key())
+                .with_bus(bus),
+        )
+    }
+
     fn test_sidecar() -> (SafetyPlaneSidecar, TrustedKeyRegistry) {
         let key = SigningKey::from_bytes(&[77u8; 32]);
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        let sidecar = SafetyPlaneSidecar::new("safety-sidecar-1", key, classifier, 60);
+        let sidecar = SafetyPlaneSidecar::new(
+            "safety-sidecar-1",
+            key,
+            classifier,
+            60,
+            test_lease_verifier(),
+        );
         let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash()).unwrap();
         keys.register(
             "safety-sidecar-1",
@@ -579,11 +621,12 @@ mod tests {
     async fn unix_socket_sidecar_enforces_timeout_and_serves_signed_responses() {
         let (sidecar, _keys) = test_sidecar();
         let sidecar = Arc::new(sidecar);
-        let socket_path = std::env::temp_dir().join(format!(
-            "arkhe-safety-sidecar-test-{}-{}.sock",
+        let socket_dir = std::env::temp_dir().join(format!(
+            "arkhe-safety-sidecar-test-{}-{}",
             std::process::id(),
             Timestamp::now().0
         ));
+        let socket_path = socket_dir.join("safety.sock");
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
         let server_handle = tokio::spawn(run_sidecar_unix_server(listener, sidecar));
@@ -627,11 +670,12 @@ mod tests {
 
         let (sidecar, _keys) = test_sidecar();
         let sidecar = Arc::new(sidecar);
-        let socket_path = std::env::temp_dir().join(format!(
-            "arkhe-safety-sidecar-health-{}-{}.sock",
+        let socket_dir = std::env::temp_dir().join(format!(
+            "arkhe-safety-sidecar-health-{}-{}",
             std::process::id(),
             Timestamp::now().0
         ));
+        let socket_path = socket_dir.join("safety.sock");
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
         let (trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
@@ -1039,8 +1083,10 @@ mod tests {
         };
 
         // 2. Nominal lease -> cleared
-        bus.write_lease(&make_lease(100, 1, now, 30, false, false, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            100, 1, now, 30, false, false, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Cleared(_)
@@ -1064,32 +1110,40 @@ mod tests {
         ));
 
         // 4. Unknown signer key -> rejected
-        bus.write_lease(&make_lease(102, 3, now, 30, false, false, "rogue", &rogue_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            102, 3, now, 30, false, false, "rogue", &rogue_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("unknown lease signer")
         ));
 
         // 5. Block height replay (height 99 < 100) -> rejected
-        bus.write_lease(&make_lease(99, 4, now, 30, false, false, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            99, 4, now, 30, false, false, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("replay")
         ));
 
         // 6. On-chain SAFETY_VETO -> rejected
-        bus.write_lease(&make_lease(103, 5, now, 30, true, false, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            103, 5, now, 30, true, false, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("SAFETY_VETO")
         ));
 
         // 7. Host-local E-stop revocation -> rejected immediately
-        bus.write_lease(&make_lease(104, 6, now, 30, false, true, "dist-v1", &lease_key))
-            .unwrap();
+        bus.write_lease(&make_lease(
+            104, 6, now, 30, false, true, "dist-v1", &lease_key,
+        ))
+        .unwrap();
         assert!(matches!(
             sidecar.evaluate(&benign, &policy_digest),
             SidecarEvalResponse::Rejected(r) if r.reason.contains("local host E-stop")
@@ -1114,9 +1168,10 @@ mod tests {
         );
         let lease_path =
             std::env::temp_dir().join(format!("arkhe-sidecar-lag-lease-{unique}.json"));
-        let socket_path = std::env::temp_dir().join(format!("arkhe-sidecar-lag-{unique}.sock"));
+        let socket_dir = std::env::temp_dir().join(format!("arkhe-sidecar-lag-{unique}"));
+        let socket_path = socket_dir.join("safety.sock");
         let _ = std::fs::remove_file(&lease_path);
-        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_dir_all(&socket_dir);
 
         let bus = SharedMemoryLeaseBus::new(&lease_path);
         let now = Timestamp::now().0 as u64;
@@ -1228,7 +1283,7 @@ mod tests {
         );
 
         server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_dir_all(&socket_dir);
         let _ = std::fs::remove_file(&lease_path);
 
         assert!(
@@ -1253,8 +1308,9 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let socket_path = std::env::temp_dir().join(format!("arkhe-sidecar-sem-{unique}.sock"));
-        let _ = std::fs::remove_file(&socket_path);
+        let socket_dir = std::env::temp_dir().join(format!("arkhe-sidecar-sem-{unique}"));
+        let socket_path = socket_dir.join("safety.sock");
+        let _ = std::fs::remove_dir_all(&socket_dir);
 
         let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
@@ -1281,6 +1337,153 @@ mod tests {
         );
 
         server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_dir_all(&socket_dir);
+    }
+
+    #[tokio::test]
+    async fn sidecar_rejects_missing_lease_and_unauthorized_peer() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(format!("arkhe-sidecar-failclosed-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lease_key = SigningKey::from_bytes(&[0x99u8; 32]);
+        let lease_path = dir.join("missing-lease.json");
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("lease-fc-v1", lease_key.verifying_key())
+                .with_bus(bus.clone()),
+        );
+        let sidecar = Arc::new(SafetyPlaneSidecar::new(
+            "safety-sidecar-fc",
+            SigningKey::from_bytes(&[0x71u8; 32]),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+            verifier,
+        ));
+        let policy_digest = ContentHash::hash(b"policy-fc-v1");
+        let benign = make_session_intent("Add unit tests for parser module");
+
+        // 1. Missing lease file must fail closed with SidecarEvalResponse::Rejected.
+        assert!(
+            matches!(
+                sidecar.evaluate(&benign, &policy_digest),
+                SidecarEvalResponse::Rejected(r) if r.reason.contains("safety_epoch_lease_rejected")
+            ),
+            "missing lease must return SidecarEvalResponse::Rejected"
+        );
+
+        // 2. Expired lease must fail closed with SidecarEvalResponse::Rejected.
+        let now = Timestamp::now().0 as u64;
+        let mut expired = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 100,
+            juno_block_time_secs: now.saturating_sub(3600),
+            juno_block_hash: "juno_hash_expired".into(),
+            evm_proof_hash: "ef".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now.saturating_sub(3600),
+            ttl_secs: 30,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        expired.sign_with("lease-fc-v1", &lease_key);
+        bus.write_lease(&expired).unwrap();
+        assert!(
+            matches!(
+                sidecar.evaluate(&benign, &policy_digest),
+                SidecarEvalResponse::Rejected(r) if r.reason.contains("expired")
+            ),
+            "expired lease must return SidecarEvalResponse::Rejected"
+        );
+
+        // 3. Missing lease flags in startup config must fail closed (main exits non-zero).
+        let err_missing_path = resolve_sidecar_lease_verifier(None, None, None).unwrap_err();
+        assert!(
+            matches!(err_missing_path, SidecarError::InvalidLeaseConfig(_)),
+            "missing lease path must fail startup config resolution"
+        );
+        let err_missing_key =
+            resolve_sidecar_lease_verifier(Some(lease_path.clone()), None, None).unwrap_err();
+        assert!(
+            matches!(err_missing_key, SidecarError::InvalidLeaseConfig(_)),
+            "missing lease verifying key must fail startup config resolution"
+        );
+
+        // 4. Write a valid nominal lease, bind socket in 0o700 dir, and verify SO_PEERCRED rejects disallowed UID.
+        let mut valid_lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 2,
+            juno_block_height: 101,
+            juno_block_time_secs: now,
+            juno_block_hash: "juno_hash_valid".into(),
+            evm_proof_hash: "ef".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        valid_lease.sign_with("lease-fc-v1", &lease_key);
+        bus.write_lease(&valid_lease).unwrap();
+
+        let socket_dir = dir.join("sockdir");
+        let socket_path = socket_dir.join("safety.sock");
+        let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+        let parent_mode = std::fs::metadata(&socket_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            parent_mode, 0o700,
+            "sidecar socket parent dir must be 0o700"
+        );
+        let sock_mode = std::fs::metadata(&socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "sidecar socket must be 0o600");
+
+        let current_uid = std::fs::metadata("/proc/self").unwrap().uid();
+        let disallowed_uid = current_uid.wrapping_add(1);
+        let deny_policy = Arc::new(PeerAuthPolicy::from_uids([disallowed_uid]));
+        let (shutdown_trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
+        let server_handle = tokio::spawn(run_sidecar_unix_server_with_peer_auth(
+            listener,
+            Arc::clone(&sidecar),
+            deny_policy,
+            shutdown,
+            Duration::from_secs(2),
+        ));
+
+        let client = UnixSafetyPlaneClient::new(&socket_path, Duration::from_secs(2));
+        let peer_err = client
+            .evaluate_intent(&benign, &policy_digest)
+            .await
+            .expect_err("disallowed peer UID must be rejected via SO_PEERCRED");
+        assert!(
+            matches!(peer_err, ContainmentRejection::SafetyPlaneUnavailable(_)),
+            "expected SafetyPlaneUnavailable when peer UID is rejected, got: {peer_err:?}"
+        );
+
+        shutdown_trigger.trigger();
+        let _ = server_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

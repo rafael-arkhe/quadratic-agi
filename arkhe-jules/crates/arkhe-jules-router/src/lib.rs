@@ -367,17 +367,50 @@ mod tests {
         bundle
     }
 
+    fn signed_attestation_quote(
+        record: &JulesWorkerRecord,
+        key: &SigningKey,
+        signer_id: &str,
+        issued_at: Timestamp,
+    ) -> String {
+        let mut quote = SessionAttestationQuote {
+            session_name: record.session_id.clone(),
+            provider: "gcp-confidential-vm".into(),
+            quote_digest: ContentHash::hash(b"tee-quote-1"),
+            diff_digest: record.diff_digest,
+            issued_at,
+            signer_key_id: signer_id.into(),
+            signature_hex: String::new(),
+        };
+        let payload = quote.signing_payload().unwrap();
+        quote.signature_hex = key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        quote.canonical_json().unwrap()
+    }
+
     #[test]
     fn default_policy_requires_review_even_when_all_tests_pass() {
         let (key, keys) = verifier_keys();
         let record = sample_record();
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let policy = ReviewPolicy::default();
         assert!(!policy.max_diff_digest_allowed_to_autaccept);
         assert!(!policy.allowed_test_commands.is_empty());
         let router = ReviewRouter::new(policy);
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -387,13 +420,93 @@ mod tests {
         let (key, keys) = verifier_keys();
         let record = sample_record();
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::AutoAccept
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_attestation_quote_downgrades_auto_accept_to_review_required() {
+        let (key, keys) = verifier_keys();
+        let record = sample_record();
+        let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let router = ReviewRouter::new(ReviewPolicy {
+            max_diff_digest_allowed_to_autaccept: true,
+            ..ReviewPolicy::default()
+        });
+
+        // 1. Missing attestation -> ReviewRequired
+        assert_eq!(
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                None
+            ),
+            ReviewDecision::ReviewRequired
+        );
+
+        // 2. Spoofed non-JSON string -> ReviewRequired
+        assert_eq!(
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some("spoofed-attestation")
+            ),
+            ReviewDecision::ReviewRequired
+        );
+
+        // 3. Stale timestamp -> ReviewRequired
+        let stale_quote = signed_attestation_quote(
+            &record,
+            &key,
+            VERIFIER_ID,
+            Timestamp::from_secs(1_700_000_000),
+        );
+        assert_eq!(
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&stale_quote)
+            ),
+            ReviewDecision::ReviewRequired
+        );
+
+        // 4. Untrusted signer -> ReviewRequired
+        let rogue_key = SigningKey::from_bytes(&[88u8; 32]);
+        let rogue_quote =
+            signed_attestation_quote(&record, &rogue_key, "rogue-verifier", Timestamp::now());
+        assert_eq!(
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&rogue_quote)
+            ),
+            ReviewDecision::ReviewRequired
         );
     }
 
@@ -402,6 +515,7 @@ mod tests {
     {
         let (key, keys) = verifier_keys();
         let record = sample_record(); // worker-reported BashOutput has exit_code: 0
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
@@ -409,7 +523,14 @@ mod tests {
 
         // 1. Missing bundle -> AutoReject
         assert_eq!(
-            router.decide(&record, None, &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                None,
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::AutoReject
         );
 
@@ -419,7 +540,14 @@ mod tests {
         tampered.passed = true;
         tampered.executed_tests[0].exit_code = 0;
         assert_eq!(
-            router.decide(&record, Some(&tampered), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&tampered),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::AutoReject
         );
 
@@ -435,7 +563,8 @@ mod tests {
                 Some(&wrong_diff),
                 &keys,
                 SAMPLE_DIFF,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote)
             ),
             ReviewDecision::AutoReject
         );
@@ -449,7 +578,8 @@ mod tests {
                 Some(&untrusted),
                 &keys,
                 SAMPLE_DIFF,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote)
             ),
             ReviewDecision::AutoReject
         );
@@ -460,6 +590,7 @@ mod tests {
         let (key, keys) = verifier_keys();
         let record = sample_record();
         let bundle = signed_bundle(&record, vec![], true, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             max_failed_tests_for_review: 1,
@@ -467,7 +598,14 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -483,9 +621,17 @@ mod tests {
             &key,
             VERIFIER_ID,
         );
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy::default());
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::AutoReject
         );
     }
@@ -501,6 +647,7 @@ mod tests {
             &key,
             VERIFIER_ID,
         );
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             max_failed_tests_for_review: 1,
@@ -508,7 +655,14 @@ mod tests {
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -519,12 +673,20 @@ mod tests {
         let mut record = sample_record();
         record.diff_digest = ContentHash::hash(b"tampered");
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::AutoReject
         );
     }
@@ -534,12 +696,20 @@ mod tests {
         let (key, keys) = verifier_keys();
         let record = sample_record();
         let bundle = signed_bundle(&record, vec![passing_summary()], false, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -567,7 +737,8 @@ mod tests {
                 Some(&b1),
                 &keys,
                 SAMPLE_DIFF,
-                sample_op_id()
+                sample_op_id(),
+                None
             ),
             ReviewDecision::AutoReject
         );
@@ -587,7 +758,8 @@ mod tests {
                 Some(&b2),
                 &keys,
                 SAMPLE_DIFF,
-                sample_op_id()
+                sample_op_id(),
+                None
             ),
             ReviewDecision::AutoReject
         );
@@ -596,7 +768,14 @@ mod tests {
         zero_diff.diff_digest = ContentHash::ZERO;
         let b3 = signed_bundle(&zero_diff, vec![passing_summary()], true, &key, VERIFIER_ID);
         assert_eq!(
-            router.decide(&zero_diff, Some(&b3), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &zero_diff,
+                Some(&b3),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                None
+            ),
             ReviewDecision::AutoReject
         );
     }
@@ -605,6 +784,7 @@ mod tests {
     fn non_allowlisted_or_chained_test_commands_never_auto_accept() {
         let (key, keys) = verifier_keys();
         let record = sample_record();
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
@@ -619,7 +799,14 @@ mod tests {
             };
             let bundle = signed_bundle(&record, vec![summary], true, &key, VERIFIER_ID);
             assert_eq!(
-                router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+                router.decide(
+                    &record,
+                    Some(&bundle),
+                    &keys,
+                    SAMPLE_DIFF,
+                    sample_op_id(),
+                    Some(&quote)
+                ),
                 ReviewDecision::ReviewRequired,
                 "command '{cmd}' must not trigger AutoAccept"
             );
@@ -638,13 +825,15 @@ mod tests {
             "diff --git a/crates/arkhe-jules-kernel/src/containment.rs b/crates/arkhe-jules-kernel/src/containment.rs\n+fn x() {}\n";
         let record_c = sample_record_with_diff(containment_diff);
         let bundle_c = signed_bundle(&record_c, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_c = signed_attestation_quote(&record_c, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
             router.decide(
                 &record_c,
                 Some(&bundle_c),
                 &keys,
                 containment_diff,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote_c)
             ),
             ReviewDecision::ReviewRequired
         );
@@ -653,8 +842,16 @@ mod tests {
             "diff --git a/arkhe/crates/arkhe-verify/src/eval.rs b/arkhe/crates/arkhe-verify/src/eval.rs\n+fn y() {}\n";
         let record_e = sample_record_with_diff(eval_diff);
         let bundle_e = signed_bundle(&record_e, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_e = signed_attestation_quote(&record_e, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
-            router.decide(&record_e, Some(&bundle_e), &keys, eval_diff, sample_op_id()),
+            router.decide(
+                &record_e,
+                Some(&bundle_e),
+                &keys,
+                eval_diff,
+                sample_op_id(),
+                Some(&quote_e)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -668,13 +865,21 @@ mod tests {
         }
         let record = sample_record_with_diff(&big_diff);
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             max_auto_accept_diff_lines: 10,
             ..ReviewPolicy::default()
         });
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, &big_diff, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                &big_diff,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -690,13 +895,15 @@ mod tests {
         let escaped_workflow_diff = "diff --git \"a/\\056github/workflows/ci.yml\" \"b/\\056github/workflows/ci.yml\"\n--- \"a/\\056github/workflows/ci.yml\"\n+++ \"b/\\056github/workflows/ci.yml\"\n+name: pwn\n";
         let record_w = sample_record_with_diff(escaped_workflow_diff);
         let bundle_w = signed_bundle(&record_w, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_w = signed_attestation_quote(&record_w, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
             router.decide(
                 &record_w,
                 Some(&bundle_w),
                 &keys,
                 escaped_workflow_diff,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote_w)
             ),
             ReviewDecision::ReviewRequired
         );
@@ -704,13 +911,15 @@ mod tests {
         let quoted_spaces_diff = "diff --git \"a/.github/workflows/evil job.yml\" \"b/.github/workflows/evil job.yml\"\n--- /dev/null\n+++ \"b/.github/workflows/evil job.yml\"\n+name: pwn\n";
         let record_s = sample_record_with_diff(quoted_spaces_diff);
         let bundle_s = signed_bundle(&record_s, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_s = signed_attestation_quote(&record_s, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
             router.decide(
                 &record_s,
                 Some(&bundle_s),
                 &keys,
                 quoted_spaces_diff,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote_s)
             ),
             ReviewDecision::ReviewRequired
         );
@@ -727,13 +936,15 @@ mod tests {
         let obfuscated_diff = "diff --git a/./arkhe-jules-kernel//src/./lib.rs b/./arkhe-jules-kernel//src/./lib.rs\n--- a/./arkhe-jules-kernel//src/./lib.rs\n+++ b/./arkhe-jules-kernel//src/./lib.rs\n+fn x() {}\n";
         let record = sample_record_with_diff(obfuscated_diff);
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
             router.decide(
                 &record,
                 Some(&bundle),
                 &keys,
                 obfuscated_diff,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote)
             ),
             ReviewDecision::ReviewRequired
         );
@@ -751,13 +962,15 @@ mod tests {
             "similarity index 100%\nrename from arkhe-jules-core/src/lib.rs\nrename to benign.rs\n";
         let record_r = sample_record_with_diff(rename_diff);
         let bundle_r = signed_bundle(&record_r, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_r = signed_attestation_quote(&record_r, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
             router.decide(
                 &record_r,
                 Some(&bundle_r),
                 &keys,
                 rename_diff,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote_r)
             ),
             ReviewDecision::ReviewRequired
         );
@@ -766,8 +979,16 @@ mod tests {
             "similarity index 100%\ncopy from benign.rs\ncopy to arkhe-jules-daemon/src/service.rs\n";
         let record_c = sample_record_with_diff(copy_diff);
         let bundle_c = signed_bundle(&record_c, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_c = signed_attestation_quote(&record_c, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
-            router.decide(&record_c, Some(&bundle_c), &keys, copy_diff, sample_op_id()),
+            router.decide(
+                &record_c,
+                Some(&bundle_c),
+                &keys,
+                copy_diff,
+                sample_op_id(),
+                Some(&quote_c)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -785,9 +1006,17 @@ mod tests {
         bundle.modified_paths = vec!["./arkhe-jules-verifier//src/./lib.rs".into()];
         let payload = bundle.signing_payload().unwrap();
         bundle.signature = key.sign(payload.as_bytes()).to_bytes().to_vec();
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
 
         assert_eq!(
-            router.decide(&record, Some(&bundle), &keys, SAMPLE_DIFF, sample_op_id()),
+            router.decide(
+                &record,
+                Some(&bundle),
+                &keys,
+                SAMPLE_DIFF,
+                sample_op_id(),
+                Some(&quote)
+            ),
             ReviewDecision::ReviewRequired
         );
     }
@@ -814,8 +1043,16 @@ mod tests {
             let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n+x\n");
             let record = sample_record_with_diff(&diff);
             let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+            let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
             assert_eq!(
-                router.decide(&record, Some(&bundle), &keys, &diff, sample_op_id()),
+                router.decide(
+                    &record,
+                    Some(&bundle),
+                    &keys,
+                    &diff,
+                    sample_op_id(),
+                    Some(&quote)
+                ),
                 ReviewDecision::ReviewRequired,
                 "path '{path}' must require review under default policy"
             );
@@ -827,6 +1064,7 @@ mod tests {
         let (key, keys) = verifier_keys();
         let record = sample_record();
         let bundle = signed_bundle(&record, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote = signed_attestation_quote(&record, &key, VERIFIER_ID, Timestamp::now());
         let router = ReviewRouter::new(ReviewPolicy {
             max_diff_digest_allowed_to_autaccept: true,
             ..ReviewPolicy::default()
@@ -839,7 +1077,8 @@ mod tests {
                 Some(&bundle),
                 &keys,
                 SAMPLE_DIFF,
-                ContentHash::hash(b"op-other")
+                ContentHash::hash(b"op-other"),
+                Some(&quote)
             ),
             ReviewDecision::AutoReject
         );
@@ -856,7 +1095,8 @@ mod tests {
                 Some(&zero_op_bundle),
                 &keys,
                 SAMPLE_DIFF,
-                ContentHash::ZERO
+                ContentHash::ZERO,
+                Some(&quote)
             ),
             ReviewDecision::AutoReject
         );
@@ -875,13 +1115,15 @@ mod tests {
         let unparseable_diff = "+fn mystery_change() {}\n";
         let record_u = sample_record_with_diff(unparseable_diff);
         let bundle_u = signed_bundle(&record_u, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_u = signed_attestation_quote(&record_u, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
             router.decide(
                 &record_u,
                 Some(&bundle_u),
                 &keys,
                 unparseable_diff,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote_u)
             ),
             ReviewDecision::ReviewRequired
         );
@@ -890,13 +1132,15 @@ mod tests {
         let symlink_diff = "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+target\n";
         let record_l = sample_record_with_diff(symlink_diff);
         let bundle_l = signed_bundle(&record_l, vec![passing_summary()], true, &key, VERIFIER_ID);
+        let quote_l = signed_attestation_quote(&record_l, &key, VERIFIER_ID, Timestamp::now());
         assert_eq!(
             router.decide(
                 &record_l,
                 Some(&bundle_l),
                 &keys,
                 symlink_diff,
-                sample_op_id()
+                sample_op_id(),
+                Some(&quote_l)
             ),
             ReviewDecision::ReviewRequired
         );

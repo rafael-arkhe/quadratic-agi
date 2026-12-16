@@ -15,7 +15,9 @@ use arkhe_jules_kernel::{
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    default_model_weights_hash, SafetyPlaneSidecar, SidecarEvalRequest,
+    default_model_weights_hash, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyPlaneSidecar,
+    SharedMemoryLeaseBus, SidecarEvalRequest, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    SAFETY_EPOCH_LEASE_VERSION,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -179,12 +181,46 @@ impl SessionExecutor for FastMockExecutor {
 struct AsyncTestHarness {
     journal_path: PathBuf,
     safety_plane_socket_path: PathBuf,
+    lease_path: PathBuf,
     approver_key: SigningKey,
     policy_digest: ContentHash,
     journal: Arc<AsyncSqliteJournal>,
     service: Arc<DaemonService>,
     sidecar_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     sidecar_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn write_test_lease(lease_path: &std::path::Path) -> Arc<SafetyEpochLeaseVerifier> {
+    let lease_key = SigningKey::from_bytes(&[0x91u8; 32]);
+    let bus = SharedMemoryLeaseBus::new(lease_path);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 100,
+        juno_block_time_secs: now_secs,
+        juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+            .into(),
+        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now_secs,
+        ttl_secs: 600,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: vec![],
+    };
+    lease.sign_with("lease-signer-v1", &lease_key);
+    bus.write_lease(&lease).unwrap();
+    Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("lease-signer-v1", lease_key.verifying_key())
+            .with_bus(bus),
+    )
 }
 
 impl AsyncTestHarness {
@@ -196,6 +232,7 @@ impl AsyncTestHarness {
         );
         let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
         let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-sp.sock"));
+        let lease_path = std::env::temp_dir().join(format!("{unique}-lease.json"));
         let _ = std::fs::remove_file(&safety_plane_socket_path);
 
         let root_key = SigningKey::from_bytes(&[11u8; 32]);
@@ -204,12 +241,14 @@ impl AsyncTestHarness {
         let verifier_key = SigningKey::from_bytes(&[44u8; 32]);
         let safety_plane_key = SigningKey::from_bytes(&[55u8; 32]);
         let policy_digest = ContentHash::hash(b"v1");
+        let lease_verifier = write_test_lease(&lease_path);
 
         let sidecar = Arc::new(SafetyPlaneSidecar::new(
             SAFETY_PLANE_ID,
             safety_plane_key.clone(),
             PinnedSemanticClassifier::load_default().unwrap(),
             60,
+            lease_verifier,
         ));
 
         let sidecar_clone = sidecar.clone();
@@ -321,6 +360,7 @@ impl AsyncTestHarness {
         Self {
             journal_path,
             safety_plane_socket_path,
+            lease_path,
             approver_key,
             policy_digest,
             journal,
@@ -375,6 +415,7 @@ impl Drop for AsyncTestHarness {
             let _ = handle.join();
         }
         let _ = std::fs::remove_file(&self.safety_plane_socket_path);
+        let _ = std::fs::remove_file(&self.lease_path);
         let _ = std::fs::remove_file(&self.journal_path);
         let _ = std::fs::remove_file(format!("{}-wal", self.journal_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", self.journal_path.display()));
@@ -579,10 +620,10 @@ async fn bounded_queue_backpressure_and_fail_closed_channel_closure() {
         .service
         .handle_promote(PromoteRequest {
             operation_id: ContentHash::hash(b"closed-op").to_hex(),
-            approval: ApprovalSubmission {
+            approvals: vec![ApprovalSubmission {
                 key_id: APPROVER_ID.into(),
                 signature_hex: "00".repeat(64),
-            },
+            }],
         })
         .await;
     assert!(

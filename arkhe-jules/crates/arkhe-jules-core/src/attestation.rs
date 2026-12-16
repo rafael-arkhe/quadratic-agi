@@ -89,16 +89,21 @@ impl SessionAttestationQuote {
             return Err(ArkheError::InvalidInput("signer_key_id must be non-empty".into()).into());
         }
         if self.issued_at.0 <= 0
-            || self.issued_at.0 > now.0.saturating_add(MAX_SESSION_ATTESTATION_CLOCK_SKEW_SECS)
+            || self.issued_at.0
+                > now
+                    .0
+                    .saturating_add(MAX_SESSION_ATTESTATION_CLOCK_SKEW_SECS)
             || now.0.saturating_sub(self.issued_at.0) > MAX_SESSION_ATTESTATION_AGE_SECS
         {
-            return Err(
-                ArkheError::InvalidInput("attestation quote timestamp out of bounds".into()).into(),
-            );
+            return Err(ArkheError::InvalidInput(
+                "attestation quote timestamp out of bounds".into(),
+            )
+            .into());
         }
 
-        let sig_vec = hex::decode(self.signature_hex.trim())
-            .map_err(|e| ArkheError::InvalidInput(format!("invalid attestation signature hex: {e}")))?;
+        let sig_vec = hex::decode(self.signature_hex.trim()).map_err(|e| {
+            ArkheError::InvalidInput(format!("invalid attestation signature hex: {e}"))
+        })?;
         let sig_bytes: [u8; 64] = sig_vec.try_into().map_err(|v: Vec<u8>| {
             ArkheError::InvalidInput(format!(
                 "attestation signature must be 64 bytes (got {})",

@@ -213,7 +213,8 @@ fn cli_delegates_run_reconcile_and_promote_exclusively_over_unix_ipc() {
     assert!(matches!(&received[1], DaemonRequest::Reconcile));
     assert!(matches!(
         &received[2],
-        DaemonRequest::Promote(p) if p.approval.key_id == "approver-1"
+        DaemonRequest::Promote(p)
+            if p.approvals.len() == 1 && p.approvals[0].key_id == "approver-1"
     ));
 
     let _ = std::fs::remove_file(&sock_path);

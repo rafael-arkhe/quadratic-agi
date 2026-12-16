@@ -84,6 +84,20 @@ impl PolicyEvaluator for SeamPolicy {
                 },
                 evidence_hash: None,
             }]),
+            GatePhase::Promotion => Ok(vec![
+                RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                        allowed_modules: vec![WORKER_MODULE.into()],
+                        allowed_operations: vec![CognitiveOperation::Decide],
+                        binding: Binding::OperationId,
+                    },
+                    evidence_hash: None,
+                },
+                RequiredEvidence {
+                    evidence_kind: EvidenceKindRequirement::Approval { min_signers: 1 },
+                    evidence_hash: None,
+                },
+            ]),
         }
     }
 }

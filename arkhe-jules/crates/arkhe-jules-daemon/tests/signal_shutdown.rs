@@ -15,7 +15,8 @@ use arkhe_jules_kernel::{
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, default_model_weights_hash, run_sidecar_unix_server,
-    SafetyPlaneSidecar,
+    SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -162,20 +163,55 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     );
     let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
     let socket_path = std::env::temp_dir().join(format!("{unique}.sock"));
-    let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
+    let sp_dir = std::env::temp_dir().join(format!("{unique}-sp"));
+    std::fs::create_dir_all(&sp_dir).unwrap();
+    let safety_plane_socket_path = sp_dir.join("safety-plane.sock");
 
     let root_key = SigningKey::from_bytes(&[11u8; 32]);
     let approver_key = SigningKey::from_bytes(&[22u8; 32]);
     let worker_key = SigningKey::from_bytes(&[33u8; 32]);
     let verifier_key = SigningKey::from_bytes(&[44u8; 32]);
     let safety_plane_key = SigningKey::from_bytes(&[55u8; 32]);
+    let lease_key = SigningKey::from_bytes(&[0x91u8; 32]);
     let policy_digest = ContentHash::hash(b"v1");
+
+    let lease_path = sp_dir.join("safety-epoch-lease.json");
+    let lease_bus = SharedMemoryLeaseBus::new(&lease_path);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 100,
+        juno_block_time_secs: now_secs,
+        juno_block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+            .into(),
+        evm_proof_hash: "0x2222222222222222222222222222222222222222222222222222222222222222".into(),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now_secs,
+        ttl_secs: 600,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: vec![],
+    };
+    lease.sign_with("lease-signer-v1", &lease_key);
+    lease_bus.write_lease(&lease).unwrap();
+    let lease_verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("lease-signer-v1", lease_key.verifying_key())
+            .with_bus(lease_bus),
+    );
 
     let sidecar = Arc::new(SafetyPlaneSidecar::new(
         SAFETY_PLANE_ID,
         safety_plane_key.clone(),
         PinnedSemanticClassifier::load_default().unwrap(),
         60,
+        lease_verifier,
     ));
 
     let sp_listener = bind_sidecar_unix_listener(&safety_plane_socket_path).unwrap();
