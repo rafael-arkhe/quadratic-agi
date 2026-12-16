@@ -30,6 +30,7 @@ STRING_LITERAL_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 DEFAULT_TARGETS: tuple[str, ...] = (
     "scripts/generate_vectors.py",
     "arkhe/crates/arkhe-core/src/registry/mod.rs",
+    "arkhe-agi-p2p/crates",
 )
 
 

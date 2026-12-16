@@ -130,7 +130,25 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         ),
         encoding="utf-8",
     )
-    (tmp_path / "manifest.json").unlink()
+    bad_file_sha256 = hashlib.sha256(bad_file.read_bytes()).hexdigest()
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "agi-n1-abi-v1",
+                "contracts": {
+                    "AgiN1GateFacade": {
+                        "file": "IncompleteFacade.json",
+                        "abi_sha256": incomplete_sha,
+                        "file_sha256": bad_file_sha256,
+                    }
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="evaluateProposal"):
         load_action_gate_abi(bad_file)
 

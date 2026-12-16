@@ -2,7 +2,7 @@
 
 > **Escopo Exclusivo de Pesquisa e Protocolo**
 >
-> Este repositório (`rafael-arkhe/quadratic-agi`) concentra exclusivamente ativos de **pesquisa matemática**, **auditoria formal CP-SAT**, **artefatos criptograficamente selados (`arkhe-t0`, `arkhe-t1`)** e o **crate de especificação `crates/arkhe-mmr`**.
+> Este repositório (`rafael-arkhe/quadratic-agi`) concentra exclusivamente ativos de **pesquisa matemática**, **auditoria formal CP-SAT**, **artefatos criptograficamente selados (`arkhe-t0`, `arkhe-t1`)** e **crates de especificação e protocolo** (`crates/arkhe-mmr`, `arkhe-agi-p2p/crates/`).
 >
 > **Runtime Cognitivo e P2P Canônico**: Qualquer integração de runtime cognitivo Python ou serviços P2P de produção deve utilizar exclusivamente **`rafael-arkhe/arkhe-chain`** como fonte canônica única:
 > - Runtime cognitivo Python: [`rafael-arkhe/arkhe-chain/cognition/arkhe-runtime/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/cognition/arkhe-runtime)
@@ -21,10 +21,11 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 - **`tools/cross_verification`**: Validação cruzada entre `q-agi` e `quadratic-agi`.
 - **`causal-topological-blockchain`**: Protótipo de pesquisa de camada física quântica (QKD-ICO e Wegman-Carter MACs).
 
-### 2. Crates de Especificação e Protocolo (`crates/`)
+### 2. Crates de Especificação e Protocolo (`crates/`, `arkhe-agi-p2p/crates/`)
 - **`crates/arkhe-mmr`**: Implementação canônica e independente de Merkle Mountain Range (MMR) determinística com provas de inclusão e consistência (AKG-MMR-v2).
-- **Governança RSI (`arkhe-ann-spec` e `arkhe-ann-py`)**: Consolidada em [`rafael-arkhe/arkhe-chain/governance/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/governance) conforme `architecture-registry.toml`.
-- **Camada P2P (`arkhe-openclaw`, crates L1–L4, serviços, contratos Solidity e guest zkVM)**: Consolidada em [`rafael-arkhe/arkhe-chain/p2p/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p) (crates em [`rafael-arkhe/arkhe-chain/p2p/crates/`](https://github.com/rafael-arkhe/arkhe-chain/tree/main/p2p/crates)) conforme `architecture-registry.toml`; o histórico anterior do workspace P2P permanece preservado exclusivamente no histórico do Git.
+- **`crates/arkhe-ann-spec`**: Especificação formal do acumulador de enrolamento A.N.N. e verificador fail-closed de pacotes de evidência RSI v2 sob licença MIT.
+- **`crates/arkhe-ann-py`**: Bindings nativos Rust PyO3 (`maturin`) para `arkhe-ann-spec`, expondo a verificação criptográfica RSI para `quadratic-agi`, `arkhe-chain` e `arkhe-rsi-jax` sob licença MIT.
+- **`arkhe-agi-p2p/crates/`**: Crates de especificação e protocolo verificáveis (como `arkhe-p2p-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-spice`, `arkhe-mobile-mmr`, `arkhe-openclaw` e `arkhe-ann-spec`), além dos serviços P2P do workspace canônico.
 
 ### 3. Artefatos Selados (`arkhe-t0/`, `arkhe-t1/`)
 - **`arkhe-t0/`**: Congelamento público assinado do método Arkhe (`T0.json` e `T0.json.bundle`), com scripts de verificação (`verify_t0.sh` e `test_verify_t0.sh`).
@@ -59,7 +60,10 @@ uv run pytest tools/cross_verification/tests/
 # 4. Compilar e testar o crate independente arkhe-mmr
 cd crates/arkhe-mmr && cargo test
 
-# 5. Verificar artefatos selados T0 e T1
+# 5. Compilar e testar os crates de protocolo em arkhe-agi-p2p
+cd arkhe-agi-p2p && cargo check --workspace && cargo test --workspace
+
+# 6. Verificar artefatos selados T0 e T1
 cd arkhe-t0 && ./test_verify_t0.sh
 cd arkhe-t1 && ./verify_t0.sh
 ```

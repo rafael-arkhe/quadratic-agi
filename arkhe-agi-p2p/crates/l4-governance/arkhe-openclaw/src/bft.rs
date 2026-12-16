@@ -959,6 +959,10 @@ impl BftConsensusSimulator {
         self.equivocation_proofs.get(voter_id)
     }
 
+    pub fn is_jailed(&self, voter_id: &str) -> bool {
+        self.jailed_validators.contains(voter_id)
+    }
+
     pub fn jailed_validators(&self) -> &HashSet<String> {
         &self.jailed_validators
     }
