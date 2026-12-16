@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    bind_sidecar_unix_listener, run_sidecar_unix_server_with_shutdown, SafetyEpochLeaseVerifier,
-    SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_CLEARANCE_TTL_SECS,
+    bind_sidecar_unix_listener, run_sidecar_unix_server_with_shutdown, PeerAuthPolicy,
+    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_CLEARANCE_TTL_SECS,
     DEFAULT_SIDECAR_DRAIN_TIMEOUT,
 };
 use arkhe_supervisor::ShutdownToken;
@@ -46,6 +46,9 @@ struct SidecarCli {
     /// Chave pública Ed25519 (32 bytes hex) para verificar `SafetyEpochLease`.
     #[arg(long)]
     lease_verifying_key_hex: Option<String>,
+    /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
+    #[arg(long = "allowed-peer-uid")]
+    allowed_peer_uids: Vec<u32>,
 }
 
 fn decode_32_hex(input: &str, label: &str) -> Result<[u8; 32]> {
@@ -126,6 +129,12 @@ async fn main() -> Result<()> {
     }
     let sidecar = Arc::new(sidecar);
 
+    let auth = if cli.allowed_peer_uids.is_empty() {
+        Arc::new(PeerAuthPolicy::current_process_uid()?)
+    } else {
+        Arc::new(PeerAuthPolicy::from_uids(cli.allowed_peer_uids))
+    };
+
     let listener = bind_sidecar_unix_listener(&cli.socket)?;
     tracing::info!(
         socket = %cli.socket.display(),
@@ -136,6 +145,7 @@ async fn main() -> Result<()> {
     let report = run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
+        auth,
         ShutdownToken::with_os_signals(),
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
     )

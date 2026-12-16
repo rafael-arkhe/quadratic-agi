@@ -6,7 +6,7 @@ use arkhe_jules_core::{
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, default_model_weights_hash, run_sidecar_unix_server_with_shutdown,
-    AsyncSafetyPlane, SafetyPlaneSidecar, SidecarEvalRequest, SidecarEvalResponse,
+    AsyncSafetyPlane, PeerAuthPolicy, SafetyPlaneSidecar, SidecarEvalRequest, SidecarEvalResponse,
     UnixSafetyPlaneClient,
 };
 use ed25519_dalek::SigningKey;
@@ -55,10 +55,12 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
+    let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
     let (shutdown_trigger, shutdown) = arkhe_supervisor::ShutdownToken::pair();
     let server_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
+        auth,
         shutdown,
         Duration::from_secs(5),
     ));

@@ -15,7 +15,7 @@ use arkhe_jules_kernel::{
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, default_model_weights_hash, run_sidecar_unix_server,
-    SafetyPlaneSidecar,
+    PeerAuthPolicy as SidecarPeerAuthPolicy, SafetyPlaneSidecar,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -179,7 +179,9 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     ));
 
     let sp_listener = bind_sidecar_unix_listener(&safety_plane_socket_path).unwrap();
-    let _sidecar_server = tokio::spawn(run_sidecar_unix_server(sp_listener, sidecar.clone()));
+    let sp_auth = Arc::new(SidecarPeerAuthPolicy::current_process_uid().unwrap());
+    let _sidecar_server =
+        tokio::spawn(run_sidecar_unix_server(sp_listener, sidecar.clone(), sp_auth));
     let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
         &safety_plane_socket_path,
         DEFAULT_SAFETY_PLANE_TIMEOUT,

@@ -579,10 +579,10 @@ async fn bounded_queue_backpressure_and_fail_closed_channel_closure() {
         .service
         .handle_promote(PromoteRequest {
             operation_id: ContentHash::hash(b"closed-op").to_hex(),
-            approval: ApprovalSubmission {
+            approvals: vec![ApprovalSubmission {
                 key_id: APPROVER_ID.into(),
                 signature_hex: "00".repeat(64),
-            },
+            }],
         })
         .await;
     assert!(

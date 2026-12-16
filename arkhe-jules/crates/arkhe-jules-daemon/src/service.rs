@@ -1989,21 +1989,28 @@ impl DaemonService {
         };
         let op_id = ContentHash(op_bytes);
 
-        if req.approval.key_id.trim().is_empty() {
+        let Some(first_approval) = req.approvals.first() else {
+            return DaemonResponse::Error {
+                code: "invalid_approval_signature".into(),
+                message: "at least one approval signature is required".into(),
+            };
+        };
+
+        if first_approval.key_id.trim().is_empty() {
             return DaemonResponse::Error {
                 code: "invalid_approval_signature".into(),
                 message: "approval key_id must be non-empty".into(),
             };
         }
 
-        let sig_bytes = match hex::decode(req.approval.signature_hex.trim()) {
+        let sig_bytes = match hex::decode(first_approval.signature_hex.trim()) {
             Ok(bytes) if bytes.len() == 64 => bytes,
             Ok(bytes) => {
                 return DaemonResponse::Error {
                     code: "invalid_approval_signature".into(),
                     message: format!(
                         "approval signature for '{}' must be 64 bytes (got {})",
-                        req.approval.key_id,
+                        first_approval.key_id,
                         bytes.len()
                     ),
                 };
@@ -2013,7 +2020,7 @@ impl DaemonService {
                     code: "invalid_approval_signature".into(),
                     message: format!(
                         "invalid hex approval signature for '{}': {err}",
-                        req.approval.key_id
+                        first_approval.key_id
                     ),
                 };
             }
@@ -2099,7 +2106,7 @@ impl DaemonService {
         let signing_payload = approval_signing_payload(&promo_hash, &op_id);
 
         if let Err(err) = self.keys.verify_strict(
-            &req.approval.key_id,
+            &first_approval.key_id,
             SignerRole::Approver,
             signing_payload.as_bytes(),
             &sig_bytes,
@@ -2114,7 +2121,7 @@ impl DaemonService {
         result.policy_digest = Some(policy_digest);
         result.lifecycle_status = Some("completed".into());
         result.promoted = true;
-        result.approved_by = Some(req.approval.key_id);
+        result.approved_by = Some(first_approval.key_id.clone());
         result.promotion_approval_hash = Some(promo_hash);
 
         let promoted_bytes = match serde_json::to_vec(&result) {

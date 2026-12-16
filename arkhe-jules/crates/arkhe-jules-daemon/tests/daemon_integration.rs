@@ -922,7 +922,7 @@ async fn review_required_stays_awaiting_review_until_signed_promote_ipc() {
         &env.socket_path,
         &DaemonRequest::Promote(PromoteRequest {
             operation_id: awaiting_op_id.to_hex(),
-            approval: bad_promo,
+            approvals: vec![bad_promo],
         }),
     )
     .await;
@@ -946,7 +946,7 @@ async fn review_required_stays_awaiting_review_until_signed_promote_ipc() {
         &env.socket_path,
         &DaemonRequest::Promote(PromoteRequest {
             operation_id: awaiting_op_id.to_hex(),
-            approval: valid_promo,
+            approvals: vec![valid_promo],
         }),
     )
     .await;

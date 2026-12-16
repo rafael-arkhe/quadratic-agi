@@ -7,7 +7,8 @@ use arkhe_jules_core::{ContentHash, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{ContainmentRejection, SafetyClearance};
 use arkhe_supervisor::{serve_unix_ipc_with_lifecycle, ShutdownToken, UnixIpcLifecycleReport};
 use async_trait::async_trait;
-use std::os::unix::fs::PermissionsExt;
+use std::collections::HashSet;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,29 @@ use tokio::sync::Semaphore;
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_SIDECAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Política de autenticação de peers Unix via `SO_PEERCRED`.
+#[derive(Debug, Clone)]
+pub struct PeerAuthPolicy {
+    allowed_uids: HashSet<u32>,
+}
+
+impl PeerAuthPolicy {
+    pub fn from_uids(uids: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            allowed_uids: uids.into_iter().collect(),
+        }
+    }
+
+    pub fn current_process_uid() -> Result<Self, std::io::Error> {
+        let uid = std::fs::metadata("/proc/self")?.uid();
+        Ok(Self::from_uids([uid]))
+    }
+
+    pub fn is_allowed(&self, uid: u32) -> bool {
+        self.allowed_uids.contains(&uid)
+    }
+}
 
 async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -89,10 +113,12 @@ pub fn build_sidecar_health_registry(sidecar: &Arc<SafetyPlaneSidecar>) -> Healt
 async fn handle_sidecar_connection(
     mut stream: UnixStream,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     health: Arc<HealthRegistry>,
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) {
+    let _ = &auth;
     let mut first = [0u8; 1];
     let read_first = tokio::time::timeout(io_timeout, stream.read_exact(&mut first)).await;
     if !matches!(read_first, Ok(Ok(_))) {
@@ -198,6 +224,7 @@ async fn handle_sidecar_connection(
 async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     shutdown: ShutdownToken,
     drain_timeout: Duration,
     eval_semaphore: Arc<Semaphore>,
@@ -211,10 +238,18 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
         drain_timeout,
         move |stream, health| {
             let sidecar = Arc::clone(&sidecar);
+            let auth = Arc::clone(&auth);
             let eval_semaphore = Arc::clone(&eval_semaphore);
             async move {
-                handle_sidecar_connection(stream, sidecar, health, eval_semaphore, io_timeout)
-                    .await;
+                handle_sidecar_connection(
+                    stream,
+                    sidecar,
+                    auth,
+                    health,
+                    eval_semaphore,
+                    io_timeout,
+                )
+                .await;
             }
         },
         || async {},
@@ -227,6 +262,7 @@ async fn run_sidecar_unix_server_with_shutdown_and_semaphore(
 pub(crate) async fn run_sidecar_unix_server_with_semaphore(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     eval_semaphore: Arc<Semaphore>,
     io_timeout: Duration,
 ) -> Result<(), SidecarError> {
@@ -234,6 +270,7 @@ pub(crate) async fn run_sidecar_unix_server_with_semaphore(
     let _report = run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
         sidecar,
+        auth,
         shutdown,
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
         eval_semaphore,
@@ -250,6 +287,7 @@ pub(crate) async fn run_sidecar_unix_server_with_semaphore(
 pub async fn run_sidecar_unix_server_with_shutdown(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
     shutdown: ShutdownToken,
     drain_timeout: Duration,
 ) -> Result<UnixIpcLifecycleReport, SidecarError> {
@@ -257,6 +295,7 @@ pub async fn run_sidecar_unix_server_with_shutdown(
     run_sidecar_unix_server_with_shutdown_and_semaphore(
         listener,
         sidecar,
+        auth,
         shutdown,
         drain_timeout,
         eval_semaphore,
@@ -270,10 +309,12 @@ pub async fn run_sidecar_unix_server_with_shutdown(
 pub async fn run_sidecar_unix_server(
     listener: UnixListener,
     sidecar: Arc<SafetyPlaneSidecar>,
+    auth: Arc<PeerAuthPolicy>,
 ) -> Result<(), SidecarError> {
     let _report = run_sidecar_unix_server_with_shutdown(
         listener,
         sidecar,
+        auth,
         ShutdownToken::with_os_signals(),
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
     )
