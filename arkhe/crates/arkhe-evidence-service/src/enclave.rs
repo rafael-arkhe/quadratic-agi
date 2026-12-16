@@ -58,8 +58,6 @@ impl SealedEnclaveSigner {
             enclave_measurement_hex: measurement_hex,
             report_data_hex,
             attestation_chain_sig_hex: hex::encode(att_sig.to_bytes()),
-            hardware_quote_bytes: None,
-            cert_chain_der_hex: vec![],
         };
 
         Ok(Self {

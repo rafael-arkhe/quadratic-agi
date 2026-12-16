@@ -1,0 +1,27 @@
+name: Guarda de Workspace Cargo Único
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  single-workspace-guard:
+    name: Validar exatamente um [workspace] Cargo na raiz
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar unicidade do workspace Cargo
+        run: python3 scripts/check_single_workspace.py --repo-root .

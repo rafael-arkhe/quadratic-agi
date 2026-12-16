@@ -1,4 +1,4 @@
-//! Testes de compatibilidade do framing binário de 4 bytes big-endian entre o
+//! Testes de compatibilidade do framing canônico JSON delimitado por nova linha entre o
 //! gateway federado `arkhe-safety-gateway` e o `SafetyPlaneSidecar` com
 //! `PinnedSemanticClassifier` inalterado.
 
@@ -15,8 +15,9 @@ use arkhe_jules_safety_sidecar::{
     SidecarEvalResponse, UnixSafetyPlaneClient, DEFAULT_MAX_CLOCK_SKEW_SECS,
     SAFETY_EPOCH_LEASE_VERSION,
 };
+use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use ed25519_dalek::{Signer, SigningKey};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -34,20 +35,18 @@ fn unique_socket_path(label: &str) -> PathBuf {
     ))
 }
 
-fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    assert!(len > 0 && len <= MAX_IPC_FRAME_BYTES);
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
-    Ok(payload)
+fn read_json_line(stream: &mut UnixStream) -> std::io::Result<String> {
+    let mut limited = BufReader::new(stream.take((MAX_IPC_FRAME_BYTES + 1) as u64));
+    let mut line = String::new();
+    let n = limited.read_line(&mut line)?;
+    assert!(n > 0 && n <= MAX_IPC_FRAME_BYTES);
+    Ok(line)
 }
 
-fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
-    let len = u32::try_from(payload.len()).unwrap();
-    stream.write_all(&len.to_be_bytes())?;
-    stream.write_all(payload)?;
+fn write_json_line<T: serde::Serialize>(stream: &mut UnixStream, msg: &T) -> std::io::Result<()> {
+    let encoded = encode_json_line(msg).expect("encode canonical JSON line");
+    assert!(!encoded.is_empty() && encoded.len() <= MAX_IPC_FRAME_BYTES);
+    stream.write_all(&encoded)?;
     stream.flush()
 }
 
@@ -126,9 +125,9 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
     let server_thread = std::thread::spawn(move || {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().expect("accept client");
-            let raw_req = read_frame(&mut stream).expect("read 4-byte framed request");
+            let raw_req = read_json_line(&mut stream).expect("read canonical JSON line request");
             let req: SidecarEvalRequest =
-                serde_json::from_slice(&raw_req).expect("decode SidecarEvalRequest");
+                decode_json_line(&raw_req).expect("decode SidecarEvalRequest");
 
             let resp = if estop_flag.load(Ordering::SeqCst) {
                 let mut receipt = SafetyRejectionReceipt {
@@ -153,8 +152,7 @@ async fn jules_4byte_framing_gateway_preserves_pinned_classifier_and_fails_close
                 sidecar_ref.evaluate(&req.intent, &req.policy_digest)
             };
 
-            let encoded = serde_json::to_vec(&resp).expect("encode SidecarEvalResponse");
-            write_frame(&mut stream, &encoded).expect("write 4-byte framed response");
+            write_json_line(&mut stream, &resp).expect("write canonical JSON line response");
         }
     });
 
