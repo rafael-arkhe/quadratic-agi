@@ -1,7 +1,7 @@
-//! Explicit local development / test simulator for [`EvidentialLogClient`].
+//! Simulador local explícito de desenvolvimento/teste para [`EvidentialLogClient`].
 //!
-//! Gated behind `#[cfg(any(test, feature = "local-dev-simulator"))]` and
-//! compile-time forbidden in release/production builds.
+//! Restrito a `#[cfg(any(test, feature = "local-dev-simulator"))]` e proibido em
+//! tempo de compilação em compilações de produção/release.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,8 +10,11 @@ use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner};
 
+use arkhe_evidence_verify::{
+    record_leaf_digest, Blake3Mmr, MmrConsistencyProof, VerifiedReceipt, PROFILE_ID,
+};
+
 use crate::client::EvidentialLogClient;
-use crate::mmr::{Blake3Mmr, MmrConsistencyProof};
 use crate::types::{
     derive_enclave_report_data, EvidentialError, EvidentialReceipt, EvidentialRecord,
     PinnedEnclaveTrust, SignedCheckpoint, TeeAttestationEvidence, TeePlatform, TrustedWitness,
@@ -25,8 +28,8 @@ struct SimulatorState {
     latest_checkpoint: Option<SignedCheckpoint>,
 }
 
-/// Explicit in-memory remote client simulator for local development and unit
-/// tests only. Never compiled into production binaries.
+/// Simulador explícito em memória do cliente remoto para desenvolvimento local e
+/// testes unitários. Nunca compilado em binários de produção.
 pub struct LocalDevSimulatorClient {
     state: Mutex<SimulatorState>,
     available: AtomicBool,
@@ -57,8 +60,6 @@ impl LocalDevSimulatorClient {
             enclave_measurement_hex: measurement_hex.clone(),
             report_data_hex,
             attestation_chain_sig_hex: hex::encode(att_sig.to_bytes()),
-            hardware_quote_bytes: None,
-            cert_chain_der_hex: vec![],
         };
 
         let witness_keys = vec![
@@ -86,7 +87,6 @@ impl LocalDevSimulatorClient {
             pinned_public_key_hex: pk_hex,
             trusted_witnesses,
             witness_quorum_threshold: 2,
-            pinned_vendor_root_certs_der_hex: vec![],
         };
 
         Self {
@@ -112,7 +112,7 @@ impl LocalDevSimulatorClient {
         &self.pinned_trust
     }
 
-    /// Simulates network/enclave outage for fail-closed tests.
+    /// Simula indisponibilidade de rede/enclave para testes de falha fechada.
     pub fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
     }
@@ -134,14 +134,15 @@ impl Default for LocalDevSimulatorClient {
 }
 
 impl EvidentialLogClient for LocalDevSimulatorClient {
-    fn append(&self, payload: Vec<u8>) -> Result<EvidentialReceipt, EvidentialError> {
+    fn append(&self, payload: Vec<u8>) -> Result<VerifiedReceipt, EvidentialError> {
         self.ensure_available()?;
         let mut state = self.state.lock().unwrap();
         let index = state.records.len() as u64;
         let prev_hash = state.records.last().map(|r| r.hash).unwrap_or(GENESIS_HASH);
         state.next_timestamp += 1;
         let timestamp = state.next_timestamp;
-        let record = EvidentialRecord::build(index, payload, timestamp, prev_hash);
+        let record = EvidentialRecord::build(index, payload.clone(), timestamp, prev_hash);
+        let leaf_digest = record_leaf_digest(&record.mmr_leaf_bytes());
 
         state.mmr.push(&record.mmr_leaf_bytes());
         state.records.push(record.clone());
@@ -181,16 +182,18 @@ impl EvidentialLogClient for LocalDevSimulatorClient {
             attestation: self.attestation.clone(),
             witness_cosignatures,
         };
-        checkpoint.verify_pinned(&self.pinned_trust)?;
         state.latest_checkpoint = Some(checkpoint.clone());
 
-        Ok(EvidentialReceipt {
+        let raw = EvidentialReceipt {
+            mmr_profile: PROFILE_ID.to_string(),
+            leaf_digest_hex: hex::encode(leaf_digest),
             record,
             tree_size,
             mmr_root_hex: hex::encode(mmr_root),
             inclusion_proof,
             checkpoint,
-        })
+        };
+        VerifiedReceipt::verify(raw, &payload, &self.pinned_trust).map_err(Into::into)
     }
 
     fn len(&self) -> Result<usize, EvidentialError> {
