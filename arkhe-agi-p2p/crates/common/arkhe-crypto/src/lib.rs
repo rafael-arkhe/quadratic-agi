@@ -1,4 +1,8 @@
 use arkhe_core::Digest32;
+pub use arkhe_verify_primitives::{
+    decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
+    MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 pub use ed25519_dalek::{
     Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
