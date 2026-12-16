@@ -86,7 +86,7 @@ def build_containment_secondary_report(
         cargo or "cargo",
         "test",
         "--manifest-path",
-        "arkhe-jules/Cargo.toml",
+        "Cargo.toml",
         "-p",
         "arkhe-jules-kernel",
         "--test",
@@ -128,7 +128,7 @@ def build_containment_secondary_report(
             "wave": 1,
             "evidence": {
                 "files": primary_files,
-                "command": "cargo test --manifest-path arkhe-jules/Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture",
+                "command": "cargo test --manifest-path Cargo.toml -p arkhe-jules-kernel --test containment_tests -- --nocapture",
                 "output_excerpt": output[-400:],
             },
         }

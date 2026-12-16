@@ -238,6 +238,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "ed25519-dalek 2.2.0",
+ "fips204",
  "hex",
  "k256",
  "rand 0.8.8",

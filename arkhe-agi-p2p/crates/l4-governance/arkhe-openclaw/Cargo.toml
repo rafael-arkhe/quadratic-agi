@@ -13,6 +13,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+fips204.workspace = true
 hex.workspace = true
 k256.workspace = true
 rand.workspace = true
