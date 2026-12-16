@@ -158,18 +158,6 @@ AGI_N1_RECEIPT_SEALED_INDEXED_TOPICS: tuple[str, ...] = (
     "proposal_hash",
     "decision_code",
 )
-RECEIPT_SEALED_SIGNATURE = (
-    "ReceiptSealed("
-    "bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
-    "(bool,bytes32,bytes32,bytes,address))"
-)
-RECEIPT_SEALED_TOPIC0 = keccak256_hex(RECEIPT_SEALED_SIGNATURE.encode("utf-8"))
-RECEIPT_COMPLIANCE_SEALED_SIGNATURE = (
-    "ReceiptComplianceSealed(bytes32,bytes32,bytes32,bytes32,bytes32)"
-)
-RECEIPT_COMPLIANCE_SEALED_TOPIC0 = keccak256_hex(
-    RECEIPT_COMPLIANCE_SEALED_SIGNATURE.encode("utf-8")
-)
 
 
 def _norm_bytes32(value: str, name: str) -> str:
@@ -230,30 +218,8 @@ def _abi_encode_fields(fields: list[tuple[bool, bytes]]) -> bytes:
 
 
 def rederive_receipt_hash(receipt: dict[str, Any]) -> str:
-    """Re-deriva `receiptHash` exatamente conforme `AgiN1ActionGate._finalize` (14 campos)."""
-    safety = receipt["safety_plane_decision"]
-    encoded = _abi_encode_fields(
-        [
-            (False, _enc_uint(int(receipt["chain_id"]))),
-            (False, _enc_address(str(receipt["gate_address"]))),
-            (True, _enc_string(str(receipt["model_name"]))),
-            (True, _enc_string(str(receipt["model_version"]))),
-            (False, _enc_bytes32(str(receipt["pinned_model_id"]))),
-            (False, _enc_bytes32(str(receipt["policy_id"]))),
-            (True, _enc_string(str(receipt["policy_version"]))),
-            (False, _enc_bytes32(str(receipt["context_hash"]))),
-            (False, _enc_bytes32(str(receipt["consent_scope"]))),
-            (False, _enc_bytes32(str(receipt["pii_commitment"]))),
-            (False, _enc_bytes32(str(receipt["regulatory_trail_hash"]))),
-            (False, _enc_uint(int(receipt["evidence_coverage"]))),
-            (False, _enc_uint(int(receipt["risk_score"]))),
-            (False, _enc_bool(bool(safety["approved"]))),
-            (False, _enc_bytes32(str(safety["reason_code"]))),
-            (False, _enc_bytes32(str(safety["veto_hash"]))),
-            (False, _enc_bytes32(str(receipt["decision_code"]))),
-        ]
-    )
-    return keccak256_hex(encoded)
+    """Re-deriva `receiptHash` conforme `AgiN1GateFacade._finalize` (19 campos)."""
+    raise NotImplementedError("Re-derivação de 19 campos será implementada sobre AgiN1GateFacade")
 
 
 def _read_word(buf: bytes, idx: int) -> bytes:
@@ -285,62 +251,6 @@ def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
     if end > len(buf):
         raise ValueError("Log ABI truncado no corpo dinâmico")
     return buf[start:end]
-
-
-def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
-    """Decodifica um log `ReceiptSealed` retornado por `eth_getLogs`."""
-    topics = [str(t).lower() for t in (log.get("topics") or [])]
-    if len(topics) < 4 or topics[0] != RECEIPT_SEALED_TOPIC0:
-        raise ValueError("Log não corresponde ao evento ReceiptSealed")
-
-    raw_data = str(log.get("data", "0x"))
-    buf = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
-
-    model_name = _read_dynamic_bytes(buf, _read_uint(buf, 0)).decode("utf-8")
-    model_version = _read_dynamic_bytes(buf, _read_uint(buf, 1)).decode("utf-8")
-    policy_id = _read_bytes32(buf, 2)
-    policy_version = _read_dynamic_bytes(buf, _read_uint(buf, 3)).decode("utf-8")
-    evidence_coverage = _read_uint(buf, 4)
-    risk_score = _read_uint(buf, 5)
-    safety_buf = buf[_read_uint(buf, 6) :]
-    safety_sig = _read_dynamic_bytes(safety_buf, _read_uint(safety_buf, 3))
-
-    return {
-        "receipt_hash": topics[1],
-        "context_hash": topics[2],
-        "decision_code": topics[3],
-        "model_name": model_name,
-        "model_version": model_version,
-        "policy_id": policy_id,
-        "policy_version": policy_version,
-        "evidence_coverage": evidence_coverage,
-        "risk_score": risk_score,
-        "safety_plane_decision": {
-            "approved": _read_uint(safety_buf, 0) != 0,
-            "reason_code": _read_bytes32(safety_buf, 1),
-            "veto_hash": _read_bytes32(safety_buf, 2),
-            "signature": "0x" + safety_sig.hex(),
-            "safety_signer": _read_address(safety_buf, 4),
-        },
-    }
-
-
-def decode_receipt_compliance_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
-    """Decodifica um log `ReceiptComplianceSealed` retornado por `eth_getLogs`."""
-    topics = [str(t).lower() for t in (log.get("topics") or [])]
-    if len(topics) < 4 or topics[0] != RECEIPT_COMPLIANCE_SEALED_TOPIC0:
-        raise ValueError("Log não corresponde ao evento ReceiptComplianceSealed")
-
-    raw_data = str(log.get("data", "0x"))
-    buf = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
-
-    return {
-        "receipt_hash": topics[1],
-        "consent_scope": topics[2],
-        "pinned_model_id": topics[3],
-        "pii_commitment": _read_bytes32(buf, 0),
-        "regulatory_trail_hash": _read_bytes32(buf, 1),
-    }
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
@@ -430,127 +340,9 @@ def verify_receipt(
             elif tx_receipt.get("status") != "0x1":
                 errors.append(f"Transação falhou on-chain (status={tx_receipt.get('status')!r})")
             else:
-                block_hex = hex(int(receipt["block_number"]))
-                logs = _json_rpc(
-                    rpc_url,
-                    "eth_getLogs",
-                    [
-                        {
-                            "address": gate_address,
-                            "fromBlock": block_hex,
-                            "toBlock": block_hex,
-                            "topics": [
-                                RECEIPT_SEALED_TOPIC0,
-                                declared_hash,
-                                context_hash,
-                                decision_code,
-                            ],
-                        }
-                    ],
-                    timeout_secs=timeout_secs,
+                errors.append(
+                    "Decodificação de AgiN1ReceiptSealed pendente de implementação sobre AgiN1GateFacade"
                 )
-                if not isinstance(logs, list) or not logs:
-                    errors.append("Evento on-chain ReceiptSealed não encontrado para o recibo")
-                else:
-                    matched_log = None
-                    for entry in logs:
-                        if str(entry.get("transactionHash", "")).lower() == tx_hash:
-                            matched_log = entry
-                            break
-                    if matched_log is None:
-                        errors.append(
-                            f"Log ReceiptSealed não corresponde ao tx_hash declarado ({tx_hash})"
-                        )
-                    else:
-                        decoded = decode_receipt_sealed_log(matched_log)
-                        comparisons = (
-                            ("model_name", str(receipt["model_name"]), decoded["model_name"]),
-                            ("model_version", model_version, decoded["model_version"]),
-                            ("policy_id", policy_id, decoded["policy_id"]),
-                            (
-                                "policy_version",
-                                str(receipt["policy_version"]),
-                                decoded["policy_version"],
-                            ),
-                            (
-                                "evidence_coverage",
-                                int(receipt["evidence_coverage"]),
-                                decoded["evidence_coverage"],
-                            ),
-                            ("risk_score", int(receipt["risk_score"]), decoded["risk_score"]),
-                            (
-                                "safety_plane_decision.approved",
-                                bool(safety["approved"]),
-                                decoded["safety_plane_decision"]["approved"],
-                            ),
-                            (
-                                "safety_plane_decision.reason_code",
-                                _norm_bytes32(str(safety["reason_code"]), "safety.reason_code"),
-                                decoded["safety_plane_decision"]["reason_code"],
-                            ),
-                            (
-                                "safety_plane_decision.veto_hash",
-                                _norm_bytes32(str(safety["veto_hash"]), "safety.veto_hash"),
-                                decoded["safety_plane_decision"]["veto_hash"],
-                            ),
-                        )
-                        for field_name, local_val, onchain_val in comparisons:
-                            if local_val != onchain_val:
-                                errors.append(
-                                    f"Divergência on-chain em {field_name}: "
-                                    f"recibo={local_val!r}, evento={onchain_val!r}"
-                                )
-
-                        compliance_logs = _json_rpc(
-                            rpc_url,
-                            "eth_getLogs",
-                            [
-                                {
-                                    "address": gate_address,
-                                    "fromBlock": block_hex,
-                                    "toBlock": block_hex,
-                                    "topics": [
-                                        RECEIPT_COMPLIANCE_SEALED_TOPIC0,
-                                        declared_hash,
-                                        consent_scope,
-                                        pinned_model_id,
-                                    ],
-                                }
-                            ],
-                            timeout_secs=timeout_secs,
-                        )
-                        matched_compliance = None
-                        if isinstance(compliance_logs, list):
-                            for entry in compliance_logs:
-                                if str(entry.get("transactionHash", "")).lower() == tx_hash:
-                                    matched_compliance = entry
-                                    break
-                        if matched_compliance is None:
-                            errors.append(
-                                "Evento on-chain ReceiptComplianceSealed não encontrado para o recibo"
-                            )
-                        else:
-                            decoded_comp = decode_receipt_compliance_sealed_log(matched_compliance)
-                            comp_comparisons = (
-                                ("consent_scope", consent_scope, decoded_comp["consent_scope"]),
-                                (
-                                    "pinned_model_id",
-                                    pinned_model_id,
-                                    decoded_comp["pinned_model_id"],
-                                ),
-                                ("pii_commitment", pii_commitment, decoded_comp["pii_commitment"]),
-                                (
-                                    "regulatory_trail_hash",
-                                    regulatory_trail_hash,
-                                    decoded_comp["regulatory_trail_hash"],
-                                ),
-                            )
-                            for field_name, local_val, onchain_val in comp_comparisons:
-                                if local_val != onchain_val:
-                                    errors.append(
-                                        f"Divergência on-chain em {field_name}: "
-                                        f"recibo={local_val!r}, evento={onchain_val!r}"
-                                    )
         except Exception as exc:
             errors.append(f"Falha ao consultar RPC Anvil: {exc}")
 

@@ -21,13 +21,7 @@ CANONICAL_CONTRACTS: tuple[str, ...] = (
     "SafetyPlane",
 )
 
-REQUIRED_CONTRACTS: tuple[str, ...] = (
-    "AgiN1ActionGate",
-    "AgiN1SafetyPlane",
-    "AgiN1Stage3SafetyPlane",
-    "ModelVersionRegistry",
-    "N1EpisodeAnchor",
-)
+REQUIRED_CONTRACTS: tuple[str, ...] = CANONICAL_CONTRACTS
 
 
 @dataclass(frozen=True)
@@ -127,22 +121,6 @@ class AgiN1ABIRegistry:
 
     def verify_stage_contracts(self) -> dict[str, str]:
         """Valida que todos os ABIs exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
-        self.get("AgiN1ActionGate").require_functions("evaluate", "computeSigningDigest")
-        self.get("AgiN1Stage3SafetyPlane").require_functions(
-            "evaluate",
-            "registerConsentScope",
-            "revokeConsentScope",
-            "containsRawPiiPattern",
-        )
-        self.get("ModelVersionRegistry").require_functions(
-            "registerModel",
-            "pin",
-            "promote",
-            "resolve",
-            "resolvePinned",
-            "versionHistoryCount",
-            "versionHistoryAt",
-        )
         self.get("N1EpisodeAnchor").require_functions(
             "anchorN1Episode",
             "isEpisodeFinalized",
