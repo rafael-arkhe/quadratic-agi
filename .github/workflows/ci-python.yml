@@ -4,10 +4,16 @@ on:
   push:
     paths:
       - "pyproject.toml"
+      - "formal/**"
+      - "scripts/verify_formal_bundle.py"
+      - "tests/test_formal_bundle.py"
       - ".github/workflows/ci-python.yml"
   pull_request:
     paths:
       - "pyproject.toml"
+      - "formal/**"
+      - "scripts/verify_formal_bundle.py"
+      - "tests/test_formal_bundle.py"
       - ".github/workflows/ci-python.yml"
   workflow_dispatch:
 
@@ -48,3 +54,9 @@ jobs:
           assert any(d.startswith("arkhe-ecosystem") for d in data["project"]["dependencies"])
           print("ok: quadratic-agi consumes versioned arkhe-ecosystem from arkhe-chain.")
           PY
+
+      - name: Verify locked arkhe-formal-bundle SHA-256 (fail-closed)
+        run: python3 scripts/verify_formal_bundle.py --check
+
+      - name: Run formal bundle unit tests
+        run: python3 -m unittest tests/test_formal_bundle.py -v
