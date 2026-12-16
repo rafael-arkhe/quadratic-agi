@@ -6,11 +6,25 @@ on:
       - main
       - create-quadratic-agi-repo-10910192364603196741
     paths:
-      - "arkhe-agi-p2p/**"
+      - "arkhe-agi-p2p/crates/common/**"
+      - "arkhe-agi-p2p/crates/l4-governance/**"
+      - "arkhe-agi-p2p/services/governance-sidecar/**"
+      - "arkhe-agi-p2p/services/l4-governance-gateway/**"
+      - "arkhe-agi-p2p/arkhe-test/**"
+      - "arkhe-agi-p2p/tests/**"
+      - "arkhe-agi-p2p/Cargo.toml"
+      - "arkhe-agi-p2p/Cargo.lock"
       - ".github/workflows/l4-governance.yml"
   pull_request:
     paths:
-      - "arkhe-agi-p2p/**"
+      - "arkhe-agi-p2p/crates/common/**"
+      - "arkhe-agi-p2p/crates/l4-governance/**"
+      - "arkhe-agi-p2p/services/governance-sidecar/**"
+      - "arkhe-agi-p2p/services/l4-governance-gateway/**"
+      - "arkhe-agi-p2p/arkhe-test/**"
+      - "arkhe-agi-p2p/tests/**"
+      - "arkhe-agi-p2p/Cargo.toml"
+      - "arkhe-agi-p2p/Cargo.lock"
       - ".github/workflows/l4-governance.yml"
 
 concurrency:
@@ -49,8 +63,7 @@ jobs:
       - name: Check formatting and clippy
         run: |
           cargo fmt --all --check
-          cargo clippy -p arkhe-openclaw -p arkhe-ann-spec -p governance-sidecar -p l4-governance-gateway -p arkhe-test -p arkhe-tests --all-targets --locked -- -D warnings
+          cargo clippy --locked -p arkhe-openclaw -p arkhe-ann-spec -p governance-sidecar -p l4-governance-gateway -p arkhe-test -p arkhe-tests --all-targets -- -D warnings
 
-      - name: Test L4 governance crates and services
-        run: |
-          cargo test --locked -p arkhe-openclaw -p arkhe-ann-spec -p governance-sidecar -p l4-governance-gateway -p arkhe-test -p arkhe-tests
+      - name: Test L4
+        run: cargo test --locked -p arkhe-openclaw -p arkhe-ann-spec -p governance-sidecar -p l4-governance-gateway -p arkhe-test -p arkhe-tests

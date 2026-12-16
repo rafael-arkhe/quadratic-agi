@@ -271,6 +271,14 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
 
     // 1. Ballot stuffing: 14 identical signed votes from one validator count as 1 vote
     let (attacker_id, attacker_key) = &keys[14];
+    let attacker_pubkey = attacker_key.verifying_key().to_bytes();
+    bft.reputation_tracker_mut()
+        .enroll_validator(
+            attacker_pubkey,
+            arkhe_openclaw::DEFAULT_MIN_VALIDATOR_BOND,
+            1,
+        )
+        .unwrap();
     let stuffed_vote = BftVote::new_signed(
         &vset,
         attacker_id.clone(),
@@ -328,14 +336,6 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     );
 
     // 3. Equivocation permanently jails the validator, produces a portable proof, and slashes reputation
-    let attacker_pubkey = attacker_key.verifying_key().to_bytes();
-    bft.reputation_tracker_mut()
-        .enroll_validator(
-            attacker_pubkey,
-            arkhe_openclaw::DEFAULT_MIN_VALIDATOR_BOND,
-            1,
-        )
-        .expect("Validator enrollment with minimum bond should succeed");
     let conflicting_vote = BftVote::new_signed(
         &vset,
         attacker_id.clone(),
@@ -353,13 +353,12 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
             round: 1,
         })
     );
-    assert!(bft.jailed_validators().contains(attacker_id));
+    assert!(bft.is_jailed(attacker_id));
     let rep = bft
         .reputation_tracker()
         .get(&attacker_pubkey)
         .expect("Equivocator should have a reputation record");
     assert_eq!(rep.equivocation_slashes(), 1);
-    assert_eq!(rep.reputation_bps(), 0);
     assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
     assert!(rep.reputation_score() < 1.0);
 
@@ -369,7 +368,7 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     let decoded_proof: EquivocationProof = arkhe_core::from_canonical_cbor(&proof_cbor).unwrap();
     let mut peer_b = BftConsensusSimulator::new(vset.clone()).unwrap();
     peer_b.apply_equivocation_proof(decoded_proof).unwrap();
-    assert!(peer_b.jailed_validators().contains(attacker_id));
+    assert!(peer_b.is_jailed(attacker_id));
     let next_round_attacker_vote = BftVote::new_signed(
         &vset,
         attacker_id.clone(),

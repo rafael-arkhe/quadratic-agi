@@ -65,10 +65,12 @@ impl MockKmsSigner {
         self.unreachable.store(value, Ordering::SeqCst);
     }
 
+    #[allow(dead_code)]
     fn sign_calls(&self) -> usize {
         self.sign_count.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
     fn reset_sign_calls(&self) {
         self.sign_count.store(0, Ordering::SeqCst);
     }
@@ -189,7 +191,6 @@ struct MockSessionExecutor {
     vm_attestation_override: Mutex<Option<Option<String>>>,
 }
 
-#[allow(dead_code)]
 impl MockSessionExecutor {
     fn new() -> Self {
         Self {
@@ -1963,6 +1964,235 @@ fn socket_cleanup_guard_does_not_delete_replaced_inode() {
     let _ = std::fs::remove_file(&path);
 }
 
+fn spawn_concurrent_safety_plane_server(
+    socket_path: PathBuf,
+    sidecar: Arc<SafetyPlaneSidecar>,
+    delay: Duration,
+    on_accept: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = bind_sidecar_unix_listener(&socket_path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            if let Some(ref tx) = on_accept {
+                let _ = tx.send(());
+            }
+            let sidecar_ref = sidecar.clone();
+            tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                    return;
+                };
+                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
+                    return;
+                };
+                let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest);
+                if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+                    let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
+                }
+            });
+        }
+    })
+}
+
+#[test]
+fn health_responds_promptly_on_single_worker_while_run_session_blocks_on_safety_plane() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build 1-worker tokio runtime");
+
+    rt.block_on(async {
+        let env = TestEnv::new("single-worker-health-nonblocking");
+        let delayed_socket = env.safety_plane_socket_path.with_extension("delayed.sock");
+        let sidecar_delay = Duration::from_millis(400);
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _server = spawn_concurrent_safety_plane_server(
+            delayed_socket.clone(),
+            env.sidecar.clone(),
+            sidecar_delay,
+            Some(accepted_tx),
+        );
+
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+            &delayed_socket,
+            DEFAULT_SAFETY_PLANE_TIMEOUT,
+        ));
+        let service = env
+            .build_service_with_options(
+                env.executor.clone(),
+                Some(safety_plane),
+                ReviewPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut run_handles = Vec::new();
+        for i in 0..3 {
+            let prompt = format!("concurrent blocked safety-plane session #{i}");
+            let approval = env.sign_approval(
+                "rafael-arkhe/quadratic-agi",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            let svc = service.clone();
+            run_handles.push(tokio::spawn(async move {
+                svc.handle_run_session(RunSessionRequest {
+                    repo: "rafael-arkhe/quadratic-agi".into(),
+                    branch: "main".into(),
+                    prompt,
+                    idempotency_key: None,
+                    approvals: vec![approval],
+                })
+                .await
+            }));
+        }
+
+        // Wait deterministically until at least one RunSession has connected to the delayed sidecar
+        // and is actively waiting for its response.
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx.recv())
+            .await
+            .expect("timed out waiting for sidecar accept")
+            .expect("sidecar should accept at least one RunSession connection");
+
+        let health_start = std::time::Instant::now();
+        let svc_health = service.clone();
+        let health_resp = tokio::spawn(async move { svc_health.handle_health().await })
+            .await
+            .unwrap();
+        let health_elapsed = health_start.elapsed();
+
+        assert!(
+            matches!(health_resp, DaemonResponse::Health(ref h) if h.ready),
+            "expected ready Health response, got: {health_resp:?}"
+        );
+        assert!(
+            health_elapsed < Duration::from_millis(200),
+            "handle_health took {health_elapsed:?} on 1-worker runtime while RunSession blocked for {sidecar_delay:?}; Tokio worker thread was stalled"
+        );
+
+        for handle in run_handles {
+            let resp = handle.await.unwrap();
+            assert!(
+                matches!(resp, DaemonResponse::Ok(_)),
+                "expected Ok RunSession response, got: {resp:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&delayed_socket);
+    });
+}
+
+#[test]
+#[ignore = "benchmark harness run manually for before/after latency and throughput measurements"]
+fn bench_concurrent_health_latency_and_run_session_throughput() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build 2-worker tokio runtime");
+
+    rt.block_on(async {
+        let env = TestEnv::new("bench-health-and-run-session");
+        let delayed_socket = env.safety_plane_socket_path.with_extension("bench.sock");
+        let sidecar_delay = Duration::from_millis(150);
+        let _server = spawn_concurrent_safety_plane_server(
+            delayed_socket.clone(),
+            env.sidecar.clone(),
+            sidecar_delay,
+            None,
+        );
+
+        let safety_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+            &delayed_socket,
+            DEFAULT_SAFETY_PLANE_TIMEOUT,
+        ));
+        let service = env
+            .build_service_with_options(
+                env.executor.clone(),
+                Some(safety_plane),
+                ReviewPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        let total_sessions = 12usize;
+        let bench_start = std::time::Instant::now();
+        let mut run_handles = Vec::with_capacity(total_sessions);
+        for i in 0..total_sessions {
+            let prompt = format!("benchmark concurrent session #{i}");
+            let approval = env.sign_approval(
+                "rafael-arkhe/quadratic-agi",
+                "main",
+                &prompt,
+                APPROVER_ID,
+                &env.approver_key,
+            );
+            let svc = service.clone();
+            run_handles.push(tokio::spawn(async move {
+                svc.handle_run_session(RunSessionRequest {
+                    repo: "rafael-arkhe/quadratic-agi".into(),
+                    branch: "main".into(),
+                    prompt,
+                    idempotency_key: None,
+                    approvals: vec![approval],
+                })
+                .await
+            }));
+        }
+
+        let health_samples = 40usize;
+        let svc_health = service.clone();
+        let mut latencies_us = Vec::with_capacity(health_samples);
+        for _ in 0..health_samples {
+            let start = std::time::Instant::now();
+            let svc = svc_health.clone();
+            let resp = tokio::spawn(async move { svc.handle_health().await })
+                .await
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert!(matches!(resp, DaemonResponse::Health(ref h) if h.ready));
+            latencies_us.push(elapsed.as_micros());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut ok_count = 0usize;
+        for handle in run_handles {
+            if matches!(handle.await.unwrap(), DaemonResponse::Ok(_)) {
+                ok_count += 1;
+            }
+        }
+        let total_elapsed = bench_start.elapsed();
+        latencies_us.sort_unstable();
+
+        let p50_ms = latencies_us[latencies_us.len() / 2] as f64 / 1000.0;
+        let p99_idx = ((latencies_us.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(latencies_us.len() - 1);
+        let p99_ms = latencies_us[p99_idx] as f64 / 1000.0;
+        let max_ms = *latencies_us.last().unwrap() as f64 / 1000.0;
+        let throughput = ok_count as f64 / total_elapsed.as_secs_f64();
+
+        println!(
+            "BENCH_RESULT sessions_ok={ok_count}/{total_sessions} total_ms={:.2} run_session_rps={:.2} health_p50_ms={:.2} health_p99_ms={:.2} health_max_ms={:.2}",
+            total_elapsed.as_secs_f64() * 1000.0,
+            throughput,
+            p50_ms,
+            p99_ms,
+            max_ms
+        );
+
+        let _ = std::fs::remove_file(&delayed_socket);
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn health_remains_responsive_under_concurrent_slow_safety_plane_and_sqlite_writes_on_single_worker(
 ) {
@@ -2433,6 +2663,7 @@ impl DelayedPollExecutor {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
     fn poll_calls(&self) -> usize {
         self.poll_count.load(Ordering::SeqCst)
     }
@@ -2758,6 +2989,218 @@ async fn benchmark_reconcile_serial_vs_bounded_parallel_speedup() {
 }
 
 #[tokio::test]
+async fn concurrent_reconcile_calls_claim_exclusive_sqlite_owner_without_duplicate_polling() {
+    let env = TestEnv::new("sqlite-fencing-concurrent-reconcile");
+    let exec = Arc::new(DelayedPollExecutor::new());
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+    let policy = ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: true,
+        ..Default::default()
+    };
+
+    let service_a = Arc::new(
+        DaemonService::try_new(
+            &env.manifest,
+            &env.root_signing_key.verifying_key(),
+            env.policy_digest,
+            journal.clone(),
+            env.worker_kms.clone(),
+            exec.clone(),
+            Some(env.default_safety_plane()),
+        )
+        .await
+        .unwrap()
+        .with_diff_verifier(env.diff_verifier.clone())
+        .with_review_policy(policy.clone()),
+    );
+    let service_b = Arc::new(
+        DaemonService::try_new(
+            &env.manifest,
+            &env.root_signing_key.verifying_key(),
+            env.policy_digest,
+            journal.clone(),
+            env.worker_kms.clone(),
+            exec.clone(),
+            Some(env.default_safety_plane()),
+        )
+        .await
+        .unwrap()
+        .with_diff_verifier(env.diff_verifier.clone())
+        .with_review_policy(policy),
+    );
+
+    let seeded = seed_manual_reconciliation_rows(&env, &service_a, 1).await;
+    let (op_id, session_name) = &seeded[0];
+    exec.set_delay(session_name, Duration::from_millis(150));
+    exec.reset_concurrency_metrics();
+
+    // Two concurrent handle_reconcile calls across separate daemon instances contend on the
+    // same SQLite row: exactly one claims ownership and polls, while the other sees ACTIVE_IN_DAEMON.
+    let (resp_a, resp_b) = tokio::join!(service_a.handle_reconcile(), service_b.handle_reconcile());
+
+    let mut completed_count = 0usize;
+    let mut active_in_daemon_count = 0usize;
+    for resp in [resp_a, resp_b] {
+        match resp {
+            DaemonResponse::Reconciled { outcomes } => {
+                for outcome in outcomes {
+                    match outcome {
+                        ReconcileOutcome::Completed { .. }
+                        | ReconcileOutcome::AwaitingReview { .. } => completed_count += 1,
+                        ReconcileOutcome::StillRunning { state, .. }
+                            if state == "ACTIVE_IN_DAEMON" =>
+                        {
+                            active_in_daemon_count += 1;
+                        }
+                        other => panic!("unexpected reconcile outcome: {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected Reconciled, got {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        completed_count, 1,
+        "exactly one caller must reconcile the row"
+    );
+    assert_eq!(
+        active_in_daemon_count, 1,
+        "second concurrent caller must be fenced out by SQLite owner claim"
+    );
+    assert_eq!(
+        exec.max_in_flight(),
+        1,
+        "remote session must never be polled concurrently by two reconcilers"
+    );
+    let entry = journal.get_entry(op_id).await.unwrap().unwrap();
+    assert_eq!(entry.fencing_epoch, 2);
+    assert!(entry.reconcile_owner_id.is_none());
+}
+
+#[tokio::test]
+async fn policy_rotation_rejects_reconcile_and_promote_under_new_policy_digest() {
+    let env = TestEnv::new("policy-rotation-reject");
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+
+    // 1. Run a session under policy v1 that lands in AwaitingReview.
+    let service_v1 = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal.clone(),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default());
+
+    let approval = env.sign_approval(
+        "owner/repo",
+        "main",
+        "needs review",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let run_resp = service_v1
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "needs review".into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    let awaiting_result = match run_resp {
+        DaemonResponse::Ok(res) => *res,
+        other => panic!("expected Ok awaiting_review, got {other:?}"),
+    };
+    let awaiting_op_id = awaiting_result.operation_id.unwrap();
+    assert_eq!(
+        journal.get_status(&awaiting_op_id).await.unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 2. Also seed a ManualReconciliationRequired row under policy v1 using DelayedPollExecutor.
+    let delayed_exec = Arc::new(DelayedPollExecutor::new());
+    let service_v1_seed = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal.clone(),
+        env.worker_kms.clone(),
+        delayed_exec.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+    let seeded = seed_manual_reconciliation_rows(&env, &service_v1_seed, 1).await;
+    let (reconcile_op_id, _) = &seeded[0];
+
+    // 3. Restart daemon with rotated policy v2.
+    let rotated_policy = ContentHash::hash(b"v2-rotated-policy");
+    let service_v2 = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        rotated_policy,
+        journal.clone(),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy::default());
+
+    // Reconcile under rotated policy must fail closed without committing.
+    match service_v2.handle_reconcile().await {
+        DaemonResponse::Reconciled { outcomes } => {
+            assert_eq!(outcomes.len(), 1);
+            assert!(
+                matches!(
+                    &outcomes[0],
+                    ReconcileOutcome::RequiresOperatorResolution { reason, .. }
+                        if reason.contains("policy_digest")
+                ),
+                "expected policy_digest rejection, got {:?}",
+                outcomes[0]
+            );
+        }
+        other => panic!("expected Reconciled, got {other:?}"),
+    }
+    assert_eq!(
+        journal.get_status(reconcile_op_id).await.unwrap(),
+        Some(Status::ManualReconciliationRequired)
+    );
+
+    // Promote under rotated policy must fail closed with policy_mismatch.
+    let promo_approval = env.sign_promotion(
+        &awaiting_op_id,
+        &awaiting_result.wer.record_hash,
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    match service_v2
+        .handle_promote(PromoteRequest {
+            operation_id: awaiting_op_id.to_hex(),
+            approvals: vec![promo_approval],
+        })
+        .await
+    {
+        DaemonResponse::Error { code, .. } => assert_eq!(code, "policy_mismatch"),
+        other => panic!("expected policy_mismatch error, got {other:?}"),
+    }
+    assert_eq!(
+        journal.get_status(&awaiting_op_id).await.unwrap(),
+        Some(Status::AwaitingReview)
+    );
+}
+
+#[tokio::test]
 async fn reconcile_remote_failed_authorizes_manual_reconciliation_or_quarantines_legacy_row() {
     let env = TestEnv::new("reconcile-failed-gate");
     let service = env.build_service().await.unwrap();
@@ -2895,6 +3338,49 @@ async fn reconcile_remote_failed_authorizes_manual_reconciliation_or_quarantines
 }
 
 #[tokio::test]
+async fn stranded_admitted_row_expires_via_handle_reconcile() {
+    let env = TestEnv::new("stranded-admitted-expiry");
+    let raw_journal = Arc::new(SqliteJournal::open(&env.journal_path).unwrap());
+
+    let op = ContentHash::hash(b"op-stranded-admitted");
+    let params = ContentHash::hash(b"params-stranded-admitted");
+    let expired_at = Timestamp::now().0 - 30;
+    raw_journal
+        .admit_operation_with_payload(
+            op,
+            params,
+            b"{\"repo\":\"o/r\"}".to_vec(),
+            expired_at,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(raw_journal.get_status(&op).unwrap(), Some(Status::Admitted));
+
+    let journal = Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap());
+    let service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        journal.clone(),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap();
+
+    // DaemonService::try_new already invokes expire_stale_leases_now(), transitioning the
+    // expired Admitted row to Failed and appending an audit record.
+    assert_eq!(raw_journal.get_status(&op).unwrap(), Some(Status::Failed));
+    let events = raw_journal.list_events(&op).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.from_status == Some(Status::Admitted) && e.to_status == Status::Failed));
+    assert_eq!(service.startup_quarantined_count(), 0);
+}
+
+#[tokio::test]
 async fn reconcile_failed_remote_session_resumes_quarantined_row_through_containment_gate() {
     // 1. Authorized quarantined row with RemoteSessionStatus::Failed resumes through
     //    ContainmentGate::authorize_reconciliation and transitions to Failed.
@@ -3004,7 +3490,7 @@ async fn reconcile_failed_remote_session_resumes_quarantined_row_through_contain
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("reconcile-veto-{}.sock", std::process::id()));
-    let _ = spawn_safety_plane_server(
+    let _veto_server = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,

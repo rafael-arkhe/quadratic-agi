@@ -117,6 +117,30 @@ python3 scripts/check_telemetry_deps.py
 
 Os 14 crates Rust P2P (L1–L4) e os 5 serviços P2P (`omninode`, `hyperspace-node`, `governance-sidecar`, `l4-governance-gateway`, `petals-relay`) são mantidos de forma canônica em `arkhe-agi-p2p/` neste repositório (`rafael-arkhe/quadratic-agi:arkhe-agi-p2p`, licença `MIT`), conforme `architecture-registry.toml`, com CI ativo em `.github/workflows/p2p-ci.yml`, `.github/workflows/l1-consensus.yml` e `.github/workflows/l4-governance.yml`. A propriedade dos contratos Solidity P2P permanece exclusivamente em `rafael-arkhe/arkhe-chain:contracts/p2p`.
 
+## Verificação em Camadas (`p2p-ci`)
+
+Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
+
+### Portão Rápido de Pull Request (`rust-check` e `ts-check`, bloqueantes)
+
+Antes de abrir um pull request que altere `arkhe-agi-p2p/**`, execute localmente as verificações determinísticas de Rust e TypeScript:
+
+```bash
+cd arkhe-agi-p2p
+
+# Verificações Rust (formatação, clippy, compilação e testes)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace
+cargo test --workspace
+
+# Verificações TypeScript (Turbo lint, build e test)
+pnpm install --no-frozen-lockfile
+pnpm run lint
+pnpm run build
+pnpm run test
+```
+
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
 Toda edição ou criação de workflows do GitHub Actions neste repositório deve seguir as regras obrigatórias abaixo:

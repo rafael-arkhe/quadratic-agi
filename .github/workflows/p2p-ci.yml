@@ -20,6 +20,19 @@ permissions:
   contents: read
 
 jobs:
+  evm-p2p-parity:
+    name: Paridade de Contratos EVM e payment.rs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar paridade dos contratos EVM e payment.rs
+        run: python3 tools/scripts/check_evm_p2p_parity.py
+
   rust-check:
     name: Rust Workspace Check & Test
     runs-on: ubuntu-latest

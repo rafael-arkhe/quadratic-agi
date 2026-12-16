@@ -996,7 +996,7 @@ fn fips204_registry_matches_index_and_spec() {
     let spec_path = root.join("spec/fips-204-contexts-v1.md");
     let spec = fs::read_to_string(&spec_path).expect("leitura de spec/fips-204-contexts-v1.md");
 
-    let mut spec_hex_rows = Vec::new();
+    let mut spec_rows = Vec::new();
     for line in spec.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('|')
@@ -1013,12 +1013,12 @@ fn fips204_registry_matches_index_and_spec() {
                 .trim_matches('`')
                 .parse()
                 .expect("comprimento em bytes deve ser inteiro válido");
-            spec_hex_rows.push((id_cell, hex_cell, len_cell));
+            spec_rows.push((id_cell, hex_cell, len_cell));
         }
     }
 
     assert_eq!(
-        spec_hex_rows.len(),
+        spec_rows.len(),
         Fips204Context::ALL.len(),
         "spec/fips-204-contexts-v1.md deve listar exatamente {} linhas na tabela de contextos",
         Fips204Context::ALL.len()
@@ -1030,7 +1030,7 @@ fn fips204_registry_matches_index_and_spec() {
         let expected_hex = hex::encode(bytes);
 
         let entry = &index.fips204_contexts[idx];
-        let (spec_id, spec_hex, spec_len) = &spec_hex_rows[idx];
+        let (spec_id, spec_hex, spec_len) = &spec_rows[idx];
         assert_eq!(
             &entry.id, spec_id,
             "id divergente em tests/vectors/index.json[{idx}]"
