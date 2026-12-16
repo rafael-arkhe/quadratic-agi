@@ -21,8 +21,9 @@ pub use classifier::{
 };
 pub use ipc::{
     bind_sidecar_unix_listener, build_sidecar_health_registry, run_sidecar_unix_server,
-    run_sidecar_unix_server_with_shutdown, UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT,
-    DEFAULT_SIDECAR_DRAIN_TIMEOUT, DEFAULT_SIDECAR_TIMEOUT,
+    run_sidecar_unix_server_with_peer_auth, run_sidecar_unix_server_with_shutdown, PeerAuthPolicy,
+    UnixSafetyPlaneClient, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+    DEFAULT_SIDECAR_TIMEOUT,
 };
 pub use lease::{
     LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
@@ -47,6 +48,60 @@ pub enum SidecarError {
     InvalidFrame(usize),
     #[error("sidecar blocking evaluation task failed: {0}")]
     BlockingTaskFailed(String),
+    #[error("sidecar lease configuration invalid: {0}")]
+    InvalidLeaseConfig(String),
+    #[error("sidecar peer authentication failed: {0}")]
+    PeerAuthFailed(String),
+}
+
+/// Resolves mandatory `SafetyEpochLeaseVerifier` startup configuration from CLI flags
+/// or environment variables, failing closed if either `--lease-path` / `ARKHE_SAFETY_LEASE_PATH`
+/// or `--lease-verifying-key-hex` / `ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX` is absent.
+pub fn resolve_sidecar_lease_verifier(
+    cli_lease_path: Option<std::path::PathBuf>,
+    cli_lease_verifying_key_hex: Option<String>,
+    cli_lease_key_id: Option<String>,
+) -> Result<Arc<SafetyEpochLeaseVerifier>, SidecarError> {
+    let lease_path = cli_lease_path
+        .or_else(|| {
+            std::env::var(SAFETY_LEASE_BUS_PATH_ENV)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .ok_or_else(|| {
+            SidecarError::InvalidLeaseConfig(
+                "--lease-path ou ARKHE_SAFETY_LEASE_PATH é obrigatório (fail-closed)".into(),
+            )
+        })?;
+    let vk_hex = cli_lease_verifying_key_hex
+        .or_else(|| std::env::var("ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            SidecarError::InvalidLeaseConfig(
+                "--lease-verifying-key-hex ou ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX é obrigatório (fail-closed)"
+                    .into(),
+            )
+        })?;
+    let lease_key_id = cli_lease_key_id
+        .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "lease-signer-v1".to_string());
+    let vk_vec = hex::decode(vk_hex.trim())
+        .map_err(|e| SidecarError::InvalidLeaseConfig(format!("lease_verifying_key_hex inválido: {e}")))?;
+    let vk_bytes: [u8; 32] = vk_vec.try_into().map_err(|v: Vec<u8>| {
+        SidecarError::InvalidLeaseConfig(format!(
+            "lease_verifying_key_hex deve ter 32 bytes (recebido {})",
+            v.len()
+        ))
+    })?;
+    let vk = VerifyingKey::from_bytes(&vk_bytes).map_err(|e| {
+        SidecarError::InvalidLeaseConfig(format!("chave pública Ed25519 de lease inválida: {e}"))
+    })?;
+    Ok(Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key(lease_key_id, vk)
+            .with_bus(SharedMemoryLeaseBus::new(lease_path)),
+    ))
 }
 
 /// Comando IPC de verificação de prontidão/saúde do sidecar (CG-7, somente UDS).

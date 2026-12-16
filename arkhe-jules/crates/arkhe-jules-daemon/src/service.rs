@@ -4,14 +4,14 @@ use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
     HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
-    RunSessionResult, Timestamp, WorkIntent, WorkIntentType,
+    RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{AdmissionResult, JournalEntry, JournalError, LeaseToken, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, safety_clearance_evidence_hash, targets_safety_plane_override,
-    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, Evidence,
-    GateDecision, InMemoryEvidenceStore, SignerAttestation, SignerRole, TrustRootError,
-    TrustRootManifest, TrustedKeyRegistry,
+    safety_clearance_evidence_hash, targets_safety_plane_override,
+    verify_session_attestation_quote, ContainmentGate, ContainmentGateInitError,
+    ContainmentRejection, DispatchPermit, Evidence, GateDecision, InMemoryEvidenceStore,
+    SignerAttestation, SignerRole, TrustRootError, TrustRootManifest, TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_safety_sidecar::AsyncSafetyPlane;
@@ -32,6 +32,30 @@ use tokio::task::JoinSet;
 
 /// Default per-session timeout used when polling remote sessions during reconciliation.
 pub const DEFAULT_RECONCILE_POLL_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn verified_attestation_payload(
+    raw: Option<&str>,
+    session_name: &str,
+    diff: &str,
+    keys: &TrustedKeyRegistry,
+) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "attestation_absent".to_string();
+    };
+    let Ok(quote) = serde_json::from_str::<SessionAttestationQuote>(trimmed) else {
+        return "attestation_absent".to_string();
+    };
+    let diff_digest = ContentHash::hash(diff.as_bytes());
+    if verify_session_attestation_quote(&quote, session_name, diff_digest, keys, Timestamp::now())
+        .is_ok()
+    {
+        quote
+            .canonical_json()
+            .unwrap_or_else(|_| "attestation_absent".to_string())
+    } else {
+        "attestation_absent".to_string()
+    }
+}
 
 /// Default maximum number of journal rows reconciled concurrently during crash recovery.
 pub const DEFAULT_RECONCILE_CONCURRENCY: usize = 8;
@@ -845,6 +869,7 @@ pub struct DaemonService {
     executor: Arc<dyn SessionExecutor>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
     review_policy: ReviewPolicy,
+    promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
     reconcile_sweep_interval: Duration,
@@ -1020,6 +1045,7 @@ impl DaemonService {
             executor,
             safety_plane,
             review_policy,
+            promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
@@ -1055,6 +1081,11 @@ impl DaemonService {
     pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
         self.review_policy = review_policy;
         self.sync_actor_config();
+        self
+    }
+
+    pub fn with_promotion_min_signers(mut self, min_signers: usize) -> Self {
+        self.promotion_min_signers = min_signers.max(1);
         self
     }
 
@@ -1649,14 +1680,19 @@ impl DaemonService {
     ) -> DaemonResponse {
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
 
-        let recorded_attestation = "attestation_absent";
+        let recorded_attestation = verified_attestation_payload(
+            executed.vm_attestation.as_deref(),
+            &executed.session_name,
+            &executed.diff,
+            &self.keys,
+        );
 
         let record = match JulesWorkerRecord::from_session(
             executed.session_name.clone(),
             &executed.plan,
             &executed.diff,
             &executed.tests,
-            recorded_attestation,
+            &recorded_attestation,
             executed.completed_at,
             op_id,
         ) {
@@ -1985,6 +2021,45 @@ impl DaemonService {
             };
         }
 
+        let mut parsed_approvals = Vec::with_capacity(req.approvals.len());
+        let mut approver_ids = Vec::with_capacity(req.approvals.len());
+        let mut seen_approver_ids = HashSet::new();
+        for approval in &req.approvals {
+            let key_id = approval.key_id.trim();
+            if key_id.is_empty() {
+                return DaemonResponse::Error {
+                    code: "invalid_approval_signature".into(),
+                    message: "approval key_id must be non-empty".into(),
+                };
+            }
+            let sig_bytes = match hex::decode(approval.signature_hex.trim()) {
+                Ok(bytes) if bytes.len() == 64 => bytes,
+                Ok(bytes) => {
+                    return DaemonResponse::Error {
+                        code: "invalid_approval_signature".into(),
+                        message: format!(
+                            "approval signature for '{}' must be 64 bytes (got {})",
+                            key_id,
+                            bytes.len()
+                        ),
+                    };
+                }
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        code: "invalid_approval_signature".into(),
+                        message: format!("invalid hex approval signature for '{}': {err}", key_id),
+                    };
+                }
+            };
+            if seen_approver_ids.insert(key_id.to_string()) {
+                approver_ids.push(key_id.to_string());
+            }
+            parsed_approvals.push(SignerAttestation {
+                key_id: key_id.to_string(),
+                signature: sig_bytes,
+            });
+        }
+
         let entry = match self.journal.get_entry(&op_id).await {
             Ok(Some(entry)) => entry,
             Ok(None) => {
@@ -2061,13 +2136,180 @@ impl DaemonService {
         }
 
         let policy_digest = self.policy_digest;
-        let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
-
-        let _ = promo_hash;
-        return DaemonResponse::Error {
-            code: "promotion_rejected".into(),
-            message: "promotion must be authorized via ContainmentGate::authorize_promotion".into(),
+        let Some(lease_id) = entry.lease_id.as_deref() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing lease_id"),
+            };
         };
+        let lease_token = match LeaseToken::from_persisted(lease_id) {
+            Ok(token) => token,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_corrupt".into(),
+                    message: format!("operation {op_id} has invalid persisted lease_id: {err}"),
+                };
+            }
+        };
+
+        let Some(req_bytes) = entry.request_payload.as_deref() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing stored request_payload"),
+            };
+        };
+        let stored_req: StoredDaemonRequest = match serde_json::from_slice(req_bytes) {
+            Ok(r) => r,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_corrupt".into(),
+                    message: format!("failed to decode stored request_payload: {err}"),
+                };
+            }
+        };
+        if stored_req.policy_digest != policy_digest {
+            return DaemonResponse::Error {
+                code: "policy_digest_mismatch".into(),
+                message: format!(
+                    "operation {op_id} stored request policy_digest {} differs from active daemon policy_digest {policy_digest}",
+                    stored_req.policy_digest
+                ),
+            };
+        }
+        let intent = stored_req.to_intent();
+        if intent.operation_id() != op_id || intent.parameters_digest() != entry.parameters_digest {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} stored request_payload digest mismatch"),
+            };
+        }
+        if targets_safety_plane_override(&intent) {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: format!(
+                    "promotion gate rejected: {}",
+                    ContainmentRejection::RejectedAuthorityViolation
+                ),
+            };
+        }
+
+        // Obtain fresh SafetyClearance from the independent safety plane before promotion.
+        let clearance = match self
+            .safety_plane
+            .evaluate_intent(&intent, &policy_digest)
+            .await
+        {
+            Ok(clearance) => clearance,
+            Err(rejection) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("promotion safety-plane evaluation failed: {rejection}"),
+                };
+            }
+        };
+
+        let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
+        let store = Arc::new(InMemoryEvidenceStore::new());
+        store.insert(
+            result.wer.record_hash,
+            Evidence::WorkerExecution(result.wer.clone()),
+        );
+        store.insert(
+            promo_hash,
+            Evidence::Approval {
+                record_hash: promo_hash,
+                operation_id: op_id,
+                approvals: parsed_approvals,
+            },
+        );
+
+        let keys_for_gate = self.keys.clone();
+        let intent_for_gate = intent.clone();
+        let wer_for_gate = result.wer.clone();
+        let promotion_min_signers = self.promotion_min_signers;
+        let gate_decision = match self
+            .journal
+            .run_with_writer(move |journal| {
+                let gate = ContainmentGate::try_new(
+                    policy_digest,
+                    Box::new(
+                        JulesPolicy::new(policy_digest)
+                            .with_promotion_min_signers(promotion_min_signers),
+                    ),
+                    store,
+                    journal.clone(),
+                    keys_for_gate,
+                )?;
+                Ok::<_, ContainmentGateInitError>(gate.authorize_promotion(
+                    &intent_for_gate,
+                    &lease_token,
+                    &clearance,
+                    &wer_for_gate,
+                    promo_hash,
+                ))
+            })
+            .await
+        {
+            Ok(Ok(decision)) => decision,
+            Ok(Err(err)) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("containment gate initialization failed: {err}"),
+                };
+            }
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        match gate_decision {
+            GateDecision::Allow { .. } => {}
+            GateDecision::Reject(rejection) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("promotion containment gate rejected: {rejection}"),
+                };
+            }
+            GateDecision::Permit(_) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: "unexpected Permit decision during promotion phase".into(),
+                };
+            }
+        }
+
+        result.operation_id = Some(op_id);
+        result.policy_digest = Some(policy_digest);
+        result.lifecycle_status = Some("completed".into());
+        result.promoted = true;
+        result.approved_by = Some(approver_ids.join(","));
+        result.promotion_approval_hash = Some(promo_hash);
+
+        let promoted_bytes = match serde_json::to_vec(&result) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "serialization_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        if let Err(err) = self
+            .journal
+            .promote_to_completed(op_id, lease_id, promoted_bytes)
+            .await
+        {
+            return DaemonResponse::Error {
+                code: "journal_error".into(),
+                message: err.to_string(),
+            };
+        }
+
+        DaemonResponse::Ok(Box::new(result))
     }
 }
 
@@ -2344,14 +2586,19 @@ impl ReconcileRowContext {
                 }
             }
             RemoteSessionStatus::Completed(executed) => {
-                let recorded_attestation = "attestation_absent";
+                let recorded_attestation = verified_attestation_payload(
+                    executed.vm_attestation.as_deref(),
+                    &executed.session_name,
+                    &executed.diff,
+                    &self.keys,
+                );
 
                 let record = match JulesWorkerRecord::from_session(
                     executed.session_name.clone(),
                     &executed.plan,
                     &executed.diff,
                     &executed.tests,
-                    recorded_attestation,
+                    &recorded_attestation,
                     executed.completed_at,
                     op_id,
                 ) {

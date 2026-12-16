@@ -54,12 +54,12 @@ enum Cmd {
         /// Identificador operation_id (32 bytes em hex) da operação em AwaitingReview.
         #[arg(long)]
         operation_id: String,
-        /// Identificador do signatário confiável de aprovação pós-execução.
-        #[arg(long)]
-        approval_signer: String,
-        /// Assinatura Ed25519 (64 bytes em hex) sobre o payload canônico de promoção.
-        #[arg(long)]
-        approval_signature: String,
+        /// Identificador(es) de signatário(s) confiável(is) de aprovação pós-execução (pode repetir).
+        #[arg(long = "approval-signer", required = true)]
+        approval_signers: Vec<String>,
+        /// Assinatura(s) Ed25519 (64 bytes em hex) sobre o payload canônico de promoção (pode repetir).
+        #[arg(long = "approval-signature", required = true)]
+        approval_signatures: Vec<String>,
         /// Caminho do socket Unix do arkhe-jules-daemon (ou ARKHE_JULES_SOCKET).
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -119,17 +119,29 @@ fn build_run_request(
 
 fn build_promote_request(
     operation_id: String,
-    approval_signer: String,
-    approval_signature: String,
+    approval_signers: Vec<String>,
+    approval_signatures: Vec<String>,
 ) -> Result<DaemonRequest> {
     decode_fixed_hex::<32>(&operation_id, "operation_id")?;
-    decode_fixed_hex::<64>(&approval_signature, "approval_signature")?;
+    if approval_signers.is_empty() || approval_signers.len() != approval_signatures.len() {
+        anyhow::bail!(
+            "--approval-signer e --approval-signature devem ser informados em pares não vazios"
+        );
+    }
+    let mut approvals = Vec::with_capacity(approval_signers.len());
+    for (signer, signature) in approval_signers.into_iter().zip(approval_signatures) {
+        if signer.trim().is_empty() {
+            anyhow::bail!("--approval-signer não pode ser vazio");
+        }
+        decode_fixed_hex::<64>(&signature, "approval_signature")?;
+        approvals.push(ApprovalSubmission {
+            key_id: signer.trim().to_string(),
+            signature_hex: signature.trim().to_string(),
+        });
+    }
     Ok(DaemonRequest::Promote(PromoteRequest {
         operation_id: operation_id.trim().to_string(),
-        approval: ApprovalSubmission {
-            key_id: approval_signer,
-            signature_hex: approval_signature.trim().to_string(),
-        },
+        approvals,
     }))
 }
 
@@ -236,12 +248,12 @@ async fn main() -> Result<()> {
         }
         Cmd::Promote {
             operation_id,
-            approval_signer,
-            approval_signature,
+            approval_signers,
+            approval_signatures,
             socket,
         } => {
             let socket_path = resolve_socket_path(socket);
-            let req = build_promote_request(operation_id, approval_signer, approval_signature)?;
+            let req = build_promote_request(operation_id, approval_signers, approval_signatures)?;
             let result = execute_run_via_daemon(&socket_path, &req).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }

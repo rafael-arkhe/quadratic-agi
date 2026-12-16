@@ -2,13 +2,13 @@ use anyhow::{Context, Result};
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    bind_sidecar_unix_listener, run_sidecar_unix_server_with_shutdown, SafetyEpochLeaseVerifier,
-    SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_CLEARANCE_TTL_SECS,
-    DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+    bind_sidecar_unix_listener, resolve_sidecar_lease_verifier,
+    run_sidecar_unix_server_with_peer_auth, PeerAuthPolicy, SafetyPlaneSidecar,
+    DEFAULT_CLEARANCE_TTL_SECS, DEFAULT_SIDECAR_DRAIN_TIMEOUT,
 };
 use arkhe_supervisor::ShutdownToken;
 use clap::Parser;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,6 +46,9 @@ struct SidecarCli {
     /// Chave pública Ed25519 (32 bytes hex) para verificar `SafetyEpochLease`.
     #[arg(long)]
     lease_verifying_key_hex: Option<String>,
+    /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
+    #[arg(long = "allowed-peer-uid")]
+    allowed_peer_uids: Vec<u32>,
 }
 
 fn decode_32_hex(input: &str, label: &str) -> Result<[u8; 32]> {
@@ -92,32 +95,11 @@ async fn main() -> Result<()> {
         (None, None) => PinnedSemanticClassifier::load_default()?,
     };
 
-    let lease_path = cli
-        .lease_path
-        .or_else(|| {
-            std::env::var("ARKHE_SAFETY_LEASE_PATH")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-        })
-        .context("--lease-path ou ARKHE_SAFETY_LEASE_PATH é obrigatório (fail-closed)")?;
-    let vk_hex = cli
-        .lease_verifying_key_hex
-        .or_else(|| std::env::var("ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX").ok())
-        .filter(|s| !s.trim().is_empty())
-        .context("--lease-verifying-key-hex ou ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX é obrigatório (fail-closed)")?;
-    let lease_key_id = cli
-        .lease_key_id
-        .or_else(|| std::env::var("ARKHE_LEASE_KEY_ID").ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "lease-signer-v1".to_string());
-    let vk_bytes = decode_32_hex(&vk_hex, "lease_verifying_key_hex")?;
-    let vk = VerifyingKey::from_bytes(&vk_bytes)
-        .map_err(|e| anyhow::anyhow!("chave pública Ed25519 de lease inválida: {e}"))?;
-    let verifier = Arc::new(
-        SafetyEpochLeaseVerifier::with_single_key(lease_key_id, vk)
-            .with_bus(SharedMemoryLeaseBus::new(lease_path)),
-    );
+    let verifier = resolve_sidecar_lease_verifier(
+        cli.lease_path,
+        cli.lease_verifying_key_hex,
+        cli.lease_key_id,
+    )?;
     let sidecar = Arc::new(SafetyPlaneSidecar::new(
         cli.key_id,
         signing_key,
@@ -126,6 +108,15 @@ async fn main() -> Result<()> {
         verifier,
     ));
 
+    let peer_auth = if cli.allowed_peer_uids.is_empty() {
+        Arc::new(
+            PeerAuthPolicy::current_process_uid()
+                .context("falha ao determinar UID do processo atual para SO_PEERCRED")?,
+        )
+    } else {
+        Arc::new(PeerAuthPolicy::from_uids(cli.allowed_peer_uids))
+    };
+
     let listener = bind_sidecar_unix_listener(&cli.socket)?;
     tracing::info!(
         socket = %cli.socket.display(),
@@ -133,9 +124,10 @@ async fn main() -> Result<()> {
         "arkhe-jules-safety-sidecar pronto em modo isolado sem rede"
     );
 
-    let report = run_sidecar_unix_server_with_shutdown(
+    let report = run_sidecar_unix_server_with_peer_auth(
         listener,
         sidecar,
+        peer_auth,
         ShutdownToken::with_os_signals(),
         DEFAULT_SIDECAR_DRAIN_TIMEOUT,
     )

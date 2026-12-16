@@ -1,7 +1,8 @@
 use arkhe_jules_core::{
-    extract_modified_paths_from_diff, normalize_diff_path, ContentHash, VerificationBundle,
+    extract_modified_paths_from_diff, normalize_diff_path, ContentHash, SessionAttestationQuote,
+    Timestamp, VerificationBundle,
 };
-use arkhe_jules_kernel::{SignerRole, TrustedKeyRegistry};
+use arkhe_jules_kernel::{verify_session_attestation_quote, SignerRole, TrustedKeyRegistry};
 use arkhe_jules_worker::JulesWorkerRecord;
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +253,26 @@ impl ReviewRouter {
             &bundle.modified_paths,
             &self.policy.protected_path_patterns,
         ) {
+            return ReviewDecision::ReviewRequired;
+        }
+
+        // Fail closed: AutoAccept requires a cryptographically verified SessionAttestationQuote
+        // bound to this session_id, diff_digest, and a SignerRole::Verifier key in keys.
+        let Some(raw_quote) = raw_attestation.map(str::trim).filter(|s| !s.is_empty()) else {
+            return ReviewDecision::ReviewRequired;
+        };
+        let Ok(quote) = serde_json::from_str::<SessionAttestationQuote>(raw_quote) else {
+            return ReviewDecision::ReviewRequired;
+        };
+        if verify_session_attestation_quote(
+            &quote,
+            &record.session_id,
+            record.diff_digest,
+            keys,
+            Timestamp::now(),
+        )
+        .is_err()
+        {
             return ReviewDecision::ReviewRequired;
         }
 
