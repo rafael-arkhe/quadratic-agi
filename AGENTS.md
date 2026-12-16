@@ -28,6 +28,22 @@ python3 ../arkhe/tools/scripts/ci_supply_chain_guard.py --repo-root .
 zizmor --offline .github/workflows
 ```
 
+## Validação Local de Workspaces Cargo (`Cargo.toml`)
+
+Antes de abrir um pull request que altere `Cargo.toml`, `Cargo.lock` ou qualquer manifesto `**/Cargo.toml`, valide a resolução do workspace raiz, a declaração de membros/exclusões e a cobertura de CI localmente a partir da raiz do repositório:
+
+```bash
+cargo metadata --no-deps --manifest-path Cargo.toml --format-version 1
+python3 scripts/check_arkhe_workspace_members.py
+python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+```
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute também o validador centralizado de workspaces Cargo:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_cargo_workspaces.py --repo-root .
+```
+
 ## Validação Local de Workflows e Filtros de Caminhos Cargo (`.github/workflows/**`)
 
 Workflow de CI: `.github/workflows/workflow-lint.yml` (job `workflow-lint`, fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
