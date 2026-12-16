@@ -10,6 +10,7 @@ on:
       - "arkhe-t1/**"
       - "arkhe-t2/**"
       - "arkhe-t3/**"
+      - "arkhe-t4/**"
       - "spec/**"
       - "arkhe/docs/MATURITY-CRITERIA.md"
       - ".github/workflows/ci-t0.yml"
@@ -21,7 +22,7 @@ permissions:
 
 jobs:
   verify_t0:
-    name: Verify Arkhe T0/T1/T2/T3 Manifests and Signatures
+    name: Verify Arkhe T0/T1/T2/T3/T4 Manifests and Signatures
     runs-on: ubuntu-latest
 
     steps:
@@ -47,10 +48,10 @@ jobs:
         run: |
           ./arkhe-t0/check_sealed_diff.sh --base-ref "origin/${{ github.base_ref }}" --head-ref HEAD
 
-      - name: Run T0 verification (with T3 amendment chain)
+      - name: Run T0 verification (with T4 amendment chain)
         run: |
           cd arkhe-t0
-          ./verify_t0.sh --superseded-by ../arkhe-t3/T3.json
+          ./verify_t0.sh --superseded-by ../arkhe-t4/T4.json
 
       - name: Run T1 amendment verification
         run: |
@@ -62,10 +63,15 @@ jobs:
           cd arkhe-t2
           ./verify_t0.sh
 
-      - name: Run T3 amendment verification
+      - name: Run T3 amendment verification (with T4 amendment chain)
         run: |
           cd arkhe-t3
+          ./verify_t0.sh --superseded-by ../arkhe-t4/T4.json
+
+      - name: Run T4 amendment verification
+        run: |
+          cd arkhe-t4
           ./verify_t0.sh
 
-      - name: Run T0/T1/T2/T3 verification regression tests
+      - name: Run T0/T1/T2/T3/T4 verification regression tests
         run: ./arkhe-t0/test_verify_t0.sh

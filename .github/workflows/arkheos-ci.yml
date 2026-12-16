@@ -244,6 +244,7 @@ jobs:
             bash -euo pipefail -c '
               python3 tools/check-reprotest-allowlist.py validate
               PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --fail-on-empty)
+            '
 
       - name: Discover Debian packages (fail-closed)
         id: discover
@@ -314,11 +315,10 @@ jobs:
             fi
           done <<< "$PACKAGES"
 
-              if [ "$FAILED" -ne 0 ]; then
-                echo "::error::One or more packages failed reprotest without an active allowlist entry."
-                exit 1
-              fi
-            '
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::One or more packages failed reprotest without an active allowlist entry."
+            exit 1
+          fi
 
       - name: Upload diffoscope reports
         if: failure()
