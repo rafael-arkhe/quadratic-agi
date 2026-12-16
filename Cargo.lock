@@ -351,7 +351,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-crypto",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-verify-primitives",
  "blake3",
  "ed25519-dalek",
@@ -368,13 +368,11 @@ dependencies = [
 name = "arkhe-evidence-client"
 version = "0.1.0"
 dependencies = [
- "arkhe-mmr 0.2.0",
+ "arkhe-evidence-verify",
  "blake3",
- "der 0.7.10",
  "ed25519-dalek",
  "fips204",
  "hex",
- "p256 0.13.2",
  "rand 0.8.8",
  "rcgen",
  "rustls",
@@ -382,10 +380,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
  "thiserror 1.0.69",
- "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -413,6 +408,24 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "arkhe-evidence-verify"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
+dependencies = [
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b)",
+ "arkhe-pqc-core",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "subtle",
+ "thiserror 1.0.69",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -503,6 +516,7 @@ dependencies = [
  "arkhe-jules-verifier",
  "arkhe-jules-worker",
  "arkhe-jules-wormgraph",
+ "arkhe-safety-protocol",
  "arkhe-telemetry",
  "async-trait",
  "chrono",
@@ -572,6 +586,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-jules-core",
  "arkhe-jules-kernel",
+ "arkhe-safety-protocol",
  "arkhe-supervisor",
  "async-trait",
  "clap",
@@ -622,7 +637,7 @@ name = "arkhe-jules-wormgraph"
 version = "0.1.0"
 dependencies = [
  "arkhe-jules-core",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "hex",
 ]
 
@@ -640,6 +655,16 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "arkhe-mmr"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=d6685ce3cceba6e338a74e7529ef708ee28d0a0b#d6685ce3cceba6e338a74e7529ef708ee28d0a0b"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
 ]
 
 [[package]]
@@ -695,6 +720,19 @@ source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b
 dependencies = [
  "arkhe-safety-core",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "arkhe-safety-protocol"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=5834bac68bf8f543b1c29929b5fa88da4e352cbb#5834bac68bf8f543b1c29929b5fa88da4e352cbb"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3282,7 +3320,7 @@ dependencies = [
  "arkhe-evidence-service",
  "arkhe-governance",
  "arkhe-l10n",
- "arkhe-mmr 0.2.0",
+ "arkhe-mmr 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-rfc0002-attestation",
  "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=137a0be12491696a2005e636ef8ae7aee22590bd)",
  "arkhe-verify",
