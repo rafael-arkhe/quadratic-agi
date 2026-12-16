@@ -2,31 +2,11 @@ name: CI Python Consumer (quadratic-agi)
 
 on:
   push:
-    paths:
-      - "pyproject.toml"
-      - ".github/workflows/ci-python.yml"
-      - "packages/agi-core/**"
-      - "packages/agi-n1-stages/**"
-      - "tests/unit/**"
-      - "tests/test_agi_n1_stages_and_m6.py"
-      - "tests/test_agi_n1_governance_compliance.py"
-      - "scripts/verify_proposal_receipt.py"
-      - "scripts/verify_agi_n1_receipts.py"
-      - "scripts/verify_m6_compliance.py"
-      - "scripts/verify_agi_n1_compliance.py"
+    branches:
+      - main
+      - create-quadratic-agi-repo-10910192364603196741
   pull_request:
-    paths:
-      - "pyproject.toml"
-      - ".github/workflows/ci-python.yml"
-      - "packages/agi-core/**"
-      - "packages/agi-n1-stages/**"
-      - "tests/unit/**"
-      - "tests/test_agi_n1_stages_and_m6.py"
-      - "tests/test_agi_n1_governance_compliance.py"
-      - "scripts/verify_proposal_receipt.py"
-      - "scripts/verify_agi_n1_receipts.py"
-      - "scripts/verify_m6_compliance.py"
-      - "scripts/verify_agi_n1_compliance.py"
+  merge_group:
   workflow_dispatch:
 
 concurrency:
@@ -49,6 +29,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Validate Python syntax across repository
+        run: python3 -m compileall -q packages scripts tools tests
 
       - name: Install pinned Ruff
         run: python -m pip install --no-cache-dir ruff==0.17.6
