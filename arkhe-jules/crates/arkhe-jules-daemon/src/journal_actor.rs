@@ -43,6 +43,15 @@ enum WriteCommand {
         parameters_digest: ContentHash,
         reply: oneshot::Sender<Result<AdmissionResult, JournalError>>,
     },
+    AdmitOperationWithPayload {
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        request_payload: Vec<u8>,
+        admitted_expires_at: i64,
+        owner_id: Option<String>,
+        owner_lease_expires_at: Option<i64>,
+        reply: oneshot::Sender<Result<AdmissionResult, JournalError>>,
+    },
     SetRequestPayload {
         operation_id: ContentHash,
         payload: Vec<u8>,
@@ -76,9 +85,25 @@ enum WriteCommand {
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
+    MarkAwaitingReviewFenced {
+        operation_id: ContentHash,
+        lease: LeaseToken,
+        expected_fencing_epoch: u64,
+        expected_policy_digest: ContentHash,
+        response: Vec<u8>,
+        reply: oneshot::Sender<Result<(), JournalError>>,
+    },
     MarkCompleted {
         operation_id: ContentHash,
         lease: LeaseToken,
+        response: Vec<u8>,
+        reply: oneshot::Sender<Result<(), JournalError>>,
+    },
+    MarkCompletedFenced {
+        operation_id: ContentHash,
+        lease: LeaseToken,
+        expected_fencing_epoch: u64,
+        expected_policy_digest: ContentHash,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -93,6 +118,14 @@ enum WriteCommand {
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
+    MarkFailedWithReasonFenced {
+        operation_id: ContentHash,
+        lease: LeaseToken,
+        expected_fencing_epoch: u64,
+        expected_policy_digest: ContentHash,
+        reason: String,
+        reply: oneshot::Sender<Result<(), JournalError>>,
+    },
     MarkManualReconciliation {
         operation_id: ContentHash,
         lease: LeaseToken,
@@ -103,6 +136,24 @@ enum WriteCommand {
         lease: LeaseToken,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
+    },
+    ClaimReconciliationOwner {
+        operation_id: ContentHash,
+        owner_id: String,
+        now_unix_secs: i64,
+        lease_expires_at: i64,
+        reply: oneshot::Sender<Result<Option<u64>, JournalError>>,
+    },
+    ReleaseOperationOwner {
+        operation_id: ContentHash,
+        owner_id: String,
+        expected_fencing_epoch: u64,
+        reply: oneshot::Sender<Result<bool, JournalError>>,
+    },
+    QuarantineInflightOnStartup {
+        operation_id: ContentHash,
+        reason: String,
+        reply: oneshot::Sender<Result<bool, JournalError>>,
     },
     ExpireStaleLeasesNow {
         reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
@@ -132,24 +183,28 @@ enum WriteCommand {
     ReconcileToAwaitingReview {
         operation_id: ContentHash,
         proof: ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToCompleted {
         operation_id: ContentHash,
         proof: ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     ReconcileToFailed {
         operation_id: ContentHash,
         proof: ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: String,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
     PromoteToCompleted {
         operation_id: ContentHash,
         lease_id: String,
+        expected_policy_digest: ContentHash,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -255,6 +310,24 @@ impl AsyncSqliteJournal {
                                 writer_journal.admit_operation(operation_id, parameters_digest),
                             );
                         }
+                        WriteCommand::AdmitOperationWithPayload {
+                            operation_id,
+                            parameters_digest,
+                            request_payload,
+                            admitted_expires_at,
+                            owner_id,
+                            owner_lease_expires_at,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.admit_operation_with_payload(
+                                operation_id,
+                                parameters_digest,
+                                request_payload,
+                                admitted_expires_at,
+                                owner_id.as_deref(),
+                                owner_lease_expires_at,
+                            ));
+                        }
                         WriteCommand::SetRequestPayload {
                             operation_id,
                             payload,
@@ -316,6 +389,22 @@ impl AsyncSqliteJournal {
                                 response,
                             ));
                         }
+                        WriteCommand::MarkAwaitingReviewFenced {
+                            operation_id,
+                            lease,
+                            expected_fencing_epoch,
+                            expected_policy_digest,
+                            response,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.mark_awaiting_review_fenced(
+                                operation_id,
+                                &lease,
+                                expected_fencing_epoch,
+                                expected_policy_digest,
+                                response,
+                            ));
+                        }
                         WriteCommand::MarkCompleted {
                             operation_id,
                             lease,
@@ -325,6 +414,22 @@ impl AsyncSqliteJournal {
                             let _ = reply.send(writer_journal.mark_completed(
                                 operation_id,
                                 &lease,
+                                response,
+                            ));
+                        }
+                        WriteCommand::MarkCompletedFenced {
+                            operation_id,
+                            lease,
+                            expected_fencing_epoch,
+                            expected_policy_digest,
+                            response,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.mark_completed_fenced(
+                                operation_id,
+                                &lease,
+                                expected_fencing_epoch,
+                                expected_policy_digest,
                                 response,
                             ));
                         }
@@ -344,6 +449,22 @@ impl AsyncSqliteJournal {
                             let _ = reply.send(writer_journal.mark_failed_with_reason(
                                 operation_id,
                                 &lease,
+                                &reason,
+                            ));
+                        }
+                        WriteCommand::MarkFailedWithReasonFenced {
+                            operation_id,
+                            lease,
+                            expected_fencing_epoch,
+                            expected_policy_digest,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.mark_failed_with_reason_fenced(
+                                operation_id,
+                                &lease,
+                                expected_fencing_epoch,
+                                expected_policy_digest,
                                 &reason,
                             ));
                         }
@@ -368,6 +489,42 @@ impl AsyncSqliteJournal {
                                     &lease,
                                     &reason,
                                 ));
+                        }
+                        WriteCommand::ClaimReconciliationOwner {
+                            operation_id,
+                            owner_id,
+                            now_unix_secs,
+                            lease_expires_at,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.claim_reconciliation_owner(
+                                operation_id,
+                                &owner_id,
+                                now_unix_secs,
+                                lease_expires_at,
+                            ));
+                        }
+                        WriteCommand::ReleaseOperationOwner {
+                            operation_id,
+                            owner_id,
+                            expected_fencing_epoch,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.release_operation_owner(
+                                operation_id,
+                                &owner_id,
+                                expected_fencing_epoch,
+                            ));
+                        }
+                        WriteCommand::QuarantineInflightOnStartup {
+                            operation_id,
+                            reason,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                writer_journal
+                                    .quarantine_inflight_on_startup(operation_id, &reason),
+                            );
                         }
                         WriteCommand::ExpireStaleLeasesNow { reply } => {
                             let _ = reply.send(writer_journal.expire_stale_leases_now());
@@ -418,48 +575,56 @@ impl AsyncSqliteJournal {
                         WriteCommand::ReconcileToAwaitingReview {
                             operation_id,
                             proof,
+                            expected_fencing_epoch,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_awaiting_review(
                                 operation_id,
                                 &proof,
+                                expected_fencing_epoch,
                                 response,
                             ));
                         }
                         WriteCommand::ReconcileToCompleted {
                             operation_id,
                             proof,
+                            expected_fencing_epoch,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_completed(
                                 operation_id,
                                 &proof,
+                                expected_fencing_epoch,
                                 response,
                             ));
                         }
                         WriteCommand::ReconcileToFailed {
                             operation_id,
                             proof,
+                            expected_fencing_epoch,
                             reason,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.reconcile_to_failed(
                                 operation_id,
                                 &proof,
+                                expected_fencing_epoch,
                                 &reason,
                             ));
                         }
                         WriteCommand::PromoteToCompleted {
                             operation_id,
                             lease_id,
+                            expected_policy_digest,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.promote_to_completed(
                                 operation_id,
                                 &lease_id,
+                                expected_policy_digest,
                                 response,
                             ));
                         }
@@ -645,6 +810,28 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    pub async fn admit_operation_with_payload(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        request_payload: Vec<u8>,
+        admitted_expires_at: i64,
+        owner_id: Option<&str>,
+        owner_lease_expires_at: Option<i64>,
+    ) -> Result<AdmissionResult, JournalError> {
+        let owner_id = owner_id.map(ToOwned::to_owned);
+        self.send_write(|reply| WriteCommand::AdmitOperationWithPayload {
+            operation_id,
+            parameters_digest,
+            request_payload,
+            admitted_expires_at,
+            owner_id,
+            owner_lease_expires_at,
+            reply,
+        })
+        .await
+    }
+
     pub async fn set_request_payload(
         &self,
         operation_id: ContentHash,
@@ -733,6 +920,26 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    pub async fn mark_awaiting_review_fenced(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        expected_fencing_epoch: u64,
+        expected_policy_digest: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let lease = lease.clone();
+        self.send_write(|reply| WriteCommand::MarkAwaitingReviewFenced {
+            operation_id,
+            lease,
+            expected_fencing_epoch,
+            expected_policy_digest,
+            response,
+            reply,
+        })
+        .await
+    }
+
     pub async fn mark_completed(
         &self,
         operation_id: ContentHash,
@@ -743,6 +950,26 @@ impl AsyncSqliteJournal {
         self.send_write(|reply| WriteCommand::MarkCompleted {
             operation_id,
             lease,
+            response,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn mark_completed_fenced(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        expected_fencing_epoch: u64,
+        expected_policy_digest: ContentHash,
+        response: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let lease = lease.clone();
+        self.send_write(|reply| WriteCommand::MarkCompletedFenced {
+            operation_id,
+            lease,
+            expected_fencing_epoch,
+            expected_policy_digest,
             response,
             reply,
         })
@@ -780,6 +1007,27 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    pub async fn mark_failed_with_reason_fenced(
+        &self,
+        operation_id: ContentHash,
+        lease: &LeaseToken,
+        expected_fencing_epoch: u64,
+        expected_policy_digest: ContentHash,
+        reason: &str,
+    ) -> Result<(), JournalError> {
+        let lease = lease.clone();
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::MarkFailedWithReasonFenced {
+            operation_id,
+            lease,
+            expected_fencing_epoch,
+            expected_policy_digest,
+            reason,
+            reply,
+        })
+        .await
+    }
+
     pub async fn mark_manual_reconciliation(
         &self,
         operation_id: ContentHash,
@@ -805,6 +1053,79 @@ impl AsyncSqliteJournal {
         self.send_write(|reply| WriteCommand::MarkManualReconciliationWithReason {
             operation_id,
             lease,
+            reason,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn claim_reconciliation_owner(
+        &self,
+        operation_id: ContentHash,
+        owner_id: &str,
+        now_unix_secs: i64,
+        lease_expires_at: i64,
+    ) -> Result<Option<u64>, JournalError> {
+        let owner_id = owner_id.to_owned();
+        self.send_write(|reply| WriteCommand::ClaimReconciliationOwner {
+            operation_id,
+            owner_id,
+            now_unix_secs,
+            lease_expires_at,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn release_operation_owner(
+        &self,
+        operation_id: ContentHash,
+        owner_id: &str,
+        expected_fencing_epoch: u64,
+    ) -> Result<bool, JournalError> {
+        let owner_id = owner_id.to_owned();
+        self.send_write(|reply| WriteCommand::ReleaseOperationOwner {
+            operation_id,
+            owner_id,
+            expected_fencing_epoch,
+            reply,
+        })
+        .await
+    }
+
+    pub fn release_operation_owner_fire_and_forget(
+        &self,
+        operation_id: ContentHash,
+        owner_id: String,
+        expected_fencing_epoch: u64,
+    ) {
+        let Ok(tx) = self.writer_sender() else {
+            return;
+        };
+        let (reply, _rx) = oneshot::channel();
+        let cmd = WriteCommand::ReleaseOperationOwner {
+            operation_id,
+            owner_id,
+            expected_fencing_epoch,
+            reply,
+        };
+        if let Err(mpsc::error::TrySendError::Full(cmd)) = tx.try_send(cmd) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tx.send(cmd).await;
+                });
+            }
+        }
+    }
+
+    pub async fn quarantine_inflight_on_startup(
+        &self,
+        operation_id: ContentHash,
+        reason: &str,
+    ) -> Result<bool, JournalError> {
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCommand::QuarantineInflightOnStartup {
+            operation_id,
             reason,
             reply,
         })
@@ -878,12 +1199,14 @@ impl AsyncSqliteJournal {
         &self,
         operation_id: ContentHash,
         proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let proof = proof.clone();
         self.send_write(|reply| WriteCommand::ReconcileToAwaitingReview {
             operation_id,
             proof,
+            expected_fencing_epoch,
             response,
             reply,
         })
@@ -894,12 +1217,14 @@ impl AsyncSqliteJournal {
         &self,
         operation_id: ContentHash,
         proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let proof = proof.clone();
         self.send_write(|reply| WriteCommand::ReconcileToCompleted {
             operation_id,
             proof,
+            expected_fencing_epoch,
             response,
             reply,
         })
@@ -910,6 +1235,7 @@ impl AsyncSqliteJournal {
         &self,
         operation_id: ContentHash,
         proof: &ReconciliationCommitProof,
+        expected_fencing_epoch: u64,
         reason: &str,
     ) -> Result<(), JournalError> {
         let proof = proof.clone();
@@ -917,6 +1243,7 @@ impl AsyncSqliteJournal {
         self.send_write(|reply| WriteCommand::ReconcileToFailed {
             operation_id,
             proof,
+            expected_fencing_epoch,
             reason,
             reply,
         })
@@ -927,12 +1254,14 @@ impl AsyncSqliteJournal {
         &self,
         operation_id: ContentHash,
         lease_id: &str,
+        expected_policy_digest: ContentHash,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
         let lease_id = lease_id.to_owned();
         self.send_write(|reply| WriteCommand::PromoteToCompleted {
             operation_id,
             lease_id,
+            expected_policy_digest,
             response,
             reply,
         })
