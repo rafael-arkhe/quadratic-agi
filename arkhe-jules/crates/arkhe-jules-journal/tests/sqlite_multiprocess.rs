@@ -30,7 +30,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     let journal = SqliteJournal::open(&path).unwrap();
     assert_eq!(journal.journal_mode().unwrap().to_lowercase(), "wal");
-    assert_eq!(journal.schema_version().unwrap(), 4);
+    assert_eq!(journal.schema_version().unwrap(), 5);
 
     let op = ContentHash::hash(b"op-wal-1");
     let params = ContentHash::hash(b"params-wal-1");
@@ -62,7 +62,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     // Re-open to verify durability and idempotent migrations.
     drop(journal);
     let reopened = SqliteJournal::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     let entry = reopened.get_entry(&op).unwrap().unwrap();
     assert_eq!(entry.status, Status::InFlight);
     assert_eq!(entry.lease_id.as_deref(), Some("lease-1"));

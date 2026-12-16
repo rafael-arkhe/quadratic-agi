@@ -36,8 +36,11 @@ from agi_core.copilot.schemas import (
     normalize_bytes32,
 )
 
-DEFAULT_ABI_PATH = Path(__file__).resolve().parent / "abi" / "AgiN1GateFacade.json"
-DEFAULT_ABI_MANIFEST_PATH = Path(__file__).resolve().parent / "abi" / "manifest.json"
+DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
+DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
+DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
+DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
+EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
 
 # Parâmetros da curva secp256k1 (Ethereum ECDSA).
 _SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -183,47 +186,61 @@ def _abi_entry_signature(entry: dict[str, Any]) -> str:
     return f"{entry['name']}({inputs})"
 
 
-def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
-    """Carrega e valida a integridade SHA-256 do ABI JSON determinístico `agi-n1-abi-v1`."""
+def load_action_gate_abi(
+    abi_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Carrega e valida a integridade SHA-256 (`abi_sha256` e `file_sha256`) da ABI canônica."""
     target = Path(abi_path) if abi_path is not None else DEFAULT_ABI_PATH
+    resolved_manifest = (
+        Path(manifest_path) if manifest_path is not None else target.parent / "manifest.json"
+    )
+    if not target.is_file():
+        raise FileNotFoundError(f"Arquivo ABI ausente: {target}")
+    if not resolved_manifest.is_file():
+        raise FileNotFoundError(f"Manifesto ABI ausente: {resolved_manifest}")
+
     raw_bytes = target.read_bytes()
+    actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     raw = json.loads(raw_bytes.decode("utf-8"))
-    if raw.get("schema_version") != "agi-n1-abi-v1":
+    if raw.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(f"schema_version inesperado na ABI: {raw.get('schema_version')!r}")
+
+    contract_name = str(raw.get("contract") or "AgiN1GateFacade")
     abi = raw.get("abi")
     if not isinstance(abi, list) or not abi:
         raise ValueError(f"Campo 'abi' ausente ou inválido em {target.name}")
     canonical = json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    actual_sha256 = hashlib.sha256(canonical).hexdigest()
-    expected_sha256 = raw.get("abi_sha256")
-    if actual_sha256 != expected_sha256:
+    actual_abi_sha256 = hashlib.sha256(canonical).hexdigest()
+    expected_abi_sha256 = raw.get("abi_sha256")
+    if actual_abi_sha256 != expected_abi_sha256:
         raise ValueError(
-            f"Deriva de integridade na ABI {target.name}: esperado {expected_sha256}, obtido {actual_sha256}"
+            f"Deriva de integridade na ABI {target.name}: esperado {expected_abi_sha256}, obtido {actual_abi_sha256}"
         )
 
-    manifest_path = target.parent / "manifest.json"
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("schema_version") != "agi-n1-abi-v1":
-            raise ValueError(
-                f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
-            )
-        contract_meta = (manifest.get("contracts") or {}).get(
-            raw.get("contract", "AgiN1GateFacade")
+    manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
+        raise ValueError(
+            f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
         )
-        if not isinstance(contract_meta, dict):
-            raise ValueError("Contrato ausente em manifest.json da ABI AGI-N1")
-        if contract_meta.get("abi_sha256") != actual_sha256:
-            raise ValueError(
-                f"Divergência abi_sha256 entre {target.name} e manifest.json: "
-                f"{actual_sha256} != {contract_meta.get('abi_sha256')}"
-            )
-        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        if contract_meta.get("file_sha256") != file_sha256:
-            raise ValueError(
-                f"Divergência file_sha256 entre {target.name} e manifest.json: "
-                f"{file_sha256} != {contract_meta.get('file_sha256')}"
-            )
+    manifest_contracts = manifest.get("contracts")
+    if not isinstance(manifest_contracts, dict) or contract_name not in manifest_contracts:
+        raise ValueError(f"Contrato {contract_name!r} ausente em manifest.json")
+    manifest_entry = manifest_contracts[contract_name]
+    if manifest_entry.get("file") != target.name:
+        raise ValueError(
+            f"Arquivo ABI divergente do manifesto: esperado {manifest_entry.get('file')!r}, obtido {target.name!r}"
+        )
+    if manifest_entry.get("abi_sha256") != actual_abi_sha256:
+        raise ValueError(
+            f"Deriva de abi_sha256 em manifest.json para {contract_name}: "
+            f"esperado {manifest_entry.get('abi_sha256')}, obtido {actual_abi_sha256}"
+        )
+    if manifest_entry.get("file_sha256") != actual_file_sha256:
+        raise ValueError(
+            f"Deriva de file_sha256 em manifest.json para {contract_name}: "
+            f"esperado {manifest_entry.get('file_sha256')}, obtido {actual_file_sha256}"
+        )
 
     functions: dict[str, bytes] = {}
     events: dict[str, str] = {}
@@ -236,18 +253,27 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
             sig = _abi_entry_signature(entry)
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-    for required_fn in ("computeSigningDigest", "evaluateProposal"):
+    if contract_name == "AgiN1GateFacade":
+        required_functions: tuple[str, ...] = ("computeSigningDigest", "evaluateProposal")
+        required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
+    else:
+        required_functions = ("computeSigningDigest", "evaluate")
+        required_events = ("ReceiptSealed", "ReceiptComplianceSealed")
+
+    for required_fn in required_functions:
         if required_fn not in functions:
             raise ValueError(f"Função obrigatória ausente na ABI: {required_fn}")
-    for required_ev in ("AgiN1ReceiptSealed",):
+    for required_ev in required_events:
         if required_ev not in events:
             raise ValueError(f"Evento obrigatório ausente na ABI: {required_ev}")
 
     return {
-        "contract": raw.get("contract", "AgiN1GateFacade"),
+        "contract": contract_name,
         "schema_version": raw["schema_version"],
-        "abi_sha256": actual_sha256,
-        "file_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "solc_version": manifest.get("solc_version", raw.get("solc_version")),
+        "evm_version": manifest.get("evm_version", raw.get("evm_version")),
+        "abi_sha256": actual_abi_sha256,
+        "file_sha256": actual_file_sha256,
         "abi": abi,
         "selectors": functions,
         "event_topics": events,
@@ -406,7 +432,12 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     receipt_offset = _read_uint(gate_buf, 2)
     rec_buf = gate_buf[receipt_offset:]
 
-    model_name = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 0)).decode("utf-8")
+    model_name_offset = _read_uint(rec_buf, 0)
+    if model_name_offset < 14 * 32:
+        raise ValueError(
+            f"Retorno ABI SealedReceipt truncado: cabeçalho esperado >= 14 palavras, obtido offset {model_name_offset}"
+        )
+    model_name = _read_dynamic_bytes(rec_buf, model_name_offset).decode("utf-8")
     model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 1)).decode("utf-8")
     policy_id = _read_bytes32(rec_buf, 2)
     policy_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 3)).decode("utf-8")
@@ -588,22 +619,18 @@ class ActionGateCopilotClient:
                 ],
                 timeout_secs=self.timeout_secs,
             )
-            tx_receipt = _json_rpc(
-                self.rpc_url,
-                "eth_getTransactionReceipt",
-                [tx_hash],
-                timeout_secs=self.timeout_secs,
-            )
-            if tx_receipt is None:
-                poll_deadline = time.monotonic() + min(self.timeout_secs, 2.0)
-                while tx_receipt is None and time.monotonic() < poll_deadline:
-                    time.sleep(0.005)
-                    tx_receipt = _json_rpc(
-                        self.rpc_url,
-                        "eth_getTransactionReceipt",
-                        [tx_hash],
-                        timeout_secs=self.timeout_secs,
-                    )
+            tx_receipt = None
+            receipt_deadline = time.monotonic() + min(self.timeout_secs, 5.0)
+            while time.monotonic() < receipt_deadline:
+                tx_receipt = _json_rpc(
+                    self.rpc_url,
+                    "eth_getTransactionReceipt",
+                    [tx_hash],
+                    timeout_secs=self.timeout_secs,
+                )
+                if tx_receipt is not None:
+                    break
+                time.sleep(0.002)
             if not isinstance(tx_receipt, dict) or tx_receipt.get("status") != "0x1":
                 return self._fail_closed_indeterminate_receipt(
                     proposal,

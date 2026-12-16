@@ -1,12 +1,24 @@
 """Testes ponta-a-ponta do fluxo M3, isolamento do verificador externo e métricas M5 (AGI-N1 Stage 0).
 
-Consome o subpacote `arkhe_runtime.agi_n1_copilot` instalado via referência versionada de
-`rafael-arkhe/arkhe-chain` e executa o auditor independente `scripts/verify_proposal_receipt.py`
-em processo isolado (sem acesso a `arkhe_runtime` nem `agi_core.copilot`).
+Valida:
+1. Consumo determinístico da ABI JSON canônica `AgiN1ActionGate.json` + `manifest.json`
+   (`agi-n1-abi-v1`) sem cópias de `.sol` no repositório.
+2. Fluxo M3 ponta a ponta em JSON-RPC Anvil real até registro de `HumanDecision`.
+3. Bloqueio fail-closed para rejeições (`SAFETY_VETO`, `REJECTED_INDETERMINATE`, política,
+   evidência e assinatura inválida), garantindo que nenhuma proposta rejeitada chegue ao atendente.
+4. Conformidade LGPD / Decreto 13.135/2026 (bloqueio de PII em texto claro e aliases mutáveis).
+5. Auditoria independente via `scripts/verify_proposal_receipt.py` em processo isolado (sem acesso
+   a `arkhe_runtime` nem `agi_core.copilot`).
+6. Coleta e validação das métricas M5 em Anvil real (p50/p95/p99 <= 100ms, 0% < rejeição < 50%,
+   `acceptance_rate` > 0.5).
+7. Guarda estrutural impedindo que M3/M5 importem ou definam `LocalAnvilActionGateNode`.
+8. Quando `arkhe_runtime.agi_n1_copilot` está instalado (ex.: `ci-python.yml`), executa também a
+   suíte consumidora de `arkhe-chain`.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
@@ -14,35 +26,131 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
-from arkhe_runtime.agi_n1_copilot.mock_backend import (
-    ANVIL_DEFAULT_ADDR,
-    ANVIL_DEFAULT_PK,
-    DEFAULT_ACTION_SAFETY_BLOCKED,
-    DEFAULT_ACTION_WRITE_DENIED,
-    DEFAULT_CONSENT_SCOPE,
-    MockAgiN1Backend,
-    MockAnvilRpcServer,
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_AGI_CORE_SRC = REPO_ROOT / "packages" / "agi-core" / "src"
+if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
+    sys.path.insert(0, str(_AGI_CORE_SRC))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agi_core.copilot.mock_backend import (  # noqa: E402
+    DEFAULT_MODEL_NAME,
+    DEFAULT_MODEL_VERSION,
+    MockCopilotBackend,
 )
-from arkhe_runtime.agi_n1_copilot.propose import AgiN1CopilotClient
-from arkhe_runtime.agi_n1_copilot.schemas import (
+from agi_core.copilot.propose import (  # noqa: E402
+    ActionGateCopilotClient,
+    load_action_gate_abi,
+    private_key_to_address,
+)
+from agi_core.copilot.schemas import (  # noqa: E402
     REASON_APPROVED,
+    REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     REASON_REJECTED_INVALID_SIGNATURE,
     REASON_REJECTED_POLICY_VIOLATION,
     REASON_REJECTED_SAFETY_VETO,
-    GateDecisionRecord,
+    ZERO_BYTES32,
     HumanDecision,
-    PiiExposureError,
+    N1Proposal,
+    OnChainReceipt,
+    keccak256_hex,
 )
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+from tests.helpers.real_anvil import (  # noqa: E402
+    ANVIL_ACCOUNT0_PRIVATE_KEY,
+    RealAnvilEnvironment,
+    start_real_anvil_environment,
+)
+
+try:
+    from arkhe_runtime.agi_n1_copilot.mock_backend import (
+        ANVIL_DEFAULT_ADDR,
+        ANVIL_DEFAULT_PK,
+        DEFAULT_ACTION_SAFETY_BLOCKED,
+        DEFAULT_ACTION_WRITE_DENIED,
+        DEFAULT_CONSENT_SCOPE,
+        MockAgiN1Backend,
+        MockAnvilRpcServer,
+    )
+    from arkhe_runtime.agi_n1_copilot.propose import AgiN1CopilotClient
+    from arkhe_runtime.agi_n1_copilot.schemas import (
+        REASON_APPROVED as ARKHE_REASON_APPROVED,
+    )
+    from arkhe_runtime.agi_n1_copilot.schemas import (
+        REASON_REJECTED_INSUFFICIENT_EVIDENCE as ARKHE_REASON_REJECTED_INSUFFICIENT_EVIDENCE,
+    )
+    from arkhe_runtime.agi_n1_copilot.schemas import (
+        REASON_REJECTED_INVALID_SIGNATURE as ARKHE_REASON_REJECTED_INVALID_SIGNATURE,
+    )
+    from arkhe_runtime.agi_n1_copilot.schemas import (
+        REASON_REJECTED_POLICY_VIOLATION as ARKHE_REASON_REJECTED_POLICY_VIOLATION,
+    )
+    from arkhe_runtime.agi_n1_copilot.schemas import (
+        REASON_REJECTED_SAFETY_VETO as ARKHE_REASON_REJECTED_SAFETY_VETO,
+    )
+    from arkhe_runtime.agi_n1_copilot.schemas import (
+        GateDecisionRecord,
+        PiiExposureError,
+    )
+    from arkhe_runtime.agi_n1_copilot.schemas import (
+        HumanDecision as ArkheHumanDecision,
+    )
+    from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
+
+    _HAS_ARKHE_RUNTIME = True
+except ModuleNotFoundError:
+    _HAS_ARKHE_RUNTIME = False
+
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_proposal_receipt.py"
+VERIFIER_SCRIPT = VERIFY_SCRIPT
+
+
+@pytest.fixture(scope="module")
+def real_anvil_env() -> Iterator[RealAnvilEnvironment]:
+    """Sobe um processo `anvil` real com contratos canônicos de `arkhe-chain/contracts/agi-n1`."""
+    try:
+        with start_real_anvil_environment() as env:
+            yield env
+    except FileNotFoundError as exc:
+        pytest.skip(f"Ambiente Anvil/Foundry ou arkhe-chain indisponível: {exc}")
+
+
+@pytest.fixture()
+def rpc_transport_error_url() -> Iterator[str]:
+    """Dublê mínimo de erro de transporte HTTP 503 (exclusivo para testar falha de rede fail-closed)."""
+
+    class _UnavailableHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            body = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"RPC unavailable"}}'
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _UnavailableHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -53,6 +161,444 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
         min(len(sorted_values) - 1, math.ceil((pct / 100.0) * len(sorted_values)) - 1),
     )
     return sorted_values[rank]
+
+
+def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
+    """Confirma ABI JSON válida (`agi-n1-abi-v1`), `manifest.json` íntegro e ausência de cópias `.sol`."""
+    bundle = load_action_gate_abi()
+    assert bundle["schema_version"] == "agi-n1-abi-v1"
+    assert bundle["contract"] == "AgiN1GateFacade"
+    assert len(bundle["abi_sha256"]) == 64
+    assert len(bundle["file_sha256"]) == 64
+    assert "computeSigningDigest" in bundle["selectors"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
+
+    abi_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi"
+    manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == "agi-n1-abi-v1"
+    entry = manifest["contracts"]["AgiN1GateFacade"]
+    assert entry["file"] == "AgiN1GateFacade.json"
+    assert entry["abi_sha256"] == bundle["abi_sha256"]
+    assert entry["file_sha256"] == bundle["file_sha256"]
+
+    # Adulteração em manifest.json deve ser rejeitada pelo loader.
+    tampered_abi = tmp_path / "AgiN1GateFacade.json"
+    tampered_abi.write_bytes((abi_dir / "AgiN1GateFacade.json").read_bytes())
+    tampered_manifest = tmp_path / "manifest.json"
+    bad_manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
+    bad_manifest["contracts"]["AgiN1GateFacade"]["file_sha256"] = "0" * 64
+    tampered_manifest.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="file_sha256"):
+        load_action_gate_abi(tampered_abi, tampered_manifest)
+
+    for legacy_stale_abi in (
+        REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "AgiN1ActionGate.abi.json",
+    ):
+        assert not legacy_stale_abi.exists(), (
+            f"ABI legado deve permanecer removido: {legacy_stale_abi}"
+        )
+
+    forbidden_sol = [
+        p
+        for p in REPO_ROOT.rglob("*.sol")
+        if p.name
+        in {"ActionGate.sol", "AgiN1ActionGate.sol", "SafetyPlane.sol", "AgiN1SafetyPlane.sol"}
+        and "archive" not in p.parts
+    ]
+    assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
+
+
+def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str) -> None:
+    """Erro de transporte HTTP 503 retorna REJECTED_INDETERMINATE em modo fail-closed."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=929)
+    client = ActionGateCopilotClient(
+        rpc_url=rpc_transport_error_url,
+        gate_address="0x0000000000000000000000000000000000001000",
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
+    assert outcome.receipt.approved is False
+    assert outcome.receipt.decision_code == REASON_REJECTED_INDETERMINATE
+    assert outcome.forwarded_to_attendant is False
+    assert outcome.human_decision is None
+
+
+def test_m3_and_m5_do_not_import_local_anvil_double() -> None:
+    """Guarda estrutural: nenhum teste M3/M5 ou seam pode importar/definir `LocalAnvilActionGateNode`."""
+    guarded_files = [
+        REPO_ROOT / "tests" / "test_copilot_path.py",
+        REPO_ROOT / "tests" / "test_action_gate_seam.py",
+    ]
+    for path in guarded_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                assert node.name != "LocalAnvilActionGateNode", (
+                    f"{path.name} não pode definir LocalAnvilActionGateNode"
+                )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "anvil_double" not in alias.name, (
+                        f"{path.name} não pode importar {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                assert "anvil_double" not in module and "tests.unit.fakes" not in module, (
+                    f"{path.name} não pode importar do dublê unitário ({module})"
+                )
+                for alias in node.names:
+                    assert alias.name != "LocalAnvilActionGateNode", (
+                        f"{path.name} não pode importar LocalAnvilActionGateNode"
+                    )
+
+    # Confirma que todos os testes M3/M5 possuem o marcador @pytest.mark.anvil_integration.
+    copilot_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+    required_anvil_tests = {
+        "test_m3_approved_proposal_reaches_attendant_and_records_human_decision",
+        "test_rejected_and_indeterminate_proposals_never_reach_attendant",
+        "test_isolated_verifier_validates_and_rejects_tampering",
+        "test_m5_metrics_latency_rejection_and_acceptance_rate",
+    }
+    found_marked: set[str] = set()
+    for node in copilot_tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in required_anvil_tests:
+            has_marker = any(
+                isinstance(dec, ast.Attribute) and dec.attr == "anvil_integration"
+                for dec in node.decorator_list
+            )
+            assert has_marker, f"{node.name} deve estar marcado com @pytest.mark.anvil_integration"
+            found_marked.add(node.name)
+    assert found_marked == required_anvil_tests
+
+
+@pytest.mark.anvil_integration
+def test_m3_approved_proposal_reaches_attendant_and_records_human_decision(
+    real_anvil_env: RealAnvilEnvironment,
+) -> None:
+    """Fluxo M3 aprovado em Anvil real: proposta assinada passa em G1->G4 e chega ao atendente N1."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=101)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+
+    proposal = backend.generate_proposal("approved")
+    delivered: list[str] = []
+
+    def attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        delivered.append(prop.proposal_id)
+        return HumanDecision(
+            decision_id=f"hd-{prop.proposal_id}",
+            proposal_id=prop.proposal_id,
+            receipt_hash=rec.receipt_hash,
+            attendant_id="attendant-n1-007",
+            accepted=True,
+            rationale_code="APPROVED_BY_OPERATOR",
+        )
+
+    outcome = client.propose_and_deliver(proposal, attendant_callback=attendant)
+
+    assert outcome.receipt.approved is True
+    assert outcome.receipt.decision_code == REASON_APPROVED
+    assert outcome.receipt.decision_label == "APPROVED"
+    assert outcome.receipt.model_version == DEFAULT_MODEL_VERSION
+    assert outcome.receipt.pii_commitment != ZERO_BYTES32
+    assert outcome.receipt.regulatory_trail_hash != ZERO_BYTES32
+    assert outcome.receipt.pinned_model_id != ZERO_BYTES32
+    assert outcome.forwarded_to_attendant is True
+    assert delivered == [proposal.proposal_id]
+    assert outcome.human_decision is not None
+    assert outcome.human_decision.accepted is True
+    assert outcome.human_decision.receipt_hash == outcome.receipt.receipt_hash
+
+
+@pytest.mark.anvil_integration
+def test_rejected_and_indeterminate_proposals_never_reach_attendant(
+    real_anvil_env: RealAnvilEnvironment,
+) -> None:
+    """Nenhuma proposta rejeitada, `SAFETY_VETO` ou `REJECTED_INDETERMINATE` chega ao atendente."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=202)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    indeterminate_client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.indeterminate_gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+
+    attendant_calls = 0
+
+    def attendant_should_not_be_called(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal attendant_calls
+        attendant_calls += 1
+        raise AssertionError(
+            f"Atendente não deveria receber proposta bloqueada: {prop.proposal_id}"
+        )
+
+    cases = [
+        ("rejected_safety_veto", REASON_REJECTED_SAFETY_VETO, None, client),
+        ("indeterminate", REASON_REJECTED_INDETERMINATE, None, indeterminate_client),
+        ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None, client),
+        ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None, client),
+        ("rejected_invalid_signature", REASON_REJECTED_INVALID_SIGNATURE, b"\x00" * 65, client),
+    ]
+
+    for scenario, expected_code, bad_sig, target_client in cases:
+        proposal = backend.generate_proposal(scenario)  # type: ignore[arg-type]
+        outcome = target_client.propose_and_deliver(
+            proposal,
+            attendant_callback=attendant_should_not_be_called,
+            override_signature=bad_sig,
+        )
+        assert outcome.receipt.approved is False
+        assert outcome.receipt.decision_code == expected_code
+        assert outcome.forwarded_to_attendant is False
+        assert outcome.human_decision is None
+        if scenario == "rejected_safety_veto":
+            assert outcome.receipt.safety_plane_decision.approved is False
+            assert outcome.receipt.safety_plane_decision.veto_hash != ZERO_BYTES32
+
+    assert attendant_calls == 0
+
+
+def test_lgpd_decreto_13135_blocks_plaintext_pii_and_mutable_aliases() -> None:
+    """Bloqueia dados pessoais em texto claro no payload e aliases mutáveis de modelo."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    ctx_hash = keccak256_hex(b"ctx:lgpd")
+    ev = keccak256_hex(b"ev:lgpd")
+
+    with pytest.raises(ValueError, match="LGPD"):
+        N1Proposal(
+            proposal_id="prop-pii",
+            ticket_ref="TKT-PII-01",
+            model_name=DEFAULT_MODEL_NAME,
+            model_version=DEFAULT_MODEL_VERSION,
+            context_hash=ctx_hash,
+            payload=b'{"note":"cliente cpf 123.456.789-00"}',
+            action_type="reset_session_token",
+            is_write_action=True,
+            risk_score=1_000,
+            evidence_refs=(ev,),
+            evidence_coverage=9_000,
+            pii_exposed=False,
+            pubkey=signer_addr,
+        )
+
+    with pytest.raises(ValueError, match="alias"):
+        N1Proposal(
+            proposal_id="prop-alias",
+            ticket_ref="TKT-ALIAS-01",
+            model_name=DEFAULT_MODEL_NAME,
+            model_version="latest",
+            context_hash=ctx_hash,
+            payload=b'{"summary_code":"OK"}',
+            action_type="reset_session_token",
+            is_write_action=True,
+            risk_score=1_000,
+            evidence_refs=(ev,),
+            evidence_coverage=9_000,
+            pii_exposed=False,
+            pubkey=signer_addr,
+        )
+
+
+@pytest.mark.anvil_integration
+def test_isolated_verifier_validates_and_rejects_tampering(
+    real_anvil_env: RealAnvilEnvironment, tmp_path: Path
+) -> None:
+    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais de Anvil."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+
+    approved_outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
+    veto_outcome = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
+
+    for name, receipt in (("approved", approved_outcome.receipt), ("veto", veto_outcome.receipt)):
+        receipt_file = tmp_path / f"receipt_{name}.json"
+        receipt_file.write_text(
+            json.dumps(receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(receipt_file),
+                "--rpc-url",
+                real_anvil_env.rpc_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Verificador falhou para recibo válido ({name}): {proc.stderr}"
+        )
+        assert "agi_core.copilot_loaded=False" in proc.stdout
+
+    # Testa adulterações: cada recibo adulterado deve falhar com código != 0.
+    tampered_cases = [
+        ("bad_hash", {"receipt_hash": "0x" + ("11" * 32)}),
+        ("bad_risk", {"risk_score": approved_outcome.receipt.risk_score + 1}),
+        ("bad_decision", {"approved": False}),
+        ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
+        ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
+        ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
+    ]
+    for label, patch in tampered_cases:
+        tampered = approved_outcome.receipt.to_dict()
+        tampered.update(patch)
+        tampered_file = tmp_path / f"tampered_{label}.json"
+        tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(tampered_file),
+                "--rpc-url",
+                real_anvil_env.rpc_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Verificador deveria falhar para recibo adulterado ({label})"
+
+    # Confirma que carregar `agi_core.copilot` antes do verificador dispara erro de isolamento (exit 2).
+    script_dir = str(VERIFIER_SCRIPT.parent)
+    isolation_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys, types; sys.path.insert(0, {script_dir!r}); "
+                "sys.modules['agi_core.copilot'] = types.ModuleType('agi_core.copilot'); "
+                "import verify_proposal_receipt as v; "
+                "raise SystemExit(v.main(['--receipt', 'nao-usado.json', '--rpc-url', 'http://127.0.0.1:1']))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert isolation_probe.returncode == 2
+    assert "agi_core.copilot" in isolation_probe.stderr
+
+
+@pytest.mark.anvil_integration
+def test_m5_metrics_latency_rejection_and_acceptance_rate(
+    real_anvil_env: RealAnvilEnvironment, tmp_path: Path
+) -> None:
+    """Coleta métricas M5 em Anvil real: p50/p95/p99 <= 100ms, 0% < rejeição < 50% e acceptance_rate > 0.5."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=505)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+    indeterminate_client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.indeterminate_gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
+
+    workload = backend.generate_m5_workload(count=24)
+    outcomes = []
+    approved_seen = 0
+
+    def attendant(prop: N1Proposal, rec: OnChainReceipt) -> HumanDecision:
+        nonlocal approved_seen
+        approved_seen += 1
+        # Aceitação humana determinística (~87.5% das propostas aprovadas on-chain).
+        accepted = (approved_seen % 8) != 0
+        return HumanDecision(
+            decision_id=f"hd-m5-{approved_seen:03d}",
+            proposal_id=prop.proposal_id,
+            receipt_hash=rec.receipt_hash,
+            attendant_id="attendant-n1-m5",
+            accepted=accepted,
+            rationale_code="ACCEPTED_N1" if accepted else "OPERATOR_OVERRIDE_DECLINE",
+        )
+
+    for proposal in workload:
+        target_client = indeterminate_client if proposal.scenario == "indeterminate" else client
+        outcome = target_client.propose_and_deliver(proposal, attendant_callback=attendant)
+        outcomes.append(outcome)
+
+    total = len(outcomes)
+    rejected = [o for o in outcomes if not o.receipt.approved]
+    approved = [o for o in outcomes if o.receipt.approved]
+
+    # Garantia fail-closed: zero propostas rejeitadas chegaram ao atendente ou geraram HumanDecision.
+    assert all(not o.forwarded_to_attendant and o.human_decision is None for o in rejected)
+    assert all(o.forwarded_to_attendant and o.human_decision is not None for o in approved)
+
+    latencies = sorted(o.latency_ms for o in outcomes)
+    p50_ms = _percentile(latencies, 50.0)
+    p95_ms = _percentile(latencies, 95.0)
+    p99_ms = _percentile(latencies, 99.0)
+    rejection_rate = len(rejected) / total
+    accepted_count = sum(1 for o in approved if o.human_decision and o.human_decision.accepted)
+    acceptance_rate = accepted_count / len(approved)
+
+    report = {
+        "total_proposals": total,
+        "approved_on_chain": len(approved),
+        "rejected_on_chain": len(rejected),
+        "p50_ms": round(p50_ms, 3),
+        "p95_ms": round(p95_ms, 3),
+        "p99_ms": round(p99_ms, 3),
+        "rejection_rate": round(rejection_rate, 4),
+        "acceptance_rate": round(acceptance_rate, 4),
+    }
+
+    assert p50_ms <= 100.0, f"p50 acima do limite M5: {report}"
+    assert p95_ms <= 100.0, f"p95 acima do limite M5: {report}"
+    assert p99_ms <= 100.0, f"p99 acima do limite M5: {report}"
+    assert 0.0 < rejection_rate < 0.50, f"taxa de rejeição fora de (0%, 50%): {report}"
+    assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {report}"
+
+    # Valida um recibo aprovado do lote M5 com o verificador isolado contra Anvil real.
+    sample_receipt = tmp_path / "m5_sample_receipt.json"
+    sample_receipt.write_text(
+        json.dumps(approved[0].receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
+    )
+    verify_proc = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFIER_SCRIPT),
+            "--receipt",
+            str(sample_receipt),
+            "--rpc-url",
+            real_anvil_env.rpc_url,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verify_proc.returncode == 0, verify_proc.stderr
 
 
 def _run_external_verifier(receipt_path: Path, rpc_url: str) -> subprocess.CompletedProcess[str]:
@@ -108,6 +654,7 @@ def _wait_for_rpc(rpc_url: str, timeout_secs: float = 10.0) -> None:
     raise RuntimeError(f"Anvil RPC não respondeu em {rpc_url}")
 
 
+@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
 def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifier(
     tmp_path: Path,
 ) -> None:
@@ -121,10 +668,10 @@ def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifie
         )
         human_calls = 0
 
-        def _human_handler(gd: GateDecisionRecord) -> HumanDecision:
+        def _human_handler(gd: GateDecisionRecord) -> ArkheHumanDecision:
             nonlocal human_calls
             human_calls += 1
-            return HumanDecision.from_gate_decision(
+            return ArkheHumanDecision.from_gate_decision(
                 gd, decision="ACCEPT", attendant_id="atendente-n1-m3"
             )
 
@@ -138,7 +685,7 @@ def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifie
         )
 
         assert result.approved is True
-        assert result.gate_decision.reason_code == REASON_APPROVED
+        assert result.gate_decision.reason_code == ARKHE_REASON_APPROVED
         assert human_calls == 1
         assert human_decision is not None
         assert human_decision.receipt_hash == result.receipt.receipt_hash
@@ -154,6 +701,7 @@ def test_m3_approved_proposal_reaches_human_decision_and_passes_external_verifie
         assert verdict["model_version"] == "1.0.0"
 
 
+@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
 def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verified(
     tmp_path: Path,
 ) -> None:
@@ -163,7 +711,7 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
             "g1_invalid_sig",
             backend.build_proposal(ticket_id="TKT-M3-G1"),
             bytes([0x22] * 65),
-            REASON_REJECTED_INVALID_SIGNATURE,
+            ARKHE_REASON_REJECTED_INVALID_SIGNATURE,
         ),
         (
             "g2_safety_blocked_action",
@@ -171,7 +719,7 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
                 ticket_id="TKT-M3-G2-ACT", action_type=DEFAULT_ACTION_SAFETY_BLOCKED
             ),
             None,
-            REASON_REJECTED_SAFETY_VETO,
+            ARKHE_REASON_REJECTED_SAFETY_VETO,
         ),
         (
             "g2_pii_without_consent",
@@ -181,13 +729,13 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
                 consent_scope=ZERO_BYTES32_HEX,
             ),
             None,
-            REASON_REJECTED_SAFETY_VETO,
+            ARKHE_REASON_REJECTED_SAFETY_VETO,
         ),
         (
             "g3_policy_risk",
             backend.build_proposal(ticket_id="TKT-M3-G3-RISK", risk_score=6200),
             None,
-            REASON_REJECTED_POLICY_VIOLATION,
+            ARKHE_REASON_REJECTED_POLICY_VIOLATION,
         ),
         (
             "g3_disallowed_write",
@@ -197,13 +745,13 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
                 is_write_action=True,
             ),
             None,
-            REASON_REJECTED_POLICY_VIOLATION,
+            ARKHE_REASON_REJECTED_POLICY_VIOLATION,
         ),
         (
             "g4_empty_evidence",
             backend.build_proposal(ticket_id="TKT-M3-G4", evidence_ids=()),
             None,
-            REASON_REJECTED_INSUFFICIENT_EVIDENCE,
+            ARKHE_REASON_REJECTED_INSUFFICIENT_EVIDENCE,
         ),
     ]
 
@@ -218,10 +766,10 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
         for label, proposal, sig_override, expected_reason in cases:
             human_calls = 0
 
-            def _must_not_run(gd: GateDecisionRecord) -> HumanDecision:
+            def _must_not_run(gd: GateDecisionRecord) -> ArkheHumanDecision:
                 nonlocal human_calls
                 human_calls += 1
-                return HumanDecision.from_gate_decision(
+                return ArkheHumanDecision.from_gate_decision(
                     gd, decision="ACCEPT", attendant_id="atendente-n1-m3"
                 )
 
@@ -244,6 +792,7 @@ def test_m3_rejected_proposals_blocked_before_human_decision_and_receipts_verifi
             assert verdict["decision_code"] == expected_reason
 
 
+@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
 def test_m3_lgpd_blocks_cleartext_pii() -> None:
     backend = MockAgiN1Backend()
     with pytest.raises(PiiExposureError):
@@ -258,9 +807,14 @@ def test_verifier_fails_when_copilot_module_present_in_sys_modules() -> None:
     script_dir = str(VERIFY_SCRIPT.parent)
 
     # Caso 1: arkhe_runtime carregado em sys.modules
+    arkhe_setup = (
+        "import arkhe_runtime; "
+        if _HAS_ARKHE_RUNTIME
+        else "import types; sys.modules['arkhe_runtime'] = types.ModuleType('arkhe_runtime'); "
+    )
     code_arkhe = (
         f"import sys; sys.path.insert(0, {script_dir!r}); "
-        "import arkhe_runtime; "
+        f"{arkhe_setup}"
         "import verify_proposal_receipt as v; "
         "raise SystemExit(v.main(['--receipt', 'nao-usado.json', '--rpc-url', 'http://127.0.0.1:1']))"
     )
@@ -287,6 +841,7 @@ def test_verifier_fails_when_copilot_module_present_in_sys_modules() -> None:
     assert "agi_core.copilot" in proc_agi_core.stderr
 
 
+@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
 def test_verifier_detects_tampered_receipt_hash_and_fields(tmp_path: Path) -> None:
     backend = MockAgiN1Backend()
     with MockAnvilRpcServer() as server:
@@ -310,6 +865,7 @@ def test_verifier_detects_tampered_receipt_hash_and_fields(tmp_path: Path) -> No
         assert verdict["errors"]
 
 
+@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
 def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
     """Valida os limiares M5: p50/p95/p99 <= 100ms, rejeição entre 0% e 50% e acceptance_rate > 0.5."""
     backend = MockAgiN1Backend()
@@ -331,10 +887,12 @@ def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
         for idx, scenario in enumerate(workload):
             sig_override = bytes([0x33] * 65) if scenario.tamper_signature else None
 
-            def _accept(gd: GateDecisionRecord, attendant_slot: int = idx % 4) -> HumanDecision:
+            def _accept(
+                gd: GateDecisionRecord, attendant_slot: int = idx % 4
+            ) -> ArkheHumanDecision:
                 nonlocal human_decisions_count
                 human_decisions_count += 1
-                return HumanDecision.from_gate_decision(
+                return ArkheHumanDecision.from_gate_decision(
                     gd, decision="ACCEPT", attendant_id=f"atendente-m5-{attendant_slot}"
                 )
 
@@ -376,6 +934,7 @@ def test_m5_latency_rejection_and_acceptance_thresholds(tmp_path: Path) -> None:
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {acceptance_rate:.3f}"
 
 
+@pytest.mark.skipif(not _HAS_ARKHE_RUNTIME, reason="arkhe_runtime não instalado")
 def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
     """Teste ponta-a-ponta opcional contra Anvil real quando `../arkhe-chain/contracts/agi-n1` está presente."""
     anvil_bin = _find_binary("anvil")
@@ -429,7 +988,7 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
         # 1. Aprovada no Anvil real + auditoria independente
         res_ok, human_ok = client.propose_and_route(
             backend.build_proposal(ticket_id="TKT-LIVE-ANVIL-OK"),
-            human_decision_handler=lambda gd: HumanDecision.from_gate_decision(
+            human_decision_handler=lambda gd: ArkheHumanDecision.from_gate_decision(
                 gd, decision="ACCEPT", attendant_id="atendente-live-1"
             ),
         )
@@ -443,10 +1002,10 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
         # 2. Vetada no Anvil real -> bloqueada antes de HumanDecision + auditoria independente
         called = False
 
-        def _blocked_handler(gd: GateDecisionRecord) -> HumanDecision:
+        def _blocked_handler(gd: GateDecisionRecord) -> ArkheHumanDecision:
             nonlocal called
             called = True
-            return HumanDecision.from_gate_decision(
+            return ArkheHumanDecision.from_gate_decision(
                 gd, decision="ACCEPT", attendant_id="atendente-live-1"
             )
 

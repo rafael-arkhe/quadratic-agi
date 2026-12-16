@@ -79,15 +79,16 @@ class AgiN1ABIRegistry:
                 raise ValueError(f"Contrato obrigatório ausente no manifesto de ABI: {name}")
 
         for name, meta in contracts_meta.items():
-            abi_file = self.abi_dir / str(meta["abi_file"])
+            abi_file = (self.abi_dir / str(meta["abi_file"])).resolve()
             if not abi_file.is_file():
                 raise FileNotFoundError(f"Arquivo ABI ausente para {name}: {abi_file}")
-            raw_payload = json.loads(abi_file.read_text(encoding="utf-8"))
-            raw_abi = (
-                raw_payload["abi"]
-                if isinstance(raw_payload, dict) and isinstance(raw_payload.get("abi"), list)
-                else raw_payload
-            )
+            parsed = json.loads(abi_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list):
+                raw_abi = parsed["abi"]
+            elif isinstance(parsed, list):
+                raw_abi = parsed
+            else:
+                raise TypeError(f"Formato ABI inválido para {name}: {abi_file}")
             canonical = json.dumps(raw_abi, separators=(",", ":"), sort_keys=True)
             actual_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             expected_sha256 = str(meta["sha256"])

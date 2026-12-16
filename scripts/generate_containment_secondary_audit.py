@@ -22,7 +22,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "rafael-arkhe/quadratic-agi"
-SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
+SPEC_DOCUMENT_PATH = "rafael-arkhe/arkhe-chain/docs/humanoid/architecture-spec-v1.md"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -151,7 +151,7 @@ def build_containment_secondary_report(
         },
         "specification": {
             "document_path": SPEC_DOCUMENT_PATH,
-            "document_status": "PUBLISHED",
+            "document_status": "CANONICAL_EXTERNAL_REF",
             "invariant_range": "CG-3,CG-7",
         },
         "overall_status": "PASS" if passed == len(invariants) else "FAIL",

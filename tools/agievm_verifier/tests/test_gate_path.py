@@ -15,19 +15,23 @@ from typing import Any
 import pytest
 from agievm_verifier.abi import (
     ACTION_RECEIPT_ANCHORED_TOPIC,
+    ACTION_RECEIPT_V2_ANCHORED_TOPIC,
     RECEIPT_ANCHORED_SIGNATURE,
     RECEIPT_ANCHORED_TOPIC,
     SELECTOR_CARD,
     SELECTOR_CHAT,
     SELECTOR_COMPUTE_MESSAGE_HASH,
+    SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH,
     SELECTOR_EVALUATE_ACTION,
     SELECTOR_EXECUTE_ACTION,
+    SELECTOR_EXECUTE_REQUEST_V2,
     SELECTOR_MODEL_REGISTRY,
     SELECTOR_REPLAY,
     SELECTOR_RESOLVE,
     SELECTOR_SET_MODEL,
     SELECTOR_VERIFY,
     ActionReceiptAnchoredEvent,
+    ActionReceiptV2AnchoredEvent,
     Answer,
     GateResult,
     ReasonCodes,
@@ -36,9 +40,11 @@ from agievm_verifier.abi import (
     bytes_to_hex,
     compute_message_hash_local,
     compute_receipt_hash,
+    compute_receipt_hash_v2,
     compute_skill_bound_receipt_hash,
     compute_typed_receipt_hash,
     decode_action_receipt_anchored_log,
+    decode_action_receipt_v2_anchored_log,
     decode_answer,
     decode_card,
     decode_execute_action_calldata,
@@ -47,6 +53,7 @@ from agievm_verifier.abi import (
     decode_resolve,
     decode_wormgraph_receipt_log,
     encode_action_receipt_anchored_log,
+    encode_action_receipt_v2_anchored_log,
     encode_address,
     encode_answer,
     encode_bytes32,
@@ -998,7 +1005,7 @@ def test_safety_plane_contract_selectors_fake_and_real(
 
 
 def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
-    """Teste de costura (passo 3b) garantindo derivação dos seletores Stage 3 via manifesto."""
+    """Teste de costura (passo 3b) garantindo derivação dos seletores Stage 0 + V2 via manifesto."""
     assert selector_from_abi("SafetyPlane", "evaluateAction") == function_selector(
         "evaluateAction(bytes32,bytes32,bytes32)"
     )
@@ -1010,17 +1017,18 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
             "bytes32",
             "uint256",
             "bytes",
-            "bytes32",
-            "bytes32",
             "bytes",
             "bytes",
             "bytes32",
         ),
-    ) == function_selector(
-        "executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
+    ) == function_selector("executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")
+    assert selector_from_abi("ActionGate", "executeRequestV2") == SELECTOR_EXECUTE_REQUEST_V2
+    assert (
+        selector_from_abi("ActionGate", "computeRequestV2MessageHash")
+        == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
     )
-    assert selector_from_abi("ActionGate", "executeTypedAction") == function_selector(
-        "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32))"
+    assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32)"
     )
 
 
@@ -1290,6 +1298,148 @@ def test_s3_mode_stage3_skill_bound_and_typed_actions_and_cli(tmp_path: Path) ->
         assert cli_out["mode"] == "stage3"
         assert cli_out["variant"] == "typed-11"
         assert cli_out["dapp_name"] == "uniswap-v4-router"
+
+
+def test_s3_mode_stage3_v2_receipt_and_tamper_rejection(tmp_path: Path) -> None:
+    """Valida verificação S3 de `ActionReceiptV2Anchored` (15 campos) e rejeição de adulteração."""
+    chat_seed = keccak256(b"v2-seed-1")
+    reply_hash = keccak256(DEFAULT_REPLY)
+    capability_flags = (1 << 0) | (1 << 1) | (1 << 3)
+    skill_id = keccak256(b"juno.swap.v1")
+    skill_hash = keccak256(b"skill-manifest-v1")
+    proof_scheme_id = keccak256(b"PROOF_SCHEME_BN254_GROTH16_TEE_V1")
+    proof_digest = keccak256(b"dual-factor-proof-digest-v1")
+
+    v2_receipt_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=21,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=capability_flags,
+        action_type=1,
+        dapp_name="juno.swap.v1",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+    )
+    v2_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=v2_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=21,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=capability_flags,
+        action_type=1,
+        dapp_name="juno.swap.v1",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+        emitter=GATE_ADDR,
+    )
+    v2_log = encode_action_receipt_v2_anchored_log(v2_event, GATE_ADDR)
+    decoded_v2 = decode_action_receipt_v2_anchored_log(v2_log)
+    assert decoded_v2.capability_flags == capability_flags
+    assert decoded_v2.dapp_name == "juno.swap.v1"
+    assert decoded_v2.proof_digest == proof_digest
+
+    tampered_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=v2_receipt_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=21,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=capability_flags,
+        action_type=1,
+        dapp_name="juno.swap.v1",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=b"\xee" * 32,
+        emitter=GATE_ADDR,
+    )
+    tampered_log = encode_action_receipt_v2_anchored_log(tampered_event, GATE_ADDR)
+
+    tx_v2 = bytes_to_hex(keccak256(b"tx-stage3-v2"))
+    tx_v2_bad = bytes_to_hex(keccak256(b"tx-stage3-v2-bad"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_v2: {
+                "transactionHash": tx_v2,
+                "blockNumber": "0x22",
+                "status": "0x1",
+                "logs": [v2_log],
+            },
+            tx_v2_bad: {
+                "transactionHash": tx_v2_bad,
+                "blockNumber": "0x23",
+                "status": "0x1",
+                "logs": [tampered_log],
+            },
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+        res_v2 = verify_stage3_receipt(client, tx_hash=tx_v2, prompt=PROMPT)
+        assert res_v2.variant == "v2-15"
+        assert res_v2.computed_receipt_hash == v2_receipt_hash
+
+        with pytest.raises(ReceiptVerificationError, match="receiptHash V2 rederivado"):
+            verify_stage3_receipt(client, tx_hash=tx_v2_bad, prompt=PROMPT)
+
+        receipt_file = tmp_path / "stage3_v2.json"
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_v2,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "nonce": 21,
+                    "skill_id": bytes_to_hex(skill_id),
+                    "skill_hash": bytes_to_hex(skill_hash),
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage3",
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        cli_out = json.loads(proc.stdout)
+        assert cli_out["verified"] is True
+        assert cli_out["mode"] == "stage3"
+        assert cli_out["variant"] == "v2-15"
+        assert cli_out["capability_flags"] == capability_flags
+        assert cli_out["proof_digest"] == bytes_to_hex(proof_digest)
 
 
 def test_s3_mode_offline_mmr_blake3_vectors_and_cli(tmp_path: Path) -> None:

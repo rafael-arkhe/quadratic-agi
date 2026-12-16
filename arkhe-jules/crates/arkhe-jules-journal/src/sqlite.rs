@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
@@ -116,6 +116,29 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     CREATE INDEX IF NOT EXISTS idx_operations_reconcile_lease
         ON operations(reconcile_lease_expires_at)
         WHERE reconcile_owner_id IS NOT NULL AND conflicted = 0;
+    "#,
+    ),
+    (
+        5,
+        "0005_durable_evidence_store",
+        r#"
+    CREATE TABLE IF NOT EXISTS evidence_records (
+        evidence_hash TEXT PRIMARY KEY NOT NULL,
+        payload       BLOB NOT NULL,
+        created_at    INTEGER NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_evidence_records_no_update
+    BEFORE UPDATE ON evidence_records
+    BEGIN
+        SELECT RAISE(ABORT, 'evidence_records is append-only');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_evidence_records_no_delete
+    BEFORE DELETE ON evidence_records
+    BEGIN
+        SELECT RAISE(ABORT, 'evidence_records is append-only');
+    END;
     "#,
     ),
 ];
@@ -2483,6 +2506,79 @@ fn next_backup_path(legacy_path: &Path) -> PathBuf {
     unreachable!("unbounded sequence always yields an unused backup path")
 }
 
+impl SqliteJournal {
+    /// Appends an immutable evidence record into `evidence_records` using
+    /// `TransactionBehavior::Immediate`. Existing records are preserved verbatim
+    /// (`INSERT OR IGNORE`) and return `Ok(false)`.
+    pub fn insert_evidence_record(
+        &self,
+        evidence_hash: &ContentHash,
+        payload: &[u8],
+    ) -> Result<bool, JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let hash_hex = evidence_hash.to_hex();
+        let now = now_unix_secs();
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO evidence_records (evidence_hash, payload, created_at) \
+             VALUES (?1, ?2, ?3)",
+            params![hash_hex, payload, now],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Reads an immutable evidence payload from `evidence_records`.
+    pub fn get_evidence_record(
+        &self,
+        evidence_hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let hash_hex = evidence_hash.to_hex();
+        let mut stmt =
+            conn.prepare("SELECT payload FROM evidence_records WHERE evidence_hash = ?1")?;
+        let payload = stmt
+            .query_row(params![hash_hex], |row| row.get::<_, Vec<u8>>(0))
+            .optional()?;
+        Ok(payload)
+    }
+}
+
+/// Durable, append-only SQLite-backed evidence store backed by the `evidence_records` table
+/// created in migration `0005_durable_evidence_store`.
+#[derive(Clone)]
+pub struct SqliteEvidenceStore {
+    journal: Arc<SqliteJournal>,
+}
+
+impl SqliteEvidenceStore {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, JournalError> {
+        Ok(Self {
+            journal: Arc::new(SqliteJournal::open(path)?),
+        })
+    }
+
+    pub fn from_journal(journal: Arc<SqliteJournal>) -> Self {
+        Self { journal }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.journal.path()
+    }
+
+    pub fn insert_raw(
+        &self,
+        evidence_hash: &ContentHash,
+        payload: &[u8],
+    ) -> Result<bool, JournalError> {
+        self.journal.insert_evidence_record(evidence_hash, payload)
+    }
+
+    pub fn get_raw(&self, evidence_hash: &ContentHash) -> Result<Option<Vec<u8>>, JournalError> {
+        self.journal.get_evidence_record(evidence_hash)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2561,7 +2657,7 @@ mod tests {
         let sqlite = SqliteJournal::open(&sqlite_path).unwrap();
         assert_eq!(sqlite.journal_mode().unwrap(), "wal");
         assert_eq!(sqlite.synchronous_mode().unwrap(), 2);
-        assert_eq!(sqlite.schema_version().unwrap(), 4);
+        assert_eq!(sqlite.schema_version().unwrap(), 5);
 
         let report = sqlite.import_legacy_json_file(&legacy_path).unwrap();
         assert_eq!(report.imported, 2);
@@ -2725,7 +2821,7 @@ mod tests {
         }
 
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
 
         // Pre-session InFlight row was migrated to Leased with lease_expires_at = 1000.
         let pre_entry = journal.get_entry(&op_presession).unwrap().unwrap();
@@ -2944,10 +3040,10 @@ mod tests {
             .unwrap();
         }
 
-        // Opening via SqliteJournal must apply migrations 0003 and 0004 forward-only, backfill
+        // Opening via SqliteJournal must apply migrations 0003..0005 forward-only, backfill
         // admitted_expires_at for existing Admitted rows, and preserve all rows + audit history.
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
 
         let admitted = journal.get_entry(&op_admitted).unwrap().unwrap();
         assert_eq!(admitted.status, Status::Admitted);
@@ -3704,7 +3800,7 @@ mod tests {
         }
 
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
 
         // Existing in-flight row survives migration with NULL pre_dispatch_evidence_digest.
         let entry = journal.get_entry(&op).unwrap().unwrap();
@@ -3721,6 +3817,53 @@ mod tests {
                 found,
             }) if operation_id == op && expected == ContentHash::ZERO && found == evidence
         ));
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn evidence_records_are_durable_and_append_only_via_triggers() {
+        let sqlite_path = temp_path("evidence-append-only");
+        let h = ContentHash::hash(b"evidence-trigger-key");
+        let payload = b"{\"kind\":\"approval\",\"ok\":true}";
+
+        {
+            let store = SqliteEvidenceStore::open(&sqlite_path).unwrap();
+            assert!(store.insert_raw(&h, payload).unwrap());
+            assert!(!store.insert_raw(&h, b"{\"tampered\":true}").unwrap());
+            assert_eq!(store.get_raw(&h).unwrap().as_deref(), Some(payload.as_slice()));
+        }
+
+        // Reopen and verify persistence + append-only triggers abort UPDATE and DELETE
+        {
+            let store = SqliteEvidenceStore::open(&sqlite_path).unwrap();
+            assert_eq!(store.get_raw(&h).unwrap().as_deref(), Some(payload.as_slice()));
+
+            let conn = Connection::open(&sqlite_path).unwrap();
+            let update_err = conn
+                .execute(
+                    "UPDATE evidence_records SET payload = ?1 WHERE evidence_hash = ?2",
+                    params![b"mutated".as_slice(), h.to_hex()],
+                )
+                .unwrap_err();
+            assert!(
+                update_err.to_string().contains("evidence_records is append-only"),
+                "expected append-only update abort, got: {update_err}"
+            );
+
+            let delete_err = conn
+                .execute(
+                    "DELETE FROM evidence_records WHERE evidence_hash = ?1",
+                    params![h.to_hex()],
+                )
+                .unwrap_err();
+            assert!(
+                delete_err.to_string().contains("evidence_records is append-only"),
+                "expected append-only delete abort, got: {delete_err}"
+            );
+        }
 
         let _ = fs::remove_file(&sqlite_path);
         let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
