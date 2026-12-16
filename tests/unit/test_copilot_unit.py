@@ -37,7 +37,10 @@ def unit_double_rpc() -> str:
 def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
+    assert "computeSigningDigest" in bundle["selectors"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
 

@@ -75,11 +75,10 @@ def test_abi_integrity_and_no_solidity_duplication() -> None:
     """Confirma ABI JSON válida (`agi-n1-abi-v1`) e ausência de cópias `.sol` no repositório."""
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluate" in bundle["selectors"]
-    assert "ReceiptSealed" in bundle["event_topics"]
-    assert "ReceiptComplianceSealed" in bundle["event_topics"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
     for legacy_stale_abi in (
         REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",

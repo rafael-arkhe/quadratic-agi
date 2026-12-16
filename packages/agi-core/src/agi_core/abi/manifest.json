@@ -1,11 +1,11 @@
 {
   "contracts": {
-    "AgiN1ActionGate": {
-      "abi_file": "../copilot/abi/AgiN1ActionGate.json",
+    "AgiN1GateFacade": {
+      "abi_file": "../copilot/abi/AgiN1GateFacade.json",
       "event_count": 3,
-      "function_count": 14,
-      "sha256": "eb54453007d096df1bfb970071bc024e97c7f91a2b77716e16d6d54724ada138",
-      "source": "AgiN1ActionGate.sol"
+      "function_count": 19,
+      "sha256": "895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b",
+      "source": "contracts/agievm/src/AgiN1GateFacade.sol"
     },
     "AgiN1SafetyPlane": {
       "abi_file": "AgiN1SafetyPlane.abi.json",

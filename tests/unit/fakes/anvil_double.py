@@ -219,9 +219,11 @@ class LocalAnvilActionGateNode:
 
         abi_bundle = load_action_gate_abi()
         self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
-        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluate"]
-        self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["ReceiptSealed"]
-        self.receipt_compliance_topic0: str = abi_bundle["event_topics"]["ReceiptComplianceSealed"]
+        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluateProposal"]
+        self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
+        self.receipt_compliance_topic0: str = abi_bundle["event_topics"].get(
+            "ReceiptComplianceSealed", self.receipt_sealed_topic0
+        )
 
         self._lock = threading.Lock()
         self._block_number = 0

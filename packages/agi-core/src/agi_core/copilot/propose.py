@@ -1,4 +1,4 @@
-"""Cliente JSON-RPC do copiloto AGI-N1 para `AgiN1ActionGate` em Anvil.
+"""Cliente JSON-RPC do copiloto AGI-N1 para `AgiN1GateFacade` em Anvil.
 
 Consome exclusivamente o ABI JSON determinístico publicado no padrão `agi-n1-abi-v1`
 (sem duplicar contratos `.sol`), assina o digest da proposta em secp256k1 (low-s)
@@ -36,7 +36,7 @@ from agi_core.copilot.schemas import (
     normalize_bytes32,
 )
 
-DEFAULT_ABI_PATH = Path(__file__).resolve().parent / "abi" / "AgiN1ActionGate.json"
+DEFAULT_ABI_PATH = Path(__file__).resolve().parent / "abi" / "AgiN1GateFacade.json"
 DEFAULT_ABI_MANIFEST_PATH = Path(__file__).resolve().parent / "abi" / "manifest.json"
 
 # Parâmetros da curva secp256k1 (Ethereum ECDSA).
@@ -209,7 +209,7 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
                 f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
             )
         contract_meta = (manifest.get("contracts") or {}).get(
-            raw.get("contract", "AgiN1ActionGate")
+            raw.get("contract", "AgiN1GateFacade")
         )
         if not isinstance(contract_meta, dict):
             raise ValueError("Contrato ausente em manifest.json da ABI AGI-N1")
@@ -236,15 +236,15 @@ def load_action_gate_abi(abi_path: str | Path | None = None) -> dict[str, Any]:
             sig = _abi_entry_signature(entry)
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-    for required_fn in ("computeSigningDigest", "evaluate"):
+    for required_fn in ("computeSigningDigest", "evaluateProposal"):
         if required_fn not in functions:
             raise ValueError(f"Função obrigatória ausente na ABI: {required_fn}")
-    for required_ev in ("ReceiptSealed", "ReceiptComplianceSealed"):
+    for required_ev in ("AgiN1ReceiptSealed",):
         if required_ev not in events:
             raise ValueError(f"Evento obrigatório ausente na ABI: {required_ev}")
 
     return {
-        "contract": raw.get("contract", "AgiN1ActionGate"),
+        "contract": raw.get("contract", "AgiN1GateFacade"),
         "schema_version": raw["schema_version"],
         "abi_sha256": actual_sha256,
         "file_sha256": hashlib.sha256(raw_bytes).hexdigest(),
@@ -485,8 +485,8 @@ class ActionGateCopilotClient:
         self.timeout_secs = float(timeout_secs)
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
-        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluate"]
-        self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["ReceiptSealed"]
+        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluateProposal"]
+        self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
     def _fail_closed_indeterminate_receipt(
         self,

@@ -49,7 +49,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
         registry = AgiN1ABIRegistry()
         hashes = registry.verify_stage_contracts()
-        self.assertIn("AgiN1ActionGate", hashes)
+        self.assertIn("AgiN1GateFacade", hashes)
         self.assertIn("AgiN1Stage3SafetyPlane", hashes)
         self.assertIn("ModelVersionRegistry", hashes)
         self.assertIn("N1EpisodeAnchor", hashes)

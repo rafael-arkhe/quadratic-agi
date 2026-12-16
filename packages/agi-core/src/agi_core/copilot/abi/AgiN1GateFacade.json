@@ -8,12 +8,12 @@
           "type": "address"
         },
         {
-          "internalType": "contract IModelVersionRegistry",
+          "internalType": "contract ModelRegistry",
           "name": "modelRegistry_",
           "type": "address"
         },
         {
-          "internalType": "contract IAgiN1SafetyPlane",
+          "internalType": "contract ISafetyPlane",
           "name": "safetyPlane_",
           "type": "address"
         },
@@ -45,19 +45,6 @@
       ],
       "stateMutability": "nonpayable",
       "type": "constructor"
-    },
-    {
-      "inputs": [],
-      "name": "DEFAULT_DECREE_13135_POLICY_DOMAIN",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
     },
     {
       "inputs": [],
@@ -108,13 +95,123 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "contextHash",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "authorizedSigners",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
           "type": "bytes32"
         },
         {
           "internalType": "bytes",
-          "name": "payload",
+          "name": "pubkey",
           "type": "bytes"
+        }
+      ],
+      "name": "computeSignerKey",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "string",
+              "name": "modelName",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "modelVersion",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "contextHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "payload",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionType",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint16",
+              "name": "riskScore",
+              "type": "uint16"
+            },
+            {
+              "internalType": "bool",
+              "name": "isWriteAction",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32[]",
+              "name": "evidenceRefs",
+              "type": "bytes32[]"
+            },
+            {
+              "internalType": "uint16",
+              "name": "evidenceCoverage",
+              "type": "uint16"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "nonce",
+              "type": "uint256"
+            }
+          ],
+          "internalType": "struct AgiN1GateFacade.Proposal",
+          "name": "proposal",
+          "type": "tuple"
         }
       ],
       "name": "computeSigningDigest",
@@ -133,18 +230,28 @@
         {
           "components": [
             {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "string",
-              "name": "model_name",
+              "name": "modelName",
               "type": "string"
             },
             {
               "internalType": "string",
-              "name": "model_version",
+              "name": "modelVersion",
               "type": "string"
             },
             {
               "internalType": "bytes32",
-              "name": "context_hash",
+              "name": "contextHash",
               "type": "bytes32"
             },
             {
@@ -154,38 +261,28 @@
             },
             {
               "internalType": "bytes32",
-              "name": "action_type",
+              "name": "actionType",
               "type": "bytes32"
             },
             {
-              "internalType": "bool",
-              "name": "is_write_action",
-              "type": "bool"
-            },
-            {
               "internalType": "uint16",
-              "name": "risk_score",
+              "name": "riskScore",
               "type": "uint16"
             },
             {
+              "internalType": "bool",
+              "name": "isWriteAction",
+              "type": "bool"
+            },
+            {
               "internalType": "bytes32[]",
-              "name": "evidence_refs",
+              "name": "evidenceRefs",
               "type": "bytes32[]"
             },
             {
               "internalType": "uint16",
-              "name": "evidence_coverage",
+              "name": "evidenceCoverage",
               "type": "uint16"
-            },
-            {
-              "internalType": "bool",
-              "name": "pii_exposed",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "consent_scope",
-              "type": "bytes32"
             },
             {
               "internalType": "bytes",
@@ -194,11 +291,16 @@
             },
             {
               "internalType": "bytes32",
-              "name": "signature_scheme",
+              "name": "signatureScheme",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "nonce",
+              "type": "uint256"
             }
           ],
-          "internalType": "struct Proposal",
+          "internalType": "struct AgiN1GateFacade.Proposal",
           "name": "proposal",
           "type": "tuple"
         },
@@ -208,7 +310,7 @@
           "type": "bytes"
         }
       ],
-      "name": "evaluate",
+      "name": "evaluateProposal",
       "outputs": [
         {
           "components": [
@@ -219,115 +321,108 @@
             },
             {
               "internalType": "bytes32",
-              "name": "reason_code",
+              "name": "reasonCode",
               "type": "bytes32"
             },
             {
               "components": [
                 {
-                  "internalType": "string",
-                  "name": "model_name",
-                  "type": "string"
-                },
-                {
-                  "internalType": "string",
-                  "name": "model_version",
-                  "type": "string"
+                  "internalType": "bytes32",
+                  "name": "proposalHash",
+                  "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "policy_id",
+                  "name": "modelId",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "string",
-                  "name": "policy_version",
+                  "name": "modelName",
+                  "type": "string"
+                },
+                {
+                  "internalType": "string",
+                  "name": "modelVersion",
                   "type": "string"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "context_hash",
+                  "name": "policyId",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "string",
+                  "name": "policyVersion",
+                  "type": "string"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "contextHash",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "uint16",
-                  "name": "evidence_coverage",
+                  "name": "evidenceCoverage",
                   "type": "uint16"
                 },
                 {
                   "internalType": "uint16",
-                  "name": "risk_score",
+                  "name": "riskScore",
                   "type": "uint16"
                 },
                 {
-                  "components": [
-                    {
-                      "internalType": "bool",
-                      "name": "approved",
-                      "type": "bool"
-                    },
-                    {
-                      "internalType": "bytes32",
-                      "name": "reason_code",
-                      "type": "bytes32"
-                    },
-                    {
-                      "internalType": "bytes32",
-                      "name": "veto_hash",
-                      "type": "bytes32"
-                    },
-                    {
-                      "internalType": "bytes",
-                      "name": "signature",
-                      "type": "bytes"
-                    },
-                    {
-                      "internalType": "address",
-                      "name": "safety_signer",
-                      "type": "address"
-                    }
-                  ],
-                  "internalType": "struct SafetyDecision",
-                  "name": "safety_plane_decision",
-                  "type": "tuple"
+                  "internalType": "bool",
+                  "name": "safetyApproved",
+                  "type": "bool"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "decision_code",
+                  "name": "safetyReasonCode",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "receipt_hash",
+                  "name": "safetyVetoHash",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "consent_scope",
+                  "name": "decisionCode",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "pii_commitment",
+                  "name": "receiptHash",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "regulatory_trail_hash",
+                  "name": "consentScope",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "pinned_model_id",
+                  "name": "piiCommitment",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "regulatoryTrailHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "pinnedModelId",
                   "type": "bytes32"
                 }
               ],
-              "internalType": "struct SealedReceipt",
+              "internalType": "struct AgiN1GateFacade.SealedReceipt",
               "name": "receipt",
               "type": "tuple"
             }
           ],
-          "internalType": "struct GateDecision",
+          "internalType": "struct AgiN1GateFacade.FacadeDecision",
           "name": "decision",
           "type": "tuple"
         }
@@ -340,18 +435,28 @@
         {
           "components": [
             {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "string",
-              "name": "model_name",
+              "name": "modelName",
               "type": "string"
             },
             {
               "internalType": "string",
-              "name": "model_version",
+              "name": "modelVersion",
               "type": "string"
             },
             {
               "internalType": "bytes32",
-              "name": "context_hash",
+              "name": "contextHash",
               "type": "bytes32"
             },
             {
@@ -361,38 +466,28 @@
             },
             {
               "internalType": "bytes32",
-              "name": "action_type",
+              "name": "actionType",
               "type": "bytes32"
             },
             {
-              "internalType": "bool",
-              "name": "is_write_action",
-              "type": "bool"
-            },
-            {
               "internalType": "uint16",
-              "name": "risk_score",
+              "name": "riskScore",
               "type": "uint16"
             },
             {
+              "internalType": "bool",
+              "name": "isWriteAction",
+              "type": "bool"
+            },
+            {
               "internalType": "bytes32[]",
-              "name": "evidence_refs",
+              "name": "evidenceRefs",
               "type": "bytes32[]"
             },
             {
               "internalType": "uint16",
-              "name": "evidence_coverage",
+              "name": "evidenceCoverage",
               "type": "uint16"
-            },
-            {
-              "internalType": "bool",
-              "name": "pii_exposed",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "consent_scope",
-              "type": "bytes32"
             },
             {
               "internalType": "bytes",
@@ -401,11 +496,16 @@
             },
             {
               "internalType": "bytes32",
-              "name": "signature_scheme",
+              "name": "signatureScheme",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "nonce",
+              "type": "uint256"
             }
           ],
-          "internalType": "struct Proposal",
+          "internalType": "struct AgiN1GateFacade.Proposal",
           "name": "proposal",
           "type": "tuple"
         },
@@ -413,31 +513,41 @@
           "components": [
             {
               "internalType": "bytes32",
-              "name": "pii_commitment",
+              "name": "consentScope",
               "type": "bytes32"
             },
             {
               "internalType": "bytes32",
-              "name": "regulatory_trail_hash",
+              "name": "piiCommitment",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "regulatoryTrailHash",
               "type": "bytes32"
             },
             {
               "internalType": "bool",
-              "name": "pii_sanitized",
+              "name": "piiExposed",
               "type": "bool"
             },
             {
               "internalType": "bool",
-              "name": "decree_13135_human_oversight",
+              "name": "piiSanitized",
               "type": "bool"
             },
             {
               "internalType": "bool",
-              "name": "lgpd_anonymization_opinion",
+              "name": "decree13135HumanOversight",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "lgpdAnonymizationOpinion",
               "type": "bool"
             }
           ],
-          "internalType": "struct ComplianceContext",
+          "internalType": "struct AgiN1GateFacade.ComplianceContext",
           "name": "compliance",
           "type": "tuple"
         },
@@ -447,7 +557,7 @@
           "type": "bytes"
         }
       ],
-      "name": "evaluateWithCompliance",
+      "name": "evaluateProposalWithCompliance",
       "outputs": [
         {
           "components": [
@@ -458,120 +568,132 @@
             },
             {
               "internalType": "bytes32",
-              "name": "reason_code",
+              "name": "reasonCode",
               "type": "bytes32"
             },
             {
               "components": [
                 {
-                  "internalType": "string",
-                  "name": "model_name",
-                  "type": "string"
-                },
-                {
-                  "internalType": "string",
-                  "name": "model_version",
-                  "type": "string"
+                  "internalType": "bytes32",
+                  "name": "proposalHash",
+                  "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "policy_id",
+                  "name": "modelId",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "string",
-                  "name": "policy_version",
+                  "name": "modelName",
+                  "type": "string"
+                },
+                {
+                  "internalType": "string",
+                  "name": "modelVersion",
                   "type": "string"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "context_hash",
+                  "name": "policyId",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "string",
+                  "name": "policyVersion",
+                  "type": "string"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "contextHash",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "uint16",
-                  "name": "evidence_coverage",
+                  "name": "evidenceCoverage",
                   "type": "uint16"
                 },
                 {
                   "internalType": "uint16",
-                  "name": "risk_score",
+                  "name": "riskScore",
                   "type": "uint16"
                 },
                 {
-                  "components": [
-                    {
-                      "internalType": "bool",
-                      "name": "approved",
-                      "type": "bool"
-                    },
-                    {
-                      "internalType": "bytes32",
-                      "name": "reason_code",
-                      "type": "bytes32"
-                    },
-                    {
-                      "internalType": "bytes32",
-                      "name": "veto_hash",
-                      "type": "bytes32"
-                    },
-                    {
-                      "internalType": "bytes",
-                      "name": "signature",
-                      "type": "bytes"
-                    },
-                    {
-                      "internalType": "address",
-                      "name": "safety_signer",
-                      "type": "address"
-                    }
-                  ],
-                  "internalType": "struct SafetyDecision",
-                  "name": "safety_plane_decision",
-                  "type": "tuple"
+                  "internalType": "bool",
+                  "name": "safetyApproved",
+                  "type": "bool"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "decision_code",
+                  "name": "safetyReasonCode",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "receipt_hash",
+                  "name": "safetyVetoHash",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "consent_scope",
+                  "name": "decisionCode",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "pii_commitment",
+                  "name": "receiptHash",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "regulatory_trail_hash",
+                  "name": "consentScope",
                   "type": "bytes32"
                 },
                 {
                   "internalType": "bytes32",
-                  "name": "pinned_model_id",
+                  "name": "piiCommitment",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "regulatoryTrailHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "pinnedModelId",
                   "type": "bytes32"
                 }
               ],
-              "internalType": "struct SealedReceipt",
+              "internalType": "struct AgiN1GateFacade.SealedReceipt",
               "name": "receipt",
               "type": "tuple"
             }
           ],
-          "internalType": "struct GateDecision",
+          "internalType": "struct AgiN1GateFacade.FacadeDecision",
           "name": "decision",
           "type": "tuple"
         }
       ],
       "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "lastNonce",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -618,7 +740,7 @@
       "name": "modelRegistry",
       "outputs": [
         {
-          "internalType": "contract IModelVersionRegistry",
+          "internalType": "contract ModelRegistry",
           "name": "",
           "type": "address"
         }
@@ -657,12 +779,35 @@
       "name": "safetyPlane",
       "outputs": [
         {
-          "internalType": "contract IAgiN1SafetyPlane",
+          "internalType": "contract ISafetyPlane",
           "name": "",
           "type": "address"
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAuthorizedSigner",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -708,50 +853,19 @@
         {
           "indexed": true,
           "internalType": "bytes32",
-          "name": "consentScope",
-          "type": "bytes32"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "pinnedModelId",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "piiCommitment",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "regulatoryTrailHash",
-          "type": "bytes32"
-        }
-      ],
-      "name": "ReceiptComplianceSealed",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "receiptHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "contextHash",
+          "name": "proposalHash",
           "type": "bytes32"
         },
         {
           "indexed": true,
           "internalType": "bytes32",
           "name": "decisionCode",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "modelId",
           "type": "bytes32"
         },
         {
@@ -791,40 +905,74 @@
           "type": "uint16"
         },
         {
-          "components": [
-            {
-              "internalType": "bool",
-              "name": "approved",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "reason_code",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "veto_hash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "signature",
-              "type": "bytes"
-            },
-            {
-              "internalType": "address",
-              "name": "safety_signer",
-              "type": "address"
-            }
-          ],
           "indexed": false,
-          "internalType": "struct SafetyDecision",
-          "name": "safetyPlaneDecision",
-          "type": "tuple"
+          "internalType": "bytes32",
+          "name": "safetyReasonCode",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "safetyVetoHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "consentScope",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "piiCommitment",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "regulatoryTrailHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "pinnedModelId",
+          "type": "bytes32"
         }
       ],
-      "name": "ReceiptSealed",
+      "name": "AgiN1ReceiptSealed",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "AuthorizedSignerUpdated",
       "type": "event"
     },
     {
@@ -852,6 +1000,11 @@
       "type": "error"
     },
     {
+      "inputs": [],
+      "name": "InvalidSigner",
+      "type": "error"
+    },
+    {
       "inputs": [
         {
           "internalType": "uint16",
@@ -873,9 +1026,11 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "eb54453007d096df1bfb970071bc024e97c7f91a2b77716e16d6d54724ada138",
-  "contract": "AgiN1ActionGate",
+  "abi_sha256": "895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b",
+  "contract": "AgiN1GateFacade",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
-  "solc_version": "0.8.28"
+  "solc_version": "0.8.28",
+  "source": "contracts/agievm/src/AgiN1GateFacade.sol",
+  "source_repo": "rafael-arkhe/arkhe-chain"
 }
