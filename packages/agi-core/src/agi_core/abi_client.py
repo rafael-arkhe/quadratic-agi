@@ -153,8 +153,8 @@ class AgiN1ABIRegistry:
         facade = self.get("AgiN1GateFacade")
         facade.require_functions(
             "computeSigningDigest",
-            "evaluateProposal",
             "evaluateProposalWithCompliance",
+            "evaluateAndAnchorWithCompliance",
             "isReceiptSealed",
             "getSealedReceipt",
         )

@@ -1,7 +1,8 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, LegacyImportReport,
-    ReconciliationCommitProof, SessionPromotionProof, SqliteJournal, SqliteJournalReader, Status,
+    ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof, SqliteJournal,
+    SqliteJournalReader, Status,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -203,8 +204,8 @@ enum WriteCommand {
     },
     PromoteToCompleted {
         operation_id: ContentHash,
-        lease_id: String,
-        expected_policy_digest: ContentHash,
+        proof: ReviewPromotionProof,
+        promotion_clearance_payload: Vec<u8>,
         response: Vec<u8>,
         reply: oneshot::Sender<Result<(), JournalError>>,
     },
@@ -616,15 +617,15 @@ impl AsyncSqliteJournal {
                         }
                         WriteCommand::PromoteToCompleted {
                             operation_id,
-                            lease_id,
-                            expected_policy_digest,
+                            proof,
+                            promotion_clearance_payload,
                             response,
                             reply,
                         } => {
                             let _ = reply.send(writer_journal.promote_to_completed(
                                 operation_id,
-                                &lease_id,
-                                expected_policy_digest,
+                                &proof,
+                                &promotion_clearance_payload,
                                 response,
                             ));
                         }
@@ -1253,15 +1254,15 @@ impl AsyncSqliteJournal {
     pub async fn promote_to_completed(
         &self,
         operation_id: ContentHash,
-        lease_id: &str,
-        expected_policy_digest: ContentHash,
+        proof: &ReviewPromotionProof,
+        promotion_clearance_payload: Vec<u8>,
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let lease_id = lease_id.to_owned();
+        let proof = proof.clone();
         self.send_write(|reply| WriteCommand::PromoteToCompleted {
             operation_id,
-            lease_id,
-            expected_policy_digest,
+            proof,
+            promotion_clearance_payload,
             response,
             reply,
         })
