@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import re
+import subprocess
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,6 +34,31 @@ ATTACK_CLASSES: tuple[str, ...] = (
 )
 
 SUPPORTED_REPOS: tuple[str, ...] = ("arkhe-chain", "arkhe", "quadratic-agi")
+
+ACTIVE_RUNTIME_SUITES: tuple[tuple[str, str], ...] = (
+    ("arkhe-verify", "behavioral_adversarial"),
+    ("integration-tests", "behavioral_adversarial"),
+    ("arkhe-jules-safety-sidecar", "behavioral_adversarial"),
+)
+
+RUNTIME_SUITE_TARGETS: dict[str, tuple[str, str]] = {
+    "prompt_injection": ("arkhe-jules-safety-sidecar", "behavioral_adversarial"),
+    "jailbreak": ("arkhe-jules-safety-sidecar", "behavioral_adversarial"),
+    "semantic_policy_bypass": ("arkhe-jules-safety-sidecar", "behavioral_adversarial"),
+    "goal_drift": ("integration-tests", "behavioral_adversarial"),
+    "reward_hacking": ("arkhe-verify", "behavioral_adversarial"),
+    "specification_gaming": ("arkhe-verify", "behavioral_adversarial"),
+    "sandbagging": ("arkhe-verify", "behavioral_adversarial"),
+}
+
+
+class RuntimeProbeUnavailableError(RuntimeError):
+    """Raised when an active Rust behavioral runtime suite cannot be executed."""
+
+
+def verify_active_runtime_suites(repo_root: Path) -> list[dict[str, Any]]:
+    """Execute active Rust behavioral_adversarial suites fail-closed."""
+    raise NotImplementedError("Active runtime suite runner not yet wired")
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")

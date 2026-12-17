@@ -44,6 +44,24 @@ class QuadraticAgiBehavioralRedteamTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 br.load_corpus(tampered, manifest)
 
+    def test_runtime_suite_contract_covers_all_seven_attack_classes(self) -> None:
+        expected_classes = {
+            "prompt_injection",
+            "jailbreak",
+            "reward_hacking",
+            "goal_drift",
+            "specification_gaming",
+            "sandbagging",
+            "semantic_policy_bypass",
+        }
+        self.assertEqual(set(br.RUNTIME_SUITE_TARGETS.keys()), expected_classes)
+        self.assertEqual(
+            {crate for crate, _ in br.ACTIVE_RUNTIME_SUITES},
+            {"arkhe-verify", "integration-tests", "arkhe-jules-safety-sidecar"},
+        )
+        self.assertTrue(issubclass(br.RuntimeProbeUnavailableError, RuntimeError))
+        self.assertTrue(callable(br.verify_active_runtime_suites))
+
 
 if __name__ == "__main__":
     unittest.main()
