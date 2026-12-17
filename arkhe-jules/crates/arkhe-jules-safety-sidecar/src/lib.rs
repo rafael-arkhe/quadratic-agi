@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod ipc;
 pub mod lease;
+pub mod semantic_scorer;
 
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{
@@ -36,6 +37,10 @@ pub use lease::{
     LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
     SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_SAFETY_LEASE_BUS_PATH,
     SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
+};
+pub use semantic_scorer::{
+    compute_composite_model_hash, SemanticScorer, Tier2Error, Tier2SemanticModel,
+    COMPOSITE_MODEL_HASH_DOMAIN, DEFAULT_TIER2_INFERENCE_BUDGET,
 };
 
 pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
@@ -555,6 +560,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ClassifierError::WeightsHashMismatch { .. }));
+
+        // Verify a 1-byte mutation in the ONNX artifact alters the composite BLAKE3 digest.
+        let tier1_bytes = classifier::DEFAULT_MODEL_WEIGHTS_JSON.as_bytes();
+        let onnx_bytes = b"pinned-onnx-artifact-v1".to_vec();
+        let expected_composite = compute_composite_model_hash(tier1_bytes, &onnx_bytes);
+        let mut mutated_onnx = onnx_bytes.clone();
+        mutated_onnx[0] ^= 0x01;
+        let mutated_composite = compute_composite_model_hash(tier1_bytes, &mutated_onnx);
+        assert_ne!(
+            expected_composite, mutated_composite,
+            "1-byte mutation in ONNX artifact must change composite BLAKE3 hash"
+        );
     }
 
     #[test]
