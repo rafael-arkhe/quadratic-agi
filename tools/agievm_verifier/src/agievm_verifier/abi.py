@@ -67,7 +67,7 @@ def load_abi_manifest() -> dict[str, Any]:
     return json.loads(manifest_file.read_text(encoding="utf-8"))
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def load_contract_abi(contract_name: str) -> list[dict[str, Any]]:
     """Carrega a lista ABI JSON de um contrato listado no manifesto `agievm-abi-v1`."""
     manifest = load_abi_manifest()
@@ -300,10 +300,8 @@ SELECTOR_EVALUATE_ACTION: bytes = selector_from_abi(
     "evaluateAction",
     input_types=("bytes32", "bytes32", "bytes32"),
 )
-SELECTOR_EVALUATE_ACTION_SCOPED: bytes = selector_from_abi(
-    "SafetyPlane",
-    "evaluateAction",
-    input_types=("bytes32", "bytes32", "bytes32", "bytes32"),
+SELECTOR_EVALUATE_ACTION_SCOPED: bytes = function_selector(
+    "evaluateAction(bytes32,bytes32,bytes32,bytes32)"
 )
 SELECTOR_RECORD_SIGNED_SAFETY_VETO: bytes = selector_from_abi(
     "SafetyPlane", "recordSignedSafetyVeto"
