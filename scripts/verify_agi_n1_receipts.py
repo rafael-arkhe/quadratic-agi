@@ -17,7 +17,7 @@ from typing import Any
 # Invariante constitucional de isolamento: nunca importar `agi_core.copilot`.
 assert "agi_core.copilot" not in sys.modules
 
-from agi_core.verifier import (  # noqa: E402
+from agi_n1_stages.verifier import (  # noqa: E402
     SCHEME_ECDSA_SECP256K1_HASH,
     ZERO_BYTES32,
     append_mmr_leaf,

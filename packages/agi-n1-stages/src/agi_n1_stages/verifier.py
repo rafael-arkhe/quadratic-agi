@@ -19,10 +19,10 @@ assert "agi_core.copilot" not in sys.modules, (
     "Violação constitucional: agi_core.copilot não pode estar em sys.modules no verificador externo"
 )
 
-from agi_core.abi_client import AgiN1ABIRegistry  # noqa: E402
-from agi_core.compliance import validate_m6_compliance  # noqa: E402
-from agi_core.safety import detect_raw_pii  # noqa: E402
-from agi_core.telemetry import (  # noqa: E402
+from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
+from agi_n1_stages.compliance import validate_m6_compliance  # noqa: E402
+from agi_n1_stages.safety import detect_raw_pii  # noqa: E402
+from agi_n1_stages.telemetry import (  # noqa: E402
     MAX_ESCALATION_RATE_PCT,
     MIN_AHT_REDUCTION_PCT,
     MIN_ESCALATION_RATE_PCT,
