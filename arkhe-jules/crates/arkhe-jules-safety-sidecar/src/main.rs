@@ -3,8 +3,8 @@ use arkhe_jules_core::ContentHash;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, run_sidecar_unix_server_with_shutdown, PeerAuthPolicy,
-    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_CLEARANCE_TTL_SECS,
-    DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, SharedMemoryRevocationBus,
+    DEFAULT_CLEARANCE_TTL_SECS, DEFAULT_SIDECAR_DRAIN_TIMEOUT, REVOCATION_TABLE_PATH_ENV,
 };
 use arkhe_supervisor::ShutdownToken;
 use clap::Parser;
@@ -50,6 +50,18 @@ struct SidecarCli {
     /// Chave pública Ed25519 (32 bytes hex) para verificar `SafetyEpochLease`.
     #[arg(long)]
     lease_verifying_key_hex: Option<String>,
+    /// Caminho opcional do barramento `/dev/shm` para `LiveRevocationTable` O(1).
+    #[arg(long)]
+    revocation_table_path: Option<PathBuf>,
+    /// Identificador da chave pública Ed25519 para validar `AuthorityToken` e `LiveRevocationTable`.
+    #[arg(long)]
+    authority_key_id: Option<String>,
+    /// Chave pública Ed25519 (32 bytes hex) para validar `AuthorityToken` e `LiveRevocationTable`.
+    #[arg(long)]
+    authority_verifying_key_hex: Option<String>,
+    /// Limiar de incerteza epistêmica em bps para emissão de `EpistemicHold`.
+    #[arg(long)]
+    uncertainty_threshold_bps: Option<u32>,
     /// UIDs de peers Unix autorizados via SO_PEERCRED (padrão: UID do processo atual).
     #[arg(long = "allowed-peer-uid")]
     allowed_peer_uids: Vec<u32>,
@@ -145,7 +157,36 @@ async fn main() -> Result<()> {
         SafetyEpochLeaseVerifier::with_single_key(lease_key_id, vk)
             .with_bus(SharedMemoryLeaseBus::new(lease_path)),
     );
-    let sidecar = Arc::new(sidecar.with_lease_verifier(verifier));
+    sidecar = sidecar.with_lease_verifier(verifier);
+
+    let revocation_path = cli.revocation_table_path.or_else(|| {
+        std::env::var(REVOCATION_TABLE_PATH_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(rev_path) = revocation_path {
+        sidecar = sidecar.with_revocation_bus(SharedMemoryRevocationBus::new(rev_path));
+    }
+    let authority_vk_hex = cli
+        .authority_verifying_key_hex
+        .or_else(|| std::env::var("ARKHE_AUTHORITY_VERIFYING_KEY_HEX").ok())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(auth_vk_hex) = authority_vk_hex {
+        let auth_key_id = cli
+            .authority_key_id
+            .or_else(|| std::env::var("ARKHE_AUTHORITY_KEY_ID").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "authority-signer-v1".to_string());
+        let auth_vk_bytes = decode_32_hex(&auth_vk_hex, "authority_verifying_key_hex")?;
+        let auth_vk = VerifyingKey::from_bytes(&auth_vk_bytes)
+            .map_err(|e| anyhow::anyhow!("chave pública Ed25519 de autoridade inválida: {e}"))?;
+        sidecar = sidecar.with_authority_verifying_key(auth_key_id, auth_vk);
+    }
+    if let Some(threshold_bps) = cli.uncertainty_threshold_bps {
+        sidecar = sidecar.with_uncertainty_threshold_bps(threshold_bps);
+    }
+    let sidecar = Arc::new(sidecar);
 
     let auth = if cli.allowed_peer_uids.is_empty() {
         Arc::new(PeerAuthPolicy::current_process_uid()?)

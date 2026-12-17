@@ -561,8 +561,8 @@ async fn concurrent_max_prompt_uds_evaluations_never_timeout_in_debug() {
 }
 
 #[tokio::test]
-async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_emits_epistemic_hold()
-{
+async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_emits_epistemic_hold(
+) {
     use arkhe_jules_safety_sidecar::{
         AuthorityToken, GraduatedStage, LiveRevocationTable, ProvisionalPermissionState,
         SharedMemoryRevocationBus, SidecarEvalRequest, SidecarEvalResponse,
@@ -674,7 +674,10 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
     audit_token.sign_with("l8-authority-v1", &authority_key);
 
     let benign_write = build_intent("Fix typo in parser.rs and add unit tests.", b"l8-write-1");
-    let benign_audit = build_intent("Audit logs in router.rs and document invariants.", b"l8-audit-1");
+    let benign_audit = build_intent(
+        "Audit logs in router.rs and document invariants.",
+        b"l8-audit-1",
+    );
 
     // 1. Antes da revogação, ambos os AuthorityTokens passam normalmente.
     let resp_write_ok = client
@@ -793,9 +796,9 @@ async fn out_of_process_sidecar_rejects_revoked_authority_token_stage_jump_and_e
             assert!(!provisional.is_actuation_allowed(Timestamp::now().0 as u64));
             assert_eq!(provisional.stage, GraduatedStage::SandboxHold);
         }
-        other => panic!(
-            "esperado SidecarEvalResponse::EpistemicHold sob SandboxHold, obtido: {other:?}"
-        ),
+        other => {
+            panic!("esperado SidecarEvalResponse::EpistemicHold sob SandboxHold, obtido: {other:?}")
+        }
     }
 
     let _ = child.kill();

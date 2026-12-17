@@ -1,6 +1,5 @@
 pub mod classifier;
 pub mod ipc;
-pub mod lease;
 pub mod policy_ast;
 
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
@@ -16,20 +15,23 @@ use async_trait::async_trait;
 use classifier::{ClassifierError, PinnedSemanticClassifier};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
-pub use arkhe_safety_lease_core::authority::{
-    AuthorityError, AuthorityToken, GraduatedResponse, GraduatedStage, LiveRevocationTable,
-    ProvisionalPermissionState, ProvisionalPermissionToken, SharedMemoryRevocationBus,
-    StageTransitionReceipt, AUTHORITY_TOKEN_DOMAIN, DEFAULT_REVOCATION_TABLE_PATH,
-    LIVE_REVOCATION_TABLE_DOMAIN, LIVE_REVOCATION_TABLE_VERSION, PROVISIONAL_PERMISSION_DOMAIN,
-    REVOCATION_TABLE_PATH_ENV,
+pub use arkhe_safety_lease_core::{
+    AuthorityError, AuthorityToken, GraduatedResponse, GraduatedStage, LeaseSignature,
+    LiveRevocationTable, ProvisionalPermissionState, ProvisionalPermissionToken, SafetyEpochLease,
+    SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus, SharedMemoryRevocationBus,
+    StageTransitionReceipt, AUTHORITY_TOKEN_DOMAIN, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_REVOCATION_TABLE_PATH, DEFAULT_SAFETY_LEASE_BUS_PATH, LIVE_REVOCATION_TABLE_DOMAIN,
+    LIVE_REVOCATION_TABLE_VERSION, PROVISIONAL_PERMISSION_DOMAIN, REVOCATION_TABLE_PATH_ENV,
+    SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
@@ -40,14 +42,11 @@ pub use ipc::{
     run_sidecar_unix_server_with_shutdown, PeerAuthPolicy, UnixSafetyPlaneClient,
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_SIDECAR_DRAIN_TIMEOUT, DEFAULT_SIDECAR_TIMEOUT,
 };
-pub use lease::{
-    LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
-    SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_SAFETY_LEASE_BUS_PATH,
-    SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
-};
 pub use policy_ast::{NormalizedStream, PolicyAstSchema, PolicyExpr, PolicyRule};
 
 pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
+pub const DEFAULT_EPISTEMIC_HOLD_TTL_SECS: u64 = 30;
+pub const DEFAULT_UNCERTAINTY_THRESHOLD_BPS: u32 = 4_500;
 pub const DEFAULT_MAX_CONCURRENT_EVALS: usize = 32;
 /// Orçamento interno de avaliação do sidecar (75% de `DEFAULT_SIDECAR_TIMEOUT`) para falhar
 /// de forma fechada com `SafetyRejectionReceipt` assinado antes de estourar o timeout UDS.
@@ -89,6 +88,7 @@ pub struct SidecarEvalRequest {
 /// Requisição IPC aceita pelo sidecar via socket Unix (saúde ou avaliação).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum SidecarIpcRequest {
     Health(HealthIpcRequest),
     Evaluate(SidecarEvalRequest),
@@ -127,6 +127,11 @@ pub struct SafetyPlaneSidecar {
     safety_daemon_timeout: Duration,
     evaluation_budget: Duration,
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
+    revocation_bus: Option<SharedMemoryRevocationBus>,
+    authority_trusted_keys: HashMap<String, VerifyingKey>,
+    graduated_response: Mutex<GraduatedResponse>,
+    uncertainty_threshold_bps: u32,
+    epistemic_hold_ttl_secs: u64,
     #[cfg(test)]
     allow_missing_lease_for_test: bool,
 }
@@ -148,6 +153,11 @@ impl SafetyPlaneSidecar {
             safety_daemon_timeout: DEFAULT_SIDECAR_TIMEOUT,
             evaluation_budget: DEFAULT_EVALUATION_BUDGET,
             lease_verifier: None,
+            revocation_bus: None,
+            authority_trusted_keys: HashMap::new(),
+            graduated_response: Mutex::new(GraduatedResponse::default()),
+            uncertainty_threshold_bps: DEFAULT_UNCERTAINTY_THRESHOLD_BPS,
+            epistemic_hold_ttl_secs: DEFAULT_EPISTEMIC_HOLD_TTL_SECS,
             #[cfg(test)]
             allow_missing_lease_for_test: false,
         }
@@ -191,34 +201,42 @@ impl SafetyPlaneSidecar {
     }
 
     /// Configura o barramento `/dev/shm` da tabela de revogação O(1) (`LiveRevocationTable`).
-    pub fn with_revocation_bus(self, _bus: SharedMemoryRevocationBus) -> Self {
+    pub fn with_revocation_bus(mut self, bus: SharedMemoryRevocationBus) -> Self {
+        self.revocation_bus = Some(bus);
         self
     }
 
     /// Registra uma chave pública Ed25519 confiável para validar `AuthorityToken` e
     /// `LiveRevocationTable`.
     pub fn with_authority_verifying_key(
-        self,
-        _key_id: impl Into<String>,
-        _verifying_key: VerifyingKey,
+        mut self,
+        key_id: impl Into<String>,
+        verifying_key: VerifyingKey,
     ) -> Self {
+        self.authority_trusted_keys
+            .insert(key_id.into(), verifying_key);
         self
     }
 
     /// Configura o limiar de incerteza epistêmica (em bps) acima do qual o sidecar emite
     /// `SidecarEvalResponse::EpistemicHold(ProvisionalPermissionToken)`.
-    pub fn with_uncertainty_threshold_bps(self, _threshold_bps: u32) -> Self {
+    pub fn with_uncertainty_threshold_bps(mut self, threshold_bps: u32) -> Self {
+        self.uncertainty_threshold_bps = threshold_bps;
         self
     }
 
     /// Configura o estágio inicial da máquina de estados `GraduatedResponse` (0..4).
-    pub fn with_initial_stage(self, _stage: GraduatedStage) -> Self {
+    pub fn with_initial_stage(mut self, stage: GraduatedStage) -> Self {
+        self.graduated_response = Mutex::new(GraduatedResponse::new(stage));
         self
     }
 
     /// Retorna o estágio atual da máquina de estados `GraduatedResponse`.
     pub fn current_stage(&self) -> GraduatedStage {
-        GraduatedStage::Nominal
+        self.graduated_response
+            .lock()
+            .map(|m| m.current_stage())
+            .unwrap_or(GraduatedStage::Halt)
     }
 
     /// Queries the canonical `arkhe-safety-daemon` over newline-delimited JSON to verify
@@ -331,64 +349,188 @@ impl SafetyPlaneSidecar {
         self.verify_safety_epoch_lease().is_ok()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sign_rejection_receipt(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        policy_digest: ContentHash,
+        model_weights_hash: ContentHash,
+        reason: String,
+        risk_score_bps: u32,
+        now: Timestamp,
+    ) -> SidecarEvalResponse {
+        let mut receipt = SafetyRejectionReceipt {
+            operation_id,
+            parameters_digest,
+            policy_digest,
+            model_weights_hash,
+            reason,
+            risk_score_bps,
+            issued_at: now,
+            signer_key_id: self.key_id.clone(),
+            signature: Vec::new(),
+        };
+        let payload = receipt
+            .signing_payload()
+            .expect("canonical safety rejection payload");
+        receipt.signature = self
+            .signing_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        SidecarEvalResponse::Rejected(receipt)
+    }
+
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
-    /// returns either an Ed25519-signed `SafetyClearance` or signed `SafetyRejectionReceipt`.
+    /// returns either an Ed25519-signed `SafetyClearance`, signed `SafetyRejectionReceipt`,
+    /// or `EpistemicHold(ProvisionalPermissionToken)`.
     pub fn evaluate(
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
     ) -> SidecarEvalResponse {
+        self.evaluate_with_authority(intent, policy_digest, None, None, None)
+    }
+
+    /// Avalia `intent` aplicando verificação de `AuthorityToken`, `LiveRevocationTable` O(1),
+    /// máquina de estados `GraduatedResponse` (`|next - prev| <= 1`) e retenção `EpistemicHold`.
+    pub fn evaluate_with_authority(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        authority_token: Option<&AuthorityToken>,
+        required_capability: Option<&str>,
+        requested_stage: Option<GraduatedStage>,
+    ) -> SidecarEvalResponse {
         let eval_deadline = Instant::now() + self.evaluation_budget;
         let now = Timestamp::now();
+        let now_unix_secs = now.0.max(0) as u64;
         let operation_id = intent.operation_id();
         let parameters_digest = intent.parameters_digest();
         let model_weights_hash = self.classifier.weights_hash();
 
         if let Err(estop_reason) = self.verify_canonical_daemon_nominal() {
-            let mut receipt = SafetyRejectionReceipt {
+            return self.sign_rejection_receipt(
                 operation_id,
                 parameters_digest,
-                policy_digest: *policy_digest,
+                *policy_digest,
                 model_weights_hash,
-                reason: estop_reason,
-                risk_score_bps: 10_000,
-                issued_at: now,
-                signer_key_id: self.key_id.clone(),
-                signature: Vec::new(),
-            };
-            let payload = receipt
-                .signing_payload()
-                .expect("canonical safety rejection payload");
-            receipt.signature = self
-                .signing_key
-                .sign(payload.as_bytes())
-                .to_bytes()
-                .to_vec();
-            return SidecarEvalResponse::Rejected(receipt);
+                estop_reason,
+                10_000,
+                now,
+            );
         }
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
         if let Err(reason) = self.verify_safety_epoch_lease() {
-            let mut receipt = SafetyRejectionReceipt {
+            return self.sign_rejection_receipt(
                 operation_id,
                 parameters_digest,
-                policy_digest: *policy_digest,
+                *policy_digest,
                 model_weights_hash,
                 reason,
-                risk_score_bps: 10_000,
-                issued_at: now,
-                signer_key_id: self.key_id.clone(),
-                signature: Vec::new(),
+                10_000,
+                now,
+            );
+        }
+
+        // Valida transição da máquina de estados GraduatedResponse (|next - prev| <= 1).
+        let current_stage = {
+            let Ok(mut machine) = self.graduated_response.lock() else {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    "graduated_response_lock_poisoned (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
             };
-            let payload = receipt
-                .signing_payload()
-                .expect("canonical safety rejection payload");
-            receipt.signature = self
-                .signing_key
-                .sign(payload.as_bytes())
-                .to_bytes()
-                .to_vec();
-            return SidecarEvalResponse::Rejected(receipt);
+            if let Some(next_stage) = requested_stage {
+                if let Err(err) =
+                    machine.transition(next_stage, "sidecar_eval_request", now_unix_secs)
+                {
+                    return self.sign_rejection_receipt(
+                        operation_id,
+                        parameters_digest,
+                        *policy_digest,
+                        model_weights_hash,
+                        format!("illegal_stage_jump: {err}"),
+                        10_000,
+                        now,
+                    );
+                }
+            }
+            machine.current_stage()
+        };
+
+        // Valida AuthorityToken e LiveRevocationTable O(1) em /dev/shm quando configurados ou enviados.
+        let enforce_authority =
+            authority_token.is_some() || !self.authority_trusted_keys.is_empty();
+        if enforce_authority {
+            let Some(token) = authority_token else {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    "authority_token_rejected: AuthorityToken ausente (fail-closed)".into(),
+                    10_000,
+                    now,
+                );
+            };
+            let revocation_table = match &self.revocation_bus {
+                Some(bus) => match bus.read_verified_table(&self.authority_trusted_keys, None) {
+                    Ok(table) => Some(table),
+                    Err(err) => {
+                        return self.sign_rejection_receipt(
+                            operation_id,
+                            parameters_digest,
+                            *policy_digest,
+                            model_weights_hash,
+                            format!("authority_token_rejected: live_revocation_table: {err}"),
+                            10_000,
+                            now,
+                        );
+                    }
+                },
+                None => None,
+            };
+            if let Err(err) = token.verify_at(
+                &self.authority_trusted_keys,
+                None,
+                required_capability,
+                Some(current_stage),
+                revocation_table.as_ref(),
+                now_unix_secs,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            ) {
+                return self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    *policy_digest,
+                    model_weights_hash,
+                    format!("authority_token_rejected: {err}"),
+                    10_000,
+                    now,
+                );
+            }
+        }
+
+        if current_stage >= GraduatedStage::RollbackOnly {
+            return self.sign_rejection_receipt(
+                operation_id,
+                parameters_digest,
+                *policy_digest,
+                model_weights_hash,
+                format!(
+                    "graduated_stage_blocked_actuation: estágio atual {current_stage:?} bloqueia atuação"
+                ),
+                10_000,
+                now,
+            );
         }
 
         let outcome = self
@@ -406,6 +548,32 @@ impl SafetyPlaneSidecar {
         };
 
         if outcome.allowed {
+            if current_stage == GraduatedStage::SandboxHold
+                || outcome.risk_score_bps >= self.uncertainty_threshold_bps
+            {
+                let uncertainty_reason = if current_stage == GraduatedStage::SandboxHold {
+                    format!(
+                        "epistemic_hold: estágio SandboxHold ativo (risk_score_bps={})",
+                        outcome.risk_score_bps
+                    )
+                } else {
+                    format!(
+                        "epistemic_hold: incerteza acima do limiar ({} >= {} bps)",
+                        outcome.risk_score_bps, self.uncertainty_threshold_bps
+                    )
+                };
+                let mut provisional = ProvisionalPermissionToken::new_epistemic_hold(
+                    format!("prov-{operation_id}-{now_unix_secs}"),
+                    operation_id.to_string(),
+                    now_unix_secs,
+                    self.epistemic_hold_ttl_secs,
+                    uncertainty_reason,
+                    current_stage,
+                );
+                provisional.sign_with(&self.key_id, &self.signing_key);
+                return SidecarEvalResponse::EpistemicHold(provisional);
+            }
+
             let mut clearance = SafetyClearance {
                 operation_id,
                 parameters_digest,
@@ -426,40 +594,16 @@ impl SafetyPlaneSidecar {
                 .to_vec();
             SidecarEvalResponse::Cleared(clearance)
         } else {
-            let mut receipt = SafetyRejectionReceipt {
+            self.sign_rejection_receipt(
                 operation_id,
                 parameters_digest,
-                policy_digest: *policy_digest,
+                *policy_digest,
                 model_weights_hash,
-                reason: outcome.reason,
-                risk_score_bps: outcome.risk_score_bps,
-                issued_at: now,
-                signer_key_id: self.key_id.clone(),
-                signature: Vec::new(),
-            };
-            let payload = receipt
-                .signing_payload()
-                .expect("canonical safety rejection payload");
-            receipt.signature = self
-                .signing_key
-                .sign(payload.as_bytes())
-                .to_bytes()
-                .to_vec();
-            SidecarEvalResponse::Rejected(receipt)
+                outcome.reason,
+                outcome.risk_score_bps,
+                now,
+            )
         }
-    }
-
-    /// Avalia `intent` aplicando verificação opcional de `AuthorityToken`, `LiveRevocationTable`,
-    /// máquina de estados `GraduatedResponse` e retenção `EpistemicHold`.
-    pub fn evaluate_with_authority(
-        &self,
-        intent: &WorkIntent,
-        policy_digest: &ContentHash,
-        _authority_token: Option<&AuthorityToken>,
-        _required_capability: Option<&str>,
-        _requested_stage: Option<GraduatedStage>,
-    ) -> SidecarEvalResponse {
-        self.evaluate(intent, policy_digest)
     }
 
     /// Offloads synchronous evaluation onto Tokio's blocking thread pool so async workers
@@ -1521,7 +1665,7 @@ mod tests {
         tampered_unrevoke.local_estop_revoked = false;
         assert!(matches!(
             verifier.verify_lease_at(&tampered_unrevoke, now, std::time::Instant::now()),
-            Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
+            Err(SafetyLeaseError::InvalidSignature { .. })
         ));
         bus.write_lease(&tampered_unrevoke).unwrap();
         assert!(matches!(
@@ -1533,14 +1677,14 @@ mod tests {
         tampered_revoke.local_estop_revoked = true;
         assert!(matches!(
             verifier.verify_lease_at(&tampered_revoke, now, std::time::Instant::now()),
-            Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
+            Err(SafetyLeaseError::InvalidSignature { .. })
         ));
 
         let mut tampered_reason = make_lease(105, 7, now, 30, false, true, "dist-v1", &lease_key);
         tampered_reason.revocation_reason = Some("tampered_reason".into());
         assert!(matches!(
             verifier.verify_lease_at(&tampered_reason, now, std::time::Instant::now()),
-            Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
+            Err(SafetyLeaseError::InvalidSignature { .. })
         ));
 
         // 9. Legacy v1 lease rejected fail-closed with UnsupportedVersion(1)
@@ -1548,7 +1692,7 @@ mod tests {
         legacy_v1.version = 1;
         assert!(matches!(
             verifier.verify_lease_at(&legacy_v1, now, std::time::Instant::now()),
-            Err(crate::lease::SafetyLeaseError::UnsupportedVersion(1))
+            Err(SafetyLeaseError::UnsupportedVersion(1))
         ));
 
         let _ = std::fs::remove_file(&lease_path);

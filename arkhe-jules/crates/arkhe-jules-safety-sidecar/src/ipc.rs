@@ -176,10 +176,7 @@ async fn handle_sidecar_connection(
                         return;
                     }
                 };
-            let resp = match sidecar
-                .evaluate_blocking(eval_req.intent, eval_req.policy_digest)
-                .await
-            {
+            let resp = match sidecar.evaluate_request_blocking(eval_req).await {
                 Ok(resp) => resp,
                 Err(err) => {
                     tracing::error!(error = %err, "sidecar blocking evaluation task failed");
