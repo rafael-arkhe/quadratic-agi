@@ -1,4 +1,4 @@
-"""Cliente JSON-RPC do copiloto AGI-N1 para `AgiN1ActionGate` em Anvil.
+"""Cliente JSON-RPC do copiloto AGI-N1 para `AgiN1GateFacade` em Anvil.
 
 Consome exclusivamente o ABI JSON determinístico publicado no padrão `agi-n1-abi-v1`
 (sem duplicar contratos `.sol`), assina o digest da proposta em secp256k1 (low-s)
@@ -580,7 +580,7 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
 
 
 class ActionGateCopilotClient:
-    """Cliente do copiloto N1 para submissão de propostas ao `ActionGate` via JSON-RPC."""
+    """Cliente do copiloto N1 para submissão de propostas ao `AgiN1GateFacade` via JSON-RPC."""
 
     def __init__(
         self,
@@ -604,8 +604,12 @@ class ActionGateCopilotClient:
         self.timeout_secs = float(timeout_secs)
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
-        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluate"]
-        self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["ReceiptSealed"]
+        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluateProposal"]
+        self._evaluate_with_compliance_selector: bytes = self.abi_bundle["selectors"][
+            "evaluateProposalWithCompliance"
+        ]
+        self._last_nonce_selector: bytes | None = self.abi_bundle["selectors"].get("lastNonce")
+        self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
     def _fail_closed_indeterminate_receipt(
         self,
@@ -647,15 +651,35 @@ class ActionGateCopilotClient:
             pii_commitment=ZERO_BYTES32,
             regulatory_trail_hash=ZERO_BYTES32,
             pinned_model_id=ZERO_BYTES32,
+            proposal_hash=proposal.proposal_hash,
+            model_id=proposal.model_id,
         )
+
+    def _resolve_next_nonce(self, proposal: N1Proposal) -> int:
+        if proposal.nonce > 0:
+            return int(proposal.nonce)
+        if self._last_nonce_selector is None:
+            return 1
+        signer_key = compute_signer_key(proposal.signature_scheme, proposal.pubkey)
+        calldata = encode_last_nonce_calldata(signer_key, self._last_nonce_selector)
+        raw = _json_rpc(
+            self.rpc_url,
+            "eth_call",
+            [{"to": self.gate_address, "data": calldata}, "latest"],
+            timeout_secs=self.timeout_secs,
+        )
+        current_nonce = int(str(raw), 16) if isinstance(raw, str) and raw != "0x" else 0
+        return current_nonce + 1
 
     def submit_proposal(
         self,
         proposal: N1Proposal,
         *,
         override_signature: bytes | None = None,
+        compliance: ComplianceContext | None = None,
+        use_compliance_endpoint: bool = True,
     ) -> OnChainReceipt:
-        """Assina e submete uma `N1Proposal` ao `ActionGate` via JSON-RPC em Anvil."""
+        """Assina e submete uma `N1Proposal` ao `AgiN1GateFacade` via JSON-RPC em Anvil."""
         chain_id = 0
         try:
             chain_id_hex = _json_rpc(
@@ -663,10 +687,12 @@ class ActionGateCopilotClient:
             )
             chain_id = int(chain_id_hex, 16) if isinstance(chain_id_hex, str) else int(chain_id_hex)
 
+            effective_nonce = self._resolve_next_nonce(proposal)
+
             digest_calldata = encode_compute_signing_digest_calldata(
-                proposal.context_hash,
-                proposal.payload,
+                proposal,
                 self._compute_digest_selector,
+                nonce=effective_nonce,
             )
             digest_hex = _json_rpc(
                 self.rpc_url,
@@ -682,7 +708,27 @@ class ActionGateCopilotClient:
             )
             signature_hex = "0x" + signature.hex()
 
-            eval_calldata = encode_evaluate_calldata(proposal, signature, self._evaluate_selector)
+            if use_compliance_endpoint or compliance is not None:
+                effective_compliance = (
+                    compliance
+                    if compliance is not None
+                    else build_default_compliance_context(proposal)
+                )
+                eval_calldata = encode_evaluate_proposal_with_compliance_calldata(
+                    proposal,
+                    effective_compliance,
+                    signature,
+                    self._evaluate_with_compliance_selector,
+                    nonce=effective_nonce,
+                )
+            else:
+                eval_calldata = encode_evaluate_proposal_calldata(
+                    proposal,
+                    signature,
+                    self._evaluate_selector,
+                    nonce=effective_nonce,
+                )
+
             call_raw = _json_rpc(
                 self.rpc_url,
                 "eth_call",
@@ -692,7 +738,7 @@ class ActionGateCopilotClient:
                 ],
                 timeout_secs=self.timeout_secs,
             )
-            decoded = decode_gate_decision(str(call_raw))
+            decoded = decode_facade_decision(str(call_raw))
 
             tx_hash = _json_rpc(
                 self.rpc_url,
@@ -783,6 +829,8 @@ class ActionGateCopilotClient:
                 pii_commitment=decoded["pii_commitment"],
                 regulatory_trail_hash=decoded["regulatory_trail_hash"],
                 pinned_model_id=decoded["pinned_model_id"],
+                proposal_hash=decoded["proposal_hash"],
+                model_id=decoded["model_id"],
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
@@ -793,10 +841,17 @@ class ActionGateCopilotClient:
         *,
         attendant_callback: Callable[[N1Proposal, OnChainReceipt], HumanDecision] | None = None,
         override_signature: bytes | None = None,
+        compliance: ComplianceContext | None = None,
+        use_compliance_endpoint: bool = True,
     ) -> ProposalOutcome:
-        """Submete a proposta ao `ActionGate` e bloqueia entrega ao atendente se rejeitada."""
+        """Submete a proposta ao `AgiN1GateFacade` e bloqueia entrega ao atendente se rejeitada."""
         start = time.perf_counter()
-        receipt = self.submit_proposal(proposal, override_signature=override_signature)
+        receipt = self.submit_proposal(
+            proposal,
+            override_signature=override_signature,
+            compliance=compliance,
+            use_compliance_endpoint=use_compliance_endpoint,
+        )
         latency_ms = (time.perf_counter() - start) * 1000.0
 
         # Salvaguarda fail-closed: rejeições, REJECTED_INDETERMINATE e SAFETY_VETO nunca chegam ao atendente.
@@ -804,6 +859,8 @@ class ActionGateCopilotClient:
             REASON_REJECTED_INDETERMINATE,
             REASON_REJECTED_SAFETY_VETO,
             REASON_SAFETY_VETO,
+            REASON_REJECTED_SAFETY_PLANE,
+            REASON_REJECTED_COMPLIANCE_VIOLATION,
         }
         is_strictly_approved = (
             receipt.approved

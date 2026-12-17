@@ -1,14 +1,107 @@
-"""Cliente e estado auditável do `ModelVersionRegistry` (Estágio 3).
+"""Cliente e estado auditável do `ModelRegistry` (Estágio 3).
 
 Implementa o ciclo `register_model` / `pin` / `promote` / `resolve` com histórico
 append-only imutável e rejeição estrita de aliases mutáveis, alinhado ao ABI de
-`arkhe-chain/contracts/agi-n1/ModelVersionRegistry.sol`.
+`arkhe-chain/contracts/agi-n1/ModelRegistry.sol`.
 """
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
+
+_KECCAK_RC = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+_KECCAK_ROT = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_MASK64 = (1 << 64) - 1
+
+
+def _rotl64(value: int, shift: int) -> int:
+    return ((value << shift) | (value >> (64 - shift))) & _MASK64
+
+
+def _keccak256(data: bytes) -> bytes:
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != 0:
+        padded.append(0x00)
+    padded[-1] |= 0x80
+    state = [0] * 25
+    for offset in range(0, len(padded), rate):
+        block = padded[offset : offset + rate]
+        for lane in range(rate // 8):
+            state[lane] ^= int.from_bytes(block[lane * 8 : (lane + 1) * 8], "little")
+        for rc in _KECCAK_RC:
+            c = [
+                state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+                for x in range(5)
+            ]
+            d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+            for x in range(5):
+                for y in range(5):
+                    state[x + 5 * y] ^= d[x]
+            b = [0] * 25
+            for x in range(5):
+                for y in range(5):
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
+                        state[x + 5 * y], _KECCAK_ROT[x][y]
+                    )
+            for x in range(5):
+                for y in range(5):
+                    state[x + 5 * y] = b[x + 5 * y] ^ (
+                        (~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]
+                    )
+            state[0] ^= rc
+    out = bytearray()
+    for lane in range(4):
+        out.extend(state[lane].to_bytes(8, "little"))
+    return bytes(out)
+
+
+def _abi_encode_string(value: str) -> bytes:
+    raw = value.encode("utf-8")
+    rem = len(raw) % 32
+    padded = raw if rem == 0 else raw + (b"\x00" * (32 - rem))
+    return len(raw).to_bytes(32, "big") + padded
+
+
+def _abi_encode_string_pair(first: str, second: str) -> bytes:
+    enc_first = _abi_encode_string(first)
+    enc_second = _abi_encode_string(second)
+    off_first = (64).to_bytes(32, "big")
+    off_second = (64 + len(enc_first)).to_bytes(32, "big")
+    return off_first + off_second + enc_first + enc_second
+
 
 FORBIDDEN_ALIASES: frozenset[str] = frozenset(
     {
@@ -53,7 +146,8 @@ class ModelVersionRegistryClient:
 
     @staticmethod
     def compute_model_id(model_name: str, model_version: str) -> str:
-        return "0x" + hashlib.sha256(f"{model_name}:{model_version}".encode()).hexdigest()
+        """Calcula `keccak256(abi.encode(modelName, modelVersion))` alinhado a `ModelRegistry.sol`."""
+        return "0x" + _keccak256(_abi_encode_string_pair(model_name, model_version)).hex()
 
     def register_model(
         self, model_name: str, model_version: str, model_address: str
