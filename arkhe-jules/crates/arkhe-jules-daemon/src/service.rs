@@ -2369,6 +2369,7 @@ impl DaemonService {
             }
         };
 
+        // 1. Independent safety-plane re-evaluation and sealed ContainmentGate review-promotion proof.
         if targets_safety_plane_override(&intent) {
             return DaemonResponse::Error {
                 code: "promotion_rejected".into(),
@@ -2390,6 +2391,52 @@ impl DaemonService {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
                     message: format!("promotion safety-plane evaluation failed: {rejection}"),
+                };
+            }
+        };
+        let policy_digest_for_gate = self.policy_digest;
+        let keys_for_gate = self.keys.clone();
+        let intent_for_gate = intent.clone();
+        let lease_for_gate = lease_token.clone();
+        let clearance_for_gate = clearance.clone();
+        let review_proof = match self
+            .journal
+            .run_with_writer(move |journal| {
+                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
+                let gate = ContainmentGate::try_new(
+                    policy_digest_for_gate,
+                    Box::new(JulesPolicy::new(policy_digest_for_gate)),
+                    store,
+                    journal.clone(),
+                    keys_for_gate,
+                )?;
+                Ok::<_, ContainmentGateInitError>(gate.authorize_review_promotion(
+                    &intent_for_gate,
+                    &lease_for_gate,
+                    &clearance_for_gate,
+                ))
+            })
+            .await
+        {
+            Ok(Ok(Ok(proof))) => proof,
+            Ok(Ok(Err(rejection))) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!(
+                        "promotion safety clearance rejected by containment gate: {rejection}"
+                    ),
+                };
+            }
+            Ok(Err(err)) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("containment gate initialization failed: {err}"),
+                };
+            }
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
+                    message: err.to_string(),
                 };
             }
         };
@@ -2423,6 +2470,7 @@ impl DaemonService {
 
         let keys_for_gate = self.keys.clone();
         let intent_for_gate = intent.clone();
+        let clearance_for_promo = clearance.clone();
         let wer_for_gate = result.wer.clone();
         let promotion_min_signers = self.promotion_min_signers;
         let gate_decision = match self
@@ -2454,7 +2502,7 @@ impl DaemonService {
                 let decision = gate.authorize_promotion(
                     &intent_for_gate,
                     &lease_token,
-                    &clearance,
+                    &clearance_for_promo,
                     &wer_for_gate,
                     promo_hash,
                 );
@@ -2519,9 +2567,24 @@ impl DaemonService {
             }
         };
 
+        let promotion_clearance_payload =
+            match serde_json::to_vec(&Evidence::SafetyClearance(clearance)) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        code: "serialization_error".into(),
+                        message: err.to_string(),
+                    };
+                }
+            };
         if let Err(err) = self
             .journal
-            .promote_to_completed(op_id, lease_id, self.policy_digest, promoted_bytes)
+            .promote_to_completed(
+                op_id,
+                &review_proof,
+                promotion_clearance_payload,
+                promoted_bytes,
+            )
             .await
         {
             return DaemonResponse::Error {
