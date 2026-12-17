@@ -79,6 +79,160 @@ pub const FIPS204_CTX_AFIR_V2: &[u8] = b"arkhe-afir-v2";
 /// Contexto padrão não vazio para assinatura e verificação ML-DSA-65.
 const ML_DSA_CONTEXT: &[u8] = FIPS204_CTX_HYBRID_PQC_V1;
 
+/// Tamanho em bytes de uma chave pública FIPS 205 SLH-DSA-SHA2-128s (32 bytes).
+pub const SLH_DSA_128S_PUBLIC_KEY_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_PK_LEN;
+
+/// Tamanho em bytes de uma assinatura FIPS 205 SLH-DSA-SHA2-128s (7856 bytes).
+pub const SLH_DSA_128S_SIGNATURE_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SIG_LEN;
+
+/// Tamanho em bytes da semente determinística FIPS 205 SLH-DSA-SHA2-128s (48 bytes).
+pub const SLH_DSA_128S_SEED_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SEED_LEN;
+
+/// Contexto canônico não vazio FIPS 205 para rotação emergencial constitucional (I-WG-06).
+pub const FIPS205_CTX_EMERGENCY_ROTATION_V1: &[u8] = b"arkhe-slh-dsa-emergency-rotation-v1";
+
+/// Assinatura digital pós-quântica baseada em hash SLH-DSA-SHA2-128s (FIPS 205, 7856 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sSignature {
+    pub sig_bytes: Vec<u8>,
+}
+
+/// Chave pública pós-quântica baseada em hash SLH-DSA-SHA2-128s (FIPS 205, 32 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sPublicKey {
+    pub key_bytes: Vec<u8>,
+}
+
+/// Par de chaves SLH-DSA-SHA2-128s (FIPS 205) respaldado por `arkhe-pqc-core`.
+pub struct SlhDsa128sKeyPair {
+    pub public: SlhDsa128sPublicKey,
+    private: arkhe_pqc_core::SlhDsaSha2_128sPrivateKey,
+}
+
+/// Contrato de verificação fail-closed para assinaturas SLH-DSA-SHA2-128s (FIPS 205).
+pub trait SlhDsa128sVerifier {
+    /// Verifica `signature` sobre `message` sob `context` não vazio (`1..=255` bytes).
+    fn verify_slh_dsa_128s(
+        &self,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError>;
+}
+
+fn map_slh_dsa_pqc_error(err: arkhe_pqc_core::PqcError) -> CryptoError {
+    match err {
+        arkhe_pqc_core::PqcError::EmptyContext
+        | arkhe_pqc_core::PqcError::ContextTooLong { .. } => CryptoError::InvalidContextLength,
+        arkhe_pqc_core::PqcError::InvalidPublicKeyLength { .. }
+        | arkhe_pqc_core::PqcError::InvalidPublicKey => CryptoError::InvalidSlhDsaKeyLength,
+        arkhe_pqc_core::PqcError::InvalidSignatureLength { .. }
+        | arkhe_pqc_core::PqcError::InvalidSignature
+        | arkhe_pqc_core::PqcError::SigningFailed => CryptoError::InvalidSlhDsaSignature,
+        _ => CryptoError::InvalidSlhDsaSignature,
+    }
+}
+
+/// Verifica uma assinatura FIPS 205 `SLH-DSA-SHA2-128s` de 7856 bytes de forma fail-closed
+/// delegando diretamente ao `arkhe-pqc-core` (rejeita contexto vazio ou > 255 bytes).
+pub fn verify_slh_dsa_128s_strict(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    context: &[u8],
+) -> Result<(), CryptoError> {
+    arkhe_pqc_core::verify_slh_dsa_sha2_128s(public_key, message, signature, context)
+        .map_err(map_slh_dsa_pqc_error)
+}
+
+impl SlhDsa128sKeyPair {
+    /// Gera um par de chaves SLH-DSA-SHA2-128s usando o CSPRNG do sistema via `arkhe-pqc-core`.
+    pub fn generate() -> Result<Self, CryptoError> {
+        let (pk, sk) =
+            arkhe_pqc_core::generate_slh_dsa_sha2_128s_keypair().map_err(map_slh_dsa_pqc_error)?;
+        Ok(Self {
+            public: SlhDsa128sPublicKey {
+                key_bytes: pk.to_bytes().to_vec(),
+            },
+            private: sk,
+        })
+    }
+
+    /// Deriva deterministicamente um par de chaves SLH-DSA-SHA2-128s a partir de 48 bytes de semente.
+    pub fn from_seed(seed: &[u8; SLH_DSA_128S_SEED_LEN]) -> Result<Self, CryptoError> {
+        let (pk, sk) = arkhe_pqc_core::keygen_slh_dsa_sha2_128s_from_seed(seed)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(Self {
+            public: SlhDsa128sPublicKey {
+                key_bytes: pk.to_bytes().to_vec(),
+            },
+            private: sk,
+        })
+    }
+
+    /// Assina `message` sob `context` explícito não vazio (`1..=255` bytes) com aleatoriedade do SO.
+    pub fn sign_with_context(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<SlhDsa128sSignature, CryptoError> {
+        let sig = self
+            .private
+            .sign(message, context)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(SlhDsa128sSignature {
+            sig_bytes: sig.to_vec(),
+        })
+    }
+
+    /// Assina `message` deterministicamente (`hedged = false`) sob `context` explícito não vazio.
+    pub fn sign_deterministic_with_context(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<SlhDsa128sSignature, CryptoError> {
+        let sig = self
+            .private
+            .sign_deterministic(message, context)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(SlhDsa128sSignature {
+            sig_bytes: sig.to_vec(),
+        })
+    }
+}
+
+impl SlhDsa128sPublicKey {
+    /// Decodifica e valida uma chave pública SLH-DSA-SHA2-128s (32 bytes) via `arkhe-pqc-core`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let pk = arkhe_pqc_core::SlhDsaSha2_128sPublicKey::from_bytes(bytes)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(Self {
+            key_bytes: pk.to_bytes().to_vec(),
+        })
+    }
+
+    /// Verifica `signature` sobre `message` sob `context` explícito não vazio (`1..=255` bytes).
+    pub fn verify_with_context(
+        &self,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError> {
+        verify_slh_dsa_128s_strict(&self.key_bytes, message, &signature.sig_bytes, context)
+    }
+}
+
+impl SlhDsa128sVerifier for SlhDsa128sPublicKey {
+    fn verify_slh_dsa_128s(
+        &self,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError> {
+        self.verify_with_context(message, signature, context)
+    }
+}
+
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlDsa65Signature {
@@ -321,6 +475,8 @@ pub fn verify_bip340_schnorr(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustRootRegistry {
     mldsa65_keys: Vec<MlDsa65PublicKey>,
+    #[serde(default)]
+    slh_dsa_128s_keys: Vec<SlhDsa128sPublicKey>,
     ed25519_keys: Vec<[u8; 32]>,
     secp256k1_xonly_keys: Vec<[u8; BIP340_PUBLIC_KEY_LEN]>,
 }
@@ -340,6 +496,14 @@ impl TrustRootRegistry {
             .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
         if !self.mldsa65_keys.contains(&key) {
             self.mldsa65_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn register_slh_dsa_128s(&mut self, key: SlhDsa128sPublicKey) -> Result<(), CryptoError> {
+        let validated = SlhDsa128sPublicKey::from_bytes(&key.key_bytes)?;
+        if !self.slh_dsa_128s_keys.contains(&validated) {
+            self.slh_dsa_128s_keys.push(validated);
         }
         Ok(())
     }
@@ -366,6 +530,28 @@ impl TrustRootRegistry {
 
     pub fn is_mldsa65_trusted(&self, key: &MlDsa65PublicKey) -> bool {
         self.mldsa65_keys.contains(key)
+    }
+
+    pub fn is_slh_dsa_128s_trusted(&self, key: &SlhDsa128sPublicKey) -> bool {
+        self.slh_dsa_128s_keys.contains(key)
+    }
+
+    pub fn slh_dsa_128s_keys(&self) -> &[SlhDsa128sPublicKey] {
+        &self.slh_dsa_128s_keys
+    }
+
+    /// Verifica assinatura SLH-DSA-SHA2-128s offline estritamente contra raiz confiável fixada.
+    pub fn verify_slh_dsa_128s_with_context(
+        &self,
+        public_key: &SlhDsa128sPublicKey,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError> {
+        if !self.is_slh_dsa_128s_trusted(public_key) {
+            return Err(CryptoError::UntrustedKey);
+        }
+        public_key.verify_slh_dsa_128s(message, signature, context)
     }
 
     pub fn is_ed25519_trusted(&self, key: &[u8; 32]) -> bool {
@@ -445,7 +631,11 @@ pub enum CryptoError {
     InvalidPqcSignature,
     #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
     InvalidPqcKeyLength,
-    #[error("Comprimento de contexto FIPS 204 inválido (exigido entre 1 e 255 bytes)")]
+    #[error("Assinatura PQC SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaSignature,
+    #[error("Comprimento ou codificação de chave pública SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaKeyLength,
+    #[error("Comprimento de contexto FIPS 204/205 inválido (exigido entre 1 e 255 bytes)")]
     InvalidContextLength,
     #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
@@ -1073,5 +1263,57 @@ mod tests {
             afir_hybrid.verify_with_context(msg, &pqc_key.public, &ed_pubkey, b""),
             Err(CryptoError::InvalidPqcSignature)
         ));
+    }
+
+    #[test]
+    fn test_slh_dsa_128s_verify_7856b_and_reject_empty_context() {
+        let seed = [0x6Bu8; SLH_DSA_128S_SEED_LEN];
+        let kp = SlhDsa128sKeyPair::from_seed(&seed).expect("keygen slh-dsa-128s");
+        assert_eq!(kp.public.key_bytes.len(), SLH_DSA_128S_PUBLIC_KEY_LEN);
+        assert_eq!(SLH_DSA_128S_PUBLIC_KEY_LEN, 32);
+        assert_eq!(SLH_DSA_128S_SIGNATURE_LEN, 7856);
+
+        let msg = b"quadratic-agi-p2p-slh-dsa-contingency";
+        let sig = kp
+            .sign_deterministic_with_context(msg, FIPS205_CTX_EMERGENCY_ROTATION_V1)
+            .expect("sign slh-dsa-128s");
+        assert_eq!(sig.sig_bytes.len(), 7856);
+
+        assert_eq!(
+            kp.public
+                .verify_slh_dsa_128s(msg, &sig, FIPS205_CTX_EMERGENCY_ROTATION_V1),
+            Ok(())
+        );
+        assert_eq!(
+            kp.public.verify_slh_dsa_128s(msg, &sig, b""),
+            Err(CryptoError::InvalidContextLength)
+        );
+        assert_eq!(
+            kp.sign_deterministic_with_context(msg, b""),
+            Err(CryptoError::InvalidContextLength)
+        );
+
+        let mut registry = TrustRootRegistry::new();
+        assert_eq!(
+            registry.verify_slh_dsa_128s_with_context(
+                &kp.public,
+                msg,
+                &sig,
+                FIPS205_CTX_EMERGENCY_ROTATION_V1,
+            ),
+            Err(CryptoError::UntrustedKey)
+        );
+        registry
+            .register_slh_dsa_128s(kp.public.clone())
+            .expect("register slh-dsa key");
+        assert_eq!(
+            registry.verify_slh_dsa_128s_with_context(
+                &kp.public,
+                msg,
+                &sig,
+                FIPS205_CTX_EMERGENCY_ROTATION_V1,
+            ),
+            Ok(())
+        );
     }
 }

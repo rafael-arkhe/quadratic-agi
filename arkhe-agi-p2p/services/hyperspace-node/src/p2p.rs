@@ -4,17 +4,47 @@ use arkhe_hyperspace_sdk::DagBlock;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
 
 /// Maximum serialized P2P frame size (4 MiB) to prevent unbounded allocation DoS.
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 const FRAME_DOMAIN_SEPARATOR: &[u8] = b"ARKHE-P2P-FRAME-V1:";
+
+/// Tempos limite de transporte P2P para conexão, escrita, leitura e ociosidade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P2pTimeouts {
+    pub connect: Duration,
+    pub write: Duration,
+    pub read: Duration,
+    pub idle: Duration,
+}
+
+impl Default for P2pTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(3),
+            write: Duration::from_secs(3),
+            read: Duration::from_secs(5),
+            idle: Duration::from_secs(30),
+        }
+    }
+}
+
+impl P2pTimeouts {
+    /// Orçamento total para entrega em cauda destacada após atingimento do quórum.
+    pub fn tail_budget(&self) -> Duration {
+        self.connect
+            .saturating_add(self.write)
+            .saturating_add(self.read)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum P2pError {
@@ -34,26 +64,11 @@ pub enum P2pError {
     UnauthorizedSender(String),
     #[error("Requisição rejeitada pelo nó remoto: {0}")]
     RemoteRejected(String),
-    #[error("Tempo limite excedido na operação P2P")]
-    Timeout,
-}
-
-/// Limites de tempo (timeouts) por operação TCP na camada P2P.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct P2pTimeouts {
-    pub connect_timeout: Duration,
-    pub write_timeout: Duration,
-    pub read_timeout: Duration,
-}
-
-impl Default for P2pTimeouts {
-    fn default() -> Self {
-        Self {
-            connect_timeout: Duration::from_secs(3),
-            write_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(5),
-        }
-    }
+    #[error("Tempo limite excedido na operação P2P ({operation}) após {elapsed:?}")]
+    Timeout {
+        operation: &'static str,
+        elapsed: Duration,
+    },
 }
 
 /// Authenticated transport envelope signed with the sender's Ed25519 identity key.
@@ -144,27 +159,32 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SignedP2
     Ok(frame)
 }
 
-/// Envia um frame P2P já assinado via TCP com limites de tempo de conexão, escrita e leitura,
-/// verificando a assinatura e a chave pública esperada do peer remoto.
-pub async fn send_signed_frame_with_timeout<Resp>(
-    addr: SocketAddr,
-    expected_peer_pubkey: Option<[u8; 32]>,
+/// Envia um [`SignedP2pFrame`] já assinado sobre um stream aberto com timeouts de escrita e leitura,
+/// verificando a assinatura Ed25519 e a chave pública esperada na resposta.
+pub async fn send_signed_frame_on_stream<S, Resp>(
+    stream: &mut S,
     frame: &SignedP2pFrame,
+    expected_peer_pubkey: Option<[u8; 32]>,
     timeouts: P2pTimeouts,
 ) -> Result<Resp, P2pError>
 where
+    S: AsyncRead + AsyncWrite + Unpin,
     Resp: DeserializeOwned,
 {
-    let mut stream = timeout(timeouts.connect_timeout, TcpStream::connect(addr))
+    tokio::time::timeout(timeouts.write, write_frame(stream, frame))
         .await
-        .map_err(|_| P2pError::Timeout)??;
-    timeout(timeouts.write_timeout, write_frame(&mut stream, frame))
-        .await
-        .map_err(|_| P2pError::Timeout)??;
+        .map_err(|_| P2pError::Timeout {
+            operation: "write",
+            elapsed: timeouts.write,
+        })??;
 
-    let resp_frame = timeout(timeouts.read_timeout, read_frame(&mut stream))
+    let resp_frame = tokio::time::timeout(timeouts.read, read_frame(stream))
         .await
-        .map_err(|_| P2pError::Timeout)??;
+        .map_err(|_| P2pError::Timeout {
+            operation: "read",
+            elapsed: timeouts.read,
+        })??;
+
     if let Some(expected_key) = expected_peer_pubkey {
         if resp_frame.sender_pubkey != expected_key {
             return Err(P2pError::PeerIdentityMismatch);
@@ -174,8 +194,51 @@ where
     Ok(resp)
 }
 
-/// Serializa, assina e envia uma requisição autenticada via TCP respeitando [`P2pTimeouts`].
-pub async fn send_authenticated_request_with_timeout<Req, Resp>(
+/// Envia um [`SignedP2pFrame`] já assinado sobre uma conexão TCP dedicada respeitando [`P2pTimeouts`].
+pub async fn send_signed_frame_with_timeout<Resp>(
+    addr: SocketAddr,
+    expected_peer_pubkey: Option<[u8; 32]>,
+    frame: &SignedP2pFrame,
+    timeouts: P2pTimeouts,
+) -> Result<Resp, P2pError>
+where
+    Resp: DeserializeOwned,
+{
+    let mut stream = tokio::time::timeout(timeouts.connect, TcpStream::connect(addr))
+        .await
+        .map_err(|_| P2pError::Timeout {
+            operation: "connect",
+            elapsed: timeouts.connect,
+        })??;
+    let _ = stream.set_nodelay(true);
+    send_signed_frame_on_stream(&mut stream, frame, expected_peer_pubkey, timeouts).await
+}
+
+/// Sends an authenticated request over TCP and verifies the authenticated response.
+pub async fn send_authenticated_request<Req, Resp>(
+    addr: SocketAddr,
+    expected_peer_pubkey: Option<[u8; 32]>,
+    sender_id: &str,
+    signing_key: &SigningKey,
+    request: &Req,
+) -> Result<Resp, P2pError>
+where
+    Req: Serialize,
+    Resp: DeserializeOwned,
+{
+    send_authenticated_request_with_timeouts(
+        addr,
+        expected_peer_pubkey,
+        sender_id,
+        signing_key,
+        request,
+        P2pTimeouts::default(),
+    )
+    .await
+}
+
+/// Envia uma requisição autenticada sobre uma conexão TCP dedicada respeitando [`P2pTimeouts`].
+pub async fn send_authenticated_request_with_timeouts<Req, Resp>(
     addr: SocketAddr,
     expected_peer_pubkey: Option<[u8; 32]>,
     sender_id: &str,
@@ -192,28 +255,181 @@ where
     send_signed_frame_with_timeout(addr, expected_peer_pubkey, &frame, timeouts).await
 }
 
-/// Sends an authenticated request over TCP and verifies the authenticated response
-/// using [`P2pTimeouts::default`].
-pub async fn send_authenticated_request<Req, Resp>(
-    addr: SocketAddr,
-    expected_peer_pubkey: Option<[u8; 32]>,
-    sender_id: &str,
-    signing_key: &SigningKey,
-    request: &Req,
-) -> Result<Resp, P2pError>
-where
-    Req: Serialize,
-    Resp: DeserializeOwned,
-{
-    send_authenticated_request_with_timeout(
-        addr,
-        expected_peer_pubkey,
-        sender_id,
-        signing_key,
-        request,
-        P2pTimeouts::default(),
+/// Chave de indexação do pool de conexões persistentes por identidade Ed25519 e endereço TCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PeerPoolKey {
+    pub pubkey: [u8; 32],
+    pub addr: SocketAddr,
+}
+
+struct PooledStream {
+    stream: TcpStream,
+    last_used: Instant,
+}
+
+type PeerPoolEntry = Arc<tokio::sync::Mutex<Option<PooledStream>>>;
+
+fn is_retryable_stale_socket_error(err: &P2pError) -> bool {
+    matches!(
+        err,
+        P2pError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            )
     )
-    .await
+}
+
+/// Pool persistente de conexões TCP por peer com conexão sob demanda, TTL de ociosidade
+/// e descarte seguro em falhas ou timeouts.
+#[derive(Clone)]
+pub struct PeerConnectionPool {
+    timeouts: P2pTimeouts,
+    entries: Arc<std::sync::Mutex<HashMap<PeerPoolKey, PeerPoolEntry>>>,
+}
+
+impl PeerConnectionPool {
+    /// Cria um novo pool com os tempos limite configurados.
+    pub fn new(timeouts: P2pTimeouts) -> Self {
+        Self {
+            timeouts,
+            entries: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Retorna os tempos limite ativos do pool.
+    pub fn timeouts(&self) -> P2pTimeouts {
+        self.timeouts
+    }
+
+    fn entry_for(&self, key: PeerPoolKey) -> PeerPoolEntry {
+        let mut entries = self.entries.lock().unwrap();
+        entries
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    }
+
+    async fn connect(&self, addr: SocketAddr) -> Result<PooledStream, P2pError> {
+        let stream = tokio::time::timeout(self.timeouts.connect, TcpStream::connect(addr))
+            .await
+            .map_err(|_| P2pError::Timeout {
+                operation: "connect",
+                elapsed: self.timeouts.connect,
+            })??;
+        let _ = stream.set_nodelay(true);
+        Ok(PooledStream {
+            stream,
+            last_used: Instant::now(),
+        })
+    }
+
+    /// Envia um [`SignedP2pFrame`] reutilizando a conexão persistente do peer quando disponível.
+    ///
+    /// Restringe a reconexão automática exclusivamente a falhas de pré-escrita ou EOF/reset imediato
+    /// em sockets reutilizados obsoletos. Nunca repete automaticamente após `P2pError::Timeout` em
+    /// leitura para evitar falsos replays em `SubmitAfirAnchor`.
+    pub async fn send_signed_frame<Resp>(
+        &self,
+        key: PeerPoolKey,
+        frame: &SignedP2pFrame,
+    ) -> Result<Resp, P2pError>
+    where
+        Resp: DeserializeOwned,
+    {
+        let entry = self.entry_for(key);
+        let mut guard = entry.lock().await;
+
+        // Retira o stream do slot antes de qualquer `.await` para garantir segurança contra
+        // cancelamento: se a tarefa for abortada em meio a I/O, o socket é fechado e o slot fica vazio.
+        let mut maybe_pooled = guard.take();
+        if let Some(ref pooled) = maybe_pooled {
+            if pooled.last_used.elapsed() >= self.timeouts.idle {
+                maybe_pooled = None;
+            }
+        }
+
+        let (mut pooled, reused) = match maybe_pooled {
+            Some(existing) => (existing, true),
+            None => (self.connect(key.addr).await?, false),
+        };
+
+        match send_signed_frame_on_stream(
+            &mut pooled.stream,
+            frame,
+            Some(key.pubkey),
+            self.timeouts,
+        )
+        .await
+        {
+            Ok(resp) => {
+                pooled.last_used = Instant::now();
+                *guard = Some(pooled);
+                Ok(resp)
+            }
+            Err(err) if reused && is_retryable_stale_socket_error(&err) => {
+                drop(pooled);
+                let mut fresh = self.connect(key.addr).await?;
+                let resp = send_signed_frame_on_stream(
+                    &mut fresh.stream,
+                    frame,
+                    Some(key.pubkey),
+                    self.timeouts,
+                )
+                .await?;
+                fresh.last_used = Instant::now();
+                *guard = Some(fresh);
+                Ok(resp)
+            }
+            Err(err) => {
+                drop(pooled);
+                Err(err)
+            }
+        }
+    }
+
+    /// Remove e fecha imediatamente qualquer conexão em cache para o peer informado.
+    pub async fn evict(&self, key: &PeerPoolKey) {
+        let entry = {
+            let entries = self.entries.lock().unwrap();
+            entries.get(key).cloned()
+        };
+        if let Some(entry) = entry {
+            let mut guard = entry.lock().await;
+            *guard = None;
+        }
+    }
+
+    /// Descarta conexões ociosas que já ultrapassaram `P2pTimeouts::idle`.
+    pub async fn evict_idle(&self) {
+        let entries: Vec<PeerPoolEntry> = {
+            let map = self.entries.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        for entry in entries {
+            let mut guard = entry.lock().await;
+            if let Some(ref pooled) = *guard {
+                if pooled.last_used.elapsed() >= self.timeouts.idle {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    /// Indica se existe uma conexão TCP aberta em cache para o peer especificado.
+    pub async fn has_cached_stream(&self, key: &PeerPoolKey) -> bool {
+        let entry = {
+            let entries = self.entries.lock().unwrap();
+            entries.get(key).cloned()
+        };
+        match entry {
+            Some(entry) => entry.lock().await.is_some(),
+            None => false,
+        }
+    }
 }
 
 /// L3 mobile MMR root commitment anchored on the Mysticeti DAG.
@@ -293,26 +509,34 @@ mod tests {
 
         let client_key = SigningKey::generate(&mut OsRng);
         let timeouts = P2pTimeouts {
-            connect_timeout: Duration::from_millis(100),
-            write_timeout: Duration::from_millis(100),
-            read_timeout: Duration::from_millis(60),
+            connect: Duration::from_millis(100),
+            write: Duration::from_millis(100),
+            read: Duration::from_millis(60),
+            idle: Duration::from_secs(5),
         };
 
         let start = std::time::Instant::now();
-        let err = send_authenticated_request_with_timeout::<HyperspaceMessage, HyperspaceResponse>(
-            addr,
-            None,
-            "timeout-test-client",
-            &client_key,
-            &HyperspaceMessage::QueryStatus,
-            timeouts,
-        )
-        .await
-        .expect_err("stalled peer must time out on read");
+        let err =
+            send_authenticated_request_with_timeouts::<HyperspaceMessage, HyperspaceResponse>(
+                addr,
+                None,
+                "timeout-test-client",
+                &client_key,
+                &HyperspaceMessage::QueryStatus,
+                timeouts,
+            )
+            .await
+            .expect_err("stalled peer must time out on read");
 
         assert!(
-            matches!(err, P2pError::Timeout),
-            "expected Timeout, got {err:?}"
+            matches!(
+                err,
+                P2pError::Timeout {
+                    operation: "read",
+                    ..
+                }
+            ),
+            "expected Timeout(read), got {err:?}"
         );
         assert!(
             start.elapsed() < Duration::from_millis(400),
@@ -325,40 +549,35 @@ mod tests {
 
     #[tokio::test]
     async fn send_authenticated_request_with_timeout_returns_timeout_on_zero_write_or_connect() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
-            }
-        });
-
         let client_key = SigningKey::generate(&mut OsRng);
 
-        // Large payload (~512 KiB -> ~2 MiB JSON, below MAX_P2P_FRAME_BYTES) with a minimal
-        // write timeout and a peer that never drains its receive buffer.
-        let large_payload = vec![0xABu8; 512 * 1024];
-        let frame = sign_frame("timeout-test-client", &client_key, large_payload);
+        // Duplex stream with a tiny 64-byte buffer whose peer never reads, so writing a signed
+        // frame deterministically blocks and triggers the write timeout.
+        let (mut client_stream, _stalled_peer) = tokio::io::duplex(64);
+        let frame = sign_frame("timeout-test-client", &client_key, vec![0xABu8; 4096]);
         let write_timeouts = P2pTimeouts {
-            connect_timeout: Duration::from_millis(100),
-            write_timeout: Duration::from_nanos(1),
-            read_timeout: Duration::from_millis(100),
+            connect: Duration::from_millis(100),
+            write: Duration::from_millis(40),
+            read: Duration::from_millis(100),
+            idle: Duration::from_secs(5),
         };
-        let err = send_signed_frame_with_timeout::<HyperspaceResponse>(
-            addr,
-            None,
+        let err = send_signed_frame_on_stream::<_, HyperspaceResponse>(
+            &mut client_stream,
             &frame,
+            None,
             write_timeouts,
         )
         .await
         .expect_err("stalled write must time out");
         assert!(
-            matches!(err, P2pError::Timeout),
-            "expected Timeout on write, got {err:?}"
+            matches!(
+                err,
+                P2pError::Timeout {
+                    operation: "write",
+                    ..
+                }
+            ),
+            "expected Timeout(write), got {err:?}"
         );
-
-        server.abort();
     }
 }
