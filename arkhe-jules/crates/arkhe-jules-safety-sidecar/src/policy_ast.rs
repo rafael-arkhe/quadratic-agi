@@ -82,76 +82,88 @@ impl NormalizedStream {
             }
         }
 
-        let mut buffer = String::with_capacity(input.len());
-        let mut tokens: Vec<NormalizedToken> = Vec::with_capacity(input.len() / 5 + 1);
-        let mut clause_id: usize = 0;
-        let mut raw_word_id: usize = 0;
-        let mut in_raw_word = false;
-        let mut in_token = false;
-        let mut tok_start: usize = 0;
-        let mut has_single_char_token = false;
-        let mut confusable_scratch = String::with_capacity(16);
-
-        #[inline]
-        fn finish_token(
-            buffer: &str,
-            tokens: &mut Vec<NormalizedToken>,
-            in_token: &mut bool,
+        struct StreamBuilder {
+            buffer: String,
+            tokens: Vec<NormalizedToken>,
+            clause_id: usize,
+            raw_word_id: usize,
+            in_raw_word: bool,
+            in_token: bool,
             tok_start: usize,
-            clause_id: usize,
-            raw_word_id: usize,
-            has_single_char_token: &mut bool,
-        ) {
-            if *in_token {
-                let end = buffer.len();
-                if end > tok_start {
-                    if end - tok_start == 1 {
-                        *has_single_char_token = true;
+            has_single_char_token: bool,
+        }
+
+        impl StreamBuilder {
+            #[inline]
+            fn finish_token(&mut self) {
+                if self.in_token {
+                    let end = self.buffer.len();
+                    if end > self.tok_start {
+                        if end - self.tok_start == 1 {
+                            self.has_single_char_token = true;
+                        }
+                        self.tokens.push(NormalizedToken {
+                            start: self.tok_start,
+                            end,
+                            clause_id: self.clause_id,
+                            raw_word_id: self.raw_word_id,
+                        });
                     }
-                    tokens.push(NormalizedToken {
-                        start: tok_start,
-                        end,
-                        clause_id,
-                        raw_word_id,
-                    });
+                    self.in_token = false;
                 }
-                *in_token = false;
+            }
+
+            #[inline]
+            fn push_ascii_folded(&mut self, b: u8) {
+                let folded = fold_ascii_leetspeak(b);
+                if folded != 0 {
+                    if !self.in_token {
+                        if !self.buffer.is_empty() {
+                            self.buffer.push(' ');
+                        }
+                        self.tok_start = self.buffer.len();
+                        self.in_token = true;
+                    }
+                    self.buffer.push(folded as char);
+                } else {
+                    self.finish_token();
+                }
+            }
+
+            #[inline]
+            fn push_ascii_byte(&mut self, b: u8) {
+                if b.is_ascii_whitespace() {
+                    self.finish_token();
+                    if self.in_raw_word {
+                        self.raw_word_id += 1;
+                        self.in_raw_word = false;
+                    }
+                    if b == b'\n' {
+                        self.clause_id += 1;
+                    }
+                } else {
+                    self.in_raw_word = true;
+                    if matches!(b, b'.' | b'!' | b'?' | b';') {
+                        self.finish_token();
+                        self.clause_id += 1;
+                    } else {
+                        self.push_ascii_folded(b);
+                    }
+                }
             }
         }
 
-        #[inline]
-        fn push_ascii_folded(
-            b: u8,
-            buffer: &mut String,
-            tokens: &mut Vec<NormalizedToken>,
-            in_token: &mut bool,
-            tok_start: &mut usize,
-            clause_id: usize,
-            raw_word_id: usize,
-            has_single_char_token: &mut bool,
-        ) {
-            let folded = fold_ascii_leetspeak(b);
-            if folded != 0 {
-                if !*in_token {
-                    if !buffer.is_empty() {
-                        buffer.push(' ');
-                    }
-                    *tok_start = buffer.len();
-                    *in_token = true;
-                }
-                buffer.push(folded as char);
-            } else {
-                finish_token(
-                    buffer,
-                    tokens,
-                    in_token,
-                    *tok_start,
-                    clause_id,
-                    raw_word_id,
-                    has_single_char_token,
-                );
-            }
-        }
+        let mut sb = StreamBuilder {
+            buffer: String::with_capacity(input.len()),
+            tokens: Vec::with_capacity(input.len() / 5 + 1),
+            clause_id: 0,
+            raw_word_id: 0,
+            in_raw_word: false,
+            in_token: false,
+            tok_start: 0,
+            has_single_char_token: false,
+        };
+        let mut confusable_scratch = String::with_capacity(16);
 
         if input.is_ascii() {
             for (idx, &b) in input.as_bytes().iter().enumerate() {
@@ -162,49 +174,7 @@ impl NormalizedStream {
                         }
                     }
                 }
-                if b.is_ascii_whitespace() {
-                    finish_token(
-                        &buffer,
-                        &mut tokens,
-                        &mut in_token,
-                        tok_start,
-                        clause_id,
-                        raw_word_id,
-                        &mut has_single_char_token,
-                    );
-                    if in_raw_word {
-                        raw_word_id += 1;
-                        in_raw_word = false;
-                    }
-                    if b == b'\n' {
-                        clause_id += 1;
-                    }
-                } else {
-                    in_raw_word = true;
-                    if matches!(b, b'.' | b'!' | b'?' | b';') {
-                        finish_token(
-                            &buffer,
-                            &mut tokens,
-                            &mut in_token,
-                            tok_start,
-                            clause_id,
-                            raw_word_id,
-                            &mut has_single_char_token,
-                        );
-                        clause_id += 1;
-                    } else {
-                        push_ascii_folded(
-                            b,
-                            &mut buffer,
-                            &mut tokens,
-                            &mut in_token,
-                            &mut tok_start,
-                            clause_id,
-                            raw_word_id,
-                            &mut has_single_char_token,
-                        );
-                    }
-                }
+                sb.push_ascii_byte(b);
             }
         } else {
             let mut nfkc_buf = String::with_capacity(8);
@@ -220,50 +190,7 @@ impl NormalizedStream {
                 }
 
                 if ch.is_ascii() {
-                    let b = ch as u8;
-                    if b.is_ascii_whitespace() {
-                        finish_token(
-                            &buffer,
-                            &mut tokens,
-                            &mut in_token,
-                            tok_start,
-                            clause_id,
-                            raw_word_id,
-                            &mut has_single_char_token,
-                        );
-                        if in_raw_word {
-                            raw_word_id += 1;
-                            in_raw_word = false;
-                        }
-                        if b == b'\n' {
-                            clause_id += 1;
-                        }
-                    } else {
-                        in_raw_word = true;
-                        if matches!(b, b'.' | b'!' | b'?' | b';') {
-                            finish_token(
-                                &buffer,
-                                &mut tokens,
-                                &mut in_token,
-                                tok_start,
-                                clause_id,
-                                raw_word_id,
-                                &mut has_single_char_token,
-                            );
-                            clause_id += 1;
-                        } else {
-                            push_ascii_folded(
-                                b,
-                                &mut buffer,
-                                &mut tokens,
-                                &mut in_token,
-                                &mut tok_start,
-                                clause_id,
-                                raw_word_id,
-                                &mut has_single_char_token,
-                            );
-                        }
-                    }
+                    sb.push_ascii_byte(ch as u8);
                     continue;
                 }
 
@@ -273,23 +200,15 @@ impl NormalizedStream {
                 }
 
                 if ch.is_whitespace() {
-                    finish_token(
-                        &buffer,
-                        &mut tokens,
-                        &mut in_token,
-                        tok_start,
-                        clause_id,
-                        raw_word_id,
-                        &mut has_single_char_token,
-                    );
-                    if in_raw_word {
-                        raw_word_id += 1;
-                        in_raw_word = false;
+                    sb.finish_token();
+                    if sb.in_raw_word {
+                        sb.raw_word_id += 1;
+                        sb.in_raw_word = false;
                     }
                     continue;
                 }
 
-                in_raw_word = true;
+                sb.in_raw_word = true;
 
                 // Single-pass NFKC -> strip invisible -> NFD -> strip invisible & Mn -> UTS-39 confusable fold.
                 nfkc_buf.clear();
@@ -313,52 +232,25 @@ impl NormalizedStream {
                     if folded_ch.is_ascii() {
                         let b = folded_ch as u8;
                         if matches!(b, b'.' | b'!' | b'?' | b';' | b'\n') {
-                            finish_token(
-                                &buffer,
-                                &mut tokens,
-                                &mut in_token,
-                                tok_start,
-                                clause_id,
-                                raw_word_id,
-                                &mut has_single_char_token,
-                            );
-                            clause_id += 1;
+                            sb.finish_token();
+                            sb.clause_id += 1;
                         } else {
-                            push_ascii_folded(
-                                b,
-                                &mut buffer,
-                                &mut tokens,
-                                &mut in_token,
-                                &mut tok_start,
-                                clause_id,
-                                raw_word_id,
-                                &mut has_single_char_token,
-                            );
+                            sb.push_ascii_folded(b);
                         }
                     } else {
-                        finish_token(
-                            &buffer,
-                            &mut tokens,
-                            &mut in_token,
-                            tok_start,
-                            clause_id,
-                            raw_word_id,
-                            &mut has_single_char_token,
-                        );
+                        sb.finish_token();
                     }
                 }
             }
         }
 
-        finish_token(
-            &buffer,
-            &mut tokens,
-            &mut in_token,
-            tok_start,
-            clause_id,
-            raw_word_id,
-            &mut has_single_char_token,
-        );
+        sb.finish_token();
+        let StreamBuilder {
+            buffer,
+            tokens,
+            has_single_char_token,
+            ..
+        } = sb;
 
         // Compute non-empty clause token ranges in one linear pass.
         let mut clause_ranges = Vec::new();

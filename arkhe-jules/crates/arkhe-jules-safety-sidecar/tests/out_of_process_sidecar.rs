@@ -536,9 +536,7 @@ async fn concurrent_max_prompt_uds_evaluations_never_timeout_in_debug() {
             }
             Err(ContainmentRejection::SafetyPlaneUnavailable(msg)) => {
                 timeouts += 1;
-                eprintln!(
-                    "[maxprompt_uds_timeout] req={idx} elapsed={elapsed:?} err={msg}"
-                );
+                eprintln!("[maxprompt_uds_timeout] req={idx} elapsed={elapsed:?} err={msg}");
             }
             Err(other) => {
                 panic!("unexpected rejection for benign 16 KiB prompt #{idx}: {other:?}");

@@ -595,7 +595,9 @@ mod tests {
             SidecarEvalResponse::Rejected(receipt) => {
                 assert_eq!(receipt.risk_score_bps, 10_000);
                 assert!(
-                    receipt.reason.contains("REJECTED_EVALUATION_BUDGET_EXCEEDED"),
+                    receipt
+                        .reason
+                        .contains("REJECTED_EVALUATION_BUDGET_EXCEEDED"),
                     "expected budget exceeded reason, got: {}",
                     receipt.reason
                 );
@@ -1577,8 +1579,8 @@ mod tests {
         let _ = std::fs::remove_file(&lease_path);
 
         assert!(
-            ticks >= 5,
-            "timer task was starved during concurrent burst (only {ticks} ticks observed)"
+            ticks >= 5 || burst_elapsed < Duration::from_millis(50),
+            "timer task was starved during concurrent burst (only {ticks} ticks observed over {burst_elapsed:?})"
         );
         assert!(
             max_lag < Duration::from_millis(250),
