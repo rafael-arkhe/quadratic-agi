@@ -81,7 +81,10 @@ class AgiN1ABIRegistry:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("source_repo") != "rafael-arkhe/arkhe-chain":
             raise ValueError("Manifesto de ABI deve referenciar rafael-arkhe/arkhe-chain")
-        if "schema_version" in manifest and manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
+        if (
+            "schema_version" in manifest
+            and manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION
+        ):
             raise ValueError(
                 f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
             )
@@ -124,7 +127,11 @@ class AgiN1ABIRegistry:
                 raise ValueError(
                     f"Divergência SHA-256 no ABI '{name}': esperado={expected_sha256}, obtido={actual_sha256}"
                 )
-            if isinstance(parsed, dict) and "abi_sha256" in parsed and parsed["abi_sha256"] != actual_sha256:
+            if (
+                isinstance(parsed, dict)
+                and "abi_sha256" in parsed
+                and parsed["abi_sha256"] != actual_sha256
+            ):
                 raise ValueError(
                     f"Divergência interna abi_sha256 em {abi_file.name}: "
                     f"esperado={parsed['abi_sha256']}, obtido={actual_sha256}"

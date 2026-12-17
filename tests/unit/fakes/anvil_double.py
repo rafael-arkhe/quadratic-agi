@@ -441,8 +441,7 @@ class LocalAnvilActionGateNode:
                 if compliance["consent_scope"] == ZERO_BYTES32:
                     veto_reason = VETO_REASON_PII_WITHOUT_CONSENT
                 elif (
-                    not compliance["pii_sanitized"]
-                    or compliance["pii_commitment"] == ZERO_BYTES32
+                    not compliance["pii_sanitized"] or compliance["pii_commitment"] == ZERO_BYTES32
                 ):
                     veto_reason = VETO_REASON_UNSANITIZED_PII
 

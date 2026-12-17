@@ -179,9 +179,7 @@ AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE = (
     "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
     "uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
 )
-AGI_N1_RECEIPT_SEALED_TOPIC0 = keccak256_hex(
-    AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE.encode("utf-8")
-)
+AGI_N1_RECEIPT_SEALED_TOPIC0 = keccak256_hex(AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE.encode("utf-8"))
 RECEIPT_SEALED_EVENT_SIGNATURE = (
     "ReceiptSealed("
     "bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,"
@@ -754,7 +752,11 @@ def verify_receipt(
                         _norm_hex32(str(receipt_data["model_id"])),
                         facade_log_decoded["model_id"],
                     ),
-                    ("model_name", str(receipt_data["model_name"]), facade_log_decoded["model_name"]),
+                    (
+                        "model_name",
+                        str(receipt_data["model_name"]),
+                        facade_log_decoded["model_name"],
+                    ),
                     ("model_version", model_version, facade_log_decoded["model_version"]),
                     (
                         "policy_id",

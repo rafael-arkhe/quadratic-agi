@@ -459,9 +459,7 @@ def facade_decision_to_onchain_receipt(
     decision_code = str(decoded["decision_code"])
     safety_decision: SafetyDecision = decoded["safety_plane_decision"]
     approved = (
-        bool(decoded["approved"])
-        and decision_code == REASON_APPROVED
-        and safety_decision.approved
+        bool(decoded["approved"]) and decision_code == REASON_APPROVED and safety_decision.approved
     )
     return OnChainReceipt(
         approved=approved,

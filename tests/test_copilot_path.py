@@ -201,13 +201,57 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
 
     for legacy_stale_abi in (
         REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
-        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi" / "AgiN1ActionGate.json",
-        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi" / "manifest.json",
-        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
-        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "AgiN1SafetyPlane.abi.json",
-        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "AgiN1Stage3SafetyPlane.abi.json",
-        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "ModelVersionRegistry.abi.json",
-        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "N1EpisodeAnchor.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "copilot"
+        / "abi"
+        / "AgiN1ActionGate.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "copilot"
+        / "abi"
+        / "manifest.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "AgiN1ActionGate.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "AgiN1SafetyPlane.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "AgiN1Stage3SafetyPlane.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "ModelVersionRegistry.abi.json",
+        REPO_ROOT
+        / "packages"
+        / "agi-core"
+        / "src"
+        / "agi_core"
+        / "abi"
+        / "N1EpisodeAnchor.abi.json",
     ):
         assert not legacy_stale_abi.exists(), (
             f"ABI legado deve permanecer removido: {legacy_stale_abi}"

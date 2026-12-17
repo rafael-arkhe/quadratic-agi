@@ -75,9 +75,7 @@ def _keccak256(data: bytes) -> bytes:
             b = [0] * 25
             for x in range(5):
                 for y in range(5):
-                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
-                        state[x + 5 * y], _KECCAK_ROT[x][y]
-                    )
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
             for x in range(5):
                 for y in range(5):
                     state[x + 5 * y] = b[x + 5 * y] ^ (

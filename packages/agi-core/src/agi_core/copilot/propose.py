@@ -556,7 +556,10 @@ class ActionGateCopilotClient:
             raw_pid = _json_rpc(
                 self.rpc_url,
                 "eth_call",
-                [{"to": self.gate_address, "data": "0x" + self._policy_id_selector.hex()}, "latest"],
+                [
+                    {"to": self.gate_address, "data": "0x" + self._policy_id_selector.hex()},
+                    "latest",
+                ],
                 timeout_secs=self.timeout_secs,
             )
             if isinstance(raw_pid, str) and len(raw_pid) >= 66:
