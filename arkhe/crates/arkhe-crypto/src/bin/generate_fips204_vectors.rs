@@ -11,6 +11,12 @@
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const CANONICAL_GENERATOR: &str = "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs";
+const AFIR_MANIFEST_REL_PATH: &str = "tests/vectors/afir_mldsa65_v1.json";
+const RFC0002_MANIFEST_REL_PATH: &str = "tests/vectors/rfc0002_conformance_v1.json";
 
 const CTX_WORMGRAPH_V1: &[u8] = b"arkhe-wormgraph-v1";
 const CTX_EVIDENTIAL_V2: &[u8] = b"arkhe-evidential-v2";
@@ -326,7 +332,7 @@ fn generate_afir() -> AfirManifest {
         version: "2.0.0",
         algorithm: "ML-DSA-65",
         fips_standard: "FIPS 204",
-        generator: "scripts/generate_afir_vectors.py",
+        generator: CANONICAL_GENERATOR,
         fips204_contexts_spec: "spec/fips-204-contexts-v1.md",
         active_contexts: active_contexts(),
         vectors: vec![v1, v2, v3, v4, v5, v6],
@@ -424,25 +430,159 @@ fn generate_rfc0002() -> Rfc0002Manifest {
         algorithm: "ML-DSA-65",
         hash_algorithm: "BLAKE3-256",
         fips_standard: "FIPS 204",
-        generator: "scripts/generate_rfc0002_vectors.py",
+        generator: CANONICAL_GENERATOR,
         fips204_contexts_spec: "spec/fips-204-contexts-v1.md",
         active_contexts: active_contexts(),
         vectors: vec![v1, v2, v3, v4, v5],
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliMode {
+    Check,
+    Write,
+    Stdout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DomainTarget {
+    Afir,
+    Rfc0002,
+    All,
+}
+
+impl DomainTarget {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "afir" => Ok(Self::Afir),
+            "rfc0002" => Ok(Self::Rfc0002),
+            "all" => Ok(Self::All),
+            other => Err(format!(
+                "Domínio desconhecido: '{other}'. Use 'afir', 'rfc0002' ou 'all'."
+            )),
+        }
+    }
+
+    fn selected_domains(self) -> &'static [DomainTarget] {
+        match self {
+            Self::Afir => &[Self::Afir],
+            Self::Rfc0002 => &[Self::Rfc0002],
+            Self::All => &[Self::Afir, Self::Rfc0002],
+        }
+    }
+
+    fn rel_path(self) -> &'static str {
+        match self {
+            Self::Afir => AFIR_MANIFEST_REL_PATH,
+            Self::Rfc0002 => RFC0002_MANIFEST_REL_PATH,
+            Self::All => unreachable!("DomainTarget::All não possui caminho único"),
+        }
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("raiz do repositório quadratic-agi")
+}
+
+fn render_domain_json(domain: DomainTarget) -> String {
+    let body = match domain {
+        DomainTarget::Afir => {
+            serde_json::to_string_pretty(&generate_afir()).expect("serialize afir")
+        }
+        DomainTarget::Rfc0002 => {
+            serde_json::to_string_pretty(&generate_rfc0002()).expect("serialize rfc0002")
+        }
+        DomainTarget::All => unreachable!("render_domain_json requer domínio único"),
+    };
+    format!("{body}\n")
+}
+
+fn print_usage() {
+    eprintln!(
+        "Uso:\n  \
+         generate_fips204_vectors --check <afir|rfc0002|all>\n  \
+         generate_fips204_vectors --write <afir|rfc0002|all>\n  \
+         generate_fips204_vectors <afir|rfc0002>"
+    );
+}
+
+fn parse_cli(args: &[String]) -> Result<(CliMode, DomainTarget), String> {
+    match args {
+        [] => Err("Argumentos insuficientes.".to_string()),
+        [flag] if flag == "--help" || flag == "-h" => {
+            print_usage();
+            std::process::exit(0);
+        }
+        [mode] if mode == "--check" => Ok((CliMode::Check, DomainTarget::All)),
+        [mode] if mode == "--write" => Ok((CliMode::Write, DomainTarget::All)),
+        [domain] => match DomainTarget::parse(domain)? {
+            DomainTarget::All => Err("O domínio 'all' requer '--check' ou '--write'.".to_string()),
+            single => Ok((CliMode::Stdout, single)),
+        },
+        [mode, domain] if mode == "--check" => Ok((CliMode::Check, DomainTarget::parse(domain)?)),
+        [mode, domain] if mode == "--write" => Ok((CliMode::Write, DomainTarget::parse(domain)?)),
+        _ => Err(format!("Argumentos inválidos: {}", args.join(" "))),
+    }
+}
+
 fn main() {
-    let domain = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("Uso: generate_fips204_vectors <afir|rfc0002>");
-        std::process::exit(2);
-    });
-    let json = match domain.as_str() {
-        "afir" => serde_json::to_string_pretty(&generate_afir()).expect("serialize afir"),
-        "rfc0002" => serde_json::to_string_pretty(&generate_rfc0002()).expect("serialize rfc0002"),
-        other => {
-            eprintln!("Domínio desconhecido: {other}. Use 'afir' ou 'rfc0002'.");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mode, target) = match parse_cli(&args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("ERRO: {err}");
+            print_usage();
             std::process::exit(2);
         }
     };
-    println!("{json}");
+
+    match mode {
+        CliMode::Stdout => {
+            print!("{}", render_domain_json(target));
+        }
+        CliMode::Write => {
+            let root = repo_root();
+            for &domain in target.selected_domains() {
+                let rel_path = domain.rel_path();
+                let full_path = root.join(rel_path);
+                if let Some(parent) = full_path.parent() {
+                    fs::create_dir_all(parent).expect("criar diretório de vetores");
+                }
+                let content = render_domain_json(domain);
+                fs::write(&full_path, content).expect("gravar manifesto de vetores");
+                println!("OK: manifesto atualizado em {rel_path}");
+            }
+        }
+        CliMode::Check => {
+            let root = repo_root();
+            let mut has_drift = false;
+            for &domain in target.selected_domains() {
+                let rel_path = domain.rel_path();
+                let full_path = root.join(rel_path);
+                let expected = render_domain_json(domain);
+                match fs::read_to_string(&full_path) {
+                    Ok(actual) if actual == expected => {
+                        println!("OK: {rel_path} está sincronizado com o gerador.");
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "ERRO: divergência detectada em {rel_path}. \
+                             Execute `cargo run --locked -p arkhe-crypto --bin generate_fips204_vectors -- --write all`."
+                        );
+                        has_drift = true;
+                    }
+                    Err(err) => {
+                        eprintln!("ERRO: falha ao ler {rel_path}: {err}");
+                        has_drift = true;
+                    }
+                }
+            }
+            if has_drift {
+                std::process::exit(1);
+            }
+        }
+    }
 }

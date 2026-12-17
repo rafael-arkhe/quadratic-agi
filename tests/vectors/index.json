@@ -3,7 +3,7 @@
   "index_id": "arkhe-unified-vectors-index-v2",
   "version": "2.0.0",
   "generator": "scripts/generate_vector_index.py",
-  "unified_entrypoint": "scripts/sync_vectors.py",
+  "unified_entrypoint": "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs",
   "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
   "deprecation_notice": "tests/golden_vectors.json está descontinuado e mantido apenas para período de transição de consumidores legados; utilize os manifestos de domínio registrados neste índice (schema_version=2).",
   "fips204_contexts": [
@@ -127,7 +127,7 @@
       "version": "2.0.0",
       "schema_version": 1,
       "path": "tests/vectors/afir_mldsa65_v1.json",
-      "generator": "scripts/generate_afir_vectors.py",
+      "generator": "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs",
       "vector_count": 8,
       "sha256": "e224bb48e48e0a717e58e0d833ce8e79dbc7cddbc80e4abda6806001fdd73953"
     },
@@ -147,7 +147,7 @@
       "version": "2.0.0",
       "schema_version": 1,
       "path": "tests/vectors/rfc0002_conformance_v1.json",
-      "generator": "scripts/generate_rfc0002_vectors.py",
+      "generator": "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs",
       "vector_count": 13,
       "sha256": "b496996c86bfd61ad2e6558f71c30cd6c947d9d5311b4e3b0a60dcbf977c577d"
     }
