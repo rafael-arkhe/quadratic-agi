@@ -62,6 +62,41 @@ pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 /// Byte length of a FIPS 204 ML-DSA-65 signature.
 pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
+/// Comprimento em bytes de uma chave pública FIPS 205 SLH-DSA-SHA2-128s (32 bytes).
+pub const SLH_DSA_128S_PUBLIC_KEY_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_PK_LEN;
+
+/// Comprimento em bytes de uma chave privada FIPS 205 SLH-DSA-SHA2-128s (64 bytes).
+pub const SLH_DSA_128S_SECRET_KEY_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SK_LEN;
+
+/// Comprimento em bytes de uma assinatura FIPS 205 SLH-DSA-SHA2-128s (7856 bytes).
+pub const SLH_DSA_128S_SIGNATURE_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SIG_LEN;
+
+/// Comprimento em bytes da semente determinística FIPS 205 SLH-DSA-SHA2-128s (48 bytes).
+pub const SLH_DSA_128S_SEED_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SEED_LEN;
+
+/// Contexto canônico não vazio de separação de domínio FIPS 205 para
+/// contingência constitucional SLH-DSA no diário L4 (`b"arkhe-l4-slh-dsa-contingency-v1"`).
+pub const FIPS205_CTX_L4_CONTINGENCY_V1: &[u8] = b"arkhe-l4-slh-dsa-contingency-v1";
+
+/// Assinatura digital pós-quântica FIPS 205 SLH-DSA-SHA2-128s (7856 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sSignature {
+    pub sig_bytes: Vec<u8>,
+}
+
+/// Chave pública pós-quântica FIPS 205 SLH-DSA-SHA2-128s (32 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sPublicKey {
+    pub key_bytes: Vec<u8>,
+}
+
+/// Par de chaves pós-quântico FIPS 205 SLH-DSA-SHA2-128s via `arkhe-pqc-core`.
+pub struct SlhDsa128sKeyPair {
+    pub public: SlhDsa128sPublicKey,
+    #[allow(dead_code)]
+    private: arkhe_pqc_core::SlhDsaSha2_128sPrivateKey,
+}
+
 /// Byte length of a BIP-340 x-only secp256k1 public key.
 pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
 
@@ -445,8 +480,14 @@ pub enum CryptoError {
     InvalidPqcSignature,
     #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
     InvalidPqcKeyLength,
-    #[error("Comprimento de contexto FIPS 204 inválido (exigido entre 1 e 255 bytes)")]
+    #[error("Comprimento de contexto FIPS 204/205 inválido (exigido entre 1 e 255 bytes)")]
     InvalidContextLength,
+    #[error("Contexto FIPS 205 vazio é proibido (fail-closed)")]
+    EmptyContext,
+    #[error("Assinatura PQC SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaSignature,
+    #[error("Comprimento ou codificação de chave pública SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaKeyLength,
     #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
     #[error("Erro Ed25519: {0}")]
