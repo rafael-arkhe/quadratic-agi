@@ -16,8 +16,7 @@ use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     default_model_weights_hash, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyPlaneSidecar,
-    SharedMemoryLeaseBus, SidecarEvalRequest, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    SAFETY_EPOCH_LEASE_VERSION,
+    SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -287,6 +286,11 @@ impl AsyncTestHarness {
                     .unwrap();
                 rt.block_on(async move {
                     let listener = UnixListener::bind(&sock_for_sidecar).unwrap();
+                    let mock_health_resp = arkhe_jules_safety_sidecar::HealthIpcResponse::from_report(
+                        arkhe_jules_safety_sidecar::build_sidecar_health_registry(&sidecar_clone)
+                            .readiness()
+                            .await,
+                    );
                     let _ = ready_tx.send(());
                     tokio::pin!(shutdown_rx);
                     loop {
@@ -295,6 +299,7 @@ impl AsyncTestHarness {
                             accepted = listener.accept() => {
                                 let Ok((mut stream, _)) = accepted else { break };
                                 let sc = sidecar_clone.clone();
+                                let health_resp = mock_health_resp.clone();
                                 tokio::spawn(async move {
                                     let mut limited = BufReader::new(
                                         (&mut stream).take((MAX_IPC_FRAME_BYTES + 1) as u64),
@@ -306,19 +311,39 @@ impl AsyncTestHarness {
                                     if n == 0 || n > MAX_IPC_FRAME_BYTES {
                                         return;
                                     }
-                                    let Ok(req) = decode_json_line::<SidecarEvalRequest>(&line) else {
+                                    let Ok(ipc_req) =
+                                        decode_json_line::<arkhe_jules_safety_sidecar::SidecarIpcRequest>(&line)
+                                    else {
                                         return;
                                     };
-                                    if !safety_plane_delay.is_zero() {
-                                        tokio::time::sleep(safety_plane_delay).await;
-                                    }
-                                    let resp = sc.evaluate(&req.intent, &req.policy_digest);
-                                    if let Ok(encoded) = encode_json_line(&resp) {
-                                        if !encoded.is_empty()
-                                            && encoded.len() <= MAX_IPC_FRAME_BYTES
-                                        {
-                                            let _ = stream.write_all(&encoded).await;
-                                            let _ = stream.flush().await;
+                                    match ipc_req {
+                                        arkhe_jules_safety_sidecar::SidecarIpcRequest::Health(
+                                            arkhe_jules_safety_sidecar::HealthIpcRequest::Health,
+                                        ) => {
+                                            if let Ok(encoded) = encode_json_line(&health_resp) {
+                                                if !encoded.is_empty()
+                                                    && encoded.len() <= MAX_IPC_FRAME_BYTES
+                                                {
+                                                    let _ = stream.write_all(&encoded).await;
+                                                    let _ = stream.flush().await;
+                                                }
+                                            }
+                                        }
+                                        arkhe_jules_safety_sidecar::SidecarIpcRequest::Evaluate(
+                                            req,
+                                        ) => {
+                                            if !safety_plane_delay.is_zero() {
+                                                tokio::time::sleep(safety_plane_delay).await;
+                                            }
+                                            let resp = sc.evaluate(&req.intent, &req.policy_digest);
+                                            if let Ok(encoded) = encode_json_line(&resp) {
+                                                if !encoded.is_empty()
+                                                    && encoded.len() <= MAX_IPC_FRAME_BYTES
+                                                {
+                                                    let _ = stream.write_all(&encoded).await;
+                                                    let _ = stream.flush().await;
+                                                }
+                                            }
                                         }
                                     }
                                 });

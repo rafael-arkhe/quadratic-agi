@@ -420,9 +420,10 @@ impl AsyncSafetyPlane for SafetyPlaneSidecar {
         let classifier_ok = self.is_classifier_ready() && !self.key_id().is_empty();
         let lease_ok = self.is_lease_ready();
         let registry = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
-            .with_check(arkhe_health::SyncHealthCheck::new("classifier", move || {
-                classifier_ok
-            }))
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "classifier",
+                move || classifier_ok,
+            ))
             .with_check(arkhe_health::SyncHealthCheck::new(
                 "safety_epoch_lease",
                 move || lease_ok,

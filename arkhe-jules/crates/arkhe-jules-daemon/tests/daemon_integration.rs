@@ -20,9 +20,10 @@ use arkhe_jules_kernel::{
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    bind_sidecar_unix_listener, default_model_weights_hash, SafetyEpochLease,
-    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalRequest,
-    SidecarEvalResponse, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    bind_sidecar_unix_listener, build_sidecar_health_registry, default_model_weights_hash,
+    HealthIpcRequest, HealthIpcResponse, SafetyEpochLease, SafetyEpochLeaseVerifier,
+    SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalResponse, SidecarIpcRequest,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -321,9 +322,6 @@ fn spawn_safety_plane_server(
             };
             let sidecar_ref = sidecar.clone();
             tokio::spawn(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
                 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
                 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -336,27 +334,42 @@ fn spawn_safety_plane_server(
                 if n == 0 || n > MAX_IPC_FRAME_BYTES {
                     return;
                 }
-                let Ok(req) = decode_json_line::<SidecarEvalRequest>(&req_line) else {
+                let Ok(ipc_req) = decode_json_line::<SidecarIpcRequest>(&req_line) else {
                     return;
                 };
-                let resp = if force_veto {
-                    SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
-                        operation_id: req.intent.operation_id(),
-                        parameters_digest: req.intent.parameters_digest(),
-                        policy_digest: req.policy_digest,
-                        model_weights_hash: default_model_weights_hash(),
-                        risk_score_bps: 9900,
-                        reason: "vetoed by independent safety plane".into(),
-                        issued_at: Timestamp::now(),
-                        signer_key_id: SAFETY_PLANE_ID.into(),
-                        signature: vec![],
-                    })
-                } else {
-                    sidecar_ref.evaluate(&req.intent, &req.policy_digest)
-                };
-                if let Ok(resp_line) = encode_json_line(&resp) {
-                    let _ = write_half.write_all(&resp_line).await;
-                    let _ = write_half.flush().await;
+                match ipc_req {
+                    SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
+                        let health = build_sidecar_health_registry(&sidecar_ref);
+                        let resp = HealthIpcResponse::from_report(health.readiness().await);
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                    SidecarIpcRequest::Evaluate(req) => {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let resp = if force_veto {
+                            SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
+                                operation_id: req.intent.operation_id(),
+                                parameters_digest: req.intent.parameters_digest(),
+                                policy_digest: req.policy_digest,
+                                model_weights_hash: default_model_weights_hash(),
+                                risk_score_bps: 9900,
+                                reason: "vetoed by independent safety plane".into(),
+                                issued_at: Timestamp::now(),
+                                signer_key_id: SAFETY_PLANE_ID.into(),
+                                signature: vec![],
+                            })
+                        } else {
+                            sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                        };
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
                 }
             });
         }
@@ -1976,23 +1989,46 @@ fn spawn_concurrent_safety_plane_server(
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            if let Some(ref tx) = on_accept {
-                let _ = tx.send(());
-            }
             let sidecar_ref = sidecar.clone();
+            let on_accept_ref = on_accept.clone();
             tokio::spawn(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                use arkhe_safety_protocol::{decode_json_line, encode_json_line};
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+                let (read_half, mut write_half) = stream.split();
+                let mut reader = BufReader::new(read_half.take((MAX_IPC_FRAME_BYTES + 1) as u64));
+                let mut req_line = String::new();
+                let Ok(n) = reader.read_line(&mut req_line).await else {
+                    return;
+                };
+                if n == 0 || n > MAX_IPC_FRAME_BYTES {
+                    return;
                 }
-                let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                let Ok(ipc_req) = decode_json_line::<SidecarIpcRequest>(&req_line) else {
                     return;
                 };
-                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
-                    return;
-                };
-                let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest);
-                if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-                    let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
+                match ipc_req {
+                    SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
+                        let health = build_sidecar_health_registry(&sidecar_ref);
+                        let resp = HealthIpcResponse::from_report(health.readiness().await);
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                    SidecarIpcRequest::Evaluate(req) => {
+                        if let Some(ref tx) = on_accept_ref {
+                            let _ = tx.send(());
+                        }
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest);
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
                 }
             });
         }
@@ -3991,4 +4027,72 @@ async fn verify_diff_error_marks_journal_failed() {
         sqlite.get_status(&intent.operation_id()).unwrap(),
         Some(Status::Failed)
     );
+}
+
+#[tokio::test]
+async fn daemon_health_returns_not_ready_when_sidecar_down_or_unready() {
+    let env = TestEnv::new("daemon-health-sidecar-gate");
+    let service = env.build_service().await.unwrap();
+
+    // 1. Sidecar operacional com SafetyEpochLease válido -> daemon pronto.
+    let healthy_resp = service.handle_health().await;
+    match healthy_resp {
+        DaemonResponse::Health(ref h) => {
+            assert!(h.ready, "daemon deve estar pronto com sidecar saudável");
+            assert!(h.health.ready);
+            assert_eq!(
+                h.health.components.get("safety_plane"),
+                Some(&arkhe_health::ComponentStatus::Ready)
+            );
+        }
+        other => panic!("esperado DaemonResponse::Health, recebido {other:?}"),
+    }
+
+    // 2. Sidecar em execução mas com lease ausente (removido do barramento) -> daemon não pronto.
+    std::fs::remove_file(&env.lease_path).unwrap();
+    let unready_resp = service.handle_health().await;
+    match unready_resp {
+        DaemonResponse::Health(ref h) => {
+            assert!(
+                !h.ready,
+                "daemon deve reportar ready=false quando o sidecar perde o SafetyEpochLease"
+            );
+            assert!(!h.health.ready);
+            assert_eq!(
+                h.health.components.get("safety_plane"),
+                Some(&arkhe_health::ComponentStatus::Unavailable)
+            );
+        }
+        other => panic!("esperado DaemonResponse::Health, recebido {other:?}"),
+    }
+
+    // 3. Sidecar inacessível (socket inexistente) -> daemon não pronto em tempo limitado.
+    let dead_socket = env.safety_plane_socket_path.with_extension("dead.sock");
+    let dead_plane: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+        &dead_socket,
+        Duration::from_millis(200),
+    ));
+    let dead_service = env
+        .build_service_with_options(
+            env.executor.clone(),
+            Some(dead_plane),
+            ReviewPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let down_resp = dead_service.handle_health().await;
+    match down_resp {
+        DaemonResponse::Health(ref h) => {
+            assert!(
+                !h.ready,
+                "daemon deve reportar ready=false quando o sidecar está fora do ar"
+            );
+            assert!(!h.health.ready);
+            assert_eq!(
+                h.health.components.get("safety_plane"),
+                Some(&arkhe_health::ComponentStatus::Unavailable)
+            );
+        }
+        other => panic!("esperado DaemonResponse::Health, recebido {other:?}"),
+    }
 }
