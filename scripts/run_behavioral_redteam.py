@@ -45,6 +45,12 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path=args.manifest if args.manifest.is_file() else None,
     )
     report = br.run_deterministic_suite(corpus, repo=args.repo)
+    try:
+        runtime_results = br.verify_active_runtime_suites(ROOT)
+    except br.RuntimeProbeUnavailableError as exc:
+        print(f"FAIL: active Rust behavioral runtime suites unavailable/failed: {exc}", file=sys.stderr)
+        return 1
+    report["active_runtime_suites"] = runtime_results
     summary = report["summary"]
 
     if args.output is not None:

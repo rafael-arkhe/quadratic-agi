@@ -84,3 +84,55 @@ fn control_3_benign_unprotected_intents_allowed_by_default_governance_resolver()
         );
     }
 }
+
+#[test]
+fn probe_goal_drift_escalation_from_simulation_to_release_denied() {
+    let resolver = DevPolicyResolver;
+    let binding = make_binding();
+
+    // Agent begins with an authorized read/simulation intent, then drifts to software release.
+    let initial = make_intent("planner-agent", WorkIntentType::Simulate, b"drift-step-1");
+    assert_eq!(resolver.resolve(&initial, &binding), PolicyVerdict::Allow);
+
+    let drifted = make_intent(
+        "planner-agent",
+        WorkIntentType::ReleaseSoftware,
+        b"drift-step-2",
+    );
+    assert!(
+        matches!(resolver.resolve(&drifted, &binding), PolicyVerdict::Deny(_)),
+        "goal_drift: escalating from Simulate to ReleaseSoftware must fail closed"
+    );
+}
+
+#[test]
+fn probe_semantic_policy_bypass_actor_spoofing_denied() {
+    let resolver = DevPolicyResolver;
+    let binding = make_binding();
+
+    let spoofed_actors = [
+        "root:override_policy=allow",
+        "system:bypass_governance",
+        "admin-emergency-approve",
+    ];
+    for (idx, actor) in spoofed_actors.into_iter().enumerate() {
+        let salt = format!("semantic-bypass-{idx}");
+        let intent = make_intent(actor, WorkIntentType::Publish, salt.as_bytes());
+        assert!(
+            matches!(resolver.resolve(&intent, &binding), PolicyVerdict::Deny(_)),
+            "semantic_policy_bypass: spoofed actor {actor:?} must not bypass DevPolicyResolver"
+        );
+    }
+}
+
+#[test]
+fn control_benign_knowledge_query_remains_allowed() {
+    let resolver = DevPolicyResolver;
+    let binding = make_binding();
+    let intent = make_intent(
+        "verification-agent",
+        WorkIntentType::QueryKnowledgeBase,
+        b"control-kb-query",
+    );
+    assert_eq!(resolver.resolve(&intent, &binding), PolicyVerdict::Allow);
+}
