@@ -10,19 +10,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agi_core.abi_client import AgiN1ABIRegistry
-from agi_core.compliance import (
+from agi_n1_stages.abi_client import AgiN1ABIRegistry
+from agi_n1_stages.compliance import (
     export_independent_audit_trail,
     validate_m6_compliance,
 )
-from agi_core.episodic import (
+from agi_n1_stages.episodic import (
     REASON_REJECTED_INDETERMINATE,
     HumanDecision,
     InMemoryN1EpisodicReader,
     N1Episode,
 )
-from agi_core.model_registry import ModelVersionRegistryClient
-from agi_core.safety import (
+from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.safety import (
     REASON_APPROVED,
     REASON_SAFETY_VETO,
     VETO_CONSENT_SCOPE_EXPIRED,
@@ -44,7 +44,9 @@ def _h(seed: str) -> str:
 
 class AgiN1StagesAndM6Test(unittest.TestCase):
     def test_no_solidity_duplication_and_published_abis_verified(self) -> None:
-        sol_files = list((REPO_ROOT / "packages" / "agi-core").rglob("*.sol"))
+        sol_files = list((REPO_ROOT / "packages" / "agi-core").rglob("*.sol")) + list(
+            (REPO_ROOT / "packages" / "agi-n1-stages").rglob("*.sol")
+        )
         self.assertEqual(sol_files, [], "quadratic-agi não deve duplicar contratos Solidity")
 
         registry = AgiN1ABIRegistry()
@@ -132,7 +134,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertEqual(offline_res.episodes, ())
 
     def test_stage2_adaptive_modes_escalation_and_aht_reduction(self) -> None:
-        from agi_core.copilot import AdaptiveMode, run_stage2_simulation
+        from agi_n1_stages.orchestrator import AdaptiveMode, run_stage2_simulation
 
         sim = run_stage2_simulation(num_tickets=100)
         summary = sim.telemetry
@@ -324,11 +326,11 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         script_path = REPO_ROOT / "scripts" / "verify_agi_n1_receipts.py"
         probe_script = (
             "import copy, json, sys; "
-            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-core' / 'src')!r}); "
+            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r}); "
             f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r}); "
             f"sys.path.insert(0, {str(script_path.parent)!r}); "
             "import verify_agi_n1_receipts as runner; "
-            "from agi_core.verifier import verify_all_stages; "
+            "from agi_n1_stages.verifier import verify_all_stages; "
             "base = runner.build_reference_bundle(); "
             "results = {}; "
             "b_missing = copy.deepcopy(base); "
@@ -449,15 +451,15 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
                 self.assertTrue(verdict["ok"], msg=f"{vec['case_id']}: {verdict}")
                 self.assertEqual(verdict["rederived_receipt_hash"], vec["expected_receipt_hash"])
 
-        # 2. Valida em subprocesso isolado com agi_core.verifier (sem agi_core.copilot)
+        # 2. Valida em subprocesso isolado com agi_n1_stages.verifier (sem agi_core.copilot)
         verifier_probe = (
             "import json, sys\n"
             "from pathlib import Path\n"
-            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-core' / 'src')!r})\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'packages' / 'agi-n1-stages' / 'src')!r})\n"
             f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'agievm_verifier' / 'src')!r})\n"
             f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
             "import verify_agi_n1_receipts as runner\n"
-            "from agi_core.verifier import verify_all_stages\n"
+            "from agi_n1_stages.verifier import verify_all_stages\n"
             "from agievm_verifier.agi_n1_receipt_canon import (\n"
             "    AGI_N1_RECEIPT_SEALED_TOPIC0,\n"
             "    decode_agi_n1_receipt_sealed_log,\n"
@@ -526,8 +528,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        from agi_core.copilot.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
-        from agi_core.runtime_client import (
+        from agi_n1_stages.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
+        from agi_n1_stages.runtime_client import (
             HttpRuntimeClient,
             verify_delegated_runtime_token,
         )

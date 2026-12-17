@@ -74,6 +74,7 @@ class MockCopilotBackend:
     ) -> N1Proposal:
         """Gera uma `N1Proposal` determinística para o cenário solicitado."""
         idx = self._next_index()
+        nonce = max(0, self.seed) * 100_000 + idx
         resolved_ticket = ticket_ref or f"TKT-N1-{self.seed:04d}-{idx:04d}"
         proposal_id = f"prop-{self.seed:04d}-{idx:04d}-{scenario}"
         context_hash = keccak256_hex(
@@ -106,6 +107,7 @@ class MockCopilotBackend:
                 pubkey=self.signer_address,
                 signature_scheme=SCHEME_ECDSA_SECP256K1,
                 scenario=scenario,
+                nonce=nonce,
             )
 
         if scenario == "rejected_safety_veto":
@@ -132,6 +134,7 @@ class MockCopilotBackend:
                 pubkey=self.signer_address,
                 signature_scheme=SCHEME_ECDSA_SECP256K1,
                 scenario=scenario,
+                nonce=nonce,
             )
 
         if scenario == "rejected_policy":
@@ -158,6 +161,7 @@ class MockCopilotBackend:
                 pubkey=self.signer_address,
                 signature_scheme=SCHEME_ECDSA_SECP256K1,
                 scenario=scenario,
+                nonce=nonce,
             )
 
         if scenario == "rejected_evidence":
@@ -184,6 +188,7 @@ class MockCopilotBackend:
                 pubkey=self.signer_address,
                 signature_scheme=SCHEME_ECDSA_SECP256K1,
                 scenario=scenario,
+                nonce=nonce,
             )
 
         if scenario == "rejected_invalid_signature":
@@ -210,6 +215,7 @@ class MockCopilotBackend:
                 pubkey=self.signer_address,
                 signature_scheme=SCHEME_ECDSA_SECP256K1,
                 scenario=scenario,
+                nonce=nonce,
             )
 
         if scenario == "indeterminate":
@@ -236,6 +242,7 @@ class MockCopilotBackend:
                 pubkey=self.signer_address,
                 signature_scheme=SCHEME_ECDSA_SECP256K1,
                 scenario=scenario,
+                nonce=nonce,
             )
 
         raise ValueError(f"Cenário desconhecido: {scenario!r}")

@@ -15,13 +15,13 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 for _src in (
-    _REPO_ROOT / "packages" / "agi-core" / "src",
+    _REPO_ROOT / "packages" / "agi-n1-stages" / "src",
     _REPO_ROOT / "tools" / "agievm_verifier" / "src",
 ):
     if _src.is_dir() and str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
-from agi_core.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
+from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages  # noqa: E402
 from agievm_verifier.agi_n1_receipt_canon import (  # noqa: E402
     REASON_APPROVED,
     REASON_REJECTED_INDETERMINATE,
