@@ -12,6 +12,8 @@ pub enum ArkheError {
     UnsupportedIntent,
     #[error("canonical encoding failed: {0}")]
     CanonicalEncoding(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 impl From<ciborium::ser::Error<std::io::Error>> for ArkheError {

@@ -16,12 +16,12 @@ pub use containment::{
 pub use evidence::InMemoryEvidenceStore;
 pub use evidence::{
     approval_signing_payload, evidence_chain_hash, put_evidence, safety_clearance_evidence_hash,
-    verification_signing_payload, ContentAddressedEvidenceStore, Evidence, EvidenceChainHead,
-    EvidenceReceipt, EvidenceStore, EvidenceStoreError, KeyVerificationError, SafetyClearance,
-    SafetyRejectionReceipt, SignerAttestation, SignerRole, SqliteEvidenceStore,
-    SqliteEvidenceStoreExt, TrustedKey, TrustedKeyRegistry, ZeroModelWeightsHashError,
-    EVIDENCE_CHAIN_DOMAIN, EVIDENCE_CONTENT_DOMAIN, MAX_SAFETY_CLEARANCE_TTL_SECS,
-    SAFETY_CLEARANCE_DOMAIN, SAFETY_REJECTION_DOMAIN,
+    verification_signing_payload, verify_session_attestation_quote, AttestationVerificationError,
+    ContentAddressedEvidenceStore, Evidence, EvidenceChainHead, EvidenceReceipt, EvidenceStore,
+    EvidenceStoreError, KeyVerificationError, SafetyClearance, SafetyRejectionReceipt,
+    SignerAttestation, SignerRole, SqliteEvidenceStore, SqliteEvidenceStoreExt, TrustedKey,
+    TrustedKeyRegistry, ZeroModelWeightsHashError, EVIDENCE_CHAIN_DOMAIN, EVIDENCE_CONTENT_DOMAIN,
+    MAX_SAFETY_CLEARANCE_TTL_SECS, SAFETY_CLEARANCE_DOMAIN, SAFETY_REJECTION_DOMAIN,
 };
 pub use policy::{
     Binding, EvidenceKindRequirement, GatePhase, PolicyError, PolicyEvaluator, RequiredEvidence,

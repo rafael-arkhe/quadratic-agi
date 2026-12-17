@@ -39,11 +39,20 @@ pub fn promotion_approval_hash(
 
 pub struct JulesPolicy {
     pub policy_digest: ContentHash,
+    pub promotion_min_signers: usize,
 }
 
 impl JulesPolicy {
     pub fn new(policy_digest: ContentHash) -> Self {
-        Self { policy_digest }
+        Self {
+            policy_digest,
+            promotion_min_signers: 1,
+        }
+    }
+
+    pub fn with_promotion_min_signers(mut self, min_signers: usize) -> Self {
+        self.promotion_min_signers = min_signers.max(1);
+        self
     }
 }
 
@@ -83,6 +92,22 @@ impl PolicyEvaluator for JulesPolicy {
                     },
                     evidence_hash: None,
                 }]),
+                GatePhase::Promotion => Ok(vec![
+                    RequiredEvidence {
+                        evidence_kind: EvidenceKindRequirement::WorkerExecution {
+                            allowed_modules: vec![JULES_MODULE_ID.to_string()],
+                            allowed_operations: vec![CognitiveOperation::Decide],
+                            binding: Binding::OperationId,
+                        },
+                        evidence_hash: None,
+                    },
+                    RequiredEvidence {
+                        evidence_kind: EvidenceKindRequirement::Approval {
+                            min_signers: self.promotion_min_signers,
+                        },
+                        evidence_hash: None,
+                    },
+                ]),
             },
             _ => Err(PolicyError::UnmappedIntent),
         }
