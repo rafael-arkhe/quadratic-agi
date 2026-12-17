@@ -1328,6 +1328,14 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             ..
         }
     ));
+
+    // --- Camada L9: paridade AgiVerdictCode 0..26+255, lean4-ffi fail-closed,
+    //     quórum k-de-n em relógio lógico e emissão/consumo de AuthorityToken ---
+    let l9_report = verify_l9_formal_verdict_authority_token_and_quorum_commit(&gate, &policy);
+    assert_eq!(l9_report.verdict_codes_checked, 28);
+    assert_eq!(l9_report.kernel_mode, "lean4-ffi");
+    assert!(l9_report.quorum_votes >= 2);
+    assert!(l9_report.t2_wasm_sha256_verified);
 }
 
 #[test]
