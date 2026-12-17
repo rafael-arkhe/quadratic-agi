@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Verificador fail-closed do `arkhe-formal-bundle` em `rafael-arkhe/quadratic-agi`.
+
+Valida o lockfile ``formal/bundle.lock.json`` contra o tarball offline versionado
+(``formal/vendor/arkhe-formal-bundle-*.tar.gz``) sem qualquer busca em rede em
+tempo de execução, garantindo:
+  - integridade SHA-256 do tarball e de todos os arquivos internos declarados;
+  - alinhamento de ``max_weight_norm`` (25.0 -> 25_000_000 em ponto fixo 1e6);
+  - presença das 10 suítes de vetores canônicos incluindo ``validate_neural_cert``
+    com cobertura dos códigos 0, 1 e 18..22.
+
+Uso:
+    python3 scripts/verify_formal_bundle.py --check
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import sys
+import tarfile
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCKFILE_REL = Path("formal/bundle.lock.json")
+LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
+FIXED_POINT_SCALE = 1_000_000
+EXPECTED_MAX_WEIGHT_NORM_FP = 25_000_000
+EXPECTED_NEURAL_CERT_CODES = {0, 1, 18, 19, 20, 21, 22}
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_and_verify_bundle(lock_path: Path) -> dict[str, bytes]:
+    """Carrega e verifica o bundle formal offline por SHA-256 (fail-closed)."""
+    resolved_lock = lock_path.resolve()
+    if not resolved_lock.is_file():
+        raise ValueError(f"FAIL_CLOSED: lockfile formal ausente: {resolved_lock}")
+
+    lock = json.loads(resolved_lock.read_text(encoding="utf-8"))
+    if not isinstance(lock, dict) or lock.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
+        raise ValueError(
+            f"FAIL_CLOSED: schema_version inválido em {resolved_lock}: {lock.get('schema_version')!r}"
+        )
+
+    expected_bundle_sha = lock.get("bundle_sha256")
+    if not isinstance(expected_bundle_sha, str) or len(expected_bundle_sha) != 64:
+        raise ValueError(f"FAIL_CLOSED: bundle_sha256 inválido em {resolved_lock}")
+
+    cache_rel = lock.get("cache_path")
+    if not isinstance(cache_rel, str) or not cache_rel:
+        raise ValueError(f"FAIL_CLOSED: cache_path ausente em {resolved_lock}")
+
+    repo_root = resolved_lock.parent.parent.resolve()
+    bundle_path = (repo_root / cache_rel).resolve()
+    if repo_root not in bundle_path.parents:
+        raise ValueError(f"FAIL_CLOSED: cache_path fora da raiz do repositório: {cache_rel!r}")
+    if not bundle_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: bundle formal offline ausente em {bundle_path}")
+
+    tarball_bytes = bundle_path.read_bytes()
+    actual_bundle_sha = _sha256_bytes(tarball_bytes)
+    if actual_bundle_sha != expected_bundle_sha.lower():
+        raise ValueError(
+            f"FAIL_CLOSED: SHA-256 do bundle formal diverge de {resolved_lock}: "
+            f"esperado {expected_bundle_sha}, obtido {actual_bundle_sha}"
+        )
+
+    extracted: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                raise ValueError(f"FAIL_CLOSED: membro não-arquivo no bundle: {member.name!r}")
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                raise ValueError(f"FAIL_CLOSED: falha ao extrair {member.name!r}")
+            extracted[member.name] = fobj.read()
+
+    files_meta = lock.get("files")
+    if not isinstance(files_meta, dict):
+        raise ValueError(f"FAIL_CLOSED: mapa files inválido em {resolved_lock}")
+
+    for filename, meta in files_meta.items():
+        if filename not in extracted:
+            raise ValueError(f"FAIL_CLOSED: arquivo {filename!r} ausente no bundle formal")
+        expected_file_sha = meta["sha256"].lower()
+        actual_file_sha = _sha256_bytes(extracted[filename])
+        if actual_file_sha != expected_file_sha:
+            raise ValueError(
+                f"FAIL_CLOSED: SHA-256 de {filename!r} diverge do lockfile: "
+                f"esperado {expected_file_sha}, obtido {actual_file_sha}"
+            )
+
+    return extracted
+
+
+def verify_bundle_contents(extracted: dict[str, bytes]) -> dict[str, Any]:
+    """Valida parâmetros e vetores canônicos extraídos do bundle verificado."""
+    params = json.loads(extracted["agi_params.json"].decode("utf-8"), parse_float=Decimal)
+    max_weight_norm = Decimal(params["max_weight_norm"])
+    max_weight_norm_fp = int(max_weight_norm * Decimal(FIXED_POINT_SCALE))
+    if max_weight_norm_fp != EXPECTED_MAX_WEIGHT_NORM_FP:
+        raise ValueError(
+            f"FAIL_CLOSED: max_weight_norm_fp diverge do esperado: "
+            f"esperado {EXPECTED_MAX_WEIGHT_NORM_FP}, obtido {max_weight_norm_fp}"
+        )
+
+    vectors = json.loads(extracted["agi_kernel_vectors.json"].decode("utf-8"))
+    if "validate_neural_cert" not in vectors:
+        raise ValueError(
+            "FAIL_CLOSED: suíte 'validate_neural_cert' ausente em agi_kernel_vectors.json"
+        )
+    covered_codes = {int(v["expected_code"]) for v in vectors["validate_neural_cert"]}
+    missing_codes = EXPECTED_NEURAL_CERT_CODES - covered_codes
+    if missing_codes:
+        raise ValueError(
+            f"FAIL_CLOSED: códigos ausentes em validate_neural_cert: {sorted(missing_codes)}"
+        )
+
+    return {
+        "max_weight_norm_fp": max_weight_norm_fp,
+        "vector_suites": len(vectors),
+        "neural_cert_codes": sorted(covered_codes),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verifica o lockfile formal e o bundle offline arkhe-formal-bundle (fail-closed)."
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Valida formal/bundle.lock.json, SHA-256 do bundle e conteúdo canônico.",
+    )
+    parser.add_argument(
+        "--lockfile",
+        type=Path,
+        default=ROOT / LOCKFILE_REL,
+        help="Caminho para formal/bundle.lock.json.",
+    )
+    args = parser.parse_args(argv)
+
+    extracted = load_and_verify_bundle(args.lockfile)
+    summary = verify_bundle_contents(extracted)
+    print(
+        f"ok: bundle formal verificado ({args.lockfile.name}) — "
+        f"max_weight_norm_fp={summary['max_weight_norm_fp']}, "
+        f"suítes={summary['vector_suites']}, "
+        f"neural_cert_codes={summary['neural_cert_codes']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc

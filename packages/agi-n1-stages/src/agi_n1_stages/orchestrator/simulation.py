@@ -5,16 +5,16 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-from agi_core.episodic import HumanDecision, InMemoryN1EpisodicReader, N1Episode
-from agi_core.model_registry import ModelVersionRegistryClient
-from agi_core.safety import ConsentScopePolicy, N1SafetyPlaneGuard
-from agi_core.telemetry import (
+from agi_n1_stages.episodic import HumanDecision, InMemoryN1EpisodicReader, N1Episode
+from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.safety import ConsentScopePolicy, N1SafetyPlaneGuard
+from agi_n1_stages.telemetry import (
     Stage2TelemetrySummary,
     TicketTelemetryRecord,
     compute_stage2_telemetry,
 )
 
-from .orchestrator import CopilotProposal, N1AdaptiveOrchestrator, N1TicketRequest
+from .core import CopilotProposal, N1AdaptiveOrchestrator, N1TicketRequest
 
 
 @dataclass(frozen=True)

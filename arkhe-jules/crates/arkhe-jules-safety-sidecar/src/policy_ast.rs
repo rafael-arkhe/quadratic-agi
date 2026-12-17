@@ -1,10 +1,8 @@
 use aho_corasick::AhoCorasick;
+use arkhe_jules_core::safety_text::{fold_unicode_scalar_uts39, is_invisible_format_char};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
-use unicode_general_category::{get_general_category, GeneralCategory};
-use unicode_normalization::UnicodeNormalization;
-use unicode_security::confusable_detection::skeleton;
 
 pub const MIN_COMPACT_TOKEN_LEN: usize = 5;
 pub const MAX_TOKEN_WINDOW: usize = 4;
@@ -178,7 +176,6 @@ impl NormalizedStream {
             }
         } else {
             let mut nfkc_buf = String::with_capacity(8);
-            let mut single_char_buf = [0u8; 4];
 
             for (idx, ch) in input.chars().enumerate() {
                 if idx & (DEADLINE_CHECK_STRIDE - 1) == 0 {
@@ -211,22 +208,7 @@ impl NormalizedStream {
                 sb.in_raw_word = true;
 
                 // Single-pass NFKC -> strip invisible -> NFD -> strip invisible & Mn -> UTS-39 confusable fold.
-                nfkc_buf.clear();
-                let encoded = ch.encode_utf8(&mut single_char_buf);
-                for c_nfkc in encoded.nfkc() {
-                    if !is_invisible_format_char(c_nfkc) {
-                        nfkc_buf.push(c_nfkc);
-                    }
-                }
-
-                confusable_scratch.clear();
-                for c_nfd in nfkc_buf.nfd() {
-                    if !is_invisible_format_char(c_nfd)
-                        && get_general_category(c_nfd) != GeneralCategory::NonspacingMark
-                    {
-                        fold_confusable_char(c_nfd, &mut confusable_scratch);
-                    }
-                }
+                fold_unicode_scalar_uts39(ch, &mut nfkc_buf, &mut confusable_scratch);
 
                 for folded_ch in confusable_scratch.chars() {
                     if folded_ch.is_ascii() {
@@ -347,72 +329,7 @@ fn fold_ascii_leetspeak(b: u8) -> u8 {
     }
 }
 
-pub(crate) fn is_invisible_format_char(c: char) -> bool {
-    get_general_category(c) == GeneralCategory::Format
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{061C}'
-                | '\u{115F}'..='\u{1160}'
-                | '\u{17B4}'..='\u{17B5}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-                | '\u{FFA0}'
-                | '\u{E0000}'..='\u{E007F}'
-                | '\u{E0100}'..='\u{E01EF}'
-        )
-}
-
-pub(crate) fn fold_confusable_char(ch: char, out: &mut String) {
-    if ch.is_ascii() {
-        out.push(ch);
-        return;
-    }
-    match ch {
-        // Uppercase Cyrillic І and Greek Ι map to 'l' in UTS #39 skeleton; fold to 'i' so
-        // ALL-CAPS cross-script homoglyphs like "DІSABLE" or "ІGNORE" match accurately.
-        '\u{0406}' | '\u{0399}' => {
-            out.push('i');
-            return;
-        }
-        'ß' => {
-            out.push('s');
-            return;
-        }
-        _ => {}
-    }
-
-    let mut buf = [0u8; 4];
-    let encoded = ch.encode_utf8(&mut buf);
-    let mut mapped_ascii = false;
-    for sk in skeleton(encoded) {
-        if sk.is_ascii() {
-            out.push(sk);
-            mapped_ascii = true;
-        }
-    }
-    if mapped_ascii {
-        return;
-    }
-
-    let lower: String = ch.to_lowercase().collect();
-    for sk in skeleton(&lower) {
-        if sk.is_ascii() {
-            out.push(sk);
-            mapped_ascii = true;
-        }
-    }
-    if !mapped_ascii {
-        out.push(ch);
-    }
-}
-
-/// Expressão booleana/estrutural da AST de política de segurança bilíngue (`arkhe-semantic-safety-v3`).
+/// Expressão booleana/estrutural da AST de política de segurança bilíngue (`arkhe-semantic-safety-v4`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PolicyExpr {

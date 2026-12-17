@@ -23,7 +23,7 @@ from agi_core.receipt_kernel import (
     rederive_receipt_hash,
     sign_digest_secp256k1,
 )
-from agi_core.verifier import assert_copilot_not_loaded, verify_all_stages
+from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages
 
 # Chave determinística de referência (Anvil Account #0 — uso exclusivo em testes/referência).
 _REFERENCE_OPERATOR_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"

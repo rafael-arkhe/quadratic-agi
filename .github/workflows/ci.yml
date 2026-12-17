@@ -37,7 +37,8 @@ jobs:
 
           workspaces = [
               ".",
-              "arkhe-linux/verify/arkhe-verify-host",
+              "crates/arkhe-ann-spec",
+              "crates/arkhe-ann-py",
           ]
           if (Path("packages/arkhe-attestation") / "Cargo.toml").is_file():
               workspaces.append("packages/arkhe-attestation")
@@ -107,8 +108,8 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install agi-core package (editable, Stage 0-3 core)
-        run: python3 -m pip install --no-deps -e packages/agi-core
+      - name: Install agi-core and agi-n1-stages packages
+        run: python3 -m pip install --no-cache-dir -e packages/agi-core -e packages/agi-n1-stages
       - name: Verify M6 LGPD and Decreto 13.135/2026 compliance
         run: python3 scripts/verify_m6_compliance.py --export-audit-trail /tmp/m6-audit-trail.json
       - name: Run independent Stage 0-3 receipt verifier (without agi_core.copilot)

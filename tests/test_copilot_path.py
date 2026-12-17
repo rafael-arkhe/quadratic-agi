@@ -38,12 +38,13 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _AGI_CORE_SRC = REPO_ROOT / "packages" / "agi-core" / "src"
-if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
-    sys.path.insert(0, str(_AGI_CORE_SRC))
+_AGI_N1_STAGES_SRC = REPO_ROOT / "packages" / "agi-n1-stages" / "src"
+for _src in (_AGI_CORE_SRC, _AGI_N1_STAGES_SRC):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from agi_core.abi_client import AgiN1ABIRegistry  # noqa: E402
 from agi_core.copilot.mock_backend import (  # noqa: E402
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_VERSION,
@@ -69,6 +70,7 @@ from agi_core.copilot.schemas import (  # noqa: E402
     keccak256_hex,
 )
 from agi_core.receipt_kernel import AGI_N1_RECEIPT_SEALED_TOPIC0  # noqa: E402
+from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 
 from tests.helpers.real_anvil import (  # noqa: E402
     ANVIL_ACCOUNT0_PRIVATE_KEY,

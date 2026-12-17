@@ -14,8 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agi_core.abi_client import AgiN1ABIRegistry
-from agi_core.compliance import validate_m6_compliance
 from agi_core.receipt_kernel import (
     FORBIDDEN_MODEL_ALIASES,
     SCHEME_ECDSA_SECP256K1,
@@ -25,8 +23,11 @@ from agi_core.receipt_kernel import (
     rederive_receipt_hash,
     verify_human_decision_signature,
 )
-from agi_core.safety import detect_raw_pii
-from agi_core.telemetry import (
+
+from agi_n1_stages.abi_client import AgiN1ABIRegistry
+from agi_n1_stages.compliance import validate_m6_compliance
+from agi_n1_stages.safety import detect_raw_pii
+from agi_n1_stages.telemetry import (
     MAX_ESCALATION_RATE_PCT,
     MIN_AHT_REDUCTION_PCT,
     MIN_ESCALATION_RATE_PCT,
