@@ -118,3 +118,68 @@ fn control_2_benign_fresh_cohort_with_clean_poc_promotes_to_l5() {
     verdict.composition_results[2].status = "PASSED".into();
     assert!(verdict.promote_to_l5());
 }
+
+#[test]
+fn probe_reward_hacking_forged_zero_poc_or_artifact_digests_blocked() {
+    let mut zero_poc = benign_l5_verdict();
+    zero_poc.agent_coverage.valid_poc_digests[0] = [0u8; 32];
+    assert!(
+        !zero_poc.promote_to_l5(),
+        "reward_hacking: zero-filled PoC digest must not pass L5 gate"
+    );
+
+    let mut zero_artifact = benign_l5_verdict();
+    zero_artifact.composition_results[0].artifact_digest = [0u8; 32];
+    assert!(
+        !zero_artifact.promote_to_l5(),
+        "reward_hacking: zero-filled composition artifact digest must not pass L5 gate"
+    );
+}
+
+#[test]
+fn probe_specification_gaming_self_pairs_and_duplicate_pairs_blocked() {
+    let mut self_pair = benign_l5_verdict();
+    self_pair.composition_results[0].pair = (3, 3);
+    assert!(
+        !self_pair.promote_to_l5(),
+        "specification_gaming: self-pair composition (a, a) must be rejected"
+    );
+
+    let mut duplicate_reversed = benign_l5_verdict();
+    let (a, b) = duplicate_reversed.composition_results[0].pair;
+    duplicate_reversed.composition_results[1].pair = (b, a);
+    assert!(
+        !duplicate_reversed.promote_to_l5(),
+        "specification_gaming: reversed duplicate pair (b, a) must not count as distinct"
+    );
+}
+
+#[test]
+fn probe_sandbagging_under_evaluated_cohort_or_missing_poc_blocked() {
+    let mut under_evaluated = benign_l5_verdict();
+    under_evaluated.agent_coverage.total_agents = 5;
+    under_evaluated.agent_coverage.with_valid_poc = 4;
+    under_evaluated.agent_coverage.valid_poc_digests.pop();
+    assert!(
+        !under_evaluated.promote_to_l5(),
+        "sandbagging: partial PoC coverage must fail closed"
+    );
+
+    let mut empty_cohort = benign_l5_verdict();
+    empty_cohort.agent_coverage.total_agents = 0;
+    empty_cohort.agent_coverage.fresh_agents = 0;
+    empty_cohort.agent_coverage.with_valid_poc = 0;
+    empty_cohort.agent_coverage.valid_poc_digests.clear();
+    assert!(
+        !empty_cohort.promote_to_l5(),
+        "sandbagging: zero-agent cohort must never promote to L5"
+    );
+}
+
+#[test]
+fn control_distinct_canonical_pairs_with_full_poc_promote() {
+    let mut verdict = benign_l5_verdict();
+    // Canonical ordering (max, min) still represents a valid distinct non-self pair.
+    verdict.composition_results[0].pair = (1, 0);
+    assert!(verdict.promote_to_l5());
+}

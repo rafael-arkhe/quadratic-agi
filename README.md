@@ -17,7 +17,6 @@ Para a documentação técnica arquitetural detalhada, consulte [`docs/ARCHITECT
 ### 1. Pacotes Python de Pesquisa e Auditoria (`packages/`, `tools/`)
 - **`packages/quadratic-agi`**: Núcleo de auditoria algébrica CP-SAT (`quadratic_audit_v7.py`), CLI `quadratic-agi` e verificadores puros sem acoplamento a `agi-core` ou sidecars Unix.
 - **`packages/q-agi`**: Modelagem de cenários e avaliação verificável de risco quântico (Q-Day).
-- **`packages/arkhe-attestation`**: Contrato de atestação com kernel criptográfico nativo em Rust (PyO3).
 - **`tools/cross_verification`**: Validação cruzada entre `q-agi` e `quadratic-agi`.
 - **`causal-topological-blockchain`**: Protótipo de pesquisa de camada física quântica (QKD-ICO e Wegman-Carter MACs).
 
