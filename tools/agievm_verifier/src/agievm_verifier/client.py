@@ -12,6 +12,7 @@ from .abi import (
     ActionReceiptAnchoredEvent,
     ActionReceiptV2AnchoredEvent,
     Answer,
+    ReasonCodes,
     ReceiptAnchoredEvent,
     WormGraphReceiptAnchoredEvent,
     bytes_to_hex,
@@ -364,9 +365,27 @@ def verify_stage3_receipt(
     expected_chat_seed: bytes | str | None = None,
     expected_model_id: bytes | str | None = None,
     expected_receipt_hash: bytes | str | None = None,
+    expected_constitutional_root: bytes | str | None = None,
+    require_seam_s6: bool = False,
+    reason_code: bytes | str | None = None,
     block: str | None = None,
 ) -> Stage3VerificationResult:
-    """Verifica recibo Stage 3 (10 campos skill-bound ou 11 campos tipado) + `IChatModel.replay()`."""
+    """Verifica recibo Stage 3 / V2 (com validação fail-closed do Seam S6) + `IChatModel.replay()`."""
+    if reason_code is not None:
+        rc = hex_to_bytes(reason_code, expected_len=32)
+        if rc == ReasonCodes.WARDEN_HOLD:
+            raise ReceiptVerificationError(
+                "Recibo rejeitado fail-closed pelo Seam S6: estado WARDEN_HOLD ativo"
+            )
+        if rc == ReasonCodes.REJECTED_AXIOMATIC_INVARIANT:
+            raise ReceiptVerificationError(
+                "Recibo rejeitado fail-closed pelo Seam S6: REJECTED_AXIOMATIC_INVARIANT"
+            )
+        if rc == ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE:
+            raise ReceiptVerificationError(
+                "Recibo rejeitado fail-closed pelo Seam S6: REJECTED_SEAM_S6_UNAVAILABLE"
+            )
+
     tx_receipt = rpc_client.eth_get_transaction_receipt(tx_hash)
     if tx_receipt is None:
         raise ReceiptVerificationError(f"Recibo de transação não encontrado para {tx_hash}")
@@ -420,6 +439,31 @@ def verify_stage3_receipt(
                     f"Divergência em skill_hash: esperado {bytes_to_hex(exp_skill_hash)}, "
                     f"ancorado {bytes_to_hex(event.skill_hash)}"
                 )
+        zero32 = b"\x00" * 32
+        if expected_constitutional_root is not None:
+            exp_root = hex_to_bytes(expected_constitutional_root, expected_len=32)
+            if exp_root == zero32:
+                raise ReceiptVerificationError(
+                    "expected_constitutional_root não pode ser zero no Seam S6"
+                )
+            if event.constitutional_root != exp_root:
+                raise ReceiptVerificationError(
+                    f"Divergência em constitutionalRoot (Seam S6): esperado {bytes_to_hex(exp_root)}, "
+                    f"ancorado {bytes_to_hex(event.constitutional_root)}"
+                )
+        if require_seam_s6:
+            if event.constitutional_root == zero32:
+                raise ReceiptVerificationError(
+                    "Recibo rejeitado fail-closed: constitutionalRoot nulo com Seam S6 obrigatório"
+                )
+            if event.quorum_digest == zero32:
+                raise ReceiptVerificationError(
+                    "Recibo rejeitado fail-closed: quorumDigest nulo com Seam S6 obrigatório"
+                )
+        elif event.constitutional_root != zero32 and event.quorum_digest == zero32:
+            raise ReceiptVerificationError(
+                "Recibo rejeitado fail-closed: constitutionalRoot ancorado sem quorumDigest"
+            )
         computed_receipt = compute_receipt_hash_v2(
             proposal_hash=event.proposal_hash,
             model_id=event.model_id,
@@ -439,6 +483,8 @@ def verify_stage3_receipt(
             plan_id=event.plan_id,
             step_index=event.step_index,
             parent_receipt_hash=event.parent_receipt_hash,
+            constitutional_root=event.constitutional_root,
+            quorum_digest=event.quorum_digest,
         )
         if computed_receipt != event.receipt_hash:
             raise ReceiptVerificationError(

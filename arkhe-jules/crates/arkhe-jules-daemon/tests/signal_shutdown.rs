@@ -110,7 +110,7 @@ fn signed_attestation(session_name: &str, diff: &str, verifier_key: &SigningKey)
         provider: "jules-mock-tee".into(),
         quote_digest: ContentHash::hash(format!("quote:{session_name}").as_bytes()),
         diff_digest: ContentHash::hash(diff.as_bytes()),
-        issued_at: Timestamp::from_secs(1_700_000_050),
+        issued_at: Timestamp::now(),
         signer_key_id: VERIFIER_ID.into(),
         signature_hex: String::new(),
     };
@@ -211,8 +211,10 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     );
     let journal_path = std::env::temp_dir().join(format!("{unique}.db"));
     let socket_path = std::env::temp_dir().join(format!("{unique}.sock"));
-    let safety_plane_socket_path = std::env::temp_dir().join(format!("{unique}-safety-plane.sock"));
-    let lease_path = std::env::temp_dir().join(format!("{unique}-lease.json"));
+    let sp_dir = std::env::temp_dir().join(format!("{unique}-sp"));
+    std::fs::create_dir_all(&sp_dir).unwrap();
+    let safety_plane_socket_path = sp_dir.join("safety-plane.sock");
+    let lease_path = sp_dir.join("safety-epoch-lease.json");
 
     let root_key = SigningKey::from_bytes(&[11u8; 32]);
     let approver_key = SigningKey::from_bytes(&[22u8; 32]);
@@ -223,21 +225,20 @@ async fn sigterm_drains_active_session_and_removes_unix_socket() {
     let policy_digest = ContentHash::hash(b"v1");
 
     write_nominal_lease(&lease_path, "juno-validator-sigterm-1", &lease_key);
-    let sidecar = Arc::new(
-        SafetyPlaneSidecar::new(
-            SAFETY_PLANE_ID,
-            safety_plane_key.clone(),
-            PinnedSemanticClassifier::load_default().unwrap(),
-            60,
+    let lease_verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key(
+            "juno-validator-sigterm-1",
+            lease_key.verifying_key(),
         )
-        .with_lease_verifier(Arc::new(
-            SafetyEpochLeaseVerifier::with_single_key(
-                "juno-validator-sigterm-1",
-                lease_key.verifying_key(),
-            )
-            .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
-        )),
+        .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
     );
+    let sidecar = Arc::new(SafetyPlaneSidecar::new(
+        SAFETY_PLANE_ID,
+        safety_plane_key.clone(),
+        PinnedSemanticClassifier::load_default().unwrap(),
+        60,
+        lease_verifier,
+    ));
 
     let sp_listener = bind_sidecar_unix_listener(&safety_plane_socket_path).unwrap();
     let sp_auth = Arc::new(SidecarPeerAuthPolicy::current_process_uid().unwrap());

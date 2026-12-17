@@ -59,18 +59,10 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         },
         {
             "type": "function",
-            "name": "evaluateProposal",
-            "inputs": [
-                {"name": "proposalHash", "type": "bytes32"},
-                {"name": "signature", "type": "bytes"},
-            ],
-            "outputs": [{"name": "approved", "type": "bool"}],
-        },
-        {
-            "type": "function",
             "name": "evaluateProposalWithCompliance",
             "inputs": [
                 {"name": "proposalHash", "type": "bytes32"},
+                {"name": "complianceHash", "type": "bytes32"},
                 {"name": "signature", "type": "bytes"},
             ],
             "outputs": [{"name": "approved", "type": "bool"}],

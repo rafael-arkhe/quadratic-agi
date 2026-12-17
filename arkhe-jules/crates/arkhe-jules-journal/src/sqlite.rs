@@ -1112,6 +1112,49 @@ impl SqliteJournal {
         Ok(Some(next_epoch))
     }
 
+    /// Renova atomicamente os leases de ownership (`reconcile_lease_expires_at`) e, quando em
+    /// `Status::Leased`, também o dispatch lease (`lease_expires_at`), sem incrementar
+    /// `fencing_epoch`. Retorna `Ok(true)` somente se `operation_id`, `reconcile_owner_id`,
+    /// `fencing_epoch` e `conflicted = 0` corresponderem a uma linha ativa.
+    pub fn renew_operation_leases(
+        &self,
+        operation_id: ContentHash,
+        owner_id: &str,
+        expected_fencing_epoch: u64,
+        now_unix_secs: i64,
+        new_owner_lease_expires_at: i64,
+        new_dispatch_lease_expires_at: i64,
+    ) -> Result<bool, JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+        let epoch_i64 = i64::try_from(expected_fencing_epoch).map_err(|_| {
+            JournalError::Serialization(format!("fencing_epoch overflow: {expected_fencing_epoch}"))
+        })?;
+
+        let changed = tx.execute(
+            "UPDATE operations \
+             SET reconcile_lease_expires_at = ?4, \
+                 lease_expires_at = CASE WHEN status = 'Leased' THEN ?5 ELSE lease_expires_at END, \
+                 updated_at = ?6 \
+             WHERE operation_id = ?1 \
+               AND reconcile_owner_id = ?2 \
+               AND fencing_epoch = ?3 \
+               AND conflicted = 0 \
+               AND status IN ('Admitted', 'Leased', 'InFlight', 'ManualReconciliationRequired')",
+            params![
+                op_hex,
+                owner_id,
+                epoch_i64,
+                new_owner_lease_expires_at,
+                new_dispatch_lease_expires_at,
+                now_unix_secs,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     /// Atomically releases an active SQLite ownership claim only if both `owner_id` and
     /// `expected_fencing_epoch` still match the persisted row.
     pub fn release_operation_owner(
@@ -1199,6 +1242,16 @@ impl SqliteJournal {
         &self,
         now_unix_secs: i64,
     ) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases_excluding(now_unix_secs, &HashSet::new())
+    }
+
+    /// Expira linhas `Leased` vencidas e reclama owner leases vencidos, ignorando qualquer
+    /// `operation_id` presente em `exclude`.
+    pub fn expire_stale_leases_excluding(
+        &self,
+        now_unix_secs: i64,
+        exclude: &HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let leased_reason = "pre-session lease expired before session creation";
@@ -1242,6 +1295,9 @@ impl SqliteJournal {
         } in stale_leased_rows
         {
             let op_id = decode_hash(&op_hex, "operation_id")?;
+            if exclude.contains(&op_id) {
+                continue;
+            }
             let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
             let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
             let evidence_digest = decode_opt_hash(evidence_hex, "pre_dispatch_evidence_digest")?;
@@ -1313,6 +1369,10 @@ impl SqliteJournal {
             evidence_hex,
         } in expired_owner_rows
         {
+            let op_id = decode_hash(&op_hex, "operation_id")?;
+            if exclude.contains(&op_id) {
+                continue;
+            }
             let status = str_to_status(&status_str)?;
             let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
             let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
@@ -3959,6 +4019,223 @@ mod tests {
                 "expected append-only delete abort, got: {delete_err}"
             );
         }
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn expire_stale_leases_excluding_preserves_active_rows() {
+        let sqlite_path = temp_path("expire-stale-leases-excluding");
+        let _ = fs::remove_file(&sqlite_path);
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+
+        let params = ContentHash::hash(b"params-exclude-leases");
+        let policy = ContentHash::hash(b"policy-exclude-leases");
+        let clearance = ContentHash::hash(b"clearance-exclude-leases");
+        let evidence = ContentHash::hash(b"evidence-exclude-leases");
+
+        let op_active_leased = ContentHash::hash(b"op-active-leased");
+        let op_stale_leased = ContentHash::hash(b"op-stale-leased");
+        let op_active_inflight = ContentHash::hash(b"op-active-inflight");
+        let op_stale_inflight = ContentHash::hash(b"op-stale-inflight");
+
+        let lease_active_l = LeaseToken::from_persisted("lease-active-l").unwrap();
+        let lease_stale_l = LeaseToken::from_persisted("lease-stale-l").unwrap();
+        let lease_active_i = LeaseToken::from_persisted("lease-active-i").unwrap();
+        let lease_stale_i = LeaseToken::from_persisted("lease-stale-i").unwrap();
+
+        let now = now_unix_secs();
+
+        for (op, lease) in [
+            (op_active_leased, &lease_active_l),
+            (op_stale_leased, &lease_stale_l),
+            (op_active_inflight, &lease_active_i),
+            (op_stale_inflight, &lease_stale_i),
+        ] {
+            journal
+                .admit_operation_with_payload(
+                    op,
+                    params,
+                    b"{}".to_vec(),
+                    now + 300,
+                    Some("daemon-a"),
+                    Some(now + 100),
+                )
+                .unwrap();
+            journal
+                .acquire_lease(op, params, lease, policy, clearance, evidence, now + 150)
+                .unwrap();
+        }
+
+        // Promove as duas operações InFlight antes do vencimento do dispatch lease.
+        let promo_active_i =
+            SessionPromotionProof::for_test(op_active_inflight, lease_active_i, policy, clearance);
+        let promo_stale_i =
+            SessionPromotionProof::for_test(op_stale_inflight, lease_stale_i, policy, clearance);
+        journal
+            .record_session_at(
+                op_active_inflight,
+                &promo_active_i,
+                "sessions/active-i",
+                None,
+                now + 10,
+            )
+            .unwrap();
+        journal
+            .record_session_at(
+                op_stale_inflight,
+                &promo_stale_i,
+                "sessions/stale-i",
+                None,
+                now + 10,
+            )
+            .unwrap();
+
+        let mut exclude = HashSet::new();
+        exclude.insert(op_active_leased);
+        exclude.insert(op_active_inflight);
+
+        // Executa sweep após vencimento dos dispatch leases (+150) e owner leases (+100).
+        let expired = journal
+            .expire_stale_leases_excluding(now + 200, &exclude)
+            .unwrap();
+        assert_eq!(expired, vec![op_stale_leased]);
+
+        // Linhas excluídas devem permanecer intactas (sem expirar Leased nem incrementar fencing_epoch).
+        let active_l = journal.get_entry(&op_active_leased).unwrap().unwrap();
+        assert_eq!(active_l.status, Status::Leased);
+        assert_eq!(active_l.reconcile_owner_id.as_deref(), Some("daemon-a"));
+        assert_eq!(active_l.fencing_epoch, 0);
+
+        let active_i = journal.get_entry(&op_active_inflight).unwrap().unwrap();
+        assert_eq!(active_i.status, Status::InFlight);
+        assert_eq!(active_i.reconcile_owner_id.as_deref(), Some("daemon-a"));
+        assert_eq!(active_i.fencing_epoch, 0);
+
+        // Linhas fora de exclude devem expirar / perder ownership com bump de fencing_epoch.
+        let stale_l = journal.get_entry(&op_stale_leased).unwrap().unwrap();
+        assert_eq!(stale_l.status, Status::Failed);
+        assert_eq!(stale_l.reconcile_owner_id, None);
+
+        let stale_i = journal.get_entry(&op_stale_inflight).unwrap().unwrap();
+        assert_eq!(stale_i.status, Status::InFlight);
+        assert_eq!(stale_i.reconcile_owner_id, None);
+        assert_eq!(stale_i.reconcile_lease_expires_at, None);
+        assert_eq!(stale_i.fencing_epoch, 1);
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn renew_operation_leases_extends_owner_and_dispatch_ttls_without_fencing_bump() {
+        let sqlite_path = temp_path("renew-operation-leases");
+        let _ = fs::remove_file(&sqlite_path);
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+
+        let params = ContentHash::hash(b"params-renew");
+        let policy = ContentHash::hash(b"policy-renew");
+        let clearance = ContentHash::hash(b"clearance-renew");
+        let evidence = ContentHash::hash(b"evidence-renew");
+
+        let op_leased = ContentHash::hash(b"op-renew-leased");
+        let op_inflight = ContentHash::hash(b"op-renew-inflight");
+        let lease_l = LeaseToken::from_persisted("lease-renew-l").unwrap();
+        let lease_i = LeaseToken::from_persisted("lease-renew-i").unwrap();
+
+        let t0 = now_unix_secs();
+        journal
+            .admit_operation_with_payload(
+                op_leased,
+                params,
+                b"{}".to_vec(),
+                t0 + 300,
+                Some("owner-1"),
+                Some(t0 + 120),
+            )
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_leased,
+                params,
+                &lease_l,
+                policy,
+                clearance,
+                evidence,
+                t0 + 300,
+            )
+            .unwrap();
+
+        journal
+            .admit_operation_with_payload(
+                op_inflight,
+                params,
+                b"{}".to_vec(),
+                t0 + 300,
+                Some("owner-1"),
+                Some(t0 + 120),
+            )
+            .unwrap();
+        journal
+            .acquire_lease(
+                op_inflight,
+                params,
+                &lease_i,
+                policy,
+                clearance,
+                evidence,
+                t0 + 300,
+            )
+            .unwrap();
+        let promo_i = SessionPromotionProof::for_test(op_inflight, lease_i, policy, clearance);
+        journal
+            .record_session_at(op_inflight, &promo_i, "sessions/renew-i", None, t0 + 10)
+            .unwrap();
+
+        // Renovação em Leased estende owner lease e dispatch lease sem incrementar fencing_epoch.
+        let renewed_leased = journal
+            .renew_operation_leases(op_leased, "owner-1", 0, t0 + 40, t0 + 160, t0 + 340)
+            .unwrap();
+        assert!(renewed_leased);
+        let entry_l = journal.get_entry(&op_leased).unwrap().unwrap();
+        assert_eq!(entry_l.reconcile_lease_expires_at, Some(t0 + 160));
+        assert_eq!(entry_l.lease_expires_at, Some(t0 + 340));
+        assert_eq!(entry_l.fencing_epoch, 0);
+
+        // Renovação em InFlight estende apenas reconcile_lease_expires_at (mantendo lease_expires_at = None).
+        let renewed_inflight = journal
+            .renew_operation_leases(op_inflight, "owner-1", 0, t0 + 40, t0 + 160, t0 + 340)
+            .unwrap();
+        assert!(renewed_inflight);
+        let entry_i = journal.get_entry(&op_inflight).unwrap().unwrap();
+        assert_eq!(entry_i.reconcile_lease_expires_at, Some(t0 + 160));
+        assert_eq!(entry_i.lease_expires_at, None);
+        assert_eq!(entry_i.fencing_epoch, 0);
+
+        // Guardas de ownership: owner incorreto ou fencing_epoch incorreto devem retornar false sem mutar.
+        assert!(!journal
+            .renew_operation_leases(op_leased, "owner-other", 0, t0 + 50, t0 + 200, t0 + 400)
+            .unwrap());
+        assert!(!journal
+            .renew_operation_leases(op_leased, "owner-1", 1, t0 + 50, t0 + 200, t0 + 400)
+            .unwrap());
+        let unchanged = journal.get_entry(&op_leased).unwrap().unwrap();
+        assert_eq!(unchanged.reconcile_lease_expires_at, Some(t0 + 160));
+        assert_eq!(unchanged.lease_expires_at, Some(t0 + 340));
+
+        // Linha em conflito não deve ser renovada.
+        journal
+            .execute_test_sql(&format!(
+                "UPDATE operations SET conflicted = 1 WHERE operation_id = '{}';",
+                op_leased.to_hex()
+            ))
+            .unwrap();
+        assert!(!journal
+            .renew_operation_leases(op_leased, "owner-1", 0, t0 + 60, t0 + 220, t0 + 420)
+            .unwrap());
 
         let _ = fs::remove_file(&sqlite_path);
         let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));

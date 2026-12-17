@@ -635,11 +635,7 @@ class ActionGateCopilotClient:
         self._evaluate_proposal_selector: bytes | None = self.abi_bundle["selectors"].get(
             "evaluateProposal"
         )
-        self._evaluate_selector: bytes = (
-            self._evaluate_proposal_selector
-            if self._evaluate_proposal_selector is not None
-            else self._evaluate_with_compliance_selector
-        )
+        self._evaluate_selector: bytes | None = self._evaluate_proposal_selector
         self._last_nonce_selector: bytes | None = self.abi_bundle["selectors"].get("lastNonce")
         self._policy_id_selector: bytes | None = self.abi_bundle["selectors"].get("policyId")
         self._policy_version_selector: bytes | None = self.abi_bundle["selectors"].get(

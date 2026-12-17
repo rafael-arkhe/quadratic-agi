@@ -79,6 +79,7 @@ from tests.helpers.real_anvil import (  # noqa: E402
     RealAnvilEnvironment,
     record_signed_safety_veto,
     start_real_anvil_environment,
+    submit_facade_proposal,
 )
 
 try:
@@ -480,23 +481,15 @@ def test_lgpd_decreto_13135_blocks_plaintext_pii_and_mutable_aliases() -> None:
 def test_isolated_verifier_validates_and_rejects_tampering(
     real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais de Anvil."""
-    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
-    backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
-    client = ActionGateCopilotClient(
-        rpc_url=real_anvil_env.rpc_url,
-        gate_address=real_anvil_env.gate_address,
-        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais de `AgiN1GateFacade` no Anvil."""
+    approved_receipt = submit_facade_proposal(real_anvil_env, scenario="approved", nonce=101)
+    veto_receipt = submit_facade_proposal(
+        real_anvil_env, scenario="rejected_safety_veto", nonce=102
     )
 
-    approved_outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
-    veto_outcome = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
-
-    for name, receipt in (("approved", approved_outcome.receipt), ("veto", veto_outcome.receipt)):
+    for name, receipt in (("approved", approved_receipt), ("veto", veto_receipt)):
         receipt_file = tmp_path / f"receipt_{name}.json"
-        receipt_file.write_text(
-            json.dumps(receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
-        )
+        receipt_file.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
         proc = subprocess.run(
             [
                 sys.executable,
@@ -511,21 +504,23 @@ def test_isolated_verifier_validates_and_rejects_tampering(
             check=False,
         )
         assert proc.returncode == 0, (
-            f"Verificador falhou para recibo válido ({name}): {proc.stderr}"
+            f"Verificador falhou para recibo válido ({name}): {proc.stdout}\n{proc.stderr}"
         )
         assert "agi_core.copilot_loaded=False" in proc.stdout
 
     # Testa adulterações: cada recibo adulterado deve falhar com código != 0.
     tampered_cases = [
         ("bad_hash", {"receipt_hash": "0x" + ("11" * 32)}),
-        ("bad_risk", {"risk_score": approved_outcome.receipt.risk_score + 1}),
+        ("bad_proposal_hash", {"proposal_hash": "0x" + ("aa" * 32)}),
+        ("bad_model_id", {"model_id": "0x" + ("bb" * 32)}),
+        ("bad_risk", {"risk_score": int(approved_receipt["risk_score"]) + 1}),
         ("bad_decision", {"approved": False}),
         ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
         ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
         ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
     ]
     for label, patch in tampered_cases:
-        tampered = approved_outcome.receipt.to_dict()
+        tampered = dict(approved_receipt)
         tampered.update(patch)
         tampered_file = tmp_path / f"tampered_{label}.json"
         tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
@@ -639,11 +634,10 @@ def test_m5_metrics_latency_rejection_and_acceptance_rate(
     assert 0.0 < rejection_rate < 0.50, f"taxa de rejeição fora de (0%, 50%): {report}"
     assert acceptance_rate > 0.50, f"acceptance_rate <= 0.5: {report}"
 
-    # Valida um recibo aprovado do lote M5 com o verificador isolado contra Anvil real.
+    # Valida um recibo aprovado canônico de 19 campos (`AgiN1GateFacade`) com o verificador isolado.
+    facade_sample = submit_facade_proposal(real_anvil_env, scenario="approved", nonce=201)
     sample_receipt = tmp_path / "m5_sample_receipt.json"
-    sample_receipt.write_text(
-        json.dumps(approved[0].receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
-    )
+    sample_receipt.write_text(json.dumps(facade_sample, indent=2, sort_keys=True), encoding="utf-8")
     verify_proc = subprocess.run(
         [
             sys.executable,
