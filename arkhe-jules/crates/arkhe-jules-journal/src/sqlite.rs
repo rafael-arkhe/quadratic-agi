@@ -3880,13 +3880,19 @@ mod tests {
             let store = SqliteEvidenceStore::open(&sqlite_path).unwrap();
             assert!(store.insert_raw(&h, payload).unwrap());
             assert!(!store.insert_raw(&h, b"{\"tampered\":true}").unwrap());
-            assert_eq!(store.get_raw(&h).unwrap().as_deref(), Some(payload.as_slice()));
+            assert_eq!(
+                store.get_raw(&h).unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
         }
 
         // Reopen and verify persistence + append-only triggers abort UPDATE and DELETE
         {
             let store = SqliteEvidenceStore::open(&sqlite_path).unwrap();
-            assert_eq!(store.get_raw(&h).unwrap().as_deref(), Some(payload.as_slice()));
+            assert_eq!(
+                store.get_raw(&h).unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
 
             let conn = Connection::open(&sqlite_path).unwrap();
             let update_err = conn
@@ -3896,7 +3902,9 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(
-                update_err.to_string().contains("evidence_records is append-only"),
+                update_err
+                    .to_string()
+                    .contains("evidence_records is append-only"),
                 "expected append-only update abort, got: {update_err}"
             );
 
@@ -3907,7 +3915,9 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(
-                delete_err.to_string().contains("evidence_records is append-only"),
+                delete_err
+                    .to_string()
+                    .contains("evidence_records is append-only"),
                 "expected append-only delete abort, got: {delete_err}"
             );
         }

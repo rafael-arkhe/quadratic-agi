@@ -48,7 +48,6 @@ struct MockKmsSigner {
     key: SigningKey,
     version: String,
     unreachable: AtomicBool,
-    sign_count: AtomicUsize,
 }
 
 impl MockKmsSigner {
@@ -57,22 +56,11 @@ impl MockKmsSigner {
             key: SigningKey::from_bytes(&seed),
             version: version.to_string(),
             unreachable: AtomicBool::new(false),
-            sign_count: AtomicUsize::new(0),
         }
     }
 
     fn set_unreachable(&self, value: bool) {
         self.unreachable.store(value, Ordering::SeqCst);
-    }
-
-    #[allow(dead_code)]
-    fn sign_calls(&self) -> usize {
-        self.sign_count.load(Ordering::SeqCst)
-    }
-
-    #[allow(dead_code)]
-    fn reset_sign_calls(&self) {
-        self.sign_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -97,7 +85,6 @@ impl WorkerSigner for MockKmsSigner {
                 "mock KMS unreachable".into(),
             ));
         }
-        self.sign_count.fetch_add(1, Ordering::SeqCst);
         let sig = self.key.sign(digest);
         Ok(SignedDigest {
             signature: sig.to_bytes().to_vec(),
@@ -306,7 +293,6 @@ impl SessionExecutor for MockSessionExecutor {
     }
 }
 
-#[allow(dead_code)]
 fn spawn_safety_plane_server(
     socket_path: PathBuf,
     sidecar: Arc<SafetyPlaneSidecar>,
@@ -2697,7 +2683,6 @@ struct DelayedPollExecutor {
     delays: Mutex<HashMap<String, Duration>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
-    poll_count: AtomicUsize,
 }
 
 impl DelayedPollExecutor {
@@ -2707,7 +2692,6 @@ impl DelayedPollExecutor {
             delays: Mutex::new(HashMap::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
-            poll_count: AtomicUsize::new(0),
         }
     }
 
@@ -2722,15 +2706,9 @@ impl DelayedPollExecutor {
         self.max_in_flight.load(Ordering::SeqCst)
     }
 
-    #[allow(dead_code)]
-    fn poll_calls(&self) -> usize {
-        self.poll_count.load(Ordering::SeqCst)
-    }
-
     fn reset_concurrency_metrics(&self) {
         self.in_flight.store(0, Ordering::SeqCst);
         self.max_in_flight.store(0, Ordering::SeqCst);
-        self.poll_count.store(0, Ordering::SeqCst);
     }
 }
 
@@ -2764,7 +2742,6 @@ impl SessionExecutor for DelayedPollExecutor {
         &self,
         session_name: &str,
     ) -> Result<RemoteSessionStatus, SessionExecutionError> {
-        self.poll_count.fetch_add(1, Ordering::SeqCst);
         let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
         while active > prev_max {
@@ -3549,7 +3526,7 @@ async fn reconcile_failed_remote_session_resumes_quarantined_row_through_contain
     let veto_sock = env_veto
         .safety_plane_socket_path
         .with_file_name(format!("reconcile-veto-{}.sock", std::process::id()));
-    let _veto_server = spawn_safety_plane_server(
+    let veto_server = spawn_safety_plane_server(
         veto_sock.clone(),
         env_veto.sidecar.clone(),
         true,
@@ -3585,6 +3562,7 @@ async fn reconcile_failed_remote_session_resumes_quarantined_row_through_contain
         sqlite_veto.get_status(&intent_veto.operation_id()).unwrap(),
         Some(Status::ManualReconciliationRequired)
     );
+    veto_server.abort();
 }
 
 #[tokio::test]
