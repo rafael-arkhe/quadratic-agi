@@ -79,6 +79,47 @@ pub const FIPS204_CTX_AFIR_V2: &[u8] = b"arkhe-afir-v2";
 /// Contexto padrão não vazio para assinatura e verificação ML-DSA-65.
 const ML_DSA_CONTEXT: &[u8] = FIPS204_CTX_HYBRID_PQC_V1;
 
+/// Tamanho em bytes de uma chave pública FIPS 205 SLH-DSA-SHA2-128s (32 bytes).
+pub const SLH_DSA_128S_PUBLIC_KEY_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_PK_LEN;
+
+/// Tamanho em bytes de uma assinatura FIPS 205 SLH-DSA-SHA2-128s (7856 bytes).
+pub const SLH_DSA_128S_SIGNATURE_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SIG_LEN;
+
+/// Tamanho em bytes da semente determinística FIPS 205 SLH-DSA-SHA2-128s (48 bytes).
+pub const SLH_DSA_128S_SEED_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SEED_LEN;
+
+/// Contexto canônico não vazio FIPS 205 para rotação emergencial constitucional (I-WG-06).
+pub const FIPS205_CTX_EMERGENCY_ROTATION_V1: &[u8] = b"arkhe-slh-dsa-emergency-rotation-v1";
+
+/// Assinatura digital pós-quântica baseada em hash SLH-DSA-SHA2-128s (FIPS 205, 7856 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sSignature {
+    pub sig_bytes: Vec<u8>,
+}
+
+/// Chave pública pós-quântica baseada em hash SLH-DSA-SHA2-128s (FIPS 205, 32 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sPublicKey {
+    pub key_bytes: Vec<u8>,
+}
+
+/// Par de chaves SLH-DSA-SHA2-128s (FIPS 205) respaldado por `arkhe-pqc-core`.
+pub struct SlhDsa128sKeyPair {
+    pub public: SlhDsa128sPublicKey,
+    private: arkhe_pqc_core::SlhDsaSha2_128sPrivateKey,
+}
+
+/// Contrato de verificação fail-closed para assinaturas SLH-DSA-SHA2-128s (FIPS 205).
+pub trait SlhDsa128sVerifier {
+    /// Verifica `signature` sobre `message` sob `context` não vazio (`1..=255` bytes).
+    fn verify_slh_dsa_128s(
+        &self,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError>;
+}
+
 /// ML-DSA-65 (FIPS 204) post-quantum digital signature (3309 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlDsa65Signature {
@@ -321,6 +362,8 @@ pub fn verify_bip340_schnorr(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustRootRegistry {
     mldsa65_keys: Vec<MlDsa65PublicKey>,
+    #[serde(default)]
+    slh_dsa_128s_keys: Vec<SlhDsa128sPublicKey>,
     ed25519_keys: Vec<[u8; 32]>,
     secp256k1_xonly_keys: Vec<[u8; BIP340_PUBLIC_KEY_LEN]>,
 }
@@ -445,7 +488,11 @@ pub enum CryptoError {
     InvalidPqcSignature,
     #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
     InvalidPqcKeyLength,
-    #[error("Comprimento de contexto FIPS 204 inválido (exigido entre 1 e 255 bytes)")]
+    #[error("Assinatura PQC SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaSignature,
+    #[error("Comprimento ou codificação de chave pública SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaKeyLength,
+    #[error("Comprimento de contexto FIPS 204/205 inválido (exigido entre 1 e 255 bytes)")]
     InvalidContextLength,
     #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
