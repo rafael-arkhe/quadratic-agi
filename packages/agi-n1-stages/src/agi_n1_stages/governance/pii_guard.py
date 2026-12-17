@@ -10,7 +10,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from agi_core.schema import ConsentScopeRecord, canonical_json_bytes, sha256_hex
+from agi_n1_stages.governance.schema import (
+    ConsentScopeRecord,
+    canonical_json_bytes,
+    sha256_hex,
+)
 
 CPF_PATTERN = re.compile(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b")
 CNPJ_PATTERN = re.compile(r"\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b")

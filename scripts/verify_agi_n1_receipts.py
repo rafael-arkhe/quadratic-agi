@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agi_core.verifier import assert_copilot_not_loaded, verify_all_stages
+from agi_n1_stages.verifier import assert_copilot_not_loaded, verify_all_stages
 
 
 def _h(seed: str) -> str:

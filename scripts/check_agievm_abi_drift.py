@@ -4,13 +4,15 @@
 Valida que os artefatos de ABI sincronizados em:
 - `packages/agievm-client/src/agievm_client/abi/` (`agievm-abi-v1`, 15 contratos)
 - `tools/agievm_verifier/src/agievm_verifier/abi/` (`agievm-abi-v1`, 15 contratos)
-- `packages/agi-core/src/agi_core/abi/` (`agi-n1-abi-v1`, 4 contratos, compartilhando
+- `packages/agi-n1-stages/src/agi_n1_stages/abi/` (`agi-n1-abi-v1`, 4 contratos, compartilhando
   `AgiN1GateFacade`, `ModelRegistry` e `SafetyPlane`)
+- `packages/agi-core/src/agi_core/abi/` (subconjunto Estágio 0: `AgiN1GateFacade.json` e `manifest.json`)
 
 cumprem todas as invariantes canônicas:
 1. Schema `agievm-abi-v1` e exatamente os 15 contratos canônicos esperados em
    `agievm-client` e `agievm_verifier`.
-2. Schema `agi-n1-abi-v1` e exatamente os 4 contratos canônicos esperados em `agi-core`.
+2. Schema `agi-n1-abi-v1` e exatamente os 4 contratos canônicos esperados em `agi-n1-stages`,
+   além da paridade byte-a-byte de `AgiN1GateFacade.json` e `manifest.json` em `agi-core`.
 3. Ausência de arquivos legados proibidos (`SafetyPlaneStub.json` e `.abi.json` obsoletos).
 4. Integridade criptográfica de `file_sha256` (bytes brutos) e `abi_sha256` (JSON canônico).
 5. Paridade exata byte-a-byte entre `agievm-client` e `agievm_verifier`, e paridade de
@@ -71,7 +73,9 @@ FORBIDDEN_FILES = (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CLIENT_ABI_DIR = REPO_ROOT / "packages" / "agievm-client" / "src" / "agievm_client" / "abi"
 VERIFIER_ABI_DIR = REPO_ROOT / "tools" / "agievm_verifier" / "src" / "agievm_verifier" / "abi"
+AGI_N1_STAGES_ABI_DIR = REPO_ROOT / "packages" / "agi-n1-stages" / "src" / "agi_n1_stages" / "abi"
 AGI_CORE_ABI_DIR = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi"
+AGI_CORE_STAGE0_FILES = ("AgiN1GateFacade.json", "manifest.json")
 
 
 def _canonical_abi_sha256(abi: list[dict[str, Any]]) -> str:
@@ -187,6 +191,33 @@ def check_parity(
     return errors
 
 
+def validate_agi_core_stage0_abi_dir(
+    agi_core_dir: Path,
+    agi_n1_stages_dir: Path,
+) -> list[str]:
+    """Valida o subconjunto Estágio 0 em `agi-core` contra `agi-n1-stages`."""
+    errors: list[str] = []
+    for forbidden in FORBIDDEN_FILES:
+        if (agi_core_dir / forbidden).exists():
+            errors.append(
+                f"[agi-core] arquivo legado proibido encontrado: {agi_core_dir / forbidden}"
+            )
+    for filename in AGI_CORE_STAGE0_FILES:
+        core_path = agi_core_dir / filename
+        stages_path = agi_n1_stages_dir / filename
+        if not core_path.is_file():
+            errors.append(f"[agi-core] artefato Estágio 0 ausente: {core_path}")
+            continue
+        if not stages_path.is_file():
+            errors.append(f"[agi-n1-stages] artefato ausente para paridade: {stages_path}")
+            continue
+        if _file_sha256(core_path) != _file_sha256(stages_path):
+            errors.append(
+                f"[paridade agi-core vs agi-n1-stages] file_sha256 divergente para {filename}"
+            )
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verifica integridade e ausência de drift nos artefatos agievm-abi-v1 e agi-n1-abi-v1."
@@ -202,28 +233,32 @@ def main(argv: list[str] | None = None) -> int:
     all_errors: list[str] = []
     client_manifest, client_errors = validate_abi_dir(CLIENT_ABI_DIR, "agievm-client")
     verifier_manifest, verifier_errors = validate_abi_dir(VERIFIER_ABI_DIR, "agievm-verifier")
-    agi_core_manifest, agi_core_errors = validate_abi_dir(
-        AGI_CORE_ABI_DIR,
-        "agi-core",
+    agi_n1_manifest, agi_n1_errors = validate_abi_dir(
+        AGI_N1_STAGES_ABI_DIR,
+        "agi-n1-stages",
         expected_schema_version=EXPECTED_AGI_CORE_SCHEMA_VERSION,
         expected_contracts=EXPECTED_AGI_CORE_CONTRACTS,
     )
+    agi_core_stage0_errors = validate_agi_core_stage0_abi_dir(
+        AGI_CORE_ABI_DIR, AGI_N1_STAGES_ABI_DIR
+    )
     all_errors.extend(client_errors)
     all_errors.extend(verifier_errors)
-    all_errors.extend(agi_core_errors)
+    all_errors.extend(agi_n1_errors)
+    all_errors.extend(agi_core_stage0_errors)
 
     if not client_errors and not verifier_errors:
         all_errors.extend(
             check_parity(client_manifest, "agievm-client", verifier_manifest, "agievm-verifier")
         )
 
-    if not client_errors and not agi_core_errors:
+    if not client_errors and not agi_n1_errors:
         all_errors.extend(
             check_parity(
                 client_manifest,
                 "agievm-client",
-                agi_core_manifest,
-                "agi-core",
+                agi_n1_manifest,
+                "agi-n1-stages",
                 contracts=AGI_CORE_SHARED_CONTRACTS,
                 check_file_sha=False,
             )
@@ -238,11 +273,11 @@ def main(argv: list[str] | None = None) -> int:
             all_errors.extend(
                 check_parity(client_manifest, "agievm-client", canonical_manifest, "arkhe-chain")
             )
-        if not canonical_errors and not agi_core_errors:
+        if not canonical_errors and not agi_n1_errors:
             all_errors.extend(
                 check_parity(
-                    agi_core_manifest,
-                    "agi-core",
+                    agi_n1_manifest,
+                    "agi-n1-stages",
                     canonical_manifest,
                     "arkhe-chain",
                     contracts=AGI_CORE_SHARED_CONTRACTS,
@@ -260,11 +295,11 @@ def main(argv: list[str] | None = None) -> int:
                 expected_contracts=EXPECTED_AGI_CORE_CONTRACTS,
             )
             all_errors.extend(canonical_n1_errors)
-            if not canonical_n1_errors and not agi_core_errors:
+            if not canonical_n1_errors and not agi_n1_errors:
                 all_errors.extend(
                     check_parity(
-                        agi_core_manifest,
-                        "agi-core",
+                        agi_n1_manifest,
+                        "agi-n1-stages",
                         canonical_n1_manifest,
                         "arkhe-chain/agi-n1",
                         contracts=EXPECTED_AGI_CORE_CONTRACTS,
@@ -280,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"OK: {len(EXPECTED_CONTRACTS)} contratos {EXPECTED_SCHEMA_VERSION} "
         f"e {len(EXPECTED_AGI_CORE_CONTRACTS)} contratos {EXPECTED_AGI_CORE_SCHEMA_VERSION} "
-        f"validados sem drift (agievm-client == agievm-verifier; agi-core alinhado)."
+        f"validados sem drift (agievm-client == agievm-verifier; agi-n1-stages e agi-core alinhados)."
     )
     return 0
 

@@ -1,0 +1,59 @@
+"""Subpacote de governança, esquemas M6 e guarda de PII fail-closed (Estágios 1–3 + M6)."""
+
+from __future__ import annotations
+
+from .orchestrator import (
+    COPILOT_FINAL_AUTHORITY,
+    SCHEMA_VERSION,
+    AdaptiveMode,
+    AdaptiveN1Orchestrator,
+    AdaptiveTelemetry,
+    CaseInput,
+    LocalModelVersionRegistry,
+    LocalWormGraphLedger,
+    OrchestrationOutcome,
+)
+from .pii_guard import (
+    PiiGuardResult,
+    detect_raw_pii_markers,
+    evaluate_pii_and_consent,
+)
+from .schema import (
+    MUTABLE_VERSION_ALIASES,
+    ConsentScopeRecord,
+    Decree13135ComplianceTrail,
+    HumanDecisionRecord,
+    N1Receipt,
+    SafetyDecisionRecord,
+    WormGraphAnchorProof,
+    canonical_json_bytes,
+    compute_pinned_model_id,
+    is_mutable_version_alias,
+    sha256_hex,
+)
+
+__all__ = [
+    "COPILOT_FINAL_AUTHORITY",
+    "MUTABLE_VERSION_ALIASES",
+    "SCHEMA_VERSION",
+    "AdaptiveMode",
+    "AdaptiveN1Orchestrator",
+    "AdaptiveTelemetry",
+    "CaseInput",
+    "ConsentScopeRecord",
+    "Decree13135ComplianceTrail",
+    "HumanDecisionRecord",
+    "LocalModelVersionRegistry",
+    "LocalWormGraphLedger",
+    "N1Receipt",
+    "OrchestrationOutcome",
+    "PiiGuardResult",
+    "SafetyDecisionRecord",
+    "WormGraphAnchorProof",
+    "canonical_json_bytes",
+    "compute_pinned_model_id",
+    "detect_raw_pii_markers",
+    "evaluate_pii_and_consent",
+    "is_mutable_version_alias",
+    "sha256_hex",
+]
