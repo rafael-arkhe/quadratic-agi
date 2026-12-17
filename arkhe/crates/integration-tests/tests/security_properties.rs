@@ -1505,6 +1505,7 @@ fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>
         signer_public_key: vec![],
         signature: vec![],
         logical_clock: Some(commit_clock.clone()),
+        attestations: vec![],
     };
     let verdict_digest = sign_verdict(&mut verdict, &ver_keys[0]);
     verify_verdict(&verdict, &ver_keys[0].verifying_key()).expect("FormalVerdict válido");

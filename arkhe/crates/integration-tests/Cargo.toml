@@ -11,7 +11,7 @@ serde_json = "1.0"
 
 [dev-dependencies]
 arkhe-core.workspace = true
-arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "04566be64405d2f09ecd034c5e63fe20b8fc50c7", default-features = false, features = ["ring"] }
+arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "ac3b2182ba3613bba5c52fe0fca338b3b6ec38bf", default-features = false, features = ["ring"] }
 arkhe-evidence-client = { path = "../arkhe-evidence-client", features = ["local-dev-simulator"] }
 arkhe-evidence-service = { path = "../arkhe-evidence-service" }
 arkhe-governance.workspace = true
