@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "d603061cf86e151cf13526b28df80902496ffb0e5057dea905a8d8066e050211",
+      "abi_sha256": "1982f525f01d58e0c72a45b225f1e4e7cced5f8e95d1ecfe6f403dc5a91bb871",
       "file": "ActionGate.json",
-      "file_sha256": "5c440775629ea7b969b01bfd5c13fe49c3a76f607e6ce5959f75b7eb87dc8f50"
+      "file_sha256": "b97807d93b9da51c91d80c603ed3a53e0f6bb6d06f0d90cd182fdddc2b5e45f8"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -19,6 +19,11 @@
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
+    },
+    "ISeamS6": {
+      "abi_sha256": "bfd399f1c2b85f67690f1e00969796e3f15a7b53841f529674a0fd02fd2b0bf0",
+      "file": "ISeamS6.json",
+      "file_sha256": "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f"
     },
     "ModelRegistry": {
       "abi_sha256": "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",

@@ -984,8 +984,9 @@ def test_safety_plane_contract_selectors_fake_and_real(
 ) -> None:
     """Teste de contrato parametrizado (passo 3a) validando seletores fake e real no manifesto."""
     verified = verify_pinned_abis()
-    assert len(verified) == 7
+    assert len(verified) == 8
     assert "SafetyPlane" in verified
+    assert "ISeamS6" in verified
     assert ACTION_RECEIPT_ANCHORED_TOPIC == keccak256(
         b"ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
     )
@@ -1047,7 +1048,7 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
         == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
     )
     assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
-        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32)"
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
     )
 
 

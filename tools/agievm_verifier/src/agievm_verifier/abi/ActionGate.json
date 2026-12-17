@@ -1279,6 +1279,18 @@
           "internalType": "bytes32",
           "name": "parentReceiptHash",
           "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "constitutionalRoot",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "quorumDigest",
+          "type": "bytes32"
         }
       ],
       "name": "ActionReceiptV2Anchored",
@@ -1629,7 +1641,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "d603061cf86e151cf13526b28df80902496ffb0e5057dea905a8d8066e050211",
+  "abi_sha256": "1982f525f01d58e0c72a45b225f1e4e7cced5f8e95d1ecfe6f403dc5a91bb871",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -319,6 +319,9 @@ SELECTOR_RECORD_SIGNED_SAFETY_VETO: bytes = selector_from_abi(
 )
 SELECTOR_GET_SIGNED_SAFETY_VETO: bytes = selector_from_abi("SafetyPlane", "getSignedSafetyVeto")
 
+# ISeamS6 (Camada L7 constitucional)
+SELECTOR_EVALUATE_SEAM_S6: bytes = selector_from_abi("ISeamS6", "evaluateSeamS6")
+
 # ISignatureVerifier (contrato externo fora dos 7 artefatos do manifesto)
 SELECTOR_VERIFY: bytes = function_selector("verify(bytes32,bytes,bytes,bytes32)")
 
@@ -507,7 +510,7 @@ class ActionReceiptAnchoredEvent:
 
 @dataclass(frozen=True)
 class ActionReceiptV2AnchoredEvent:
-    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` (18 campos no hash)."""
+    """Espelho canônico do evento V2 `ActionGate.ActionReceiptV2Anchored` com âncoras HTN e Seam S6."""
 
     receipt_hash: bytes
     proposal_hash: bytes
@@ -528,6 +531,8 @@ class ActionReceiptV2AnchoredEvent:
     plan_id: bytes = b"\x00" * 32
     step_index: int = 0
     parent_receipt_hash: bytes = b"\x00" * 32
+    constitutional_root: bytes = b"\x00" * 32
+    quorum_digest: bytes = b"\x00" * 32
     emitter: str | None = None
 
 
@@ -760,8 +765,13 @@ def compute_receipt_hash_v2(
     plan_id: bytes | str = b"\x00" * 32,
     step_index: int = 0,
     parent_receipt_hash: bytes | str = b"\x00" * 32,
+    constitutional_root: bytes | str = b"\x00" * 32,
+    quorum_digest: bytes | str = b"\x00" * 32,
 ) -> bytes:
-    """Calcula `receiptHash` V2 (18 campos) idêntico a `ActionGate._computeReceiptHashV2`."""
+    """Calcula `receiptHash` V2 (18 campos base ou 20 campos com âncoras Seam S6)."""
+    s6_root = encode_bytes32(constitutional_root)
+    s6_quorum = encode_bytes32(quorum_digest)
+    zero32 = b"\x00" * 32
     payload = (
         encode_bytes32(proposal_hash)
         + encode_bytes32(model_id)
@@ -782,6 +792,8 @@ def compute_receipt_hash_v2(
         + encode_uint256(int(step_index))
         + encode_bytes32(parent_receipt_hash)
     )
+    if s6_root != zero32 or s6_quorum != zero32:
+        payload += s6_root + s6_quorum
     return keccak256(payload)
 
 
@@ -1031,9 +1043,9 @@ def decode_action_receipt_anchored_log(log: dict[str, Any]) -> ActionReceiptAnch
 def encode_action_receipt_v2_anchored_log(
     event: ActionReceiptV2AnchoredEvent, emitter: str
 ) -> dict[str, Any]:
-    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptV2Anchored` (V2)."""
+    """Constrói um log JSON-RPC canônico correspondente a `ActionReceiptV2Anchored` (V2 + Seam S6)."""
     dapp_tail = encode_string_tail(event.dapp_name)
-    # 16 palavras no cabeçalho (16 * 32 = 512 bytes); campo 8 (`dappName`) é dinâmico.
+    # 18 palavras no cabeçalho (18 * 32 = 576 bytes); campo 8 (`dappName`) é dinâmico.
     data = (
         encode_uint256(event.nonce)
         + encode_bytes32(event.chat_seed)
@@ -1043,7 +1055,7 @@ def encode_action_receipt_v2_anchored_log(
         + encode_bytes32(event.signature_scheme)
         + encode_uint256(event.capability_flags)
         + encode_uint256(int(event.action_type))
-        + encode_uint256(512)
+        + encode_uint256(576)
         + encode_bytes32(event.skill_id)
         + encode_bytes32(event.skill_hash)
         + encode_bytes32(event.proof_scheme_id)
@@ -1051,6 +1063,8 @@ def encode_action_receipt_v2_anchored_log(
         + encode_bytes32(event.plan_id)
         + encode_uint256(int(event.step_index))
         + encode_bytes32(event.parent_receipt_hash)
+        + encode_bytes32(event.constitutional_root)
+        + encode_bytes32(event.quorum_digest)
         + dapp_tail
     )
     return {
@@ -1066,7 +1080,7 @@ def encode_action_receipt_v2_anchored_log(
 
 
 def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV2AnchoredEvent:
-    """Decodifica um log JSON-RPC do evento V2 `ActionReceiptV2Anchored`."""
+    """Decodifica um log JSON-RPC do evento V2 `ActionReceiptV2Anchored` (com âncoras Seam S6)."""
     topics = log.get("topics")
     if not isinstance(topics, list) or len(topics) != 4:
         raise AbiDecodingError("Log ActionReceiptV2Anchored deve possuir exatamente 4 tópicos")
@@ -1102,6 +1116,12 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
     plan_id = decode_bytes32(data, 416)
     step_index = decode_uint256(data, 448)
     parent_receipt_hash = decode_bytes32(data, 480)
+    if dapp_offset >= 576:
+        constitutional_root = decode_bytes32(data, 512)
+        quorum_digest = decode_bytes32(data, 544)
+    else:
+        constitutional_root = b"\x00" * 32
+        quorum_digest = b"\x00" * 32
     dapp_name = decode_string_at(data, dapp_offset)
 
     emitter = log.get("address")
@@ -1125,6 +1145,8 @@ def decode_action_receipt_v2_anchored_log(log: dict[str, Any]) -> ActionReceiptV
         plan_id=plan_id,
         step_index=step_index,
         parent_receipt_hash=parent_receipt_hash,
+        constitutional_root=constitutional_root,
+        quorum_digest=quorum_digest,
         emitter=str(emitter).lower() if emitter is not None else None,
     )
 

@@ -208,6 +208,13 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
             expected_receipt_hash=(
                 receipt_data.get("receipt_hash") or receipt_data.get("expected_receipt_hash")
             ),
+            expected_constitutional_root=(
+                args.expected_constitutional_root
+                or receipt_data.get("expected_constitutional_root")
+                or receipt_data.get("constitutional_root")
+            ),
+            require_seam_s6=bool(args.require_seam_s6 or receipt_data.get("require_seam_s6", False)),
+            reason_code=receipt_data.get("reason_code"),
             block=args.block or receipt_data.get("block"),
         )
     except (ReceiptVerificationError, JsonRpcError, ValueError) as exc:
@@ -243,6 +250,8 @@ def _run_stage3(args: argparse.Namespace, receipt_data: dict[str, Any]) -> dict[
         payload["plan_id"] = bytes_to_hex(res.event.plan_id)
         payload["step_index"] = res.event.step_index
         payload["parent_receipt_hash"] = bytes_to_hex(res.event.parent_receipt_hash)
+        payload["constitutional_root"] = bytes_to_hex(res.event.constitutional_root)
+        payload["quorum_digest"] = bytes_to_hex(res.event.quorum_digest)
     elif isinstance(res.event, ActionReceiptAnchoredEvent):
         payload["action_type"] = res.event.action_type
         payload["dapp_name"] = res.event.dapp_name
@@ -316,6 +325,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nonce", type=int, default=None, help="Nonce para rederivar receiptHash")
     parser.add_argument("--skill-id", default=None, help="skillId bytes32 (stage3 skill-bound)")
     parser.add_argument("--skill-hash", default=None, help="skillHash bytes32 (stage3)")
+    parser.add_argument(
+        "--expected-constitutional-root",
+        default=None,
+        help="Raiz constitucional bytes32 esperada no Seam S6 (stage3 V2)",
+    )
+    parser.add_argument(
+        "--require-seam-s6",
+        action="store_true",
+        help="Exige âncoras constitutionalRoot e quorumDigest não-nulas (fail-closed)",
+    )
     parser.add_argument(
         "--block", default=None, help="Bloco alvo para eth_call (padrão: bloco do recibo)"
     )

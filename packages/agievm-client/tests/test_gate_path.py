@@ -251,6 +251,7 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "AegisPolicyRegistry",
         "AgiN1GateFacade",
         "IChatModel",
+        "ISeamS6",
         "ModelRegistry",
         "SafetyPlane",
         "WavsSgxTeeVerifier",
@@ -559,7 +560,12 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         for entry in abi
         if entry.get("type") == "function" and entry.get("name", "").startswith("execute")
     )
-    assert execute_functions == [("executeAction", 7), ("executeRequestV2", 1)]
+    assert execute_functions == [
+        ("executeAction", 7),
+        ("executeActionWithIdentity", 8),
+        ("executeRequestV2", 1),
+        ("executeRequestV2WithIdentity", 2),
+    ]
 
     events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
     assert "ReceiptAnchored" in events
@@ -582,6 +588,8 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         "skillHash",
         "proofSchemeId",
         "proofDigest",
+        "constitutionalRoot",
+        "quorumDigest",
     ]
 
 
@@ -824,25 +832,24 @@ def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
     quorum_digest = bytes(Web3.keccak(text="quorum-l7-camada0-v1"))
     signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
 
-    # 1. Codificação de calldata ISeamS6.evaluateSeamS6(bytes32,bytes32,bytes32,bytes32)
+    # 1. Codificação de calldata ISeamS6.evaluateSeamS6(bytes32,bytes32,bytes32)
     s6_client = SeamS6Client(Web3(), seam_s6_addr)
     calldata = s6_client.encode_evaluate_seam_s6(
         proposal_hash=PROPOSAL_HASH,
         model_id=MODEL_ID,
         signer_key=signer_key,
-        policy_id=DEFAULT_POLICY_ID,
     )
     expected_selector = (
         "0x"
-        + Web3.keccak(text="evaluateSeamS6(bytes32,bytes32,bytes32,bytes32)")[:4].hex()
+        + Web3.keccak(text="evaluateSeamS6(bytes32,bytes32,bytes32)")[:4].hex()
     )
     assert calldata.startswith(expected_selector)
 
     # 2. Decodificação de retorno ABI em estado HOLD (WARDEN_HOLD + raiz + quorum)
     raw_hold = abi_encode(
-        ["uint8", "bytes32", "bytes32", "bytes32"],
+        ["bool", "bytes32", "bytes32", "bytes32"],
         [
-            int(SeamS6Verdict.HOLD),
+            False,
             ReasonCodes.WARDEN_HOLD,
             CANONICAL_CONSTITUTIONAL_ROOT,
             quorum_digest,
@@ -859,9 +866,9 @@ def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
 
     # 3. Decodificação de retorno ABI em estado ALLOW com quórum ancorado
     raw_allow = abi_encode(
-        ["uint8", "bytes32", "bytes32", "bytes32"],
+        ["bool", "bytes32", "bytes32", "bytes32"],
         [
-            int(SeamS6Verdict.ALLOW),
+            True,
             ReasonCodes.APPROVED,
             CANONICAL_CONSTITUTIONAL_ROOT,
             quorum_digest,
