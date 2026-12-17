@@ -37,7 +37,8 @@ jobs:
 
           workspaces = [
               ".",
-              "arkhe-linux/verify/arkhe-verify-host",
+              "crates/arkhe-ann-spec",
+              "crates/arkhe-ann-py",
           ]
           if (Path("packages/arkhe-attestation") / "Cargo.toml").is_file():
               workspaces.append("packages/arkhe-attestation")
