@@ -250,14 +250,30 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "ActionGate",
         "AegisPolicyRegistry",
         "AgiN1GateFacade",
+        "Bls12381VerifierAdapter",
+        "Bn254Groth16Adapter",
         "IChatModel",
+        "IOpenACVerifier",
         "ISeamS6",
+        "LeanIMTPlus",
+        "MetacognitiveGate",
         "ModelRegistry",
+        "PqStarkVerifierAdapter",
+        "ProofSchemeRouter",
         "SafetyPlane",
+        "Uni7BridgeReceiver",
         "WavsSgxTeeVerifier",
     }
     assert set(verified.keys()) == expected_contracts
     assert not (SRC_ROOT / "abi" / "SafetyPlaneStub.json").exists()
+    for juno_or_dcap in (
+        "Uni7BridgeReceiver",
+        "ProofSchemeRouter",
+        "Bn254Groth16Adapter",
+        "WavsSgxTeeVerifier",
+        "ActionGate",
+    ):
+        assert len(load_abi(juno_or_dcap)) > 0
 
 
 def test_ichatmodel_abi_matches_whitepaper_signature() -> None:

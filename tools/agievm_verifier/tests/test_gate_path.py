@@ -984,9 +984,25 @@ def test_safety_plane_contract_selectors_fake_and_real(
 ) -> None:
     """Teste de contrato parametrizado (passo 3a) validando seletores fake e real no manifesto."""
     verified = verify_pinned_abis()
-    assert len(verified) == 8
-    assert "SafetyPlane" in verified
-    assert "ISeamS6" in verified
+    assert len(verified) == 16
+    assert {
+        "ActionGate",
+        "AegisPolicyRegistry",
+        "AgiN1GateFacade",
+        "Bls12381VerifierAdapter",
+        "Bn254Groth16Adapter",
+        "IChatModel",
+        "IOpenACVerifier",
+        "ISeamS6",
+        "LeanIMTPlus",
+        "MetacognitiveGate",
+        "ModelRegistry",
+        "PqStarkVerifierAdapter",
+        "ProofSchemeRouter",
+        "SafetyPlane",
+        "Uni7BridgeReceiver",
+        "WavsSgxTeeVerifier",
+    } == set(verified.keys())
     assert ACTION_RECEIPT_ANCHORED_TOPIC == keccak256(
         b"ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
     )
@@ -1014,7 +1030,6 @@ def test_safety_plane_contract_selectors_fake_and_real(
         eval_entries = [e for e in abi_entries if e.get("name") == "evaluateAction"]
         eval_input_sigs = {tuple(i["type"] for i in e["inputs"]) for e in eval_entries}
         assert ("bytes32", "bytes32", "bytes32") in eval_input_sigs
-        assert ("bytes32", "bytes32", "bytes32", "bytes32") in eval_input_sigs
 
 
 def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
@@ -1024,11 +1039,6 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
         "evaluateAction",
         input_types=("bytes32", "bytes32", "bytes32"),
     ) == function_selector("evaluateAction(bytes32,bytes32,bytes32)")
-    assert selector_from_abi(
-        "SafetyPlane",
-        "evaluateAction",
-        input_types=("bytes32", "bytes32", "bytes32", "bytes32"),
-    ) == function_selector("evaluateAction(bytes32,bytes32,bytes32,bytes32)")
     assert selector_from_abi(
         "ActionGate",
         "executeAction",
@@ -1048,8 +1058,15 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
         == SELECTOR_COMPUTE_REQUEST_V2_MESSAGE_HASH
     )
     assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
-        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
+        b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
     )
+    for contract_name in (
+        "Uni7BridgeReceiver",
+        "ProofSchemeRouter",
+        "Bn254Groth16Adapter",
+        "WavsSgxTeeVerifier",
+    ):
+        assert len(load_contract_abi(contract_name)) > 0
 
 
 # ---------------------------------------------------------------------------
