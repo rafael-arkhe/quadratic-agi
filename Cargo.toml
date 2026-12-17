@@ -29,9 +29,6 @@ members = [
     # Verificador host Linux
     "arkhe-linux/verify/arkhe-verify-host",
 ]
-exclude = [
-    "packages/arkhe-attestation",
-]
 
 [workspace.package]
 version = "0.1.0"

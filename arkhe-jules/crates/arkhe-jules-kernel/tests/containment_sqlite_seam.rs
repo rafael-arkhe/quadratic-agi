@@ -814,15 +814,14 @@ fn containment_gate_sqlite_evidence_store_survives_restart_for_reconciliation() 
         );
         let fresh_clearance =
             sign_clearance(&intent, policy_digest, weights_hash, &safety_key, 120);
-        let rec_permit = match gate.authorize_reconciliation(
-            &intent,
-            permit.lease_token(),
-            &fresh_clearance,
-            0,
-        ) {
-            GateDecision::Permit(p) => p,
-            other => panic!("expected Permit after restart with durable evidence, got {other:?}"),
-        };
+        let rec_permit =
+            match gate.authorize_reconciliation(&intent, permit.lease_token(), &fresh_clearance, 0)
+            {
+                GateDecision::Permit(p) => p,
+                other => {
+                    panic!("expected Permit after restart with durable evidence, got {other:?}")
+                }
+            };
         assert_eq!(rec_permit.evidence_refs(), &[approval_hash]);
         assert!(matches!(
             gate.verify_execution(&intent, &rec_permit, Some(&wer)),

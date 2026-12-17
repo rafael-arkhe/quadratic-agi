@@ -28,7 +28,7 @@ Verificadores cross-stack (Rust, WASM, MCP, C2PA e CLI) **DEVEM** passar os byte
 ## Notas de Implementação
 
 1. **Limite FIPS 204**: O comprimento do contexto `ctx` deve estar entre 1 e 255 bytes conforme a seção 5.2 da FIPS 204 e o registro canônico `Fips204Context::ALL`.
-2. **Determinismo dos Vetores**: Os geradores de vetores ML-DSA-65 (`scripts/generate_afir_vectors.py` e `scripts/generate_rfc0002_vectors.py`) utilizam a implementação de referência `fips204` em modo determinístico (`keygen_from_seed` e `try_sign_with_seed([0u8; 32], message, ctx)`), garantindo saída reproduzível bit a bit entre execuções de CI.
+2. **Determinismo dos Vetores**: O gerador canônico de vetores ML-DSA-65 (`arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs`, invocado via `cargo run --locked -p arkhe-crypto --bin generate_fips204_vectors -- --check all`) utiliza a implementação de referência `fips204` em modo determinístico (`keygen_from_seed` e `try_sign_with_seed`), garantindo saída reproduzível bit a bit entre execuções de CI.
 3. **Alinhamento entre Repositórios**: Esta especificação espelha `docs/FIPS-204-CONTEXTOS.md` no repositório `rafael-arkhe/arkhe`.
 
 ## Contexto ML-DSA-87 (`pqc-mldsa87-v1`) e Política de Auditoria Legada
