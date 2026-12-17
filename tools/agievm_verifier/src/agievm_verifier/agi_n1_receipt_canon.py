@@ -326,14 +326,20 @@ class ReceiptV19Fields:
             raise ValueError(f"risk_score fora de uint16: {self.risk_score}")
 
         object.__setattr__(self, "chain_id", int(self.chain_id))
-        object.__setattr__(self, "gate_address", normalize_address(self.gate_address, "gate_address"))
-        object.__setattr__(self, "proposal_hash", normalize_bytes32(self.proposal_hash, "proposal_hash"))
+        object.__setattr__(
+            self, "gate_address", normalize_address(self.gate_address, "gate_address")
+        )
+        object.__setattr__(
+            self, "proposal_hash", normalize_bytes32(self.proposal_hash, "proposal_hash")
+        )
         object.__setattr__(self, "model_id", normalize_bytes32(self.model_id, "model_id"))
         object.__setattr__(self, "model_name", str(self.model_name))
         object.__setattr__(self, "model_version", str(self.model_version))
         object.__setattr__(self, "policy_id", normalize_bytes32(self.policy_id, "policy_id"))
         object.__setattr__(self, "policy_version", str(self.policy_version))
-        object.__setattr__(self, "context_hash", normalize_bytes32(self.context_hash, "context_hash"))
+        object.__setattr__(
+            self, "context_hash", normalize_bytes32(self.context_hash, "context_hash")
+        )
         object.__setattr__(self, "evidence_coverage", int(self.evidence_coverage))
         object.__setattr__(self, "risk_score", int(self.risk_score))
         object.__setattr__(self, "safety_approved", bool(self.safety_approved))
@@ -348,7 +354,9 @@ class ReceiptV19Fields:
         object.__setattr__(
             self, "decision_code", reason_code_to_bytes32(self.decision_code, "decision_code")
         )
-        object.__setattr__(self, "consent_scope", normalize_bytes32(self.consent_scope, "consent_scope"))
+        object.__setattr__(
+            self, "consent_scope", normalize_bytes32(self.consent_scope, "consent_scope")
+        )
         object.__setattr__(
             self, "pii_commitment", normalize_bytes32(self.pii_commitment, "pii_commitment")
         )

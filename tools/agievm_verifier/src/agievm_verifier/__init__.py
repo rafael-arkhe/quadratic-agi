@@ -8,7 +8,6 @@ from .agi_n1_receipt_canon import (
     derive_stage0_decision_fail_closed,
     rederive_agi_n1_receipt_hash,
 )
-from .rpc import JsonRpcClient, JsonRpcError
 
 try:
     from .abi import (
@@ -115,6 +114,7 @@ try:
         verify_mmr_inclusion_proof,
         verify_wormgraph_receipt_chain,
     )
+    from .rpc import JsonRpcClient, JsonRpcError
     from .signing import (
         SECP256K1_HALF_N,
         SECP256K1_N,

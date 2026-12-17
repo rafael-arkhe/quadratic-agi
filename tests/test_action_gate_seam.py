@@ -29,6 +29,7 @@ from tests.helpers.real_anvil import (
     ANVIL_ACCOUNT0_PRIVATE_KEY,
     RealAnvilEnvironment,
     start_real_anvil_environment,
+    submit_facade_proposal,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -97,23 +98,13 @@ def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvir
 def test_verifier_seam_against_real_anvil_and_tamper_rejection(
     real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
-    """Valida `scripts/verify_proposal_receipt.py` contra logs reais `ReceiptSealed` e `ReceiptComplianceSealed`."""
-    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
-    backend = MockCopilotBackend(signer_address=signer_addr, seed=808)
-    client = ActionGateCopilotClient(
-        rpc_url=real_anvil_env.rpc_url,
-        gate_address=real_anvil_env.gate_address,
-        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
-    )
-
-    approved_receipt = client.submit_proposal(backend.generate_proposal("approved"))
-    veto_receipt = client.submit_proposal(backend.generate_proposal("rejected_safety_veto"))
+    """Valida `scripts/verify_proposal_receipt.py` contra logs reais `AgiN1ReceiptSealed` de `AgiN1GateFacade`."""
+    approved_receipt = submit_facade_proposal(real_anvil_env, scenario="approved", nonce=1)
+    veto_receipt = submit_facade_proposal(real_anvil_env, scenario="rejected_safety_veto", nonce=2)
 
     for name, receipt in (("approved", approved_receipt), ("veto", veto_receipt)):
         receipt_path = tmp_path / f"seam_{name}.json"
-        receipt_path.write_text(
-            json.dumps(receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
-        )
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
         proc = subprocess.run(
             [
                 sys.executable,
@@ -127,20 +118,26 @@ def test_verifier_seam_against_real_anvil_and_tamper_rejection(
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"Verificador falhou para {name}: {proc.stderr}"
+        assert proc.returncode == 0, f"Verificador falhou para {name}: {proc.stdout}\n{proc.stderr}"
         assert "agi_core.copilot_loaded=False" in proc.stdout
 
-    # Qualquer adulteração (incluindo nos 4 novos campos de conformidade) deve ser rejeitada.
+    # Qualquer adulteração nos 19 campos (incluindo proposal_hash, model_id e conformidade) deve ser rejeitada.
     tamper_patches = [
         ("receipt_hash", {"receipt_hash": "0x" + ("11" * 32)}),
+        ("proposal_hash", {"proposal_hash": "0x" + ("aa" * 32)}),
+        ("model_id", {"model_id": "0x" + ("bb" * 32)}),
         ("pii_commitment", {"pii_commitment": "0x" + ("22" * 32)}),
         ("regulatory_trail_hash", {"regulatory_trail_hash": "0x" + ("33" * 32)}),
         ("pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
         ("consent_scope", {"consent_scope": "0x" + ("55" * 32)}),
+        ("missing_signature_valid", {"signature_valid": None}),
     ]
     for label, patch in tamper_patches:
-        tampered = approved_receipt.to_dict()
-        tampered.update(patch)
+        tampered = dict(approved_receipt)
+        if label == "missing_signature_valid":
+            tampered.pop("signature_valid", None)
+        else:
+            tampered.update(patch)
         tampered_path = tmp_path / f"seam_tampered_{label}.json"
         tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
         proc = subprocess.run(

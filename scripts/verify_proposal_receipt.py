@@ -229,9 +229,7 @@ def verify_receipt(
 
     normalized_model_version = fields.model_version.strip().lower()
     if is_approved and normalized_model_version in MUTABLE_MODEL_ALIASES:
-        errors.append(
-            f"model_version inválido ou alias mutável proibido: {fields.model_version!r}"
-        )
+        errors.append(f"model_version inválido ou alias mutável proibido: {fields.model_version!r}")
     elif fields.model_version and normalized_model_version in MUTABLE_MODEL_ALIASES:
         errors.append(f"model_version usa alias mutável proibido: {fields.model_version!r}")
 
