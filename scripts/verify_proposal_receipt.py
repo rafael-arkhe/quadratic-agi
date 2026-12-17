@@ -305,6 +305,8 @@ def rederive_receipt_hash(
     *,
     chain_id: int,
     gate_address: str,
+    proposal_hash: str,
+    model_id: str,
     model_name: str,
     model_version: str,
     policy_id: str,
@@ -316,62 +318,18 @@ def rederive_receipt_hash(
     safety_reason_code: str,
     safety_veto_hash: str,
     decision_code: str,
-    pinned_model_id: str | None = None,
-    consent_scope: str | None = None,
-    pii_commitment: str | None = None,
-    regulatory_trail_hash: str | None = None,
+    consent_scope: str,
+    pii_commitment: str,
+    regulatory_trail_hash: str,
+    pinned_model_id: str,
 ) -> str:
-    """Re-deriva de forma autônoma o `receiptHash` definido em `AgiN1ActionGate._finalize`."""
-    has_compliance = all(
-        v is not None
-        for v in (pinned_model_id, consent_scope, pii_commitment, regulatory_trail_hash)
-    )
-    if has_compliance:
-        assert pinned_model_id is not None
-        assert consent_scope is not None
-        assert pii_commitment is not None
-        assert regulatory_trail_hash is not None
-        encoded = _abi_encode_fields(
-            [
-                (False, _encode_uint256(chain_id)),
-                (False, _encode_address(gate_address)),
-                (True, _encode_string(model_name)),
-                (True, _encode_string(model_version)),
-                (False, _encode_bytes32(pinned_model_id)),
-                (False, _encode_bytes32(policy_id)),
-                (True, _encode_string(policy_version)),
-                (False, _encode_bytes32(context_hash)),
-                (False, _encode_bytes32(consent_scope)),
-                (False, _encode_bytes32(pii_commitment)),
-                (False, _encode_bytes32(regulatory_trail_hash)),
-                (False, _encode_uint256(evidence_coverage)),
-                (False, _encode_uint256(risk_score)),
-                (False, _encode_bool(safety_approved)),
-                (False, _encode_bytes32(safety_reason_code)),
-                (False, _encode_bytes32(safety_veto_hash)),
-                (False, _encode_bytes32(decision_code)),
-            ]
-        )
-        return keccak256_hex(encoded)
+    """Re-deriva de forma autônoma o `receiptHash` de 19 campos definido em `AgiN1GateFacade._finalize`."""
+    raise NotImplementedError("Derivação canônica de 19 campos pendente de implementação")
 
-    encoded = _abi_encode_fields(
-        [
-            (False, _encode_uint256(chain_id)),
-            (False, _encode_address(gate_address)),
-            (True, _encode_string(model_name)),
-            (True, _encode_string(model_version)),
-            (False, _encode_bytes32(policy_id)),
-            (True, _encode_string(policy_version)),
-            (False, _encode_bytes32(context_hash)),
-            (False, _encode_uint256(evidence_coverage)),
-            (False, _encode_uint256(risk_score)),
-            (False, _encode_bool(safety_approved)),
-            (False, _encode_bytes32(safety_reason_code)),
-            (False, _encode_bytes32(safety_veto_hash)),
-            (False, _encode_bytes32(decision_code)),
-        ]
-    )
-    return keccak256_hex(encoded)
+
+def decode_agi_n1_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
+    """Decodifica um log JSON-RPC `AgiN1ReceiptSealed` de forma independente."""
+    raise NotImplementedError("Decodificador AgiN1ReceiptSealed pendente de implementação")
 
 
 def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:

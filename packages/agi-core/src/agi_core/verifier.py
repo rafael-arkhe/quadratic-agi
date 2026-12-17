@@ -79,6 +79,16 @@ def assert_copilot_not_loaded() -> None:
     )
 
 
+def derive_stage0_receipt_hash(receipt: dict[str, Any]) -> str:
+    """Re-deriva o `receiptHash` canônico de 19 campos conforme `AgiN1GateFacade._finalize`."""
+    raise NotImplementedError("Derivação canônica de 19 campos pendente de implementação")
+
+
+def _verify_stage0_receipt_hash(receipt: dict[str, Any], idx: int) -> str | None:
+    """Valida em modo fail-closed o `receipt_hash` de 19 campos de um recibo do Estágio 0."""
+    raise NotImplementedError("Verificação fail-closed de receipt_hash pendente de implementação")
+
+
 def _derive_stage0_decision(receipt: dict[str, Any]) -> str:
     """Re-deriva a decisão G1 -> G2 -> G3 -> G4 do Estágio 0 independentemente do copiloto."""
     if receipt.get("dependency_unavailable"):
