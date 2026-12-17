@@ -23,8 +23,8 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from agi_core.pii_guard import evaluate_pii_and_consent
-from agi_core.schema import (
+from agi_n1_stages.governance.pii_guard import evaluate_pii_and_consent
+from agi_n1_stages.governance.schema import (
     ConsentScopeRecord,
     Decree13135ComplianceTrail,
     HumanDecisionRecord,

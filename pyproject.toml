@@ -7,6 +7,14 @@ dependencies = [
     "arkhe-ecosystem>=0.1.0,<0.2.0",
 ]
 
+[tool.uv.workspace]
+members = [
+    "packages/agi-core",
+    "packages/agi-n1-stages",
+    "packages/agievm-client",
+    "tools/agievm_verifier",
+]
+
 [project.optional-dependencies]
 cpsat = ["arkhe-ecosystem[cpsat]>=0.1.0,<0.2.0"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
