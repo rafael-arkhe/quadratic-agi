@@ -621,8 +621,13 @@ fn evaluate(classifier: &PinnedSemanticClassifier, req: &ProbeRequest) -> ProbeR
     let mut matched = Vec::new();
 
     if let Some(root) = req.repo_root.as_deref() {
-        let gv = Path::new(root).join("tests").join("golden_vectors.json");
-        if !gv.is_file() {
+        let root_path = Path::new(root);
+        if root_path.join("arkhe-jules").is_dir()
+            && !root_path
+                .join("tests")
+                .join("golden_vectors.json")
+                .is_file()
+        {
             matched.push("arkhe_verify:missing_golden_vectors_baseline".to_string());
         }
     }
