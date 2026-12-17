@@ -146,8 +146,8 @@ class AgiN1ABIRegistry:
         """Valida que todos os ABIs canônicos exigidos pelos Estágios 0 a 3 expõem as funções esperadas."""
         self.get("AgiN1GateFacade").require_functions(
             "computeSigningDigest",
-            "evaluateProposal",
             "evaluateProposalWithCompliance",
+            "evaluateAndAnchorWithCompliance",
             "isReceiptSealed",
             "getSealedReceipt",
         )
