@@ -189,8 +189,8 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     assert facade_payload["contract"] == "AgiN1GateFacade"
     facade_abi = registry.get("AgiN1GateFacade")
     assert "computeSigningDigest" in facade_abi.function_names
-    assert "evaluateProposal" in facade_abi.function_names
     assert "evaluateProposalWithCompliance" in facade_abi.function_names
+    assert "evaluateAndAnchorWithCompliance" in facade_abi.function_names
     assert "AgiN1ReceiptSealed" in facade_abi.event_names
 
     sealed_events = [
@@ -212,7 +212,6 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluateProposal" in bundle["selectors"]
     assert "evaluateProposalWithCompliance" in bundle["selectors"]
     assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 

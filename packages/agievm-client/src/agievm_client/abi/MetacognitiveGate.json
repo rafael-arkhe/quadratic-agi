@@ -1,0 +1,1422 @@
+{
+  "abi": [
+    {
+      "inputs": [
+        {
+          "internalType": "contract ISignatureVerifier",
+          "name": "ed25519Verifier_",
+          "type": "address"
+        },
+        {
+          "internalType": "contract IL2NormVerifier",
+          "name": "l2Verifier_",
+          "type": "address"
+        },
+        {
+          "internalType": "contract ModelRegistry",
+          "name": "modelRegistry_",
+          "type": "address"
+        },
+        {
+          "components": [
+            {
+              "internalType": "uint256",
+              "name": "maxDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "maxBudgetRatio",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "maxForgettingTolerance",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "maxCumulativeDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "deltaTolerance",
+              "type": "uint256"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.GatePolicy",
+          "name": "policy_",
+          "type": "tuple"
+        },
+        {
+          "internalType": "string[]",
+          "name": "allowedScopes_",
+          "type": "string[]"
+        },
+        {
+          "internalType": "bytes[]",
+          "name": "authorizedSignerPubkeys_",
+          "type": "bytes[]"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "initialModelHash_",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "daoDaoAuthority_",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "agentsDaoAuthority_",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "constructor"
+    },
+    {
+      "inputs": [],
+      "name": "AGENTS_DAO_ID",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "DAODAO_ID",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "DOMAIN_SEPARATOR_TAG",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "FIXED_POINT_SCALE",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "activeModelHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "agentsDaoAuthority",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "allowedScopes",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "newModelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelHashAfter",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "approveMandateByAgentsDao",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "newModelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelHashAfter",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "approveMandateByDaoDao",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "approvedTransitions",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "authorizedSigners",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "newModelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "address",
+              "name": "newModelAddress",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashBefore",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "deltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "recomputedDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "budgetRatio",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "forgettingEstimate",
+              "type": "uint256"
+            },
+            {
+              "internalType": "string",
+              "name": "targetScope",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsBeforePacked",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsAfterPacked",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.Proposal",
+          "name": "proposal",
+          "type": "tuple"
+        }
+      ],
+      "name": "computeProposalDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "consumedProposalIds",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "cumulativeDeltaNorm",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "daoDaoAuthority",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "deltaTolerance",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "ed25519Verifier",
+      "outputs": [
+        {
+          "internalType": "contract ISignatureVerifier",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "newModelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "address",
+              "name": "newModelAddress",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashBefore",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "deltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "recomputedDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "budgetRatio",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "forgettingEstimate",
+              "type": "uint256"
+            },
+            {
+              "internalType": "string",
+              "name": "targetScope",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsBeforePacked",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsAfterPacked",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.Proposal",
+          "name": "proposal",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        }
+      ],
+      "name": "evaluateAndRegister",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "status",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "recomputedDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proofHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.GateDecision",
+          "name": "decision",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "newModelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "address",
+              "name": "newModelAddress",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashBefore",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "deltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "recomputedDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "budgetRatio",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "forgettingEstimate",
+              "type": "uint256"
+            },
+            {
+              "internalType": "string",
+              "name": "targetScope",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsBeforePacked",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsAfterPacked",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.Proposal",
+          "name": "proposal",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        }
+      ],
+      "name": "evaluateAndRegisterWithPromotion",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "status",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "recomputedDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proofHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.GateDecision",
+          "name": "decision",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "governanceActionNonce",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "newModelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelHashAfter",
+          "type": "bytes32"
+        }
+      ],
+      "name": "hasValidMandate",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "scope",
+          "type": "string"
+        }
+      ],
+      "name": "isForbiddenScope",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "l2Verifier",
+      "outputs": [
+        {
+          "internalType": "contract IL2NormVerifier",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "index",
+          "type": "uint256"
+        }
+      ],
+      "name": "ledgerEntry",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint256",
+              "name": "sequence",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proposalId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "newModelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "targetScopeHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashBefore",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "recomputedDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "status",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proofHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.LedgerEntry",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "ledgerLength",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "mandates",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "newModelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelHashAfter",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "daoDaoId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "agentsDaoId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bool",
+          "name": "daoDaoApproved",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "agentsDaoApproved",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "revoked",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "consumed",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "maxBudgetRatio",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "maxCumulativeDeltaNorm",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "maxDeltaNorm",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "maxForgettingTolerance",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "modelRegistry",
+      "outputs": [
+        {
+          "internalType": "contract ModelRegistry",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "modelVersionRegistry",
+      "outputs": [
+        {
+          "internalType": "contract IModelVersionPromoter",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "pendingAgentsDaoActionApprovals",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "pendingDaoDaoActionApprovals",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "policy",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint256",
+              "name": "maxDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "maxBudgetRatio",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "maxForgettingTolerance",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "maxCumulativeDeltaNorm",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "deltaTolerance",
+              "type": "uint256"
+            }
+          ],
+          "internalType": "struct MetacognitiveGate.GatePolicy",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "policyHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "replacementBridge",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "replacementBridge_",
+          "type": "address"
+        }
+      ],
+      "name": "retire",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "retired",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "revokeMandate",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "daoDao_",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "agentsDao_",
+          "type": "address"
+        }
+      ],
+      "name": "setDaoAuthorities",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract IModelVersionPromoter",
+          "name": "versionRegistry_",
+          "type": "address"
+        }
+      ],
+      "name": "setModelVersionRegistry",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "supersededHashes",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "daoDaoAuthority",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "agentsDaoAuthority",
+          "type": "address"
+        }
+      ],
+      "name": "DaoAuthoritiesUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "replacementBridge",
+          "type": "address"
+        }
+      ],
+      "name": "GateRetired",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "daoId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "GovernanceActionApproved",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newModelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "modelHashAfter",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "daoId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "GovernanceMandateApproved",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "revokedBy",
+          "type": "address"
+        }
+      ],
+      "name": "GovernanceMandateRevoked",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousRegistry",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newRegistry",
+          "type": "address"
+        }
+      ],
+      "name": "ModelVersionRegistryUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint256",
+          "name": "sequence",
+          "type": "uint256"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newModelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "approved",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "status",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "modelHashBefore",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "modelHashAfter",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "recomputedDeltaNorm",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "proofHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ProposalEvaluated",
+      "type": "event"
+    },
+    {
+      "inputs": [],
+      "name": "EmptyAllowedScopes",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "EmptyAuthorizedSigners",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "scope",
+          "type": "string"
+        }
+      ],
+      "name": "ForbiddenScope",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidDaoAuthority",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidGatePolicy",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidSignerPubkey",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "MandateAlreadyFinalized",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "MandateExpired",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "MandateMismatch",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "ModelVersionRegistryNotSet",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "Unauthorized",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "ZeroAddress",
+      "type": "error"
+    }
+  ],
+  "abi_sha256": "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
+  "contract": "MetacognitiveGate",
+  "evm_version": "cancun",
+  "schema_version": "agievm-abi-v1",
+  "solc_version": "0.8.28"
+}
