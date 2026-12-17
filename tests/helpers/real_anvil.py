@@ -413,7 +413,9 @@ def start_real_anvil_environment(
             data="0x"
             + (
                 _selector("setGuardian(address,bool)")
-                + encode_tuple([(False, _enc_address(SAFETY_SIGNER_ADDRESS)), (False, _enc_bool(True))])
+                + encode_tuple(
+                    [(False, _enc_address(SAFETY_SIGNER_ADDRESS)), (False, _enc_bool(True))]
+                )
             ).hex(),
         )
         _send_tx(

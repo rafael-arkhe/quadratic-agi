@@ -73,10 +73,15 @@ def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvir
         return len(raw).to_bytes(32, "big") + padded
 
     selector = keccak256(b"computeModelId(string,string)")[:4]
-    calldata = "0x" + (
-        selector
-        + encode_tuple([(True, _enc_str(DEFAULT_MODEL_NAME)), (True, _enc_str(DEFAULT_MODEL_VERSION))])
-    ).hex()
+    calldata = (
+        "0x"
+        + (
+            selector
+            + encode_tuple(
+                [(True, _enc_str(DEFAULT_MODEL_NAME)), (True, _enc_str(DEFAULT_MODEL_VERSION))]
+            )
+        ).hex()
+    )
     onchain_model_id = str(
         _json_rpc(
             real_anvil_env.rpc_url,
