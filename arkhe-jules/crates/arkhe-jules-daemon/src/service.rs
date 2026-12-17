@@ -2462,7 +2462,23 @@ impl DaemonService {
             };
         }
 
-        // 1. Independent safety-plane re-evaluation (fail closed on override, denial, or invalid clearance).
+        let Some(lease_id) = entry.lease_id.as_deref() else {
+            return DaemonResponse::Error {
+                code: "journal_corrupt".into(),
+                message: format!("operation {op_id} is missing lease_id"),
+            };
+        };
+        let lease_token = match LeaseToken::from_persisted(lease_id) {
+            Ok(token) => token,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_corrupt".into(),
+                    message: format!("operation {op_id} has invalid lease_id: {err}"),
+                };
+            }
+        };
+
+        // 1. Independent safety-plane re-evaluation and sealed ContainmentGate review-promotion proof.
         if targets_safety_plane_override(&intent) {
             return DaemonResponse::Error {
                 code: "promotion_rejected".into(),
@@ -2482,39 +2498,52 @@ impl DaemonService {
                 };
             }
         };
-        if clearance.operation_id != op_id
-            || clearance.parameters_digest != entry.parameters_digest
-            || clearance.policy_digest != self.policy_digest
-            || clearance.model_weights_hash != self.keys.pinned_model_weights_hash()
-            || clearance.expires_at.0 < Timestamp::now().0
+        let policy_digest_for_gate = self.policy_digest;
+        let keys_for_gate = self.keys.clone();
+        let intent_for_gate = intent.clone();
+        let lease_for_gate = lease_token.clone();
+        let clearance_for_gate = clearance.clone();
+        let review_proof = match self
+            .journal
+            .run_with_writer(move |journal| {
+                let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
+                let gate = ContainmentGate::try_new(
+                    policy_digest_for_gate,
+                    Box::new(JulesPolicy::new(policy_digest_for_gate)),
+                    store,
+                    journal.clone(),
+                    keys_for_gate,
+                )?;
+                Ok::<_, ContainmentGateInitError>(gate.authorize_review_promotion(
+                    &intent_for_gate,
+                    &lease_for_gate,
+                    &clearance_for_gate,
+                ))
+            })
+            .await
         {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: "promotion safety clearance binding or expiry validation failed".into(),
-            };
-        }
-        let clearance_payload = match clearance.signing_payload() {
-            Ok(p) => p,
-            Err(err) => {
+            Ok(Ok(Ok(proof))) => proof,
+            Ok(Ok(Err(rejection))) => {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
-                    message: format!("failed to compute safety clearance signing payload: {err}"),
+                    message: format!(
+                        "promotion safety clearance rejected by containment gate: {rejection}"
+                    ),
+                };
+            }
+            Ok(Err(err)) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("containment gate initialization failed: {err}"),
+                };
+            }
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
+                    message: err.to_string(),
                 };
             }
         };
-        if let Err(err) = self.keys.verify_strict(
-            &clearance.signer_key_id,
-            SignerRole::SafetyPlane,
-            clearance_payload.as_bytes(),
-            &clearance.signature,
-        ) {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!(
-                    "promotion safety clearance signature verification failed: {err:?}"
-                ),
-            };
-        }
 
         // 2. Verify stored WorkerExecutionRecord hash, bindings, self-check, and Worker Ed25519 signature.
         let computed_wer_hash = match result.wer.compute_hash() {
@@ -2624,16 +2653,25 @@ impl DaemonService {
             }
         };
 
-        let Some(lease_id) = entry.lease_id.as_deref() else {
-            return DaemonResponse::Error {
-                code: "journal_corrupt".into(),
-                message: format!("operation {op_id} is missing lease_id"),
+        let promotion_clearance_payload =
+            match serde_json::to_vec(&Evidence::SafetyClearance(clearance)) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        code: "serialization_error".into(),
+                        message: err.to_string(),
+                    };
+                }
             };
-        };
 
         if let Err(err) = self
             .journal
-            .promote_to_completed(op_id, lease_id, self.policy_digest, promoted_bytes)
+            .promote_to_completed(
+                op_id,
+                &review_proof,
+                promotion_clearance_payload,
+                promoted_bytes,
+            )
             .await
         {
             return DaemonResponse::Error {
