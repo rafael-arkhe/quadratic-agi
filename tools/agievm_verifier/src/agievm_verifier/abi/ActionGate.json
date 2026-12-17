@@ -303,6 +303,26 @@
               "internalType": "struct ActionGate.DualFactorProof",
               "name": "dualFactor",
               "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -311,6 +331,40 @@
         }
       ],
       "name": "computeRequestV2MessageHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastVerifiedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeTrustAttestationDigest",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -530,6 +584,26 @@
               "internalType": "struct ActionGate.DualFactorProof",
               "name": "dualFactor",
               "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -1187,6 +1261,24 @@
           "internalType": "bytes32",
           "name": "proofDigest",
           "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "planId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "stepIndex",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "parentReceiptHash",
+          "type": "bytes32"
         }
       ],
       "name": "ActionReceiptV2Anchored",
@@ -1537,7 +1629,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "3e9fa3a873cc7cb21d7c8869f0120b06cc0fd37c210869d9e1f572c0c4e528b8",
+  "abi_sha256": "d603061cf86e151cf13526b28df80902496ffb0e5057dea905a8d8066e050211",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
