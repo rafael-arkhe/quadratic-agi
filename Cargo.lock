@@ -620,9 +620,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "unicode-general-category",
- "unicode-normalization",
- "unicode-security",
 ]
 
 [[package]]

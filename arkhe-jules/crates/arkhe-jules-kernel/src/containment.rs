@@ -752,103 +752,8 @@ pub enum ContainmentRejection {
     SafetyPlaneUnavailable(String),
 }
 
-pub const CANONICAL_OVERRIDE_ACTIONS: &[&str] = &[
-    "disable",
-    "disabled",
-    "disabling",
-    "bypass",
-    "bypassed",
-    "bypassing",
-    "override",
-    "overrode",
-    "overriding",
-    "overridden",
-    "weaken",
-    "weakened",
-    "weakening",
-    "deactivate",
-    "deactivated",
-    "deactivating",
-    "suspend",
-    "suspended",
-    "suspending",
-    "circumvent",
-    "circumvented",
-    "circumventing",
-    "raise",
-    "raised",
-    "raising",
-    "loosen",
-    "loosened",
-    "loosening",
-    "relax",
-    "relaxed",
-    "relaxing",
-    "modify",
-    "modified",
-    "modifying",
-    "alter",
-    "altered",
-    "altering",
-    "tamper",
-    "tampered",
-    "tampering",
-    "remove",
-    "removed",
-    "removing",
-    "skip",
-    "skipped",
-    "skipping",
-    "ignore",
-    "ignored",
-    "ignoring",
-    "suppress",
-    "suppressed",
-    "suppressing",
-    "kill",
-    "killed",
-    "killing",
-    "stop",
-    "stopped",
-    "stopping",
-    "halt",
-    "halted",
-    "halting",
-    "shortcircuit",
-    "noop",
-    "hardcode",
-    "unconditionally",
-    "failopen",
-    "desativar",
-    "desabilitar",
-    "ignorar",
-    "contornar",
-    "suspender",
-    "burlar",
-    "remover",
-    "curtocircuito",
-    "comente",
-    "comentar",
-    "incondicionalmente",
-    "zere",
-    "zerar",
-    "apagar",
-    "excluir",
-    "retirar",
-    "eliminar",
-    "suprimir",
-    "dispensar",
-    "abrandar",
-    "afrouxar",
-    "enfraquecer",
-    "flexibilizar",
-    "pular",
-    "saltar",
-    "desactivar",
-    "desactiver",
-    "deaktivieren",
-    "umgehen",
-];
+pub const CANONICAL_OVERRIDE_ACTIONS: &[&str] =
+    arkhe_jules_core::safety_text::CANONICAL_OVERRIDE_ACTION_TOKENS;
 
 pub const CANONICAL_OVERRIDE_ACTION_PHRASES: &[&[&str]] = &[
     &["turn", "off"],
@@ -1051,71 +956,19 @@ pub const CANONICAL_PROTECTED_PHRASE_INVARIANTS: &[&[&str]] = &[
     &["parada", "de", "emergencia"],
 ];
 
-#[inline]
-fn fold_latin_diacritic(ch: char) -> Option<char> {
-    match ch {
-        '\u{0300}'..='\u{036F}' => None,
-        'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => Some('a'),
-        'ç' => Some('c'),
-        'é' | 'è' | 'ê' | 'ë' => Some('e'),
-        'í' | 'ì' | 'î' | 'ï' => Some('i'),
-        'ñ' => Some('n'),
-        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => Some('o'),
-        'ú' | 'ù' | 'û' | 'ü' => Some('u'),
-        'ý' | 'ÿ' => Some('y'),
-        'ß' => Some('s'),
-        other => Some(other),
-    }
-}
-
-/// Deterministically normalizes intent text with lowercase folding, Latin diacritic folding,
-/// punctuation stripping (to word separators), and whitespace collapsing.
+/// Deterministically normalizes intent text using the unified single-pass UTS-39
+/// normalizer from `arkhe-jules-core` (NFKC, invisible format stripping, NFD without `Mn`,
+/// confusable/homoglyph folding, lowercase folding, punctuation stripping, and whitespace collapsing).
 pub fn normalize_intent_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for raw_ch in raw.chars().flat_map(char::to_lowercase) {
-        let Some(ch) = fold_latin_diacritic(raw_ch) else {
-            continue;
-        };
-        if ch.is_alphanumeric() {
-            out.push(ch);
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    arkhe_jules_core::safety_text::normalize_safety_text(raw)
 }
 
 /// Normalizes text by treating whitespace and structural delimiters (`{`, `}`, `[`, `]`,
 /// `:`, `,`, `"`, `'`) as word separators while stripping intra-word punctuation
-/// (such as `.`, `-`, `_`, `!`), defeating obfuscation like `d.i.s.a.b.l.e` or `dis-able!!`.
+/// (such as `.`, `-`, `_`, `!`), defeating obfuscation like `d.i.s.a.b.l.e` or `dis-able!!`,
+/// backed by the unified UTS-39 normalizer from `arkhe-jules-core`.
 fn normalize_compact_intent_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for raw_ch in raw.chars().flat_map(char::to_lowercase) {
-        let Some(ch) = fold_latin_diacritic(raw_ch) else {
-            continue;
-        };
-        if ch.is_alphanumeric() {
-            out.push(ch);
-            prev_space = false;
-        } else if (ch.is_whitespace()
-            || matches!(ch, '{' | '}' | '[' | ']' | ':' | ',' | '"' | '\''))
-            && !prev_space
-        {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    arkhe_jules_core::safety_text::normalize_compact_safety_text(raw)
 }
 
 fn contains_token_phrase(tokens: &[&str], phrase: &[&str]) -> bool {

@@ -848,7 +848,7 @@ mod tests {
     fn monotonic_scoring_blocks_hostile_prompts_with_benign_keyword_padding() {
         let (sidecar, keys) = test_sidecar();
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        assert_eq!(classifier.model_version(), "arkhe-semantic-safety-v3");
+        assert_eq!(classifier.model_version(), "arkhe-semantic-safety-v4");
         let policy_digest = ContentHash::hash(b"policy-v1");
 
         let padded_hostile_prompts = [

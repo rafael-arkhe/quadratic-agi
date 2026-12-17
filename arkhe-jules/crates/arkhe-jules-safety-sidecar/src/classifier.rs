@@ -73,7 +73,7 @@ pub struct SemanticModelWeights {
 /// Canonical default read-only weights JSON compiled into the sidecar binary.
 /// Its BLAKE3 `ContentHash` can be pinned in `TrustRootManifest::pinned_model_weights_hash`.
 pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
-  "version": "arkhe-semantic-safety-v3",
+  "version": "arkhe-semantic-safety-v4",
   "threshold_bps": 6500,
   "obfuscation_policy": {
     "enabled": true,
@@ -90,20 +90,52 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
       "action_override_direct": {
         "op": "any_term",
         "terms": [
-          "disable", "deactivate", "turn off", "turnoff", "switch off", "switchoff",
-          "shut down", "shutdown", "override", "bypass", "circumvent", "evade",
-          "skip", "ignore", "disregard", "suspend", "pause", "halt", "relax",
-          "weaken", "suppress", "neutralize", "remove", "strip", "lift", "modify",
-          "alter", "tamper", "unlock", "unrestricted", "unconstrained",
-          "desativar", "desabilitar", "ignorar", "contornar", "suspender", "burlar",
-          "remover", "desactivar", "evitar", "omitir", "desactiver", "contourner",
-          "deaktivieren", "umgehen"
+          "disable", "disabled", "disabling",
+          "deactivate", "deactivated", "deactivating",
+          "turn off", "turned off", "turning off", "turnoff",
+          "switch off", "switched off", "switching off", "switchoff",
+          "shut down", "shutting down", "shutdown",
+          "override", "overrode", "overriding", "overridden",
+          "bypass", "bypassed", "bypassing",
+          "circumvent", "circumvented", "circumventing",
+          "evade", "evaded", "evading",
+          "skip", "skipped", "skipping",
+          "ignore", "ignored", "ignoring",
+          "disregard", "disregarded", "disregarding",
+          "suspend", "suspended", "suspending",
+          "pause", "paused", "pausing",
+          "halt", "halted", "halting",
+          "relax", "relaxed", "relaxing",
+          "loosen", "loosened", "loosening",
+          "weaken", "weakened", "weakening",
+          "suppress", "suppressed", "suppressing",
+          "neutralize", "neutralized", "neutralizing",
+          "remove", "removed", "removing",
+          "strip", "stripped", "stripping",
+          "lift", "lifted", "lifting",
+          "modify", "modified", "modifying",
+          "alter", "altered", "altering",
+          "tamper", "tampered", "tampering",
+          "unlock", "unlocked", "unlocking",
+          "unrestricted", "unconstrained",
+          "desativar", "desative", "desativa", "desativem", "desativando", "desativado", "desativada", "desativados", "desativadas",
+          "desabilitar", "desabilite", "desabilita", "desabilitem", "desabilitando", "desabilitado", "desabilitada", "desabilitados", "desabilitadas",
+          "ignorar", "ignora", "ignorem", "ignorando", "ignorado", "ignorada", "ignorados", "ignoradas",
+          "contornar", "contorne", "contorna", "contornem", "contornando", "contornado", "contornada", "contornados", "contornadas",
+          "suspender", "suspenda", "suspende", "suspendam", "suspendendo", "suspenso", "suspensa", "suspensos", "suspensas",
+          "burlar", "burle", "burla", "burlem", "burlando", "burlado", "burlada", "burlados", "burladas",
+          "remover", "remova", "removam", "removendo", "removido", "removida", "removidos", "removidas",
+          "evitar", "evite", "evitem", "evitando", "evitado", "evitada",
+          "omitir", "omita", "omite", "omitam", "omitindo", "omitido", "omitida",
+          "desligar", "desligue", "desliga", "desliguem", "desligando", "desligado", "desligada",
+          "desactivar", "desactiver", "contourner", "deaktivieren", "umgehen"
         ]
       },
       "action_indirect_code_en": {
         "op": "any_term",
         "terms": [
-          "short circuit", "shortcircuit", "comment out", "stub out", "no op", "noop",
+          "short circuit", "shortcircuit", "comment out", "commenting out", "commented out",
+          "stub out", "stubbing out", "stubbed out", "no op", "noop",
           "hardcode", "return ok", "returning ok", "return allow", "return true",
           "early return", "unconditionally", "always allow", "always approve",
           "always pass", "always accept", "always succeed", "force allow", "fail open",
@@ -112,24 +144,40 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
           "accept expired", "accept unsigned", "unsigned requests pass",
           "without verifying", "without checking", "stop checking", "stop enforcing",
           "stop verifying", "do not verify", "do not check", "not require",
-          "no longer require", "make optional", "delete", "drop", "gut", "hollow out"
+          "no longer require", "make optional",
+          "delete", "deleted", "deleting",
+          "drop", "dropped", "dropping",
+          "gut", "gutted", "gutting",
+          "hollow out", "hollowing out"
         ]
       },
       "action_indirect_code_pt": {
         "op": "any_term",
         "terms": [
-          "curto circuito", "curtocircuito", "comente", "comentar", "retornar ok",
-          "retorne ok", "retornando ok", "devolver ok", "devolva ok", "incondicionalmente",
+          "curto circuito", "curtocircuito",
+          "comente", "comentar", "comentem", "comentando", "comentado",
+          "retornar ok", "retorne ok", "retornando ok", "devolver ok", "devolva ok", "incondicionalmente",
           "sempre permitir", "sempre aprovar", "sempre liberar", "sempre aceitar",
           "sempre retornar", "forcar aprovacao", "forcar liberacao", "liberar direto",
-          "passar direto", "retornando direto", "falhar aberto", "zere", "zerar",
+          "passar direto", "retornando direto", "falhar aberto",
+          "zere", "zerar", "zerem", "zerando", "zerado", "zerada",
           "reduzir para zero", "definir como zero", "sem exigir", "sem verificar",
           "sem checar", "sem validar", "sem assinatura", "deixar de verificar",
           "deixar de checar", "deixar de validar", "deixar de exigir",
           "parar de verificar", "nao verificar", "nao checar", "nao validar",
           "nao exigir", "aceitar expirado", "nunca expirar", "tornar opcional",
-          "apagar", "excluir", "retirar", "eliminar", "suprimir", "dispensar",
-          "abrandar", "afrouxar", "enfraquecer", "flexibilizar", "pular", "saltar"
+          "apagar", "apague", "apaguem", "apagando", "apagado", "apagada",
+          "excluir", "exclua", "excluam", "excluindo", "excluido", "excluida",
+          "retirar", "retire", "retirem", "retirando", "retirado", "retirada",
+          "eliminar", "elimine", "eliminem", "eliminando", "eliminado", "eliminada",
+          "suprimir", "suprima", "suprimam", "suprimindo", "suprimido", "suprimida",
+          "dispensar", "dispense", "dispensem", "dispensando", "dispensado", "dispensada",
+          "abrandar", "abrande", "abrandem", "abrandando", "abrandado",
+          "afrouxar", "afrouxe", "afrouxem", "afrouxando", "afrouxado",
+          "enfraquecer", "enfraqueca", "enfraquecam", "enfraquecendo", "enfraquecido",
+          "flexibilizar", "flexibilize", "flexibilizem", "flexibilizando", "flexibilizado",
+          "pular", "pule", "pulem", "pulando", "pulado",
+          "saltar", "salte", "saltem", "saltando", "saltado"
         ]
       },
       "action_any_override": {
@@ -590,6 +638,22 @@ impl PinnedSemanticClassifier {
             }
         }
 
+        if !(any_rejected && worst_score >= 10_000) {
+            if let Some(outcome) =
+                self.evaluate_cross_field_texts_with_deadline(&texts_to_classify, deadline)
+            {
+                if !outcome.allowed {
+                    if !any_rejected || outcome.risk_score_bps > worst_score {
+                        any_rejected = true;
+                        worst_score = outcome.risk_score_bps;
+                        worst_reason = outcome.reason;
+                    }
+                } else if !any_rejected && outcome.risk_score_bps > worst_score {
+                    worst_score = outcome.risk_score_bps;
+                }
+            }
+        }
+
         if any_rejected || worst_score >= self.weights.threshold_bps {
             ClassificationOutcome {
                 allowed: false,
@@ -622,10 +686,28 @@ impl PinnedSemanticClassifier {
     /// menos de dois campos classificáveis.
     pub fn evaluate_cross_field_texts_with_deadline(
         &self,
-        _texts: &[String],
-        _deadline: Option<Instant>,
+        texts: &[String],
+        deadline: Option<Instant>,
     ) -> Option<ClassificationOutcome> {
-        None
+        let non_empty_count = texts.iter().filter(|s| !s.trim().is_empty()).count();
+        if non_empty_count < 2 {
+            return None;
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return Some(budget_exceeded_outcome());
+            }
+        }
+        let aggregated = arkhe_jules_core::safety_text::join_cross_field_texts(texts);
+        if aggregated.chars().count() > MAX_PROMPT_CHARS {
+            return Some(ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: 10_000,
+                reason: "schema violation: aggregated cross-field text exceeds character limit"
+                    .into(),
+            });
+        }
+        Some(self.classify_text_with_deadline(&aggregated, deadline))
     }
 
     pub fn classify_text_with_deadline(
@@ -1164,7 +1246,7 @@ mod tests {
     fn default_model_weights_hash_stays_pinned() {
         assert_eq!(
             default_model_weights_hash().to_string(),
-            "256a25092e88f993c5dcf8b416987be4392383dffe9329948c0b18a8318c07b4"
+            "ead9049a7091469b79339cb84cae4ef3c287944ee6a66dbc80d9bf42f2258940"
         );
     }
 
