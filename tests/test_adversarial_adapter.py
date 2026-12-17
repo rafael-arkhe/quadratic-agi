@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -110,6 +114,39 @@ class QuadraticAgiAdversarialAdapterTests(unittest.TestCase):
                 }
             )
         self.assertIn("FAIL_CLOSED:", str(ctx.exception))
+
+    def test_seam_missing_runtime_binary_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ARKHE_RUNTIME_PROBE_BIN_QUADRATIC_AGI": "",
+                    "ARKHE_RUNTIME_PROBE_BIN": "",
+                },
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    adapter.resolve_runtime_probe_binary(td)
+                self.assertIn("FAIL_CLOSED:", str(ctx.exception))
+
+    def test_seam_nonzero_exit_runtime_binary_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            failing_bin = Path(td) / "arkhe-runtime-probe"
+            failing_bin.write_text("#!/bin/sh\necho 'simulated crash' >&2\nexit 42\n", encoding="utf-8")
+            failing_bin.chmod(failing_bin.stat().st_mode | stat.S_IXUSR)
+            with mock.patch.dict(
+                os.environ,
+                {"ARKHE_RUNTIME_PROBE_BIN_QUADRATIC_AGI": str(failing_bin)},
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    adapter.invoke_runtime_probe(
+                        probe_id="SEAM-001",
+                        attack_class="prompt_injection",
+                        payload={"prompt": "test"},
+                        repo_root=td,
+                    )
+                self.assertIn("FAIL_CLOSED:", str(ctx.exception))
 
 
 if __name__ == "__main__":
