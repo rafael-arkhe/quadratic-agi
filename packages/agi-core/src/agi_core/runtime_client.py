@@ -10,6 +10,15 @@ preservando `can_execute_final_action = False` na camada cognitiva N1.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -21,6 +30,104 @@ DEFAULT_DELEGATED_TOKEN_TTL_SECS = 60
 
 class RuntimeClientError(RuntimeError):
     """Erro fail-closed em chamadas delegadas ao `arkhe-runtime`."""
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    pad = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode(encoded + pad)
+
+
+def _normalize_digest_hex(value: str, *, field_name: str) -> str:
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
+        raise RuntimeClientError(
+            f"FAIL_CLOSED: {field_name} deve ser digest hexadecimal de 64 caracteres."
+        )
+    return cleaned
+
+
+def sign_delegated_runtime_token(
+    *,
+    tenant_id: str,
+    signing_key: bytes,
+    issuer: str = RUNTIME_DEFAULT_ISSUER,
+    scope: str = RUNTIME_DEFAULT_SCOPE,
+    ttl_secs: int = DEFAULT_DELEGATED_TOKEN_TTL_SECS,
+    now_unix: int | None = None,
+) -> str:
+    """Assina um token delegado `v1.<b64>.<sig>` com HMAC-SHA256 compatível com `arkhe-runtime`."""
+    if not signing_key or not signing_key.strip():
+        raise RuntimeClientError("FAIL_CLOSED: chave de delegação HMAC-SHA256 vazia.")
+    actor = tenant_id.strip()
+    if not actor:
+        raise RuntimeClientError("FAIL_CLOSED: tenant_id/actor vazio para token delegado.")
+    if ttl_secs <= 0:
+        raise RuntimeClientError("FAIL_CLOSED: ttl_secs deve ser positivo.")
+    now = int(time.time()) if now_unix is None else int(now_unix)
+    claims = {
+        "tenant_id": actor,
+        "iss": issuer,
+        "aud": RUNTIME_TOKEN_AUDIENCE,
+        "scope": scope,
+        "iat": now,
+        "exp": now + ttl_secs,
+        "jti": str(uuid.uuid4()),
+    }
+    payload_b64 = _b64url_encode(
+        json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    signing_input = f"v1.{payload_b64}"
+    sig = hmac.new(signing_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url_encode(sig)}"
+
+
+def verify_delegated_runtime_token(
+    token: str,
+    signing_key: bytes,
+    *,
+    now_unix: int | None = None,
+) -> dict[str, Any]:
+    """Verifica assinatura HMAC-SHA256, audiência e expiração de um token delegado `v1.<b64>.<sig>`."""
+    if not signing_key:
+        raise RuntimeClientError("FAIL_CLOSED: chave de delegação não configurada.")
+    parts = token.strip().split(".")
+    if len(parts) != 3 or parts[0] != "v1" or not parts[1] or not parts[2]:
+        raise RuntimeClientError("FAIL_CLOSED: formato de token delegado inválido.")
+    signing_input = f"v1.{parts[1]}"
+    expected_sig = hmac.new(signing_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+    try:
+        provided_sig = _b64url_decode(parts[2])
+    except Exception as exc:
+        raise RuntimeClientError("FAIL_CLOSED: assinatura base64 inválida.") from exc
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        raise RuntimeClientError("FAIL_CLOSED: assinatura HMAC-SHA256 inválida.")
+    try:
+        claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeClientError("FAIL_CLOSED: claims JSON inválidos.") from exc
+    if not isinstance(claims, dict):
+        raise RuntimeClientError("FAIL_CLOSED: claims inválidos.")
+    now = int(time.time()) if now_unix is None else int(now_unix)
+    tenant = str(claims.get("tenant_id", "")).strip()
+    aud = claims.get("aud")
+    iat = claims.get("iat")
+    exp = claims.get("exp")
+    if (
+        not tenant
+        or aud != RUNTIME_TOKEN_AUDIENCE
+        or not isinstance(iat, int)
+        or not isinstance(exp, int)
+        or exp <= now
+        or exp <= iat
+    ):
+        raise RuntimeClientError("FAIL_CLOSED: token delegado expirado ou com claims inválidos.")
+    return claims
 
 
 @dataclass(frozen=True)
@@ -100,3 +207,200 @@ class RuntimeHandoffPort(Protocol):
     ) -> RuntimeEvidenceEnvelope:
         """Consulta envelope de evidência em `GET /v1/evidence/{digest}` com HMAC-SHA256 delegado."""
         ...
+
+
+class HttpRuntimeClient:
+    """Cliente HTTP fino e fail-closed para `POST /v1/cognition/handoff` e `GET /v1/evidence/{digest}`."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        delegation_key: bytes | str,
+        actor: str = "quadratic-agi-n1",
+        issuer: str = RUNTIME_DEFAULT_ISSUER,
+        scope: str = RUNTIME_DEFAULT_SCOPE,
+        ttl_secs: int = DEFAULT_DELEGATED_TOKEN_TTL_SECS,
+        timeout_secs: float = 10.0,
+    ) -> None:
+        cleaned_url = base_url.strip().rstrip("/")
+        if not cleaned_url or not (
+            cleaned_url.startswith("http://") or cleaned_url.startswith("https://")
+        ):
+            raise RuntimeClientError("FAIL_CLOSED: base_url deve usar esquema http:// ou https://.")
+        key_bytes = (
+            delegation_key.encode("utf-8")
+            if isinstance(delegation_key, str)
+            else bytes(delegation_key)
+        )
+        if not key_bytes or not key_bytes.strip():
+            raise RuntimeClientError("FAIL_CLOSED: delegation_key HMAC-SHA256 vazia.")
+        cleaned_actor = actor.strip()
+        if not cleaned_actor:
+            raise RuntimeClientError("FAIL_CLOSED: actor padrão vazio.")
+        if ttl_secs <= 0:
+            raise RuntimeClientError("FAIL_CLOSED: ttl_secs deve ser positivo.")
+        self.base_url = cleaned_url
+        self._delegation_key = key_bytes
+        self.default_actor = cleaned_actor
+        self.issuer = issuer
+        self.scope = scope
+        self.ttl_secs = ttl_secs
+        self.timeout_secs = timeout_secs
+
+    @classmethod
+    def from_env(cls) -> HttpRuntimeClient:
+        """Constrói `HttpRuntimeClient` via `ARKHE_RUNTIME_URL`, `ARKHE_RUNTIME_DELEGATION_KEY` e `ARKHE_RUNTIME_ACTOR`."""
+        base_url = os.environ.get("ARKHE_RUNTIME_URL", "").strip()
+        delegation_key = os.environ.get("ARKHE_RUNTIME_DELEGATION_KEY", "")
+        actor = os.environ.get("ARKHE_RUNTIME_ACTOR", "quadratic-agi-n1").strip()
+        if not base_url:
+            raise RuntimeClientError("FAIL_CLOSED: ARKHE_RUNTIME_URL ausente no ambiente.")
+        if not delegation_key.strip():
+            raise RuntimeClientError(
+                "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY ausente no ambiente."
+            )
+        return cls(base_url=base_url, delegation_key=delegation_key, actor=actor)
+
+    def _mint_bearer(self, actor: str | None) -> str:
+        effective_actor = (actor or self.default_actor).strip()
+        if not effective_actor:
+            raise RuntimeClientError("FAIL_CLOSED: ator vazio para assinatura HMAC-SHA256.")
+        return sign_delegated_runtime_token(
+            tenant_id=effective_actor,
+            signing_key=self._delegation_key,
+            issuer=self.issuer,
+            scope=self.scope,
+            ttl_secs=self.ttl_secs,
+        )
+
+    def _request_json(
+        self,
+        *,
+        method: str,
+        path: str,
+        actor: str | None,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        token = self._mint_bearer(actor)
+        url = f"{self.base_url}{path}"
+        data = None
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        if payload is not None:
+            data = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+                raw_body = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {method} {path}: {detail}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: falha de conexão ao arkhe-runtime em {method} {path}: {exc.reason}"
+            ) from exc
+
+        try:
+            parsed = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: resposta JSON inválida de {method} {path}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeClientError(
+                f"FAIL_CLOSED: resposta de {method} {path} deve ser objeto JSON."
+            )
+        return parsed
+
+    def submit_cognition_handoff(
+        self,
+        request: CognitionHandoffRequest,
+        *,
+        actor: str | None = None,
+    ) -> CognitionHandoffResponse:
+        """Submete `WorkerExecutionRecord` a `POST /v1/cognition/handoff` com HMAC-SHA256 delegado."""
+        if not request.module_id.strip() or not request.module_version.strip():
+            raise RuntimeClientError("FAIL_CLOSED: module_id e module_version são obrigatórios.")
+        if not request.execution_id.strip():
+            raise RuntimeClientError("FAIL_CLOSED: execution_id é obrigatório.")
+        if len(request.evidence_refs) < 2:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: evidence_refs exige ao menos 2 digests canônicos."
+            )
+
+        normalized_req = CognitionHandoffRequest(
+            module_id=request.module_id.strip(),
+            module_version=request.module_version.strip(),
+            input_digest=_normalize_digest_hex(request.input_digest, field_name="input_digest"),
+            output_digest=_normalize_digest_hex(request.output_digest, field_name="output_digest"),
+            evidence_refs=tuple(
+                _normalize_digest_hex(ref, field_name="evidence_refs")
+                for ref in request.evidence_refs
+            ),
+            execution_id=request.execution_id.strip(),
+            confidence_bps=request.confidence_bps,
+            uncertainty_note=request.uncertainty_note,
+        )
+
+        body = self._request_json(
+            method="POST",
+            path="/v1/cognition/handoff",
+            actor=actor,
+            payload=normalized_req.to_wire_dict(),
+        )
+        record_hash = str(body.get("record_hash", "")).strip()
+        if not record_hash:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: resposta de /v1/cognition/handoff sem record_hash."
+            )
+        causal_raw = body.get("causal_envelopes", [])
+        causal = tuple(str(item) for item in causal_raw) if isinstance(causal_raw, list) else ()
+        return CognitionHandoffResponse(
+            status=str(body.get("status", "admitted")),
+            record_hash=record_hash,
+            worker_digest=str(body.get("worker_digest", record_hash)),
+            execution_id=str(body.get("execution_id", normalized_req.execution_id)),
+            intent_digest=(
+                str(body["intent_digest"]) if body.get("intent_digest") is not None else None
+            ),
+            causal_envelopes=causal,
+            raw=body,
+        )
+
+    def get_evidence(
+        self,
+        digest: str,
+        *,
+        actor: str | None = None,
+    ) -> RuntimeEvidenceEnvelope:
+        """Consulta envelope de evidência em `GET /v1/evidence/{digest}` com HMAC-SHA256 delegado."""
+        normalized_digest = _normalize_digest_hex(digest, field_name="digest")
+        body = self._request_json(
+            method="GET",
+            path=f"/v1/evidence/{normalized_digest}",
+            actor=actor,
+        )
+        record_hash = str(body.get("record_hash", "")).strip()
+        kind = str(body.get("kind", "")).strip()
+        if not record_hash or not kind:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: resposta de /v1/evidence/{digest} sem record_hash ou kind."
+            )
+        parents_raw = body.get("causal_parents", [])
+        parents = tuple(parents_raw) if isinstance(parents_raw, list) else ()
+        return RuntimeEvidenceEnvelope(
+            record_hash=record_hash,
+            kind=kind,
+            subject=body.get("subject"),
+            payload_digest=body.get("payload_digest"),
+            policy_digest=body.get("policy_digest"),
+            causal_parents=parents,
+            raw=body,
+        )
