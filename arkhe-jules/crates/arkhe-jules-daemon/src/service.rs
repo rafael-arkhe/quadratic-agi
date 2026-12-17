@@ -4,18 +4,18 @@ use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
     HealthStatus, PromoteRequest, ReconcileOutcome, RequestIdentity, RunSessionRequest,
-    RunSessionResult, SelfCheckResult, SessionAttestationQuote, Timestamp, WorkIntent,
-    WorkIntentType,
+    RunSessionResult, SessionAttestationQuote, Timestamp, WorkIntent, WorkIntentType,
 };
 use arkhe_jules_journal::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, Status, DEFAULT_ADMITTED_TTL_SECS,
     DEFAULT_RECONCILE_LEASE_TTL_SECS,
 };
 use arkhe_jules_kernel::{
-    approval_signing_payload, safety_clearance_evidence_hash, targets_safety_plane_override,
-    ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, Evidence,
-    GateDecision, SignerAttestation, SignerRole, SqliteEvidenceStore, SqliteEvidenceStoreExt,
-    TrustRootError, TrustRootManifest, TrustedKeyRegistry,
+    safety_clearance_evidence_hash, targets_safety_plane_override,
+    verify_session_attestation_quote, ContainmentGate, ContainmentGateInitError,
+    ContainmentRejection, DispatchPermit, Evidence, EvidenceStore, GateDecision, SignerAttestation,
+    SignerRole, SqliteEvidenceStore, SqliteEvidenceStoreExt, TrustRootError, TrustRootManifest,
+    TrustedKeyRegistry,
 };
 use arkhe_jules_router::{ReviewDecision, ReviewPolicy, ReviewRouter};
 use arkhe_jules_safety_sidecar::AsyncSafetyPlane;
@@ -37,6 +37,30 @@ use tokio::task::JoinSet;
 
 /// Default per-session timeout used when polling remote sessions during reconciliation.
 pub const DEFAULT_RECONCILE_POLL_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn verified_attestation_payload(
+    raw: Option<&str>,
+    session_name: &str,
+    diff: &str,
+    keys: &TrustedKeyRegistry,
+) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "attestation_absent".to_string();
+    };
+    let Ok(quote) = serde_json::from_str::<SessionAttestationQuote>(trimmed) else {
+        return "attestation_absent".to_string();
+    };
+    let diff_digest = ContentHash::hash(diff.as_bytes());
+    if verify_session_attestation_quote(&quote, session_name, diff_digest, keys, Timestamp::now())
+        .is_ok()
+    {
+        quote
+            .canonical_json()
+            .unwrap_or_else(|_| "attestation_absent".to_string())
+    } else {
+        "attestation_absent".to_string()
+    }
+}
 
 /// Default maximum number of journal rows reconciled concurrently during crash recovery.
 pub const DEFAULT_RECONCILE_CONCURRENCY: usize = 8;
@@ -889,23 +913,12 @@ pub fn verify_session_attestation(
         return None;
     }
     let quote: SessionAttestationQuote = serde_json::from_str(raw).ok()?;
-    if quote.session_name != expected_session_name
-        || quote.diff_digest != expected_diff_digest
-        || quote.quote_digest == ContentHash::ZERO
-        || quote.signer_key_id.trim().is_empty()
-    {
-        return None;
-    }
-    let sig_bytes = hex::decode(quote.signature_hex.trim()).ok()?;
-    if sig_bytes.len() != 64 {
-        return None;
-    }
-    let payload = quote.signing_payload().ok()?;
-    keys.verify_strict(
-        &quote.signer_key_id,
-        SignerRole::Verifier,
-        payload.as_bytes(),
-        &sig_bytes,
+    verify_session_attestation_quote(
+        &quote,
+        expected_session_name,
+        expected_diff_digest,
+        keys,
+        Timestamp::now(),
     )
     .ok()?;
     quote.canonical_json().ok()
@@ -1157,7 +1170,6 @@ impl DaemonService {
     pub fn promotion_min_signers(&self) -> usize {
         self.promotion_min_signers
     }
-
     pub fn with_reconcile_poll_timeout(mut self, timeout: Duration) -> Self {
         self.reconcile_poll_timeout = timeout;
         self.sync_actor_config();
@@ -1599,10 +1611,9 @@ impl DaemonService {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                Ok(Ok(gate.authorize_dispatch_with_clearance(
-                    &intent_for_gate,
-                    &clearance,
-                )))
+                Ok::<_, JournalError>(Ok(
+                    gate.authorize_dispatch_with_clearance(&intent_for_gate, &clearance)
+                ))
             })
             .await
         {
@@ -1834,22 +1845,19 @@ impl DaemonService {
     ) -> DaemonResponse {
         tracing::info!(diff_source = %executed.diff_source, "diff extracted");
 
-        let verified_attestation = verify_session_attestation(
-            &self.keys,
+        let recorded_attestation = verified_attestation_payload(
             executed.vm_attestation.as_deref(),
             &executed.session_name,
-            ContentHash::hash(executed.diff.as_bytes()),
+            &executed.diff,
+            &self.keys,
         );
-        let recorded_attestation = verified_attestation
-            .as_deref()
-            .unwrap_or("attestation_absent");
 
         let record = match JulesWorkerRecord::from_session(
             executed.session_name.clone(),
             &executed.plan,
             &executed.diff,
             &executed.tests,
-            recorded_attestation,
+            &recorded_attestation,
             executed.completed_at,
             op_id,
         ) {
@@ -1909,7 +1917,7 @@ impl DaemonService {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                Ok(Ok(gate.verify_execution(
+                Ok::<_, JournalError>(Ok(gate.verify_execution(
                     &intent_for_gate,
                     &permit_for_gate,
                     Some(&wer_for_gate),
@@ -2006,20 +2014,14 @@ impl DaemonService {
         };
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let mut review_decision = router.decide(
+        let review_decision = router.decide(
             &record,
             verification_bundle.as_ref(),
             &self.keys,
             &executed.diff,
             op_id,
+            executed.vm_attestation.as_deref(),
         );
-        if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
-            tracing::warn!(
-                operation_id = %op_id,
-                "remote VM attestation absent; downgrading AutoAccept to ReviewRequired"
-            );
-            review_decision = ReviewDecision::ReviewRequired;
-        }
         tracing::info!(?review_decision, "review decision");
 
         if review_decision == ReviewDecision::AutoReject {
@@ -2201,22 +2203,32 @@ impl DaemonService {
         };
         let op_id = ContentHash(op_bytes);
 
-        let mut decoded_approvals = Vec::with_capacity(req.approvals.len());
-        for submission in &req.approvals {
-            if submission.key_id.trim().is_empty() {
+        if req.approvals.is_empty() {
+            return DaemonResponse::Error {
+                code: "promotion_rejected".into(),
+                message: "at least one approver signature is required for promotion".into(),
+            };
+        }
+
+        let mut parsed_approvals = Vec::with_capacity(req.approvals.len());
+        let mut approver_ids = Vec::with_capacity(req.approvals.len());
+        let mut seen_approver_ids = HashSet::new();
+        for approval in &req.approvals {
+            let key_id = approval.key_id.trim();
+            if key_id.is_empty() {
                 return DaemonResponse::Error {
                     code: "invalid_approval_signature".into(),
                     message: "approval key_id must be non-empty".into(),
                 };
             }
-            let sig_bytes = match hex::decode(submission.signature_hex.trim()) {
+            let sig_bytes = match hex::decode(approval.signature_hex.trim()) {
                 Ok(bytes) if bytes.len() == 64 => bytes,
                 Ok(bytes) => {
                     return DaemonResponse::Error {
                         code: "invalid_approval_signature".into(),
                         message: format!(
                             "approval signature for '{}' must be 64 bytes (got {})",
-                            submission.key_id,
+                            key_id,
                             bytes.len()
                         ),
                     };
@@ -2224,16 +2236,18 @@ impl DaemonService {
                 Err(err) => {
                     return DaemonResponse::Error {
                         code: "invalid_approval_signature".into(),
-                        message: format!(
-                            "invalid hex approval signature for '{}': {err}",
-                            submission.key_id
-                        ),
+                        message: format!("invalid hex approval signature for '{}': {err}", key_id),
                     };
                 }
             };
-            decoded_approvals.push((submission.key_id.clone(), sig_bytes));
+            if seen_approver_ids.insert(key_id.to_string()) {
+                approver_ids.push(key_id.to_string());
+            }
+            parsed_approvals.push(SignerAttestation {
+                key_id: key_id.to_string(),
+                signature: sig_bytes,
+            });
         }
-
         let entry = match self.journal.get_entry(&op_id).await {
             Ok(Some(entry)) => entry,
             Ok(None) => {
@@ -2338,6 +2352,7 @@ impl DaemonService {
             };
         }
 
+        let policy_digest = self.policy_digest;
         let Some(lease_id) = entry.lease_id.as_deref() else {
             return DaemonResponse::Error {
                 code: "journal_corrupt".into(),
@@ -2349,7 +2364,7 @@ impl DaemonService {
             Err(err) => {
                 return DaemonResponse::Error {
                     code: "journal_corrupt".into(),
-                    message: format!("operation {op_id} has invalid lease_id: {err}"),
+                    message: format!("operation {op_id} has invalid persisted lease_id: {err}"),
                 };
             }
         };
@@ -2358,19 +2373,24 @@ impl DaemonService {
         if targets_safety_plane_override(&intent) {
             return DaemonResponse::Error {
                 code: "promotion_rejected".into(),
-                message: "promotion rejected: intent targets safety plane override".into(),
+                message: format!(
+                    "promotion gate rejected: {}",
+                    ContainmentRejection::RejectedAuthorityViolation
+                ),
             };
         }
+
+        // Obtain fresh SafetyClearance from the independent safety plane before promotion.
         let clearance = match self
             .safety_plane
-            .evaluate_intent(&intent, &self.policy_digest)
+            .evaluate_intent(&intent, &policy_digest)
             .await
         {
-            Ok(c) => c,
+            Ok(clearance) => clearance,
             Err(rejection) => {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
-                    message: format!("promotion safety plane rejected: {rejection}"),
+                    message: format!("promotion safety-plane evaluation failed: {rejection}"),
                 };
             }
         };
@@ -2421,102 +2441,120 @@ impl DaemonService {
             }
         };
 
-        // 2. Verify stored WorkerExecutionRecord hash, bindings, self-check, and Worker Ed25519 signature.
-        let computed_wer_hash = match result.wer.compute_hash() {
-            Ok(h) => h,
+        let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
+        let approval_ev = Evidence::Approval {
+            record_hash: promo_hash,
+            operation_id: op_id,
+            approvals: parsed_approvals,
+        };
+
+        /// Overlay view over the durable `SqliteEvidenceStore` that exposes the
+        /// candidate promotion approval to `ContainmentGate::authorize_promotion`
+        /// without poisoning the append-only `evidence_records` table if the
+        /// request is rejected (e.g. insufficient quorum or invalid signature).
+        struct PromotionEvidenceView {
+            base: SqliteEvidenceStore,
+            promo_hash: ContentHash,
+            approval: Evidence,
+        }
+
+        impl EvidenceStore for PromotionEvidenceView {
+            fn get(&self, hash: &ContentHash) -> Option<Evidence> {
+                if *hash == self.promo_hash {
+                    Some(self.approval.clone())
+                } else {
+                    self.base.get(hash)
+                }
+            }
+        }
+
+        let keys_for_gate = self.keys.clone();
+        let intent_for_gate = intent.clone();
+        let clearance_for_promo = clearance.clone();
+        let wer_for_gate = result.wer.clone();
+        let promotion_min_signers = self.promotion_min_signers;
+        let gate_decision = match self
+            .journal
+            .run_with_writer(move |journal| {
+                let base_store = SqliteEvidenceStore::from_journal(journal.clone());
+                base_store.insert_evidence(
+                    wer_for_gate.record_hash,
+                    &Evidence::WorkerExecution(wer_for_gate.clone()),
+                )?;
+                let view = Arc::new(PromotionEvidenceView {
+                    base: base_store.clone(),
+                    promo_hash,
+                    approval: approval_ev.clone(),
+                });
+                let gate = match ContainmentGate::try_new(
+                    policy_digest,
+                    Box::new(
+                        JulesPolicy::new(policy_digest)
+                            .with_promotion_min_signers(promotion_min_signers),
+                    ),
+                    view,
+                    journal.clone(),
+                    keys_for_gate,
+                ) {
+                    Ok(gate) => gate,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let decision = gate.authorize_promotion(
+                    &intent_for_gate,
+                    &lease_token,
+                    &clearance_for_promo,
+                    &wer_for_gate,
+                    promo_hash,
+                );
+                if matches!(decision, GateDecision::Allow { .. }) {
+                    base_store.insert_evidence(promo_hash, &approval_ev)?;
+                }
+                Ok::<_, JournalError>(Ok::<_, ContainmentGateInitError>(decision))
+            })
+            .await
+        {
+            Ok(Ok(Ok(decision))) => decision,
+            Ok(Ok(Err(err))) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: format!("containment gate initialization failed: {err}"),
+                };
+            }
+            Ok(Err(err)) => {
+                return DaemonResponse::Error {
+                    code: "journal_error".into(),
+                    message: err.to_string(),
+                };
+            }
             Err(err) => {
                 return DaemonResponse::Error {
-                    code: "promotion_rejected".into(),
-                    message: format!("failed to compute WER hash: {err}"),
+                    code: "journal_error".into(),
+                    message: err.to_string(),
                 };
             }
         };
-        if computed_wer_hash != result.wer.record_hash {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!(
-                    "stored WER integrity mismatch: computed {computed_wer_hash}, declared {}",
-                    result.wer.record_hash
-                ),
-            };
-        }
-        if result.wer.module_id != JULES_MODULE_ID {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!("unexpected WER module_id '{}'", result.wer.module_id),
-            };
-        }
-        if result.wer.self_check != SelfCheckResult::Pass {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!("WER self_check did not pass: {:?}", result.wer.self_check),
-            };
-        }
-        if !result.wer.inputs.contains(&op_id) {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!("WER inputs are not bound to operation {op_id}"),
-            };
-        }
-        let Some(wer_sig) = result.wer.signature.as_deref() else {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: "stored WER is missing worker signature".into(),
-            };
-        };
-        if let Err(err) = self.keys.verify_strict(
-            &result.wer.module_id,
-            SignerRole::Worker,
-            result.wer.record_hash.as_bytes(),
-            wer_sig,
-        ) {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!("stored WER worker signature verification failed: {err:?}"),
-            };
-        }
 
-        // 3. Verify distinct SignerRole::Approver quorum >= promotion_min_signers (minimum 1).
-        let policy_digest = self.policy_digest;
-        let promo_hash = promotion_approval_hash(&op_id, &result.wer.record_hash, &policy_digest);
-        let signing_payload = approval_signing_payload(&promo_hash, &op_id);
-        let min_signers = self.promotion_min_signers.max(1);
-
-        let mut distinct_approvers = HashSet::new();
-        let mut ordered_approvers = Vec::new();
-        for (key_id, sig_bytes) in &decoded_approvals {
-            if let Err(err) = self.keys.verify_strict(
-                key_id,
-                SignerRole::Approver,
-                signing_payload.as_bytes(),
-                sig_bytes,
-            ) {
+        match gate_decision {
+            GateDecision::Allow { .. } => {}
+            GateDecision::Reject(rejection) => {
                 return DaemonResponse::Error {
                     code: "promotion_rejected".into(),
-                    message: format!(
-                        "post-execution promotion approval verification failed: {err:?}"
-                    ),
+                    message: format!("promotion containment gate rejected: {rejection}"),
                 };
             }
-            if distinct_approvers.insert(key_id.clone()) {
-                ordered_approvers.push(key_id.clone());
+            GateDecision::Permit(_) => {
+                return DaemonResponse::Error {
+                    code: "promotion_rejected".into(),
+                    message: "unexpected Permit decision during promotion phase".into(),
+                };
             }
-        }
-        if distinct_approvers.len() < min_signers {
-            return DaemonResponse::Error {
-                code: "promotion_rejected".into(),
-                message: format!(
-                    "insufficient distinct approver signatures: got {}, required {min_signers}",
-                    distinct_approvers.len()
-                ),
-            };
         }
 
         result.operation_id = Some(op_id);
         result.policy_digest = Some(policy_digest);
         result.lifecycle_status = Some("completed".into());
         result.promoted = true;
-        result.approved_by = Some(ordered_approvers.join(","));
+        result.approved_by = Some(approver_ids.join(","));
         result.promotion_approval_hash = Some(promo_hash);
 
         let promoted_bytes = match serde_json::to_vec(&result) {
@@ -2539,7 +2577,6 @@ impl DaemonService {
                     };
                 }
             };
-
         if let Err(err) = self
             .journal
             .promote_to_completed(
@@ -2649,7 +2686,7 @@ impl ReconcileRowContext {
                     Ok(gate) => gate,
                     Err(err) => return Ok(Err(err)),
                 };
-                Ok(Ok(gate.authorize_reconciliation(
+                Ok::<_, JournalError>(Ok(gate.authorize_reconciliation(
                     &intent_for_gate,
                     &lease_for_gate,
                     &clearance,
@@ -2888,22 +2925,19 @@ impl ReconcileRowContext {
                 }
             }
             RemoteSessionStatus::Completed(executed) => {
-                let verified_attestation = verify_session_attestation(
-                    &self.keys,
+                let recorded_attestation = verified_attestation_payload(
                     executed.vm_attestation.as_deref(),
                     &executed.session_name,
-                    ContentHash::hash(executed.diff.as_bytes()),
+                    &executed.diff,
+                    &self.keys,
                 );
-                let recorded_attestation = verified_attestation
-                    .as_deref()
-                    .unwrap_or("attestation_absent");
 
                 let record = match JulesWorkerRecord::from_session(
                     executed.session_name.clone(),
                     &executed.plan,
                     &executed.diff,
                     &executed.tests,
-                    recorded_attestation,
+                    &recorded_attestation,
                     executed.completed_at,
                     op_id,
                 ) {
@@ -2962,7 +2996,6 @@ impl ReconcileRowContext {
                         &intent,
                         &permit,
                         executed,
-                        verified_attestation,
                         record,
                         signed_wer,
                         &mut owner_guard,
@@ -3047,7 +3080,6 @@ impl ReconcileRowContext {
         intent: &WorkIntent,
         permit: &DispatchPermit,
         executed: ExecutedSession,
-        verified_attestation: Option<String>,
         record: JulesWorkerRecord,
         signed_wer: SignedWorkerExecutionRecord,
         owner_guard: &mut SqliteOwnerGuard,
@@ -3137,16 +3169,14 @@ impl ReconcileRowContext {
         };
 
         let router = ReviewRouter::new(self.review_policy.clone());
-        let mut review_decision = router.decide(
+        let review_decision = router.decide(
             &record,
             verification_bundle.as_ref(),
             &self.keys,
             &executed.diff,
             op_id,
+            executed.vm_attestation.as_deref(),
         );
-        if verified_attestation.is_none() && review_decision == ReviewDecision::AutoAccept {
-            review_decision = ReviewDecision::ReviewRequired;
-        }
 
         if review_decision == ReviewDecision::AutoReject {
             let reason = "review router rejected reconciled execution result".to_string();
