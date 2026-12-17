@@ -32,6 +32,7 @@ license = "MIT"
 
 [workspace.dependencies]
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "bf934663c24a79a98a0cbae56f98b40165807dde", features = ["slh-dsa", "sign"] }
 arkhe-core = { package = "arkhe-p2p-core", path = "crates/common/arkhe-p2p-core" }
 arkhe-crypto = { path = "crates/common/arkhe-crypto", version = "0.2.0" }
 arkhe-test-utils = { path = "crates/common/arkhe-test-utils" }

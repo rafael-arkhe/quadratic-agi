@@ -89,19 +89,19 @@ def _keccak256(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _abi_encode_string(text: str) -> bytes:
-    raw = text.encode("utf-8")
+def _abi_encode_string(value: str) -> bytes:
+    raw = value.encode("utf-8")
     rem = len(raw) % 32
     padded = raw if rem == 0 else raw + (b"\x00" * (32 - rem))
     return len(raw).to_bytes(32, "big") + padded
 
 
-def _abi_encode_two_strings(first: str, second: str) -> bytes:
+def _abi_encode_string_pair(first: str, second: str) -> bytes:
     enc_first = _abi_encode_string(first)
     enc_second = _abi_encode_string(second)
-    head_first = (64).to_bytes(32, "big")
-    head_second = (64 + len(enc_first)).to_bytes(32, "big")
-    return head_first + head_second + enc_first + enc_second
+    off_first = (64).to_bytes(32, "big")
+    off_second = (64 + len(enc_first)).to_bytes(32, "big")
+    return off_first + off_second + enc_first + enc_second
 
 
 FORBIDDEN_ALIASES: frozenset[str] = frozenset(
@@ -147,8 +147,8 @@ class ModelVersionRegistryClient:
 
     @staticmethod
     def compute_model_id(model_name: str, model_version: str) -> str:
-        """Calcula `keccak256(abi.encode(modelName, modelVersion))` conforme `ModelRegistry.sol`."""
-        return "0x" + _keccak256(_abi_encode_two_strings(model_name, model_version)).hex()
+        """Calcula `keccak256(abi.encode(modelName, modelVersion))` alinhado a `ModelRegistry.sol`."""
+        return "0x" + _keccak256(_abi_encode_string_pair(model_name, model_version)).hex()
 
     def register_model(
         self, model_name: str, model_version: str, model_address: str

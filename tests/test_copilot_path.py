@@ -1,7 +1,7 @@
 """Testes ponta-a-ponta do fluxo M3, isolamento do verificador externo e métricas M5 (AGI-N1 Stage 0).
 
 Valida:
-1. Consumo determinístico da ABI JSON canônica `AgiN1ActionGate.json` + `manifest.json`
+1. Consumo determinístico da ABI JSON canônica `AgiN1GateFacade.json` + `manifest.json`
    (`agi-n1-abi-v1`) sem cópias de `.sol` no repositório.
 2. Fluxo M3 ponta a ponta em JSON-RPC Anvil real até registro de `HumanDecision`.
 3. Bloqueio fail-closed para rejeições (`SAFETY_VETO`, `REJECTED_INDETERMINATE`, política,
@@ -66,6 +66,7 @@ from agi_core.copilot.schemas import (  # noqa: E402
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     REASON_REJECTED_INVALID_SIGNATURE,
     REASON_REJECTED_POLICY_VIOLATION,
+    REASON_SAFETY_VETO,
     ZERO_BYTES32,
     HumanDecision,
     N1Proposal,
@@ -76,6 +77,7 @@ from agi_core.copilot.schemas import (  # noqa: E402
 from tests.helpers.real_anvil import (  # noqa: E402
     ANVIL_ACCOUNT0_PRIVATE_KEY,
     RealAnvilEnvironment,
+    record_signed_safety_veto,
     start_real_anvil_environment,
 )
 
@@ -184,6 +186,12 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     abi_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi"
     manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == "agi-n1-abi-v1"
+    assert set(manifest["contracts"].keys()) >= {
+        "AgiN1GateFacade",
+        "SafetyPlane",
+        "ModelRegistry",
+        "N1EpisodeAnchor",
+    }
     entry = manifest["contracts"]["AgiN1GateFacade"]
     assert entry["file"] == "AgiN1GateFacade.json"
     assert entry["abi_sha256"] == bundle["abi_sha256"]
@@ -201,57 +209,12 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
 
     for legacy_stale_abi in (
         REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "copilot"
-        / "abi"
-        / "AgiN1ActionGate.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "copilot"
-        / "abi"
-        / "manifest.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "abi"
-        / "AgiN1ActionGate.abi.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "abi"
-        / "AgiN1SafetyPlane.abi.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "abi"
-        / "AgiN1Stage3SafetyPlane.abi.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "abi"
-        / "ModelVersionRegistry.abi.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "abi"
-        / "N1EpisodeAnchor.abi.json",
+        abi_dir / "AgiN1ActionGate.abi.json",
+        abi_dir / "AgiN1SafetyPlane.abi.json",
+        abi_dir / "AgiN1Stage3SafetyPlane.abi.json",
+        abi_dir / "ModelVersionRegistry.abi.json",
+        abi_dir / "N1EpisodeAnchor.abi.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi",
     ):
         assert not legacy_stale_abi.exists(), (
             f"ABI legado deve permanecer removido: {legacy_stale_abi}"
@@ -268,6 +231,7 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
             "SafetyPlane.sol",
             "AgiN1SafetyPlane.sol",
             "ModelRegistry.sol",
+            "ModelVersionRegistry.sol",
             "N1EpisodeAnchor.sol",
         }
         and "archive" not in p.parts
@@ -314,10 +278,12 @@ def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str
 
 
 def test_m3_and_m5_do_not_import_local_anvil_double() -> None:
-    """Guarda estrutural: nenhum teste M3/M5 ou seam pode importar/definir `LocalAnvilActionGateNode`."""
+    """Guarda estrutural: produção, verificadores e testes M3/M5/seam não podem importar/definir `LocalAnvilActionGateNode`."""
     guarded_files = [
         REPO_ROOT / "tests" / "test_copilot_path.py",
         REPO_ROOT / "tests" / "test_action_gate_seam.py",
+        *(REPO_ROOT / "packages" / "agi-core" / "src").rglob("*.py"),
+        *(REPO_ROOT / "scripts").rglob("*.py"),
     ]
     for path in guarded_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -432,15 +398,28 @@ def test_rejected_and_indeterminate_proposals_never_reach_attendant(
         )
 
     cases = [
-        ("rejected_safety_veto", REASON_REJECTED_COMPLIANCE_VIOLATION, None, client),
-        ("indeterminate", REASON_REJECTED_INDETERMINATE, None, indeterminate_client),
-        ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None, client),
-        ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None, client),
-        ("rejected_invalid_signature", REASON_REJECTED_INVALID_SIGNATURE, b"\x00" * 65, client),
+        ("rejected_safety_veto", REASON_REJECTED_COMPLIANCE_VIOLATION, None, client, False),
+        ("approved", REASON_SAFETY_VETO, None, client, True),
+        ("indeterminate", REASON_REJECTED_INDETERMINATE, None, indeterminate_client, False),
+        ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None, client, False),
+        ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None, client, False),
+        (
+            "rejected_invalid_signature",
+            REASON_REJECTED_INVALID_SIGNATURE,
+            b"\x00" * 65,
+            client,
+            False,
+        ),
     ]
 
-    for scenario, expected_code, bad_sig, target_client in cases:
+    for scenario, expected_code, bad_sig, target_client, record_veto in cases:
         proposal = backend.generate_proposal(scenario)  # type: ignore[arg-type]
+        if record_veto:
+            record_signed_safety_veto(
+                real_anvil_env.rpc_url,
+                real_anvil_env.safety_plane_address,
+                proposal.proposal_hash,
+            )
         outcome = target_client.propose_and_deliver(
             proposal,
             attendant_callback=attendant_should_not_be_called,
@@ -450,7 +429,7 @@ def test_rejected_and_indeterminate_proposals_never_reach_attendant(
         assert outcome.receipt.decision_code == expected_code
         assert outcome.forwarded_to_attendant is False
         assert outcome.human_decision is None
-        if scenario == "rejected_safety_veto":
+        if scenario == "rejected_safety_veto" or record_veto:
             assert outcome.receipt.safety_plane_decision.approved is False
             assert outcome.receipt.safety_plane_decision.veto_hash != ZERO_BYTES32
 
@@ -1056,7 +1035,7 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
             for tx in broadcast_data.get("transactions", [])
             if tx.get("transactionType") == "CREATE" and tx.get("contractName")
         }
-        gate_addr = deployed["AgiN1ActionGate"]
+        gate_addr = deployed.get("AgiN1GateFacade") or deployed["AgiN1ActionGate"]
 
         backend = MockAgiN1Backend()
         client = AgiN1CopilotClient(

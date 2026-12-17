@@ -44,6 +44,10 @@ def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     assert bundle["contract"] == "AgiN1GateFacade"
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
+    assert "computeSigningDigest" in bundle["selectors"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
 
 def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) -> None:
@@ -57,6 +61,15 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         {
             "type": "function",
             "name": "evaluateProposal",
+            "inputs": [
+                {"name": "proposalHash", "type": "bytes32"},
+                {"name": "signature", "type": "bytes"},
+            ],
+            "outputs": [{"name": "approved", "type": "bool"}],
+        },
+        {
+            "type": "function",
+            "name": "evaluateProposalWithCompliance",
             "inputs": [
                 {"name": "proposalHash", "type": "bytes32"},
                 {"name": "signature", "type": "bytes"},

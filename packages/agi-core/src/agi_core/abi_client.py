@@ -14,8 +14,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
-
-EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
+EXPECTED_SCHEMA_VERSION = "agi-n1-abi-v1"
 _ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
 _ADAPTER_SUNSET_RELEASE = "0.2.0"
 _ADAPTER_REMOVAL_DEADLINE = "2027-03-31"
@@ -43,6 +42,7 @@ class PublishedContractABI:
     source: str
     sha256: str
     abi: tuple[dict[str, Any], ...]
+    file_sha256: str = ""
 
     @property
     def function_names(self) -> frozenset[str]:
@@ -79,15 +79,12 @@ class AgiN1ABIRegistry:
             raise FileNotFoundError(f"Manifesto de ABI ausente: {manifest_path}")
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("source_repo") != "rafael-arkhe/arkhe-chain":
-            raise ValueError("Manifesto de ABI deve referenciar rafael-arkhe/arkhe-chain")
-        if (
-            "schema_version" in manifest
-            and manifest.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION
-        ):
+        if manifest.get("schema_version") != EXPECTED_SCHEMA_VERSION:
             raise ValueError(
                 f"schema_version inesperado em manifest.json: {manifest.get('schema_version')!r}"
             )
+        if manifest.get("source_repo") != "rafael-arkhe/arkhe-chain":
+            raise ValueError("Manifesto de ABI deve referenciar rafael-arkhe/arkhe-chain")
 
         contracts_meta = manifest.get("contracts")
         if not isinstance(contracts_meta, dict):
@@ -97,50 +94,52 @@ class AgiN1ABIRegistry:
             if name not in contracts_meta:
                 raise ValueError(f"Contrato obrigatório ausente no manifesto de ABI: {name}")
 
+        unexpected = sorted(set(contracts_meta.keys()) - set(REQUIRED_CONTRACTS))
+        if unexpected:
+            raise ValueError(f"Contratos não canônicos presentes no manifesto de ABI: {unexpected}")
+
         for name, meta in contracts_meta.items():
-            file_rel = str(meta.get("file") or meta.get("abi_file") or "")
-            if not file_rel:
-                raise ValueError(f"Campo 'file' ausente no manifesto para contrato '{name}'")
-            abi_file = (self.abi_dir / file_rel).resolve()
+            file_name = str(meta["file"])
+            abi_file = (self.abi_dir / file_name).resolve()
             if not abi_file.is_file():
                 raise FileNotFoundError(f"Arquivo ABI ausente para {name}: {abi_file}")
             raw_bytes = abi_file.read_bytes()
             actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-            expected_file_sha256 = meta.get("file_sha256")
-            if expected_file_sha256 is not None and actual_file_sha256 != str(expected_file_sha256):
+            expected_file_sha256 = str(meta["file_sha256"])
+            if actual_file_sha256 != expected_file_sha256:
                 raise ValueError(
-                    f"Divergência file_sha256 no ABI '{name}': "
-                    f"esperado={expected_file_sha256}, obtido={actual_file_sha256}"
+                    f"Divergência file_sha256 no ABI '{name}': esperado={expected_file_sha256}, obtido={actual_file_sha256}"
                 )
 
             parsed = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list):
+                if parsed.get("schema_version") != EXPECTED_SCHEMA_VERSION:
+                    raise ValueError(
+                        f"schema_version inesperado em {file_name}: {parsed.get('schema_version')!r}"
+                    )
                 raw_abi = parsed["abi"]
-            elif isinstance(parsed, list):
-                raw_abi = parsed
             else:
                 raise TypeError(f"Formato ABI inválido para {name}: {abi_file}")
+
             canonical = json.dumps(raw_abi, separators=(",", ":"), sort_keys=True)
-            actual_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            expected_sha256 = str(meta.get("abi_sha256") or meta.get("sha256") or "")
-            if actual_sha256 != expected_sha256:
+            actual_abi_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            expected_abi_sha256 = str(meta["abi_sha256"])
+            if actual_abi_sha256 != expected_abi_sha256:
                 raise ValueError(
-                    f"Divergência SHA-256 no ABI '{name}': esperado={expected_sha256}, obtido={actual_sha256}"
+                    f"Divergência abi_sha256 no ABI '{name}': esperado={expected_abi_sha256}, obtido={actual_abi_sha256}"
                 )
-            if (
-                isinstance(parsed, dict)
-                and "abi_sha256" in parsed
-                and parsed["abi_sha256"] != actual_sha256
-            ):
+            if parsed.get("abi_sha256") != actual_abi_sha256:
                 raise ValueError(
-                    f"Divergência interna abi_sha256 em {abi_file.name}: "
-                    f"esperado={parsed['abi_sha256']}, obtido={actual_sha256}"
+                    f"Divergência abi_sha256 interno em {file_name}: "
+                    f"declarado={parsed.get('abi_sha256')}, obtido={actual_abi_sha256}"
                 )
+
             self._contracts[name] = PublishedContractABI(
                 name=name,
-                source=str(meta.get("source", "")),
-                sha256=actual_sha256,
+                source=str(meta["source"]),
+                sha256=actual_abi_sha256,
                 abi=tuple(raw_abi),
+                file_sha256=actual_file_sha256,
             )
 
         self._manifest = manifest
@@ -172,20 +171,26 @@ class AgiN1ABIRegistry:
             "computeSigningDigest",
             "evaluateProposal",
             "evaluateProposalWithCompliance",
+            "isReceiptSealed",
+            "getSealedReceipt",
         )
         self.get("SafetyPlane").require_functions(
+            "isActionAllowed",
+            "evaluateAction",
             "evaluateCompliance",
             "registerConsentScope",
             "revokeConsentScope",
             "containsRawPiiPattern",
+            "recordSignedSafetyVeto",
         )
         self.get("ModelRegistry").require_functions(
+            "computeModelId",
             "registerModelVersion",
             "pinModelVersion",
             "promote",
             "resolve",
             "resolveVersion",
-            "computeModelId",
+            "resolvePinned",
             "versionHistoryCount",
             "versionHistoryAt",
         )

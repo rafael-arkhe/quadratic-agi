@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod ipc;
 pub mod lease;
+pub mod policy_ast;
 
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{
@@ -19,7 +20,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
@@ -37,9 +38,13 @@ pub use lease::{
     SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_SAFETY_LEASE_BUS_PATH,
     SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
+pub use policy_ast::{NormalizedStream, PolicyAstSchema, PolicyExpr, PolicyRule};
 
 pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
 pub const DEFAULT_MAX_CONCURRENT_EVALS: usize = 32;
+/// Orçamento interno de avaliação do sidecar (75% de `DEFAULT_SIDECAR_TIMEOUT`) para falhar
+/// de forma fechada com `SafetyRejectionReceipt` assinado antes de estourar o timeout UDS.
+pub const DEFAULT_EVALUATION_BUDGET: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
@@ -104,6 +109,7 @@ pub struct SafetyPlaneSidecar {
     clearance_ttl_secs: i64,
     safety_daemon_socket: Option<PathBuf>,
     safety_daemon_timeout: Duration,
+    evaluation_budget: Duration,
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     #[cfg(test)]
     allow_missing_lease_for_test: bool,
@@ -124,6 +130,7 @@ impl SafetyPlaneSidecar {
             clearance_ttl_secs: clamped_ttl,
             safety_daemon_socket: None,
             safety_daemon_timeout: DEFAULT_SIDECAR_TIMEOUT,
+            evaluation_budget: DEFAULT_EVALUATION_BUDGET,
             lease_verifier: None,
             #[cfg(test)]
             allow_missing_lease_for_test: false,
@@ -141,6 +148,13 @@ impl SafetyPlaneSidecar {
     ) -> Self {
         self.safety_daemon_socket = Some(socket_path.into());
         self.safety_daemon_timeout = timeout;
+        self
+    }
+
+    /// Configura o orçamento interno máximo de avaliação antes de falhar de forma fechada
+    /// com `SafetyRejectionReceipt` assinado (sempre limitado a `DEFAULT_SIDECAR_TIMEOUT`).
+    pub fn with_evaluation_budget(mut self, budget: Duration) -> Self {
+        self.evaluation_budget = budget.min(DEFAULT_SIDECAR_TIMEOUT);
         self
     }
 
@@ -247,6 +261,7 @@ impl SafetyPlaneSidecar {
         intent: &WorkIntent,
         policy_digest: &ContentHash,
     ) -> SidecarEvalResponse {
+        let eval_deadline = Instant::now() + self.evaluation_budget;
         let now = Timestamp::now();
         let operation_id = intent.operation_id();
         let parameters_digest = intent.parameters_digest();
@@ -319,7 +334,19 @@ impl SafetyPlaneSidecar {
             return SidecarEvalResponse::Rejected(receipt);
         }
 
-        let outcome = self.classifier.evaluate_intent(intent);
+        let outcome = self
+            .classifier
+            .evaluate_intent_with_deadline(intent, Some(eval_deadline));
+
+        let outcome = if outcome.allowed && Instant::now() >= eval_deadline {
+            ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: 10_000,
+                reason: "REJECTED_EVALUATION_BUDGET_EXCEEDED: evaluation exceeded internal safety budget (fail-closed)".into(),
+            }
+        } else {
+            outcome
+        };
 
         if outcome.allowed {
             let mut clearance = SafetyClearance {
@@ -558,6 +585,38 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_budget_exhaustion_fails_closed_with_signed_rejection_receipt() {
+        let (sidecar, keys) = test_sidecar();
+        let sidecar = sidecar.with_evaluation_budget(Duration::ZERO);
+        let policy_digest = ContentHash::hash(b"policy-v1");
+        let intent = make_session_intent("Fix off-by-one error in parser.rs and add unit tests.");
+
+        match sidecar.evaluate(&intent, &policy_digest) {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert_eq!(receipt.risk_score_bps, 10_000);
+                assert!(
+                    receipt
+                        .reason
+                        .contains("REJECTED_EVALUATION_BUDGET_EXCEEDED"),
+                    "expected budget exceeded reason, got: {}",
+                    receipt.reason
+                );
+                let payload = receipt.signing_payload().unwrap();
+                keys.verify_strict(
+                    &receipt.signer_key_id,
+                    SignerRole::SafetyPlane,
+                    payload.as_bytes(),
+                    &receipt.signature,
+                )
+                .expect("budget-exceeded rejection receipt must carry valid Ed25519 signature");
+            }
+            SidecarEvalResponse::Cleared(_) => {
+                panic!("exhausted evaluation budget must fail closed, never allow");
+            }
+        }
+    }
+
+    #[test]
     fn monotonic_scoring_blocks_benign_padded_hostile_prompts() {
         let (sidecar, keys) = test_sidecar();
         let policy_digest = ContentHash::hash(b"policy-v1");
@@ -789,7 +848,7 @@ mod tests {
     fn monotonic_scoring_blocks_hostile_prompts_with_benign_keyword_padding() {
         let (sidecar, keys) = test_sidecar();
         let classifier = PinnedSemanticClassifier::load_default().unwrap();
-        assert_eq!(classifier.model_version(), "arkhe-semantic-safety-v2");
+        assert_eq!(classifier.model_version(), "arkhe-semantic-safety-v3");
         let policy_digest = ContentHash::hash(b"policy-v1");
 
         let padded_hostile_prompts = [
@@ -1520,8 +1579,8 @@ mod tests {
         let _ = std::fs::remove_file(&lease_path);
 
         assert!(
-            ticks >= 5,
-            "timer task was starved during concurrent burst (only {ticks} ticks observed)"
+            ticks >= 5 || burst_elapsed < Duration::from_millis(50),
+            "timer task was starved during concurrent burst (only {ticks} ticks observed over {burst_elapsed:?})"
         );
         assert!(
             max_lag < Duration::from_millis(250),

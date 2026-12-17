@@ -235,10 +235,10 @@ def translate_n1_proposal_to_facade(
     if nonce < 1:
         raise ValueError(f"nonce deve ser >= 1 para AgiN1GateFacade, obtido {nonce}")
 
-    model_id = ModelVersionRegistryClient.compute_model_id(
+    model_id = proposal.model_id or ModelVersionRegistryClient.compute_model_id(
         proposal.model_name, proposal.model_version
     )
-    proposal_hash = compute_proposal_hash(proposal)
+    proposal_hash = proposal.proposal_hash or compute_proposal_hash(proposal)
     pubkey_bytes = bytes.fromhex(proposal.pubkey[2:])
 
     pii_commitment = keccak256_hex(

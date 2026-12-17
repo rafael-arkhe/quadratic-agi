@@ -7,7 +7,8 @@ contratos Solidity em `quadratic-agi`) e implanta via JSON-RPC a pilha canônica
 - `ModelRegistry`
 - `SafetyPlane`
 - `AgiN1GateFacade` (principal e uma instância fail-closed com `safetyPlane` sem bytecode
-  para validar `REJECTED_INDETERMINATE`).
+  para validar `REJECTED_INDETERMINATE`)
+- Opcionalmente `WormGraphReceiptAnchor` + `WormGraphN1Anchor`.
 """
 
 from __future__ import annotations
@@ -26,14 +27,19 @@ from pathlib import Path
 from typing import Any
 
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION
-from agi_core.copilot.propose import encode_tuple, private_key_to_address
+from agi_core.copilot.propose import (
+    encode_tuple,
+    private_key_to_address,
+    sign_digest_secp256k1,
+)
 from agi_core.copilot.schemas import (
+    REASON_SAFETY_VETO,
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
+    compute_model_id_keccak256,
     keccak256,
     keccak256_hex,
 )
-from agi_core.model_registry import ModelVersionRegistryClient
 
 # Conta #0 padrão do Anvil (uso exclusivo em testes locais e CI).
 ANVIL_ACCOUNT0_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -150,7 +156,7 @@ def _load_bytecode(out_dir: Path, sol_file: str, contract_name: str) -> str:
     return bytecode
 
 
-def ensure_agi_n1_artifacts(arkhe_chain_dir: Path) -> Path:
+def ensure_agi_n1_artifacts(arkhe_chain_dir: Path, *, include_anchor: bool = False) -> Path:
     """Garante que os artefatos compilados canônicos de `contracts/agievm/out` existam."""
     agievm_dir = arkhe_chain_dir / "contracts" / "agievm"
     out_dir = agievm_dir / "out"
@@ -161,6 +167,13 @@ def ensure_agi_n1_artifacts(arkhe_chain_dir: Path) -> Path:
         ("SafetyPlane.sol", "SafetyPlane"),
         ("AgiN1GateFacade.sol", "AgiN1GateFacade"),
     ]
+    if include_anchor:
+        required.extend(
+            [
+                ("WormGraphReceiptAnchor.sol", "WormGraphReceiptAnchor"),
+                ("WormGraphN1Anchor.sol", "WormGraphN1Anchor"),
+            ]
+        )
     if all((out_dir / sol / f"{name}.json").is_file() for sol, name in required):
         return out_dir
 
@@ -211,6 +224,49 @@ def _deploy(rpc_url: str, bytecode_hex: str, constructor_args: bytes = b"") -> s
     return address.lower()
 
 
+def record_signed_safety_veto(
+    rpc_url: str,
+    safety_plane_address: str,
+    proposal_hash: str,
+    *,
+    reason_code: str = REASON_SAFETY_VETO,
+    guardian_private_key: str = ANVIL_ACCOUNT0_PRIVATE_KEY,
+    chain_id: int = DEFAULT_CHAIN_ID,
+) -> str:
+    """Registra um `SAFETY_VETO` assinado irreversível no `SafetyPlane` real via JSON-RPC."""
+    guardian_addr = private_key_to_address(guardian_private_key)
+    guardian_pubkey = bytes.fromhex(guardian_addr[2:])
+    veto_digest = keccak256_hex(
+        encode_tuple(
+            [
+                (True, _enc_string("SAFETY_VETO")),
+                (False, _enc_uint(chain_id)),
+                (False, _enc_address(safety_plane_address)),
+                (False, _enc_bytes32(proposal_hash)),
+                (False, _enc_bytes32(reason_code)),
+            ]
+        )
+    )
+    signature = sign_digest_secp256k1(guardian_private_key, veto_digest)
+    calldata = (
+        "0x"
+        + (
+            _selector("recordSignedSafetyVeto(bytes32,bytes32,bytes,bytes,bytes32)")
+            + encode_tuple(
+                [
+                    (False, _enc_bytes32(proposal_hash)),
+                    (False, _enc_bytes32(reason_code)),
+                    (True, _enc_bytes(signature)),
+                    (True, _enc_bytes(guardian_pubkey)),
+                    (False, _enc_bytes32(SCHEME_ECDSA_SECP256K1)),
+                ]
+            )
+        ).hex()
+    )
+    _send_tx(rpc_url, to=safety_plane_address, data=calldata)
+    return veto_digest
+
+
 @dataclass(frozen=True)
 class RealAnvilEnvironment:
     """Instância real de Anvil com contratos AGIEVM/AGI-N1 canônicos de `arkhe-chain` implantados."""
@@ -220,22 +276,24 @@ class RealAnvilEnvironment:
     gate_address: str
     indeterminate_gate_address: str
     safety_plane_address: str
-    model_version_registry_address: str
+    model_registry_address: str
+    policy_registry_address: str
+    verifier_address: str
     policy_id: str
     policy_version: str
-    policy_registry_address: str = ""
-    verifier_address: str = ""
+    worm_graph_anchor_address: str | None = None
 
 
 @contextmanager
 def start_real_anvil_environment(
     *,
     arkhe_chain_dir: Path | None = None,
+    deploy_worm_graph_anchor: bool = False,
 ) -> Iterator[RealAnvilEnvironment]:
     """Sobe um processo `anvil` real em porta efêmera e implanta os contratos AGIEVM/AGI-N1 canônicos."""
     anvil_bin = _find_binary("anvil")
     chain_dir = arkhe_chain_dir or resolve_arkhe_chain_dir()
-    out_dir = ensure_agi_n1_artifacts(chain_dir)
+    out_dir = ensure_agi_n1_artifacts(chain_dir, include_anchor=deploy_worm_graph_anchor)
 
     port = _pick_ephemeral_port()
     rpc_url = f"http://127.0.0.1:{port}"
@@ -280,7 +338,7 @@ def start_real_anvil_environment(
             rpc_url, _load_bytecode(out_dir, "ModelRegistry.sol", "ModelRegistry")
         )
 
-        # Registra e fixa a versão exata canônica do modelo no ModelRegistry.
+        # Registra e pina a versão exata canônica do modelo no ModelRegistry.
         _send_tx(
             rpc_url,
             to=model_registry_addr,
@@ -310,12 +368,10 @@ def start_real_anvil_environment(
                 )
             ).hex(),
         )
-        model_id = ModelVersionRegistryClient.compute_model_id(
-            DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION
-        )
+        model_id = compute_model_id_keccak256(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION)
 
-        # Registra política ativa no AegisPolicyRegistry (versão 1, válida por 365 dias).
-        expires_at = int(time.time()) + (365 * 86_400)
+        # Registra política AEGIS ativa (expiração em +365 dias).
+        expires_at = int(time.time()) + (365 * 24 * 3600)
         _send_tx(
             rpc_url,
             to=policy_registry_addr,
@@ -329,13 +385,13 @@ def start_real_anvil_environment(
                         (False, _enc_uint(0)),  # RiskLevel.LOW
                         (False, _enc_bytes32(keccak256_hex(b"reset_session_token"))),
                         (False, _enc_uint(expires_at)),
-                        (False, _enc_bytes32(keccak256_hex(b"agi-n1-stage0-policy-meta"))),
+                        (False, _enc_bytes32(keccak256_hex(b"agi-n1-stage0-local-policy"))),
                     ]
                 )
             ).hex(),
         )
 
-        # Implanta SafetyPlane canônico e configura guardião, verificador, política ativa e modelo permitido.
+        # Implanta SafetyPlane canônico e vincula política ativa e modelo permitido.
         safety_plane_addr = _deploy(
             rpc_url,
             _load_bytecode(out_dir, "SafetyPlane.sol", "SafetyPlane"),
@@ -407,6 +463,7 @@ def start_real_anvil_environment(
                 + encode_tuple([(False, _enc_address(gate_addr))])
             ).hex(),
         )
+        signer_pubkey_bytes = bytes.fromhex(ANVIL_ACCOUNT0_ADDRESS[2:])
         _send_tx(
             rpc_url,
             to=gate_addr,
@@ -421,7 +478,6 @@ def start_real_anvil_environment(
                 )
             ).hex(),
         )
-        signer_pubkey_bytes = bytes.fromhex(ANVIL_ACCOUNT0_ADDRESS[2:])
         _send_tx(
             rpc_url,
             to=gate_addr,
@@ -438,6 +494,42 @@ def start_real_anvil_environment(
             ).hex(),
         )
 
+        worm_graph_anchor_addr: str | None = None
+        if deploy_worm_graph_anchor:
+            receipt_anchor_addr = _deploy(
+                rpc_url,
+                _load_bytecode(out_dir, "WormGraphReceiptAnchor.sol", "WormGraphReceiptAnchor"),
+            )
+            worm_graph_anchor_addr = _deploy(
+                rpc_url,
+                _load_bytecode(out_dir, "WormGraphN1Anchor.sol", "WormGraphN1Anchor"),
+                encode_tuple(
+                    [
+                        (False, _enc_address(receipt_anchor_addr)),
+                        (False, _enc_address(verifier_addr)),
+                        (False, _enc_address(safety_plane_addr)),
+                        (False, _enc_address(gate_addr)),
+                    ]
+                ),
+            )
+            _send_tx(
+                rpc_url,
+                to=receipt_anchor_addr,
+                data="0x"
+                + (
+                    _selector("setActionGate(address)")
+                    + encode_tuple([(False, _enc_address(worm_graph_anchor_addr))])
+                ).hex(),
+            )
+            _send_tx(
+                rpc_url,
+                to=gate_addr,
+                data="0x"
+                + (
+                    _selector("setWormGraphN1Anchor(address)")
+                    + encode_tuple([(False, _enc_address(worm_graph_anchor_addr))])
+                ).hex(),
+            )
         # Implanta um segundo AgiN1GateFacade apontando para endereço sem bytecode no SafetyPlane
         # para exercitar a rota fail-closed real `REJECTED_INDETERMINATE`.
         indeterminate_gate_addr = _deploy(
@@ -478,11 +570,12 @@ def start_real_anvil_environment(
             gate_address=gate_addr,
             indeterminate_gate_address=indeterminate_gate_addr,
             safety_plane_address=safety_plane_addr,
-            model_version_registry_address=model_registry_addr,
-            policy_id=DEFAULT_POLICY_ID,
-            policy_version=DEFAULT_POLICY_VERSION,
+            model_registry_address=model_registry_addr,
             policy_registry_address=policy_registry_addr,
             verifier_address=verifier_addr,
+            policy_id=DEFAULT_POLICY_ID,
+            policy_version=DEFAULT_POLICY_VERSION,
+            worm_graph_anchor_address=worm_graph_anchor_addr,
         )
     finally:
         proc.terminate()

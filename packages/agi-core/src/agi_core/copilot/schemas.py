@@ -117,17 +117,36 @@ def keccak256_hex(data: bytes) -> str:
     return "0x" + keccak256(data).hex()
 
 
-# Códigos canônicos de decisão alinhados a `ReasonCodes.sol` em `arkhe-chain`.
+def compute_model_id_keccak256(model_name: str, model_version: str) -> str:
+    """Deriva `modelId = keccak256(abi.encode(modelName, modelVersion))` alinhado a `ModelRegistry.sol`."""
+    name_bytes = model_name.encode("utf-8")
+    ver_bytes = model_version.encode("utf-8")
+
+    def _pad32(raw: bytes) -> bytes:
+        rem = len(raw) % 32
+        return raw if rem == 0 else raw + (b"\x00" * (32 - rem))
+
+    enc_name = len(name_bytes).to_bytes(32, "big") + _pad32(name_bytes)
+    enc_ver = len(ver_bytes).to_bytes(32, "big") + _pad32(ver_bytes)
+    offset_name = (64).to_bytes(32, "big")
+    offset_ver = (64 + len(enc_name)).to_bytes(32, "big")
+    return keccak256_hex(offset_name + offset_ver + enc_name + enc_ver)
+
+
+# Códigos canônicos de decisão alinhados a `ReasonCodes.sol` e `AgiN1GateFacade.sol` em `arkhe-chain`.
 REASON_APPROVED = keccak256_hex(b"APPROVED")
 REASON_REJECTED_INVALID_SIGNATURE = keccak256_hex(b"REJECTED_INVALID_SIGNATURE")
+REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME = keccak256_hex(
+    b"REJECTED_UNSUPPORTED_SIGNATURE_SCHEME"
+)
 REASON_REJECTED_UNAUTHORIZED_SIGNER = keccak256_hex(b"REJECTED_UNAUTHORIZED_SIGNER")
 REASON_REJECTED_REPLAY_NONCE = keccak256_hex(b"REJECTED_REPLAY_NONCE")
-REASON_REJECTED_UNKNOWN_MODEL = keccak256_hex(b"REJECTED_UNKNOWN_MODEL")
 REASON_REJECTED_MODEL_NOT_PINNED = keccak256_hex(b"REJECTED_MODEL_NOT_PINNED")
+REASON_REJECTED_UNKNOWN_MODEL = keccak256_hex(b"REJECTED_UNKNOWN_MODEL")
 REASON_REJECTED_SAFETY_VETO = keccak256_hex(b"REJECTED_SAFETY_VETO")
-REASON_SAFETY_VETO = keccak256_hex(b"SAFETY_VETO")
 REASON_REJECTED_SAFETY_PLANE = keccak256_hex(b"REJECTED_SAFETY_PLANE")
 REASON_REJECTED_COMPLIANCE_VIOLATION = keccak256_hex(b"REJECTED_COMPLIANCE_VIOLATION")
+REASON_SAFETY_VETO = keccak256_hex(b"SAFETY_VETO")
 REASON_REJECTED_POLICY_VIOLATION = keccak256_hex(b"REJECTED_POLICY_VIOLATION")
 REASON_REJECTED_INSUFFICIENT_EVIDENCE = keccak256_hex(b"REJECTED_INSUFFICIENT_EVIDENCE")
 REASON_REJECTED_INDETERMINATE = keccak256_hex(b"REJECTED_INDETERMINATE")
@@ -137,14 +156,15 @@ SCHEME_ECDSA_SECP256K1 = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_CODE_LABELS: dict[str, str] = {
     REASON_APPROVED: "APPROVED",
     REASON_REJECTED_INVALID_SIGNATURE: "REJECTED_INVALID_SIGNATURE",
+    REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME: "REJECTED_UNSUPPORTED_SIGNATURE_SCHEME",
     REASON_REJECTED_UNAUTHORIZED_SIGNER: "REJECTED_UNAUTHORIZED_SIGNER",
     REASON_REJECTED_REPLAY_NONCE: "REJECTED_REPLAY_NONCE",
-    REASON_REJECTED_UNKNOWN_MODEL: "REJECTED_UNKNOWN_MODEL",
     REASON_REJECTED_MODEL_NOT_PINNED: "REJECTED_MODEL_NOT_PINNED",
+    REASON_REJECTED_UNKNOWN_MODEL: "REJECTED_UNKNOWN_MODEL",
     REASON_REJECTED_SAFETY_VETO: "REJECTED_SAFETY_VETO",
-    REASON_SAFETY_VETO: "SAFETY_VETO",
     REASON_REJECTED_SAFETY_PLANE: "REJECTED_SAFETY_PLANE",
     REASON_REJECTED_COMPLIANCE_VIOLATION: "REJECTED_COMPLIANCE_VIOLATION",
+    REASON_SAFETY_VETO: "SAFETY_VETO",
     REASON_REJECTED_POLICY_VIOLATION: "REJECTED_POLICY_VIOLATION",
     REASON_REJECTED_INSUFFICIENT_EVIDENCE: "REJECTED_INSUFFICIENT_EVIDENCE",
     REASON_REJECTED_INDETERMINATE: "REJECTED_INDETERMINATE",
@@ -235,8 +255,57 @@ def decode_reason_label(reason_code: str) -> str:
 
 
 @dataclass(frozen=True)
+class ComplianceContext:
+    """Contexto de conformidade M6 alinhado a `AgiN1GateFacade.ComplianceContext`."""
+
+    consent_scope: str = ZERO_BYTES32
+    pii_commitment: str = ZERO_BYTES32
+    regulatory_trail_hash: str = ZERO_BYTES32
+    pii_exposed: bool = False
+    pii_sanitized: bool = True
+    decree13135_human_oversight: bool = True
+    lgpd_anonymization_opinion: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "consent_scope", normalize_bytes32(self.consent_scope, "consent_scope")
+        )
+        object.__setattr__(
+            self, "pii_commitment", normalize_bytes32(self.pii_commitment, "pii_commitment")
+        )
+        object.__setattr__(
+            self,
+            "regulatory_trail_hash",
+            normalize_bytes32(self.regulatory_trail_hash, "regulatory_trail_hash"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "consent_scope": self.consent_scope,
+            "pii_commitment": self.pii_commitment,
+            "regulatory_trail_hash": self.regulatory_trail_hash,
+            "pii_exposed": self.pii_exposed,
+            "pii_sanitized": self.pii_sanitized,
+            "decree13135_human_oversight": self.decree13135_human_oversight,
+            "lgpd_anonymization_opinion": self.lgpd_anonymization_opinion,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ComplianceContext:
+        return cls(
+            consent_scope=str(data.get("consent_scope", ZERO_BYTES32)),
+            pii_commitment=str(data.get("pii_commitment", ZERO_BYTES32)),
+            regulatory_trail_hash=str(data.get("regulatory_trail_hash", ZERO_BYTES32)),
+            pii_exposed=bool(data.get("pii_exposed", False)),
+            pii_sanitized=bool(data.get("pii_sanitized", True)),
+            decree13135_human_oversight=bool(data.get("decree13135_human_oversight", True)),
+            lgpd_anonymization_opinion=bool(data.get("lgpd_anonymization_opinion", False)),
+        )
+
+
+@dataclass(frozen=True)
 class N1Proposal:
-    """Proposta estruturada gerada pelo copiloto N1 para avaliação em `ActionGate`."""
+    """Proposta estruturada gerada pelo copiloto N1 para avaliação em `AgiN1GateFacade`."""
 
     proposal_id: str
     ticket_ref: str
@@ -254,6 +323,9 @@ class N1Proposal:
     pubkey: str = ZERO_ADDRESS
     signature_scheme: str = SCHEME_ECDSA_SECP256K1
     scenario: str = "approved"
+    proposal_hash: str = ""
+    model_id: str = ""
+    nonce: int = 0
     action_type_hash: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -275,10 +347,11 @@ class N1Proposal:
             raise ValueError(
                 f"evidence_coverage fora do intervalo [0, {MAX_BPS}]: {self.evidence_coverage}"
             )
+        if self.nonce < 0:
+            raise ValueError(f"nonce não pode ser negativo: {self.nonce}")
 
-        object.__setattr__(
-            self, "context_hash", normalize_bytes32(self.context_hash, "context_hash")
-        )
+        norm_context_hash = normalize_bytes32(self.context_hash, "context_hash")
+        object.__setattr__(self, "context_hash", norm_context_hash)
         object.__setattr__(
             self,
             "evidence_refs",
@@ -294,6 +367,18 @@ class N1Proposal:
         object.__setattr__(
             self, "action_type_hash", keccak256_hex(self.action_type.encode("utf-8"))
         )
+        resolved_proposal_hash = (
+            normalize_bytes32(self.proposal_hash, "proposal_hash")
+            if self.proposal_hash
+            else keccak256_hex(f"proposal:{self.proposal_id}:{norm_context_hash}".encode())
+        )
+        object.__setattr__(self, "proposal_hash", resolved_proposal_hash)
+        resolved_model_id = (
+            normalize_bytes32(self.model_id, "model_id")
+            if self.model_id
+            else compute_model_id_keccak256(self.model_name, self.model_version)
+        )
+        object.__setattr__(self, "model_id", resolved_model_id)
 
         # Salvaguarda LGPD / Decreto 13.135/2026: bloqueia PII em texto claro no payload.
         payload_text = self.payload.decode("utf-8", errors="replace")
@@ -306,7 +391,9 @@ class N1Proposal:
     def to_dict(self) -> dict[str, Any]:
         return {
             "proposal_id": self.proposal_id,
+            "proposal_hash": self.proposal_hash,
             "ticket_ref": self.ticket_ref,
+            "model_id": self.model_id,
             "model_name": self.model_name,
             "model_version": self.model_version,
             "context_hash": self.context_hash,
@@ -321,6 +408,7 @@ class N1Proposal:
             "consent_scope": self.consent_scope,
             "pubkey": self.pubkey,
             "signature_scheme": self.signature_scheme,
+            "nonce": self.nonce,
             "scenario": self.scenario,
         }
 
@@ -365,7 +453,7 @@ class SafetyDecision:
 
 @dataclass(frozen=True)
 class OnChainReceipt:
-    """Recibo selado on-chain pelo contrato `AgiN1ActionGate` com 14 campos de `SealedReceipt`."""
+    """Recibo selado on-chain pelo contrato `AgiN1GateFacade` com 18 campos de `SealedReceipt`."""
 
     approved: bool
     decision_code: str
