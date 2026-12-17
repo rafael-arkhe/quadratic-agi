@@ -465,7 +465,7 @@ dependencies = [
 [[package]]
 name = "arkhe-health"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=2c7c96cb364e222a035395651a3e5b111caa56fd#2c7c96cb364e222a035395651a3e5b111caa56fd"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d309bea9143fff9d5faa5d44f1fb9a5f31660ede#d309bea9143fff9d5faa5d44f1fb9a5f31660ede"
 dependencies = [
  "async-trait",
  "serde",
@@ -813,7 +813,7 @@ dependencies = [
 [[package]]
 name = "arkhe-supervisor"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=2c7c96cb364e222a035395651a3e5b111caa56fd#2c7c96cb364e222a035395651a3e5b111caa56fd"
+source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev=d309bea9143fff9d5faa5d44f1fb9a5f31660ede#d309bea9143fff9d5faa5d44f1fb9a5f31660ede"
 dependencies = [
  "arkhe-health",
  "tokio",

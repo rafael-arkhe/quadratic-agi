@@ -1212,7 +1212,7 @@ impl DaemonService {
         self
     }
 
-    /// Avalia a prontidão das dependências críticas do daemon (`trust_root`, `kms_signer`, `daemon_loop`).
+    /// Avalia a prontidão das dependências críticas do daemon (`safety_plane`, `trust_root`, `kms_signer`, `daemon_loop`).
     pub async fn health_response(&self) -> arkhe_health::ipc::HealthIpcResponse {
         struct KmsHealthCheck(Arc<dyn WorkerSigner>);
 
@@ -1227,19 +1227,39 @@ impl DaemonService {
             }
         }
 
+        struct SafetyPlaneHealthCheck(Arc<dyn AsyncSafetyPlane>);
+
+        #[async_trait]
+        impl arkhe_health::HealthCheck for SafetyPlaneHealthCheck {
+            fn name(&self) -> &str {
+                "safety_plane"
+            }
+
+            async fn check(&self) -> arkhe_health::ComponentStatus {
+                match self.0.check_health().await {
+                    Ok(resp) => arkhe_health::ComponentStatus::from_ready(resp.ready),
+                    Err(_) => arkhe_health::ComponentStatus::Unavailable,
+                }
+            }
+        }
+
         let trust_root_ok = self.keys.get(JULES_MODULE_ID).is_some()
             && self.keys.has_role(SignerRole::SafetyPlane)
             && self.keys.pinned_model_weights_hash() != ContentHash::ZERO;
-        let registry = arkhe_health::HealthRegistry::new("arkhe-jules-daemon")
-            .with_check(arkhe_health::SyncHealthCheck::new(
+        let registry = arkhe_health::HealthRegistry::fail_closed("arkhe-jules-daemon")
+            .require_gates(["safety_plane"])
+            .with_mandatory_check(SafetyPlaneHealthCheck(Arc::clone(&self.safety_plane)))
+            .with_auxiliary_check(arkhe_health::SyncHealthCheck::new(
                 "trust_root",
                 move || trust_root_ok,
             ))
-            .with_check(KmsHealthCheck(Arc::clone(&self.worker_signer)))
-            .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
+            .with_auxiliary_check(KmsHealthCheck(Arc::clone(&self.worker_signer)))
+            .with_auxiliary_check(arkhe_health::heartbeat::HeartbeatCheck::new(
                 "daemon_loop",
                 Arc::clone(&self.heartbeat),
-            ));
+            ))
+            .build()
+            .expect("portão obrigatório safety_plane registrado no daemon");
         arkhe_health::ipc::HealthIpcResponse::from_report(registry.readiness().await)
     }
 

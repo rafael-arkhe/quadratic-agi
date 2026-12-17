@@ -106,13 +106,21 @@ pub fn bind_sidecar_unix_listener(socket_path: &Path) -> Result<UnixListener, Si
     Ok(listener)
 }
 
-/// Constrói o `HealthRegistry` padrão do sidecar semântico (somente IPC Unix, sem TCP).
+/// Constrói o `HealthRegistry` fail-closed do sidecar semântico (somente IPC Unix, sem TCP),
+/// exigindo explicitamente o portão obrigatório `safety_epoch_lease`.
 pub fn build_sidecar_health_registry(sidecar: &Arc<SafetyPlaneSidecar>) -> HealthRegistry {
-    let sidecar_check = Arc::clone(sidecar);
-    HealthRegistry::new("arkhe-jules-safety-sidecar")
-        .with_check(SyncHealthCheck::new("classifier", move || {
-            sidecar_check.is_classifier_ready() && !sidecar_check.key_id().is_empty()
+    let classifier_sidecar = Arc::clone(sidecar);
+    let lease_sidecar = Arc::clone(sidecar);
+    HealthRegistry::fail_closed("arkhe-jules-safety-sidecar")
+        .require_gates(["safety_epoch_lease"])
+        .with_mandatory_check(SyncHealthCheck::new("safety_epoch_lease", move || {
+            lease_sidecar.is_lease_ready()
         }))
+        .with_auxiliary_check(SyncHealthCheck::new("classifier", move || {
+            classifier_sidecar.is_classifier_ready() && !classifier_sidecar.key_id().is_empty()
+        }))
+        .build()
+        .expect("portão obrigatório safety_epoch_lease registrado no sidecar")
 }
 
 async fn handle_sidecar_connection(
@@ -370,5 +378,148 @@ impl AsyncSafetyPlane for UnixSafetyPlaneClient {
 
     async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError> {
         UnixSafetyPlaneClient::check_health(self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classifier::PinnedSemanticClassifier;
+    use crate::lease::{
+        SafetyEpochLease, SafetyEpochLeaseVerifier, SharedMemoryLeaseBus,
+        DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    };
+    use arkhe_health::ComponentStatus;
+    use arkhe_jules_core::Timestamp;
+    use ed25519_dalek::SigningKey;
+
+    fn write_lease(
+        lease_path: &Path,
+        key_id: &str,
+        lease_key: &SigningKey,
+        issued_at_unix_secs: u64,
+        ttl_secs: u64,
+    ) {
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 1,
+            juno_block_height: 1_000,
+            juno_block_time_secs: issued_at_unix_secs,
+            juno_block_hash: "juno_hash_ipc_test".into(),
+            evm_proof_hash: "ab".repeat(32),
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs,
+            ttl_secs,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with(key_id, lease_key);
+        SharedMemoryLeaseBus::new(lease_path)
+            .write_lease(&lease)
+            .expect("gravar lease assinado no barramento");
+    }
+
+    #[tokio::test]
+    async fn ipc_health_returns_not_ready_when_lease_missing_or_expired() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-sidecar-ipc-lease-gate-{}-{}",
+            std::process::id(),
+            Timestamp::now().0
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let auth = Arc::new(PeerAuthPolicy::current_process_uid().unwrap());
+
+        // 1. Sem verificador de lease configurado: deve falhar fechado (ready = false).
+        let missing_socket = dir.join("missing-lease.sock");
+        let missing_sidecar = Arc::new(SafetyPlaneSidecar::new(
+            "safety-plane-missing-lease",
+            SigningKey::from_bytes(&[0x31u8; 32]),
+            PinnedSemanticClassifier::load_default().unwrap(),
+            60,
+        ));
+        let missing_listener = bind_sidecar_unix_listener(&missing_socket).unwrap();
+        let (missing_trigger, missing_shutdown) = ShutdownToken::pair();
+        let missing_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
+            missing_listener,
+            missing_sidecar,
+            Arc::clone(&auth),
+            missing_shutdown,
+            Duration::from_secs(2),
+        ));
+
+        let missing_client = UnixSafetyPlaneClient::new(&missing_socket, Duration::from_secs(2));
+        let missing_resp = missing_client.check_health().await.unwrap();
+        assert!(!missing_resp.ready);
+        assert_eq!(missing_resp.status, ComponentStatus::Unavailable);
+        assert_eq!(
+            missing_resp.components.get("safety_epoch_lease"),
+            Some(&ComponentStatus::Unavailable)
+        );
+        missing_trigger.trigger();
+        let _ = missing_handle.await;
+
+        // 2. Com verificador configurado, mas lease expirado no barramento: deve falhar fechado.
+        let lease_path = dir.join("lease.json");
+        let lease_key = SigningKey::from_bytes(&[0x32u8; 32]);
+        let now = Timestamp::now().0 as u64;
+        write_lease(
+            &lease_path,
+            "ipc-lease-key-1",
+            &lease_key,
+            now.saturating_sub(600),
+            60,
+        );
+        let verifier = Arc::new(
+            SafetyEpochLeaseVerifier::with_single_key("ipc-lease-key-1", lease_key.verifying_key())
+                .with_bus(SharedMemoryLeaseBus::new(&lease_path)),
+        );
+        let lease_socket = dir.join("expired-lease.sock");
+        let lease_sidecar = Arc::new(
+            SafetyPlaneSidecar::new(
+                "safety-plane-expired-lease",
+                SigningKey::from_bytes(&[0x33u8; 32]),
+                PinnedSemanticClassifier::load_default().unwrap(),
+                60,
+            )
+            .with_lease_verifier(verifier),
+        );
+        let lease_listener = bind_sidecar_unix_listener(&lease_socket).unwrap();
+        let (lease_trigger, lease_shutdown) = ShutdownToken::pair();
+        let lease_handle = tokio::spawn(run_sidecar_unix_server_with_shutdown(
+            lease_listener,
+            lease_sidecar,
+            auth,
+            lease_shutdown,
+            Duration::from_secs(2),
+        ));
+
+        let lease_client = UnixSafetyPlaneClient::new(&lease_socket, Duration::from_secs(2));
+        let expired_resp = lease_client.check_health().await.unwrap();
+        assert!(!expired_resp.ready);
+        assert_eq!(expired_resp.status, ComponentStatus::Unavailable);
+        assert_eq!(
+            expired_resp.components.get("safety_epoch_lease"),
+            Some(&ComponentStatus::Unavailable)
+        );
+
+        // 3. Após renovação com lease nominal válido, readiness deve voltar para ready = true.
+        write_lease(&lease_path, "ipc-lease-key-1", &lease_key, now, 120);
+        let ready_resp = lease_client.check_health().await.unwrap();
+        assert!(ready_resp.ready);
+        assert_eq!(ready_resp.status, ComponentStatus::Ready);
+        assert_eq!(
+            ready_resp.components.get("safety_epoch_lease"),
+            Some(&ComponentStatus::Ready)
+        );
+
+        lease_trigger.trigger();
+        let _ = lease_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

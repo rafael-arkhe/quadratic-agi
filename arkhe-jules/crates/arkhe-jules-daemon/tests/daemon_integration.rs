@@ -20,9 +20,10 @@ use arkhe_jules_kernel::{
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
-    bind_sidecar_unix_listener, default_model_weights_hash, SafetyEpochLease,
-    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalRequest,
-    SidecarEvalResponse, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    bind_sidecar_unix_listener, build_sidecar_health_registry, default_model_weights_hash,
+    HealthIpcRequest, HealthIpcResponse, SafetyEpochLease, SafetyEpochLeaseVerifier,
+    SafetyPlaneSidecar, SharedMemoryLeaseBus, SidecarEvalResponse, SidecarIpcRequest,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
 };
 use arkhe_jules_verifier::{DiffVerifier, VerificationRequest, VerifierError};
 use arkhe_jules_worker::{
@@ -321,9 +322,6 @@ fn spawn_safety_plane_server(
             };
             let sidecar_ref = sidecar.clone();
             tokio::spawn(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
                 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
                 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -336,27 +334,42 @@ fn spawn_safety_plane_server(
                 if n == 0 || n > MAX_IPC_FRAME_BYTES {
                     return;
                 }
-                let Ok(req) = decode_json_line::<SidecarEvalRequest>(&req_line) else {
+                let Ok(ipc_req) = decode_json_line::<SidecarIpcRequest>(&req_line) else {
                     return;
                 };
-                let resp = if force_veto {
-                    SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
-                        operation_id: req.intent.operation_id(),
-                        parameters_digest: req.intent.parameters_digest(),
-                        policy_digest: req.policy_digest,
-                        model_weights_hash: default_model_weights_hash(),
-                        risk_score_bps: 9900,
-                        reason: "vetoed by independent safety plane".into(),
-                        issued_at: Timestamp::now(),
-                        signer_key_id: SAFETY_PLANE_ID.into(),
-                        signature: vec![],
-                    })
-                } else {
-                    sidecar_ref.evaluate(&req.intent, &req.policy_digest)
-                };
-                if let Ok(resp_line) = encode_json_line(&resp) {
-                    let _ = write_half.write_all(&resp_line).await;
-                    let _ = write_half.flush().await;
+                match ipc_req {
+                    SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
+                        let health = build_sidecar_health_registry(&sidecar_ref);
+                        let resp = HealthIpcResponse::from_report(health.readiness().await);
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                    SidecarIpcRequest::Evaluate(req) => {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let resp = if force_veto {
+                            SidecarEvalResponse::Rejected(SafetyRejectionReceipt {
+                                operation_id: req.intent.operation_id(),
+                                parameters_digest: req.intent.parameters_digest(),
+                                policy_digest: req.policy_digest,
+                                model_weights_hash: default_model_weights_hash(),
+                                risk_score_bps: 9900,
+                                reason: "vetoed by independent safety plane".into(),
+                                issued_at: Timestamp::now(),
+                                signer_key_id: SAFETY_PLANE_ID.into(),
+                                signature: vec![],
+                            })
+                        } else {
+                            sidecar_ref.evaluate(&req.intent, &req.policy_digest)
+                        };
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
                 }
             });
         }
@@ -1976,23 +1989,46 @@ fn spawn_concurrent_safety_plane_server(
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            if let Some(ref tx) = on_accept {
-                let _ = tx.send(());
-            }
             let sidecar_ref = sidecar.clone();
+            let on_accept_ref = on_accept.clone();
             tokio::spawn(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                use arkhe_safety_protocol::{decode_json_line, encode_json_line};
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+                let (read_half, mut write_half) = stream.split();
+                let mut reader = BufReader::new(read_half.take((MAX_IPC_FRAME_BYTES + 1) as u64));
+                let mut req_line = String::new();
+                let Ok(n) = reader.read_line(&mut req_line).await else {
+                    return;
+                };
+                if n == 0 || n > MAX_IPC_FRAME_BYTES {
+                    return;
                 }
-                let Ok(req_bytes) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES).await else {
+                let Ok(ipc_req) = decode_json_line::<SidecarIpcRequest>(&req_line) else {
                     return;
                 };
-                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&req_bytes) else {
-                    return;
-                };
-                let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest);
-                if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-                    let _ = write_frame(&mut stream, &resp_bytes, MAX_IPC_FRAME_BYTES).await;
+                match ipc_req {
+                    SidecarIpcRequest::Health(HealthIpcRequest::Health) => {
+                        let health = build_sidecar_health_registry(&sidecar_ref);
+                        let resp = HealthIpcResponse::from_report(health.readiness().await);
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                    SidecarIpcRequest::Evaluate(req) => {
+                        if let Some(ref tx) = on_accept_ref {
+                            let _ = tx.send(());
+                        }
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let resp = sidecar_ref.evaluate(&req.intent, &req.policy_digest);
+                        if let Ok(resp_line) = encode_json_line(&resp) {
+                            let _ = write_half.write_all(&resp_line).await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
                 }
             });
         }
@@ -3990,5 +4026,80 @@ async fn verify_diff_error_marks_journal_failed() {
     assert_eq!(
         sqlite.get_status(&intent.operation_id()).unwrap(),
         Some(Status::Failed)
+    );
+}
+
+#[tokio::test]
+async fn daemon_health_returns_not_ready_when_sidecar_down_or_unready() {
+    // 1. Sidecar inacessível (socket ausente): daemon deve retornar ready = false.
+    let env_down = TestEnv::new("health-sidecar-down");
+    let missing_socket = env_down
+        .safety_plane_socket_path
+        .with_extension("missing.sock");
+    let _ = std::fs::remove_file(&missing_socket);
+    let down_client: Arc<dyn AsyncSafetyPlane> = Arc::new(UnixSafetyPlaneClient::new(
+        &missing_socket,
+        Duration::from_millis(250),
+    ));
+    let service_down = env_down
+        .build_service_with_options(
+            env_down.executor.clone(),
+            Some(down_client),
+            ReviewPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let down_health = service_down.health_response().await;
+    assert!(!down_health.ready);
+    assert_eq!(
+        down_health.components.get("safety_plane"),
+        Some(&arkhe_health::ComponentStatus::Unavailable)
+    );
+
+    // 2. Sidecar em execução, porém com SafetyEpochLease expirado: daemon deve retornar ready = false.
+    let env_unready = TestEnv::new("health-sidecar-unready");
+    let lease_key = SigningKey::from_bytes(&[60u8; 32]);
+    let now = Timestamp::now().0 as u64;
+    let mut expired_lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 1_000,
+        juno_block_time_secs: now.saturating_sub(600),
+        juno_block_hash: "juno_hash_expired".into(),
+        evm_proof_hash: "cd".repeat(32),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now.saturating_sub(600),
+        ttl_secs: 60,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    expired_lease.sign_with("juno-validator-daemon-test-1", &lease_key);
+    SharedMemoryLeaseBus::new(&env_unready.lease_path)
+        .write_lease(&expired_lease)
+        .unwrap();
+
+    let service_unready = env_unready.build_service().await.unwrap();
+    let unready_health = service_unready.health_response().await;
+    assert!(!unready_health.ready);
+    assert_eq!(
+        unready_health.components.get("safety_plane"),
+        Some(&arkhe_health::ComponentStatus::Unavailable)
+    );
+
+    // 3. Após renovar o lease nominal no barramento, o daemon volta a ready = true.
+    write_nominal_lease(
+        &env_unready.lease_path,
+        "juno-validator-daemon-test-1",
+        &lease_key,
+    );
+    let ready_health = service_unready.health_response().await;
+    assert!(ready_health.ready);
+    assert_eq!(
+        ready_health.components.get("safety_plane"),
+        Some(&arkhe_health::ComponentStatus::Ready)
     );
 }
