@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "3e9fa3a873cc7cb21d7c8869f0120b06cc0fd37c210869d9e1f572c0c4e528b8",
+      "abi_sha256": "d603061cf86e151cf13526b28df80902496ffb0e5057dea905a8d8066e050211",
       "file": "ActionGate.json",
-      "file_sha256": "c3a29066011de9a156904a45d274cb246aa113fb064a83ea190f89da12a3ec60"
+      "file_sha256": "5c440775629ea7b969b01bfd5c13fe49c3a76f607e6ce5959f75b7eb87dc8f50"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -26,9 +26,9 @@
       "file_sha256": "de6e103c0aa46696dcc5694b90d9f3d35b98aa2319dded4831b9d742201ebe7a"
     },
     "SafetyPlane": {
-      "abi_sha256": "aba6a127d2d043a11db3172509787109d281210bc5045d2dfa1998fa1f201009",
+      "abi_sha256": "046792de84b1819f7db546e8d96c418623e165f8cc9212aaeabe77c402dd753a",
       "file": "SafetyPlane.json",
-      "file_sha256": "79eeaaab03c96e232eb205b3569a261c1e07487d8701fcba92f93ba4f3d21be4"
+      "file_sha256": "41cd0dbb0670c9bc9135cc06e802db9b2090750e8327a0455ecbed8ba154ecf7"
     },
     "WavsSgxTeeVerifier": {
       "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",

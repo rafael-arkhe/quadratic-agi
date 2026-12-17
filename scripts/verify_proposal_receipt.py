@@ -230,79 +230,87 @@ def verify_receipt(
             elif tx_receipt.get("status") != "0x1":
                 errors.append(f"Transação falhou on-chain (status={tx_receipt.get('status')!r})")
             else:
-                block_hex = hex(int(receipt["block_number"]))
-                logs = _json_rpc(
-                    rpc_url,
-                    "eth_getLogs",
-                    [
-                        {
-                            "address": sealed.gate_address,
-                            "fromBlock": block_hex,
-                            "toBlock": block_hex,
-                            "topics": [
-                                AGI_N1_RECEIPT_SEALED_TOPIC0,
-                                declared_hash,
-                                sealed.proposal_hash,
-                                sealed.decision_code,
-                            ],
-                        }
-                    ],
-                    timeout_secs=timeout_secs,
-                )
-                if not isinstance(logs, list) or not logs:
+                matched_log = None
+                for entry in tx_receipt.get("logs") or []:
+                    topics = entry.get("topics") or []
+                    if (
+                        topics
+                        and str(entry.get("address", "")).lower() == sealed.gate_address
+                        and str(topics[0]).lower() == AGI_N1_RECEIPT_SEALED_TOPIC0
+                    ):
+                        matched_log = entry
+                        break
+
+                if matched_log is None and "block_number" in receipt:
+                    block_hex = hex(int(receipt["block_number"]))
+                    logs = _json_rpc(
+                        rpc_url,
+                        "eth_getLogs",
+                        [
+                            {
+                                "address": sealed.gate_address,
+                                "fromBlock": block_hex,
+                                "toBlock": block_hex,
+                                "topics": [
+                                    AGI_N1_RECEIPT_SEALED_TOPIC0,
+                                    declared_hash,
+                                    sealed.proposal_hash,
+                                    sealed.decision_code,
+                                ],
+                            }
+                        ],
+                        timeout_secs=timeout_secs,
+                    )
+                    if isinstance(logs, list):
+                        for entry in logs:
+                            if str(entry.get("transactionHash", "")).lower() == tx_hash:
+                                matched_log = entry
+                                break
+
+                if matched_log is None:
                     errors.append("Evento on-chain AgiN1ReceiptSealed não encontrado para o recibo")
                 else:
-                    matched_log = None
-                    for entry in logs:
-                        if str(entry.get("transactionHash", "")).lower() == tx_hash:
-                            matched_log = entry
-                            break
-                    if matched_log is None:
-                        errors.append(
-                            f"Log AgiN1ReceiptSealed não corresponde ao tx_hash declarado ({tx_hash})"
-                        )
-                    else:
-                        decoded = decode_agi_n1_receipt_sealed_log(matched_log)
-                        comparisons = (
-                            ("receipt_hash", declared_hash, decoded["receipt_hash"]),
-                            ("proposal_hash", sealed.proposal_hash, decoded["proposal_hash"]),
-                            ("decision_code", sealed.decision_code, decoded["decision_code"]),
-                            ("model_id", sealed.model_id, decoded["model_id"]),
-                            ("model_name", sealed.model_name, decoded["model_name"]),
-                            ("model_version", sealed.model_version, decoded["model_version"]),
-                            ("policy_id", sealed.policy_id, decoded["policy_id"]),
-                            ("policy_version", sealed.policy_version, decoded["policy_version"]),
-                            (
-                                "evidence_coverage",
-                                sealed.evidence_coverage,
-                                decoded["evidence_coverage"],
-                            ),
-                            ("risk_score", sealed.risk_score, decoded["risk_score"]),
-                            (
-                                "safety_reason_code",
-                                sealed.safety_reason_code,
-                                decoded["safety_reason_code"],
-                            ),
-                            (
-                                "safety_veto_hash",
-                                sealed.safety_veto_hash,
-                                decoded["safety_veto_hash"],
-                            ),
-                            ("consent_scope", sealed.consent_scope, decoded["consent_scope"]),
-                            ("pii_commitment", sealed.pii_commitment, decoded["pii_commitment"]),
-                            (
-                                "regulatory_trail_hash",
-                                sealed.regulatory_trail_hash,
-                                decoded["regulatory_trail_hash"],
-                            ),
-                            ("pinned_model_id", sealed.pinned_model_id, decoded["pinned_model_id"]),
-                        )
-                        for field_name, local_val, onchain_val in comparisons:
-                            if local_val != onchain_val:
-                                errors.append(
-                                    f"Divergência on-chain em {field_name}: "
-                                    f"recibo={local_val!r}, evento={onchain_val!r}"
-                                )
+                    decoded = decode_agi_n1_receipt_sealed_log(matched_log)
+                    comparisons = (
+                        ("receipt_hash", declared_hash, decoded["receipt_hash"]),
+                        ("proposal_hash", sealed.proposal_hash, decoded["proposal_hash"]),
+                        ("decision_code", sealed.decision_code, decoded["decision_code"]),
+                        ("model_id", sealed.model_id, decoded["model_id"]),
+                        ("model_name", sealed.model_name, decoded["model_name"]),
+                        ("model_version", sealed.model_version, decoded["model_version"]),
+                        ("policy_id", sealed.policy_id, decoded["policy_id"]),
+                        ("policy_version", sealed.policy_version, decoded["policy_version"]),
+                        (
+                            "evidence_coverage",
+                            sealed.evidence_coverage,
+                            decoded["evidence_coverage"],
+                        ),
+                        ("risk_score", sealed.risk_score, decoded["risk_score"]),
+                        (
+                            "safety_reason_code",
+                            sealed.safety_reason_code,
+                            decoded["safety_reason_code"],
+                        ),
+                        (
+                            "safety_veto_hash",
+                            sealed.safety_veto_hash,
+                            decoded["safety_veto_hash"],
+                        ),
+                        ("consent_scope", sealed.consent_scope, decoded["consent_scope"]),
+                        ("pii_commitment", sealed.pii_commitment, decoded["pii_commitment"]),
+                        (
+                            "regulatory_trail_hash",
+                            sealed.regulatory_trail_hash,
+                            decoded["regulatory_trail_hash"],
+                        ),
+                        ("pinned_model_id", sealed.pinned_model_id, decoded["pinned_model_id"]),
+                    )
+                    for field_name, local_val, onchain_val in comparisons:
+                        if local_val != onchain_val:
+                            errors.append(
+                                f"Divergência on-chain em {field_name}: "
+                                f"recibo={local_val!r}, evento={onchain_val!r}"
+                            )
         except Exception as exc:
             errors.append(f"Falha ao consultar RPC Anvil: {exc}")
 

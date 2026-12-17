@@ -1,31 +1,27 @@
 {
   "contracts": {
     "AgiN1GateFacade": {
-      "abi_file": "../../../../agievm-client/src/agievm_client/abi/AgiN1GateFacade.json",
-      "abi_sha256": "895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b",
-      "file_sha256": "5f123ba80f16c53594d0f92f5f097b517393cd0f38f39ac496f3ce354cd3f5c4",
-      "sha256": "895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b",
+      "abi_sha256": "eaf903f4112d83febeaf7319a2afe5758c45dad1cc3731e5ed2d37a7603a6509",
+      "file": "AgiN1GateFacade.json",
+      "file_sha256": "2122033310058f7638d3ce7928461856e576593ca1edc2a52f5cc9e0432a1b20",
       "source": "contracts/agievm/src/AgiN1GateFacade.sol"
     },
     "ModelRegistry": {
-      "abi_file": "../../../../agievm-client/src/agievm_client/abi/ModelRegistry.json",
-      "abi_sha256": "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",
-      "file_sha256": "de6e103c0aa46696dcc5694b90d9f3d35b98aa2319dded4831b9d742201ebe7a",
-      "sha256": "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",
+      "abi_sha256": "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
+      "file": "ModelRegistry.json",
+      "file_sha256": "fcbc9ab001efe8d785bfd506d3fb3150e96e251b0e4dd7eb101d7d41c4fd0c6f",
       "source": "contracts/agievm/src/ModelRegistry.sol"
     },
     "N1EpisodeAnchor": {
-      "abi_file": "N1EpisodeAnchor.abi.json",
       "abi_sha256": "77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d",
+      "file": "N1EpisodeAnchor.json",
       "file_sha256": "721b5b784b23818a196881457ca13957367dc27958f22077852d95493c783da7",
-      "sha256": "77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d",
       "source": "contracts/agi-n1/N1EpisodeAnchor.sol"
     },
     "SafetyPlane": {
-      "abi_file": "../../../../agievm-client/src/agievm_client/abi/SafetyPlane.json",
-      "abi_sha256": "aba6a127d2d043a11db3172509787109d281210bc5045d2dfa1998fa1f201009",
-      "file_sha256": "79eeaaab03c96e232eb205b3569a261c1e07487d8701fcba92f93ba4f3d21be4",
-      "sha256": "aba6a127d2d043a11db3172509787109d281210bc5045d2dfa1998fa1f201009",
+      "abi_sha256": "183b94c9e702f74c4b618747071f88aee439cb5115ce6062d8184d6562badde9",
+      "file": "SafetyPlane.json",
+      "file_sha256": "6fc83d864f92ec97421aa769157bd224d854706ee4a9ed119914fb59900b2bcd",
       "source": "contracts/agievm/src/SafetyPlane.sol"
     }
   },
