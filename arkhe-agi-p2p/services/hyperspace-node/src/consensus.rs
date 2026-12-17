@@ -1,6 +1,6 @@
 use crate::p2p::{
-    read_frame, send_authenticated_request, sign_frame, write_frame, AnchorPayload,
-    HyperspaceMessage, HyperspaceResponse, MmrAnchorCommitment, P2pError,
+    read_frame, sign_frame, write_frame, AnchorPayload, HyperspaceMessage, HyperspaceResponse,
+    MmrAnchorCommitment, P2pError, P2pTimeouts, PeerConnectionPool, PeerPoolKey,
 };
 use arkhe_afir::{
     AfirReceipt, AfirReplayGuard, AfirReplayPolicy, AfirReplaySnapshot, AfirVerifier,
@@ -32,6 +32,9 @@ pub enum ConsensusAdmissionError {
     InvalidCertificate(#[from] CryptoError),
 }
 
+/// Limite superior de concorrência para fan-out paralelo de blocos DAG aos peers.
+const MAX_BROADCAST_CONCURRENCY: usize = 32;
+
 /// Authenticated peer endpoint in the Mysticeti DAG cluster.
 #[derive(Clone, Debug)]
 pub struct PeerEndpoint {
@@ -57,6 +60,8 @@ pub struct MysticetiConsensusEngine {
     anchored_mmr_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     pub gateway_policy: GatewayTrustPolicy,
     admitted_proposals: Arc<Mutex<HashMap<Digest32, SelfImprovementProposal>>>,
+    p2p_timeouts: P2pTimeouts,
+    peer_pool: PeerConnectionPool,
 }
 
 impl MysticetiConsensusEngine {
@@ -84,6 +89,8 @@ impl MysticetiConsensusEngine {
             anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
             gateway_policy: GatewayTrustPolicy::default(),
             admitted_proposals: Arc::new(Mutex::new(HashMap::new())),
+            p2p_timeouts: P2pTimeouts::default(),
+            peer_pool: PeerConnectionPool::new(P2pTimeouts::default()),
         }
     }
 
@@ -110,6 +117,8 @@ impl MysticetiConsensusEngine {
             anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
             gateway_policy: GatewayTrustPolicy::default(),
             admitted_proposals: Arc::new(Mutex::new(HashMap::new())),
+            p2p_timeouts: P2pTimeouts::default(),
+            peer_pool: PeerConnectionPool::new(P2pTimeouts::default()),
         })
     }
 
@@ -136,6 +145,8 @@ impl MysticetiConsensusEngine {
             anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
             gateway_policy: GatewayTrustPolicy::default(),
             admitted_proposals: Arc::new(Mutex::new(HashMap::new())),
+            p2p_timeouts: P2pTimeouts::default(),
+            peer_pool: PeerConnectionPool::new(P2pTimeouts::default()),
         })
     }
 
@@ -143,6 +154,18 @@ impl MysticetiConsensusEngine {
     pub fn with_gateway_policy(mut self, gateway_policy: GatewayTrustPolicy) -> Self {
         self.gateway_policy = gateway_policy;
         self
+    }
+
+    /// Configura os tempos limite P2P do servidor e do pool persistente de peers.
+    pub fn with_p2p_timeouts(mut self, timeouts: P2pTimeouts) -> Self {
+        self.p2p_timeouts = timeouts;
+        self.peer_pool = PeerConnectionPool::new(timeouts);
+        self
+    }
+
+    /// Retorna referência ao pool persistente de conexões com peers.
+    pub fn peer_pool(&self) -> &PeerConnectionPool {
+        &self.peer_pool
     }
 
     pub fn public_key_bytes(&self) -> [u8; 32] {
@@ -307,37 +330,65 @@ impl MysticetiConsensusEngine {
     }
 
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
-        let frame = match read_frame(&mut stream).await {
-            Ok(f) => f,
-            Err(err) => {
-                let resp = HyperspaceResponse::Rejected {
-                    reason: format!("Autenticação P2P falhou: {err}"),
-                };
-                let payload = serde_json::to_vec(&resp)?;
-                let signed = sign_frame(&self.node_id, &self.signing_key, payload);
-                let _ = write_frame(&mut stream, &signed).await;
-                return Err(err);
-            }
-        };
+        let _ = stream.set_nodelay(true);
+        let timeouts = self.p2p_timeouts;
 
-        let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
-            Ok(m) => m,
-            Err(err) => {
-                let resp = HyperspaceResponse::Rejected {
-                    reason: format!("Payload JSON inválido: {err}"),
-                };
-                let payload = serde_json::to_vec(&resp)?;
-                let signed = sign_frame(&self.node_id, &self.signing_key, payload);
-                write_frame(&mut stream, &signed).await?;
-                return Ok(());
-            }
-        };
+        loop {
+            let frame = match tokio::time::timeout(timeouts.idle, read_frame(&mut stream)).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(P2pError::Io(io_err)))
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Ok(Err(err)) => {
+                    let resp = HyperspaceResponse::Rejected {
+                        reason: format!("Autenticação P2P falhou: {err}"),
+                    };
+                    let payload = serde_json::to_vec(&resp)?;
+                    let signed = sign_frame(&self.node_id, &self.signing_key, payload);
+                    let _ = tokio::time::timeout(timeouts.write, write_frame(&mut stream, &signed))
+                        .await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    return Ok(());
+                }
+            };
 
-        let response = self.handle_message(&frame.sender_pubkey, msg).await;
-        let payload = serde_json::to_vec(&response)?;
-        let signed = sign_frame(&self.node_id, &self.signing_key, payload);
-        write_frame(&mut stream, &signed).await?;
-        Ok(())
+            let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
+                Ok(m) => m,
+                Err(err) => {
+                    let resp = HyperspaceResponse::Rejected {
+                        reason: format!("Payload JSON inválido: {err}"),
+                    };
+                    let payload = serde_json::to_vec(&resp)?;
+                    let signed = sign_frame(&self.node_id, &self.signing_key, payload);
+                    tokio::time::timeout(timeouts.write, write_frame(&mut stream, &signed))
+                        .await
+                        .map_err(|_| P2pError::Timeout {
+                            operation: "write",
+                            elapsed: timeouts.write,
+                        })??;
+                    continue;
+                }
+            };
+
+            let response = self.handle_message(&frame.sender_pubkey, msg).await;
+            let payload = serde_json::to_vec(&response)?;
+            let signed = sign_frame(&self.node_id, &self.signing_key, payload);
+            tokio::time::timeout(timeouts.write, write_frame(&mut stream, &signed))
+                .await
+                .map_err(|_| P2pError::Timeout {
+                    operation: "write",
+                    elapsed: timeouts.write,
+                })??;
+        }
     }
 
     async fn handle_message(
@@ -414,49 +465,91 @@ impl MysticetiConsensusEngine {
             return Ok(0);
         }
 
-        let required_acks = peers.len().div_ceil(2);
+        let total_peers = peers.len();
+        let required_acks = total_peers.div_ceil(2);
         let msg = HyperspaceMessage::DagBlockBroadcast {
             block: block.clone(),
             anchor: anchor.clone(),
             replay_snapshot: replay_snapshot.clone(),
         };
+        let payload = serde_json::to_vec(&msg)
+            .map_err(|err| format!("Falha ao serializar broadcast DAG: {err}"))?;
+        let signed_frame = Arc::new(sign_frame(&self.node_id, &self.signing_key, payload));
+        let expected_block_hash = block.block_hash;
+
+        let concurrency = Arc::new(tokio::sync::Semaphore::new(MAX_BROADCAST_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for peer in peers {
+            let pool = self.peer_pool.clone();
+            let frame = Arc::clone(&signed_frame);
+            let sem = Arc::clone(&concurrency);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let key = PeerPoolKey {
+                    pubkey: peer.pubkey,
+                    addr: peer.addr,
+                };
+                let result = pool
+                    .send_signed_frame::<HyperspaceResponse>(key, &frame)
+                    .await;
+                (peer.node_id, result)
+            });
+        }
 
         let mut acks = 0usize;
+        let mut failures = 0usize;
         let mut last_error = String::new();
-        for peer in &peers {
-            match send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
-                peer.addr,
-                Some(peer.pubkey),
-                &self.node_id,
-                &self.signing_key,
-                &msg,
-            )
-            .await
-            {
-                Ok(HyperspaceResponse::Ack { block_hash, .. })
-                    if block_hash == block.block_hash =>
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_peer_id, Ok(HyperspaceResponse::Ack { block_hash, .. })))
+                    if block_hash == expected_block_hash =>
                 {
                     acks += 1;
+                    if acks >= required_acks {
+                        if !join_set.is_empty() {
+                            let tail_timeout = self.p2p_timeouts.tail_budget();
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(tail_timeout, async move {
+                                    while join_set.join_next().await.is_some() {}
+                                })
+                                .await;
+                            });
+                        }
+                        return Ok(acks);
+                    }
                 }
-                Ok(HyperspaceResponse::Rejected { reason }) => {
-                    last_error = format!("peer {} rejeitou bloco: {reason}", peer.node_id);
+                Ok((peer_id, Ok(HyperspaceResponse::Rejected { reason }))) => {
+                    failures += 1;
+                    last_error = format!("peer {peer_id} rejeitou bloco: {reason}");
                 }
-                Ok(other) => {
-                    last_error = format!("resposta inesperada de {}: {other:?}", peer.node_id);
+                Ok((peer_id, Ok(other))) => {
+                    failures += 1;
+                    last_error = format!("resposta inesperada de {peer_id}: {other:?}");
                 }
-                Err(err) => {
-                    last_error = format!("falha P2P com {}: {err}", peer.node_id);
+                Ok((peer_id, Err(err))) => {
+                    failures += 1;
+                    last_error = format!("falha P2P com {peer_id}: {err}");
                 }
+                Err(join_err) => {
+                    failures += 1;
+                    last_error = format!("tarefa de broadcast P2P interrompida: {join_err}");
+                }
+            }
+
+            let remaining = total_peers.saturating_sub(acks + failures);
+            if acks + remaining < required_acks {
+                join_set.abort_all();
+                return Err(format!(
+                    "Quórum Mysticeti inatingível ({acks}/{required_acks} acks, {failures} falhas): {last_error}"
+                ));
             }
         }
 
-        if acks < required_acks {
-            return Err(format!(
-                "Quórum Mysticeti não atingido ({acks}/{required_acks} acks): {last_error}"
-            ));
-        }
-
-        Ok(acks)
+        Err(format!(
+            "Quórum Mysticeti não atingido ({acks}/{required_acks} acks): {last_error}"
+        ))
     }
 
     /// Validates an AFiR receipt with replay protection, proposes a Mysticeti DAG block,
@@ -636,8 +729,21 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::p2p::send_authenticated_request;
     use arkhe_afir::AfirSigner;
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+    use std::time::Duration;
+
+    async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cond()
+    }
 
     fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {
         let pqc = MlDsa65KeyPair::generate();
@@ -844,13 +950,22 @@ mod tests {
             } => (block_hash, peer_acks),
             other => panic!("expected Anchored, got {other:?}"),
         };
-        assert_eq!(peer_acks, 2);
+        assert!(
+            (1..=2).contains(&peer_acks),
+            "quorum early-return deve retornar entre 1 e 2 acks, obtido {peer_acks}"
+        );
         assert!(n1.has_block(&block_hash));
-        assert!(n2.has_block(&block_hash));
-        assert!(n3.has_block(&block_hash));
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                n2.has_block(&block_hash)
+                    && n3.has_block(&block_hash)
+                    && n2.is_afir_root_anchored(&r1.inference_root)
+                    && n3.is_afir_root_anchored(&r1.inference_root)
+            })
+            .await,
+            "entrega em cauda destacada deve replicar o bloco AFiR para n2 e n3"
+        );
         assert!(n1.is_afir_root_anchored(&r1.inference_root));
-        assert!(n2.is_afir_root_anchored(&r1.inference_root));
-        assert!(n3.is_afir_root_anchored(&r1.inference_root));
 
         // 2. Distributed replay protection: submitting the SAME receipt to node 2 must fail!
         let replay_resp = send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
@@ -905,12 +1020,23 @@ mod tests {
         )
         .await
         .expect("submit mmr");
-        assert!(matches!(
-            mmr_resp,
-            HyperspaceResponse::Anchored { peer_acks: 2, .. }
-        ));
-        assert!(n1.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash));
-        assert!(n3.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash));
+        match mmr_resp {
+            HyperspaceResponse::Anchored { peer_acks, .. } => {
+                assert!(
+                    (1..=2).contains(&peer_acks),
+                    "quorum early-return MMR deve retornar entre 1 e 2 acks, obtido {peer_acks}"
+                );
+            }
+            other => panic!("expected Anchored, got {other:?}"),
+        }
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                n1.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash)
+                    && n3.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash)
+            })
+            .await,
+            "entrega em cauda destacada deve replicar a raiz MMR para n1 e n3"
+        );
 
         // 5. Unauthorized client key must be rejected
         let rogue_key = SigningKey::generate(&mut OsRng);
