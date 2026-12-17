@@ -92,6 +92,9 @@ pub trait AsyncSafetyPlane: Send + Sync {
         intent: &WorkIntent,
         policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection>;
+
+    /// Verifica a prontidão do plano de segurança de forma fail-closed.
+    async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError>;
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
@@ -238,6 +241,24 @@ impl SafetyPlaneSidecar {
     /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
     pub fn is_classifier_ready(&self) -> bool {
         self.classifier.weights_hash() != ContentHash([0u8; 32])
+    }
+
+    /// Retorna `true` somente quando o `SafetyEpochLease` no barramento local de memória
+    /// compartilhada está válido, nominal e dentro do TTL (fail-closed quando não configurado).
+    pub fn is_lease_ready(&self) -> bool {
+        match &self.lease_verifier {
+            Some(verifier) => verifier.verify_from_bus().is_ok(),
+            None => {
+                #[cfg(test)]
+                {
+                    self.allow_missing_lease_for_test
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            }
+        }
     }
 
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
@@ -402,6 +423,28 @@ impl AsyncSafetyPlane for SafetyPlaneSidecar {
         policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         self.verify_safety_plane(intent, policy_digest)
+    }
+
+    async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError> {
+        let classifier_ok = self.is_classifier_ready() && !self.key_id().is_empty();
+        let lease_ok = self.is_lease_ready();
+        let mut components = std::collections::BTreeMap::new();
+        components.insert(
+            "classifier".to_string(),
+            arkhe_health::ComponentStatus::from_ready(classifier_ok),
+        );
+        components.insert(
+            "safety_epoch_lease".to_string(),
+            arkhe_health::ComponentStatus::from_ready(lease_ok),
+        );
+        let ready = classifier_ok && lease_ok;
+        Ok(HealthIpcResponse {
+            service: "arkhe-jules-safety-sidecar".to_string(),
+            alive: true,
+            ready,
+            status: arkhe_health::ComponentStatus::from_ready(ready),
+            components,
+        })
     }
 }
 
