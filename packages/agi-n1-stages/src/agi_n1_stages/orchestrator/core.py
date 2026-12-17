@@ -16,16 +16,16 @@ import json
 from dataclasses import dataclass
 from enum import StrEnum
 
-from agi_core.abi_client import AgiN1ABIRegistry
-from agi_core.episodic import N1EpisodicReader
-from agi_core.model_registry import ModelVersionRegistryClient
-from agi_core.runtime_client import (
+from agi_n1_stages.abi_client import AgiN1ABIRegistry
+from agi_n1_stages.episodic import N1EpisodicReader
+from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.runtime_client import (
     CognitionHandoffRequest,
     RuntimeClientError,
     RuntimeEvidenceEnvelope,
     RuntimeHandoffPort,
 )
-from agi_core.safety import N1SafetyPlaneGuard
+from agi_n1_stages.safety import N1SafetyPlaneGuard
 
 
 class AdaptiveMode(StrEnum):

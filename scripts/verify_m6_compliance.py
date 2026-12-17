@@ -9,7 +9,7 @@ import json
 import sys
 from pathlib import Path
 
-from agi_core.compliance import (
+from agi_n1_stages.compliance import (
     export_independent_audit_trail,
     validate_m6_compliance,
 )
