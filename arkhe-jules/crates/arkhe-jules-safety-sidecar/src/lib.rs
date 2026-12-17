@@ -1406,9 +1406,14 @@ mod tests {
             SidecarEvalResponse::Rejected(r) if r.reason.contains("local host E-stop")
         ));
 
-        // 8. Tampering local_estop_revoked (true -> false or false -> true) fails with InvalidSignature
+        // 8. Stripping local_estop_revoked or altering revocation_reason invalidates v2 signature
+        assert_eq!(SAFETY_EPOCH_LEASE_VERSION, 2);
         let mut tampered_unrevoke = make_lease(105, 7, now, 30, false, true, "dist-v1", &lease_key);
+        assert!(tampered_unrevoke
+            .canonical_signing_bytes()
+            .starts_with(b"ARKHE:SAFETY:EPOCH_LEASE:v2\0"));
         tampered_unrevoke.local_estop_revoked = false;
+        tampered_unrevoke.revocation_reason = None;
         assert!(matches!(
             verifier.verify_lease_at(&tampered_unrevoke, now, std::time::Instant::now()),
             Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
@@ -1419,18 +1424,28 @@ mod tests {
             SidecarEvalResponse::Rejected(r) if r.reason.contains("invalid lease signature")
         ));
 
-        let mut tampered_revoke = make_lease(105, 7, now, 30, false, false, "dist-v1", &lease_key);
+        let nominal_for_revoke = make_lease(105, 7, now, 30, false, false, "dist-v1", &lease_key);
+        let mut tampered_revoke = nominal_for_revoke.clone();
         tampered_revoke.local_estop_revoked = true;
+        assert_ne!(
+            tampered_revoke.canonical_signing_bytes(),
+            nominal_for_revoke.canonical_signing_bytes()
+        );
         assert!(matches!(
             verifier.verify_lease_at(&tampered_revoke, now, std::time::Instant::now()),
-            Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
+            Err(crate::lease::SafetyLeaseError::LocalEStopRevoked(_))
         ));
 
-        let mut tampered_reason = make_lease(105, 7, now, 30, false, true, "dist-v1", &lease_key);
-        tampered_reason.revocation_reason = Some("tampered_reason".into());
+        let mut altered_reason = make_lease(106, 8, now, 30, false, false, "dist-v1", &lease_key);
+        altered_reason.revocation_reason = Some("forged_reason".into());
         assert!(matches!(
-            verifier.verify_lease_at(&tampered_reason, now, std::time::Instant::now()),
+            verifier.verify_lease_at(&altered_reason, now, std::time::Instant::now()),
             Err(crate::lease::SafetyLeaseError::InvalidSignature { .. })
+        ));
+        bus.write_lease(&altered_reason).unwrap();
+        assert!(matches!(
+            sidecar.evaluate(&benign, &policy_digest),
+            SidecarEvalResponse::Rejected(r) if r.reason.contains("invalid lease signature")
         ));
 
         // 9. Legacy v1 lease rejected fail-closed with UnsupportedVersion(1)
@@ -1440,6 +1455,18 @@ mod tests {
             verifier.verify_lease_at(&legacy_v1, now, std::time::Instant::now()),
             Err(crate::lease::SafetyLeaseError::UnsupportedVersion(1))
         ));
+
+        // 10. Cross-repo v2 golden vector canonical bytes match Option-tagged v2 encoding
+        let golden: serde_json::Value = serde_json::from_str(crate::lease::GOLDEN_VECTORS_V2_JSON)
+            .expect("parse golden v2 vectors");
+        let golden_nominal: SafetyEpochLease =
+            serde_json::from_value(golden["nominal_none"]["lease"].clone()).unwrap();
+        assert_eq!(
+            hex::encode(golden_nominal.canonical_signing_bytes()),
+            golden["nominal_none"]["canonical_signing_bytes_hex"]
+                .as_str()
+                .unwrap()
+        );
 
         let _ = std::fs::remove_file(&lease_path);
     }
