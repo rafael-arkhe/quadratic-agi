@@ -1570,18 +1570,12 @@ impl DaemonService {
         let intent_for_gate = intent.clone();
         let gate_result = match self
             .journal
-            .run_with_writer(move |journal| {
+            .run_with_writer(move |journal| -> Result<_, JournalError> {
                 let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
                 if let Some((hash, ev)) = approval_evidence {
-                    if let Err(err) = store.insert_evidence(hash, &ev) {
-                        return Err(err);
-                    }
+                    store.insert_evidence(hash, &ev)?;
                 }
-                if let Err(err) =
-                    store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)
-                {
-                    return Err(err);
-                }
+                store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)?;
                 let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
@@ -1841,14 +1835,12 @@ impl DaemonService {
         let wer_for_gate = signed_wer.record.clone();
         let verify_decision = match self
             .journal
-            .run_with_writer(move |journal| {
+            .run_with_writer(move |journal| -> Result<_, JournalError> {
                 let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
-                if let Err(err) = store.insert_evidence(
+                store.insert_evidence(
                     wer_for_gate.record_hash,
                     &Evidence::WorkerExecution(wer_for_gate.clone()),
-                ) {
-                    return Err(err);
-                }
+                )?;
                 let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
@@ -2583,23 +2575,15 @@ impl ReconcileRowContext {
         let lease_for_gate = lease_token.clone();
         let gate_res = self
             .journal
-            .run_with_writer(move |journal| {
+            .run_with_writer(move |journal| -> Result<_, JournalError> {
                 let store = Arc::new(SqliteEvidenceStore::from_journal(journal.clone()));
                 if let Some((hash, ev)) = extra_evidence {
-                    if let Err(err) = store.insert_evidence(hash, &ev) {
-                        return Err(err);
-                    }
+                    store.insert_evidence(hash, &ev)?;
                 }
                 if let Some((hash, ev)) = approval_evidence {
-                    if let Err(err) = store.insert_evidence(hash, &ev) {
-                        return Err(err);
-                    }
+                    store.insert_evidence(hash, &ev)?;
                 }
-                if let Err(err) =
-                    store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)
-                {
-                    return Err(err);
-                }
+                store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)?;
                 let gate = match ContainmentGate::try_new(
                     policy_digest,
                     Box::new(JulesPolicy::new(policy_digest)),
