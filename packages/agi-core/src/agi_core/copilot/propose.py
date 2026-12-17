@@ -21,6 +21,7 @@ from agi_core.copilot.schemas import (
     REASON_APPROVED,
     REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
+    REASON_REJECTED_SAFETY_PLANE,
     REASON_REJECTED_SAFETY_VETO,
     REASON_SAFETY_VETO,
     ZERO_ADDRESS,
@@ -38,7 +39,7 @@ from agi_core.copilot.schemas import (
     normalize_bytes32,
 )
 
-DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
+DEFAULT_ABI_DIR = Path(__file__).resolve().parent.parent / "abi"
 DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
@@ -205,7 +206,7 @@ def load_action_gate_abi(
     raw_bytes = target.read_bytes()
     actual_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     raw = json.loads(raw_bytes.decode("utf-8"))
-    if raw.get("schema_version") not in {EXPECTED_ABI_SCHEMA_VERSION, "agievm-abi-v1"}:
+    if raw.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(f"schema_version inesperado na ABI: {raw.get('schema_version')!r}")
 
     contract_name = str(raw.get("contract") or "AgiN1GateFacade")
@@ -255,12 +256,12 @@ def load_action_gate_abi(
             sig = _abi_entry_signature(entry)
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-    if contract_name == "AgiN1GateFacade":
-        required_functions: tuple[str, ...] = ("computeSigningDigest", "evaluateProposal")
-        required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
-    else:
-        required_functions = ("computeSigningDigest", "evaluate")
-        required_events = ("ReceiptSealed", "ReceiptComplianceSealed")
+    required_functions: tuple[str, ...] = (
+        "computeSigningDigest",
+        "evaluateProposal",
+        "evaluateProposalWithCompliance",
+    )
+    required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
 
     for required_fn in required_functions:
         if required_fn not in functions:
@@ -313,7 +314,7 @@ def _enc_bytes32_array(values: tuple[str, ...]) -> bytes:
 
 def encode_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
     """Codifica uma tupla Solidity ABI onde cada item é `(is_dynamic, encoded_bytes)`."""
-    head_size = sum(32 if is_dynamic else len(encoded) for is_dynamic, encoded in fields)
+    head_size = 32 * len(fields)
     head_parts: list[bytes] = []
     tail_parts: list[bytes] = []
     tail_offset = head_size
@@ -323,26 +324,65 @@ def encode_tuple(fields: list[tuple[bool, bytes]]) -> bytes:
             tail_parts.append(encoded)
             tail_offset += len(encoded)
         else:
-            if len(encoded) == 0 or len(encoded) % 32 != 0:
-                raise ValueError(
-                    f"Campo estático ABI deve ter múltiplo positivo de 32 bytes, obtido {len(encoded)}"
-                )
+            if len(encoded) != 32:
+                raise ValueError(f"Campo estático ABI deve ter 32 bytes, obtido {len(encoded)}")
             head_parts.append(encoded)
     return b"".join(head_parts) + b"".join(tail_parts)
 
 
-def encode_compute_signing_digest_calldata(
-    proposal: N1Proposal,
-    selector: bytes,
-) -> str:
-    """Codifica calldata de `computeSigningDigest(Proposal)` conforme `AgiN1GateFacade.sol`."""
-    body = encode_tuple([(True, encode_proposal_tuple(proposal))])
-    return "0x" + (selector + body).hex()
+def compute_signer_key(signature_scheme: str, pubkey: str) -> str:
+    """Calcula `keccak256(abi.encode(signatureScheme, pubkey))` alinhado a `AgiN1GateFacade`."""
+    pubkey_bytes = bytes.fromhex(normalize_address(pubkey, "pubkey")[2:])
+    return keccak256_hex(
+        encode_tuple(
+            [
+                (False, _enc_bytes32(signature_scheme)),
+                (True, _enc_bytes(pubkey_bytes)),
+            ]
+        )
+    )
 
 
-def encode_proposal_tuple(proposal: N1Proposal) -> bytes:
-    """Codifica a struct `Proposal` (14 campos) conforme `AgiN1GateFacade.sol`."""
+def build_default_compliance_context(proposal: N1Proposal) -> ComplianceContext:
+    """Deriva o `ComplianceContext` M6 determinístico para uma `N1Proposal`."""
+    pii_commitment = keccak256_hex(
+        encode_tuple(
+            [
+                (True, _enc_string("AGI_N1_SANITIZED_PII_COMMITMENT")),
+                (False, _enc_bytes32(proposal.context_hash)),
+                (False, _enc_bool(proposal.pii_exposed)),
+                (False, _enc_bytes32(proposal.consent_scope)),
+            ]
+        )
+    )
+    regulatory_trail_hash = keccak256_hex(
+        encode_tuple(
+            [
+                (
+                    True,
+                    _enc_string("LGPD_13709_2018::DECRETO_13135_2026::HUMAN_OVERSIGHT_REQUIRED"),
+                ),
+                (False, _enc_bytes32(proposal.proposal_hash)),
+                (False, _enc_bytes32(proposal.context_hash)),
+                (False, _enc_bytes32(proposal.consent_scope)),
+            ]
+        )
+    )
+    return ComplianceContext(
+        consent_scope=proposal.consent_scope,
+        pii_commitment=pii_commitment,
+        regulatory_trail_hash=regulatory_trail_hash,
+        pii_exposed=proposal.pii_exposed,
+        pii_sanitized=not proposal.pii_exposed,
+        decree13135_human_oversight=True,
+        lgpd_anonymization_opinion=False,
+    )
+
+
+def encode_proposal_tuple(proposal: N1Proposal, *, nonce: int | None = None) -> bytes:
+    """Codifica a struct `Proposal` conforme `AgiN1GateFacade.sol` (14 campos)."""
     pubkey_bytes = bytes.fromhex(proposal.pubkey[2:])
+    effective_nonce = proposal.nonce if nonce is None else int(nonce)
     return encode_tuple(
         [
             (False, _enc_bytes32(proposal.proposal_hash)),
@@ -358,77 +398,71 @@ def encode_proposal_tuple(proposal: N1Proposal) -> bytes:
             (False, _enc_uint(proposal.evidence_coverage)),
             (True, _enc_bytes(pubkey_bytes)),
             (False, _enc_bytes32(proposal.signature_scheme)),
-            (False, _enc_uint(proposal.nonce)),
+            (False, _enc_uint(effective_nonce)),
         ]
     )
 
 
-def encode_compliance_tuple(compliance: ComplianceContext) -> bytes:
-    """Codifica a struct `AgiN1GateFacade.ComplianceContext` (7 campos estáticos)."""
-    return encode_tuple(
-        [
-            (False, _enc_bytes32(compliance.consent_scope)),
-            (False, _enc_bytes32(compliance.pii_commitment)),
-            (False, _enc_bytes32(compliance.regulatory_trail_hash)),
-            (False, _enc_bool(compliance.pii_exposed)),
-            (False, _enc_bool(compliance.pii_sanitized)),
-            (False, _enc_bool(compliance.decree13135_human_oversight)),
-            (False, _enc_bool(compliance.lgpd_anonymization_opinion)),
-        ]
-    )
+def encode_compliance_context_fields(compliance: ComplianceContext) -> list[tuple[bool, bytes]]:
+    """Retorna os 7 campos estáticos de `AgiN1GateFacade.ComplianceContext` para codificação inline."""
+    return [
+        (False, _enc_bytes32(compliance.consent_scope)),
+        (False, _enc_bytes32(compliance.pii_commitment)),
+        (False, _enc_bytes32(compliance.regulatory_trail_hash)),
+        (False, _enc_bool(compliance.pii_exposed)),
+        (False, _enc_bool(compliance.pii_sanitized)),
+        (False, _enc_bool(compliance.decree13135_human_oversight)),
+        (False, _enc_bool(compliance.lgpd_anonymization_opinion)),
+    ]
 
 
-def default_compliance_context(proposal: N1Proposal) -> ComplianceContext:
-    """Deriva o contexto de conformidade M6 determinístico para `evaluateProposalWithCompliance`."""
-    pii_commitment = (
-        ZERO_BYTES32
-        if proposal.pii_exposed
-        else keccak256_hex(
-            b"PII_COMMITMENT:" + proposal.context_hash.encode("utf-8") + proposal.payload
-        )
-    )
-    regulatory_trail_hash = keccak256_hex(
-        b"DECRETO_13135_2026:"
-        + proposal.proposal_hash.encode("utf-8")
-        + proposal.action_type_hash.encode("utf-8")
-    )
-    return ComplianceContext(
-        consent_scope=proposal.consent_scope,
-        pii_commitment=pii_commitment,
-        regulatory_trail_hash=regulatory_trail_hash,
-        pii_exposed=proposal.pii_exposed,
-        pii_sanitized=not proposal.pii_exposed,
-        decree13135_human_oversight=True,
-        lgpd_anonymization_opinion=False,
-    )
+def encode_compute_signing_digest_calldata(
+    proposal: N1Proposal, selector: bytes, *, nonce: int | None = None
+) -> str:
+    """Codifica calldata de `computeSigningDigest(Proposal)`."""
+    body = encode_tuple([(True, encode_proposal_tuple(proposal, nonce=nonce))])
+    return "0x" + (selector + body).hex()
 
 
-def encode_evaluate_calldata(proposal: N1Proposal, signature: bytes, selector: bytes) -> str:
+def encode_evaluate_proposal_calldata(
+    proposal: N1Proposal,
+    signature: bytes,
+    selector: bytes,
+    *,
+    nonce: int | None = None,
+) -> str:
     """Codifica calldata de `evaluateProposal(Proposal,bytes)`."""
     body = encode_tuple(
         [
-            (True, encode_proposal_tuple(proposal)),
+            (True, encode_proposal_tuple(proposal, nonce=nonce)),
             (True, _enc_bytes(signature)),
         ]
     )
     return "0x" + (selector + body).hex()
 
 
-def encode_evaluate_with_compliance_calldata(
+def encode_evaluate_proposal_with_compliance_calldata(
     proposal: N1Proposal,
     compliance: ComplianceContext,
     signature: bytes,
     selector: bytes,
+    *,
+    nonce: int | None = None,
 ) -> str:
     """Codifica calldata de `evaluateProposalWithCompliance(Proposal,ComplianceContext,bytes)`."""
     body = encode_tuple(
         [
-            (True, encode_proposal_tuple(proposal)),
-            (False, encode_compliance_tuple(compliance)),
+            (True, encode_proposal_tuple(proposal, nonce=nonce)),
+            *encode_compliance_context_fields(compliance),
             (True, _enc_bytes(signature)),
         ]
     )
     return "0x" + (selector + body).hex()
+
+
+def encode_last_nonce_calldata(signer_key: str, selector: bytes) -> str:
+    """Codifica calldata de `lastNonce(bytes32)`."""
+    return "0x" + (selector + _enc_bytes32(signer_key)).hex()
 
 
 def _read_word(buf: bytes, index: int) -> bytes:
@@ -447,10 +481,6 @@ def _read_bytes32(buf: bytes, index: int) -> str:
     return "0x" + _read_word(buf, index).hex()
 
 
-def _read_address(buf: bytes, index: int) -> str:
-    return "0x" + _read_word(buf, index)[12:32].hex()
-
-
 def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
     if offset + 32 > len(buf):
         raise ValueError("Retorno ABI truncado ao ler comprimento dinâmico")
@@ -462,24 +492,8 @@ def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
     return buf[start:end]
 
 
-def _decode_safety_decision(buf: bytes) -> SafetyDecision:
-    approved = _read_uint(buf, 0) != 0
-    reason_code = _read_bytes32(buf, 1)
-    veto_hash = _read_bytes32(buf, 2)
-    sig_offset = _read_uint(buf, 3)
-    sig_bytes = _read_dynamic_bytes(buf, sig_offset)
-    safety_signer = _read_address(buf, 4)
-    return SafetyDecision(
-        approved=approved,
-        reason_code=reason_code,
-        veto_hash=veto_hash,
-        signature="0x" + sig_bytes.hex(),
-        safety_signer=safety_signer,
-    )
-
-
-def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
-    """Decodifica o retorno ABI de `AgiN1GateFacade.evaluateProposal*` (`struct FacadeDecision`)."""
+def decode_facade_decision(raw_hex: str) -> dict[str, Any]:
+    """Decodifica o retorno ABI de `AgiN1GateFacade` (`struct FacadeDecision`, 18 campos em `SealedReceipt`)."""
     cleaned = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
     data = bytes.fromhex(cleaned)
     root_offset = _read_uint(data, 0)
@@ -490,9 +504,14 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
     receipt_offset = _read_uint(gate_buf, 2)
     rec_buf = gate_buf[receipt_offset:]
 
+    model_name_offset = _read_uint(rec_buf, 2)
+    if model_name_offset < 18 * 32:
+        raise ValueError(
+            f"Retorno ABI SealedReceipt truncado: cabeçalho esperado >= 18 palavras, obtido offset {model_name_offset}"
+        )
     proposal_hash = _read_bytes32(rec_buf, 0)
     model_id = _read_bytes32(rec_buf, 1)
-    model_name = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 2)).decode("utf-8")
+    model_name = _read_dynamic_bytes(rec_buf, model_name_offset).decode("utf-8")
     model_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 3)).decode("utf-8")
     policy_id = _read_bytes32(rec_buf, 4)
     policy_version = _read_dynamic_bytes(rec_buf, _read_uint(rec_buf, 5)).decode("utf-8")
@@ -529,6 +548,9 @@ def decode_gate_decision(raw_hex: str) -> dict[str, Any]:
         "context_hash": context_hash,
         "evidence_coverage": evidence_coverage,
         "risk_score": risk_score,
+        "safety_approved": safety_approved,
+        "safety_reason_code": safety_reason_code,
+        "safety_veto_hash": safety_veto_hash,
         "safety_plane_decision": safety_decision,
         "decision_code": decision_code,
         "receipt_hash": receipt_hash,
@@ -558,7 +580,7 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
 
 
 class ActionGateCopilotClient:
-    """Cliente do copiloto N1 para submissão de propostas ao `ActionGate` via JSON-RPC."""
+    """Cliente do copiloto N1 para submissão de propostas ao `AgiN1GateFacade` via JSON-RPC."""
 
     def __init__(
         self,
@@ -583,9 +605,10 @@ class ActionGateCopilotClient:
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
         self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluateProposal"]
-        self._evaluate_compliance_selector: bytes = self.abi_bundle["selectors"][
+        self._evaluate_with_compliance_selector: bytes = self.abi_bundle["selectors"][
             "evaluateProposalWithCompliance"
         ]
+        self._last_nonce_selector: bytes | None = self.abi_bundle["selectors"].get("lastNonce")
         self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
     def _fail_closed_indeterminate_receipt(
@@ -601,8 +624,6 @@ class ActionGateCopilotClient:
             decision_code=REASON_REJECTED_INDETERMINATE,
             decision_label="REJECTED_INDETERMINATE",
             receipt_hash=ZERO_BYTES32,
-            proposal_hash=proposal.proposal_hash,
-            model_id=proposal.model_id,
             model_name=proposal.model_name,
             model_version=proposal.model_version,
             policy_id=ZERO_BYTES32,
@@ -630,15 +651,33 @@ class ActionGateCopilotClient:
             pii_commitment=ZERO_BYTES32,
             regulatory_trail_hash=ZERO_BYTES32,
             pinned_model_id=ZERO_BYTES32,
+            proposal_hash=proposal.proposal_hash,
+            model_id=proposal.model_id,
         )
+
+    def _resolve_next_nonce(self, proposal: N1Proposal) -> int:
+        if proposal.nonce > 0:
+            return int(proposal.nonce)
+        if self._last_nonce_selector is None:
+            return 1
+        signer_key = compute_signer_key(proposal.signature_scheme, proposal.pubkey)
+        calldata = encode_last_nonce_calldata(signer_key, self._last_nonce_selector)
+        raw = _json_rpc(
+            self.rpc_url,
+            "eth_call",
+            [{"to": self.gate_address, "data": calldata}, "latest"],
+            timeout_secs=self.timeout_secs,
+        )
+        current_nonce = int(str(raw), 16) if isinstance(raw, str) and raw != "0x" else 0
+        return current_nonce + 1
 
     def submit_proposal(
         self,
         proposal: N1Proposal,
         *,
-        compliance: ComplianceContext | None = None,
-        use_compliance: bool = True,
         override_signature: bytes | None = None,
+        compliance: ComplianceContext | None = None,
+        use_compliance_endpoint: bool = True,
     ) -> OnChainReceipt:
         """Assina e submete uma `N1Proposal` ao `AgiN1GateFacade` via JSON-RPC em Anvil."""
         chain_id = 0
@@ -648,9 +687,12 @@ class ActionGateCopilotClient:
             )
             chain_id = int(chain_id_hex, 16) if isinstance(chain_id_hex, str) else int(chain_id_hex)
 
+            effective_nonce = self._resolve_next_nonce(proposal)
+
             digest_calldata = encode_compute_signing_digest_calldata(
                 proposal,
                 self._compute_digest_selector,
+                nonce=effective_nonce,
             )
             digest_hex = _json_rpc(
                 self.rpc_url,
@@ -666,17 +708,27 @@ class ActionGateCopilotClient:
             )
             signature_hex = "0x" + signature.hex()
 
-            if use_compliance or compliance is not None:
+            if use_compliance_endpoint or compliance is not None:
                 effective_compliance = (
-                    compliance if compliance is not None else default_compliance_context(proposal)
+                    compliance
+                    if compliance is not None
+                    else build_default_compliance_context(proposal)
                 )
-                eval_calldata = encode_evaluate_with_compliance_calldata(
-                    proposal, effective_compliance, signature, self._evaluate_compliance_selector
+                eval_calldata = encode_evaluate_proposal_with_compliance_calldata(
+                    proposal,
+                    effective_compliance,
+                    signature,
+                    self._evaluate_with_compliance_selector,
+                    nonce=effective_nonce,
                 )
             else:
-                eval_calldata = encode_evaluate_calldata(
-                    proposal, signature, self._evaluate_selector
+                eval_calldata = encode_evaluate_proposal_calldata(
+                    proposal,
+                    signature,
+                    self._evaluate_selector,
+                    nonce=effective_nonce,
                 )
+
             call_raw = _json_rpc(
                 self.rpc_url,
                 "eth_call",
@@ -686,7 +738,7 @@ class ActionGateCopilotClient:
                 ],
                 timeout_secs=self.timeout_secs,
             )
-            decoded = decode_gate_decision(str(call_raw))
+            decoded = decode_facade_decision(str(call_raw))
 
             tx_hash = _json_rpc(
                 self.rpc_url,
@@ -756,8 +808,6 @@ class ActionGateCopilotClient:
                 decision_code=decision_code,
                 decision_label=decode_reason_label(decision_code),
                 receipt_hash=decoded["receipt_hash"],
-                proposal_hash=decoded["proposal_hash"],
-                model_id=decoded["model_id"],
                 model_name=decoded["model_name"],
                 model_version=decoded["model_version"],
                 policy_id=decoded["policy_id"],
@@ -779,6 +829,8 @@ class ActionGateCopilotClient:
                 pii_commitment=decoded["pii_commitment"],
                 regulatory_trail_hash=decoded["regulatory_trail_hash"],
                 pinned_model_id=decoded["pinned_model_id"],
+                proposal_hash=decoded["proposal_hash"],
+                model_id=decoded["model_id"],
             )
         except Exception:
             return self._fail_closed_indeterminate_receipt(proposal, chain_id=chain_id)
@@ -787,14 +839,18 @@ class ActionGateCopilotClient:
         self,
         proposal: N1Proposal,
         *,
-        compliance: ComplianceContext | None = None,
         attendant_callback: Callable[[N1Proposal, OnChainReceipt], HumanDecision] | None = None,
         override_signature: bytes | None = None,
+        compliance: ComplianceContext | None = None,
+        use_compliance_endpoint: bool = True,
     ) -> ProposalOutcome:
         """Submete a proposta ao `AgiN1GateFacade` e bloqueia entrega ao atendente se rejeitada."""
         start = time.perf_counter()
         receipt = self.submit_proposal(
-            proposal, compliance=compliance, override_signature=override_signature
+            proposal,
+            override_signature=override_signature,
+            compliance=compliance,
+            use_compliance_endpoint=use_compliance_endpoint,
         )
         latency_ms = (time.perf_counter() - start) * 1000.0
 
@@ -803,6 +859,7 @@ class ActionGateCopilotClient:
             REASON_REJECTED_INDETERMINATE,
             REASON_REJECTED_SAFETY_VETO,
             REASON_SAFETY_VETO,
+            REASON_REJECTED_SAFETY_PLANE,
             REASON_REJECTED_COMPLIANCE_VIOLATION,
         }
         is_strictly_approved = (

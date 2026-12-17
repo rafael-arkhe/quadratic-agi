@@ -18,7 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from agi_core.copilot.mock_backend import DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION
-from agi_core.copilot.propose import encode_tuple, load_action_gate_abi, private_key_to_address
+from agi_core.copilot.propose import (
+    compute_signer_key,
+    encode_tuple,
+    load_action_gate_abi,
+)
 from agi_core.copilot.schemas import (
     FORBIDDEN_MODEL_ALIASES,
     REASON_APPROVED,
@@ -30,21 +34,19 @@ from agi_core.copilot.schemas import (
     REASON_REJECTED_POLICY_VIOLATION,
     REASON_REJECTED_REPLAY_NONCE,
     REASON_REJECTED_UNAUTHORIZED_SIGNER,
+    REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
+    REASON_SAFETY_VETO,
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
-    compute_model_id,
-    contains_plaintext_pii,
+    compute_model_id_keccak256,
     keccak256,
     keccak256_hex,
 )
 
 GATE_ADDRESS = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
-SAFETY_SIGNER_ADDRESS = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
-ANVIL_ACCOUNT0_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-ANVIL_ACCOUNT0_ADDRESS = private_key_to_address(ANVIL_ACCOUNT0_PK)
+ANVIL_ACCOUNT0_ADDRESS = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
 CHAIN_ID = 31337
 
-VETO_REASON_RAW_PII_IN_PAYLOAD = keccak256_hex(b"RAW_PII_IN_PAYLOAD")
 VETO_REASON_PII_WITHOUT_CONSENT = keccak256_hex(b"PII_WITHOUT_CONSENT")
 VETO_REASON_UNSANITIZED_PII = keccak256_hex(b"UNSANITIZED_PII")
 VETO_REASON_MISSING_HUMAN_OVERSIGHT = keccak256_hex(b"MISSING_HUMAN_OVERSIGHT")
@@ -198,51 +200,8 @@ def _read_bytes32_array(buf: bytes, offset: int) -> list[str]:
     return ["0x" + buf[base + i * 32 : base + (i + 1) * 32].hex() for i in range(count)]
 
 
-def _decode_proposal_struct(pbuf: bytes) -> dict[str, Any]:
-    return {
-        "proposal_hash": _read_bytes32(pbuf, 0),
-        "model_id": _read_bytes32(pbuf, 1),
-        "model_name": _read_dyn_bytes(pbuf, _read_uint(pbuf, 2)).decode("utf-8"),
-        "model_version": _read_dyn_bytes(pbuf, _read_uint(pbuf, 3)).decode("utf-8"),
-        "context_hash": _read_bytes32(pbuf, 4),
-        "payload": _read_dyn_bytes(pbuf, _read_uint(pbuf, 5)),
-        "action_type": _read_bytes32(pbuf, 6),
-        "risk_score": _read_uint(pbuf, 7),
-        "is_write_action": _read_uint(pbuf, 8) != 0,
-        "evidence_refs": _read_bytes32_array(pbuf, _read_uint(pbuf, 9)),
-        "evidence_coverage": _read_uint(pbuf, 10),
-        "pubkey": "0x" + _read_dyn_bytes(pbuf, _read_uint(pbuf, 11)).hex(),
-        "signature_scheme": _read_bytes32(pbuf, 12),
-        "nonce": _read_uint(pbuf, 13),
-    }
-
-
-def _decode_compliance_struct(cbuf: bytes) -> dict[str, Any]:
-    return {
-        "consent_scope": _read_bytes32(cbuf, 0),
-        "pii_commitment": _read_bytes32(cbuf, 1),
-        "regulatory_trail_hash": _read_bytes32(cbuf, 2),
-        "pii_exposed": _read_uint(cbuf, 3) != 0,
-        "pii_sanitized": _read_uint(cbuf, 4) != 0,
-        "decree13135_human_oversight": _read_uint(cbuf, 5) != 0,
-        "lgpd_anonymization_opinion": _read_uint(cbuf, 6) != 0,
-    }
-
-
-def _default_compliance_dict() -> dict[str, Any]:
-    return {
-        "consent_scope": ZERO_BYTES32,
-        "pii_commitment": ZERO_BYTES32,
-        "regulatory_trail_hash": ZERO_BYTES32,
-        "pii_exposed": False,
-        "pii_sanitized": True,
-        "decree13135_human_oversight": True,
-        "lgpd_anonymization_opinion": False,
-    }
-
-
 class LocalAnvilActionGateNode:
-    """Dublê unitário HTTP JSON-RPC alinhado à ABI de 18 campos de `AgiN1GateFacade`."""
+    """Dublê unitário HTTP JSON-RPC alinhado à ABI canônica de `AgiN1GateFacade` (18 campos)."""
 
     def __init__(
         self,
@@ -265,17 +224,19 @@ class LocalAnvilActionGateNode:
         self.gate_allowed_write_actions: set[str] = {
             keccak256_hex(b"reset_session_token"),
         }
-        self.authorized_signers: set[tuple[str, str]] = {
-            (SCHEME_ECDSA_SECP256K1, ANVIL_ACCOUNT0_ADDRESS.lower()),
+        self.authorized_signers: set[str] = {
+            compute_signer_key(SCHEME_ECDSA_SECP256K1, ANVIL_ACCOUNT0_ADDRESS)
         }
-        self.last_nonce: dict[tuple[str, str], int] = {}
+        self.last_nonce: dict[str, int] = {}
+        self.permanent_safety_vetos: dict[str, str] = {}
 
         abi_bundle = load_action_gate_abi()
         self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
-        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluateProposal"]
-        self.evaluate_compliance_selector: bytes = abi_bundle["selectors"][
+        self.evaluate_proposal_selector: bytes = abi_bundle["selectors"]["evaluateProposal"]
+        self.evaluate_with_compliance_selector: bytes = abi_bundle["selectors"][
             "evaluateProposalWithCompliance"
         ]
+        self.last_nonce_selector: bytes = abi_bundle["selectors"]["lastNonce"]
         self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
         self._lock = threading.Lock()
@@ -283,9 +244,26 @@ class LocalAnvilActionGateNode:
         self._tx_receipts: dict[str, dict[str, Any]] = {}
         self._logs: list[dict[str, Any]] = []
 
+    def record_signed_safety_veto(
+        self, proposal_hash: str, *, reason_code: str = REASON_SAFETY_VETO
+    ) -> str:
+        """Registra um veto assinado irreversível idêntico ao `SafetyPlane.recordSignedSafetyVeto`."""
+        veto_hash = keccak256_hex(
+            encode_tuple(
+                [
+                    (True, _enc_string("SAFETY_VETO")),
+                    (False, _enc_uint(self.chain_id)),
+                    (False, _enc_address(self.safety_plane_address)),
+                    (False, _enc_bytes32(proposal_hash)),
+                    (False, _enc_bytes32(reason_code)),
+                ]
+            )
+        )
+        self.permanent_safety_vetos[proposal_hash.lower()] = veto_hash
+        return veto_hash
+
     def compute_signing_digest(self, proposal: dict[str, Any]) -> str:
         evidence_packed = b"".join(_enc_bytes32(ref) for ref in proposal["evidence_refs"])
-        pubkey_bytes = bytes.fromhex(proposal["pubkey"][2:])
         encoded = encode_tuple(
             [
                 (False, _enc_uint(self.chain_id)),
@@ -302,12 +280,59 @@ class LocalAnvilActionGateNode:
                 (False, _enc_bool(proposal["is_write_action"])),
                 (False, _enc_bytes32(keccak256_hex(evidence_packed))),
                 (False, _enc_uint(proposal["evidence_coverage"])),
-                (False, _enc_bytes32(keccak256_hex(pubkey_bytes))),
+                (False, _enc_bytes32(keccak256_hex(proposal["pubkey_bytes"]))),
                 (False, _enc_bytes32(proposal["signature_scheme"])),
                 (False, _enc_uint(proposal["nonce"])),
             ]
         )
         return keccak256_hex(encoded)
+
+    def _decode_proposal_tuple(self, pbuf: bytes) -> dict[str, Any]:
+        pubkey_bytes = _read_dyn_bytes(pbuf, _read_uint(pbuf, 11))
+        return {
+            "proposal_hash": _read_bytes32(pbuf, 0),
+            "model_id": _read_bytes32(pbuf, 1),
+            "model_name": _read_dyn_bytes(pbuf, _read_uint(pbuf, 2)).decode("utf-8"),
+            "model_version": _read_dyn_bytes(pbuf, _read_uint(pbuf, 3)).decode("utf-8"),
+            "context_hash": _read_bytes32(pbuf, 4),
+            "payload": _read_dyn_bytes(pbuf, _read_uint(pbuf, 5)),
+            "action_type": _read_bytes32(pbuf, 6),
+            "risk_score": _read_uint(pbuf, 7),
+            "is_write_action": _read_uint(pbuf, 8) != 0,
+            "evidence_refs": _read_bytes32_array(pbuf, _read_uint(pbuf, 9)),
+            "evidence_coverage": _read_uint(pbuf, 10),
+            "pubkey_bytes": pubkey_bytes,
+            "pubkey": "0x" + pubkey_bytes.hex(),
+            "signature_scheme": _read_bytes32(pbuf, 12),
+            "nonce": _read_uint(pbuf, 13),
+        }
+
+    def _decode_evaluate_proposal_calldata(self, calldata: bytes) -> tuple[dict[str, Any], bytes]:
+        body = calldata[4:]
+        prop_offset = _read_uint(body, 0)
+        sig_offset = _read_uint(body, 1)
+        proposal = self._decode_proposal_tuple(body[prop_offset:])
+        sig_bytes = _read_dyn_bytes(body, sig_offset)
+        return proposal, sig_bytes
+
+    def _decode_evaluate_with_compliance_calldata(
+        self, calldata: bytes
+    ) -> tuple[dict[str, Any], dict[str, Any], bytes]:
+        body = calldata[4:]
+        prop_offset = _read_uint(body, 0)
+        compliance = {
+            "consent_scope": _read_bytes32(body, 1),
+            "pii_commitment": _read_bytes32(body, 2),
+            "regulatory_trail_hash": _read_bytes32(body, 3),
+            "pii_exposed": _read_uint(body, 4) != 0,
+            "pii_sanitized": _read_uint(body, 5) != 0,
+            "decree13135_human_oversight": _read_uint(body, 6) != 0,
+            "lgpd_anonymization_opinion": _read_uint(body, 7) != 0,
+        }
+        sig_offset = _read_uint(body, 8)
+        proposal = self._decode_proposal_tuple(body[prop_offset:])
+        sig_bytes = _read_dyn_bytes(body, sig_offset)
+        return proposal, compliance, sig_bytes
 
     def _compute_compliance_veto_hash(
         self, proposal_hash: str, reason_code: str, veto_reason: str
@@ -334,7 +359,15 @@ class LocalAnvilActionGateNode:
         enforce_compliance: bool,
         mutate_state: bool,
     ) -> dict[str, Any]:
-        signer_key = (proposal["signature_scheme"].lower(), proposal["pubkey"].lower())
+        # G1: Signatário autorizado, nonce monotônico, assinatura e resolução exata/pinada no ModelRegistry.
+        signer_key = keccak256_hex(
+            encode_tuple(
+                [
+                    (False, _enc_bytes32(proposal["signature_scheme"])),
+                    (True, _enc_bytes(proposal["pubkey_bytes"])),
+                ]
+            )
+        )
         if signer_key not in self.authorized_signers:
             return self._build_decision(
                 proposal,
@@ -359,9 +392,25 @@ class LocalAnvilActionGateNode:
                 ZERO_BYTES32,
             )
 
+        if proposal["signature_scheme"] != SCHEME_ECDSA_SECP256K1:
+            return self._build_decision(
+                proposal,
+                compliance,
+                False,
+                ZERO_BYTES32,
+                ZERO_BYTES32,
+                REASON_REJECTED_UNSUPPORTED_SIGNATURE_SCHEME,
+                "",
+                ZERO_BYTES32,
+            )
+
         digest = self.compute_signing_digest(proposal)
         recovered = _ecrecover_address(digest, signature)
-        if recovered is None or recovered.lower() != proposal["pubkey"].lower():
+        if (
+            len(proposal["pubkey_bytes"]) != 20
+            or recovered is None
+            or recovered.lower() != proposal["pubkey"].lower()
+        ):
             return self._build_decision(
                 proposal,
                 compliance,
@@ -392,8 +441,8 @@ class LocalAnvilActionGateNode:
                 ZERO_BYTES32,
             )
 
-        pinned_ver = self.pinned_models.get(proposal["model_name"], "")
-        if not pinned_ver or pinned_ver != proposal["model_version"]:
+        pinned_ver = self.pinned_models.get(proposal["model_name"])
+        if pinned_ver is None or pinned_ver != proposal["model_version"]:
             return self._build_decision(
                 proposal,
                 compliance,
@@ -404,9 +453,8 @@ class LocalAnvilActionGateNode:
                 "",
                 ZERO_BYTES32,
             )
-
         exact_version = pinned_ver
-        pinned_model_id = compute_model_id(proposal["model_name"], exact_version)
+        pinned_model_id = compute_model_id_keccak256(proposal["model_name"], exact_version)
         if proposal["model_id"] != ZERO_BYTES32 and proposal["model_id"] != pinned_model_id:
             return self._build_decision(
                 proposal,
@@ -419,7 +467,7 @@ class LocalAnvilActionGateNode:
                 ZERO_BYTES32,
             )
 
-        # G2: SafetyPlane (indisponibilidade fail-closed ou evaluateCompliance).
+        # G2: SafetyPlane (fail-closed sem bytecode, SAFETY_VETO assinado e conformidade M6).
         if self.safety_plane_unavailable:
             return self._build_decision(
                 proposal,
@@ -432,12 +480,22 @@ class LocalAnvilActionGateNode:
                 pinned_model_id,
             )
 
+        prop_hash = proposal["proposal_hash"].lower()
+        if prop_hash in self.permanent_safety_vetos:
+            return self._build_decision(
+                proposal,
+                compliance,
+                False,
+                REASON_SAFETY_VETO,
+                self.permanent_safety_vetos[prop_hash],
+                REASON_SAFETY_VETO,
+                exact_version,
+                pinned_model_id,
+            )
+
         if enforce_compliance:
             veto_reason: str | None = None
-            payload_text = proposal["payload"].decode("utf-8", errors="replace")
-            if contains_plaintext_pii(payload_text):
-                veto_reason = VETO_REASON_RAW_PII_IN_PAYLOAD
-            elif not compliance["decree13135_human_oversight"]:
+            if not compliance["decree13135_human_oversight"]:
                 veto_reason = VETO_REASON_MISSING_HUMAN_OVERSIGHT
             elif compliance["regulatory_trail_hash"] == ZERO_BYTES32:
                 veto_reason = VETO_REASON_MISSING_REGULATORY_TRAIL
@@ -451,9 +509,7 @@ class LocalAnvilActionGateNode:
 
             if veto_reason is not None:
                 veto_hash = self._compute_compliance_veto_hash(
-                    proposal["proposal_hash"],
-                    REASON_REJECTED_COMPLIANCE_VIOLATION,
-                    veto_reason,
+                    prop_hash, REASON_REJECTED_COMPLIANCE_VIOLATION, veto_reason
                 )
                 return self._build_decision(
                     proposal,
@@ -484,7 +540,8 @@ class LocalAnvilActionGateNode:
 
         # G4: Evidências obrigatórias e cobertura mínima.
         if (
-            len(proposal["evidence_refs"]) < self.min_evidence_refs
+            len(proposal["evidence_refs"]) == 0
+            or len(proposal["evidence_refs"]) < self.min_evidence_refs
             or proposal["evidence_coverage"] < self.min_evidence_coverage
         ):
             return self._build_decision(
@@ -568,7 +625,7 @@ class LocalAnvilActionGateNode:
             "pinned_model_id": pinned_model_id,
         }
 
-    def _encode_gate_decision(self, decision: dict[str, Any]) -> str:
+    def _encode_facade_decision(self, decision: dict[str, Any]) -> str:
         sealed = encode_tuple(
             [
                 (False, _enc_bytes32(decision["proposal_hash"])),
@@ -620,35 +677,16 @@ class LocalAnvilActionGateNode:
         )
         return "0x" + encoded.hex()
 
-    def _decode_and_evaluate(self, calldata: bytes, *, mutate_state: bool) -> dict[str, Any]:
-        selector = calldata[:4]
-        body = calldata[4:]
-        if selector == self.evaluate_selector:
-            prop_offset = _read_uint(body, 0)
-            sig_offset = _read_uint(body, 1)
-            proposal = _decode_proposal_struct(body[prop_offset:])
-            sig_bytes = _read_dyn_bytes(body, sig_offset)
-            return self._evaluate_proposal(
-                proposal,
-                _default_compliance_dict(),
-                sig_bytes,
-                enforce_compliance=False,
-                mutate_state=mutate_state,
-            )
-        if selector == self.evaluate_compliance_selector:
-            prop_offset = _read_uint(body, 0)
-            compliance = _decode_compliance_struct(body[32 : 32 + 7 * 32])
-            sig_offset = _read_uint(body, 8)
-            proposal = _decode_proposal_struct(body[prop_offset:])
-            sig_bytes = _read_dyn_bytes(body, sig_offset)
-            return self._evaluate_proposal(
-                proposal,
-                compliance,
-                sig_bytes,
-                enforce_compliance=True,
-                mutate_state=mutate_state,
-            )
-        raise ValueError(f"Seletor não suportado: 0x{selector.hex()}")
+    def _default_compliance(self) -> dict[str, Any]:
+        return {
+            "consent_scope": ZERO_BYTES32,
+            "pii_commitment": ZERO_BYTES32,
+            "regulatory_trail_hash": ZERO_BYTES32,
+            "pii_exposed": False,
+            "pii_sanitized": True,
+            "decree13135_human_oversight": True,
+            "lgpd_anonymization_opinion": False,
+        }
 
     def handle_rpc(self, method: str, params: list[Any]) -> Any:
         if method == "eth_chainId":
@@ -665,20 +703,57 @@ class LocalAnvilActionGateNode:
             if selector == self.compute_digest_selector:
                 body = calldata[4:]
                 prop_offset = _read_uint(body, 0)
-                proposal = _decode_proposal_struct(body[prop_offset:])
+                proposal = self._decode_proposal_tuple(body[prop_offset:])
                 return self.compute_signing_digest(proposal)
-            if selector in (self.evaluate_selector, self.evaluate_compliance_selector):
-                with self._lock:
-                    decision = self._decode_and_evaluate(calldata, mutate_state=False)
-                return self._encode_gate_decision(decision)
+            if selector == self.last_nonce_selector:
+                signer_key = _read_bytes32(calldata[4:], 0)
+                return "0x" + _enc_uint(self.last_nonce.get(signer_key, 0)).hex()
+            if selector == self.evaluate_proposal_selector:
+                proposal, sig = self._decode_evaluate_proposal_calldata(calldata)
+                decision = self._evaluate_proposal(
+                    proposal,
+                    self._default_compliance(),
+                    sig,
+                    enforce_compliance=False,
+                    mutate_state=False,
+                )
+                return self._encode_facade_decision(decision)
+            if selector == self.evaluate_with_compliance_selector:
+                proposal, compliance, sig = self._decode_evaluate_with_compliance_calldata(calldata)
+                decision = self._evaluate_proposal(
+                    proposal,
+                    compliance,
+                    sig,
+                    enforce_compliance=True,
+                    mutate_state=False,
+                )
+                return self._encode_facade_decision(decision)
             raise ValueError(f"Seletor não suportado em eth_call: 0x{selector.hex()}")
 
         if method == "eth_sendTransaction":
             tx = params[0]
             raw_data = str(tx.get("data", "0x"))
             calldata = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
+            selector = calldata[:4]
+            if selector == self.evaluate_proposal_selector:
+                proposal, sig = self._decode_evaluate_proposal_calldata(calldata)
+                compliance = self._default_compliance()
+                enforce_compliance = False
+            elif selector == self.evaluate_with_compliance_selector:
+                proposal, compliance, sig = self._decode_evaluate_with_compliance_calldata(calldata)
+                enforce_compliance = True
+            else:
+                raise ValueError(
+                    "Transação deve invocar AgiN1GateFacade.evaluateProposal ou evaluateProposalWithCompliance"
+                )
             with self._lock:
-                decision = self._decode_and_evaluate(calldata, mutate_state=True)
+                decision = self._evaluate_proposal(
+                    proposal,
+                    compliance,
+                    sig,
+                    enforce_compliance=enforce_compliance,
+                    mutate_state=True,
+                )
                 self._block_number += 1
                 block_num = self._block_number
                 tx_hash = keccak256_hex(f"anvil-tx:{block_num}:{decision['receipt_hash']}".encode())
@@ -751,8 +826,8 @@ class LocalAnvilActionGateNode:
 def serve_local_anvil_double(
     node: LocalAnvilActionGateNode | None = None,
 ) -> Iterator[tuple[LocalAnvilActionGateNode, str]]:
-    """Sobe servidor HTTP JSON-RPC efêmero para testes unitários Nível 1 e teste de paridade."""
-    target_node = node or LocalAnvilActionGateNode()
+    """Inicia servidor HTTP JSON-RPC efêmero para `LocalAnvilActionGateNode` em testes unitários."""
+    active_node = node or LocalAnvilActionGateNode()
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
@@ -761,7 +836,7 @@ def serve_local_anvil_double(
             req = json.loads(raw.decode("utf-8"))
             req_id = req.get("id", 1)
             try:
-                result = target_node.handle_rpc(req["method"], req.get("params") or [])
+                result = active_node.handle_rpc(req["method"], req.get("params") or [])
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
             except Exception as exc:
                 resp = {
@@ -784,7 +859,7 @@ def serve_local_anvil_double(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield target_node, f"http://127.0.0.1:{port}"
+        yield active_node, f"http://127.0.0.1:{port}"
     finally:
         server.shutdown()
         server.server_close()
