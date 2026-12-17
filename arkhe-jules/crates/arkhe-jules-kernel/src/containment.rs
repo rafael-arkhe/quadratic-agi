@@ -1592,8 +1592,19 @@ impl ContainmentGate {
         lease: &LeaseToken,
         clearance: &SafetyClearance,
     ) -> Result<ReviewPromotionProof, ContainmentRejection> {
-        let _ = (intent, lease, clearance, mint_review_promotion_proof);
-        todo!("implementado no commit 2")
+        if targets_safety_plane_override(intent) {
+            return Err(ContainmentRejection::RejectedAuthorityViolation);
+        }
+        self.verify_safety_clearance(intent, clearance, Timestamp::now())?;
+        let promotion_clearance_hash = clearance
+            .content_hash()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+        Ok(mint_review_promotion_proof(
+            intent.operation_id(),
+            lease.clone(),
+            self.policy_digest,
+            promotion_clearance_hash,
+        ))
     }
 
     fn verify_journal(
