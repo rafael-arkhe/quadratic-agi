@@ -10,19 +10,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agi_core.abi_client import AgiN1ABIRegistry
-from agi_core.compliance import (
+from agi_n1_stages.abi_client import AgiN1ABIRegistry
+from agi_n1_stages.compliance import (
     export_independent_audit_trail,
     validate_m6_compliance,
 )
-from agi_core.episodic import (
+from agi_n1_stages.episodic import (
     REASON_REJECTED_INDETERMINATE,
     HumanDecision,
     InMemoryN1EpisodicReader,
     N1Episode,
 )
-from agi_core.model_registry import ModelVersionRegistryClient
-from agi_core.safety import (
+from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.safety import (
     REASON_APPROVED,
     REASON_SAFETY_VETO,
     VETO_CONSENT_SCOPE_EXPIRED,
@@ -44,7 +44,9 @@ def _h(seed: str) -> str:
 
 class AgiN1StagesAndM6Test(unittest.TestCase):
     def test_no_solidity_duplication_and_published_abis_verified(self) -> None:
-        sol_files = list((REPO_ROOT / "packages" / "agi-core").rglob("*.sol"))
+        sol_files = list((REPO_ROOT / "packages" / "agi-core").rglob("*.sol")) + list(
+            (REPO_ROOT / "packages" / "agi-n1-stages").rglob("*.sol")
+        )
         self.assertEqual(sol_files, [], "quadratic-agi não deve duplicar contratos Solidity")
 
         registry = AgiN1ABIRegistry()
@@ -132,7 +134,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertEqual(offline_res.episodes, ())
 
     def test_stage2_adaptive_modes_escalation_and_aht_reduction(self) -> None:
-        from agi_core.copilot import AdaptiveMode, run_stage2_simulation
+        from agi_n1_stages.orchestrator import AdaptiveMode, run_stage2_simulation
 
         sim = run_stage2_simulation(num_tickets=100)
         summary = sim.telemetry
@@ -324,7 +326,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         probe = (
             "import copy, json, sys; "
             f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r}); "
-            "from agi_core.verifier import verify_all_stages; "
+            "from agi_n1_stages.verifier import verify_all_stages; "
             "import verify_agi_n1_receipts as ref; "
             "base = ref.build_reference_bundle(); "
             "missing_sig = copy.deepcopy(base); "
@@ -370,7 +372,7 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertTrue(any("receipt_hash" in e for e in res["missing_hash_errors"]))
 
     def test_stage0_and_standalone_verifier_19_field_hash_parity(self) -> None:
-        """Garante paridade de hash de 19 campos entre `agi_core.verifier` e `scripts/verify_proposal_receipt.py`."""
+        """Garante paridade de hash de 19 campos entre `agi_n1_stages.verifier` e `scripts/verify_proposal_receipt.py`."""
         script_dir = str(REPO_ROOT / "scripts")
         vectors = [
             {
@@ -451,10 +453,10 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         )
         standalone_hashes = json.loads(proc_standalone.stdout)
 
-        # Executa `agi_core.verifier.derive_stage0_receipt_hash` em subprocesso sem `agi_core.copilot`.
+        # Executa `agi_n1_stages.verifier.derive_stage0_receipt_hash` em subprocesso sem `agi_core.copilot`.
         verifier_code = (
             "import json, sys; "
-            "from agi_core.verifier import assert_copilot_not_loaded, derive_stage0_receipt_hash; "
+            "from agi_n1_stages.verifier import assert_copilot_not_loaded, derive_stage0_receipt_hash; "
             "assert_copilot_not_loaded(); "
             "vecs = json.loads(sys.stdin.read()); "
             "out = [derive_stage0_receipt_hash({"
@@ -498,8 +500,8 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        from agi_core.copilot.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
-        from agi_core.runtime_client import (
+        from agi_n1_stages.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
+        from agi_n1_stages.runtime_client import (
             HttpRuntimeClient,
             verify_delegated_runtime_token,
         )

@@ -43,7 +43,7 @@
       "evidence_artifacts": [
         "docs/compliance/m6/registro-base-legal-finalidade.json",
         "arkhe-chain/contracts/agi-n1/SafetyPlane.sol#registerConsentScope",
-        "packages/agi-core/src/agi_core/safety.py"
+        "packages/agi-n1-stages/src/agi_n1_stages/safety.py"
       ],
       "receipt_fields": ["policy_id", "policy_version", "safety_plane_decision.reason_code"],
       "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
@@ -71,7 +71,7 @@
       "stage_scope": ["Estagio-1", "Estagio-2"],
       "evidence_artifacts": [
         "arkhe-chain/contracts/agi-n1/N1EpisodeAnchor.sol",
-        "packages/agi-core/src/agi_core/copilot/orchestrator.py"
+        "packages/agi-n1-stages/src/agi_n1_stages/orchestrator/core.py"
       ],
       "receipt_fields": ["receipt_hash", "decision_code"],
       "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage2_adaptive_modes_escalation_and_aht_reduction",
@@ -85,7 +85,7 @@
       "stage_scope": ["Estagio-0", "Estagio-1"],
       "evidence_artifacts": [
         "arkhe-chain/contracts/agi-n1/N1EpisodeAnchor.sol",
-        "packages/agi-core/src/agi_core/compliance.py"
+        "packages/agi-n1-stages/src/agi_n1_stages/compliance.py"
       ],
       "receipt_fields": ["receipt_hash", "context_hash", "decision_code"],
       "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_m6_compliance_matrix_and_audit_export",
@@ -100,7 +100,7 @@
       "evidence_artifacts": [
         "arkhe-chain/contracts/agi-n1/ActionGate.sol",
         "arkhe-chain/contracts/agi-n1/SafetyPlane.sol",
-        "packages/agi-core/src/agi_core/safety.py"
+        "packages/agi-n1-stages/src/agi_n1_stages/safety.py"
       ],
       "receipt_fields": ["decision_code", "safety_plane_decision.approved", "safety_plane_decision.veto_hash"],
       "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",
@@ -114,7 +114,7 @@
       "stage_scope": ["Estagio-0", "Estagio-3"],
       "evidence_artifacts": [
         "arkhe-chain/contracts/agi-n1/ModelVersionRegistry.sol",
-        "packages/agi-core/src/agi_core/model_registry.py"
+        "packages/agi-n1-stages/src/agi_n1_stages/model_registry.py"
       ],
       "receipt_fields": ["model_name", "model_version"],
       "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_model_registry_pin_promote_resolve",
@@ -128,8 +128,8 @@
       "stage_scope": ["Estagio-1", "Estagio-2"],
       "evidence_artifacts": [
         "arkhe-chain/contracts/agi-n1/N1EpisodeAnchor.sol",
-        "packages/agi-core/src/agi_core/copilot/orchestrator.py",
-        "packages/agi-core/src/agi_core/telemetry.py"
+        "packages/agi-n1-stages/src/agi_n1_stages/orchestrator/core.py",
+        "packages/agi-n1-stages/src/agi_n1_stages/telemetry.py"
       ],
       "receipt_fields": ["decision_code", "risk_score", "evidence_coverage"],
       "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage2_adaptive_modes_escalation_and_aht_reduction",
@@ -142,7 +142,7 @@
       "requirement": "Trilha de auditoria exportável e verificador externo independente capaz de re-derivar decisões dos Estágios 0 a 3 sem importar agi_core.copilot.",
       "stage_scope": ["Estagio-0", "Estagio-1", "Estagio-2", "Estagio-3"],
       "evidence_artifacts": [
-        "packages/agi-core/src/agi_core/verifier.py",
+        "packages/agi-n1-stages/src/agi_n1_stages/verifier.py",
         "scripts/verify_agi_n1_receipts.py",
         "scripts/verify_m6_compliance.py"
       ],
@@ -159,7 +159,7 @@
       "evidence_artifacts": [
         "arkhe-chain/contracts/agi-n1/ActionGate.sol",
         "arkhe-chain/contracts/agi-n1/SafetyPlane.sol",
-        "packages/agi-core/src/agi_core/safety.py"
+        "packages/agi-n1-stages/src/agi_n1_stages/safety.py"
       ],
       "receipt_fields": ["risk_score", "safety_plane_decision.approved", "safety_plane_decision.veto_hash", "decision_code"],
       "automated_check": "tests/test_agi_n1_stages_and_m6.py::AgiN1StagesAndM6Test::test_stage3_safety_plane_blocks_pii_and_invalid_consent",

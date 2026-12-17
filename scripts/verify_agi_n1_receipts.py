@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agi_core.verifier import (
+from agi_n1_stages.verifier import (
     assert_copilot_not_loaded,
     derive_stage0_receipt_hash,
     verify_all_stages,
