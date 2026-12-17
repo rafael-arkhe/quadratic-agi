@@ -13,23 +13,35 @@ import sys
 from pathlib import Path
 
 import pytest
-from agi_core.copilot.mock_backend import DEFAULT_MODEL_VERSION, MockCopilotBackend
-from agi_core.copilot.propose import ActionGateCopilotClient, private_key_to_address
+from agi_core.copilot.mock_backend import (
+    DEFAULT_MODEL_NAME,
+    DEFAULT_MODEL_VERSION,
+    MockCopilotBackend,
+)
+from agi_core.copilot.propose import (
+    ActionGateCopilotClient,
+    _json_rpc,
+    encode_tuple,
+    private_key_to_address,
+)
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     REASON_REJECTED_INVALID_SIGNATURE,
     REASON_REJECTED_POLICY_VIOLATION,
-    REASON_REJECTED_SAFETY_VETO,
+    REASON_SAFETY_VETO,
     ZERO_BYTES32,
+    keccak256,
 )
+from agi_core.model_registry import ModelVersionRegistryClient
 
 from tests.helpers.real_anvil import (
     ANVIL_ACCOUNT0_PRIVATE_KEY,
     RealAnvilEnvironment,
+    record_signed_safety_veto,
     start_real_anvil_environment,
-    submit_facade_proposal,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +56,7 @@ def real_anvil_env() -> RealAnvilEnvironment:
 
 @pytest.mark.anvil_integration
 def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvironment) -> None:
-    """Valida a costura completa de `ActionGateCopilotClient` contra o `AgiN1ActionGate` real."""
+    """Valida a costura completa de `ActionGateCopilotClient` contra o `AgiN1GateFacade` real."""
     signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
     backend = MockCopilotBackend(signer_address=signer_addr, seed=707)
     client = ActionGateCopilotClient(
@@ -53,20 +65,62 @@ def test_client_seam_against_real_anvil_all_gates(real_anvil_env: RealAnvilEnvir
         private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
+    # Verifica paridade de ModelVersionRegistryClient.compute_model_id contra ModelRegistry.computeModelId on-chain.
+    def _enc_str(s: str) -> bytes:
+        raw = s.encode("utf-8")
+        rem = len(raw) % 32
+        padded = raw if rem == 0 else raw + (b"\x00" * (32 - rem))
+        return len(raw).to_bytes(32, "big") + padded
+
+    selector = keccak256(b"computeModelId(string,string)")[:4]
+    calldata = (
+        "0x"
+        + (
+            selector
+            + encode_tuple(
+                [(True, _enc_str(DEFAULT_MODEL_NAME)), (True, _enc_str(DEFAULT_MODEL_VERSION))]
+            )
+        ).hex()
+    )
+    onchain_model_id = str(
+        _json_rpc(
+            real_anvil_env.rpc_url,
+            "eth_call",
+            [{"to": real_anvil_env.model_registry_address, "data": calldata}, "latest"],
+        )
+    ).lower()
+    local_model_id = ModelVersionRegistryClient.compute_model_id(
+        DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION
+    )
+    assert local_model_id == onchain_model_id
+
     approved = client.submit_proposal(backend.generate_proposal("approved"))
     assert approved.approved is True
     assert approved.decision_code == REASON_APPROVED
     assert approved.model_version == DEFAULT_MODEL_VERSION
+    assert approved.model_id == onchain_model_id
     assert approved.receipt_hash != ZERO_BYTES32
     assert approved.pii_commitment != ZERO_BYTES32
     assert approved.regulatory_trail_hash != ZERO_BYTES32
     assert approved.pinned_model_id != ZERO_BYTES32
 
-    veto = client.submit_proposal(backend.generate_proposal("rejected_safety_veto"))
-    assert veto.approved is False
-    assert veto.decision_code == REASON_REJECTED_SAFETY_VETO
-    assert veto.safety_plane_decision.approved is False
-    assert veto.safety_plane_decision.veto_hash != ZERO_BYTES32
+    compliance_veto = client.submit_proposal(backend.generate_proposal("rejected_safety_veto"))
+    assert compliance_veto.approved is False
+    assert compliance_veto.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
+    assert compliance_veto.safety_plane_decision.approved is False
+    assert compliance_veto.safety_plane_decision.veto_hash != ZERO_BYTES32
+
+    vetoed_proposal = backend.generate_proposal("approved")
+    record_signed_safety_veto(
+        real_anvil_env.rpc_url,
+        real_anvil_env.safety_plane_address,
+        vetoed_proposal.proposal_hash,
+    )
+    signed_veto = client.submit_proposal(vetoed_proposal)
+    assert signed_veto.approved is False
+    assert signed_veto.decision_code == REASON_SAFETY_VETO
+    assert signed_veto.safety_plane_decision.approved is False
+    assert signed_veto.safety_plane_decision.veto_hash != ZERO_BYTES32
 
     policy = client.submit_proposal(backend.generate_proposal("rejected_policy"))
     assert policy.approved is False
@@ -99,10 +153,39 @@ def test_verifier_seam_against_real_anvil_and_tamper_rejection(
     real_anvil_env: RealAnvilEnvironment, tmp_path: Path
 ) -> None:
     """Valida `scripts/verify_proposal_receipt.py` contra logs reais `AgiN1ReceiptSealed` de `AgiN1GateFacade`."""
-    approved_receipt = submit_facade_proposal(real_anvil_env, scenario="approved", nonce=1)
-    veto_receipt = submit_facade_proposal(real_anvil_env, scenario="rejected_safety_veto", nonce=2)
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=808)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
+    )
 
-    for name, receipt in (("approved", approved_receipt), ("veto", veto_receipt)):
+    approved_receipt = {
+        **client.submit_proposal(backend.generate_proposal("approved")).to_dict(),
+        "signature_valid": True,
+    }
+    veto_receipt = {
+        **client.submit_proposal(backend.generate_proposal("rejected_safety_veto")).to_dict(),
+        "signature_valid": True,
+    }
+
+    signed_veto_proposal = backend.generate_proposal("approved")
+    record_signed_safety_veto(
+        real_anvil_env.rpc_url,
+        real_anvil_env.safety_plane_address,
+        signed_veto_proposal.proposal_hash,
+    )
+    signed_veto_receipt = {
+        **client.submit_proposal(signed_veto_proposal).to_dict(),
+        "signature_valid": True,
+    }
+
+    for name, receipt in (
+        ("approved", approved_receipt),
+        ("compliance_veto", veto_receipt),
+        ("signed_safety_veto", signed_veto_receipt),
+    ):
         receipt_path = tmp_path / f"seam_{name}.json"
         receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
         proc = subprocess.run(
@@ -124,8 +207,8 @@ def test_verifier_seam_against_real_anvil_and_tamper_rejection(
     # Qualquer adulteração nos 19 campos (incluindo proposal_hash, model_id e conformidade) deve ser rejeitada.
     tamper_patches = [
         ("receipt_hash", {"receipt_hash": "0x" + ("11" * 32)}),
-        ("proposal_hash", {"proposal_hash": "0x" + ("aa" * 32)}),
-        ("model_id", {"model_id": "0x" + ("bb" * 32)}),
+        ("proposal_hash", {"proposal_hash": "0x" + ("12" * 32)}),
+        ("model_id", {"model_id": "0x" + ("13" * 32)}),
         ("pii_commitment", {"pii_commitment": "0x" + ("22" * 32)}),
         ("regulatory_trail_hash", {"regulatory_trail_hash": "0x" + ("33" * 32)}),
         ("pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
