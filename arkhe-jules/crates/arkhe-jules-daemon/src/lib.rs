@@ -6,6 +6,7 @@ pub mod kms;
 pub mod policy;
 pub mod safety_plane;
 pub mod service;
+pub mod shadow_eval;
 pub mod telemetry;
 
 pub use ipc::{
@@ -29,4 +30,9 @@ pub use service::{
     SessionExecutionError, SessionExecutor, CRASH_RECOVERY_QUARANTINE_REASON, DEFAULT_ADMITTED_TTL,
     DEFAULT_RECONCILE_CONCURRENCY, DEFAULT_RECONCILE_POLL_TIMEOUT,
     DEFAULT_RECONCILE_QUEUE_CAPACITY, DEFAULT_RECONCILE_SWEEP_INTERVAL,
+};
+pub use shadow_eval::{
+    ShadowActionRequest, ShadowBackend, ShadowDivergenceReason, ShadowEffectSnapshot,
+    ShadowEvalError, ShadowEvaluator, ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE,
+    SHADOW_EVAL_DIVERGENCE_CODE,
 };
