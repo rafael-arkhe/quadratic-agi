@@ -1,5 +1,5 @@
 use crate::p2p::{
-    read_frame, send_authenticated_request, sign_frame, write_frame, AnchorPayload,
+    read_frame, send_signed_frame_with_timeout, sign_frame, write_frame, AnchorPayload,
     HyperspaceMessage, HyperspaceResponse, MmrAnchorCommitment, P2pError, P2pTimeouts,
 };
 use arkhe_afir::{
@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum ConsensusAdmissionError {
@@ -440,39 +442,72 @@ impl MysticetiConsensusEngine {
             return Ok(0);
         }
 
-        let required_acks = peers.len().div_ceil(2);
+        let total_peers = peers.len();
+        let required_acks = total_peers.div_ceil(2);
         let msg = HyperspaceMessage::DagBlockBroadcast {
             block: block.clone(),
             anchor: anchor.clone(),
             replay_snapshot: replay_snapshot.clone(),
         };
+        let payload = serde_json::to_vec(&msg)
+            .map_err(|err| format!("Falha ao serializar broadcast DAG: {err}"))?;
+        let signed_frame = Arc::new(sign_frame(&self.node_id, &self.signing_key, payload));
+        let expected_block_hash = block.block_hash;
+        let timeouts = self.broadcast_config.timeouts;
+        let max_in_flight = self.broadcast_config.max_in_flight_peers.max(1);
+        let semaphore = Arc::new(Semaphore::new(max_in_flight));
+
+        let mut join_set = JoinSet::new();
+        for peer in peers {
+            let frame = Arc::clone(&signed_frame);
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let result = send_signed_frame_with_timeout::<HyperspaceResponse>(
+                    peer.addr,
+                    Some(peer.pubkey),
+                    &frame,
+                    timeouts,
+                )
+                .await;
+                (peer.node_id, result)
+            });
+        }
 
         let mut acks = 0usize;
+        let mut remaining = total_peers;
         let mut last_error = String::new();
-        for peer in &peers {
-            match send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
-                peer.addr,
-                Some(peer.pubkey),
-                &self.node_id,
-                &self.signing_key,
-                &msg,
-            )
-            .await
-            {
-                Ok(HyperspaceResponse::Ack { block_hash, .. })
-                    if block_hash == block.block_hash =>
+
+        while let Some(joined) = join_set.join_next().await {
+            remaining = remaining.saturating_sub(1);
+            match joined {
+                Ok((_peer_id, Ok(HyperspaceResponse::Ack { block_hash, .. })))
+                    if block_hash == expected_block_hash =>
                 {
                     acks += 1;
+                    if acks >= required_acks {
+                        join_set.detach_all();
+                        return Ok(acks);
+                    }
                 }
-                Ok(HyperspaceResponse::Rejected { reason }) => {
-                    last_error = format!("peer {} rejeitou bloco: {reason}", peer.node_id);
+                Ok((peer_id, Ok(HyperspaceResponse::Rejected { reason }))) => {
+                    last_error = format!("peer {peer_id} rejeitou bloco: {reason}");
                 }
-                Ok(other) => {
-                    last_error = format!("resposta inesperada de {}: {other:?}", peer.node_id);
+                Ok((peer_id, Ok(other))) => {
+                    last_error = format!("resposta inesperada de {peer_id}: {other:?}");
                 }
-                Err(err) => {
-                    last_error = format!("falha P2P com {}: {err}", peer.node_id);
+                Ok((peer_id, Err(err))) => {
+                    last_error = format!("falha P2P com {peer_id}: {err}");
                 }
+                Err(join_err) => {
+                    last_error = format!("falha na task de broadcast P2P: {join_err}");
+                }
+            }
+
+            if acks + remaining < required_acks {
+                return Err(format!(
+                    "Quórum Mysticeti não atingido ({acks}/{required_acks} acks): {last_error}"
+                ));
             }
         }
 
@@ -662,8 +697,21 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::p2p::send_authenticated_request;
     use arkhe_afir::AfirSigner;
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+    use std::time::{Duration, Instant};
+
+    async fn wait_for_condition<F: Fn() -> bool>(timeout: Duration, condition: F) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        condition()
+    }
 
     fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {
         let pqc = MlDsa65KeyPair::generate();
@@ -870,7 +918,14 @@ mod tests {
             } => (block_hash, peer_acks),
             other => panic!("expected Anchored, got {other:?}"),
         };
-        assert_eq!(peer_acks, 2);
+        assert!(peer_acks >= 1);
+        assert!(
+            wait_for_condition(Duration::from_secs(1), || {
+                n2.has_block(&block_hash) && n3.has_block(&block_hash)
+            })
+            .await,
+            "detached peer replication should converge across all 3 nodes"
+        );
         assert!(n1.has_block(&block_hash));
         assert!(n2.has_block(&block_hash));
         assert!(n3.has_block(&block_hash));
@@ -933,8 +988,16 @@ mod tests {
         .expect("submit mmr");
         assert!(matches!(
             mmr_resp,
-            HyperspaceResponse::Anchored { peer_acks: 2, .. }
+            HyperspaceResponse::Anchored { peer_acks, .. } if peer_acks >= 1
         ));
+        assert!(
+            wait_for_condition(Duration::from_secs(1), || {
+                n1.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash)
+                    && n3.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash)
+            })
+            .await,
+            "detached MMR replication should converge across all 3 nodes"
+        );
         assert!(n1.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash));
         assert!(n3.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash));
 

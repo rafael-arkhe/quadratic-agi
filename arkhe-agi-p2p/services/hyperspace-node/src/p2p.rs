@@ -192,7 +192,8 @@ where
     send_signed_frame_with_timeout(addr, expected_peer_pubkey, &frame, timeouts).await
 }
 
-/// Sends an authenticated request over TCP and verifies the authenticated response.
+/// Sends an authenticated request over TCP and verifies the authenticated response
+/// using [`P2pTimeouts::default`].
 pub async fn send_authenticated_request<Req, Resp>(
     addr: SocketAddr,
     expected_peer_pubkey: Option<[u8; 32]>,
@@ -204,19 +205,15 @@ where
     Req: Serialize,
     Resp: DeserializeOwned,
 {
-    let mut stream = TcpStream::connect(addr).await?;
-    let payload = serde_json::to_vec(request)?;
-    let frame = sign_frame(sender_id, signing_key, payload);
-    write_frame(&mut stream, &frame).await?;
-
-    let resp_frame = read_frame(&mut stream).await?;
-    if let Some(expected_key) = expected_peer_pubkey {
-        if resp_frame.sender_pubkey != expected_key {
-            return Err(P2pError::PeerIdentityMismatch);
-        }
-    }
-    let resp: Resp = serde_json::from_slice(&resp_frame.payload)?;
-    Ok(resp)
+    send_authenticated_request_with_timeout(
+        addr,
+        expected_peer_pubkey,
+        sender_id,
+        signing_key,
+        request,
+        P2pTimeouts::default(),
+    )
+    .await
 }
 
 /// L3 mobile MMR root commitment anchored on the Mysticeti DAG.
