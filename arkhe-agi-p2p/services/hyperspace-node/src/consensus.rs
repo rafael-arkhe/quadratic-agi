@@ -1,6 +1,6 @@
 use crate::p2p::{
     read_frame, send_authenticated_request, sign_frame, write_frame, AnchorPayload,
-    HyperspaceMessage, HyperspaceResponse, MmrAnchorCommitment, P2pError,
+    HyperspaceMessage, HyperspaceResponse, MmrAnchorCommitment, P2pError, P2pTimeouts,
 };
 use arkhe_afir::{
     AfirReceipt, AfirReplayGuard, AfirReplayPolicy, AfirReplaySnapshot, AfirVerifier,
@@ -40,6 +40,22 @@ pub struct PeerEndpoint {
     pub pubkey: [u8; 32],
 }
 
+/// Configuração de broadcast P2P para replicação paralela limitada e timeouts por peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BroadcastConfig {
+    pub timeouts: P2pTimeouts,
+    pub max_in_flight_peers: usize,
+}
+
+impl Default for BroadcastConfig {
+    fn default() -> Self {
+        Self {
+            timeouts: P2pTimeouts::default(),
+            max_in_flight_peers: 16,
+        }
+    }
+}
+
 /// Real Mysticeti DAG consensus engine with authenticated P2P transport,
 /// cluster-synchronized AFiR replay protection, and fail-closed L4 gateway
 /// admission control.
@@ -56,6 +72,7 @@ pub struct MysticetiConsensusEngine {
     anchored_afir_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     anchored_mmr_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     pub gateway_policy: GatewayTrustPolicy,
+    pub broadcast_config: BroadcastConfig,
     admitted_proposals: Arc<Mutex<HashMap<Digest32, SelfImprovementProposal>>>,
 }
 
@@ -83,6 +100,7 @@ impl MysticetiConsensusEngine {
             anchored_afir_roots: Arc::new(Mutex::new(HashMap::new())),
             anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
             gateway_policy: GatewayTrustPolicy::default(),
+            broadcast_config: BroadcastConfig::default(),
             admitted_proposals: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -109,6 +127,7 @@ impl MysticetiConsensusEngine {
             anchored_afir_roots: Arc::new(Mutex::new(HashMap::new())),
             anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
             gateway_policy: GatewayTrustPolicy::default(),
+            broadcast_config: BroadcastConfig::default(),
             admitted_proposals: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -135,6 +154,7 @@ impl MysticetiConsensusEngine {
             anchored_afir_roots: Arc::new(Mutex::new(HashMap::new())),
             anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
             gateway_policy: GatewayTrustPolicy::default(),
+            broadcast_config: BroadcastConfig::default(),
             admitted_proposals: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -142,6 +162,12 @@ impl MysticetiConsensusEngine {
     /// Configures pinned L4 Governance Gateway trust roots and quorum threshold.
     pub fn with_gateway_policy(mut self, gateway_policy: GatewayTrustPolicy) -> Self {
         self.gateway_policy = gateway_policy;
+        self
+    }
+
+    /// Configura timeouts por peer e limite de concorrência para broadcasts DAG.
+    pub fn with_broadcast_config(mut self, broadcast_config: BroadcastConfig) -> Self {
+        self.broadcast_config = broadcast_config;
         self
     }
 

@@ -5,9 +5,11 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 /// Maximum serialized P2P frame size (4 MiB) to prevent unbounded allocation DoS.
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -32,6 +34,26 @@ pub enum P2pError {
     UnauthorizedSender(String),
     #[error("Requisição rejeitada pelo nó remoto: {0}")]
     RemoteRejected(String),
+    #[error("Tempo limite excedido na operação P2P")]
+    Timeout,
+}
+
+/// Limites de tempo (timeouts) por operação TCP na camada P2P.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P2pTimeouts {
+    pub connect_timeout: Duration,
+    pub write_timeout: Duration,
+    pub read_timeout: Duration,
+}
+
+impl Default for P2pTimeouts {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(3),
+            write_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+        }
+    }
 }
 
 /// Authenticated transport envelope signed with the sender's Ed25519 identity key.
@@ -120,6 +142,54 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SignedP2
     let frame: SignedP2pFrame = serde_json::from_slice(&buf)?;
     verify_frame(&frame)?;
     Ok(frame)
+}
+
+/// Envia um frame P2P já assinado via TCP com limites de tempo de conexão, escrita e leitura,
+/// verificando a assinatura e a chave pública esperada do peer remoto.
+pub async fn send_signed_frame_with_timeout<Resp>(
+    addr: SocketAddr,
+    expected_peer_pubkey: Option<[u8; 32]>,
+    frame: &SignedP2pFrame,
+    timeouts: P2pTimeouts,
+) -> Result<Resp, P2pError>
+where
+    Resp: DeserializeOwned,
+{
+    let mut stream = timeout(timeouts.connect_timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| P2pError::Timeout)??;
+    timeout(timeouts.write_timeout, write_frame(&mut stream, frame))
+        .await
+        .map_err(|_| P2pError::Timeout)??;
+
+    let resp_frame = timeout(timeouts.read_timeout, read_frame(&mut stream))
+        .await
+        .map_err(|_| P2pError::Timeout)??;
+    if let Some(expected_key) = expected_peer_pubkey {
+        if resp_frame.sender_pubkey != expected_key {
+            return Err(P2pError::PeerIdentityMismatch);
+        }
+    }
+    let resp: Resp = serde_json::from_slice(&resp_frame.payload)?;
+    Ok(resp)
+}
+
+/// Serializa, assina e envia uma requisição autenticada via TCP respeitando [`P2pTimeouts`].
+pub async fn send_authenticated_request_with_timeout<Req, Resp>(
+    addr: SocketAddr,
+    expected_peer_pubkey: Option<[u8; 32]>,
+    sender_id: &str,
+    signing_key: &SigningKey,
+    request: &Req,
+    timeouts: P2pTimeouts,
+) -> Result<Resp, P2pError>
+where
+    Req: Serialize,
+    Resp: DeserializeOwned,
+{
+    let payload = serde_json::to_vec(request)?;
+    let frame = sign_frame(sender_id, signing_key, payload);
+    send_signed_frame_with_timeout(addr, expected_peer_pubkey, &frame, timeouts).await
 }
 
 /// Sends an authenticated request over TCP and verifies the authenticated response.
