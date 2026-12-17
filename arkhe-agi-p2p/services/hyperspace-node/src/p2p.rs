@@ -273,3 +273,92 @@ pub enum HyperspaceResponse {
         reason: String,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::OsRng;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn send_authenticated_request_with_timeout_returns_timeout_on_stalled_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_frame(&mut stream).await;
+            std::future::pending::<()>().await;
+        });
+
+        let client_key = SigningKey::generate(&mut OsRng);
+        let timeouts = P2pTimeouts {
+            connect_timeout: Duration::from_millis(100),
+            write_timeout: Duration::from_millis(100),
+            read_timeout: Duration::from_millis(60),
+        };
+
+        let start = std::time::Instant::now();
+        let err = send_authenticated_request_with_timeout::<HyperspaceMessage, HyperspaceResponse>(
+            addr,
+            None,
+            "timeout-test-client",
+            &client_key,
+            &HyperspaceMessage::QueryStatus,
+            timeouts,
+        )
+        .await
+        .expect_err("stalled peer must time out on read");
+
+        assert!(
+            matches!(err, P2pError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "read timeout should fail fast, took {:?}",
+            start.elapsed()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_authenticated_request_with_timeout_returns_timeout_on_zero_write_or_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let client_key = SigningKey::generate(&mut OsRng);
+
+        // Large payload (~512 KiB -> ~2 MiB JSON, below MAX_P2P_FRAME_BYTES) with a minimal
+        // write timeout and a peer that never drains its receive buffer.
+        let large_payload = vec![0xABu8; 512 * 1024];
+        let frame = sign_frame("timeout-test-client", &client_key, large_payload);
+        let write_timeouts = P2pTimeouts {
+            connect_timeout: Duration::from_millis(100),
+            write_timeout: Duration::from_nanos(1),
+            read_timeout: Duration::from_millis(100),
+        };
+        let err = send_signed_frame_with_timeout::<HyperspaceResponse>(
+            addr,
+            None,
+            &frame,
+            write_timeouts,
+        )
+        .await
+        .expect_err("stalled write must time out");
+        assert!(
+            matches!(err, P2pError::Timeout),
+            "expected Timeout on write, got {err:?}"
+        );
+
+        server.abort();
+    }
+}

@@ -1021,4 +1021,435 @@ mod tests {
         h2.abort();
         h3.abort();
     }
+
+    async fn spawn_blackhole_peer() -> (SocketAddr, [u8; 32], tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let handle = tokio::spawn(async move {
+            let mut held_streams = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held_streams.push(stream);
+            }
+        });
+        (addr, pubkey, handle)
+    }
+
+    async fn spawn_delayed_peer_proxy(
+        target_addr: SocketAddr,
+        delay: Duration,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if let Ok(mut outbound) = TcpStream::connect(target_addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        (proxy_addr, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quorum_anchor_completes_under_blackholed_peer_and_parallel_rtt() {
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+
+        let client_key = SigningKey::generate(&mut OsRng);
+        let client_pk = client_key.verifying_key().to_bytes();
+
+        let kp1 = MlDsa65KeyPair::generate();
+        let kp2 = MlDsa65KeyPair::generate();
+        let kp3 = MlDsa65KeyPair::generate();
+        let kp4 = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("hyperspace-1".to_string(), kp1.public.clone());
+        validators.insert("hyperspace-2".to_string(), kp2.public.clone());
+        validators.insert("hyperspace-3".to_string(), kp3.public.clone());
+        validators.insert("hyperspace-4".to_string(), kp4.public.clone());
+
+        let broadcast_config = BroadcastConfig {
+            timeouts: P2pTimeouts {
+                connect_timeout: Duration::from_millis(200),
+                write_timeout: Duration::from_millis(200),
+                read_timeout: Duration::from_millis(600),
+            },
+            max_in_flight_peers: 4,
+        };
+
+        let n1 = MysticetiConsensusEngine::with_keypair_and_validators(
+            "hyperspace-1".into(),
+            kp1,
+            validators.clone(),
+        )
+        .unwrap()
+        .with_broadcast_config(broadcast_config);
+        let n2 = MysticetiConsensusEngine::with_keypair_and_validators(
+            "hyperspace-2".into(),
+            kp2,
+            validators.clone(),
+        )
+        .unwrap();
+        let n3 = MysticetiConsensusEngine::with_keypair_and_validators(
+            "hyperspace-3".into(),
+            kp3,
+            validators,
+        )
+        .unwrap();
+
+        for node in [&n1, &n2, &n3] {
+            node.add_trusted_afir_key(afir_pk.clone());
+            node.allow_client(client_pk);
+        }
+
+        let (addr1, h1) = n1
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (addr2, h2) = n2
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (addr3, h3) = n3
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let (proxy_addr2, p2) = spawn_delayed_peer_proxy(addr2, Duration::from_millis(80)).await;
+        let (proxy_addr3, p3) = spawn_delayed_peer_proxy(addr3, Duration::from_millis(80)).await;
+        let (blackhole_addr, blackhole_pk, h_blackhole) = spawn_blackhole_peer().await;
+
+        let ep1 = PeerEndpoint {
+            node_id: "hyperspace-1".into(),
+            addr: addr1,
+            pubkey: n1.public_key_bytes(),
+        };
+        n2.add_peer(ep1.clone());
+        n3.add_peer(ep1);
+
+        // Register the blackholed peer first so sequential broadcast would stall immediately.
+        n1.add_peer(PeerEndpoint {
+            node_id: "hyperspace-blackhole".into(),
+            addr: blackhole_addr,
+            pubkey: blackhole_pk,
+        });
+        n1.add_peer(PeerEndpoint {
+            node_id: "hyperspace-2".into(),
+            addr: proxy_addr2,
+            pubkey: n2.public_key_bytes(),
+        });
+        n1.add_peer(PeerEndpoint {
+            node_id: "hyperspace-3".into(),
+            addr: proxy_addr3,
+            pubkey: n3.public_key_bytes(),
+        });
+
+        // 1. AFiR anchor must succeed in parallel under 250ms despite 1 blackholed peer + 2x80ms peers
+        let r1 = make_receipt(&afir_signer, "sess-parallel", 1, [0x44; 16], b"root-par-1");
+        let afir_start = Instant::now();
+        let afir_resp = send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
+            addr1,
+            Some(n1.public_key_bytes()),
+            "omninode-client",
+            &client_key,
+            &HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(r1.clone()),
+            },
+        )
+        .await
+        .expect("submit afir under blackholed peer");
+        let afir_elapsed = afir_start.elapsed();
+        assert!(
+            matches!(afir_resp, HyperspaceResponse::Anchored { peer_acks, .. } if peer_acks >= 2),
+            "expected Anchored with quorum acks, got {afir_resp:?}"
+        );
+        // Unoptimized debug builds spend ~170ms in pure-Rust ML-DSA-65 sign/verify;
+        // release builds complete well under 250ms. Either way, sequential execution
+        // hits the blackholed peer (600ms timeout) + 2x80ms > 760ms and fails.
+        let afir_deadline = if cfg!(debug_assertions) {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(250)
+        };
+        assert!(
+            afir_elapsed < afir_deadline,
+            "AFiR anchor took {afir_elapsed:?}, expected < {afir_deadline:?} under parallel fan-out"
+        );
+        assert!(n2.is_afir_root_anchored(&r1.inference_root));
+        assert!(n3.is_afir_root_anchored(&r1.inference_root));
+
+        // 2. MMR anchor must also succeed in parallel well below sequential latency
+        let mmr_commitment = MmrAnchorCommitment {
+            device_id: "pixel-9-parallel".into(),
+            checkpoint_seq: 11,
+            bagged_peak_hash: arkhe_core::hash_blake3(b"mmr-parallel-11"),
+            total_leaves: 64,
+        };
+        let mmr_start = Instant::now();
+        let mmr_resp = send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
+            addr1,
+            Some(n1.public_key_bytes()),
+            "omninode-client",
+            &client_key,
+            &HyperspaceMessage::SubmitMmrAnchor {
+                commitment: mmr_commitment.clone(),
+            },
+        )
+        .await
+        .expect("submit mmr under blackholed peer");
+        let mmr_elapsed = mmr_start.elapsed();
+        assert!(
+            matches!(mmr_resp, HyperspaceResponse::Anchored { peer_acks, .. } if peer_acks >= 2),
+            "expected Anchored with quorum acks, got {mmr_resp:?}"
+        );
+        let mmr_deadline = if cfg!(debug_assertions) {
+            Duration::from_millis(350)
+        } else {
+            Duration::from_millis(250)
+        };
+        assert!(
+            mmr_elapsed < mmr_deadline,
+            "MMR anchor took {mmr_elapsed:?}, expected < {mmr_deadline:?} under parallel fan-out"
+        );
+        assert!(n2.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash));
+        assert!(n3.is_mmr_root_anchored(&mmr_commitment.bagged_peak_hash));
+
+        h1.abort();
+        h2.abort();
+        h3.abort();
+        p2.abort();
+        p3.abort();
+        h_blackhole.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quorum_anchor_fails_fast_when_quorum_unreachable() {
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+
+        let client_key = SigningKey::generate(&mut OsRng);
+        let client_pk = client_key.verifying_key().to_bytes();
+
+        let kp1 = MlDsa65KeyPair::generate();
+        let kp2 = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("hyperspace-1".to_string(), kp1.public.clone());
+        validators.insert("hyperspace-2".to_string(), kp2.public.clone());
+
+        let broadcast_config = BroadcastConfig {
+            timeouts: P2pTimeouts {
+                connect_timeout: Duration::from_millis(100),
+                write_timeout: Duration::from_millis(100),
+                read_timeout: Duration::from_millis(150),
+            },
+            max_in_flight_peers: 4,
+        };
+
+        let leader = MysticetiConsensusEngine::with_keypair_and_validators(
+            "hyperspace-1".into(),
+            kp1,
+            validators.clone(),
+        )
+        .unwrap()
+        .with_broadcast_config(broadcast_config);
+        let healthy = MysticetiConsensusEngine::with_keypair_and_validators(
+            "hyperspace-2".into(),
+            kp2,
+            validators,
+        )
+        .unwrap();
+
+        for node in [&leader, &healthy] {
+            node.add_trusted_afir_key(afir_pk.clone());
+            node.allow_client(client_pk);
+        }
+
+        let (leader_addr, h_leader) = leader
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (healthy_addr, h_healthy) = healthy
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (bh1_addr, bh1_pk, h_bh1) = spawn_blackhole_peer().await;
+        let (bh2_addr, bh2_pk, h_bh2) = spawn_blackhole_peer().await;
+
+        healthy.add_peer(PeerEndpoint {
+            node_id: "hyperspace-1".into(),
+            addr: leader_addr,
+            pubkey: leader.public_key_bytes(),
+        });
+
+        // 3 peers total (required_acks = 2), 2 of them blackholed -> quorum impossible.
+        leader.add_peer(PeerEndpoint {
+            node_id: "hyperspace-bh-1".into(),
+            addr: bh1_addr,
+            pubkey: bh1_pk,
+        });
+        leader.add_peer(PeerEndpoint {
+            node_id: "hyperspace-bh-2".into(),
+            addr: bh2_addr,
+            pubkey: bh2_pk,
+        });
+        leader.add_peer(PeerEndpoint {
+            node_id: "hyperspace-2".into(),
+            addr: healthy_addr,
+            pubkey: healthy.public_key_bytes(),
+        });
+
+        let receipt = make_receipt(&afir_signer, "sess-unreach", 1, [0x55; 16], b"root-unreach");
+        let start = Instant::now();
+        let resp = send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
+            leader_addr,
+            Some(leader.public_key_bytes()),
+            "omninode-client",
+            &client_key,
+            &HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(receipt.clone()),
+            },
+        )
+        .await
+        .expect("leader should respond with Rejected within timeout budget");
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(resp, HyperspaceResponse::Rejected { .. }),
+            "expected Rejected when quorum is unreachable, got {resp:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "quorum failure took {elapsed:?}, expected fast failure within timeout budget"
+        );
+        assert!(!leader.is_afir_root_anchored(&receipt.inference_root));
+
+        h_leader.abort();
+        h_healthy.abort();
+        h_bh1.abort();
+        h_bh2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn five_peer_parallel_broadcast_benchmark_with_blackholed_peer() {
+        let leader_kp = MlDsa65KeyPair::generate();
+        let peer_kps: Vec<MlDsa65KeyPair> = (0..4).map(|_| MlDsa65KeyPair::generate()).collect();
+        let mut validators = BTreeMap::new();
+        validators.insert("leader".to_string(), leader_kp.public.clone());
+        for (idx, kp) in peer_kps.iter().enumerate() {
+            validators.insert(format!("peer-{}", idx + 1), kp.public.clone());
+        }
+
+        let broadcast_config = BroadcastConfig {
+            timeouts: P2pTimeouts {
+                connect_timeout: Duration::from_millis(150),
+                write_timeout: Duration::from_millis(150),
+                read_timeout: Duration::from_millis(500),
+            },
+            max_in_flight_peers: 8,
+        };
+
+        let leader = MysticetiConsensusEngine::with_keypair_and_validators(
+            "leader".into(),
+            leader_kp,
+            validators.clone(),
+        )
+        .unwrap()
+        .with_broadcast_config(broadcast_config);
+        let (leader_addr, h_leader) = leader
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let leader_ep = PeerEndpoint {
+            node_id: "leader".into(),
+            addr: leader_addr,
+            pubkey: leader.public_key_bytes(),
+        };
+
+        // 1 blackholed peer + 4 healthy peers with 50ms simulated RTT each (5 peers, required_acks = 3).
+        let (bh_addr, bh_pk, h_bh) = spawn_blackhole_peer().await;
+        leader.add_peer(PeerEndpoint {
+            node_id: "peer-blackhole".into(),
+            addr: bh_addr,
+            pubkey: bh_pk,
+        });
+
+        let mut peer_handles = Vec::new();
+        let mut proxy_handles = Vec::new();
+        let mut healthy_peers = Vec::new();
+        for (idx, kp) in peer_kps.into_iter().enumerate() {
+            let peer = MysticetiConsensusEngine::with_keypair_and_validators(
+                format!("peer-{}", idx + 1),
+                kp,
+                validators.clone(),
+            )
+            .unwrap();
+            peer.add_peer(leader_ep.clone());
+            let (peer_addr, h_peer) = peer
+                .bind_and_serve("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let (proxy_addr, h_proxy) =
+                spawn_delayed_peer_proxy(peer_addr, Duration::from_millis(50)).await;
+            leader.add_peer(PeerEndpoint {
+                node_id: format!("peer-{}", idx + 1),
+                addr: proxy_addr,
+                pubkey: peer.public_key_bytes(),
+            });
+            peer_handles.push(h_peer);
+            proxy_handles.push(h_proxy);
+            healthy_peers.push(peer);
+        }
+
+        let commitment = MmrAnchorCommitment {
+            device_id: "bench-5peer".into(),
+            checkpoint_seq: 1,
+            bagged_peak_hash: arkhe_core::hash_blake3(b"bench-mmr-peak"),
+            total_leaves: 128,
+        };
+        let anchor = AnchorPayload::MmrRoot(commitment.clone());
+        let block = leader.build_next_dag_block(&anchor).expect("build block");
+        let snapshot = leader.replay_snapshot();
+
+        let start = Instant::now();
+        let acks = leader
+            .broadcast_to_peers(&block, &anchor, &snapshot)
+            .await
+            .expect("5-peer parallel broadcast should reach quorum");
+        let elapsed = start.elapsed();
+        println!(
+            "[bench] 5-peer parallel broadcast (4x50ms RTT + 1 blackhole) quorum commit latency: {:?}",
+            elapsed
+        );
+
+        assert!(acks >= 3, "expected >= 3 acks, got {acks}");
+        // Sequential would take >= 4 * 50ms = 200ms (plus 500ms blackhole timeout = 700ms+).
+        assert!(
+            elapsed < Duration::from_millis(190),
+            "5-peer parallel broadcast took {elapsed:?}, expected ~50ms (< 190ms)"
+        );
+        assert!(
+            wait_for_condition(Duration::from_secs(1), || {
+                healthy_peers
+                    .iter()
+                    .all(|p| p.is_mmr_root_anchored(&commitment.bagged_peak_hash))
+            })
+            .await,
+            "all 4 healthy peers should converge after detached quorum commit"
+        );
+
+        h_leader.abort();
+        h_bh.abort();
+        for h in peer_handles {
+            h.abort();
+        }
+        for h in proxy_handles {
+            h.abort();
+        }
+    }
 }
