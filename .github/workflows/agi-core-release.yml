@@ -136,9 +136,10 @@ jobs:
           printf 'agi-core==%s --hash=sha256:%s\n' "${PACKAGE_VERSION}" "${WHEEL_SHA256}" > "${RUNNER_TEMP}/agi-core.lock"
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pip install --no-cache-dir --no-deps --require-hashes --no-index --find-links dist/agi-core -r "${RUNNER_TEMP}/agi-core.lock"
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pip install --no-cache-dir pytest==8.3.5
-          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m unittest tests/test_agi_n1_stages_and_m6.py -v
-          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_agi_n1_receipts.py
           "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m pytest tests/unit/test_copilot_unit.py -v
+          "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_proposal_receipt.py --help
+          PYTHONPATH="packages/agi-n1-stages/src" "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" -m unittest tests/test_agi_n1_stages_and_m6.py -v
+          PYTHONPATH="packages/agi-n1-stages/src" "${RUNNER_TEMP}/agi-core-verify-venv/bin/python" scripts/verify_agi_n1_receipts.py
 
       - name: Upload verified agi-core wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
