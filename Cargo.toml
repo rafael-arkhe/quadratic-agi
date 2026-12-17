@@ -52,17 +52,18 @@ arkhe-jules-safety-sidecar = { path = "arkhe-jules/crates/arkhe-jules-safety-sid
 arkhe-jules-verifier = { path = "arkhe-jules/crates/arkhe-jules-verifier" }
 
 # Dependências git canônicas fixadas
-arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
-arkhe-kernel = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
-arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
-arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
-arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "ed9f2a4918998b196b3b2b1ad0be9043c8968412" }
+arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "9c924780d0d749f81f3d29dd451b03cac95e2865" }
+arkhe-kernel = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "9c924780d0d749f81f3d29dd451b03cac95e2865" }
+arkhe-governance = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "9c924780d0d749f81f3d29dd451b03cac95e2865" }
+arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "9c924780d0d749f81f3d29dd451b03cac95e2865" }
+arkhe-verify-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "9c924780d0d749f81f3d29dd451b03cac95e2865" }
 arkhe-health = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["ipc", "heartbeat"] }
 arkhe-safety-protocol = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "5834bac68bf8f543b1c29929b5fa88da4e352cbb" }
 arkhe-supervisor = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "2c7c96cb364e222a035395651a3e5b111caa56fd", features = ["unix-ipc"] }
 arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "7e7bd10cf9052acaa17bca9fcac039c250f9e66f" }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
-arkhe-evidence-verify = { git = "https://github.com/rafael-arkhe/arkhe", rev = "d6685ce3cceba6e338a74e7529ef708ee28d0a0b" }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b6d3ccf70b906e6e71aa6d334594067bf2ee2056", default-features = false, features = ["std", "verify-only", "ml-dsa-65"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b6d3ccf70b906e6e71aa6d334594067bf2ee2056", features = ["ml-dsa-65"] }
+arkhe-evidence-verify = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b6d3ccf70b906e6e71aa6d334594067bf2ee2056" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
 
 # Dependências externas unificadas
@@ -74,7 +75,6 @@ chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
-fips204 = "=0.4.6"
 hex = "0.4"
 opentelemetry = "0.33"
 rand = "0.8"
@@ -92,15 +92,6 @@ unicode-general-category = "1"
 unicode-normalization = "0.1"
 unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
-
-# Bloco [patch] transitório para consolidar arkhe-mmr, arkhe-pqc-core e
-# arkhe-verify-primitives em uma revisão única sem atualizar arkhe-chain@ec690651.
-# Nota: o host `www.github.com` é utilizado apenas para contornar a restrição do
-# Cargo que impede `[patch]` de apontar para a mesma URL canônica de origem
-# (rust-lang/cargo#5478). Deve ser removido na próxima atualização de arkhe-chain.
-[patch."https://github.com/rafael-arkhe/arkhe"]
-arkhe-pqc-core = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae" }
-arkhe-verify-primitives = { git = "https://www.github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae" }
 
 [patch."https://github.com/rafael-arkhe/arkhe-chain.git"]
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }

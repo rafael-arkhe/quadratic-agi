@@ -10,9 +10,8 @@ use arkhe_mmr::{
     empty_root, verify_consistency_proof, verify_inclusion_proof, ConsistencyProof, InclusionProof,
     Mmr, PROFILE_ID,
 };
+use arkhe_pqc_core::ml_dsa_65::{MlDsa65PublicKey, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN};
 use arkhe_verify_primitives::Fips204Context;
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -96,19 +95,25 @@ fn verify_mldsa65_raw(
 ) -> Result<bool, String> {
     let ctx = hex::decode(ctx_hex)
         .map_err(|e| format!("fips204_context_hex inválido em {label}: {e}"))?;
-    let pk_bytes: [u8; ml_dsa_65::PK_LEN] = hex::decode(pk_hex)
-        .map_err(|e| format!("public_key_hex inválido em {label}: {e}"))?
-        .try_into()
-        .map_err(|v: Vec<u8>| {
-            format!("tamanho de chave pública inválido em {label}: {}", v.len())
-        })?;
-    let sig_bytes: [u8; ml_dsa_65::SIG_LEN] = hex::decode(sig_hex)
-        .map_err(|e| format!("signature_hex inválido em {label}: {e}"))?
-        .try_into()
-        .map_err(|v: Vec<u8>| format!("tamanho de assinatura inválido em {label}: {}", v.len()))?;
-    let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
+    let pk_bytes =
+        hex::decode(pk_hex).map_err(|e| format!("public_key_hex inválido em {label}: {e}"))?;
+    if pk_bytes.len() != ML_DSA_65_PK_LEN {
+        return Err(format!(
+            "tamanho de chave pública inválido em {label}: {}",
+            pk_bytes.len()
+        ));
+    }
+    let sig_bytes =
+        hex::decode(sig_hex).map_err(|e| format!("signature_hex inválido em {label}: {e}"))?;
+    if sig_bytes.len() != ML_DSA_65_SIG_LEN {
+        return Err(format!(
+            "tamanho de assinatura inválido em {label}: {}",
+            sig_bytes.len()
+        ));
+    }
+    let pk = MlDsa65PublicKey::from_bytes(&pk_bytes)
         .map_err(|e| format!("chave pública ML-DSA-65 malformada em {label}: {e}"))?;
-    Ok(pk.verify(msg, &sig_bytes, &ctx))
+    Ok(pk.verify(msg, &sig_bytes, &ctx).is_ok())
 }
 
 fn verify_blake3_domain(vectors: &[Value], errors: &mut Vec<String>) {

@@ -13,7 +13,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-fips204.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["sign", "legacy-fips204-context-audit"] }
 hex.workspace = true
 k256.workspace = true
 rand.workspace = true

@@ -14,6 +14,6 @@ sha2.workspace = true
 ed25519-dalek.workspace = true
 
 [dev-dependencies]
-fips204.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["sign"] }
 rand.workspace = true
 hex.workspace = true

@@ -7,9 +7,9 @@ license.workspace = true
 [dependencies]
 arkhe-evidence-client = { path = "../arkhe-evidence-client" }
 arkhe-observability = { path = "../arkhe-observability" }
+arkhe-pqc-core = { workspace = true, features = ["sign"] }
 blake3.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
 hex.workspace = true
 metrics = "0.24"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -26,5 +26,6 @@ opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 
 [dev-dependencies]
+arkhe-evidence-verify = { workspace = true, features = ["dev-synthetic-attestation"] }
 rcgen = "0.13"
 tempfile = "3"

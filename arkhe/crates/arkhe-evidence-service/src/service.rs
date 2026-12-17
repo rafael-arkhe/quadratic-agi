@@ -525,6 +525,12 @@ mod tests {
             pinned_public_key_hex: signer.public_key_hex(),
             trusted_witnesses: vec![],
             witness_quorum_threshold: 1,
+            expected_rtmr_hex: None,
+            tdx_pccs_url: None,
+            tdx_collateral_cache_dir: None,
+            tdx_collateral_ttl_secs: None,
+            tdx_offline_cache_only: false,
+            require_hardware_tdx_quote: false,
         };
         let quorum = Arc::new(WitnessQuorumAnchor::new(vec![witness], 1, trust).unwrap());
         let svc = Arc::new(TeeEvidentialService::open(wal_path, signer, quorum).unwrap());
@@ -645,6 +651,12 @@ mod tests {
                 },
             ],
             witness_quorum_threshold: 2,
+            expected_rtmr_hex: None,
+            tdx_pccs_url: None,
+            tdx_collateral_cache_dir: None,
+            tdx_collateral_ttl_secs: None,
+            tdx_offline_cache_only: false,
+            require_hardware_tdx_quote: false,
         };
         let quorum = Arc::new(WitnessQuorumAnchor::new(vec![w1, w2], 2, trust.clone()).unwrap());
         let svc = Arc::new(TeeEvidentialService::open(wal_path, signer, quorum).unwrap());
@@ -753,6 +765,12 @@ mod tests {
                 w3.trusted_descriptor(),
             ],
             witness_quorum_threshold: 2,
+            expected_rtmr_hex: None,
+            tdx_pccs_url: None,
+            tdx_collateral_cache_dir: None,
+            tdx_collateral_ttl_secs: None,
+            tdx_offline_cache_only: false,
+            require_hardware_tdx_quote: false,
         };
         let witnesses_dyn: Vec<Arc<dyn crate::witness::RemoteWitness>> = vec![
             Arc::clone(&w1) as _,

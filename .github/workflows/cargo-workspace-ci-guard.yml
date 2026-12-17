@@ -25,3 +25,22 @@ jobs:
 
       - name: Verificar cobertura de workspaces Cargo em .github/workflows/
         run: python3 scripts/check_cargo_workspace_ci_coverage.py --repo-root .
+
+      - name: Bloquear dependência direta de fips204 nos manifestos Cargo.toml
+        run: |
+          python3 -c '
+          import pathlib, re, sys
+          hits = []
+          for p in sorted(pathlib.Path(".").rglob("Cargo.toml")):
+              if "target" in p.parts:
+                  continue
+              text = p.read_text(encoding="utf-8")
+              if re.search(r"(?m)^\s*fips204\b", text) or re.search(r"(?m)^\[dependencies\.fips204\]", text):
+                  hits.append(str(p))
+          if hits:
+              print("ERRO: dependência direta de `fips204` é proibida neste repositório; utilize `arkhe-pqc-core`:", file=sys.stderr)
+              for h in hits:
+                  print(f"  - {h}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: nenhum Cargo.toml declara dependência direta de fips204.")
+          '

@@ -7,13 +7,13 @@ license.workspace = true
 [features]
 default = []
 # Explicit local development simulator — NEVER enabled in production/release builds.
-local-dev-simulator = []
+local-dev-simulator = ["arkhe-evidence-verify/dev-synthetic-attestation"]
 
 [dependencies]
 arkhe-evidence-verify.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["sign"] }
 blake3.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
 hex.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

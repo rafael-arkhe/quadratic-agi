@@ -1,6 +1,6 @@
 use arkhe_mmr::{verify_inclusion_proof, InclusionProof, Mmr, PROFILE_DIGEST_HEX, PROFILE_ID};
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier};
+use arkhe_pqc_core::ml_dsa_65::{verify_ml_dsa_65, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN};
+use arkhe_pqc_core::PqcError;
 use serde_json::Value;
 
 const VECTORS_JSON: &str = include_str!("../../../../../tests/vectors/akg_unified_v1.json");
@@ -32,13 +32,16 @@ fn verify_mldsa65_strict(
     if ctx.len() > 255 || !is_registered_fips204_context(ctx) {
         return Err("unregistered_context");
     }
-    let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk.try_into().map_err(|_| "invalid_pk_len")?;
-    let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig.try_into().map_err(|_| "invalid_sig_len")?;
-    let key = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| "malformed_pk")?;
-    if key.verify(msg, &sig_arr, ctx) {
-        Ok(())
-    } else {
-        Err("invalid_signature")
+    if pk.len() != ML_DSA_65_PK_LEN {
+        return Err("invalid_pk_len");
+    }
+    if sig.len() != ML_DSA_65_SIG_LEN {
+        return Err("invalid_sig_len");
+    }
+    match verify_ml_dsa_65(pk, msg, sig, ctx) {
+        Ok(()) => Ok(()),
+        Err(PqcError::InvalidPublicKey) => Err("malformed_pk"),
+        Err(_) => Err("invalid_signature"),
     }
 }
 

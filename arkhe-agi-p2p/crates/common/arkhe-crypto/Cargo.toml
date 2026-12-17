@@ -6,9 +6,9 @@ license.workspace = true
 
 [dependencies]
 arkhe-core.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["sign"] }
 arkhe-verify-primitives.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
 k256.workspace = true
 sha2.workspace = true
 hex.workspace = true
@@ -18,6 +18,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 arkhe-mmr.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["sign", "legacy-fips204-context-audit"] }
 blake3.workspace = true
 rand.workspace = true
 serde_json.workspace = true

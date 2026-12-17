@@ -26,7 +26,7 @@ arkhe-tee.workspace = true
 arkhe-mmr = { workspace = true, features = ["wasm"] }
 rand.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
+arkhe-pqc-core.workspace = true
 rcgen = "0.13"
 sha2.workspace = true
 tempfile = "3"

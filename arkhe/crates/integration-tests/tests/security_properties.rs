@@ -1235,6 +1235,12 @@ fn tee_mtls_service_enforces_spiffe_pinned_attestation_witness_quorum_and_monoto
             w3.trusted_descriptor(),
         ],
         witness_quorum_threshold: 2,
+        expected_rtmr_hex: None,
+        tdx_pccs_url: None,
+        tdx_collateral_cache_dir: None,
+        tdx_collateral_ttl_secs: None,
+        tdx_offline_cache_only: false,
+        require_hardware_tdx_quote: false,
     };
 
     let quorum = Arc::new(

@@ -1473,13 +1473,12 @@ mod tests {
     #[test]
     fn test_bft_approval_receipt_rejects_empty_fips204_context_signature() {
         use arkhe_crypto::{MlDsa65Signature, FIPS204_CTX_HYBRID_PQC_V1};
+        use arkhe_pqc_core::ml_dsa_65::generate_ml_dsa_65_keypair;
         use ed25519_dalek::Signer;
-        use fips204::ml_dsa_65;
-        use fips204::traits::{SerDes, Signer as MlDsaSigner};
 
-        let (raw_pk, raw_sk) = ml_dsa_65::try_keygen().expect("keygen");
+        let (raw_pk, raw_sk) = generate_ml_dsa_65_keypair().expect("keygen");
         let pqc_pubkey = MlDsa65PublicKey {
-            key_bytes: raw_pk.into_bytes().to_vec(),
+            key_bytes: raw_pk.to_bytes().to_vec(),
         };
         let ed_key = SigningKey::from_bytes(&[77u8; 32]);
         let ed_pubkey = ed_key.verifying_key().to_bytes();
@@ -1508,7 +1507,7 @@ mod tests {
 
         // 1. Signature produced under empty FIPS 204 context (&[]) must be rejected fail-closed
         let empty_ctx_pqc_sig = raw_sk
-            .try_sign(digest.as_bytes(), &[])
+            .sign_deterministic_legacy_empty_context(digest.as_bytes())
             .expect("empty-context raw ML-DSA-65 signature");
         receipt.hybrid_signature.strongbox_pqc_sig = MlDsa65Signature {
             sig_bytes: empty_ctx_pqc_sig.to_vec(),
@@ -1522,7 +1521,7 @@ mod tests {
 
         // 2. Signature produced under canonical FIPS204_CTX_HYBRID_PQC_V1 is accepted
         let canonical_ctx_pqc_sig = raw_sk
-            .try_sign(digest.as_bytes(), FIPS204_CTX_HYBRID_PQC_V1)
+            .sign(digest.as_bytes(), FIPS204_CTX_HYBRID_PQC_V1)
             .expect("canonical-context raw ML-DSA-65 signature");
         receipt.hybrid_signature.strongbox_pqc_sig = MlDsa65Signature {
             sig_bytes: canonical_ctx_pqc_sig.to_vec(),

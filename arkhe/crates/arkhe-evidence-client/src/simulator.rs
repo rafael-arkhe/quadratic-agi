@@ -6,9 +6,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arkhe_pqc_core::ml_dsa_65::{generate_ml_dsa_65_keypair, MlDsa65PrivateKey};
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Signer as MlDsaSigner};
 
 use arkhe_evidence_verify::{
     record_leaf_digest, Blake3Mmr, MmrConsistencyProof, VerifiedReceipt, PROFILE_ID,
@@ -33,7 +32,7 @@ struct SimulatorState {
 pub struct LocalDevSimulatorClient {
     state: Mutex<SimulatorState>,
     available: AtomicBool,
-    signing_key: ml_dsa_65::PrivateKey,
+    signing_key: MlDsa65PrivateKey,
     attestation: TeeAttestationEvidence,
     witness_keys: Vec<(String, SigningKey)>,
     pinned_trust: PinnedEnclaveTrust,
@@ -41,8 +40,8 @@ pub struct LocalDevSimulatorClient {
 
 impl LocalDevSimulatorClient {
     pub fn new() -> Self {
-        let (pk, sk) = ml_dsa_65::try_keygen().expect("simulated ML-DSA-65 keygen");
-        let pk_bytes = pk.into_bytes();
+        let (pk, sk) = generate_ml_dsa_65_keypair().expect("simulated ML-DSA-65 keygen");
+        let pk_bytes = pk.to_bytes();
         let pk_hex = hex::encode(pk_bytes);
 
         let attestation_root_sk = SigningKey::from_bytes(&[0xA1; 32]);
@@ -60,6 +59,7 @@ impl LocalDevSimulatorClient {
             enclave_measurement_hex: measurement_hex.clone(),
             report_data_hex,
             attestation_chain_sig_hex: hex::encode(att_sig.to_bytes()),
+            tdx_quote_bytes: None,
         };
 
         let witness_keys = vec![
@@ -87,6 +87,12 @@ impl LocalDevSimulatorClient {
             pinned_public_key_hex: pk_hex,
             trusted_witnesses,
             witness_quorum_threshold: 2,
+            expected_rtmr_hex: None,
+            tdx_pccs_url: None,
+            tdx_collateral_cache_dir: None,
+            tdx_collateral_ttl_secs: None,
+            tdx_offline_cache_only: false,
+            require_hardware_tdx_quote: false,
         };
 
         Self {
@@ -157,7 +163,7 @@ impl EvidentialLogClient for LocalDevSimulatorClient {
         let msg = SignedCheckpoint::signing_bytes(tree_size, &mmr_root, &record.hash, timestamp);
         let sig = self
             .signing_key
-            .try_sign(&msg, ML_DSA_65_CTX)
+            .sign(&msg, ML_DSA_65_CTX)
             .map_err(|e| EvidentialError::Crypto(format!("ML-DSA-65 sign failed: {e}")))?;
 
         let att_digest = self.attestation.digest();
