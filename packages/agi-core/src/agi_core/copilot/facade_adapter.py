@@ -24,7 +24,6 @@ from agi_core.copilot.schemas import (
     keccak256_hex,
     normalize_bytes32,
 )
-from agi_core.model_registry import ModelVersionRegistryClient
 
 ADAPTER_DEPRECATION_STAGE = "agi-n1-facade-compat-v1"
 ADAPTER_SUNSET_RELEASE = "0.2.0"
@@ -42,9 +41,9 @@ LEGACY_CONTRACT_MAP: dict[str, str] = {
 }
 
 LEGACY_CONSUMERS: tuple[str, ...] = (
-    "packages/agi-core/src/agi_core/copilot/orchestrator.py",
-    "packages/agi-core/src/agi_core/verifier.py",
-    "packages/agi-core/src/agi_core/copilot/simulation.py",
+    "packages/agi-n1-stages/src/agi_n1_stages/orchestrator/core.py",
+    "packages/agi-n1-stages/src/agi_n1_stages/verifier.py",
+    "packages/agi-n1-stages/src/agi_n1_stages/orchestrator/simulation.py",
 )
 
 _LEGACY_CONSUMER_MARKERS: tuple[str, ...] = (
@@ -204,6 +203,18 @@ def compute_signer_key(signature_scheme: str, pubkey_bytes: bytes) -> str:
     )
 
 
+def compute_model_id(model_name: str, model_version: str) -> str:
+    """Calcula `keccak256(abi.encode(modelName, modelVersion))` alinhado a `ModelRegistry.sol`."""
+    return keccak256_hex(
+        _encode_abi_tuple(
+            [
+                (True, _enc_string(model_name)),
+                (True, _enc_string(model_version)),
+            ]
+        )
+    )
+
+
 def compute_proposal_hash(proposal: N1Proposal) -> str:
     """Deriva determinísticamente `proposalHash` a partir dos campos de `N1Proposal`."""
     return keccak256_hex(
@@ -235,9 +246,7 @@ def translate_n1_proposal_to_facade(
     if nonce < 1:
         raise ValueError(f"nonce deve ser >= 1 para AgiN1GateFacade, obtido {nonce}")
 
-    model_id = proposal.model_id or ModelVersionRegistryClient.compute_model_id(
-        proposal.model_name, proposal.model_version
-    )
+    model_id = proposal.model_id or compute_model_id(proposal.model_name, proposal.model_version)
     proposal_hash = proposal.proposal_hash or compute_proposal_hash(proposal)
     pubkey_bytes = bytes.fromhex(proposal.pubkey[2:])
 

@@ -36,7 +36,7 @@ from agi_core.copilot.schemas import (
     ZERO_BYTES32,
     keccak256,
 )
-from agi_core.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.model_registry import ModelVersionRegistryClient
 
 from tests.helpers.real_anvil import (
     ANVIL_ACCOUNT0_PRIVATE_KEY,
