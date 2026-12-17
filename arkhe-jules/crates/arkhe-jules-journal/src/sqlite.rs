@@ -1118,14 +1118,41 @@ impl SqliteJournal {
     /// `fencing_epoch` e `conflicted = 0` corresponderem a uma linha ativa.
     pub fn renew_operation_leases(
         &self,
-        _operation_id: ContentHash,
-        _owner_id: &str,
-        _expected_fencing_epoch: u64,
-        _now_unix_secs: i64,
-        _new_owner_lease_expires_at: i64,
-        _new_dispatch_lease_expires_at: i64,
+        operation_id: ContentHash,
+        owner_id: &str,
+        expected_fencing_epoch: u64,
+        now_unix_secs: i64,
+        new_owner_lease_expires_at: i64,
+        new_dispatch_lease_expires_at: i64,
     ) -> Result<bool, JournalError> {
-        Ok(false)
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let op_hex = operation_id.to_hex();
+        let epoch_i64 = i64::try_from(expected_fencing_epoch).map_err(|_| {
+            JournalError::Serialization(format!("fencing_epoch overflow: {expected_fencing_epoch}"))
+        })?;
+
+        let changed = tx.execute(
+            "UPDATE operations \
+             SET reconcile_lease_expires_at = ?4, \
+                 lease_expires_at = CASE WHEN status = 'Leased' THEN ?5 ELSE lease_expires_at END, \
+                 updated_at = ?6 \
+             WHERE operation_id = ?1 \
+               AND reconcile_owner_id = ?2 \
+               AND fencing_epoch = ?3 \
+               AND conflicted = 0 \
+               AND status IN ('Admitted', 'Leased', 'InFlight', 'ManualReconciliationRequired')",
+            params![
+                op_hex,
+                owner_id,
+                epoch_i64,
+                new_owner_lease_expires_at,
+                new_dispatch_lease_expires_at,
+                now_unix_secs,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     /// Atomically releases an active SQLite ownership claim only if both `owner_id` and
@@ -1215,6 +1242,16 @@ impl SqliteJournal {
         &self,
         now_unix_secs: i64,
     ) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases_excluding(now_unix_secs, &HashSet::new())
+    }
+
+    /// Expira linhas `Leased` vencidas e reclama owner leases vencidos, ignorando qualquer
+    /// `operation_id` presente em `exclude`.
+    pub fn expire_stale_leases_excluding(
+        &self,
+        now_unix_secs: i64,
+        exclude: &HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let leased_reason = "pre-session lease expired before session creation";
@@ -1258,6 +1295,9 @@ impl SqliteJournal {
         } in stale_leased_rows
         {
             let op_id = decode_hash(&op_hex, "operation_id")?;
+            if exclude.contains(&op_id) {
+                continue;
+            }
             let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
             let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
             let evidence_digest = decode_opt_hash(evidence_hex, "pre_dispatch_evidence_digest")?;
@@ -1329,6 +1369,10 @@ impl SqliteJournal {
             evidence_hex,
         } in expired_owner_rows
         {
+            let op_id = decode_hash(&op_hex, "operation_id")?;
+            if exclude.contains(&op_id) {
+                continue;
+            }
             let status = str_to_status(&status_str)?;
             let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
             let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
@@ -1359,16 +1403,6 @@ impl SqliteJournal {
 
         tx.commit()?;
         Ok(expired)
-    }
-
-    /// Expira linhas `Leased` vencidas e reclama owner leases vencidos, ignorando qualquer
-    /// `operation_id` presente em `exclude`.
-    pub fn expire_stale_leases_excluding(
-        &self,
-        now_unix_secs: i64,
-        _exclude: &HashSet<ContentHash>,
-    ) -> Result<Vec<ContentHash>, JournalError> {
-        self.expire_stale_leases(now_unix_secs)
     }
 
     pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
@@ -3974,7 +4008,7 @@ mod tests {
         let lease_active_i = LeaseToken::from_persisted("lease-active-i").unwrap();
         let lease_stale_i = LeaseToken::from_persisted("lease-stale-i").unwrap();
 
-        let now = 1_700_000_500;
+        let now = now_unix_secs();
 
         for (op, lease) in [
             (op_active_leased, &lease_active_l),
@@ -3989,15 +4023,15 @@ mod tests {
                     b"{}".to_vec(),
                     now + 300,
                     Some("daemon-a"),
-                    Some(now - 10),
+                    Some(now + 100),
                 )
                 .unwrap();
             journal
-                .acquire_lease(op, params, lease, policy, clearance, evidence, now - 5)
+                .acquire_lease(op, params, lease, policy, clearance, evidence, now + 150)
                 .unwrap();
         }
 
-        // Promove as duas operações InFlight usando timestamp anterior ao vencimento do dispatch lease.
+        // Promove as duas operações InFlight antes do vencimento do dispatch lease.
         let promo_active_i =
             SessionPromotionProof::for_test(op_active_inflight, lease_active_i, policy, clearance);
         let promo_stale_i =
@@ -4008,7 +4042,7 @@ mod tests {
                 &promo_active_i,
                 "sessions/active-i",
                 None,
-                now - 10,
+                now + 10,
             )
             .unwrap();
         journal
@@ -4017,7 +4051,7 @@ mod tests {
                 &promo_stale_i,
                 "sessions/stale-i",
                 None,
-                now - 10,
+                now + 10,
             )
             .unwrap();
 
@@ -4025,8 +4059,9 @@ mod tests {
         exclude.insert(op_active_leased);
         exclude.insert(op_active_inflight);
 
+        // Executa sweep após vencimento dos dispatch leases (+150) e owner leases (+100).
         let expired = journal
-            .expire_stale_leases_excluding(now, &exclude)
+            .expire_stale_leases_excluding(now + 200, &exclude)
             .unwrap();
         assert_eq!(expired, vec![op_stale_leased]);
 
@@ -4073,7 +4108,7 @@ mod tests {
         let lease_l = LeaseToken::from_persisted("lease-renew-l").unwrap();
         let lease_i = LeaseToken::from_persisted("lease-renew-i").unwrap();
 
-        let t0 = 1_700_000_000;
+        let t0 = now_unix_secs();
         journal
             .admit_operation_with_payload(
                 op_leased,
