@@ -514,6 +514,9 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "unicode-general-category",
+ "unicode-normalization",
+ "unicode-security",
 ]
 
 [[package]]

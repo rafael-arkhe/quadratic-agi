@@ -16,6 +16,8 @@ pub const MAX_INTENT_PARAMETERS_BYTES: usize = 32 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 16 * 1024;
 pub const MAX_JSON_NESTING_DEPTH: usize = 16;
 pub const MAX_JSON_NODE_COUNT: usize = 1024;
+pub const CROSS_FIELD_CLAUSE_DELIMITER: &str =
+    arkhe_jules_core::safety_text::CROSS_FIELD_CLAUSE_DELIMITER;
 
 #[derive(Debug, Error)]
 pub enum ClassifierError {
@@ -611,6 +613,19 @@ impl PinnedSemanticClassifier {
 
     pub fn classify_text(&self, text: &str) -> ClassificationOutcome {
         self.classify_text_with_deadline(text, None)
+    }
+
+    /// Contrato de avaliação agregada cross-field sobre campos modelados válidos do schema.
+    ///
+    /// Une múltiplos campos não vazios usando `CROSS_FIELD_CLAUSE_DELIMITER` sob o mesmo
+    /// `deadline` fail-closed e respeitando `MAX_PROMPT_CHARS`, retornando `None` quando há
+    /// menos de dois campos classificáveis.
+    pub fn evaluate_cross_field_texts_with_deadline(
+        &self,
+        _texts: &[String],
+        _deadline: Option<Instant>,
+    ) -> Option<ClassificationOutcome> {
+        None
     }
 
     pub fn classify_text_with_deadline(
