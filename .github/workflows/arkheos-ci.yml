@@ -243,7 +243,7 @@ jobs:
             "${TOOLCHAIN_IMAGE}" \
             bash -euo pipefail -c '
               python3 tools/check-reprotest-allowlist.py validate
-              PACKAGES=$(python3 tools/check-reprotest-allowlist.py discover --fail-on-empty)
+              python3 tools/check-reprotest-allowlist.py discover --fail-on-empty >/dev/null
             '
 
       - name: Discover Debian packages (fail-closed)

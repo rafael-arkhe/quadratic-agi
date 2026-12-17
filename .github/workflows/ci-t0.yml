@@ -5,31 +5,29 @@ on:
     branches:
       - main
       - create-quadratic-agi-repo-10910192364603196741
-    paths:
-      - "arkhe-t0/**"
-      - "arkhe-t1/**"
-      - "arkhe-t2/**"
-      - "arkhe-t3/**"
-      - "arkhe-t4/**"
-      - "spec/**"
-      - "arkhe/docs/MATURITY-CRITERIA.md"
-      - ".github/workflows/ci-t0.yml"
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify_t0:
     name: Verify Arkhe T0/T1/T2/T3/T4 Manifests and Signatures
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository (full history for git verify-commit)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Ensure jq is installed
         run: |
@@ -43,10 +41,21 @@ jobs:
         with:
           cosign-release: "v2.4.1"
 
-      - name: Block edits to frozen sealed paths on pull requests
-        if: github.event_name == 'pull_request'
+      - name: Block edits to frozen sealed paths on pull requests and merge pushes
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          ./arkhe-t0/check_sealed_diff.sh --base-ref "origin/${{ github.base_ref }}" --head-ref HEAD
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            ./arkhe-t0/check_sealed_diff.sh --base-ref "origin/${BASE_REF}" --head-ref HEAD
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            ./arkhe-t0/check_sealed_diff.sh --base-ref "$BEFORE_SHA" --head-ref HEAD
+          elif git rev-parse --verify "HEAD^1^{commit}" >/dev/null 2>&1; then
+            ./arkhe-t0/check_sealed_diff.sh --base-ref "HEAD^1" --head-ref HEAD
+          fi
 
       - name: Run T0 verification (with T4 amendment chain)
         run: |
