@@ -1,0 +1,608 @@
+{
+  "abi": [
+    {
+      "inputs": [
+        {
+          "internalType": "contract ModelRegistry",
+          "name": "modelRegistry_",
+          "type": "address"
+        },
+        {
+          "internalType": "contract IModelVersionPromotionTarget",
+          "name": "modelVersionRegistry_",
+          "type": "address"
+        },
+        {
+          "internalType": "contract ISignatureVerifier",
+          "name": "signatureVerifier_",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "expectedSourceGateHash_",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "constructor"
+    },
+    {
+      "inputs": [],
+      "name": "BRIDGE_DOMAIN_TAG",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "PILOT_SOURCE_CHAIN_ID",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "authorizedRelayers",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "sourceChainId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "sourceContractHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "targetChainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "address",
+              "name": "targetBridgeReceiver",
+              "type": "address"
+            },
+            {
+              "internalType": "uint64",
+              "name": "bridgeNonce",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proposalId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "string",
+              "name": "modelName",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "modelVersion",
+              "type": "string"
+            },
+            {
+              "internalType": "address",
+              "name": "newModelAddress",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashBefore",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proofHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "mandateExpiresAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bool",
+              "name": "daodaoMandateActive",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "agentsDaoMandateActive",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "pinVersion",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct Uni7BridgeReceiver.PromotionPayload",
+          "name": "payload",
+          "type": "tuple"
+        }
+      ],
+      "name": "computeMessageHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "consumedMessageHashes",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "consumedProposalIds",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "deployer",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "expectedSourceGateHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "lastBridgeNonce",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "modelRegistry",
+      "outputs": [
+        {
+          "internalType": "contract ModelRegistry",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "modelVersionRegistry",
+      "outputs": [
+        {
+          "internalType": "contract IModelVersionPromotionTarget",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "sourceChainId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "sourceContractHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "targetChainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "address",
+              "name": "targetBridgeReceiver",
+              "type": "address"
+            },
+            {
+              "internalType": "uint64",
+              "name": "bridgeNonce",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proposalId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "string",
+              "name": "modelName",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "modelVersion",
+              "type": "string"
+            },
+            {
+              "internalType": "address",
+              "name": "newModelAddress",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashBefore",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelHashAfter",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proofHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "mandateExpiresAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bool",
+              "name": "daodaoMandateActive",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "agentsDaoMandateActive",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "pinVersion",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct Uni7BridgeReceiver.PromotionPayload",
+          "name": "payload",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        }
+      ],
+      "name": "relayPromotion",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "promoted",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "messageHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct Uni7BridgeReceiver.RelayResult",
+          "name": "result",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bool",
+          "name": "authorized",
+          "type": "bool"
+        }
+      ],
+      "name": "setAuthorizedRelayer",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "signatureVerifier",
+      "outputs": [
+        {
+          "internalType": "contract ISignatureVerifier",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "bridgeNonce",
+          "type": "uint64"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        },
+        {
+          "indexed": false,
+          "internalType": "address",
+          "name": "newModelAddress",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "modelHashAfter",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "CrossChainPromotionExecuted",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "bridgeNonce",
+          "type": "uint64"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "CrossChainPromotionRejected",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "relayerKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "authorized",
+          "type": "bool"
+        }
+      ],
+      "name": "RelayerUpdated",
+      "type": "event"
+    },
+    {
+      "inputs": [],
+      "name": "BridgeReplayDetected",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidBridgeSignature",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidPromotionPayload",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidSourceChain",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidSourceContract",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidTargetChain",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidTargetReceiver",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "Unauthorized",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "ZeroAddress",
+      "type": "error"
+    }
+  ],
+  "abi_sha256": "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
+  "contract": "Uni7BridgeReceiver",
+  "evm_version": "cancun",
+  "schema_version": "agievm-abi-v1",
+  "solc_version": "0.8.28"
+}

@@ -14,8 +14,10 @@ use arkhe_jules_daemon::{
 };
 use arkhe_jules_journal::{FileJournal, LeaseToken, SessionPromotionProof, SqliteJournal, Status};
 use arkhe_jules_kernel::{
-    approval_signing_payload, verify_worker_record_offline, DispatchPermit, SafetyRejectionReceipt,
-    SignerRole, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    approval_signing_payload, verify_worker_record_offline, ContainmentRejection, DispatchPermit,
+    Evidence, EvidenceStore, SafetyClearance, SafetyRejectionReceipt, SignerRole,
+    SqliteEvidenceStore, TrustRootError, TrustRootKeyEntry, TrustRootManifest,
+    MAX_SAFETY_CLEARANCE_TTL_SECS,
 };
 use arkhe_jules_router::ReviewPolicy;
 use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
@@ -4429,4 +4431,273 @@ async fn reconcile_sweep_preserves_active_admitted_and_custom_admitted_ttl() {
         sqlite.get_status(&active_op_id).unwrap(),
         Some(Status::Completed)
     );
+}
+
+#[tokio::test]
+async fn promote_rejects_excessive_ttl_future_issued_at_and_persists_promotion_clearance() {
+    struct ConfigurableSafetyPlane {
+        key_id: String,
+        signing_key: SigningKey,
+        spec: Arc<Mutex<(Timestamp, Timestamp, ContentHash)>>,
+        last_clearance: Arc<Mutex<Option<SafetyClearance>>>,
+    }
+
+    #[async_trait]
+    impl AsyncSafetyPlane for ConfigurableSafetyPlane {
+        async fn evaluate_intent(
+            &self,
+            intent: &WorkIntent,
+            policy_digest: &ContentHash,
+        ) -> Result<SafetyClearance, ContainmentRejection> {
+            let (issued_at, expires_at, model_weights_hash) = *self.spec.lock().unwrap();
+            let mut clearance = SafetyClearance {
+                operation_id: intent.operation_id(),
+                parameters_digest: intent.parameters_digest(),
+                policy_digest: *policy_digest,
+                model_weights_hash,
+                issued_at,
+                expires_at,
+                signer_key_id: self.key_id.clone(),
+                signature: Vec::new(),
+            };
+            let payload = clearance
+                .signing_payload()
+                .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+            clearance.signature = self
+                .signing_key
+                .sign(payload.as_bytes())
+                .to_bytes()
+                .to_vec();
+            *self.last_clearance.lock().unwrap() = Some(clearance.clone());
+            Ok(clearance)
+        }
+
+        async fn check_health(
+            &self,
+        ) -> Result<
+            arkhe_jules_safety_sidecar::HealthIpcResponse,
+            arkhe_jules_safety_sidecar::SidecarError,
+        > {
+            let registry = arkhe_health::HealthRegistry::new("configurable-safety-plane");
+            Ok(arkhe_jules_safety_sidecar::HealthIpcResponse::from_report(
+                registry.readiness().await,
+            ))
+        }
+    }
+
+    let env = TestEnv::new("promote-proof-enforcement");
+    let run_service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(env.default_safety_plane()),
+    )
+    .await
+    .unwrap()
+    .with_diff_verifier(env.diff_verifier.clone())
+    .with_review_policy(ReviewPolicy {
+        max_diff_digest_allowed_to_autaccept: false,
+        ..Default::default()
+    });
+
+    let approval = env.sign_approval(
+        "owner/repo",
+        "main",
+        "promote sealed proof enforcement",
+        APPROVER_ID,
+        &env.approver_key,
+    );
+    let run_resp = run_service
+        .handle_run_session(RunSessionRequest {
+            repo: "owner/repo".into(),
+            branch: "main".into(),
+            prompt: "promote sealed proof enforcement".into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+    let stored = match run_resp {
+        DaemonResponse::Ok(r) => r,
+        other => panic!("expected Ok(AwaitingReview), got {other:?}"),
+    };
+    assert_eq!(stored.review_decision, "ReviewRequired");
+
+    let op_id = stored.operation_id.expect("stored operation_id");
+    let op_id_hex = op_id.to_hex();
+    let promo_sig = env.sign_promotion(
+        &op_id,
+        &stored.wer.record_hash,
+        APPROVER_ID,
+        &env.approver_key,
+    );
+
+    let now = Timestamp::now().0;
+    let weights_hash = default_model_weights_hash();
+    let spec = Arc::new(Mutex::new((
+        Timestamp::from_secs(now),
+        Timestamp::from_secs(now + 60),
+        weights_hash,
+    )));
+    let last_clearance = Arc::new(Mutex::new(None));
+    let custom_plane = Arc::new(ConfigurableSafetyPlane {
+        key_id: SAFETY_PLANE_ID.into(),
+        signing_key: env.safety_plane_key.clone(),
+        spec: spec.clone(),
+        last_clearance: last_clearance.clone(),
+    });
+
+    let promote_service = DaemonService::try_new(
+        &env.manifest,
+        &env.root_signing_key.verifying_key(),
+        env.policy_digest,
+        Arc::new(AsyncSqliteJournal::open(&env.journal_path).unwrap()),
+        env.worker_kms.clone(),
+        env.executor.clone(),
+        Some(custom_plane),
+    )
+    .await
+    .unwrap();
+
+    let sqlite = SqliteJournal::open(&env.journal_path).unwrap();
+    let pre_dispatch_clearance_hash = sqlite
+        .get_entry(&op_id)
+        .unwrap()
+        .unwrap()
+        .safety_clearance_hash
+        .expect("pre-dispatch safety_clearance_hash must exist");
+
+    // 1. Rejeita TTL excessivo (> 600s / MAX_SAFETY_CLEARANCE_TTL_SECS).
+    let excessive_ttl = MAX_SAFETY_CLEARANCE_TTL_SECS.max(600) + 1;
+    *spec.lock().unwrap() = (
+        Timestamp::from_secs(now),
+        Timestamp::from_secs(now + excessive_ttl),
+        weights_hash,
+    );
+    let resp_ttl = promote_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id_hex.clone(),
+            approvals: vec![promo_sig.clone()],
+        })
+        .await;
+    assert!(
+        matches!(resp_ttl, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for excessive TTL, got {resp_ttl:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 2. Rejeita issued_at no futuro (> now + 30s).
+    let future_now = Timestamp::now().0;
+    *spec.lock().unwrap() = (
+        Timestamp::from_secs(future_now + 60),
+        Timestamp::from_secs(future_now + 120),
+        weights_hash,
+    );
+    let resp_future = promote_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id_hex.clone(),
+            approvals: vec![promo_sig.clone()],
+        })
+        .await;
+    assert!(
+        matches!(resp_future, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for future issued_at, got {resp_future:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 3. Rejeita timestamps invertidos (expires_at < issued_at).
+    *spec.lock().unwrap() = (
+        Timestamp::from_secs(now),
+        Timestamp::from_secs(now - 10),
+        weights_hash,
+    );
+    let resp_inverted = promote_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id_hex.clone(),
+            approvals: vec![promo_sig.clone()],
+        })
+        .await;
+    assert!(
+        matches!(resp_inverted, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for inverted timestamps, got {resp_inverted:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 4. Rejeita model_weights_hash zero.
+    *spec.lock().unwrap() = (
+        Timestamp::from_secs(now),
+        Timestamp::from_secs(now + 60),
+        ContentHash::ZERO,
+    );
+    let resp_zero_weights = promote_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id_hex.clone(),
+            approvals: vec![promo_sig.clone()],
+        })
+        .await;
+    assert!(
+        matches!(resp_zero_weights, DaemonResponse::Error { ref code, .. } if code == "promotion_rejected"),
+        "expected promotion_rejected for zero model_weights_hash, got {resp_zero_weights:?}"
+    );
+    assert_eq!(
+        sqlite.get_status(&op_id).unwrap(),
+        Some(Status::AwaitingReview)
+    );
+
+    // 5. Promoção válida persiste Evidence::SafetyClearance sob clearance.content_hash()
+    //    e registra exatamente esse hash no evento promoted_after_review.
+    let valid_now = Timestamp::now().0;
+    *spec.lock().unwrap() = (
+        Timestamp::from_secs(valid_now),
+        Timestamp::from_secs(valid_now + 120),
+        weights_hash,
+    );
+    let resp_ok = promote_service
+        .handle_promote(PromoteRequest {
+            operation_id: op_id_hex,
+            approvals: vec![promo_sig],
+        })
+        .await;
+    assert!(
+        matches!(resp_ok, DaemonResponse::Ok(ref res) if res.promoted && res.operation_id == Some(op_id)),
+        "expected Ok(RunSessionResult) for valid promotion clearance, got {resp_ok:?}"
+    );
+    assert_eq!(sqlite.get_status(&op_id).unwrap(), Some(Status::Completed));
+
+    let issued_clearance = last_clearance
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("valid promotion clearance must have been issued");
+    let expected_promo_hash = issued_clearance
+        .content_hash()
+        .expect("compute promotion clearance content_hash");
+    assert_ne!(expected_promo_hash, pre_dispatch_clearance_hash);
+
+    let evidence_store = SqliteEvidenceStore::open(&env.journal_path).unwrap();
+    match evidence_store.get(&expected_promo_hash) {
+        Some(Evidence::SafetyClearance(persisted)) => assert_eq!(persisted, issued_clearance),
+        other => panic!(
+            "expected persisted Evidence::SafetyClearance under promotion hash, got {other:?}"
+        ),
+    }
+
+    let events = sqlite.list_events(&op_id).unwrap();
+    let promo_event = events
+        .iter()
+        .find(|ev| ev.reason.as_deref() == Some("promoted_after_review"))
+        .expect("promoted_after_review event must exist");
+    assert_eq!(promo_event.to_status, Status::Completed);
+    assert_eq!(promo_event.safety_clearance_hash, Some(expected_promo_hash));
 }

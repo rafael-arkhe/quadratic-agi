@@ -61,7 +61,7 @@ arkhe-telemetry = { git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "
 arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
 arkhe-evidence-verify = { git = "https://github.com/rafael-arkhe/arkhe", rev = "d6685ce3cceba6e338a74e7529ef708ee28d0a0b" }
 arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd", default-features = false }
-arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "02b43603afeb039cd02e03a62566f9a44e9bb98e" }
+arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "7e335ec55195123aeb0a886e82b5a4d859fec609" }
 
 # Dependências externas unificadas
 aho-corasick = "1"
