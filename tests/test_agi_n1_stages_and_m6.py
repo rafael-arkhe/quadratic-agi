@@ -49,10 +49,16 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
         registry = AgiN1ABIRegistry()
         hashes = registry.verify_stage_contracts()
-        self.assertIn("AgiN1ActionGate", hashes)
-        self.assertIn("AgiN1Stage3SafetyPlane", hashes)
-        self.assertIn("ModelVersionRegistry", hashes)
-        self.assertIn("N1EpisodeAnchor", hashes)
+        self.assertEqual(
+            set(hashes.keys()),
+            {"AgiN1GateFacade", "ModelRegistry", "N1EpisodeAnchor", "SafetyPlane"},
+        )
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(registry.get("AgiN1ActionGate").name, "AgiN1GateFacade")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(registry.get("ModelVersionRegistry").name, "ModelRegistry")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(registry.get("AgiN1Stage3SafetyPlane").name, "SafetyPlane")
 
     def test_m6_compliance_matrix_and_audit_export(self) -> None:
         report = validate_m6_compliance()

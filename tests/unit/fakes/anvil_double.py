@@ -246,6 +246,8 @@ class LocalAnvilActionGateNode:
             "evaluateProposalWithCompliance"
         ]
         self.last_nonce_selector: bytes = abi_bundle["selectors"]["lastNonce"]
+        self.policy_id_selector: bytes = abi_bundle["selectors"]["policyId"]
+        self.policy_version_selector: bytes = abi_bundle["selectors"]["policyVersion"]
         self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 
         self._lock = threading.Lock()
@@ -670,6 +672,10 @@ class LocalAnvilActionGateNode:
                 with self._lock:
                     val = self.last_nonce.get(signer_key, 0)
                 return "0x" + _enc_uint(val).hex()
+            if selector == self.policy_id_selector:
+                return self.policy_id
+            if selector == self.policy_version_selector:
+                return "0x" + (_enc_uint(32) + _enc_string(self.policy_version)).hex()
             if selector == self.compute_digest_selector:
                 body = calldata[4:]
                 prop_offset = _read_uint(body, 0)

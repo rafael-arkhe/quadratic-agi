@@ -19,8 +19,8 @@ from agi_core.copilot.propose import (
 )
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
-    REASON_REJECTED_SAFETY_VETO,
     ZERO_BYTES32,
     HumanDecision,
     N1Proposal,
@@ -41,7 +41,7 @@ def unit_double_rpc() -> str:
 def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
 
@@ -172,9 +172,10 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
             rationale_code="UNIT_APPROVED",
         )
 
-    approved = client.propose_and_deliver(
-        backend.generate_proposal("approved"), attendant_callback=attendant
-    )
+    with pytest.warns(DeprecationWarning, match="agi-n1-facade-compat-v1"):
+        approved = client.propose_and_deliver(
+            backend.generate_proposal("approved"), attendant_callback=attendant
+        )
     assert approved.receipt.approved is True
     assert approved.receipt.decision_code == REASON_APPROVED
     assert approved.receipt.model_version == DEFAULT_MODEL_VERSION
@@ -183,11 +184,12 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
     assert approved.receipt.pinned_model_id != ZERO_BYTES32
     assert approved.forwarded_to_attendant is True
 
-    veto = client.propose_and_deliver(
-        backend.generate_proposal("rejected_safety_veto"), attendant_callback=attendant
-    )
+    with pytest.warns(DeprecationWarning, match="agi-n1-facade-compat-v1"):
+        veto = client.propose_and_deliver(
+            backend.generate_proposal("rejected_safety_veto"), attendant_callback=attendant
+        )
     assert veto.receipt.approved is False
-    assert veto.receipt.decision_code == REASON_REJECTED_SAFETY_VETO
+    assert veto.receipt.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
     assert veto.forwarded_to_attendant is False
     assert veto.human_decision is None
 

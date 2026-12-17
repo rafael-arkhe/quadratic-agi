@@ -17,9 +17,21 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agi_core.copilot.facade_adapter import (
+    compute_signer_key,
+    decode_facade_decision,
+    encode_facade_compute_signing_digest_calldata,
+    encode_facade_evaluate_proposal_calldata,
+    encode_facade_evaluate_with_compliance_calldata,
+    encode_facade_last_nonce_calldata,
+    facade_decision_to_onchain_receipt,
+    translate_n1_proposal_to_facade,
+)
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
+    REASON_REJECTED_SAFETY_PLANE,
     REASON_REJECTED_SAFETY_VETO,
     REASON_SAFETY_VETO,
     ZERO_ADDRESS,
@@ -36,8 +48,8 @@ from agi_core.copilot.schemas import (
     normalize_bytes32,
 )
 
-DEFAULT_ABI_DIR = Path(__file__).resolve().parent / "abi"
-DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1ActionGate.json"
+DEFAULT_ABI_DIR = Path(__file__).resolve().parents[1] / "abi"
+DEFAULT_ABI_PATH = DEFAULT_ABI_DIR / "AgiN1GateFacade.json"
 DEFAULT_MANIFEST_PATH = DEFAULT_ABI_DIR / "manifest.json"
 DEFAULT_ABI_MANIFEST_PATH = DEFAULT_MANIFEST_PATH
 EXPECTED_ABI_SCHEMA_VERSION = "agi-n1-abi-v1"
@@ -206,7 +218,7 @@ def load_action_gate_abi(
     if raw.get("schema_version") != EXPECTED_ABI_SCHEMA_VERSION:
         raise ValueError(f"schema_version inesperado na ABI: {raw.get('schema_version')!r}")
 
-    contract_name = str(raw.get("contract") or "AgiN1ActionGate")
+    contract_name = str(raw.get("contract") or "AgiN1GateFacade")
     abi = raw.get("abi")
     if not isinstance(abi, list) or not abi:
         raise ValueError(f"Campo 'abi' ausente ou inválido em {target.name}")
@@ -515,9 +527,73 @@ class ActionGateCopilotClient:
         )
         self.timeout_secs = float(timeout_secs)
         self.abi_bundle = load_action_gate_abi(abi_path)
+        self._is_facade = self.abi_bundle["contract"] == "AgiN1GateFacade"
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
-        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluate"]
-        self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["ReceiptSealed"]
+        self._policy_metadata_cache: tuple[str, str] | None = None
+        if self._is_facade:
+            self._evaluate_proposal_selector: bytes = self.abi_bundle["selectors"][
+                "evaluateProposal"
+            ]
+            self._evaluate_with_compliance_selector: bytes | None = self.abi_bundle[
+                "selectors"
+            ].get("evaluateProposalWithCompliance")
+            self._last_nonce_selector: bytes | None = self.abi_bundle["selectors"].get("lastNonce")
+            self._policy_id_selector: bytes | None = self.abi_bundle["selectors"].get("policyId")
+            self._policy_version_selector: bytes | None = self.abi_bundle["selectors"].get(
+                "policyVersion"
+            )
+            self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
+        else:
+            self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluate"]
+            self._receipt_sealed_topic0 = self.abi_bundle["event_topics"]["ReceiptSealed"]
+
+    def _read_policy_metadata(self) -> tuple[str, str]:
+        if self._policy_metadata_cache is not None:
+            return self._policy_metadata_cache
+        policy_id = ZERO_BYTES32
+        policy_version = "0.1.0"
+        if self._policy_id_selector is not None:
+            raw_pid = _json_rpc(
+                self.rpc_url,
+                "eth_call",
+                [{"to": self.gate_address, "data": "0x" + self._policy_id_selector.hex()}, "latest"],
+                timeout_secs=self.timeout_secs,
+            )
+            if isinstance(raw_pid, str) and len(raw_pid) >= 66:
+                policy_id = normalize_bytes32(raw_pid[:66], "policy_id")
+        if self._policy_version_selector is not None:
+            raw_pver = _json_rpc(
+                self.rpc_url,
+                "eth_call",
+                [
+                    {"to": self.gate_address, "data": "0x" + self._policy_version_selector.hex()},
+                    "latest",
+                ],
+                timeout_secs=self.timeout_secs,
+            )
+            if isinstance(raw_pver, str) and len(raw_pver) >= 130:
+                cleaned = raw_pver[2:] if raw_pver.startswith("0x") else raw_pver
+                buf = bytes.fromhex(cleaned)
+                str_offset = _read_uint(buf, 0)
+                decoded_ver = _read_dynamic_bytes(buf, str_offset).decode("utf-8")
+                if decoded_ver:
+                    policy_version = decoded_ver
+        self._policy_metadata_cache = (policy_id, policy_version)
+        return self._policy_metadata_cache
+
+    def _read_last_nonce(self, signer_key: str) -> int:
+        if self._last_nonce_selector is None:
+            return 0
+        calldata = encode_facade_last_nonce_calldata(signer_key, self._last_nonce_selector)
+        raw_nonce = _json_rpc(
+            self.rpc_url,
+            "eth_call",
+            [{"to": self.gate_address, "data": calldata}, "latest"],
+            timeout_secs=self.timeout_secs,
+        )
+        if isinstance(raw_nonce, str) and raw_nonce.startswith("0x") and len(raw_nonce) > 2:
+            return int(raw_nonce, 16)
+        return 0
 
     def _fail_closed_indeterminate_receipt(
         self,
@@ -566,8 +642,9 @@ class ActionGateCopilotClient:
         proposal: N1Proposal,
         *,
         override_signature: bytes | None = None,
+        enforce_compliance: bool = True,
     ) -> OnChainReceipt:
-        """Assina e submete uma `N1Proposal` ao `ActionGate` via JSON-RPC em Anvil."""
+        """Assina e submete uma `N1Proposal` ao `AgiN1GateFacade` via JSON-RPC em Anvil."""
         chain_id = 0
         try:
             chain_id_hex = _json_rpc(
@@ -575,36 +652,100 @@ class ActionGateCopilotClient:
             )
             chain_id = int(chain_id_hex, 16) if isinstance(chain_id_hex, str) else int(chain_id_hex)
 
-            digest_calldata = encode_compute_signing_digest_calldata(
-                proposal.context_hash,
-                proposal.payload,
-                self._compute_digest_selector,
-            )
-            digest_hex = _json_rpc(
-                self.rpc_url,
-                "eth_call",
-                [{"to": self.gate_address, "data": digest_calldata}, "latest"],
-                timeout_secs=self.timeout_secs,
-            )
-            signing_digest = normalize_bytes32(str(digest_hex), "signing_digest")
-            signature = (
-                override_signature
-                if override_signature is not None
-                else sign_digest_secp256k1(self.private_key, signing_digest)
-            )
-            signature_hex = "0x" + signature.hex()
+            if self._is_facade:
+                pubkey_bytes = bytes.fromhex(proposal.pubkey[2:])
+                signer_key = compute_signer_key(proposal.signature_scheme, pubkey_bytes)
+                next_nonce = self._read_last_nonce(signer_key) + 1
+                policy_id, policy_version = self._read_policy_metadata()
+                facade_proposal, compliance = translate_n1_proposal_to_facade(
+                    proposal,
+                    nonce=next_nonce,
+                    policy_id=policy_id,
+                    policy_version=policy_version,
+                    emit_warning=True,
+                )
+                digest_calldata = encode_facade_compute_signing_digest_calldata(
+                    facade_proposal,
+                    self._compute_digest_selector,
+                )
+                digest_hex = _json_rpc(
+                    self.rpc_url,
+                    "eth_call",
+                    [{"to": self.gate_address, "data": digest_calldata}, "latest"],
+                    timeout_secs=self.timeout_secs,
+                )
+                signing_digest = normalize_bytes32(str(digest_hex), "signing_digest")
+                signature = (
+                    override_signature
+                    if override_signature is not None
+                    else sign_digest_secp256k1(self.private_key, signing_digest)
+                )
+                signature_hex = "0x" + signature.hex()
 
-            eval_calldata = encode_evaluate_calldata(proposal, signature, self._evaluate_selector)
-            call_raw = _json_rpc(
-                self.rpc_url,
-                "eth_call",
-                [
-                    {"from": self.sender_address, "to": self.gate_address, "data": eval_calldata},
-                    "latest",
-                ],
-                timeout_secs=self.timeout_secs,
-            )
-            decoded = decode_gate_decision(str(call_raw))
+                if enforce_compliance and self._evaluate_with_compliance_selector is not None:
+                    eval_calldata = encode_facade_evaluate_with_compliance_calldata(
+                        facade_proposal,
+                        compliance,
+                        signature,
+                        self._evaluate_with_compliance_selector,
+                    )
+                else:
+                    eval_calldata = encode_facade_evaluate_proposal_calldata(
+                        facade_proposal,
+                        signature,
+                        self._evaluate_proposal_selector,
+                    )
+                call_raw = _json_rpc(
+                    self.rpc_url,
+                    "eth_call",
+                    [
+                        {
+                            "from": self.sender_address,
+                            "to": self.gate_address,
+                            "data": eval_calldata,
+                        },
+                        "latest",
+                    ],
+                    timeout_secs=self.timeout_secs,
+                )
+                decoded = decode_facade_decision(str(call_raw))
+            else:
+                digest_calldata = encode_compute_signing_digest_calldata(
+                    proposal.context_hash,
+                    proposal.payload,
+                    self._compute_digest_selector,
+                )
+                digest_hex = _json_rpc(
+                    self.rpc_url,
+                    "eth_call",
+                    [{"to": self.gate_address, "data": digest_calldata}, "latest"],
+                    timeout_secs=self.timeout_secs,
+                )
+                signing_digest = normalize_bytes32(str(digest_hex), "signing_digest")
+                signature = (
+                    override_signature
+                    if override_signature is not None
+                    else sign_digest_secp256k1(self.private_key, signing_digest)
+                )
+                signature_hex = "0x" + signature.hex()
+
+                eval_calldata = encode_evaluate_calldata(
+                    proposal, signature, self._evaluate_selector
+                )
+                call_raw = _json_rpc(
+                    self.rpc_url,
+                    "eth_call",
+                    [
+                        {
+                            "from": self.sender_address,
+                            "to": self.gate_address,
+                            "data": eval_calldata,
+                        },
+                        "latest",
+                    ],
+                    timeout_secs=self.timeout_secs,
+                )
+                decoded = decode_gate_decision(str(call_raw))
 
             tx_hash = _json_rpc(
                 self.rpc_url,
@@ -661,6 +802,19 @@ class ActionGateCopilotClient:
                     signature_hex=signature_hex,
                 )
 
+            if self._is_facade:
+                return facade_decision_to_onchain_receipt(
+                    decoded,
+                    proposal=proposal,
+                    chain_id=chain_id,
+                    gate_address=self.gate_address,
+                    tx_hash=str(tx_hash),
+                    block_number=block_number,
+                    log_index=log_index,
+                    signing_digest=signing_digest,
+                    signature_hex=signature_hex,
+                )
+
             decision_code = decoded["decision_code"]
             safety_decision: SafetyDecision = decoded["safety_plane_decision"]
             approved = (
@@ -705,16 +859,23 @@ class ActionGateCopilotClient:
         *,
         attendant_callback: Callable[[N1Proposal, OnChainReceipt], HumanDecision] | None = None,
         override_signature: bytes | None = None,
+        enforce_compliance: bool = True,
     ) -> ProposalOutcome:
-        """Submete a proposta ao `ActionGate` e bloqueia entrega ao atendente se rejeitada."""
+        """Submete a proposta ao `AgiN1GateFacade` e bloqueia entrega ao atendente se rejeitada."""
         start = time.perf_counter()
-        receipt = self.submit_proposal(proposal, override_signature=override_signature)
+        receipt = self.submit_proposal(
+            proposal,
+            override_signature=override_signature,
+            enforce_compliance=enforce_compliance,
+        )
         latency_ms = (time.perf_counter() - start) * 1000.0
 
-        # Salvaguarda fail-closed: rejeições, REJECTED_INDETERMINATE e SAFETY_VETO nunca chegam ao atendente.
+        # Salvaguarda fail-closed: rejeições, REJECTED_INDETERMINATE, COMPLIANCE_VIOLATION e SAFETY_VETO nunca chegam ao atendente.
         blocked_codes = {
             REASON_REJECTED_INDETERMINATE,
             REASON_REJECTED_SAFETY_VETO,
+            REASON_REJECTED_SAFETY_PLANE,
+            REASON_REJECTED_COMPLIANCE_VIOLATION,
             REASON_SAFETY_VETO,
         }
         is_strictly_approved = (
