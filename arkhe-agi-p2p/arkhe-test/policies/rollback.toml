@@ -1,8 +1,0 @@
-[rollback]
-allow_code_rollback = true
-allow_config_rollback = true
-allow_mmr_rewrite = false
-allow_receipt_deletion = false
-allow_checkpoint_pruning = false
-require_backward_compatibility = true
-append_only_migration_only = true

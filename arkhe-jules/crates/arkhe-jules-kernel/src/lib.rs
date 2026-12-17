@@ -3,7 +3,9 @@ pub mod evidence;
 pub mod policy;
 pub mod trust_root;
 
-pub use arkhe_jules_journal::{LeaseToken, ReconciliationCommitProof, SessionPromotionProof};
+pub use arkhe_jules_journal::{
+    LeaseToken, ReconciliationCommitProof, ReviewPromotionProof, SessionPromotionProof,
+};
 pub use containment::{
     normalize_intent_text, pre_dispatch_evidence_digest, targets_safety_plane_override,
     ContainmentGate, ContainmentGateInitError, ContainmentRejection, DispatchPermit, GateDecision,
