@@ -144,6 +144,15 @@ enum WriteCommand {
         lease_expires_at: i64,
         reply: oneshot::Sender<Result<Option<u64>, JournalError>>,
     },
+    RenewOperationLeases {
+        operation_id: ContentHash,
+        owner_id: String,
+        expected_fencing_epoch: u64,
+        now_unix_secs: i64,
+        new_owner_lease_expires_at: i64,
+        new_dispatch_lease_expires_at: i64,
+        reply: oneshot::Sender<Result<bool, JournalError>>,
+    },
     ReleaseOperationOwner {
         operation_id: ContentHash,
         owner_id: String,
@@ -154,6 +163,11 @@ enum WriteCommand {
         operation_id: ContentHash,
         reason: String,
         reply: oneshot::Sender<Result<bool, JournalError>>,
+    },
+    ExpireStaleLeasesExcluding {
+        now_unix_secs: i64,
+        exclude: HashSet<ContentHash>,
+        reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
     },
     ExpireStaleLeasesNow {
         reply: oneshot::Sender<Result<Vec<ContentHash>, JournalError>>,
@@ -504,6 +518,24 @@ impl AsyncSqliteJournal {
                                 lease_expires_at,
                             ));
                         }
+                        WriteCommand::RenewOperationLeases {
+                            operation_id,
+                            owner_id,
+                            expected_fencing_epoch,
+                            now_unix_secs,
+                            new_owner_lease_expires_at,
+                            new_dispatch_lease_expires_at,
+                            reply,
+                        } => {
+                            let _ = reply.send(writer_journal.renew_operation_leases(
+                                operation_id,
+                                &owner_id,
+                                expected_fencing_epoch,
+                                now_unix_secs,
+                                new_owner_lease_expires_at,
+                                new_dispatch_lease_expires_at,
+                            ));
+                        }
                         WriteCommand::ReleaseOperationOwner {
                             operation_id,
                             owner_id,
@@ -524,6 +556,16 @@ impl AsyncSqliteJournal {
                             let _ = reply.send(
                                 writer_journal
                                     .quarantine_inflight_on_startup(operation_id, &reason),
+                            );
+                        }
+                        WriteCommand::ExpireStaleLeasesExcluding {
+                            now_unix_secs,
+                            exclude,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                writer_journal
+                                    .expire_stale_leases_excluding(now_unix_secs, &exclude),
                             );
                         }
                         WriteCommand::ExpireStaleLeasesNow { reply } => {
@@ -1077,6 +1119,28 @@ impl AsyncSqliteJournal {
         .await
     }
 
+    pub async fn renew_operation_leases(
+        &self,
+        operation_id: ContentHash,
+        owner_id: &str,
+        expected_fencing_epoch: u64,
+        now_unix_secs: i64,
+        new_owner_lease_expires_at: i64,
+        new_dispatch_lease_expires_at: i64,
+    ) -> Result<bool, JournalError> {
+        let owner_id = owner_id.to_owned();
+        self.send_write(|reply| WriteCommand::RenewOperationLeases {
+            operation_id,
+            owner_id,
+            expected_fencing_epoch,
+            now_unix_secs,
+            new_owner_lease_expires_at,
+            new_dispatch_lease_expires_at,
+            reply,
+        })
+        .await
+    }
+
     pub async fn release_operation_owner(
         &self,
         operation_id: ContentHash,
@@ -1127,6 +1191,19 @@ impl AsyncSqliteJournal {
         self.send_write(|reply| WriteCommand::QuarantineInflightOnStartup {
             operation_id,
             reason,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn expire_stale_leases_excluding(
+        &self,
+        now_unix_secs: i64,
+        exclude: HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.send_write(|reply| WriteCommand::ExpireStaleLeasesExcluding {
+            now_unix_secs,
+            exclude,
             reply,
         })
         .await

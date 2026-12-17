@@ -8,7 +8,7 @@ pub use sqlite::{
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
@@ -1063,6 +1063,14 @@ impl InMemoryJournal {
         Ok(expire_stale_leases_in_map(&mut g, now_unix_secs))
     }
 
+    pub fn expire_stale_leases_excluding(
+        &self,
+        now_unix_secs: i64,
+        _exclude: &HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases(now_unix_secs)
+    }
+
     pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
         self.expire_stale_leases(Utc::now().timestamp())
     }
@@ -1659,6 +1667,14 @@ impl FileJournal {
             let mutated = !expired.is_empty();
             Ok((expired, mutated))
         })
+    }
+
+    pub fn expire_stale_leases_excluding(
+        &self,
+        now_unix_secs: i64,
+        _exclude: &HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases(now_unix_secs)
     }
 
     pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
