@@ -1,0 +1,755 @@
+{
+  "abi": [
+    {
+      "inputs": [
+        {
+          "internalType": "contract WormGraphReceiptAnchor",
+          "name": "wormGraphAnchor_",
+          "type": "address"
+        },
+        {
+          "internalType": "contract ISignatureVerifier",
+          "name": "signatureVerifier_",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "constructor"
+    },
+    {
+      "inputs": [],
+      "name": "admin",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "chatSeed",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "consentScope",
+          "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "enum HumanDecisionType",
+              "name": "decision_type",
+              "type": "uint8"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "operator_id_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "rationale_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "decided_at",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "operator_pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signature_scheme",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct HumanDecisionInput",
+          "name": "humanDecision",
+          "type": "tuple"
+        }
+      ],
+      "name": "anchorN1Episode",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "sequence",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "parentHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mmrRoot",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "authorizedRelayers",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "enum HumanDecisionType",
+          "name": "decisionType",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "operatorIdHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "rationaleHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "consentScope",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "decidedAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeHumanDecisionDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "sequence",
+          "type": "uint64"
+        }
+      ],
+      "name": "getFinalizedEpisode",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "sequence",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receipt_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proposal_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parent_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "model_id",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chat_seed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "mmr_root",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "consent_scope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "block_number",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bool",
+              "name": "finalized",
+              "type": "bool"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "bytes32",
+                  "name": "proposal_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "receipt_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "enum HumanDecisionType",
+                  "name": "decision_type",
+                  "type": "uint8"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "operator_id_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "rationale_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "consent_scope",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "uint64",
+                  "name": "decided_at",
+                  "type": "uint64"
+                },
+                {
+                  "internalType": "bytes",
+                  "name": "signature",
+                  "type": "bytes"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "finalized",
+                  "type": "bool"
+                }
+              ],
+              "internalType": "struct N1HumanDecisionRecord",
+              "name": "human_decision",
+              "type": "tuple"
+            }
+          ],
+          "internalType": "struct N1EpisodeRecord",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getFinalizedEpisodeByReceipt",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "sequence",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receipt_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "proposal_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parent_hash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "model_id",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chat_seed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "mmr_root",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "consent_scope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "block_number",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bool",
+              "name": "finalized",
+              "type": "bool"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "bytes32",
+                  "name": "proposal_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "receipt_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "enum HumanDecisionType",
+                  "name": "decision_type",
+                  "type": "uint8"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "operator_id_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "rationale_hash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "consent_scope",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "uint64",
+                  "name": "decided_at",
+                  "type": "uint64"
+                },
+                {
+                  "internalType": "bytes",
+                  "name": "signature",
+                  "type": "bytes"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "finalized",
+                  "type": "bool"
+                }
+              ],
+              "internalType": "struct N1HumanDecisionRecord",
+              "name": "human_decision",
+              "type": "tuple"
+            }
+          ],
+          "internalType": "struct N1EpisodeRecord",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isEpisodeFinalized",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "sequenceByProposalHash",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "sequenceByReceiptHash",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "relayer",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAuthorizedRelayer",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "signatureVerifier",
+      "outputs": [
+        {
+          "internalType": "contract ISignatureVerifier",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "verifyFinalizedEpisode",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "finalized",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mmrRoot",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "enum HumanDecisionType",
+          "name": "decisionType",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "wormGraphAnchor",
+      "outputs": [
+        {
+          "internalType": "contract WormGraphReceiptAnchor",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "relayer",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "AuthorizedRelayerUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "enum HumanDecisionType",
+          "name": "decisionType",
+          "type": "uint8"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "operatorIdHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "rationaleHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "decidedAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "HumanDecisionRecorded",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "sequence",
+          "type": "uint64"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "parentHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "chatSeed",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "mmrRoot",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "consentScope",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "blockNumber",
+          "type": "uint64"
+        }
+      ],
+      "name": "N1EpisodeAnchored",
+      "type": "event"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "EpisodeNotFinalized",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidHumanDecisionSignature",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidOperatorIdHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidProposalHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidReceiptHash",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "sequence",
+          "type": "uint64"
+        }
+      ],
+      "name": "SequenceNotFinalized",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "Unauthorized",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "ZeroAddress",
+      "type": "error"
+    }
+  ],
+  "abi_sha256": "77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d",
+  "contract": "N1EpisodeAnchor",
+  "evm_version": "cancun",
+  "schema_version": "agi-n1-abi-v1",
+  "solc_version": "0.8.28",
+  "source": "contracts/agi-n1/N1EpisodeAnchor.sol",
+  "source_repo": "rafael-arkhe/arkhe-chain"
+}
