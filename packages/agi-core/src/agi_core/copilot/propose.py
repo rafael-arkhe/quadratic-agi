@@ -269,7 +269,6 @@ def load_action_gate_abi(
 
     required_functions: tuple[str, ...] = (
         "computeSigningDigest",
-        "evaluateProposal",
         "evaluateProposalWithCompliance",
     )
     required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
@@ -428,10 +427,17 @@ def encode_compliance_context_fields(compliance: ComplianceContext) -> list[tupl
 
 
 def encode_compute_signing_digest_calldata(
-    proposal: N1Proposal, selector: bytes, *, nonce: int | None = None
+    proposal: N1Proposal,
+    selector: bytes,
+    *,
+    nonce: int | None = None,
+    compliance: ComplianceContext | None = None,
 ) -> str:
-    """Codifica calldata de `computeSigningDigest(Proposal)`."""
-    body = encode_tuple([(True, encode_proposal_tuple(proposal, nonce=nonce))])
+    """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)` (ou legado de 1 argumento)."""
+    fields: list[tuple[bool, bytes]] = [(True, encode_proposal_tuple(proposal, nonce=nonce))]
+    if compliance is not None:
+        fields.extend(encode_compliance_context_fields(compliance))
+    body = encode_tuple(fields)
     return "0x" + (selector + body).hex()
 
 
@@ -616,12 +622,24 @@ class ActionGateCopilotClient:
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._is_facade = self.abi_bundle["contract"] == "AgiN1GateFacade"
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
+        self._compute_digest_takes_compliance: bool = any(
+            entry.get("type") == "function"
+            and entry.get("name") == "computeSigningDigest"
+            and len(entry.get("inputs", [])) >= 2
+            for entry in self.abi_bundle["abi"]
+        )
         self._policy_metadata_cache: tuple[str, str] | None = None
-        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluateProposal"]
-        self._evaluate_proposal_selector: bytes = self._evaluate_selector
         self._evaluate_with_compliance_selector: bytes = self.abi_bundle["selectors"][
             "evaluateProposalWithCompliance"
         ]
+        self._evaluate_proposal_selector: bytes | None = self.abi_bundle["selectors"].get(
+            "evaluateProposal"
+        )
+        self._evaluate_selector: bytes = (
+            self._evaluate_proposal_selector
+            if self._evaluate_proposal_selector is not None
+            else self._evaluate_with_compliance_selector
+        )
         self._last_nonce_selector: bytes | None = self.abi_bundle["selectors"].get("lastNonce")
         self._policy_id_selector: bytes | None = self.abi_bundle["selectors"].get("policyId")
         self._policy_version_selector: bytes | None = self.abi_bundle["selectors"].get(
@@ -752,9 +770,23 @@ class ActionGateCopilotClient:
                 policy_version=policy_version,
                 emit_warning=True,
             )
+            effective_compliance = (
+                FacadeComplianceContext(
+                    consent_scope=compliance.consent_scope,
+                    pii_commitment=compliance.pii_commitment,
+                    regulatory_trail_hash=compliance.regulatory_trail_hash,
+                    pii_exposed=compliance.pii_exposed,
+                    pii_sanitized=compliance.pii_sanitized,
+                    decree13135_human_oversight=compliance.decree13135_human_oversight,
+                    lgpd_anonymization_opinion=compliance.lgpd_anonymization_opinion,
+                )
+                if compliance is not None
+                else default_compliance
+            )
             digest_calldata = encode_facade_compute_signing_digest_calldata(
                 facade_proposal,
                 self._compute_digest_selector,
+                compliance=effective_compliance if self._compute_digest_takes_compliance else None,
             )
             digest_hex = _json_rpc(
                 self.rpc_url,
@@ -775,20 +807,7 @@ class ActionGateCopilotClient:
                 if enforce_compliance is not None
                 else (use_compliance_endpoint or compliance is not None)
             )
-            if should_use_compliance:
-                effective_compliance = (
-                    FacadeComplianceContext(
-                        consent_scope=compliance.consent_scope,
-                        pii_commitment=compliance.pii_commitment,
-                        regulatory_trail_hash=compliance.regulatory_trail_hash,
-                        pii_exposed=compliance.pii_exposed,
-                        pii_sanitized=compliance.pii_sanitized,
-                        decree13135_human_oversight=compliance.decree13135_human_oversight,
-                        lgpd_anonymization_opinion=compliance.lgpd_anonymization_opinion,
-                    )
-                    if compliance is not None
-                    else default_compliance
-                )
+            if should_use_compliance or self._evaluate_proposal_selector is None:
                 eval_calldata = encode_facade_evaluate_with_compliance_calldata(
                     facade_proposal,
                     effective_compliance,

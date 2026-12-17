@@ -243,7 +243,9 @@ class LocalAnvilActionGateNode:
 
         abi_bundle = load_action_gate_abi(CANONICAL_FACADE_ABI_PATH)
         self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
-        self.evaluate_proposal_selector: bytes = abi_bundle["selectors"]["evaluateProposal"]
+        self.evaluate_proposal_selector: bytes | None = abi_bundle["selectors"].get(
+            "evaluateProposal"
+        )
         self.evaluate_with_compliance_selector: bytes = abi_bundle["selectors"][
             "evaluateProposalWithCompliance"
         ]
@@ -275,27 +277,53 @@ class LocalAnvilActionGateNode:
         self.permanent_safety_vetos[proposal_hash.lower()] = veto_hash
         return veto_hash
 
-    def compute_signing_digest(self, proposal: dict[str, Any]) -> str:
+    def compute_signing_digest(
+        self, proposal: dict[str, Any], compliance: dict[str, Any] | None = None
+    ) -> str:
+        effective_compliance = compliance if compliance is not None else self._default_compliance()
         evidence_packed = b"".join(_enc_bytes32(ref) for ref in proposal["evidence_refs"])
+        proposal_fields_hash = keccak256_hex(
+            encode_tuple(
+                [
+                    (False, _enc_bytes32(proposal["proposal_hash"])),
+                    (False, _enc_bytes32(proposal["model_id"])),
+                    (False, _enc_bytes32(keccak256_hex(proposal["model_name"].encode("utf-8")))),
+                    (False, _enc_bytes32(keccak256_hex(proposal["model_version"].encode("utf-8")))),
+                    (False, _enc_bytes32(proposal["context_hash"])),
+                    (False, _enc_bytes32(keccak256_hex(proposal["payload"]))),
+                    (False, _enc_bytes32(proposal["action_type"])),
+                    (False, _enc_uint(proposal["risk_score"])),
+                    (False, _enc_bool(proposal["is_write_action"])),
+                    (False, _enc_bytes32(keccak256_hex(evidence_packed))),
+                    (False, _enc_uint(proposal["evidence_coverage"])),
+                    (False, _enc_bytes32(keccak256_hex(proposal["pubkey_bytes"]))),
+                    (False, _enc_bytes32(proposal["signature_scheme"])),
+                    (False, _enc_uint(proposal["nonce"])),
+                ]
+            )
+        )
+        compliance_fields_hash = keccak256_hex(
+            encode_tuple(
+                [
+                    (False, _enc_bytes32(effective_compliance["consent_scope"])),
+                    (False, _enc_bytes32(effective_compliance["pii_commitment"])),
+                    (False, _enc_bytes32(effective_compliance["regulatory_trail_hash"])),
+                    (False, _enc_bool(effective_compliance["pii_exposed"])),
+                    (False, _enc_bool(effective_compliance["pii_sanitized"])),
+                    (False, _enc_bool(effective_compliance["decree13135_human_oversight"])),
+                    (False, _enc_bool(effective_compliance["lgpd_anonymization_opinion"])),
+                ]
+            )
+        )
+        domain = keccak256_hex(b"AGI_N1_COMPLIANCE_PROPOSAL_V2")
         encoded = encode_tuple(
             [
+                (False, _enc_bytes32(domain)),
                 (False, _enc_uint(self.chain_id)),
                 (False, _enc_address(self.gate_address)),
                 (False, _enc_bytes32(self.policy_id)),
-                (False, _enc_bytes32(proposal["proposal_hash"])),
-                (False, _enc_bytes32(proposal["model_id"])),
-                (False, _enc_bytes32(keccak256_hex(proposal["model_name"].encode("utf-8")))),
-                (False, _enc_bytes32(keccak256_hex(proposal["model_version"].encode("utf-8")))),
-                (False, _enc_bytes32(proposal["context_hash"])),
-                (False, _enc_bytes32(keccak256_hex(proposal["payload"]))),
-                (False, _enc_bytes32(proposal["action_type"])),
-                (False, _enc_uint(proposal["risk_score"])),
-                (False, _enc_bool(proposal["is_write_action"])),
-                (False, _enc_bytes32(keccak256_hex(evidence_packed))),
-                (False, _enc_uint(proposal["evidence_coverage"])),
-                (False, _enc_bytes32(keccak256_hex(proposal["pubkey_bytes"]))),
-                (False, _enc_bytes32(proposal["signature_scheme"])),
-                (False, _enc_uint(proposal["nonce"])),
+                (False, _enc_bytes32(proposal_fields_hash)),
+                (False, _enc_bytes32(compliance_fields_hash)),
             ]
         )
         return keccak256_hex(encoded)
@@ -417,7 +445,7 @@ class LocalAnvilActionGateNode:
                 ZERO_BYTES32,
             )
 
-        digest = self.compute_signing_digest(proposal)
+        digest = self.compute_signing_digest(proposal, compliance)
         recovered = _ecrecover_address(digest, signature)
         if (
             len(proposal["pubkey_bytes"]) != 20
@@ -726,7 +754,20 @@ class LocalAnvilActionGateNode:
                 body = calldata[4:]
                 prop_offset = _read_uint(body, 0)
                 proposal = self._decode_proposal_tuple(body[prop_offset:])
-                return self.compute_signing_digest(proposal)
+                compliance = (
+                    {
+                        "consent_scope": _read_bytes32(body, 1),
+                        "pii_commitment": _read_bytes32(body, 2),
+                        "regulatory_trail_hash": _read_bytes32(body, 3),
+                        "pii_exposed": _read_uint(body, 4) != 0,
+                        "pii_sanitized": _read_uint(body, 5) != 0,
+                        "decree13135_human_oversight": _read_uint(body, 6) != 0,
+                        "lgpd_anonymization_opinion": _read_uint(body, 7) != 0,
+                    }
+                    if prop_offset >= 8 * 32
+                    else self._default_compliance()
+                )
+                return self.compute_signing_digest(proposal, compliance)
             if selector == self.evaluate_proposal_selector:
                 proposal, sig = self._decode_evaluate_proposal_calldata(calldata)
                 decision = self._evaluate_proposal(

@@ -179,7 +179,6 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluateProposal" in bundle["selectors"]
     assert "evaluateProposalWithCompliance" in bundle["selectors"]
     assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 

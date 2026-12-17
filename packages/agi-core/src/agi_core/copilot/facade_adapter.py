@@ -335,9 +335,13 @@ def encode_facade_last_nonce_calldata(signer_key: str, selector: bytes) -> str:
 def encode_facade_compute_signing_digest_calldata(
     proposal: FacadeProposal,
     selector: bytes,
+    compliance: FacadeComplianceContext | None = None,
 ) -> str:
-    """Codifica calldata de `computeSigningDigest(Proposal)`."""
-    body = _encode_abi_tuple([(True, encode_facade_proposal_tuple(proposal))])
+    """Codifica calldata de `computeSigningDigest(Proposal,ComplianceContext)` (ou legado de 1 argumento)."""
+    fields: list[tuple[bool, bytes]] = [(True, encode_facade_proposal_tuple(proposal))]
+    if compliance is not None:
+        fields.append((False, encode_facade_compliance_tuple(compliance)))
+    body = _encode_abi_tuple(fields)
     return "0x" + (selector + body).hex()
 
 

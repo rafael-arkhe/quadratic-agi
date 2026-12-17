@@ -45,7 +45,6 @@ def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluateProposal" in bundle["selectors"]
     assert "evaluateProposalWithCompliance" in bundle["selectors"]
     assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
@@ -124,10 +123,12 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
     assert bundle["contract"] == "AgiN1GateFacade"
     assert bundle["abi_sha256"] == abi_sha256
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluateProposal" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
     assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
-    incomplete_abi = [entry for entry in facade_abi if entry["name"] != "evaluateProposal"]
+    incomplete_abi = [
+        entry for entry in facade_abi if entry["name"] != "evaluateProposalWithCompliance"
+    ]
     incomplete_sha = hashlib.sha256(
         json.dumps(incomplete_abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -162,7 +163,7 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="evaluateProposal"):
+    with pytest.raises(ValueError, match="evaluateProposalWithCompliance"):
         load_action_gate_abi(bad_file)
 
 
