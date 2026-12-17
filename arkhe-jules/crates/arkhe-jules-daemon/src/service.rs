@@ -1,5 +1,10 @@
 use crate::journal_actor::AsyncSqliteJournal;
 use crate::policy::{approval_evidence_hash, promotion_approval_hash, JulesPolicy};
+use crate::shadow_eval::{
+    canonical_effect_digest, DeterministicShadowEvaluator, ShadowActionRequest,
+    ShadowEffectSnapshot, ShadowEvaluator, ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE,
+    SHADOW_EVAL_DIVERGENCE_CODE,
+};
 use arkhe_jules_client::{session::Session, JulesClient};
 use arkhe_jules_core::{
     canonical_framed_session_parameters, wrap_untrusted_prompt, ContentHash, DaemonResponse, Did,
@@ -1032,6 +1037,7 @@ pub struct DaemonService {
     diff_verifier: Option<Arc<dyn DiffVerifier>>,
     executor: Arc<dyn SessionExecutor>,
     safety_plane: Arc<dyn AsyncSafetyPlane>,
+    shadow_evaluator: Arc<dyn ShadowEvaluator>,
     review_policy: ReviewPolicy,
     promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
@@ -1213,6 +1219,7 @@ impl DaemonService {
             diff_verifier: None,
             executor,
             safety_plane,
+            shadow_evaluator: Arc::new(DeterministicShadowEvaluator::in_process()),
             review_policy,
             promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
@@ -1253,6 +1260,12 @@ impl DaemonService {
     pub fn with_review_policy(mut self, review_policy: ReviewPolicy) -> Self {
         self.review_policy = review_policy;
         self.sync_actor_config();
+        self
+    }
+
+    /// Configura o avaliador sombra pré-execução (padrão: `DeterministicShadowEvaluator::in_process()`).
+    pub fn with_shadow_evaluator(mut self, shadow_evaluator: Arc<dyn ShadowEvaluator>) -> Self {
+        self.shadow_evaluator = shadow_evaluator;
         self
     }
 
@@ -1771,7 +1784,86 @@ impl DaemonService {
             }
         };
 
-        // Dispatch permitted session and immediately checkpoint session_name before waiting.
+        // Phase 1d: Mandatory pre-execution shadow evaluation gate before executor.create_session.
+        let expected_effect = {
+            let mut metadata = std::collections::BTreeMap::new();
+            metadata.insert("operation_id".into(), op_id.to_hex());
+            metadata.insert("parameters_digest".into(), params_digest.to_hex());
+            let mut snapshot = ShadowEffectSnapshot {
+                action: "run_jules_session".into(),
+                digest: String::new(),
+                modified_targets: vec![format!("repo:{}@{}", req.repo, req.branch)],
+                safety_invariants_ok: true,
+                violated_invariants: vec![],
+                metadata,
+            };
+            match canonical_effect_digest(&snapshot) {
+                Ok(digest) => {
+                    snapshot.digest = digest;
+                    snapshot
+                }
+                Err(err) => {
+                    let msg = format!("FAIL_CLOSED: falha ao computar digest sombra: {err}");
+                    let _ = self
+                        .journal
+                        .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                        .await;
+                    return DaemonResponse::Error {
+                        code: SHADOW_EVAL_BACKEND_ERROR_CODE.into(),
+                        message: msg,
+                    };
+                }
+            }
+        };
+        let shadow_request = ShadowActionRequest {
+            operation_id: op_id,
+            repo: req.repo.clone(),
+            branch: req.branch.clone(),
+            parameters_digest: params_digest,
+            framed_prompt: envelope.framed_prompt.clone(),
+            expected_effect,
+        };
+        let shadow_verdict = match self.shadow_evaluator.evaluate(&shadow_request).await {
+            Ok(verdict) => verdict,
+            Err(err) => {
+                let msg =
+                    format!("FAIL_CLOSED: avaliação sombra falhou antes de create_session: {err}");
+                let _ = self
+                    .journal
+                    .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                    .await;
+                return DaemonResponse::Error {
+                    code: SHADOW_EVAL_BACKEND_ERROR_CODE.into(),
+                    message: msg,
+                };
+            }
+        };
+        if let ShadowVerdict::Diverged {
+            shadow_eval_digest,
+            backend_name,
+            reason,
+        } = &shadow_verdict
+        {
+            let msg = format!(
+                "FAIL_CLOSED: divergência sombra pré-execução (backend={}, digest={}): {}",
+                backend_name, shadow_eval_digest, reason.detail
+            );
+            let _ = self
+                .journal
+                .mark_failed_with_reason(op_id, permit.lease_token(), &msg)
+                .await;
+            return DaemonResponse::Error {
+                code: SHADOW_EVAL_DIVERGENCE_CODE.into(),
+                message: msg,
+            };
+        }
+        tracing::info!(
+            operation_id = %op_id.to_hex(),
+            shadow_eval_digest = %shadow_verdict.shadow_eval_digest(),
+            "avaliação sombra pré-execução convergiu"
+        );
+
+        // Dispatch permitted session after shadow convergence and immediately checkpoint session_name.
         let created = match self
             .executor
             .create_session(&permit, &envelope.framed_prompt, &req.repo, &req.branch)
