@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.request
 from collections.abc import Iterator
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,11 @@ if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agi_core.copilot.facade_adapter import (  # noqa: E402
+    ADAPTER_REMOVAL_DEADLINE,
+    LEGACY_CONSUMERS,
+    check_adapter_sunset_gate,
+)
 from agi_core.copilot.mock_backend import (  # noqa: E402
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_VERSION,
@@ -55,11 +61,11 @@ from agi_core.copilot.propose import (  # noqa: E402
 )
 from agi_core.copilot.schemas import (  # noqa: E402
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     REASON_REJECTED_INVALID_SIGNATURE,
     REASON_REJECTED_POLICY_VIOLATION,
-    REASON_REJECTED_SAFETY_VETO,
     ZERO_BYTES32,
     HumanDecision,
     N1Proposal,
@@ -167,41 +173,41 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     """Confirma ABI JSON válida (`agi-n1-abi-v1`), `manifest.json` íntegro e ausência de cópias `.sol`."""
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluate" in bundle["selectors"]
-    assert "ReceiptSealed" in bundle["event_topics"]
-    assert "ReceiptComplianceSealed" in bundle["event_topics"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
-    abi_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi"
+    abi_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi"
     manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == "agi-n1-abi-v1"
-    entry = manifest["contracts"]["AgiN1ActionGate"]
-    assert entry["file"] == "AgiN1ActionGate.json"
+    entry = manifest["contracts"]["AgiN1GateFacade"]
+    assert entry["file"] == "AgiN1GateFacade.json"
     assert entry["abi_sha256"] == bundle["abi_sha256"]
     assert entry["file_sha256"] == bundle["file_sha256"]
 
     # Adulteração em manifest.json deve ser rejeitada pelo loader.
-    tampered_abi = tmp_path / "AgiN1ActionGate.json"
-    tampered_abi.write_bytes((abi_dir / "AgiN1ActionGate.json").read_bytes())
+    tampered_abi = tmp_path / "AgiN1GateFacade.json"
+    tampered_abi.write_bytes((abi_dir / "AgiN1GateFacade.json").read_bytes())
     tampered_manifest = tmp_path / "manifest.json"
     bad_manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
-    bad_manifest["contracts"]["AgiN1ActionGate"]["file_sha256"] = "0" * 64
+    bad_manifest["contracts"]["AgiN1GateFacade"]["file_sha256"] = "0" * 64
     tampered_manifest.write_text(json.dumps(bad_manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="file_sha256"):
         load_action_gate_abi(tampered_abi, tampered_manifest)
 
     for legacy_stale_abi in (
         REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "abi"
-        / "AgiN1ActionGate.abi.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi" / "AgiN1ActionGate.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi" / "manifest.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "AgiN1SafetyPlane.abi.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "AgiN1Stage3SafetyPlane.abi.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "ModelVersionRegistry.abi.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi" / "N1EpisodeAnchor.abi.json",
     ):
         assert not legacy_stale_abi.exists(), (
             f"ABI legado deve permanecer removido: {legacy_stale_abi}"
@@ -211,10 +217,40 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
         p
         for p in REPO_ROOT.rglob("*.sol")
         if p.name
-        in {"ActionGate.sol", "AgiN1ActionGate.sol", "SafetyPlane.sol", "AgiN1SafetyPlane.sol"}
+        in {
+            "ActionGate.sol",
+            "AgiN1ActionGate.sol",
+            "AgiN1GateFacade.sol",
+            "SafetyPlane.sol",
+            "AgiN1SafetyPlane.sol",
+            "ModelRegistry.sol",
+            "N1EpisodeAnchor.sol",
+        }
         and "archive" not in p.parts
     ]
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
+
+
+def test_facade_adapter_sunset_gate_ci_guard(tmp_path: Path) -> None:
+    """Gate de sunset em CI: passa na janela atual e falha após prazo ou migração completa."""
+    ok_now, msg_now = check_adapter_sunset_gate(repo_root=REPO_ROOT)
+    assert ok_now is True, msg_now
+
+    # Após a data limite de remoção, o gate de CI deve falhar.
+    deadline = date.fromisoformat(ADAPTER_REMOVAL_DEADLINE)
+    after_deadline = date.fromordinal(deadline.toordinal() + 1)
+    ok_expired, msg_expired = check_adapter_sunset_gate(repo_root=REPO_ROOT, today=after_deadline)
+    assert ok_expired is False
+    assert ADAPTER_REMOVAL_DEADLINE in msg_expired
+
+    # Quando todos os consumidores legados migrarem, o gate de CI exige remoção do adaptador.
+    for rel_path in LEGACY_CONSUMERS:
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# consumidor migrado para AgiN1GateFacade canônico\n", encoding="utf-8")
+    ok_migrated, msg_migrated = check_adapter_sunset_gate(repo_root=tmp_path)
+    assert ok_migrated is False
+    assert "facade_adapter.py" in msg_migrated
 
 
 def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str) -> None:
@@ -352,7 +388,7 @@ def test_rejected_and_indeterminate_proposals_never_reach_attendant(
         )
 
     cases = [
-        ("rejected_safety_veto", REASON_REJECTED_SAFETY_VETO, None, client),
+        ("rejected_safety_veto", REASON_REJECTED_COMPLIANCE_VIOLATION, None, client),
         ("indeterminate", REASON_REJECTED_INDETERMINATE, None, indeterminate_client),
         ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None, client),
         ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None, client),
