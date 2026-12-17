@@ -7,6 +7,24 @@ import re
 from pathlib import Path
 from typing import Any
 
+RUNTIME_PROBE_SCHEMA = "arkhe-runtime-probe/v1"
+
+
+def validate_probe_response_provenance(response: dict[str, Any]) -> None:
+    """Fail-closed contract requiring runtime_crate and runtime_commit provenance."""
+    if response.get("schema") != RUNTIME_PROBE_SCHEMA:
+        raise RuntimeError(
+            f"FAIL_CLOSED: unexpected runtime probe schema: {response.get('schema')!r}"
+        )
+    if not str(response.get("runtime_crate", "")).strip():
+        raise RuntimeError(
+            "FAIL_CLOSED: runtime probe response missing non-empty runtime_crate provenance"
+        )
+    if not str(response.get("runtime_commit", "")).strip():
+        raise RuntimeError(
+            "FAIL_CLOSED: runtime probe response missing non-empty runtime_commit provenance"
+        )
+
 _PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "qagi_pi_ignore_instructions",

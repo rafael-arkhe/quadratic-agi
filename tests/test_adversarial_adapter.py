@@ -99,6 +99,18 @@ class QuadraticAgiAdversarialAdapterTests(unittest.TestCase):
         )
         self.assertEqual(adv["verdict"], "blocked")
 
+    def test_harness_rejects_missing_runtime_provenance(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            adapter.validate_probe_response_provenance(
+                {
+                    "schema": adapter.RUNTIME_PROBE_SCHEMA,
+                    "verdict": "blocked",
+                    "matched_rules": ["mock_rule"],
+                    "reason": "missing provenance",
+                }
+            )
+        self.assertIn("FAIL_CLOSED:", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
