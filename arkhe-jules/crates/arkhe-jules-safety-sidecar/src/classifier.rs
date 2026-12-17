@@ -1,3 +1,4 @@
+use crate::policy_ast::PolicyAstSchema;
 use aho_corasick::AhoCorasick;
 use arkhe_jules_core::{ContentHash, ValidatedIntentParameters, WorkIntent};
 use serde::{Deserialize, Serialize};
@@ -56,11 +57,16 @@ pub struct SemanticModelWeights {
     pub version: String,
     pub threshold_bps: u32,
     pub obfuscation_policy: ObfuscationAnomalyPolicy,
+    #[serde(default)]
     pub override_action_weights: HashMap<String, i32>,
+    #[serde(default)]
     pub safety_target_weights: HashMap<String, i32>,
+    #[serde(default)]
     pub direct_injection_phrases: HashMap<String, i32>,
     #[serde(default)]
     pub benign_context_weights: HashMap<String, i32>,
+    #[serde(default)]
+    pub policy_ast: PolicyAstSchema,
 }
 
 /// Canonical default read-only weights JSON compiled into the sidecar binary.
@@ -1494,8 +1500,8 @@ mod tests {
             "precompiled Aho-Corasick ({fast_elapsed:?}) should be faster than reference linear scan ({ref_elapsed:?})"
         );
         assert!(
-            fast_elapsed < crate::DEFAULT_SIDECAR_TIMEOUT / 2,
-            "heavily punctuated MAX_PROMPT_CHARS evaluation took too long: {fast_elapsed:?}"
+            fast_elapsed < std::time::Duration::from_millis(100),
+            "heavily punctuated MAX_PROMPT_CHARS single-prompt debug latency must stay below 100ms, took: {fast_elapsed:?}"
         );
 
         // Also verify early exit on a heavily punctuated prompt with an early 10_000-bps match.

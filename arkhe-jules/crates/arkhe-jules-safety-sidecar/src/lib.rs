@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod ipc;
 pub mod lease;
+pub mod policy_ast;
 
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
 use arkhe_jules_kernel::{
