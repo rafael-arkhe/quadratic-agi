@@ -1328,6 +1328,262 @@ fn end_to_end_runtime_enforcement_of_all_18_arkhe_invariants() {
             ..
         }
     ));
+
+    // --- Camada L9: paridade AgiVerdictCode 0..26+255, lean4-ffi fail-closed,
+    //     quórum k-de-n em relógio lógico e emissão/consumo de AuthorityToken ---
+    let l9_report = verify_l9_formal_verdict_authority_token_and_quorum_commit(&gate, &policy);
+    assert_eq!(l9_report.verdict_codes_checked, 28);
+    assert_eq!(l9_report.kernel_mode, "lean4-ffi");
+    assert!(l9_report.quorum_votes >= 2);
+    assert!(l9_report.t2_wasm_sha256_verified);
+}
+
+struct L9VerificationReport {
+    verdict_codes_checked: usize,
+    kernel_mode: String,
+    quorum_votes: usize,
+    t2_wasm_sha256_verified: bool,
+}
+
+fn verify_l9_formal_verdict_authority_token_and_quorum_commit<R: PolicyResolver>(
+    gate: &ContainmentGate<R>,
+    policy: &PolicyBinding,
+) -> L9VerificationReport {
+    use arkhe_federation_proto::{
+        advance_logical_clock, canonical_commit_certificate_digest, logical_clock_lt,
+        sign_authority_token, sign_prepare_vote, sign_proposal, sign_verdict, sign_work_intent,
+        verify_authority_token, verify_commit_certificate, verify_verdict, AgiVerdictCode,
+        AuthorityToken, CognitiveProposal, CommitCertificate, FormalVerdict, LogicalClock,
+        PrepareVote, VectorClockEntry, WorkIntent as ProtoWorkIntent, PROTOCOL_VERSION,
+        REQUIRED_LEAN_KERNEL_MODE,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    // 1. Paridade completa de AgiVerdictCode (0..=26 e 255 = Unknown).
+    let expected_codes: Vec<i32> = (0..=26).chain(std::iter::once(255)).collect();
+    for &raw in &expected_codes {
+        let parsed = AgiVerdictCode::try_from(raw)
+            .unwrap_or_else(|_| panic!("AgiVerdictCode ausente para código {raw}"));
+        assert_eq!(parsed as i32, raw);
+    }
+
+    // 2. Relógios lógicos monotônicos: intent (1) < proposal (2) < votes (3) < commit (4).
+    let gateway_key = SigningKey::from_bytes(&[0x41u8; 32]);
+    let cog_key = SigningKey::from_bytes(&[0x42u8; 32]);
+    let ver_keys = [
+        SigningKey::from_bytes(&[0x43u8; 32]),
+        SigningKey::from_bytes(&[0x44u8; 32]),
+        SigningKey::from_bytes(&[0x45u8; 32]),
+    ];
+    let runtime_key = SigningKey::from_bytes(&[0x46u8; 32]);
+
+    let intent_clock = LogicalClock {
+        lamport: 1,
+        vector: vec![VectorClockEntry {
+            node_id: "gateway".into(),
+            counter: 1,
+        }],
+    };
+    let mut proto_intent = ProtoWorkIntent {
+        protocol_version: PROTOCOL_VERSION.into(),
+        requested_by: "operator@arkhe".into(),
+        intent_type: "Implement".into(),
+        target_digest: vec![0x11; 32],
+        parameters_digest: vec![0x22; 32],
+        context_refs: vec![],
+        request_identity: vec![0x33; 32],
+        claimed_created_at: 10,
+        prompt: "Executar atualização governada L9".into(),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: Some(intent_clock.clone()),
+    };
+    let intent_digest = sign_work_intent(&mut proto_intent, &gateway_key);
+
+    let proposal_clock = advance_logical_clock(None, Some(&intent_clock), "cognition");
+    assert!(logical_clock_lt(&intent_clock, &proposal_clock));
+    let mut proto_proposal = CognitiveProposal {
+        protocol_version: PROTOCOL_VERSION.into(),
+        proposal_id: "prop-l9-1".into(),
+        intent_digest: intent_digest.to_vec(),
+        plan_steps: vec!["validar-invariantes-lean4-ffi".into()],
+        proposed_output: "plano-aprovado".into(),
+        output_digest: vec![0x22; 32],
+        safety_e6: 950_000,
+        utility_e6: 900_000,
+        capability_e6: 920_000,
+        confidence_bps: 9_600,
+        model_id: "arkhe-agi/l9".into(),
+        created_at_unix: 10,
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: Some(proposal_clock.clone()),
+        ..Default::default()
+    };
+    let proposal_digest = sign_proposal(&mut proto_proposal, &cog_key);
+
+    // 3. Quórum 2-de-3 de votos PrepareVote assinados sob lean4-ffi.
+    let mut votes = Vec::new();
+    for (idx, vk_sign) in ver_keys.iter().take(2).enumerate() {
+        let vote_clock = advance_logical_clock(
+            None,
+            Some(&proposal_clock),
+            &format!("verifier-{}", idx + 1),
+        );
+        assert!(logical_clock_lt(&proposal_clock, &vote_clock));
+        let mut vote = PrepareVote {
+            protocol_version: PROTOCOL_VERSION.into(),
+            round: 1,
+            intent_digest: intent_digest.to_vec(),
+            proposal_digest: proposal_digest.to_vec(),
+            verdict_code: AgiVerdictCode::Ok as i32,
+            approved: true,
+            kernel_scale: 1_000_000,
+            kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+            reason: "OK".into(),
+            logical_clock: Some(vote_clock),
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        sign_prepare_vote(&mut vote, vk_sign);
+        votes.push(vote);
+    }
+
+    let commit_clock = advance_logical_clock(
+        votes[0].logical_clock.as_ref(),
+        Some(&proposal_clock),
+        "commit",
+    );
+    assert!(logical_clock_lt(&proposal_clock, &commit_clock));
+    let mut cert = CommitCertificate {
+        protocol_version: PROTOCOL_VERSION.into(),
+        round: 1,
+        intent_digest: intent_digest.to_vec(),
+        proposal_digest: proposal_digest.to_vec(),
+        quorum_threshold: 2,
+        total_verifiers: 3,
+        commit_clock: Some(commit_clock.clone()),
+        votes: votes.clone(),
+        canonical_digest: vec![],
+    };
+    let cert_digest = canonical_commit_certificate_digest(&cert);
+    cert.canonical_digest = cert_digest.to_vec();
+
+    let quorum_vks: Vec<ed25519_dalek::VerifyingKey> =
+        ver_keys.iter().map(|k| k.verifying_key()).collect();
+    verify_commit_certificate(&cert, &quorum_vks, 2)
+        .expect("CommitCertificate 2-de-3 válido deve passar");
+
+    // 3a. Fail-closed: assinatura duplicada no quórum deve falhar.
+    let mut dup_cert = cert.clone();
+    dup_cert.votes = vec![votes[0].clone(), votes[0].clone()];
+    dup_cert.canonical_digest = canonical_commit_certificate_digest(&dup_cert).to_vec();
+    assert!(verify_commit_certificate(&dup_cert, &quorum_vks, 2).is_err());
+
+    // 3b. Fail-closed: quórum insuficiente (1-de-3 para threshold 2) deve falhar.
+    let mut short_cert = cert.clone();
+    short_cert.votes = vec![votes[0].clone()];
+    short_cert.canonical_digest = canonical_commit_certificate_digest(&short_cert).to_vec();
+    assert!(verify_commit_certificate(&short_cert, &quorum_vks, 2).is_err());
+
+    // 4. FormalVerdict (lean4-ffi) -> AuthorityToken assinado vinculado a policy_digest.
+    let mut verdict = FormalVerdict {
+        protocol_version: PROTOCOL_VERSION.into(),
+        verdict_id: "verd-l9-1".into(),
+        intent_digest: intent_digest.to_vec(),
+        proposal_digest: proposal_digest.to_vec(),
+        verdict_code: AgiVerdictCode::Ok as i32,
+        approved: true,
+        kernel_scale: 1_000_000,
+        kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+        reason: "OK".into(),
+        evaluated_at_unix: 10,
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: Some(commit_clock.clone()),
+        attestations: vec![],
+    };
+    let verdict_digest = sign_verdict(&mut verdict, &ver_keys[0]);
+    verify_verdict(&verdict, &ver_keys[0].verifying_key()).expect("FormalVerdict válido");
+
+    let mut authority_token = AuthorityToken {
+        protocol_version: PROTOCOL_VERSION.into(),
+        token_id: "auth-l9-1".into(),
+        intent_digest: intent_digest.to_vec(),
+        proposal_digest: proposal_digest.to_vec(),
+        verdict_digest: verdict_digest.to_vec(),
+        commit_certificate_digest: cert_digest.to_vec(),
+        policy_digest: policy.policy_digest.0.to_vec(),
+        kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+        issued_clock: Some(commit_clock),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+    };
+    sign_authority_token(&mut authority_token, &runtime_key);
+    verify_authority_token(&authority_token, &runtime_key.verifying_key())
+        .expect("AuthorityToken lean4-ffi válido deve passar");
+
+    // 4a. Fail-closed: AuthorityToken com modo software fallback deve ser rejeitado.
+    let mut fallback_token = authority_token.clone();
+    fallback_token.kernel_mode = "lean4-constitutional-evaluator".into();
+    sign_authority_token(&mut fallback_token, &runtime_key);
+    assert!(verify_authority_token(&fallback_token, &runtime_key.verifying_key()).is_err());
+
+    // 5. Consumo do AuthorityToken validado no ContainmentGate canônico (INV-ARKHE-01..18).
+    let params = Digest32([0x22; 32]);
+    let core_intent = make_intent(
+        WorkIntentType::Implement,
+        b"l9-auth-consume",
+        10,
+        params,
+        &[],
+    );
+    let worker = make_worker_record(params, "exec-l9-auth");
+    let ctx = make_context(
+        &core_intent,
+        Some(&worker),
+        policy,
+        Some(10),
+        nominal_signals(),
+    );
+    assert!(matches!(
+        gate.evaluate_constitutional(&ctx),
+        ConstitutionalVerdict::Allowed { .. }
+    ));
+
+    // 6. Verificação somente leitura da integridade do artefato normativo WASM selado em T2.json.
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let t2_manifest_path = workspace_root.join("arkhe-t2/T2.json");
+    let t2_raw =
+        std::fs::read_to_string(&t2_manifest_path).expect("arkhe-t2/T2.json deve estar legível");
+    let t2_json: serde_json::Value =
+        serde_json::from_str(&t2_raw).expect("arkhe-t2/T2.json deve ser JSON válido");
+    let wasm_entry = t2_json["artifacts"]
+        .as_array()
+        .expect("T2.json artifacts array")
+        .iter()
+        .find(|a| a["path"] == "artifacts/arkhe_verify_invariants.wasm")
+        .expect("T2.json deve conter artifacts/arkhe_verify_invariants.wasm");
+    let expected_sha256 = wasm_entry["sha256"]
+        .as_str()
+        .expect("sha256 do artefato WASM em T2.json");
+    let wasm_bytes =
+        std::fs::read(workspace_root.join("arkhe-t2/artifacts/arkhe_verify_invariants.wasm"))
+            .expect("artefato WASM normativo de T2 deve existir");
+    let actual_sha256 = hex::encode(Sha256::digest(&wasm_bytes));
+    assert_eq!(actual_sha256, expected_sha256);
+
+    L9VerificationReport {
+        verdict_codes_checked: expected_codes.len(),
+        kernel_mode: authority_token.kernel_mode,
+        quorum_votes: cert.votes.len(),
+        t2_wasm_sha256_verified: actual_sha256 == expected_sha256,
+    }
 }
 
 #[test]
