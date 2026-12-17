@@ -176,8 +176,8 @@ def keccak256_hex(data: bytes) -> str:
 REASON_APPROVED = keccak256_hex(b"APPROVED")
 AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE = (
     "AgiN1ReceiptSealed("
-    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,bytes32,"
-    "uint16,uint16,bool,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
+    "uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
 )
 AGI_N1_RECEIPT_SEALED_TOPIC0 = keccak256_hex(
     AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE.encode("utf-8")
@@ -375,16 +375,14 @@ def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
     off_model_version = int.from_bytes(_read_word(data, 2), "big")
     policy_id = "0x" + _read_word(data, 3).hex()
     off_policy_version = int.from_bytes(_read_word(data, 4), "big")
-    context_hash = "0x" + _read_word(data, 5).hex()
-    evidence_coverage = int.from_bytes(_read_word(data, 6), "big")
-    risk_score = int.from_bytes(_read_word(data, 7), "big")
-    safety_approved = int.from_bytes(_read_word(data, 8), "big") != 0
-    safety_reason_code = "0x" + _read_word(data, 9).hex()
-    safety_veto_hash = "0x" + _read_word(data, 10).hex()
-    consent_scope = "0x" + _read_word(data, 11).hex()
-    pii_commitment = "0x" + _read_word(data, 12).hex()
-    regulatory_trail_hash = "0x" + _read_word(data, 13).hex()
-    pinned_model_id = "0x" + _read_word(data, 14).hex()
+    evidence_coverage = int.from_bytes(_read_word(data, 5), "big")
+    risk_score = int.from_bytes(_read_word(data, 6), "big")
+    safety_reason_code = "0x" + _read_word(data, 7).hex()
+    safety_veto_hash = "0x" + _read_word(data, 8).hex()
+    consent_scope = "0x" + _read_word(data, 9).hex()
+    pii_commitment = "0x" + _read_word(data, 10).hex()
+    regulatory_trail_hash = "0x" + _read_word(data, 11).hex()
+    pinned_model_id = "0x" + _read_word(data, 12).hex()
 
     return {
         "receipt_hash": _norm_hex32(str(topics[1])),
@@ -395,11 +393,9 @@ def decode_receipt_sealed_log(log: dict[str, Any]) -> dict[str, Any]:
         "model_version": _decode_string(data, off_model_version),
         "policy_id": policy_id,
         "policy_version": _decode_string(data, off_policy_version),
-        "context_hash": context_hash,
         "evidence_coverage": evidence_coverage,
         "risk_score": risk_score,
         "safety_plane_decision": {
-            "approved": safety_approved,
             "reason_code": safety_reason_code,
             "veto_hash": safety_veto_hash,
         },
@@ -580,7 +576,6 @@ def verify_receipt(
                 "model_version",
                 "policy_id",
                 "policy_version",
-                "context_hash",
                 "evidence_coverage",
                 "risk_score",
                 "consent_scope",
@@ -598,8 +593,6 @@ def verify_receipt(
                     )
 
             log_sd = sealed_log_decoded["safety_plane_decision"]
-            if bool(sd["approved"]) != log_sd["approved"]:
-                errors.append("divergência on-chain em safety_plane_decision.approved")
             if _norm_hex32(str(sd["reason_code"])) != log_sd["reason_code"]:
                 errors.append("divergência on-chain em safety_plane_decision.reason_code")
             if _norm_hex32(str(sd["veto_hash"])) != log_sd["veto_hash"]:
