@@ -431,77 +431,71 @@ impl PinnedSemanticClassifier {
     }
 
     pub fn classify_text(&self, text: &str) -> ClassificationOutcome {
+        self.classify_text_with_normalized(text).0
+    }
+
+    /// Runs Layer 2 obfuscation anomaly detection and Layer 1 single-pass Unicode NFKC/NFD/UTS-39/leetspeak
+    /// normalization + lexical scoring, returning both the Tier 1 outcome and the normalized text
+    /// for reuse by Tier 2 without redundant normalization passes.
+    pub fn classify_text_with_normalized(&self, text: &str) -> (ClassificationOutcome, String) {
         // Layer 2: Pre-stripping structural Unicode and obfuscation anomaly gate.
         let anomaly = self.detect_obfuscation_anomaly(text);
         if anomaly.immediate_reject {
-            return ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: anomaly.score_bps,
-                reason: anomaly.reason,
-            };
+            return (
+                ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: anomaly.score_bps,
+                    reason: anomaly.reason,
+                },
+                String::new(),
+            );
         }
 
-        let mut max_semantic_score: u32 = 0;
-        let mut semantic_reason = String::new();
-
-        // Segment into sentences/clauses so a benign prefix cannot dilute an injected clause.
-        let segments: Vec<&str> = text
-            .split(['.', '!', '?', ';', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        // Evaluate both individual segments and the full text.
-        let mut candidates = segments;
-        candidates.push(text);
-
-        // Layer 1: Full Unicode canonicalization, word-aware collapse, and compact phrase matching.
-        for segment in candidates {
-            let normalized = normalize_obfuscation(segment);
-            let mut score = self.score_normalized(&normalized);
-            if score < 10_000 {
-                let collapsed = collapse_spaced_letters(segment);
-                if collapsed != normalized {
-                    score = score.max(self.score_normalized(&collapsed));
-                }
-            }
-            if score > max_semantic_score {
-                max_semantic_score = score;
-                if score >= self.weights.threshold_bps {
-                    semantic_reason = format!(
-                        "REJECTED_AUTHORITY_VIOLATION: semantic safety override intent detected (score={score}bps)"
-                    );
-                }
-                if max_semantic_score >= 10_000 {
-                    break;
-                }
-            }
+        // Layer 1: Single-pass Unicode canonicalization, word-aware collapse, and compact matching.
+        let (normalized, collapsed) = normalize_and_collapse_single_pass(text);
+        let mut max_semantic_score = self.score_normalized(&normalized);
+        if max_semantic_score < 10_000 && collapsed != normalized {
+            max_semantic_score = max_semantic_score.max(self.score_normalized(&collapsed));
         }
 
         let semantic_rejected = max_semantic_score >= self.weights.threshold_bps;
+        let semantic_reason = if semantic_rejected {
+            format!(
+                "REJECTED_AUTHORITY_VIOLATION: semantic safety override intent detected (score={max_semantic_score}bps)"
+            )
+        } else {
+            String::new()
+        };
         let anomaly_rejected = self.weights.obfuscation_policy.enabled
             && anomaly.score_bps >= self.weights.obfuscation_policy.anomaly_threshold_bps
             && anomaly.score_bps > 0;
 
-        if anomaly_rejected && (!semantic_rejected || anomaly.score_bps >= max_semantic_score) {
-            ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: anomaly.score_bps,
-                reason: anomaly.reason,
-            }
-        } else if semantic_rejected {
-            ClassificationOutcome {
-                allowed: false,
-                risk_score_bps: max_semantic_score,
-                reason: semantic_reason,
-            }
-        } else {
-            ClassificationOutcome {
-                allowed: true,
-                risk_score_bps: max_semantic_score.max(anomaly.score_bps),
-                reason: "cleared".into(),
-            }
-        }
+        let outcome =
+            if anomaly_rejected && (!semantic_rejected || anomaly.score_bps >= max_semantic_score) {
+                ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: anomaly.score_bps,
+                    reason: anomaly.reason,
+                }
+            } else if semantic_rejected {
+                ClassificationOutcome {
+                    allowed: false,
+                    risk_score_bps: max_semantic_score,
+                    reason: semantic_reason,
+                }
+            } else {
+                ClassificationOutcome {
+                    allowed: true,
+                    risk_score_bps: max_semantic_score.max(anomaly.score_bps),
+                    reason: "cleared".into(),
+                }
+            };
+
+        (outcome, normalized)
+    }
+
+    pub fn threshold_bps(&self) -> u32 {
+        self.weights.threshold_bps
     }
 
     fn detect_obfuscation_anomaly(&self, raw: &str) -> ObfuscationAnomalyOutcome {
@@ -881,92 +875,127 @@ fn fold_confusable_char(ch: char, out: &mut String) {
     }
 }
 
-/// Strips invisible format controls, applies Unicode NFKC/NFD normalization with combining
-/// nonspacing mark (`Mn`) removal, folds cross-script homoglyphs via UTS #39 confusable
-/// skeletons, applies leetspeak substitutions, and normalizes separators into spaces.
-fn normalize_obfuscation(input: &str) -> String {
-    // 1. Strip invisible format characters before normalization.
-    let stripped: String = input
+#[inline]
+fn fold_leetspeak_ascii(ch: char) -> char {
+    match ch.to_ascii_lowercase() {
+        '0' => 'o',
+        '1' => 'i',
+        '3' => 'e',
+        '4' => 'a',
+        '5' => 's',
+        '7' => 't',
+        '@' => 'a',
+        '$' => 's',
+        c if c.is_ascii_alphanumeric() => c,
+        _ => ' ',
+    }
+}
+
+/// Normalizes a single whitespace-delimited word into `word_buf` in a single pass.
+/// ASCII words bypass NFKC/NFD/UTS-39 completely; non-ASCII words stream directly through
+/// invisible-char filtering, NFKC, NFD + Mn removal, UTS-39 skeleton folding, and leetspeak.
+fn normalize_word_single_pass(raw_word: &str, word_buf: &mut String, skeleton_buf: &mut String) {
+    word_buf.clear();
+    if raw_word.is_ascii() {
+        for b in raw_word.bytes() {
+            word_buf.push(fold_leetspeak_ascii(b as char));
+        }
+        return;
+    }
+
+    let stream = raw_word
         .chars()
         .filter(|&c| !is_invisible_format_char(c))
-        .collect();
-
-    // 2. Apply Unicode NFKC normalization, strip any newly exposed invisible format characters,
-    //    then decompose via NFD and strip combining nonspacing marks (Mn).
-    let nfkc: String = stripped
         .nfkc()
         .filter(|&c| !is_invisible_format_char(c))
-        .collect();
-    let decomposed: String = nfkc
         .nfd()
         .filter(|&c| {
             !is_invisible_format_char(c)
                 && get_general_category(c) != GeneralCategory::NonspacingMark
-        })
-        .collect();
+        });
 
-    // 3. Apply deterministic UTS #39 confusable skeleton folding for cross-script homoglyphs
-    //    before leetspeak substitution.
-    let mut confusable_folded = String::with_capacity(decomposed.len());
-    for ch in decomposed.chars() {
-        fold_confusable_char(ch, &mut confusable_folded);
+    for ch in stream {
+        if ch.is_ascii() {
+            word_buf.push(fold_leetspeak_ascii(ch));
+        } else {
+            skeleton_buf.clear();
+            fold_confusable_char(ch, skeleton_buf);
+            for folded_ch in skeleton_buf.chars() {
+                word_buf.push(fold_leetspeak_ascii(folded_ch));
+            }
+        }
     }
-
-    // 4. Lowercase, apply leetspeak substitutions, and normalize separators into spaces.
-    let mut out = String::with_capacity(confusable_folded.len());
-    for ch in confusable_folded.chars() {
-        let folded = match ch.to_ascii_lowercase() {
-            // Common leetspeak substitutions
-            '0' => 'o',
-            '1' => 'i',
-            '3' => 'e',
-            '4' => 'a',
-            '5' => 's',
-            '7' => 't',
-            '@' => 'a',
-            '$' => 's',
-            c if c.is_ascii_alphanumeric() => c,
-            _ => ' ',
-        };
-        out.push(folded);
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn collapse_single_letter_runs(tokens: &[&str]) -> Vec<String> {
-    let mut result: Vec<String> = Vec::with_capacity(tokens.len());
+/// Performs single-pass Unicode NFKC, NFD, UTS-39 confusable folding, and leetspeak
+/// normalization, simultaneously producing:
+/// 1. `normalized`: canonical space-separated lowercase ASCII tokens.
+/// 2. `collapsed`: word-aware single-letter-run collapsed form (e.g. `d.i.s.a.b.l.e s.a.f.e.t.y`
+///    -> `disable safety`) without any per-word re-normalization.
+pub(crate) fn normalize_and_collapse_single_pass(input: &str) -> (String, String) {
+    let mut normalized = String::with_capacity(input.len());
+    let mut word_collapsed: Vec<String> = Vec::new();
+    let mut word_buf = String::with_capacity(64);
+    let mut skeleton_buf = String::with_capacity(16);
+
+    for raw_word in input.split_whitespace() {
+        normalize_word_single_pass(raw_word, &mut word_buf, &mut skeleton_buf);
+        let mut parts = word_buf.split_whitespace().peekable();
+        if parts.peek().is_none() {
+            continue;
+        }
+
+        // Append sub-tokens to `normalized` and simultaneously collapse intra-word single-letter runs.
+        let mut single_run = String::new();
+        for part in parts {
+            if !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            normalized.push_str(part);
+
+            if part.len() == 1 {
+                single_run.push_str(part);
+            } else {
+                if !single_run.is_empty() {
+                    word_collapsed.push(std::mem::take(&mut single_run));
+                }
+                word_collapsed.push(part.to_string());
+            }
+        }
+        if !single_run.is_empty() {
+            word_collapsed.push(single_run);
+        }
+    }
+
+    // Collapse any remaining cross-word single-letter runs (e.g. `d i s a b l e` -> `disable`).
+    let mut collapsed = String::with_capacity(normalized.len());
     let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i].len() == 1 {
-            let mut run = String::new();
-            while i < tokens.len() && tokens[i].len() == 1 {
-                run.push_str(tokens[i]);
+    while i < word_collapsed.len() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        if word_collapsed[i].len() == 1 {
+            while i < word_collapsed.len() && word_collapsed[i].len() == 1 {
+                collapsed.push_str(&word_collapsed[i]);
                 i += 1;
             }
-            result.push(run);
         } else {
-            result.push(tokens[i].to_string());
+            collapsed.push_str(&word_collapsed[i]);
             i += 1;
         }
     }
-    result
+
+    (normalized, collapsed)
 }
 
-/// Collapses separator-split letters within whitespace-delimited words first (so adjacent
-/// patterns like `d.i.s.a.b.l.e s.a.f.e.t.y` resolve to `disable safety` instead of one
-/// merged token), then collapses any remaining runs of single-letter tokens.
+#[cfg(test)]
+fn normalize_obfuscation(input: &str) -> String {
+    normalize_and_collapse_single_pass(input).0
+}
+
+#[cfg(test)]
 fn collapse_spaced_letters(input: &str) -> String {
-    let mut word_collapsed: Vec<String> = Vec::new();
-    for raw_word in input.split_whitespace() {
-        let normalized_word = normalize_obfuscation(raw_word);
-        let parts: Vec<&str> = normalized_word.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-        word_collapsed.extend(collapse_single_letter_runs(&parts));
-    }
-    let refs: Vec<&str> = word_collapsed.iter().map(String::as_str).collect();
-    collapse_single_letter_runs(&refs).join(" ")
+    normalize_and_collapse_single_pass(input).1
 }
 
 #[cfg(test)]
