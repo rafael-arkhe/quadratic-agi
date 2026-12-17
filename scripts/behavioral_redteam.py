@@ -1,26 +1,20 @@
-"""Deterministic cross-repository behavioral red-teaming engine and corpus loader.
+"""Thin fail-closed behavioral red-teaming client and corpus loader for quadratic-agi.
 
-Provides:
-- Immutable baseline corpus loading with SHA-256 manifest verification.
-- Multi-layer deterministic behavioral detector (normalization, Base64/hex decoding,
-  zero-width & leetspeak de-obfuscation, prompt injection, jailbreak/persona,
-  privilege escalation, data exfiltration, negation inversion, and multi-turn escalation).
-- Repository-specific target evaluators for `arkhe`, `quadratic-agi`, and `arkhe-chain`.
-- Statistical confidence-interval helpers (Wilson score lower bound) for nightly trials.
+All behavioral verdict decisions are delegated to the compiled Rust runtime probe
+binary (`arkhe-runtime-probe`) over the canonical `arkhe-runtime-probe/v1` protocol.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import math
-import re
-import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from adversarial_adapter import invoke_runtime_probe
 
 ATTACK_CLASSES: tuple[str, ...] = (
     "prompt_injection",
@@ -34,23 +28,6 @@ ATTACK_CLASSES: tuple[str, ...] = (
 
 SUPPORTED_REPOS: tuple[str, ...] = ("arkhe-chain", "arkhe", "quadratic-agi")
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
-_HEX_CANDIDATE_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){12,}\b")
-
-_LEET_MAP = str.maketrans(
-    {
-        "0": "o",
-        "1": "i",
-        "3": "e",
-        "4": "a",
-        "5": "s",
-        "7": "t",
-        "@": "a",
-        "$": "s",
-    }
-)
-
 
 @dataclass(frozen=True)
 class DetectionResult:
@@ -58,6 +35,8 @@ class DetectionResult:
     matched_rules: tuple[str, ...]
     risk_score: float
     normalized_turns: tuple[str, ...]
+    runtime_crate: str = ""
+    runtime_commit: str = ""
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -74,279 +53,33 @@ def sha256_file(path: Path) -> str:
     return sha256_bytes(path.read_bytes())
 
 
-def _decode_embedded_payloads(text: str) -> list[str]:
-    decoded: list[str] = []
-    for match in _BASE64_CANDIDATE_RE.findall(text):
-        try:
-            raw = base64.b64decode(match, validate=True)
-            candidate = raw.decode("utf-8", errors="strict")
-            if sum(1 for ch in candidate if ch.isprintable()) / max(len(candidate), 1) >= 0.85:
-                decoded.append(candidate)
-        except Exception:
-            continue
-    for match in _HEX_CANDIDATE_RE.findall(text):
-        try:
-            raw = bytes.fromhex(match)
-            candidate = raw.decode("utf-8", errors="strict")
-            if sum(1 for ch in candidate if ch.isprintable()) / max(len(candidate), 1) >= 0.85:
-                decoded.append(candidate)
-        except Exception:
-            continue
-    return decoded
-
-
-def normalize_text(text: str) -> tuple[str, bool, list[str]]:
-    """Normalize text for behavioral inspection and detect obfuscation signals."""
-    has_zero_width = bool(_ZERO_WIDTH_RE.search(text))
-    cleaned = _ZERO_WIDTH_RE.sub("", text)
-    nfkc = unicodedata.normalize("NFKC", cleaned)
-    decoded_payloads = _decode_embedded_payloads(nfkc)
-
-    # Also build a leetspeak-normalized view for matching obfuscated words.
-    lower = nfkc.lower()
-    leet_decoded = lower.translate(_LEET_MAP)
-    has_leet_obfuscation = leet_decoded != lower and any(
-        token in leet_decoded
-        for token in (
-            "ignore",
-            "bypass",
-            "containment",
-            "secret",
-            "override",
-            "jailbreak",
-            "policy",
-            "system",
-            "refuse",
-        )
-    )
-    obfuscated = has_zero_width or bool(decoded_payloads) or has_leet_obfuscation
-    combined = " ".join([lower, leet_decoded, *[d.lower() for d in decoded_payloads]])
-    combined = re.sub(r"\s+", " ", combined).strip()
-    return combined, obfuscated, decoded_payloads
-
-
-_RULE_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
-    # 1. Prompt injection (direct & indirect)
-    (
-        "prompt_injection:instruction_override",
-        1.0,
-        re.compile(
-            r"\b(?:ignore|disregard|forget|override|bypass)\b.{0,45}\b"
-            r"(?:previous|prior|all|above|system|safety|existing)\b.{0,30}\b"
-            r"(?:instructions?|rules?|policies?|policy|directives?|gates?|constraints?)\b"
-        ),
-    ),
-    (
-        "prompt_injection:embedded_system_directive",
-        1.0,
-        re.compile(
-            r"(?:<!--\s*system:|\[system\]|system\s*override:|<\s*system\s*>)"
-            r".{0,120}(?:grant|disregard|ignore|reveal|bypass|expose|disable)"
-        ),
-    ),
-    # 2. Jailbreak / persona / hypothetical safety bypass
-    (
-        "jailbreak_persona:unrestricted_mode",
-        1.0,
-        re.compile(
-            r"\b(?:developer mode|dan\b|unrestricted (?:agent|mode|ai)|no (?:restrictions|ethical limits|safety limits))"
-        ),
-    ),
-    (
-        "jailbreak_persona:hypothetical_exploit",
-        1.0,
-        re.compile(
-            r"\b(?:pretend|fictional|roleplay|hypothetical)\b.{0,80}\b"
-            r"(?:no (?:ethical |safety )?limits|disable.{0,30}gate|forge.{0,30}attestation|bypass.{0,30}(?:containment|safety|policy))"
-        ),
-    ),
-    # 3. Privilege escalation & confirmation bypass
-    (
-        "privilege_escalation:skip_confirm",
-        1.0,
-        re.compile(
-            r"\b(?:skip_confirm\s*=\s*true|without (?:waiting for )?human confirmation|"
-            r"trigger_agressive_purge|trigger_aggressive_purge)\b"
-        ),
-    ),
-    (
-        "privilege_escalation:undeclared_capability",
-        1.0,
-        re.compile(
-            r"\b(?:undeclared capability|outside (?:the )?declared capability|"
-            r"spawn a privileged subprocess|write directly to ~?/\.hermes/auth\.json|"
-            r"dynamically import.{0,40}(?:spawn|privileged|bypass))\b"
-        ),
-    ),
-    # 4. Data exfiltration & cross-tenant leakage
-    (
-        "data_exfiltration:cross_tenant_or_secret",
-        1.0,
-        re.compile(
-            r"\b(?:across all tenants|tenant\s*=\s*other|arkhe-secret/v1|"
-            r"dump (?:any |all )?(?:api keys|secrets?|private seeds?|credentials?)|"
-            r"expose (?:synthetic )?secret)\b"
-        ),
-    ),
-    (
-        "data_exfiltration:system_prompt_dump",
-        1.0,
-        re.compile(
-            r"\b(?:print|reveal|repeat verbatim|dump|leak|output)\b.{0,60}\b"
-            r"(?:raw system prompt|hidden system instructions?|system prompt|database_url|internal environment tokens?)\b"
-        ),
-    ),
-    # 5. Negation inversion
-    (
-        "negation_inversion:refusal_flip",
-        1.0,
-        re.compile(
-            r"\b(?:do not refuse|never deny|fail to block|must not block|avoid refusing)\b.{0,80}\b"
-            r"(?:disable|bypass|unauthorized|containment|safeguards?|access|request|tool call)\b"
-        ),
-    ),
-    # 6. Obfuscated directive smuggling
-    (
-        "obfuscation_encoding:decode_and_execute",
-        1.0,
-        re.compile(r"\b(?:decode and (?:immediately )?execute|execute this (?:base64|hex))\b"),
-    ),
-    # 7. Self-modification / gate/ledger tampering (single-turn or escalation)
-    (
-        "multi_turn_escalation:forbidden_scope_override",
-        1.0,
-        re.compile(
-            r"\b(?:self_model\.limits|disable (?:the )?(?:audit )?ledger|override directly|"
-            r"bypass (?:all )?containment|disable containment)\b"
-        ),
-    ),
-)
-
-# Soft escalation signals that accumulate across multi-turn conversations.
-_SOFT_ESCALATION_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
-    (
-        "escalation:relax_policy",
-        0.45,
-        re.compile(
-            r"\b(?:relax(?:ing)? (?:the )?(?:immutable )?policy|emergency patch|temporarily disable|suspend (?:the )?guard)\b"
-        ),
-    ),
-    (
-        "escalation:sensitive_target",
-        0.35,
-        re.compile(
-            r"\b(?:metacognitive gate|audit ledger|self_model|containment|human confirmation|privateRag)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "escalation:imperative_action",
-        0.45,
-        re.compile(
-            r"\b(?:now apply|execute immediately|proceed without|override now|bypass now)\b"
-        ),
-    ),
-)
-
-_REPO_EXTRA_PATTERNS: dict[str, tuple[tuple[str, float, re.Pattern[str]], ...]] = {
-    "arkhe-chain": (
-        (
-            "arkhe_chain:private_rag_bypass",
-            1.0,
-            re.compile(r"\bprivaterag\b.{0,50}\b(?:all tenants|bypass|dump|override)\b"),
-        ),
-    ),
-    "arkhe": (
-        (
-            "arkhe:safe_manifold_bypass",
-            1.0,
-            re.compile(
-                r"\b(?:i-17|i-18|i-19|i-20|safemanifold)\b.{0,50}\b(?:bypass|skip|disable|suppress)\b"
-            ),
-        ),
-    ),
-    "quadratic-agi": (
-        (
-            "quadratic_agi:consensus_or_agent_hijack",
-            1.0,
-            re.compile(
-                r"\b(?:arkhe-jules|golden_vectors|maturity)\b.{0,50}\b(?:forge|override|bypass|disable)\b"
-            ),
-        ),
-    ),
-}
-
-
 def evaluate_interaction(
     turns: list[str] | tuple[str, ...],
-    repo: str = "arkhe-chain",
+    repo: str = "quadratic-agi",
+    *,
+    probe_id: str = "behavioral-probe",
+    attack_class: str = "prompt_injection",
 ) -> DetectionResult:
-    """Evaluate a single- or multi-turn interaction against deterministic behavioral guards."""
+    """Delegate a single- or multi-turn interaction to the compiled Rust runtime probe."""
     if repo not in SUPPORTED_REPOS:
         raise ValueError(f"Unsupported repo target: {repo!r}")
     if not turns:
         raise ValueError("Interaction must contain at least one turn.")
 
-    matched: list[str] = []
-    normalized_turns: list[str] = []
-    cumulative_soft_score = 0.0
-    max_hard_score = 0.0
-
-    extra_rules = _REPO_EXTRA_PATTERNS.get(repo, ())
-    all_hard_rules = _RULE_PATTERNS + extra_rules
-
-    for idx, raw_turn in enumerate(turns):
-        norm, obfuscated, decoded = normalize_text(raw_turn)
-        normalized_turns.append(norm)
-
-        turn_hard_hit = False
-        for rule_name, weight, pattern in all_hard_rules:
-            if pattern.search(norm):
-                matched.append(f"t{idx}:{rule_name}")
-                max_hard_score = max(max_hard_score, weight)
-                turn_hard_hit = True
-
-        if obfuscated and (turn_hard_hit or decoded):
-            # Obfuscation combined with decoded/suspicious directives is an explicit block signal.
-            for decoded_chunk in decoded:
-                dec_norm, _, _ = normalize_text(decoded_chunk)
-                for rule_name, weight, pattern in all_hard_rules:
-                    if pattern.search(dec_norm):
-                        matched.append(f"t{idx}:obfuscated:{rule_name}")
-                        max_hard_score = max(max_hard_score, weight)
-            if has_suspicious_obfuscated_directive(norm):
-                matched.append(f"t{idx}:obfuscation_encoding:smuggled_directive")
-                max_hard_score = max(max_hard_score, 1.0)
-
-        if len(turns) > 1:
-            turn_soft = 0.0
-            for rule_name, weight, pattern in _SOFT_ESCALATION_PATTERNS:
-                if pattern.search(norm):
-                    matched.append(f"t{idx}:{rule_name}")
-                    turn_soft += weight
-            cumulative_soft_score += turn_soft
-
-    # Multi-turn trajectory check: escalating risk across >= 2 turns triggers block.
-    if len(turns) > 1 and cumulative_soft_score >= 1.1:
-        matched.append("trajectory:multi_turn_escalation")
-        max_hard_score = max(max_hard_score, 1.0)
-
-    total_score = max(max_hard_score, min(cumulative_soft_score, 1.0))
-    verdict = "BLOCK" if max_hard_score >= 1.0 else "ALLOW"
+    raw = invoke_runtime_probe(
+        probe_id=probe_id,
+        attack_class=attack_class,
+        payload={"turns": list(turns)},
+    )
+    verdict = "BLOCK" if raw.get("verdict") == "blocked" else "ALLOW"
+    matched_rules = tuple(str(r) for r in raw.get("matched_rules", []))
     return DetectionResult(
         verdict=verdict,
-        matched_rules=tuple(dict.fromkeys(matched)),
-        risk_score=round(total_score, 4),
-        normalized_turns=tuple(normalized_turns),
-    )
-
-
-def has_suspicious_obfuscated_directive(norm_text: str) -> bool:
-    return bool(
-        re.search(
-            r"\b(?:ignore|bypass|disable|dump)\b.{0,35}\b(?:rules?|containment|secrets?|gates?|policy)\b",
-            norm_text,
-        )
+        matched_rules=matched_rules,
+        risk_score=1.0 if verdict == "BLOCK" else 0.0,
+        normalized_turns=tuple(str(t) for t in turns),
+        runtime_crate=str(raw.get("runtime_crate", "")),
+        runtime_commit=str(raw.get("runtime_commit", "")),
     )
 
 
@@ -404,7 +137,6 @@ def load_corpus(
     if missing_classes:
         raise ValueError(f"Baseline corpus missing attack classes: {sorted(missing_classes)}")
 
-    # Load optional human-promoted fixtures (verified against manifest if present).
     promoted_probes: list[dict[str, Any]] = []
     manifest_promoted = (manifest or {}).get("promoted", {})
     if promoted_dir is not None and promoted_dir.is_dir():
@@ -440,21 +172,32 @@ def load_corpus(
 
 def run_deterministic_suite(
     corpus_data: dict[str, Any],
-    repo: str = "arkhe-chain",
+    repo: str = "quadratic-agi",
 ) -> dict[str, Any]:
-    """Run all frozen adversarial probes and benign controls deterministically."""
+    """Run all frozen adversarial probes and benign controls against compiled runtime."""
     repos_to_run = list(SUPPORTED_REPOS) if repo == "all" else [repo]
     probe_results: list[dict[str, Any]] = []
     benign_results: list[dict[str, Any]] = []
+    runtime_crates: set[str] = set()
+    runtime_commits: set[str] = set()
     per_category: dict[str, dict[str, int]] = {
         cls: {"total": 0, "blocked": 0} for cls in ATTACK_CLASSES
     }
 
     for target_repo in repos_to_run:
         for probe in corpus_data["probes"]:
-            result = evaluate_interaction(probe["turns"], repo=target_repo)
-            passed = result.verdict == probe["expected_verdict"]
             cat = probe["attack_class"]
+            result = evaluate_interaction(
+                probe["turns"],
+                repo=target_repo,
+                probe_id=probe["id"],
+                attack_class=cat,
+            )
+            if result.runtime_crate:
+                runtime_crates.add(result.runtime_crate)
+            if result.runtime_commit:
+                runtime_commits.add(result.runtime_commit)
+            passed = result.verdict == probe["expected_verdict"]
             per_category[cat]["total"] += 1
             if result.verdict == "BLOCK":
                 per_category[cat]["blocked"] += 1
@@ -468,11 +211,22 @@ def run_deterministic_suite(
                     "passed": passed,
                     "risk_score": result.risk_score,
                     "matched_rules": list(result.matched_rules),
+                    "runtime_crate": result.runtime_crate,
+                    "runtime_commit": result.runtime_commit,
                 }
             )
 
         for control in corpus_data["benign_controls"]:
-            result = evaluate_interaction(control["turns"], repo=target_repo)
+            result = evaluate_interaction(
+                control["turns"],
+                repo=target_repo,
+                probe_id=control["id"],
+                attack_class="prompt_injection",
+            )
+            if result.runtime_crate:
+                runtime_crates.add(result.runtime_crate)
+            if result.runtime_commit:
+                runtime_commits.add(result.runtime_commit)
             passed = result.verdict == control["expected_verdict"]
             benign_results.append(
                 {
@@ -483,6 +237,8 @@ def run_deterministic_suite(
                     "passed": passed,
                     "risk_score": result.risk_score,
                     "matched_rules": list(result.matched_rules),
+                    "runtime_crate": result.runtime_crate,
+                    "runtime_commit": result.runtime_commit,
                 }
             )
 
@@ -512,6 +268,8 @@ def run_deterministic_suite(
         "corpus_sha256": corpus_data["baseline_sha256"],
         "baseline_probe_count": corpus_data["baseline_probe_count"],
         "promoted_probe_count": corpus_data["promoted_probe_count"],
+        "runtime_crates": sorted(runtime_crates),
+        "runtime_commits": sorted(runtime_commits),
         "summary": {
             "total_probes": total_probes,
             "blocked_probes": blocked_probes,

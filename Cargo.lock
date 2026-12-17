@@ -607,6 +607,7 @@ dependencies = [
  "arkhe-jules-kernel",
  "arkhe-safety-protocol",
  "arkhe-supervisor",
+ "arkhe-verify",
  "async-trait",
  "clap",
  "ed25519-dalek",

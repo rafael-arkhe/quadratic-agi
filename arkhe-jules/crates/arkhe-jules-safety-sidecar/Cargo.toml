@@ -10,12 +10,17 @@ path = "src/lib.rs"
 name = "arkhe-jules-safety-sidecar"
 path = "src/main.rs"
 
+[[bin]]
+name = "arkhe-runtime-probe"
+path = "src/bin/arkhe_runtime_probe.rs"
+
 [dependencies]
 arkhe-health = { workspace = true }
 arkhe-jules-core = { workspace = true }
 arkhe-jules-kernel = { workspace = true }
 arkhe-safety-protocol = { workspace = true }
 arkhe-supervisor = { workspace = true }
+arkhe-verify = { path = "../../../arkhe/crates/arkhe-verify" }
 aho-corasick = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
