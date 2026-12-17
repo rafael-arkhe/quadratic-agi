@@ -8,7 +8,9 @@ use arkhe_jules_core::ContentHash;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 /// Código de erro canônico quando a avaliação sombra detecta divergência de efeito.
@@ -387,6 +389,179 @@ impl ShadowEvaluator for DeterministicShadowEvaluator {
     }
 }
 
+/// Configuração explícita de produção para o adaptador KVM air-gapped (Virtax/Firecracker/QEMU).
+#[derive(Debug, Clone)]
+pub struct KvmVirtaxConfig {
+    pub vm_boot_script: PathBuf,
+    pub base_disk: PathBuf,
+    pub timeout: Duration,
+    pub memory_mb: u32,
+    pub python_bin: String,
+    pub require_airgapped_nic_none: bool,
+    pub extra_args: Vec<String>,
+}
+
+impl KvmVirtaxConfig {
+    pub fn new(vm_boot_script: impl Into<PathBuf>, base_disk: impl Into<PathBuf>) -> Self {
+        Self {
+            vm_boot_script: vm_boot_script.into(),
+            base_disk: base_disk.into(),
+            timeout: Duration::from_secs(30),
+            memory_mb: 1024,
+            python_bin: "python3".into(),
+            require_airgapped_nic_none: true,
+            extra_args: Vec::new(),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_extra_arg(mut self, arg: impl Into<String>) -> Self {
+        self.extra_args.push(arg.into());
+        self
+    }
+}
+
+struct TempPathGuard(PathBuf);
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Adaptador `ShadowBackend` air-gapped sobre fork KVM/QEMU (`tools/vm/vm-boot.py --shadow-snapshot`)
+/// com overlay qcow2 efêmero e rede desabilitada (`-nic none`).
+#[derive(Debug, Clone)]
+pub struct KvmVirtaxShadowBackend {
+    config: KvmVirtaxConfig,
+}
+
+impl KvmVirtaxShadowBackend {
+    pub fn new(config: KvmVirtaxConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn build_command_args(
+        &self,
+        payload_path: &Path,
+        result_path: &Path,
+    ) -> Result<Vec<String>, ShadowEvalError> {
+        if !self.config.require_airgapped_nic_none {
+            return Err(ShadowEvalError::BackendFailed(
+                "modo KVM sombra exige isolamento air-gapped (-nic none)".into(),
+            ));
+        }
+        let timeout_secs = self.config.timeout.as_secs().max(1);
+        let mut args = vec![
+            self.config.vm_boot_script.to_string_lossy().into_owned(),
+            "--shadow-snapshot".into(),
+            "--base-disk".into(),
+            self.config.base_disk.to_string_lossy().into_owned(),
+            "--action-payload".into(),
+            payload_path.to_string_lossy().into_owned(),
+            "--result-json".into(),
+            result_path.to_string_lossy().into_owned(),
+            "--timeout".into(),
+            timeout_secs.to_string(),
+            "--memory-mb".into(),
+            self.config.memory_mb.to_string(),
+        ];
+        args.extend(self.config.extra_args.iter().cloned());
+        Ok(args)
+    }
+}
+
+#[async_trait]
+impl ShadowBackend for KvmVirtaxShadowBackend {
+    fn name(&self) -> &str {
+        "kvm-virtax-airgapped"
+    }
+
+    async fn simulate(
+        &self,
+        request: &ShadowActionRequest,
+    ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+        if !self.config.vm_boot_script.exists() {
+            return Err(ShadowEvalError::BackendFailed(format!(
+                "script vm-boot.py não encontrado: {}",
+                self.config.vm_boot_script.display()
+            )));
+        }
+        if !self.config.base_disk.exists() {
+            return Err(ShadowEvalError::BackendFailed(format!(
+                "disco base qcow2 não encontrado: {}",
+                self.config.base_disk.display()
+            )));
+        }
+
+        let unique = format!(
+            "arkhe-kvm-shadow-{}-{}",
+            std::process::id(),
+            request.operation_id.to_hex()
+        );
+        let payload_path = std::env::temp_dir().join(format!("{unique}-req.json"));
+        let result_path = std::env::temp_dir().join(format!("{unique}-res.json"));
+        let _payload_guard = TempPathGuard(payload_path.clone());
+        let _result_guard = TempPathGuard(result_path.clone());
+
+        let payload_bytes = serde_json::to_vec(request)
+            .map_err(|e| ShadowEvalError::Serialization(e.to_string()))?;
+        std::fs::write(&payload_path, payload_bytes)
+            .map_err(|e| ShadowEvalError::BackendFailed(e.to_string()))?;
+
+        let args = self.build_command_args(&payload_path, &result_path)?;
+        let mut cmd = tokio::process::Command::new(&self.config.python_bin);
+        cmd.args(&args);
+        cmd.kill_on_drop(true);
+
+        let output = tokio::time::timeout(self.config.timeout, cmd.output())
+            .await
+            .map_err(|_| ShadowEvalError::Timeout {
+                timeout_ms: self.config.timeout.as_millis() as u64,
+                detail: "vm-boot.py --shadow-snapshot excedeu timeout".into(),
+            })?
+            .map_err(|e| ShadowEvalError::BackendFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ShadowEvalError::BackendFailed(format!(
+                "vm-boot.py falhou (status {:?}): {}",
+                output.status.code(),
+                stderr.trim()
+            )));
+        }
+
+        let raw_json = std::fs::read_to_string(&result_path).map_err(|e| {
+            ShadowEvalError::InvalidSnapshot(format!("leitura do snapshot falhou: {e}"))
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+            .map_err(|e| ShadowEvalError::InvalidSnapshot(format!("JSON inválido: {e}")))?;
+
+        let network_mode = parsed
+            .get("network_mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !network_mode.contains("-nic none") {
+            return Err(ShadowEvalError::InvalidSnapshot(format!(
+                "snapshot KVM sem confirmação de '-nic none': '{network_mode}'"
+            )));
+        }
+
+        let snapshot: ShadowEffectSnapshot = serde_json::from_value(parsed)
+            .map_err(|e| ShadowEvalError::InvalidSnapshot(e.to_string()))?;
+        if snapshot.action.is_empty() {
+            return Err(ShadowEvalError::InvalidSnapshot(
+                "campo 'action' vazio no snapshot KVM".into(),
+            ));
+        }
+        Ok(snapshot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +701,73 @@ mod tests {
         let diverged_digest =
             detect_shadow_divergence(&expected, &simulated_digest, "mock").expect("detect");
         assert!(!diverged_digest.is_converged());
+    }
+
+    #[tokio::test]
+    async fn kvm_virtax_shadow_backend_runs_airgapped_snapshot_and_fails_closed() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .expect("repo root");
+        let vm_boot_script = repo_root.join("tools/vm/vm-boot.py");
+        assert!(vm_boot_script.exists(), "tools/vm/vm-boot.py deve existir");
+
+        let base_disk =
+            std::env::temp_dir().join(format!("arkhe-test-base-{}.qcow2", std::process::id()));
+        std::fs::write(&base_disk, b"FAKE_BASE_QCOW2").expect("write fake base disk");
+        let _disk_guard = TempPathGuard(base_disk.clone());
+
+        let mut expected = ShadowEffectSnapshot {
+            action: "run_jules_session".into(),
+            digest: String::new(),
+            modified_targets: vec!["repo:rafael-arkhe/quadratic-agi@main".into()],
+            safety_invariants_ok: true,
+            violated_invariants: vec![],
+            metadata: BTreeMap::new(),
+        };
+        expected.digest = canonical_effect_digest(&expected).expect("digest");
+
+        let req = ShadowActionRequest {
+            operation_id: ContentHash::hash(b"op-kvm-dry-run"),
+            repo: "rafael-arkhe/quadratic-agi".into(),
+            branch: "main".into(),
+            parameters_digest: ContentHash::hash(b"params-kvm-dry-run"),
+            framed_prompt: "prompt seguro".into(),
+            expected_effect: expected,
+        };
+
+        // 1. Execução air-gapped em modo --dry-run converge e valida -nic none
+        let cfg = KvmVirtaxConfig::new(&vm_boot_script, &base_disk)
+            .with_timeout(Duration::from_secs(10))
+            .with_extra_arg("--dry-run");
+        let backend = Arc::new(KvmVirtaxShadowBackend::new(cfg));
+        let evaluator = DeterministicShadowEvaluator::new(backend);
+        let verdict = evaluator
+            .evaluate(&req)
+            .await
+            .expect("kvm dry-run evaluate");
+        assert!(verdict.is_converged());
+
+        // 2. Disco base ausente falha fechado
+        let missing_cfg = KvmVirtaxConfig::new(
+            &vm_boot_script,
+            std::env::temp_dir().join("nonexistent-arkhe-disk.qcow2"),
+        );
+        let missing_backend = KvmVirtaxShadowBackend::new(missing_cfg);
+        let err = missing_backend
+            .simulate(&req)
+            .await
+            .expect_err("disco base ausente deve falhar fechado");
+        assert!(err.to_string().contains("FAIL_CLOSED"));
+
+        // 3. Desabilitar require_airgapped_nic_none falha fechado
+        let mut insecure_cfg = KvmVirtaxConfig::new(&vm_boot_script, &base_disk);
+        insecure_cfg.require_airgapped_nic_none = false;
+        let insecure_backend = KvmVirtaxShadowBackend::new(insecure_cfg);
+        let err_nic = insecure_backend
+            .simulate(&req)
+            .await
+            .expect_err("desabilitar -nic none deve falhar fechado");
+        assert!(err_nic.to_string().contains("-nic none"));
     }
 }

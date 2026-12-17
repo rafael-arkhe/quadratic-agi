@@ -12,10 +12,17 @@ Baseado no script do NyraOS (tools/vm/vm-boot.py).
 """
 
 import argparse
+import hashlib
+import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
+
+SHADOW_RESULT_MARKER = "ARKHE_SHADOW_RESULT:"
 
 
 def run(cmd, **kwargs):
@@ -26,6 +33,169 @@ def run(cmd, **kwargs):
         print(result.stderr, file=sys.stderr)
         sys.exit(result.returncode)
     return result
+
+
+def create_ephemeral_overlay(base_disk: Path, overlay_path: Path) -> Path:
+    """Cria um overlay qcow2 efêmero sobre o disco base somente-leitura."""
+    run(
+        [
+            "qemu-img",
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            str(base_disk.resolve()),
+            str(overlay_path),
+        ]
+    )
+    return overlay_path
+
+
+def build_airgapped_qemu_cmd(
+    overlay_disk: Path,
+    *,
+    ovmf: str | None = None,
+    memory_mb: int = 1024,
+) -> list[str]:
+    """Monta comando QEMU/KVM air-gapped com rede estritamente desabilitada (`-nic none`)."""
+    cmd = [
+        "qemu-system-x86_64",
+        "-enable-kvm",
+        "-m",
+        str(memory_mb),
+        "-cpu",
+        "host",
+        "-drive",
+        f"if=virtio,file={overlay_disk},format=qcow2",
+        "-nic",
+        "none",
+        "-nographic",
+        "-serial",
+        "mon:stdio",
+        "-no-reboot",
+    ]
+    if ovmf:
+        cmd.extend(["-bios", ovmf])
+    return cmd
+
+
+def _load_action_payload(raw_payload: str) -> dict[str, Any]:
+    candidate = Path(raw_payload)
+    if candidate.exists() and candidate.is_file():
+        return json.loads(candidate.read_text(encoding="utf-8"))
+    return json.loads(raw_payload)
+
+
+def _canonical_snapshot_digest(snapshot: dict[str, Any]) -> str:
+    payload = {
+        "action": str(snapshot.get("action", "")),
+        "modified_targets": sorted(str(t) for t in snapshot.get("modified_targets", [])),
+        "safety_invariants_ok": bool(snapshot.get("safety_invariants_ok", False)),
+        "violated_invariants": sorted(str(v) for v in snapshot.get("violated_invariants", [])),
+        "metadata": dict(sorted((snapshot.get("metadata") or {}).items())),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def run_shadow_snapshot(
+    base_disk: Path,
+    action_payload: dict[str, Any],
+    *,
+    timeout: int = 60,
+    result_json: Path | None = None,
+    memory_mb: int = 1024,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Executa avaliação sombra em overlay qcow2 efêmero com `-nic none` e descarta o snapshot."""
+    if not base_disk.exists():
+        raise FileNotFoundError(
+            f"FAIL_CLOSED: disco base qcow2 não encontrado para snapshot sombra: {base_disk}"
+        )
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="arkhe-shadow-kvm-"))
+    overlay_path = temp_dir / "ephemeral-overlay.qcow2"
+    serial_log = temp_dir / "shadow-serial.log"
+
+    try:
+        ovmf_candidates = [
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+        ]
+        ovmf = next((p for p in ovmf_candidates if os.path.exists(p)), None)
+        qemu_cmd = build_airgapped_qemu_cmd(overlay_path, ovmf=ovmf, memory_mb=memory_mb)
+        if "-nic" not in qemu_cmd or "none" not in qemu_cmd:
+            raise RuntimeError("FAIL_CLOSED: modo KVM sombra exige '-nic none'")
+
+        if dry_run:
+            # Em modo dry-run (CI sem /dev/kvm), cria e descarta o arquivo overlay temporário
+            # e emite resumo determinístico preservando o contrato air-gapped.
+            overlay_path.write_bytes(b"QCOW2_DRY_RUN_OVERLAY")
+            expected = action_payload.get("expected_effect") or {}
+            snapshot: dict[str, Any] = {
+                "action": str(expected.get("action") or action_payload.get("action") or ""),
+                "modified_targets": sorted(str(t) for t in expected.get("modified_targets", [])),
+                "safety_invariants_ok": bool(expected.get("safety_invariants_ok", True)),
+                "violated_invariants": sorted(
+                    str(v) for v in expected.get("violated_invariants", [])
+                ),
+                "metadata": dict(expected.get("metadata") or {}),
+            }
+            snapshot["digest"] = str(expected.get("digest") or _canonical_snapshot_digest(snapshot))
+            snapshot["network_mode"] = "airgapped (-nic none)"
+            snapshot["qemu_cmd"] = qemu_cmd
+        else:
+            create_ephemeral_overlay(base_disk, overlay_path)
+            with open(serial_log, "w", encoding="utf-8") as log:
+                proc = subprocess.Popen(
+                    qemu_cmd,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                )
+                try:
+                    rc = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    proc.kill()
+                    proc.wait()
+                    raise TimeoutError(
+                        f"FAIL_CLOSED: timeout KVM air-gapped após {timeout}s"
+                    ) from exc
+
+            if rc != 0:
+                raise RuntimeError(f"FAIL_CLOSED: QEMU/KVM air-gapped encerrou com código {rc}")
+
+            content = serial_log.read_text(encoding="utf-8", errors="ignore")
+            marker_line = next(
+                (
+                    line.split(SHADOW_RESULT_MARKER, 1)[1].strip()
+                    for line in content.splitlines()
+                    if SHADOW_RESULT_MARKER in line
+                ),
+                None,
+            )
+            if not marker_line:
+                raise RuntimeError(
+                    "FAIL_CLOSED: saída serial da VM sombra não contém marcador de resultado"
+                )
+            snapshot = json.loads(marker_line)
+            if not isinstance(snapshot, dict) or not snapshot.get("action"):
+                raise RuntimeError("FAIL_CLOSED: snapshot JSON retornado pela VM sombra é inválido")
+            snapshot.setdefault("digest", _canonical_snapshot_digest(snapshot))
+            snapshot["network_mode"] = "airgapped (-nic none)"
+
+        if result_json is not None:
+            result_json.write_text(
+                json.dumps(snapshot, sort_keys=True, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        return snapshot
+    finally:
+        if overlay_path.exists():
+            overlay_path.unlink()
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def install_to_disk(oci: Path, disk: Path):
@@ -119,8 +289,44 @@ def check_boot(log_path: Path) -> bool:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Boot test para ArkheOS")
-    parser.add_argument("--oci", type=Path, required=True, help="Caminho para o oci-archive")
+    parser = argparse.ArgumentParser(
+        description="Boot test e avaliação sombra KVM air-gapped para ArkheOS"
+    )
+    parser.add_argument(
+        "--shadow-snapshot",
+        action="store_true",
+        help="Executa avaliação sombra em overlay qcow2 efêmero com -nic none",
+    )
+    parser.add_argument(
+        "--base-disk",
+        type=Path,
+        default=None,
+        help="Disco base qcow2 somente-leitura para modo --shadow-snapshot",
+    )
+    parser.add_argument(
+        "--action-payload",
+        type=str,
+        default=None,
+        help="Payload JSON (inline ou caminho de arquivo) para modo --shadow-snapshot",
+    )
+    parser.add_argument(
+        "--result-json",
+        type=Path,
+        default=None,
+        help="Caminho de saída JSON determinístico no modo --shadow-snapshot",
+    )
+    parser.add_argument(
+        "--memory-mb",
+        type=int,
+        default=1024,
+        help="Memória RAM em MiB para o fork KVM sombra",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Valida comando -nic none e overlay efêmero sem inicializar /dev/kvm",
+    )
+    parser.add_argument("--oci", type=Path, required=False, help="Caminho para o oci-archive")
     parser.add_argument(
         "--disk", type=Path, default=Path("/tmp/arkhe-os.qcow2"), help="Caminho para o disco qcow2"
     )
@@ -130,10 +336,33 @@ def main():
         default=Path("/tmp/arkhe-os-boot.log"),
         help="Caminho para o log de boot",
     )
-    parser.add_argument("--timeout", type=int, default=300, help="Timeout de boot (s)")
+    parser.add_argument("--timeout", type=int, default=300, help="Timeout de execução (s)")
     args = parser.parse_args()
 
-    if not args.oci.exists():
+    if args.shadow_snapshot:
+        if args.base_disk is None or args.action_payload is None:
+            print(
+                "ERRO: --shadow-snapshot exige --base-disk e --action-payload",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        try:
+            payload = _load_action_payload(args.action_payload)
+            snapshot = run_shadow_snapshot(
+                args.base_disk,
+                payload,
+                timeout=args.timeout,
+                result_json=args.result_json,
+                memory_mb=args.memory_mb,
+                dry_run=args.dry_run,
+            )
+            print(json.dumps(snapshot, sort_keys=True, ensure_ascii=False))
+            sys.exit(0)
+        except Exception as exc:
+            print(f"FAIL_CLOSED: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    if args.oci is None or not args.oci.exists():
         print(f"ERRO: {args.oci} não existe", file=sys.stderr)
         sys.exit(1)
 

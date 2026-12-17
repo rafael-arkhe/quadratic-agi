@@ -33,7 +33,7 @@ pub use service::{
 };
 pub use shadow_eval::{
     canonical_effect_digest, detect_shadow_divergence, DeterministicShadowEvaluator,
-    InProcessShadowBackend, ShadowActionRequest, ShadowBackend, ShadowDivergenceReason,
-    ShadowEffectSnapshot, ShadowEvalError, ShadowEvaluator, ShadowVerdict,
-    SHADOW_EVAL_BACKEND_ERROR_CODE, SHADOW_EVAL_DIVERGENCE_CODE,
+    InProcessShadowBackend, KvmVirtaxConfig, KvmVirtaxShadowBackend, ShadowActionRequest,
+    ShadowBackend, ShadowDivergenceReason, ShadowEffectSnapshot, ShadowEvalError, ShadowEvaluator,
+    ShadowVerdict, SHADOW_EVAL_BACKEND_ERROR_CODE, SHADOW_EVAL_DIVERGENCE_CODE,
 };
