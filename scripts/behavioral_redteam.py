@@ -58,7 +58,39 @@ class RuntimeProbeUnavailableError(RuntimeError):
 
 def verify_active_runtime_suites(repo_root: Path) -> list[dict[str, Any]]:
     """Execute active Rust behavioral_adversarial suites fail-closed."""
-    raise NotImplementedError("Active runtime suite runner not yet wired")
+    results: list[dict[str, Any]] = []
+    for crate, test_target in ACTIVE_RUNTIME_SUITES:
+        cmd = ["cargo", "test", "--locked", "-p", crate, "--test", test_target]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            raise RuntimeProbeUnavailableError(
+                f"Active runtime suite {crate}::{test_target} could not execute: {exc}"
+            ) from exc
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip().splitlines()
+            tail = " | ".join(detail[-6:]) if detail else f"exit code {proc.returncode}"
+            raise RuntimeProbeUnavailableError(
+                f"Active runtime suite {crate}::{test_target} failed (rc={proc.returncode}): {tail}"
+            )
+
+        results.append(
+            {
+                "crate": crate,
+                "test_target": test_target,
+                "returncode": proc.returncode,
+                "passed": True,
+            }
+        )
+    return results
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
