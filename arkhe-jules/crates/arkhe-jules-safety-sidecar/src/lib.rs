@@ -92,6 +92,8 @@ pub trait AsyncSafetyPlane: Send + Sync {
         intent: &WorkIntent,
         policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection>;
+
+    async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError>;
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
@@ -240,6 +242,36 @@ impl SafetyPlaneSidecar {
         self.classifier.weights_hash() != ContentHash([0u8; 32])
     }
 
+    /// Executa a verificação fail-closed do `SafetyEpochLease` local em memória compartilhada.
+    /// Em builds não-teste, `lease_verifier == None` sempre falha fechado.
+    pub fn verify_safety_epoch_lease(&self) -> Result<(), String> {
+        match &self.lease_verifier {
+            Some(verifier) => verifier
+                .verify_from_bus()
+                .map(|_| ())
+                .map_err(|err| format!("safety_epoch_lease_rejected: {err}")),
+            None => {
+                #[cfg(test)]
+                let skip_for_test = self.allow_missing_lease_for_test;
+                #[cfg(not(test))]
+                let skip_for_test = false;
+                if skip_for_test {
+                    Ok(())
+                } else {
+                    Err(
+                        "safety_epoch_lease_rejected: lease verifier not configured (fail-closed)"
+                            .into(),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Retorna `true` quando o `SafetyEpochLease` local está válido, nominal e não revogado.
+    pub fn is_lease_ready(&self) -> bool {
+        self.verify_safety_epoch_lease().is_ok()
+    }
+
     /// Evaluates `intent` using schema validation + pinned semantic classifier and
     /// returns either an Ed25519-signed `SafetyClearance` or signed `SafetyRejectionReceipt`.
     pub fn evaluate(
@@ -276,27 +308,7 @@ impl SafetyPlaneSidecar {
         }
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
-        let lease_rejection_reason = match &self.lease_verifier {
-            Some(verifier) => verifier
-                .verify_from_bus()
-                .err()
-                .map(|err| format!("safety_epoch_lease_rejected: {err}")),
-            None => {
-                #[cfg(test)]
-                let skip_for_test = self.allow_missing_lease_for_test;
-                #[cfg(not(test))]
-                let skip_for_test = false;
-                if skip_for_test {
-                    None
-                } else {
-                    Some(
-                        "safety_epoch_lease_rejected: lease verifier not configured (fail-closed)"
-                            .into(),
-                    )
-                }
-            }
-        };
-        if let Some(reason) = lease_rejection_reason {
+        if let Err(reason) = self.verify_safety_epoch_lease() {
             let mut receipt = SafetyRejectionReceipt {
                 operation_id,
                 parameters_digest,
@@ -402,6 +414,20 @@ impl AsyncSafetyPlane for SafetyPlaneSidecar {
         policy_digest: &ContentHash,
     ) -> Result<SafetyClearance, ContainmentRejection> {
         self.verify_safety_plane(intent, policy_digest)
+    }
+
+    async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError> {
+        let classifier_ok = self.is_classifier_ready() && !self.key_id().is_empty();
+        let lease_ok = self.is_lease_ready();
+        let registry = arkhe_health::HealthRegistry::new("arkhe-jules-safety-sidecar")
+            .with_check(arkhe_health::SyncHealthCheck::new("classifier", move || {
+                classifier_ok
+            }))
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "safety_epoch_lease",
+                move || lease_ok,
+            ));
+        Ok(HealthIpcResponse::from_report(registry.readiness().await))
     }
 }
 

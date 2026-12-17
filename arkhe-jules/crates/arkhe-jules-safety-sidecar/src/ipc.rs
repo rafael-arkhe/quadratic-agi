@@ -367,4 +367,8 @@ impl AsyncSafetyPlane for UnixSafetyPlaneClient {
             }
         }
     }
+
+    async fn check_health(&self) -> Result<HealthIpcResponse, SidecarError> {
+        UnixSafetyPlaneClient::check_health(self).await
+    }
 }
