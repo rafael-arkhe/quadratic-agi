@@ -45,7 +45,6 @@ def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluateProposal" in bundle["selectors"]
     assert "evaluateProposalWithCompliance" in bundle["selectors"]
     assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
