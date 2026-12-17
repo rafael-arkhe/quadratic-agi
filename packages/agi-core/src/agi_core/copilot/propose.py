@@ -254,7 +254,10 @@ def load_action_gate_abi(
             events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
     if contract_name == "AgiN1GateFacade":
-        required_functions: tuple[str, ...] = ("computeSigningDigest", "evaluateProposal")
+        required_functions: tuple[str, ...] = (
+            "computeSigningDigest",
+            "evaluateProposalWithCompliance",
+        )
         required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
     else:
         required_functions = ("computeSigningDigest", "evaluate")
