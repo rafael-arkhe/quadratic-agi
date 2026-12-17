@@ -194,37 +194,77 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "3e9fa3a873cc7cb21d7c8869f0120b06cc0fd37c210869d9e1f572c0c4e528b8",
-            "c3a29066011de9a156904a45d274cb246aa113fb064a83ea190f89da12a3ec60",
+            "cb760352c8d56369401ba9643655a6f7d954d2f7a9e8c6f6554bd4fba911c6d5",
+            "7246dff89d50de050f7410a80c70a7cade8c6cd1d5614580c10319dfd250d22a",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
             "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1",
         ),
         "AgiN1GateFacade": (
-            "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
-            "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52",
+            "8d3224417ba1d12d4a9008b897f1f376d2ba324b631d43e9ca473a1f5f36b573",
+            "33ee82a1689598cb0c44e535f5653890e91eb6158189f68782f710c0bda3a0cf",
+        ),
+        "Bls12381VerifierAdapter": (
+            "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
+            "2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8",
+        ),
+        "Bn254Groth16Adapter": (
+            "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
+            "1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35",
         ),
         "IChatModel": (
             "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
             "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b",
         ),
+        "IOpenACVerifier": (
+            "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
+            "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8",
+        ),
+        "LeanIMTPlus": (
+            "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
+            "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca",
+        ),
+        "MetacognitiveGate": (
+            "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
+            "60af992b86c6cba14b66170713980a2164e81aed88000e7e3893a46c87f403ea",
+        ),
         "ModelRegistry": (
-            "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",
-            "de6e103c0aa46696dcc5694b90d9f3d35b98aa2319dded4831b9d742201ebe7a",
+            "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
+            "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e",
+        ),
+        "PqStarkVerifierAdapter": (
+            "db827f5b84f3158cf2f6532fa332d178157c2f551e079bcfba742d97ea0a58ea",
+            "7042c8caee2772ebe2dd5c241a6d28721669c149fed68a2b63a4cfb980538552",
+        ),
+        "ProofSchemeRouter": (
+            "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
+            "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96",
         ),
         "SafetyPlane": (
-            "18b406ad31125cffce29f9b70a251b663ab05ca3f152cb530c10c98d026c6452",
-            "a5eaffb61f2b6f9d76ad1450a56daac6aa523c25547f26ec5301c8bdb3a142e4",
+            "04dd38be228d57be8df70535284d74594f64f92a5170d7b4f1f5339e02ee944b",
+            "15b480a81b893d5b9d0b510678be03a1514d25ea0b359e7f749bb5178f5b9f36",
+        ),
+        "Uni7BridgeReceiver": (
+            "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",
+            "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f",
         ),
         "WavsSgxTeeVerifier": (
-            "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
-            "0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27",
+            "f6f702e745111efe5bf62c932b944c84aa039009a6eacf7434a4fb363fb68fb7",
+            "b57c6967d1812a9294c11e1ec04057dd9917e3f58cebe9d0b806241c18fab487",
         ),
     }
     assert set(verified.keys()) == set(expected_hashes.keys())
     assert verified == expected_hashes
     assert not (SRC_ROOT / "abi" / "SafetyPlaneStub.json").exists()
+    for juno_or_dcap in (
+        "Uni7BridgeReceiver",
+        "ProofSchemeRouter",
+        "Bn254Groth16Adapter",
+        "WavsSgxTeeVerifier",
+        "ActionGate",
+    ):
+        assert len(load_abi(juno_or_dcap)) > 0
 
 
 def test_ichatmodel_abi_matches_whitepaper_signature() -> None:
@@ -648,7 +688,12 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         for entry in abi
         if entry.get("type") == "function" and entry.get("name", "").startswith("execute")
     )
-    assert execute_functions == [("executeAction", 7), ("executeRequestV2", 1)]
+    assert execute_functions == [
+        ("executeAction", 7),
+        ("executeActionWithIdentity", 8),
+        ("executeRequestV2", 1),
+        ("executeRequestV2WithIdentity", 2),
+    ]
 
     events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
     assert "ReceiptAnchored" in events

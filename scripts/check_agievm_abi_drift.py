@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""Verificação de deriva de manifesto ABI AGIEVM (`agievm-abi-v1`).
+"""Detector de drift de ABI `agievm-abi-v1` e `agi-n1-abi-v1` (stdlib puro).
 
-Valida que `packages/agievm-client/src/agievm_client/abi/manifest.json`:
-1. Usa `schema_version == "agievm-abi-v1"` e contém exatamente os 7 contratos canônicos.
-2. Possui `abi_sha256` e `file_sha256` idênticos aos artefatos JSON em disco.
-3. Não contém arquivos ABI obsoletos (por exemplo, `SafetyPlaneStub.json`).
-4. Quando `--upstream-manifest` (ou `ARKHE_CHAIN_ABI_MANIFEST`) é fornecido, confere
-   correspondência exata de todos os hashes contra `arkhe-chain/contracts/agievm/abi/manifest.json`.
+Valida que os artefatos de ABI sincronizados em:
+- `packages/agievm-client/src/agievm_client/abi/` (`agievm-abi-v1`, 15 contratos)
+- `packages/agi-core/src/agi_core/abi/` (`agi-n1-abi-v1`, 4 contratos, compartilhando
+  `AgiN1GateFacade`, `ModelRegistry` e `SafetyPlane`)
+
+cumprem todas as invariantes canônicas:
+1. Schema `agievm-abi-v1` e exatamente os 15 contratos canônicos esperados em `agievm-client`.
+2. Schema `agi-n1-abi-v1` e exatamente os 4 contratos canônicos esperados em `agi-core`.
+3. Ausência de arquivos legados proibidos (`SafetyPlaneStub.json` e `.abi.json` obsoletos)
+   e de arquivos JSON obsoletos não listados no manifesto.
+4. Integridade criptográfica de `file_sha256` (bytes brutos) e `abi_sha256` (JSON canônico).
+5. Paridade de `abi_sha256` nos contratos compartilhados entre `agievm-client` e `agi-core`.
+6. Opcionalmente (`--canonical-manifest` / `--upstream-manifest` ou `ARKHE_CHAIN_ABI_MANIFEST`),
+   paridade exata contra o manifesto canônico de
+   `rafael-arkhe/arkhe-chain/contracts/agievm/abi/manifest.json` (e, quando presente no
+   mesmo clone, `contracts/agi-n1/abi/manifest.json`).
 """
 
 from __future__ import annotations
@@ -24,137 +34,268 @@ CANONICAL_CONTRACTS = (
     "ActionGate",
     "AegisPolicyRegistry",
     "AgiN1GateFacade",
+    "Bls12381VerifierAdapter",
+    "Bn254Groth16Adapter",
     "IChatModel",
+    "IOpenACVerifier",
+    "LeanIMTPlus",
+    "MetacognitiveGate",
     "ModelRegistry",
+    "PqStarkVerifierAdapter",
+    "ProofSchemeRouter",
     "SafetyPlane",
+    "Uni7BridgeReceiver",
     "WavsSgxTeeVerifier",
 )
+EXPECTED_CONTRACTS = CANONICAL_CONTRACTS
+EXPECTED_AGI_CORE_SCHEMA_VERSION = "agi-n1-abi-v1"
+EXPECTED_AGI_CORE_CONTRACTS = (
+    "AgiN1GateFacade",
+    "ModelRegistry",
+    "N1EpisodeAnchor",
+    "SafetyPlane",
+)
+AGI_CORE_SHARED_CONTRACTS = (
+    "AgiN1GateFacade",
+    "ModelRegistry",
+    "SafetyPlane",
+)
+FORBIDDEN_FILES = (
+    "SafetyPlaneStub.json",
+    "AgiN1ActionGate.abi.json",
+    "AgiN1SafetyPlane.abi.json",
+    "AgiN1Stage3SafetyPlane.abi.json",
+    "ModelVersionRegistry.abi.json",
+    "N1EpisodeAnchor.abi.json",
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ABI_DIR = REPO_ROOT / "packages" / "agievm-client" / "src" / "agievm_client" / "abi"
+CLIENT_ABI_DIR = REPO_ROOT / "packages" / "agievm-client" / "src" / "agievm_client" / "abi"
+DEFAULT_ABI_DIR = CLIENT_ABI_DIR
+AGI_CORE_ABI_DIR = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi"
 
 
 def _compute_hashes(raw_bytes: bytes) -> tuple[str, str]:
     file_sha = hashlib.sha256(raw_bytes).hexdigest()
     parsed = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(parsed, dict) or not isinstance(parsed.get("abi"), list):
-        raise ValueError("artefato ABI não segue o envelope agievm-abi-v1")
+        raise ValueError("artefato ABI não segue o envelope canônico")
     canonical = json.dumps(parsed["abi"], separators=(",", ":"), sort_keys=True).encode("utf-8")
     abi_sha = hashlib.sha256(canonical).hexdigest()
     return abi_sha, file_sha
 
 
-def check_abi_drift(
-    abi_dir: Path = DEFAULT_ABI_DIR,
-    upstream_manifest_path: Path | None = None,
-) -> list[str]:
+def validate_abi_dir(
+    abi_dir: Path,
+    label: str,
+    *,
+    expected_schema_version: str = EXPECTED_SCHEMA_VERSION,
+    expected_contracts: tuple[str, ...] = EXPECTED_CONTRACTS,
+) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     manifest_path = abi_dir / "manifest.json"
     if not manifest_path.is_file():
-        return [f"manifesto ABI ausente: {manifest_path}"]
+        return {}, [f"[{label}] manifesto ABI ausente: {manifest_path}"]
+
+    for forbidden in FORBIDDEN_FILES:
+        if (abi_dir / forbidden).exists():
+            errors.append(f"[{label}] arquivo legado proibido encontrado: {abi_dir / forbidden}")
 
     manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("schema_version") != EXPECTED_SCHEMA_VERSION:
+    if manifest.get("schema_version") != expected_schema_version:
         errors.append(
-            f"schema_version inválido: {manifest.get('schema_version')!r} "
-            f"(esperado {EXPECTED_SCHEMA_VERSION!r})"
+            f"[{label}] schema_version inválido: esperado {expected_schema_version!r}, "
+            f"obtido {manifest.get('schema_version')!r}"
         )
 
-    contracts: dict[str, dict[str, Any]] = manifest.get("contracts", {})
-    if set(contracts.keys()) != set(CANONICAL_CONTRACTS):
+    contracts = manifest.get("contracts")
+    if not isinstance(contracts, dict):
+        errors.append(f"[{label}] campo 'contracts' ausente ou inválido em manifest.json")
+        return manifest, errors
+
+    actual_names = tuple(sorted(contracts.keys()))
+    if actual_names != expected_contracts:
         errors.append(
-            f"conjunto de contratos divergente: obtido={sorted(contracts.keys())}, "
-            f"esperado={list(CANONICAL_CONTRACTS)}"
+            f"[{label}] conjunto de contratos divergente: esperado {expected_contracts}, "
+            f"obtido {actual_names}"
         )
 
     expected_files = {"manifest.json"}
-    for name, entry in sorted(contracts.items()):
-        file_name = str(entry.get("file", f"{name}.json"))
-        expected_files.add(file_name)
-        artifact_path = abi_dir / file_name
+    for contract_name, meta in sorted(contracts.items()):
+        filename = str(meta.get("file", f"{contract_name}.json"))
+        expected_files.add(filename)
+        artifact_path = abi_dir / filename
         if not artifact_path.is_file():
-            errors.append(f"arquivo ABI ausente: {artifact_path}")
+            errors.append(f"[{label}] arquivo ABI ausente: {artifact_path}")
             continue
+
         raw_bytes = artifact_path.read_bytes()
         try:
-            abi_sha, file_sha = _compute_hashes(raw_bytes)
+            actual_abi_sha, actual_file_sha = _compute_hashes(raw_bytes)
         except (ValueError, json.JSONDecodeError) as exc:
-            errors.append(f"{file_name}: {exc}")
+            errors.append(f"[{label}] {filename}: {exc}")
             continue
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-        if parsed.get("abi_sha256") != abi_sha:
+
+        expected_file_sha = meta.get("file_sha256")
+        if actual_file_sha != expected_file_sha:
             errors.append(
-                f"{file_name}: abi_sha256 interno ({parsed.get('abi_sha256')}) != calculado ({abi_sha})"
+                f"[{label}] drift em file_sha256 de {contract_name}: "
+                f"manifesto={expected_file_sha}, atual={actual_file_sha}"
             )
-        if entry.get("abi_sha256") != abi_sha:
+
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        if payload.get("schema_version") != expected_schema_version:
             errors.append(
-                f"{name}: manifest abi_sha256 ({entry.get('abi_sha256')}) != calculado ({abi_sha})"
+                f"[{label}] schema_version inválido em {filename}: {payload.get('schema_version')!r}"
             )
-        if entry.get("file_sha256") != file_sha:
+        if payload.get("abi_sha256") != actual_abi_sha:
             errors.append(
-                f"{name}: manifest file_sha256 ({entry.get('file_sha256')}) != calculado ({file_sha})"
+                f"[{label}] abi_sha256 interno divergente em {filename}: "
+                f"arquivo={payload.get('abi_sha256')}, calculado={actual_abi_sha}"
+            )
+        expected_abi_sha = meta.get("abi_sha256")
+        if actual_abi_sha != expected_abi_sha:
+            errors.append(
+                f"[{label}] drift em abi_sha256 de {contract_name}: "
+                f"manifesto={expected_abi_sha}, atual={actual_abi_sha}"
             )
 
     actual_files = {p.name for p in abi_dir.glob("*.json")}
     stale_files = sorted(actual_files - expected_files)
     if stale_files:
-        errors.append(f"arquivos ABI obsoletos em {abi_dir}: {stale_files}")
+        errors.append(f"[{label}] arquivos ABI obsoletos em {abi_dir}: {stale_files}")
 
-    if upstream_manifest_path is not None:
-        if not upstream_manifest_path.is_file():
-            errors.append(f"manifesto upstream não encontrado: {upstream_manifest_path}")
-        else:
-            upstream: dict[str, Any] = json.loads(
-                upstream_manifest_path.read_text(encoding="utf-8")
+    return manifest, errors
+
+
+def check_parity(
+    manifest_a: dict[str, Any],
+    label_a: str,
+    manifest_b: dict[str, Any],
+    label_b: str,
+    *,
+    contracts: tuple[str, ...] = EXPECTED_CONTRACTS,
+    check_file_sha: bool = True,
+) -> list[str]:
+    errors: list[str] = []
+    contracts_a = manifest_a.get("contracts", {})
+    contracts_b = manifest_b.get("contracts", {})
+    for name in contracts:
+        meta_a = contracts_a.get(name, {})
+        meta_b = contracts_b.get(name, {})
+        if meta_a.get("abi_sha256") != meta_b.get("abi_sha256"):
+            errors.append(
+                f"[paridade {label_a} vs {label_b}] abi_sha256 divergente para {name}: "
+                f"{meta_a.get('abi_sha256')} != {meta_b.get('abi_sha256')}"
             )
-            if upstream.get("schema_version") != EXPECTED_SCHEMA_VERSION:
-                errors.append(
-                    f"schema_version upstream inválido: {upstream.get('schema_version')!r}"
-                )
-            up_contracts: dict[str, dict[str, Any]] = upstream.get("contracts", {})
-            if set(contracts.keys()) != set(up_contracts.keys()):
-                errors.append(
-                    f"contratos divergem de arkhe-chain: local={sorted(contracts)}, "
-                    f"upstream={sorted(up_contracts)}"
-                )
-            for name in sorted(set(contracts) & set(up_contracts)):
-                for field in ("file", "abi_sha256", "file_sha256"):
-                    if contracts[name].get(field) != up_contracts[name].get(field):
-                        errors.append(
-                            f"deriva em {name}.{field}: local={contracts[name].get(field)!r} "
-                            f"!= arkhe-chain={up_contracts[name].get(field)!r}"
-                        )
-
+        if check_file_sha and meta_a.get("file_sha256") != meta_b.get("file_sha256"):
+            errors.append(
+                f"[paridade {label_a} vs {label_b}] file_sha256 divergente para {name}: "
+                f"{meta_a.get('file_sha256')} != {meta_b.get('file_sha256')}"
+            )
     return errors
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verifica deriva de manifesto ABI agievm-abi-v1 em agievm-client."
+        description="Verifica integridade e ausência de drift nos artefatos agievm-abi-v1 e agi-n1-abi-v1."
     )
     parser.add_argument(
         "--abi-dir",
         type=Path,
-        default=DEFAULT_ABI_DIR,
+        default=CLIENT_ABI_DIR,
         help="Diretório de ABIs fixados do agievm-client.",
     )
     parser.add_argument(
+        "--canonical-manifest",
         "--upstream-manifest",
+        dest="canonical_manifest",
         type=Path,
         default=None,
         help="Caminho opcional para arkhe-chain/contracts/agievm/abi/manifest.json.",
     )
     args = parser.parse_args(argv)
 
-    upstream = args.upstream_manifest
-    if upstream is None and os.environ.get("ARKHE_CHAIN_ABI_MANIFEST"):
-        upstream = Path(os.environ["ARKHE_CHAIN_ABI_MANIFEST"])
+    canonical_manifest_path = args.canonical_manifest
+    if canonical_manifest_path is None and os.environ.get("ARKHE_CHAIN_ABI_MANIFEST"):
+        canonical_manifest_path = Path(os.environ["ARKHE_CHAIN_ABI_MANIFEST"])
 
-    errors = check_abi_drift(abi_dir=args.abi_dir, upstream_manifest_path=upstream)
-    if errors:
-        for err in errors:
-            print(f"ERRO ABI DRIFT: {err}", file=sys.stderr)
+    all_errors: list[str] = []
+    client_manifest, client_errors = validate_abi_dir(args.abi_dir, "agievm-client")
+    agi_core_manifest, agi_core_errors = validate_abi_dir(
+        AGI_CORE_ABI_DIR,
+        "agi-core",
+        expected_schema_version=EXPECTED_AGI_CORE_SCHEMA_VERSION,
+        expected_contracts=EXPECTED_AGI_CORE_CONTRACTS,
+    )
+    all_errors.extend(client_errors)
+    all_errors.extend(agi_core_errors)
+
+    if not client_errors and not agi_core_errors:
+        all_errors.extend(
+            check_parity(
+                client_manifest,
+                "agievm-client",
+                agi_core_manifest,
+                "agi-core",
+                contracts=AGI_CORE_SHARED_CONTRACTS,
+                check_file_sha=False,
+            )
+        )
+
+    if canonical_manifest_path is not None:
+        canonical_manifest, canonical_errors = validate_abi_dir(
+            canonical_manifest_path.parent, "arkhe-chain"
+        )
+        all_errors.extend(canonical_errors)
+        if not canonical_errors and not client_errors:
+            all_errors.extend(
+                check_parity(client_manifest, "agievm-client", canonical_manifest, "arkhe-chain")
+            )
+        if not canonical_errors and not agi_core_errors:
+            all_errors.extend(
+                check_parity(
+                    agi_core_manifest,
+                    "agi-core",
+                    canonical_manifest,
+                    "arkhe-chain",
+                    contracts=AGI_CORE_SHARED_CONTRACTS,
+                    check_file_sha=False,
+                )
+            )
+        sibling_agi_n1_manifest = (
+            canonical_manifest_path.resolve().parents[2] / "agi-n1" / "abi" / "manifest.json"
+        )
+        if sibling_agi_n1_manifest.is_file():
+            canonical_n1_manifest, canonical_n1_errors = validate_abi_dir(
+                sibling_agi_n1_manifest.parent,
+                "arkhe-chain/agi-n1",
+                expected_schema_version=EXPECTED_AGI_CORE_SCHEMA_VERSION,
+                expected_contracts=EXPECTED_AGI_CORE_CONTRACTS,
+            )
+            all_errors.extend(canonical_n1_errors)
+            if not canonical_n1_errors and not agi_core_errors:
+                all_errors.extend(
+                    check_parity(
+                        agi_core_manifest,
+                        "agi-core",
+                        canonical_n1_manifest,
+                        "arkhe-chain/agi-n1",
+                        contracts=EXPECTED_AGI_CORE_CONTRACTS,
+                        check_file_sha=True,
+                    )
+                )
+
+    if all_errors:
+        for err in all_errors:
+            print(f"ERRO: {err}", file=sys.stderr)
         return 1
-    print(f"OK: {len(CANONICAL_CONTRACTS)} contratos agievm-abi-v1 validados sem deriva.")
+
+    print(
+        f"OK: {len(EXPECTED_CONTRACTS)} contratos {EXPECTED_SCHEMA_VERSION} "
+        f"e {len(EXPECTED_AGI_CORE_CONTRACTS)} contratos {EXPECTED_AGI_CORE_SCHEMA_VERSION} "
+        f"validados sem drift (agievm-client e agi-core alinhados)."
+    )
     return 0
 
 

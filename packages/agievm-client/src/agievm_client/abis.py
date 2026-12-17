@@ -16,9 +16,17 @@ CANONICAL_CONTRACTS: tuple[str, ...] = (
     "ActionGate",
     "AegisPolicyRegistry",
     "AgiN1GateFacade",
+    "Bls12381VerifierAdapter",
+    "Bn254Groth16Adapter",
     "IChatModel",
+    "IOpenACVerifier",
+    "LeanIMTPlus",
+    "MetacognitiveGate",
     "ModelRegistry",
+    "PqStarkVerifierAdapter",
+    "ProofSchemeRouter",
     "SafetyPlane",
+    "Uni7BridgeReceiver",
     "WavsSgxTeeVerifier",
 )
 
