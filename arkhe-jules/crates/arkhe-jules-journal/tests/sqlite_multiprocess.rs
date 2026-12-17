@@ -1,7 +1,7 @@
 use arkhe_jules_core::ContentHash;
 use arkhe_jules_journal::{
-    AdmissionResult, JournalError, LeaseToken, ReconciliationCommitProof, SessionPromotionProof,
-    SqliteJournal, Status,
+    AdmissionResult, JournalError, LeaseToken, ReconciliationCommitProof, ReviewPromotionProof,
+    SessionPromotionProof, SqliteJournal, Status,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -30,7 +30,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
 
     let journal = SqliteJournal::open(&path).unwrap();
     assert_eq!(journal.journal_mode().unwrap().to_lowercase(), "wal");
-    assert_eq!(journal.schema_version().unwrap(), 4);
+    assert_eq!(journal.schema_version().unwrap(), 5);
 
     let op = ContentHash::hash(b"op-wal-1");
     let params = ContentHash::hash(b"params-wal-1");
@@ -62,7 +62,7 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
     // Re-open to verify durability and idempotent migrations.
     drop(journal);
     let reopened = SqliteJournal::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     let entry = reopened.get_entry(&op).unwrap().unwrap();
     assert_eq!(entry.status, Status::InFlight);
     assert_eq!(entry.lease_id.as_deref(), Some("lease-1"));
@@ -100,12 +100,28 @@ fn sqlite_journal_uses_wal_mode_and_applies_forward_migrations() {
         reopened.admit_operation(op, params).unwrap(),
         AdmissionResult::AwaitingReview { .. }
     ));
+    let promo_clearance = ContentHash::hash(b"promo-clearance-mp-1");
+    let promo_payload = br#"{"SafetyClearance":{"mp":1}}"#;
+    let wrong_promo_proof =
+        ReviewPromotionProof::for_test(op, wrong_lease.clone(), policy, promo_clearance);
+    let ok_promo_proof =
+        ReviewPromotionProof::for_test(op, lease_1.clone(), policy, promo_clearance);
     assert!(matches!(
-        reopened.promote_to_completed(op, "wrong-lease", policy, b"{\"promoted\":true}".to_vec()),
+        reopened.promote_to_completed(
+            op,
+            &wrong_promo_proof,
+            promo_payload,
+            b"{\"promoted\":true}".to_vec()
+        ),
         Err(JournalError::LeaseMismatch { .. })
     ));
     reopened
-        .promote_to_completed(op, "lease-1", policy, b"{\"promoted\":true}".to_vec())
+        .promote_to_completed(
+            op,
+            &ok_promo_proof,
+            promo_payload,
+            b"{\"promoted\":true}".to_vec(),
+        )
         .unwrap();
     assert_eq!(reopened.get_status(&op).unwrap(), Some(Status::Completed));
     assert_eq!(

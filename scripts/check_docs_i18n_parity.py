@@ -161,10 +161,11 @@ def is_manifest_sealed(doc: dict) -> bool:
 
 def collect_sealed_paths(
     root: Path,
-) -> tuple[dict[str, list[str]], dict[str, list[tuple[str, str]]]]:
-    """Collect immutable metadata paths and sealed artifact hashes from arkhe-t*/T*.json."""
+) -> tuple[dict[str, list[str]], dict[str, list[tuple[str, str]]], dict[tuple[str, str], set[str]]]:
+    """Collect immutable metadata paths, sealed artifact hashes, and formal supersessions from arkhe-t*/T*.json."""
     immutable_meta_paths: dict[str, list[str]] = {}
     sealed_artifacts: dict[str, list[tuple[str, str]]] = {}
+    superseded_by_sha: dict[tuple[str, str], set[str]] = {}
 
     for manifest_file in sorted(root.glob("arkhe-t*/T*.json")):
         if not manifest_file.is_file():
@@ -190,6 +191,7 @@ def collect_sealed_paths(
                 if norm:
                     immutable_meta_paths.setdefault(norm, []).append(manifest_rel)
 
+        manifest_art_shas: dict[str, str] = {}
         for artifact in data.get("artifacts") or []:
             art_path = artifact.get("path")
             art_sha = artifact.get("sha256")
@@ -200,8 +202,28 @@ def collect_sealed_paths(
                 norm = normalize_relative(manifest_dir, raw_path)
                 if norm:
                     sealed_artifacts.setdefault(norm, []).append((manifest_rel, art_sha.lower()))
+                    manifest_art_shas[norm] = art_sha.lower()
 
-    return immutable_meta_paths, sealed_artifacts
+        for entry in data.get("supersedes_artifacts") or []:
+            if not isinstance(entry, dict):
+                continue
+            sp = entry.get("path")
+            pm = entry.get("predecessor_manifest")
+            if not isinstance(sp, str) or not sp.strip() or not isinstance(pm, str) or not pm.strip():
+                continue
+            if CROSS_REPO_RE.match(sp.strip()):
+                continue
+            norm_art = normalize_relative(manifest_dir, sp.strip())
+            norm_pred = normalize_relative(manifest_dir, pm.strip())
+            if not norm_art or not norm_pred or norm_art not in manifest_art_shas:
+                continue
+            sealed_new_sha = manifest_art_shas[norm_art]
+            decl_new_sha = entry.get("new_sha256")
+            if isinstance(decl_new_sha, str) and decl_new_sha.strip().lower() != sealed_new_sha:
+                continue
+            superseded_by_sha.setdefault((norm_art, norm_pred), set()).add(sealed_new_sha)
+
+    return immutable_meta_paths, sealed_artifacts, superseded_by_sha
 
 
 def check_sealed_compatibility(
@@ -210,10 +232,12 @@ def check_sealed_compatibility(
     manifest_rel: str,
     immutable_meta_paths: dict[str, list[str]],
     sealed_artifacts: dict[str, list[tuple[str, str]]],
+    superseded_by_sha: dict[tuple[str, str], set[str]] | None = None,
 ) -> list[tuple[str, int, str]]:
-    """Reject sealed paths in i18n-manifest.json whose SHA-256 diverges from T0/T1/T2."""
+    """Reject sealed paths in i18n-manifest.json whose SHA-256 diverges from active sealed manifests."""
     issues: list[tuple[str, int, str]] = []
     norm_doc = posixpath.normpath(doc_rel)
+    sup_map = superseded_by_sha or {}
 
     if norm_doc in immutable_meta_paths:
         owners = ", ".join(sorted(set(immutable_meta_paths[norm_doc])))
@@ -233,16 +257,19 @@ def check_sealed_compatibility(
     doc_path = root / norm_doc
     actual_sha = hashlib.sha256(doc_path.read_bytes()).hexdigest()
     for owner_manifest, expected_sha in sealed_artifacts[norm_doc]:
-        if actual_sha != expected_sha:
-            issues.append(
-                (
-                    manifest_rel,
-                    1,
-                    f"sealed path '{doc_rel}' does not match sealed SHA-256 in '{owner_manifest}' "
-                    f"(expected {expected_sha}, actual {actual_sha}); restore the sealed file "
-                    f"and remove it from '{manifest_rel}'",
-                )
+        if actual_sha == expected_sha:
+            continue
+        if actual_sha in sup_map.get((norm_doc, owner_manifest), set()):
+            continue
+        issues.append(
+            (
+                manifest_rel,
+                1,
+                f"sealed path '{doc_rel}' does not match sealed SHA-256 in '{owner_manifest}' "
+                f"(expected {expected_sha}, actual {actual_sha}); restore the sealed file "
+                f"and remove it from '{manifest_rel}'",
             )
+        )
     return issues
 
 
@@ -283,7 +310,7 @@ def main() -> int:
     mode = args.mode or manifest.get("mode", "warn")
     pairs = manifest.get("pairs", [])
     issues: list[tuple[str, int, str]] = []
-    immutable_meta_paths, sealed_artifacts = collect_sealed_paths(repo_root)
+    immutable_meta_paths, sealed_artifacts, superseded_by_sha = collect_sealed_paths(repo_root)
 
     for pair in pairs:
         canonical = pair.get("canonical", "")
@@ -298,15 +325,25 @@ def main() -> int:
             issues.append((args.manifest, 1, f"missing mirror file '{mirror}'"))
             continue
 
-        # 0. Sealed manifest hash compatibility (T0/T1/T2)
+        # 0. Sealed manifest hash compatibility (T0/T1/T2/T3)
         issues.extend(
             check_sealed_compatibility(
-                canonical, repo_root, args.manifest, immutable_meta_paths, sealed_artifacts
+                canonical,
+                repo_root,
+                args.manifest,
+                immutable_meta_paths,
+                sealed_artifacts,
+                superseded_by_sha,
             )
         )
         issues.extend(
             check_sealed_compatibility(
-                mirror, repo_root, args.manifest, immutable_meta_paths, sealed_artifacts
+                mirror,
+                repo_root,
+                args.manifest,
+                immutable_meta_paths,
+                sealed_artifacts,
+                superseded_by_sha,
             )
         )
 

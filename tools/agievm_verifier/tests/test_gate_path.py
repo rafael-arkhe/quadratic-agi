@@ -81,6 +81,7 @@ from agievm_verifier.abi import (
 )
 from agievm_verifier.client import (
     ReceiptVerificationError,
+    verify_htn_causal_chain,
     verify_offline_mmr_bundle,
     verify_stage0_receipt,
     verify_stage1_receipts,
@@ -983,32 +984,60 @@ def test_safety_plane_contract_selectors_fake_and_real(
 ) -> None:
     """Teste de contrato parametrizado (passo 3a) validando seletores fake e real no manifesto."""
     verified = verify_pinned_abis()
-    assert len(verified) == 7
-    assert "SafetyPlane" in verified
+    assert len(verified) == 15
+    assert {
+        "ActionGate",
+        "AegisPolicyRegistry",
+        "AgiN1GateFacade",
+        "Bls12381VerifierAdapter",
+        "Bn254Groth16Adapter",
+        "IChatModel",
+        "IOpenACVerifier",
+        "LeanIMTPlus",
+        "MetacognitiveGate",
+        "ModelRegistry",
+        "PqStarkVerifierAdapter",
+        "ProofSchemeRouter",
+        "SafetyPlane",
+        "Uni7BridgeReceiver",
+        "WavsSgxTeeVerifier",
+    } == set(verified.keys())
     assert ACTION_RECEIPT_ANCHORED_TOPIC == keccak256(
         b"ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
     )
 
     if contract_mode == "fake_stub":
-        assert selector_from_abi("SafetyPlane", "isActionAllowed") == expected_selector
+        assert (
+            selector_from_abi(
+                "SafetyPlane",
+                "isActionAllowed",
+                input_types=("bytes32", "bytes32"),
+            )
+            == expected_selector
+        )
     else:
         assert SELECTOR_EVALUATE_ACTION == expected_selector
-        assert selector_from_abi("SafetyPlane", "evaluateAction") == expected_selector
+        assert (
+            selector_from_abi(
+                "SafetyPlane",
+                "evaluateAction",
+                input_types=("bytes32", "bytes32", "bytes32"),
+            )
+            == expected_selector
+        )
         abi_entries = load_contract_abi("SafetyPlane")
         eval_entries = [e for e in abi_entries if e.get("name") == "evaluateAction"]
-        assert len(eval_entries) == 1
-        assert [i["type"] for i in eval_entries[0]["inputs"]] == [
-            "bytes32",
-            "bytes32",
-            "bytes32",
-        ]
+        eval_input_sigs = {tuple(i["type"] for i in e["inputs"]) for e in eval_entries}
+        assert ("bytes32", "bytes32", "bytes32") in eval_input_sigs
 
 
 def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
     """Teste de costura (passo 3b) garantindo derivação dos seletores Stage 0 + V2 via manifesto."""
-    assert selector_from_abi("SafetyPlane", "evaluateAction") == function_selector(
-        "evaluateAction(bytes32,bytes32,bytes32)"
-    )
+    assert selector_from_abi(
+        "SafetyPlane",
+        "evaluateAction",
+        input_types=("bytes32", "bytes32", "bytes32"),
+    ) == function_selector("evaluateAction(bytes32,bytes32,bytes32)")
     assert selector_from_abi(
         "ActionGate",
         "executeAction",
@@ -1030,6 +1059,13 @@ def test_seam_agievm_verifier_stage3_manifest_selectors() -> None:
     assert ACTION_RECEIPT_V2_ANCHORED_TOPIC == keccak256(
         b"ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32)"
     )
+    for contract_name in (
+        "Uni7BridgeReceiver",
+        "ProofSchemeRouter",
+        "Bn254Groth16Adapter",
+        "WavsSgxTeeVerifier",
+    ):
+        assert len(load_contract_abi(contract_name)) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -1519,3 +1555,148 @@ def test_s3_mode_offline_mmr_blake3_vectors_and_cli(tmp_path: Path) -> None:
     bad_bundle["onchain_root"] = bytes_to_hex(keccak256(b"wrong-root"))
     with pytest.raises(ReceiptVerificationError, match="mmr_root_mismatch"):
         verify_offline_mmr_bundle(bad_bundle)
+
+
+def test_s3_mode_stage3_v2_htn_receipt_metadata_and_chain_reconstruction(tmp_path: Path) -> None:
+    """Valida decodificação de `planId`, `stepIndex`, `parentReceiptHash` e reconstrução causal HTN."""
+    plan_id = keccak256(b"plan-htn-external-verifier-001")
+    reply_hash = keccak256(DEFAULT_REPLY)
+
+    seed0 = keccak256(b"htn-seed-step-0")
+    prop0 = keccak256(b"htn-proposal-step-0")
+    r0_hash = compute_receipt_hash_v2(
+        proposal_hash=prop0,
+        model_id=MODEL_ID,
+        nonce=1,
+        chat_seed=seed0,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        plan_id=plan_id,
+        step_index=0,
+        parent_receipt_hash=ZERO_BYTES32,
+    )
+    ev0 = ActionReceiptV2AnchoredEvent(
+        receipt_hash=r0_hash,
+        proposal_hash=prop0,
+        model_id=MODEL_ID,
+        nonce=1,
+        chat_seed=seed0,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=0,
+        action_type=0,
+        dapp_name="",
+        skill_id=ZERO_BYTES32,
+        skill_hash=ZERO_BYTES32,
+        proof_scheme_id=ZERO_BYTES32,
+        proof_digest=ZERO_BYTES32,
+        plan_id=plan_id,
+        step_index=0,
+        parent_receipt_hash=ZERO_BYTES32,
+        emitter=GATE_ADDR,
+    )
+
+    seed1 = keccak256(b"htn-seed-step-1")
+    prop1 = keccak256(b"htn-proposal-step-1")
+    r1_hash = compute_receipt_hash_v2(
+        proposal_hash=prop1,
+        model_id=MODEL_ID,
+        nonce=2,
+        chat_seed=seed1,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        plan_id=plan_id,
+        step_index=1,
+        parent_receipt_hash=r0_hash,
+    )
+    ev1 = ActionReceiptV2AnchoredEvent(
+        receipt_hash=r1_hash,
+        proposal_hash=prop1,
+        model_id=MODEL_ID,
+        nonce=2,
+        chat_seed=seed1,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=0,
+        action_type=0,
+        dapp_name="",
+        skill_id=ZERO_BYTES32,
+        skill_hash=ZERO_BYTES32,
+        proof_scheme_id=ZERO_BYTES32,
+        proof_digest=ZERO_BYTES32,
+        plan_id=plan_id,
+        step_index=1,
+        parent_receipt_hash=r0_hash,
+        emitter=GATE_ADDR,
+    )
+
+    log0 = encode_action_receipt_v2_anchored_log(ev0, GATE_ADDR)
+    log1 = encode_action_receipt_v2_anchored_log(ev1, GATE_ADDR)
+    decoded0 = decode_action_receipt_v2_anchored_log(log0)
+    decoded1 = decode_action_receipt_v2_anchored_log(log1)
+
+    ok_chain, errors = verify_htn_causal_chain([decoded0, decoded1], expected_plan_id=plan_id)
+    assert ok_chain is True, errors
+    assert errors == []
+
+    # Cadeia com parentReceiptHash quebrado deve falhar
+    broken_ev1 = ActionReceiptV2AnchoredEvent(
+        **{**decoded1.__dict__, "parent_receipt_hash": keccak256(b"wrong-parent")}
+    )
+    ok_broken, broken_errors = verify_htn_causal_chain(
+        [decoded0, broken_ev1], expected_plan_id=plan_id
+    )
+    assert ok_broken is False
+    assert any("parent_receipt_hash" in err for err in broken_errors)
+
+    tx1 = bytes_to_hex(keccak256(b"tx-htn-step-1"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx1: {
+                "transactionHash": tx1,
+                "blockNumber": "0x30",
+                "status": "0x1",
+                "logs": [log1],
+            },
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        receipt_file = tmp_path / "htn_step1.json"
+        receipt_file.write_text(
+            json.dumps({"tx_hash": tx1, "prompt": PROMPT.decode("utf-8"), "nonce": 2}),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage3",
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        cli_out = json.loads(proc.stdout)
+        assert cli_out["verified"] is True
+        assert cli_out["plan_id"] == bytes_to_hex(plan_id)
+        assert cli_out["step_index"] == 1
+        assert cli_out["parent_receipt_hash"] == bytes_to_hex(r0_hash)

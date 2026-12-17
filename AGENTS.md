@@ -113,32 +113,17 @@ python3 scripts/check_pt_br_locale.py
 python3 scripts/check_telemetry_deps.py
 ```
 
-## Workspace P2P Ativo (`arkhe-agi-p2p/`)
+## Pilha P2P Canônica (`rafael-arkhe/arkhe-chain:p2p/`)
 
-Os 14 crates Rust P2P (L1–L4) e os 5 serviços P2P (`omninode`, `hyperspace-node`, `governance-sidecar`, `l4-governance-gateway`, `petals-relay`) são mantidos de forma canônica em `arkhe-agi-p2p/` neste repositório (`rafael-arkhe/quadratic-agi:arkhe-agi-p2p`, licença `MIT`), conforme `architecture-registry.toml`, com CI ativo em `.github/workflows/p2p-ci.yml`, `.github/workflows/l1-consensus.yml` e `.github/workflows/l4-governance.yml`. A propriedade dos contratos Solidity P2P permanece exclusivamente em `rafael-arkhe/arkhe-chain:contracts/p2p`.
+A pilha P2P L1–L4, os crates `arkhe-ann-spec`/`arkhe-ann-py` e os contratos Solidity P2P foram consolidados em **`rafael-arkhe/arkhe-chain:p2p/`** como fonte canônica única. Não recrie workspaces ou contratos P2P em `quadratic-agi` (rejeitado fail-closed por `.github/workflows/architecture-registry-guard.yml`).
 
-## Verificação em Camadas (`p2p-ci`)
-
-Workflow de CI: `.github/workflows/p2p-ci.yml` (`working-directory: arkhe-agi-p2p`).
-
-### Portão Rápido de Pull Request (`rust-check` e `ts-check`, bloqueantes)
-
-Antes de abrir um pull request que altere `arkhe-agi-p2p/**`, execute localmente as verificações determinísticas de Rust e TypeScript:
+Antes de abrir um pull request que altere `crates/arkhe-mmr/**`, execute localmente as verificações determinísticas de Rust:
 
 ```bash
-cd arkhe-agi-p2p
-
-# Verificações Rust (formatação, clippy, compilação e testes)
+cd crates/arkhe-mmr
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo check --workspace
-cargo test --workspace
-
-# Verificações TypeScript (Turbo lint, build e test)
-pnpm install --no-frozen-lockfile
-pnpm run lint
-pnpm run build
-pnpm run test
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
