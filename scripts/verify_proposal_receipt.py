@@ -171,9 +171,7 @@ AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE = (
     "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
     "uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
 )
-AGI_N1_RECEIPT_SEALED_TOPIC0 = keccak256_hex(
-    AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE.encode("utf-8")
-)
+AGI_N1_RECEIPT_SEALED_TOPIC0 = keccak256_hex(AGI_N1_RECEIPT_SEALED_EVENT_SIGNATURE.encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -578,7 +576,11 @@ def verify_receipt(
                 ("policy_version", policy_version, sealed_log_decoded["policy_version"]),
                 ("evidence_coverage", evidence_coverage, sealed_log_decoded["evidence_coverage"]),
                 ("risk_score", risk_score, sealed_log_decoded["risk_score"]),
-                ("safety_reason_code", safety_reason_code, sealed_log_decoded["safety_reason_code"]),
+                (
+                    "safety_reason_code",
+                    safety_reason_code,
+                    sealed_log_decoded["safety_reason_code"],
+                ),
                 ("safety_veto_hash", safety_veto_hash, sealed_log_decoded["safety_veto_hash"]),
                 ("consent_scope", consent_scope, sealed_log_decoded["consent_scope"]),
                 ("pii_commitment", pii_commitment, sealed_log_decoded["pii_commitment"]),

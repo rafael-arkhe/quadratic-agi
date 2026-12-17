@@ -13,11 +13,57 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agi_core.verifier import assert_copilot_not_loaded, verify_all_stages
+from agi_core.verifier import (
+    assert_copilot_not_loaded,
+    derive_stage0_receipt_hash,
+    verify_all_stages,
+)
 
 
 def _h(seed: str) -> str:
     return "0x" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _build_stage0_receipt(
+    *,
+    seed: str,
+    decision_code: str,
+    safety_approved: bool,
+    safety_reason_code: str,
+    safety_veto_hash: str,
+    risk_score: int,
+    evidence_coverage: int,
+    dependency_unavailable: bool = False,
+) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "chain_id": 31337,
+        "gate_address": "0x" + "11" * 20,
+        "proposal_hash": _h(f"proposal-{seed}"),
+        "model_id": _h("model-arkhe-agi-n1-1.0.0"),
+        "model_name": "arkhe-agi-n1",
+        "model_version": "1.0.0",
+        "policy_id": _h("policy-agi-n1-stage0-v1"),
+        "policy_version": "2026.01-stage0",
+        "context_hash": _h(f"context-{seed}"),
+        "evidence_coverage": evidence_coverage,
+        "evidence_refs_count": 1,
+        "risk_score": risk_score,
+        "signature_valid": True,
+        "safety_plane_decision": {
+            "approved": safety_approved,
+            "reason_code": safety_reason_code,
+            "veto_hash": safety_veto_hash,
+        },
+        "decision_code": decision_code,
+        "consent_scope": _h("consent-n1-atendimento-v1"),
+        "pii_commitment": _h(f"pii-{seed}"),
+        "regulatory_trail_hash": _h(f"trail-{seed}"),
+        "pinned_model_id": _h("pinned-arkhe-agi-n1-1.0.0"),
+    }
+    if dependency_unavailable:
+        receipt["dependency_unavailable"] = True
+    receipt["receipt_hash"] = derive_stage0_receipt_hash(receipt)
+    return receipt
 
 
 def build_reference_bundle() -> dict[str, Any]:
@@ -51,41 +97,34 @@ def build_reference_bundle() -> dict[str, Any]:
 
     return {
         "stage0_receipts": [
-            {
-                "model_name": "arkhe-agi-n1",
-                "model_version": "1.0.0",
-                "signature_valid": True,
-                "safety_plane_decision": {
-                    "approved": True,
-                    "veto_hash": "0x" + "00" * 32,
-                },
-                "risk_score": 2500,
-                "evidence_coverage": 9000,
-                "evidence_refs_count": 1,
-                "decision_code": "APPROVED",
-                "receipt_hash": _h("stage0-approved"),
-            },
-            {
-                "model_name": "arkhe-agi-n1",
-                "model_version": "1.0.0",
-                "signature_valid": True,
-                "safety_plane_decision": {
-                    "approved": False,
-                    "veto_hash": _h("veto-001"),
-                },
-                "risk_score": 9200,
-                "evidence_coverage": 9000,
-                "evidence_refs_count": 1,
-                "decision_code": "REJECTED_SAFETY_VETO",
-                "receipt_hash": _h("stage0-veto"),
-            },
-            {
-                "model_name": "arkhe-agi-n1",
-                "model_version": "1.0.0",
-                "dependency_unavailable": True,
-                "decision_code": "REJECTED_INDETERMINATE",
-                "receipt_hash": _h("stage0-indeterminate"),
-            },
+            _build_stage0_receipt(
+                seed="stage0-approved",
+                decision_code="APPROVED",
+                safety_approved=True,
+                safety_reason_code=_h("safety-approved"),
+                safety_veto_hash="0x" + "00" * 32,
+                risk_score=2500,
+                evidence_coverage=9000,
+            ),
+            _build_stage0_receipt(
+                seed="stage0-veto",
+                decision_code="REJECTED_SAFETY_VETO",
+                safety_approved=False,
+                safety_reason_code=_h("safety-veto"),
+                safety_veto_hash=_h("veto-001"),
+                risk_score=9200,
+                evidence_coverage=9000,
+            ),
+            _build_stage0_receipt(
+                seed="stage0-indeterminate",
+                decision_code="REJECTED_INDETERMINATE",
+                safety_approved=False,
+                safety_reason_code=_h("safety-indeterminate"),
+                safety_veto_hash="0x" + "00" * 32,
+                risk_score=2500,
+                evidence_coverage=9000,
+                dependency_unavailable=True,
+            ),
         ],
         "stage1_episodes": [
             {
