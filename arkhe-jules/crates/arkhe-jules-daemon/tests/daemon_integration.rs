@@ -4336,3 +4336,151 @@ async fn reconcile_sweep_preserves_active_admitted_and_custom_admitted_ttl() {
         Some(Status::Completed)
     );
 }
+
+#[tokio::test]
+async fn dispatch_halts_fail_closed_on_shadow_divergence_before_create_session() {
+    use arkhe_jules_daemon::{
+        DeterministicShadowEvaluator, ShadowActionRequest, ShadowBackend, ShadowEffectSnapshot,
+        ShadowEvalError, SHADOW_EVAL_BACKEND_ERROR_CODE, SHADOW_EVAL_DIVERGENCE_CODE,
+    };
+
+    struct DivergentShadowBackend;
+
+    #[async_trait]
+    impl ShadowBackend for DivergentShadowBackend {
+        fn name(&self) -> &str {
+            "mock-divergent-shadow"
+        }
+
+        async fn simulate(
+            &self,
+            request: &ShadowActionRequest,
+        ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+            let mut simulated = request.expected_effect.clone();
+            simulated.digest = "e".repeat(64);
+            simulated
+                .modified_targets
+                .push("fs:/unauthorized/egress".into());
+            Ok(simulated)
+        }
+    }
+
+    struct FailingShadowBackend;
+
+    #[async_trait]
+    impl ShadowBackend for FailingShadowBackend {
+        fn name(&self) -> &str {
+            "mock-failing-shadow"
+        }
+
+        async fn simulate(
+            &self,
+            _request: &ShadowActionRequest,
+        ) -> Result<ShadowEffectSnapshot, ShadowEvalError> {
+            Err(ShadowEvalError::Timeout {
+                timeout_ms: 500,
+                detail: "KVM air-gapped excedeu tempo limite".into(),
+            })
+        }
+    }
+
+    // 1. Divergência de efeito sombra bloqueia create_session e grava falha fail-closed no journal.
+    let env_div = TestEnv::new("shadow-divergence");
+    let base_service = env_div
+        .build_service_with_options(
+            env_div.executor.clone(),
+            Some(env_div.default_safety_plane()),
+            ReviewPolicy::default(),
+        )
+        .await
+        .expect("build service");
+    let service = Arc::try_unwrap(base_service)
+        .ok()
+        .expect("exclusive service")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            DivergentShadowBackend,
+        ))));
+
+    let repo = "rafael-arkhe/quadratic-agi";
+    let branch = "main";
+    let prompt = "aplicar correção segura com revisão";
+    let approval = env_div.sign_approval(repo, branch, prompt, APPROVER_ID, &env_div.approver_key);
+    let intent = TestEnv::build_intent(repo, branch, prompt, None);
+    let op_id = intent.operation_id();
+
+    let resp = service
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval],
+        })
+        .await;
+
+    match &resp {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, SHADOW_EVAL_DIVERGENCE_CODE);
+            assert!(
+                message.contains("FAIL_CLOSED"),
+                "mensagem deve indicar FAIL_CLOSED, recebido: {message}"
+            );
+        }
+        other => panic!("esperava DaemonResponse::Error por divergência sombra, obtido: {other:?}"),
+    }
+    assert_eq!(
+        env_div.executor.dispatches(),
+        0,
+        "executor.create_session não pode ser chamado quando a avaliação sombra diverge"
+    );
+
+    let sqlite_div = SqliteJournal::open(&env_div.journal_path).unwrap();
+    assert_eq!(sqlite_div.get_status(&op_id).unwrap(), Some(Status::Failed));
+
+    // 2. Timeout/erro de backend sombra falha fechado e bloqueia create_session.
+    let env_err = TestEnv::new("shadow-backend-error");
+    let base_service_err = env_err
+        .build_service_with_options(
+            env_err.executor.clone(),
+            Some(env_err.default_safety_plane()),
+            ReviewPolicy::default(),
+        )
+        .await
+        .expect("build service");
+    let service_err = Arc::try_unwrap(base_service_err)
+        .ok()
+        .expect("exclusive service")
+        .with_shadow_evaluator(Arc::new(DeterministicShadowEvaluator::new(Arc::new(
+            FailingShadowBackend,
+        ))));
+
+    let approval_err =
+        env_err.sign_approval(repo, branch, prompt, APPROVER_ID, &env_err.approver_key);
+    let resp_err = service_err
+        .handle_run_session(RunSessionRequest {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            idempotency_key: None,
+            approvals: vec![approval_err],
+        })
+        .await;
+
+    match &resp_err {
+        DaemonResponse::Error { code, message } => {
+            assert_eq!(code, SHADOW_EVAL_BACKEND_ERROR_CODE);
+            assert!(message.contains("FAIL_CLOSED"));
+        }
+        other => {
+            panic!("esperava DaemonResponse::Error por falha de backend sombra, obtido: {other:?}")
+        }
+    }
+    assert_eq!(
+        env_err.executor.dispatches(),
+        0,
+        "executor.create_session não pode ser chamado quando o backend sombra falha"
+    );
+
+    let sqlite_err = SqliteJournal::open(&env_err.journal_path).unwrap();
+    assert_eq!(sqlite_err.get_status(&op_id).unwrap(), Some(Status::Failed));
+}
