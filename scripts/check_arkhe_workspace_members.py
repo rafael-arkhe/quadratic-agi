@@ -38,10 +38,11 @@ def _resolve_member_manifests(
     normalized_exclude: list[str],
 ) -> list[tuple[str, Path]]:
     resolved: dict[str, Path] = {}
+    ws_resolved = workspace_dir.resolve()
     for pattern in normalized_members:
         if any(ch in pattern for ch in "*?["):
             for candidate in sorted(workspace_dir.glob(pattern)):
-                if not candidate.is_dir():
+                if not candidate.is_dir() or candidate.resolve() == ws_resolved:
                     continue
                 rel_path = candidate.relative_to(workspace_dir).as_posix()
                 if any(fnmatch.fnmatch(rel_path, excl) for excl in normalized_exclude):
@@ -50,17 +51,20 @@ def _resolve_member_manifests(
                 if manifest.is_file():
                     resolved[rel_path] = manifest
         else:
-            manifest = workspace_dir / pattern / "Cargo.toml"
+            candidate = workspace_dir / pattern
+            if candidate.resolve() == ws_resolved:
+                continue
+            manifest = candidate / "Cargo.toml"
             if manifest.is_file():
                 resolved[pattern] = manifest
     return sorted(resolved.items())
 
 
-def _validate_workspace_config(
+def _collect_workspace_structure_errors(
     workspace_dir: Path,
     normalized_members: list[str],
     normalized_exclude: list[str],
-) -> None:
+) -> list[str]:
     errors: list[str] = []
 
     duplicate_members = _find_duplicates(normalized_members)
@@ -92,6 +96,42 @@ def _validate_workspace_config(
             + ", ".join(nested_workspaces)
         )
 
+    return errors
+
+
+def validate_workspace_structure(workspace_dir: Path) -> list[str]:
+    """Valida a integridade estrutural de `[workspace]` em `Cargo.toml`.
+
+    Verifica:
+    1. Ausência de entradas duplicadas em `workspace.members` e `workspace.exclude`.
+    2. Ausência de sobreposição entre `workspace.members` e `workspace.exclude`.
+    3. Ausência de seção `[workspace]` aninhada em qualquer crate listada em `workspace.members`.
+    """
+    manifest_path = workspace_dir / "Cargo.toml"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Manifesto do workspace não encontrado: {manifest_path}")
+
+    data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    workspace = data.get("workspace", {})
+    raw_members = workspace.get("members", [])
+    raw_exclude = workspace.get("exclude", [])
+
+    normalized_members = [_normalize_entry(item) for item in raw_members]
+    normalized_exclude = [_normalize_entry(item) for item in raw_exclude]
+
+    return _collect_workspace_structure_errors(
+        workspace_dir, normalized_members, normalized_exclude
+    )
+
+
+def _validate_workspace_config(
+    workspace_dir: Path,
+    normalized_members: list[str],
+    normalized_exclude: list[str],
+) -> None:
+    errors = _collect_workspace_structure_errors(
+        workspace_dir, normalized_members, normalized_exclude
+    )
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -140,9 +180,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERRO: {exc}", file=sys.stderr)
         return 1
 
+    manifest_display = workspace_dir / "Cargo.toml"
     crates_display = workspace_dir / ARKHE_CRATES_SUBDIR
     if missing_crates:
-        manifest_display = workspace_dir / "Cargo.toml"
         print(
             f"ERRO: crate(s) em '{crates_display}' ausente(s) de "
             f"workspace.members ou workspace.exclude em '{manifest_display}':",
@@ -154,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: todos os {len(all_crates)} membros de '{crates_display}' "
-        f"estão declarados em '{workspace_dir / 'Cargo.toml'}'."
+        f"estão declarados sem conflitos estruturais em '{manifest_display}'."
     )
     return 0
 

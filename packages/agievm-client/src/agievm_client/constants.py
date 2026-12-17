@@ -64,3 +64,9 @@ class ReasonCodes:
 DEFAULT_GATE_VERSION: bytes = _keccak_str("agievm-stage3-v1.5.0")
 DEFAULT_POLICY_ID: bytes = _keccak_str("policy-stage3-default")
 DEFAULT_MODEL_ID: bytes = _keccak_str("chatevm-mock-v0")
+
+# Flags de capacidade de `ActionGate.executeRequestV2` (alinhadas a `ActionGate.sol`).
+CAP_SKILL_PIN: int = 1 << 0
+CAP_TYPED_ACTION: int = 1 << 1
+CAP_PROOF_ENVELOPE: int = 1 << 2
+CAP_DUAL_FACTOR_BN254_TEE: int = 1 << 3

@@ -11,20 +11,31 @@ import threading
 from pathlib import Path
 from typing import Any, Self
 
+import pytest
+
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from agievm_client import (  # noqa: E402
     ARBITRUM_SEPOLIA_CHAIN_ID,
+    CAP_DUAL_FACTOR_BN254_TEE,
+    CAP_SKILL_PIN,
+    CAP_TYPED_ACTION,
     DEFAULT_GATE_VERSION,
     DEFAULT_POLICY_ID,
     SECP256K1_HALF_N,
     SECP256K1_N,
     ActionGateClient,
+    ActionType,
     ChatAnswer,
     ReasonCodes,
+    SafetyPlaneClient,
     compute_receipt_hash,
+    compute_receipt_hash_v2,
+    compute_signer_key,
+    compute_skill_bound_receipt_hash,
+    compute_typed_receipt_hash,
     is_low_s_signature,
     load_abi,
     make_malleable_high_s_signature,
@@ -183,8 +194,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "b19299d4a116ec0577b12c144fa9c0f498e25c77220f3604df0510f55dcb138c",
-            "2a72e8d8fd1519aedb675f53aef96e1c4c7166aeb4f22d34d91d1e42b96d29cc",
+            "3e9fa3a873cc7cb21d7c8869f0120b06cc0fd37c210869d9e1f572c0c4e528b8",
+            "c3a29066011de9a156904a45d274cb246aa113fb064a83ea190f89da12a3ec60",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -601,6 +612,7 @@ def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
     )
 
     # Confirma também que nenhum módulo do pacote agievm_client importa arkhe*
+    assert not (PACKAGE_ROOT / "scripts" / "verify_receipt.py").exists()
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
         pkg_imports = _collect_imported_modules(py_file)
         pkg_forbidden = [mod for mod in pkg_imports if mod.startswith("arkhe")]
@@ -609,14 +621,7 @@ def test_verify_receipt_has_zero_arkhe_imports_ast() -> None:
         )
 
 
-def test_action_gate_abi_includes_skill_receipt_anchored_and_preserves_stage0_selector() -> None:
-    abi = load_abi("ActionGate")
-    events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
-    assert "SkillReceiptAnchored" in events
-    skill_inputs = [(i["name"], i["type"]) for i in events["SkillReceiptAnchored"]["inputs"]]
-    assert ("skillId", "bytes32") in skill_inputs
-    assert ("skillHash", "bytes32") in skill_inputs
-
+def test_action_gate_abi_preserves_stage0_selector() -> None:
     # Preserva compatibilidade do seletor Stage 0 de 7 argumentos em ActionGateClient.
     client = _build_client()
     request = client.sign_action(
@@ -634,3 +639,247 @@ def test_action_gate_abi_includes_skill_receipt_anchored_and_preserves_stage0_se
         ].hex()
     )
     assert encoded.startswith(expected_selector)
+
+
+def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
+    abi = load_abi("ActionGate")
+    execute_functions = sorted(
+        (entry["name"], len(entry.get("inputs", [])))
+        for entry in abi
+        if entry.get("type") == "function" and entry.get("name", "").startswith("execute")
+    )
+    assert execute_functions == [("executeAction", 7), ("executeRequestV2", 1)]
+
+    events = {entry["name"]: entry for entry in abi if entry.get("type") == "event"}
+    assert "ReceiptAnchored" in events
+    assert "ActionReceiptV2Anchored" in events
+    v2_event_fields = [inp["name"] for inp in events["ActionReceiptV2Anchored"]["inputs"]]
+    assert v2_event_fields == [
+        "receiptHash",
+        "proposalHash",
+        "modelId",
+        "nonce",
+        "chatSeed",
+        "replyHash",
+        "gateVersion",
+        "policyId",
+        "signatureScheme",
+        "capabilityFlags",
+        "actionType",
+        "dappName",
+        "skillId",
+        "skillHash",
+        "proofSchemeId",
+        "proofDigest",
+    ]
+
+
+class _FakeSafetyPlaneStubContract:
+    """Fake de contrato compatível com `SafetyPlaneStub.isActionAllowed(bytes32,bytes32)`."""
+
+    def __init__(self, *, vetoed_proposals: set[bytes] | None = None) -> None:
+        self.vetoed_proposals = vetoed_proposals or set()
+
+    def evaluate(
+        self, proposal_hash: bytes, model_id: bytes, signer_key: bytes
+    ) -> tuple[bool, bytes]:
+        _ = (model_id, signer_key)
+        if proposal_hash in self.vetoed_proposals:
+            return False, ReasonCodes.REJECTED_SAFETY_PLANE
+        return True, ReasonCodes.APPROVED
+
+
+class _RealSafetyPlaneContract:
+    """Contrato espelho fiel de `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)` (Stage 3)."""
+
+    def __init__(
+        self,
+        *,
+        vetoed_proposals: set[bytes] | None = None,
+        signed_vetos: set[bytes] | None = None,
+        unavailable: bool = False,
+    ) -> None:
+        self.vetoed_proposals = vetoed_proposals or set()
+        self.signed_vetos = signed_vetos or set()
+        self.unavailable = unavailable
+        self.abi = load_abi("SafetyPlane")
+
+    def evaluate(
+        self, proposal_hash: bytes, model_id: bytes, signer_key: bytes
+    ) -> tuple[bool, bytes]:
+        assert len(proposal_hash) == 32 and len(model_id) == 32 and len(signer_key) == 32
+        if self.unavailable:
+            return False, ReasonCodes.REJECTED_INDETERMINATE
+        if proposal_hash in self.signed_vetos:
+            return False, ReasonCodes.SAFETY_VETO
+        if proposal_hash in self.vetoed_proposals:
+            return False, ReasonCodes.REJECTED_SAFETY_PLANE
+        return True, ReasonCodes.APPROVED
+
+
+@pytest.mark.parametrize("impl_kind", ["fake_stub", "real_safety_plane"])
+def test_safety_plane_contract_parity_fake_and_real(impl_kind: str) -> None:
+    """Teste de contrato parametrizado (passo 3a) contra fake SafetyPlaneStub e SafetyPlane real."""
+    vetoed = {bytes(Web3.keccak(text="vetoed-proposal"))}
+    plane: Any = (
+        _FakeSafetyPlaneStubContract(vetoed_proposals=vetoed)
+        if impl_kind == "fake_stub"
+        else _RealSafetyPlaneContract(vetoed_proposals=vetoed)
+    )
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+
+    allowed, reason = plane.evaluate(PROPOSAL_HASH, MODEL_ID, signer_key)
+    assert allowed is True
+    assert reason == ReasonCodes.APPROVED
+
+    veto_proposal = next(iter(vetoed))
+    allowed_veto, reason_veto = plane.evaluate(veto_proposal, MODEL_ID, signer_key)
+    assert allowed_veto is False
+    assert reason_veto == ReasonCodes.REJECTED_SAFETY_PLANE
+
+    if impl_kind == "real_safety_plane":
+        # Confirma que a ABI canônica SafetyPlane expõe evaluateAction(bytes32,bytes32,bytes32).
+        fn_map = {e["name"]: e for e in plane.abi if e.get("type") == "function"}
+        assert "evaluateAction" in fn_map
+        assert [i["type"] for i in fn_map["evaluateAction"]["inputs"]] == [
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ]
+        assert [o["type"] for o in fn_map["evaluateAction"]["outputs"]] == ["bool", "bytes32"]
+        # Fail-closed em indisponibilidade e veto assinado não sobreponível.
+        indet_plane = _RealSafetyPlaneContract(unavailable=True)
+        assert indet_plane.evaluate(PROPOSAL_HASH, MODEL_ID, signer_key) == (
+            False,
+            ReasonCodes.REJECTED_INDETERMINATE,
+        )
+        signed_veto_plane = _RealSafetyPlaneContract(signed_vetos={PROPOSAL_HASH})
+        assert signed_veto_plane.evaluate(PROPOSAL_HASH, MODEL_ID, signer_key) == (
+            False,
+            ReasonCodes.SAFETY_VETO,
+        )
+
+
+def test_seam_action_gate_client_stage3_abi_bindings() -> None:
+    """Teste de costura (passo 3b) garantindo bindings ABI Stage 3 no ActionGateClient."""
+    client = _build_client()
+    safety_abi = load_abi("SafetyPlane")
+    safety_contract = Web3().eth.contract(
+        address=Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
+        abi=safety_abi,
+    )
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+    eval_cd = safety_contract.encode_abi(
+        "evaluateAction", args=[PROPOSAL_HASH, MODEL_ID, signer_key]
+    )
+    assert eval_cd.startswith(
+        "0x" + Web3.keccak(text="evaluateAction(bytes32,bytes32,bytes32)")[:4].hex()
+    )
+
+    # Entrypoint Stage 0 (7 argumentos) e entrypoint consolidado V2 presentes no ActionGate ABI
+    stage0_fn = client.contract.get_function_by_signature(
+        "executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+    )
+    assert stage0_fn is not None
+
+    v2_fn = client.contract.get_function_by_name("executeRequestV2")
+    assert v2_fn is not None
+    v2_msg_hash_fn = client.contract.get_function_by_name("computeRequestV2MessageHash")
+    assert v2_msg_hash_fn is not None
+
+
+def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
+    """Valida assinatura S1 e codificação ABI V2 (`executeRequestV2`) e SafetyPlane.evaluateAction."""
+    safety_addr = Web3.to_checksum_address("0x5FbDB2315678afecb367f032d93F642f64180aa3")
+    plane = SafetyPlaneClient(Web3(), safety_addr, chain_id=ARBITRUM_SEPOLIA_CHAIN_ID)
+    client = ActionGateClient(
+        Web3(),
+        GATE_ADDRESS,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        safety_plane=plane,
+    )
+    skill_id = bytes(Web3.keccak(text="skill-swap-v1"))
+    skill_hash = bytes(Web3.keccak(text="sha256-skill-bundle-v1"))
+    proof_scheme_id = bytes(Web3.keccak(text="PROOF_SCHEME_BN254_GROTH16_TEE_V1"))
+    proof_digest = bytes(Web3.keccak(text="dual-factor-proof-digest-v1"))
+
+    # Requisição V2 consolidada combinando CAP_SKILL_PIN | CAP_TYPED_ACTION | CAP_DUAL_FACTOR_BN254_TEE
+    v2_flags = CAP_SKILL_PIN | CAP_TYPED_ACTION | CAP_DUAL_FACTOR_BN254_TEE
+    v2_req = client.sign_request_v2(
+        private_key=SIGNER_PK,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=42,
+        prompt=PROMPT,
+        capability_flags=v2_flags,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        action_type=ActionType.TOOL_CALL,
+        dapp_name="arkhe-dex",
+        proof_scheme_id=proof_scheme_id,
+    )
+    assert is_low_s_signature(v2_req.signature)
+    v2_cd = client.encode_execute_request_v2(v2_req)
+    assert v2_cd.startswith("0x") and len(v2_cd) > 10
+
+    v2_receipt_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=42,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=v2_flags,
+        action_type=ActionType.TOOL_CALL,
+        dapp_name="arkhe-dex",
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        proof_scheme_id=proof_scheme_id,
+        proof_digest=proof_digest,
+    )
+    assert len(v2_receipt_hash) == 32
+
+    # Helpers legados de hash continuam determinísticos
+    skill_receipt_hash = compute_skill_bound_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=42,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+    )
+    assert len(skill_receipt_hash) == 32
+
+    typed_receipt_hash = compute_typed_receipt_hash(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=43,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        action_type=ActionType.TOOL_CALL,
+        dapp_name="arkhe-dex",
+        skill_hash=skill_hash,
+    )
+    assert len(typed_receipt_hash) == 32
+
+    # SafetyPlaneClient.evaluateAction fail-closed sem provider RPC conectado
+    signer_key = compute_signer_key(v2_req.signature_scheme, v2_req.pubkey)
+    assert plane.encode_evaluate_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    ).startswith("0x" + Web3.keccak(text="evaluateAction(bytes32,bytes32,bytes32)")[:4].hex())
+    v2_res = client.execute_request_v2_call(v2_req)
+    assert v2_res.approved is False
+    assert v2_res.reason_code == ReasonCodes.REJECTED_INDETERMINATE

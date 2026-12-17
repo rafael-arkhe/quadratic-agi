@@ -17,6 +17,7 @@ from agievm_client.constants import (
 )
 from agievm_client.crypto import (
     compute_message_hash,
+    compute_request_v2_message_hash,
     compute_signed_veto_digest,
     compute_signer_key,
     compute_skill_bound_message_hash,
@@ -96,6 +97,57 @@ class SignedTypedActionRequest:
     signature: bytes
     pubkey: bytes
     signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
+
+
+@dataclass(frozen=True)
+class SignedActionRequestV2:
+    """Requisição S1 versionada (`ActionGate.ActionRequestV2`) assinada com ECDSA `low-s`."""
+
+    proposal_hash: bytes
+    model_id: bytes
+    nonce: int
+    prompt: bytes
+    message_hash: bytes
+    signature: bytes
+    pubkey: bytes
+    signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1
+    capability_flags: int = 0
+    skill_id: bytes = b"\x00" * 32
+    skill_hash: bytes = b"\x00" * 32
+    action_type: ActionType = ActionType.CHAT
+    dapp_name: str = ""
+    proof_scheme_id: bytes = b"\x00" * 32
+    proof_envelope: bytes = b""
+    proof_public_inputs: tuple[bytes, ...] = ()
+    tee_attestation: bytes = b""
+    dual_factor: tuple[
+        tuple[int, int],
+        tuple[tuple[int, int], tuple[int, int]],
+        tuple[int, int],
+        tuple[int, int],
+        bytes,
+    ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b"")
+
+    def as_contract_tuple(self) -> tuple[object, ...]:
+        return (
+            self.proposal_hash,
+            self.model_id,
+            self.nonce,
+            self.prompt,
+            self.signature,
+            self.pubkey,
+            self.signature_scheme,
+            self.capability_flags,
+            self.skill_id,
+            self.skill_hash,
+            int(self.action_type),
+            self.dapp_name,
+            self.proof_scheme_id,
+            self.proof_envelope,
+            list(self.proof_public_inputs),
+            self.tee_attestation,
+            self.dual_factor,
+        )
 
 
 @dataclass(frozen=True)
@@ -211,6 +263,20 @@ class SafetyPlaneClient:
             proposal_hash, model_id
         ).call()
         return bool(allowed), bytes(reason_code)
+
+    def encode_evaluate_action(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        signer_key: bytes,
+    ) -> str:
+        """Codifica calldata S1 para `SafetyPlane.evaluateAction(bytes32,bytes32,bytes32)`."""
+        return str(
+            self.contract.functions.evaluateAction(
+                proposal_hash, model_id, signer_key
+            )._encode_transaction_data()
+        )
 
     def evaluate_action(
         self,
@@ -733,6 +799,126 @@ class ActionGateClient:
             request.pubkey,
             request.signature_scheme,
         ).call()
+        return GateExecutionResult(
+            approved=bool(approved),
+            reason_code=bytes(reason_code),
+            receipt_hash=bytes(receipt_hash),
+            chat_seed=bytes(chat_seed),
+            reply_hash=bytes(reply_hash),
+            reply=bytes(reply),
+        )
+
+    def compute_request_v2_message_hash_local(
+        self,
+        *,
+        proposal_hash: bytes,
+        model_id: bytes,
+        nonce: int,
+        prompt: bytes,
+        capability_flags: int = 0,
+        skill_id: bytes = b"\x00" * 32,
+        skill_hash: bytes = b"\x00" * 32,
+        action_type: ActionType = ActionType.CHAT,
+        dapp_name: str = "",
+        proof_scheme_id: bytes = b"\x00" * 32,
+    ) -> bytes:
+        return compute_request_v2_message_hash(
+            chain_id=self.chain_id,
+            gate_address=self.gate_address,
+            gate_version=self.gate_version,
+            policy_id=self.policy_id,
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            prompt=prompt,
+            capability_flags=capability_flags,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            proof_scheme_id=proof_scheme_id,
+        )
+
+    def sign_request_v2(
+        self,
+        *,
+        private_key: str | bytes,
+        proposal_hash: bytes,
+        model_id: bytes,
+        nonce: int,
+        prompt: bytes,
+        signature_scheme: bytes = ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags: int = 0,
+        skill_id: bytes = b"\x00" * 32,
+        skill_hash: bytes = b"\x00" * 32,
+        action_type: ActionType = ActionType.CHAT,
+        dapp_name: str = "",
+        proof_scheme_id: bytes = b"\x00" * 32,
+        proof_envelope: bytes = b"",
+        proof_public_inputs: tuple[bytes, ...] = (),
+        tee_attestation: bytes = b"",
+        dual_factor: tuple[
+            tuple[int, int],
+            tuple[tuple[int, int], tuple[int, int]],
+            tuple[int, int],
+            tuple[int, int],
+            bytes,
+        ] = ((0, 0), ((0, 0), (0, 0)), (0, 0), (0, 0), b""),
+    ) -> SignedActionRequestV2:
+        """Assina uma requisição S1 versionada (`executeRequestV2`) impondo `low-s` e `v ∈ {27, 28}`."""
+        message_hash = self.compute_request_v2_message_hash_local(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            prompt=prompt,
+            capability_flags=capability_flags,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            proof_scheme_id=proof_scheme_id,
+        )
+        signature, pubkey = sign_message_hash(private_key, message_hash)
+        return SignedActionRequestV2(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=nonce,
+            prompt=prompt,
+            message_hash=message_hash,
+            signature=signature,
+            pubkey=pubkey,
+            signature_scheme=signature_scheme,
+            capability_flags=capability_flags,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            action_type=action_type,
+            dapp_name=dapp_name,
+            proof_scheme_id=proof_scheme_id,
+            proof_envelope=proof_envelope,
+            proof_public_inputs=proof_public_inputs,
+            tee_attestation=tee_attestation,
+            dual_factor=dual_factor,
+        )
+
+    def encode_execute_request_v2(self, request: SignedActionRequestV2) -> str:
+        """Codifica calldata S1 para `ActionGate.executeRequestV2(ActionRequestV2)`."""
+        fn = self.contract.functions.executeRequestV2(request.as_contract_tuple())
+        return str(fn._encode_transaction_data())
+
+    def execute_request_v2_call(self, request: SignedActionRequestV2) -> GateExecutionResult:
+        """Executa `ActionGate.executeRequestV2(ActionRequestV2)` via `eth_call` após `SafetyPlane.evaluateAction`."""
+        allowed, safety_reason = self._check_safety_plane(
+            proposal_hash=request.proposal_hash,
+            model_id=request.model_id,
+            signature_scheme=request.signature_scheme,
+            pubkey=request.pubkey,
+        )
+        if not allowed:
+            return self._rejected_gate_result(safety_reason)
+
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = (
+            self.contract.functions.executeRequestV2(request.as_contract_tuple()).call()
+        )
         return GateExecutionResult(
             approved=bool(approved),
             reason_code=bytes(reason_code),

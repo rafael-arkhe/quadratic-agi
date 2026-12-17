@@ -10,5 +10,5 @@ Este pacote foi reintegrado ao workspace `uv` de `quadratic-agi` **exclusivament
 
 - `agi_core.copilot.schemas`: esquemas tipados para proposta N1 (`N1Proposal`), decisão de segurança (`SafetyDecision`), recibo on-chain (`OnChainReceipt`) e decisão humana (`HumanDecision`), com salvaguardas LGPD e Decreto 13.135/2026.
 - `agi_core.copilot.mock_backend`: gerador determinístico de propostas N1 para cenários aprovados, rejeitados e indeterminados.
-- `agi_core.copilot.propose`: cliente JSON-RPC para `ActionGate` em Anvil consumindo exclusivamente o ABI JSON determinístico (`abi/ActionGate.json`), sem cópias locais de contratos Solidity (`.sol`), com bloqueio fail-closed antes da entrega ao atendente.
+- `agi_core.copilot.propose`: cliente JSON-RPC para `AgiN1GateFacade` em Anvil consumindo exclusivamente o ABI JSON determinístico (`agi_core/abi/AgiN1GateFacade.json` + `agi_core/abi/manifest.json`), sem cópias locais de contratos Solidity (`.sol`), com bloqueio fail-closed antes da entrega ao atendente.
 - Verificação independente: realizada externamente por `scripts/verify_proposal_receipt.py` sem importar `agi_core.copilot`.

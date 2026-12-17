@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_LEASE_TTL_SECS: i64 = 300;
@@ -116,6 +116,29 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     CREATE INDEX IF NOT EXISTS idx_operations_reconcile_lease
         ON operations(reconcile_lease_expires_at)
         WHERE reconcile_owner_id IS NOT NULL AND conflicted = 0;
+    "#,
+    ),
+    (
+        5,
+        "0005_durable_evidence_store",
+        r#"
+    CREATE TABLE IF NOT EXISTS evidence_records (
+        evidence_hash TEXT PRIMARY KEY NOT NULL,
+        payload       BLOB NOT NULL,
+        created_at    INTEGER NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_evidence_records_no_update
+    BEFORE UPDATE ON evidence_records
+    BEGIN
+        SELECT RAISE(ABORT, 'evidence_records is append-only');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_evidence_records_no_delete
+    BEFORE DELETE ON evidence_records
+    BEGIN
+        SELECT RAISE(ABORT, 'evidence_records is append-only');
+    END;
     "#,
     ),
 ];
@@ -1167,12 +1190,11 @@ impl SqliteJournal {
         Ok(true)
     }
 
-    /// Expires stale `Leased` rows (`lease_expires_at <= now_unix_secs`) and stale `Admitted`
-    /// rows (`admitted_expires_at <= now_unix_secs`, or legacy rows with `admitted_expires_at IS NULL`
-    /// and `updated_at <= now_unix_secs - DEFAULT_ADMITTED_TTL_SECS`) cleanly to `Failed`, and
+    /// Expires stale `Leased` rows (`lease_expires_at <= now_unix_secs`) cleanly to `Failed`, and
     /// reclaims expired reconciliation owner leases (`reconcile_lease_expires_at <= now_unix_secs`)
     /// by clearing ownership and incrementing `fencing_epoch`, recording an audit row in
-    /// `journal_events` for each transition.
+    /// `journal_events` for each transition. `Admitted` rows are intentionally preserved for
+    /// `expire_stale_admitted_excluding` so active operations and configured TTLs are honored.
     pub fn expire_stale_leases(
         &self,
         now_unix_secs: i64,
@@ -1180,9 +1202,7 @@ impl SqliteJournal {
         let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let leased_reason = "pre-session lease expired before session creation";
-        let admitted_reason = "admitted operation expired before lease acquisition";
         let owner_reason = "reconciliation owner lease expired";
-        let admission_cutoff = now_unix_secs.saturating_sub(DEFAULT_ADMITTED_TTL_SECS);
 
         struct StaleLeaseRow {
             op_hex: String,
@@ -1212,28 +1232,7 @@ impl SqliteJournal {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
-        let stale_admitted_rows: Vec<StaleLeaseRow> = {
-            let mut stmt = tx.prepare(
-                "SELECT operation_id, lease_id, policy_digest, safety_clearance_hash, pre_dispatch_evidence_digest \
-                 FROM operations \
-                 WHERE conflicted = 0 AND status = 'Admitted' \
-                   AND ((admitted_expires_at IS NOT NULL AND admitted_expires_at <= ?1) \
-                        OR (admitted_expires_at IS NULL AND updated_at <= ?2)) \
-                 ORDER BY created_at ASC",
-            )?;
-            let mapped = stmt.query_map(params![now_unix_secs, admission_cutoff], |row| {
-                Ok(StaleLeaseRow {
-                    op_hex: row.get::<_, String>(0)?,
-                    lease_id: row.get::<_, Option<String>>(1)?,
-                    policy_hex: row.get::<_, Option<String>>(2)?,
-                    clearance_hex: row.get::<_, Option<String>>(3)?,
-                    evidence_hex: row.get::<_, Option<String>>(4)?,
-                })
-            })?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-
-        let mut expired = Vec::with_capacity(stale_leased_rows.len() + stale_admitted_rows.len());
+        let mut expired = Vec::with_capacity(stale_leased_rows.len());
         for StaleLeaseRow {
             op_hex,
             lease_id,
@@ -1269,46 +1268,6 @@ impl SqliteJournal {
                 clearance_hash.as_ref(),
                 evidence_digest.as_ref(),
                 Some(leased_reason),
-                now_unix_secs,
-            )?;
-            expired.push(op_id);
-        }
-
-        for StaleLeaseRow {
-            op_hex,
-            lease_id,
-            policy_hex,
-            clearance_hex,
-            evidence_hex,
-        } in stale_admitted_rows
-        {
-            let op_id = decode_hash(&op_hex, "operation_id")?;
-            let policy_digest = decode_opt_hash(policy_hex, "policy_digest")?;
-            let clearance_hash = decode_opt_hash(clearance_hex, "safety_clearance_hash")?;
-            let evidence_digest = decode_opt_hash(evidence_hex, "pre_dispatch_evidence_digest")?;
-            tx.execute(
-                "UPDATE operations \
-                 SET status = ?2, failure_reason = ?3, admitted_expires_at = NULL, \
-                     reconcile_owner_id = NULL, reconcile_lease_expires_at = NULL, \
-                     updated_at = ?4 \
-                 WHERE operation_id = ?1 AND status = 'Admitted' AND conflicted = 0",
-                params![
-                    op_hex,
-                    status_to_str(Status::Failed),
-                    admitted_reason,
-                    now_unix_secs
-                ],
-            )?;
-            record_event(
-                &tx,
-                &op_hex,
-                Some(Status::Admitted),
-                Status::Failed,
-                lease_id.as_deref(),
-                policy_digest.as_ref(),
-                clearance_hash.as_ref(),
-                evidence_digest.as_ref(),
-                Some(admitted_reason),
                 now_unix_secs,
             )?;
             expired.push(op_id);
@@ -1390,9 +1349,17 @@ impl SqliteJournal {
         self.expire_stale_leases(now_unix_secs())
     }
 
-    /// Expires stale `Admitted` rows whose `updated_at <= now_unix_secs - max_age_secs`
-    /// cleanly to `Failed` (skipping any `operation_id` in `exclude`), recording an
-    /// append-only audit event in `journal_events` for each expired row.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn execute_test_sql(&self, sql: &str) -> Result<(), JournalError> {
+        let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        conn.execute_batch(sql)?;
+        Ok(())
+    }
+
+    /// Expires stale `Admitted` rows whose `admitted_expires_at <= now_unix_secs` or
+    /// `updated_at <= now_unix_secs - max_age_secs` cleanly to `Failed` (skipping any
+    /// `operation_id` in `exclude`), recording an append-only audit event in `journal_events`
+    /// for each expired row.
     pub fn expire_stale_admitted_excluding(
         &self,
         now_unix_secs: i64,
@@ -1414,10 +1381,12 @@ impl SqliteJournal {
             let mut stmt = tx.prepare(
                 "SELECT operation_id, policy_digest, safety_clearance_hash \
                  FROM operations \
-                 WHERE conflicted = 0 AND status = 'Admitted' AND updated_at <= ?1 \
+                 WHERE conflicted = 0 AND status = 'Admitted' \
+                   AND ((admitted_expires_at IS NOT NULL AND admitted_expires_at <= ?1) \
+                        OR updated_at <= ?2) \
                  ORDER BY created_at ASC",
             )?;
-            let mapped = stmt.query_map(params![cutoff], |row| {
+            let mapped = stmt.query_map(params![now_unix_secs, cutoff], |row| {
                 Ok(StaleAdmittedRow {
                     op_hex: row.get::<_, String>(0)?,
                     policy_hex: row.get::<_, Option<String>>(1)?,
@@ -2483,6 +2452,79 @@ fn next_backup_path(legacy_path: &Path) -> PathBuf {
     unreachable!("unbounded sequence always yields an unused backup path")
 }
 
+impl SqliteJournal {
+    /// Appends an immutable evidence record into `evidence_records` using
+    /// `TransactionBehavior::Immediate`. Existing records are preserved verbatim
+    /// (`INSERT OR IGNORE`) and return `Ok(false)`.
+    pub fn insert_evidence_record(
+        &self,
+        evidence_hash: &ContentHash,
+        payload: &[u8],
+    ) -> Result<bool, JournalError> {
+        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let hash_hex = evidence_hash.to_hex();
+        let now = now_unix_secs();
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO evidence_records (evidence_hash, payload, created_at) \
+             VALUES (?1, ?2, ?3)",
+            params![hash_hex, payload, now],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Reads an immutable evidence payload from `evidence_records`.
+    pub fn get_evidence_record(
+        &self,
+        evidence_hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        let conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
+        let hash_hex = evidence_hash.to_hex();
+        let mut stmt =
+            conn.prepare("SELECT payload FROM evidence_records WHERE evidence_hash = ?1")?;
+        let payload = stmt
+            .query_row(params![hash_hex], |row| row.get::<_, Vec<u8>>(0))
+            .optional()?;
+        Ok(payload)
+    }
+}
+
+/// Durable, append-only SQLite-backed evidence store backed by the `evidence_records` table
+/// created in migration `0005_durable_evidence_store`.
+#[derive(Clone)]
+pub struct SqliteEvidenceStore {
+    journal: Arc<SqliteJournal>,
+}
+
+impl SqliteEvidenceStore {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, JournalError> {
+        Ok(Self {
+            journal: Arc::new(SqliteJournal::open(path)?),
+        })
+    }
+
+    pub fn from_journal(journal: Arc<SqliteJournal>) -> Self {
+        Self { journal }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.journal.path()
+    }
+
+    pub fn insert_raw(
+        &self,
+        evidence_hash: &ContentHash,
+        payload: &[u8],
+    ) -> Result<bool, JournalError> {
+        self.journal.insert_evidence_record(evidence_hash, payload)
+    }
+
+    pub fn get_raw(&self, evidence_hash: &ContentHash) -> Result<Option<Vec<u8>>, JournalError> {
+        self.journal.get_evidence_record(evidence_hash)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2561,7 +2603,7 @@ mod tests {
         let sqlite = SqliteJournal::open(&sqlite_path).unwrap();
         assert_eq!(sqlite.journal_mode().unwrap(), "wal");
         assert_eq!(sqlite.synchronous_mode().unwrap(), 2);
-        assert_eq!(sqlite.schema_version().unwrap(), 4);
+        assert_eq!(sqlite.schema_version().unwrap(), 5);
 
         let report = sqlite.import_legacy_json_file(&legacy_path).unwrap();
         assert_eq!(report.imported, 2);
@@ -2725,7 +2767,7 @@ mod tests {
         }
 
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
 
         // Pre-session InFlight row was migrated to Leased with lease_expires_at = 1000.
         let pre_entry = journal.get_entry(&op_presession).unwrap().unwrap();
@@ -2944,10 +2986,10 @@ mod tests {
             .unwrap();
         }
 
-        // Opening via SqliteJournal must apply migrations 0003 and 0004 forward-only, backfill
+        // Opening via SqliteJournal must apply migrations 0003..0005 forward-only, backfill
         // admitted_expires_at for existing Admitted rows, and preserve all rows + audit history.
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
 
         let admitted = journal.get_entry(&op_admitted).unwrap().unwrap();
         assert_eq!(admitted.status, Status::Admitted);
@@ -3021,9 +3063,21 @@ mod tests {
         assert!(after_owner_reclaim.reconcile_owner_id.is_none());
         assert_eq!(after_owner_reclaim.fencing_epoch, 1);
 
-        // At admitted_expires_at (1_700_000_100), Admitted row transitions to Failed with audit row.
+        // At admitted_expires_at (1_700_000_100), expire_stale_leases preserves Admitted rows
+        // (leaving them for expire_stale_admitted_excluding / reclaim_expired_pre_session_lease).
         let expired = journal.expire_stale_leases(1_700_000_100).unwrap();
-        assert_eq!(expired, vec![op]);
+        assert!(expired.is_empty());
+        assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Admitted));
+
+        // Reclaiming the expired Admitted row transitions it to Failed with an audit row.
+        assert!(journal
+            .reclaim_expired_pre_session_lease(
+                op,
+                1_700_000_100,
+                false,
+                "admitted operation expired before lease acquisition",
+            )
+            .unwrap());
         assert_eq!(journal.get_status(&op).unwrap(), Some(Status::Failed));
         let events = journal.list_events(&op).unwrap();
         assert_eq!(events.last().unwrap().from_status, Some(Status::Admitted));
@@ -3537,6 +3591,95 @@ mod tests {
     }
 
     #[test]
+    fn expire_stale_leases_leaves_admitted_rows_for_excluding_sweep() {
+        let sqlite_path = temp_path("lease-sweep-preserves-admitted.db");
+        let _ = fs::remove_file(&sqlite_path);
+
+        let journal = SqliteJournal::open(&sqlite_path).unwrap();
+        let op_leased = ContentHash::hash(b"op-leased-expired");
+        let op_admitted_active = ContentHash::hash(b"op-admitted-active-gt300");
+        let op_admitted_custom = ContentHash::hash(b"op-admitted-custom-ttl");
+        let params = ContentHash::hash(b"params-sweep-scope");
+        let policy = ContentHash::hash(b"policy-sweep-scope");
+        let clearance = ContentHash::hash(b"clearance-sweep-scope");
+        let evidence = ContentHash::hash(b"evidence-sweep-scope");
+        let lease = LeaseToken::generate();
+
+        journal.admit_operation(op_leased, params).unwrap();
+        journal
+            .acquire_lease(
+                op_leased, params, &lease, policy, clearance, evidence, 1_400,
+            )
+            .unwrap();
+        journal.admit_operation(op_admitted_active, params).unwrap();
+        journal.admit_operation(op_admitted_custom, params).unwrap();
+
+        // Backdate both Admitted rows to t=1000 (> DEFAULT_ADMITTED_TTL_SECS=300s before now=1500)
+        // with admitted_expires_at=NULL (legacy rows) so only max_age_secs + exclude govern expiry.
+        {
+            let conn = journal.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE operations \
+                 SET created_at = 1000, updated_at = 1000, admitted_expires_at = NULL \
+                 WHERE operation_id IN (?1, ?2)",
+                params![op_admitted_active.to_hex(), op_admitted_custom.to_hex()],
+            )
+            .unwrap();
+        }
+
+        // expire_stale_leases must expire ONLY the Leased row and preserve both Admitted rows.
+        let expired_leases = journal.expire_stale_leases(1_500).unwrap();
+        assert_eq!(expired_leases, vec![op_leased]);
+        assert_eq!(
+            journal.get_status(&op_leased).unwrap(),
+            Some(Status::Failed)
+        );
+        assert_eq!(
+            journal.get_status(&op_admitted_active).unwrap(),
+            Some(Status::Admitted)
+        );
+        assert_eq!(
+            journal.get_status(&op_admitted_custom).unwrap(),
+            Some(Status::Admitted)
+        );
+
+        let mut exclude = HashSet::new();
+        exclude.insert(op_admitted_active);
+
+        // Custom max_age_secs=600 (age is 500s) preserves both Admitted rows.
+        let expired_custom = journal
+            .expire_stale_admitted_excluding(1_500, 600, &exclude)
+            .unwrap();
+        assert!(expired_custom.is_empty());
+        assert_eq!(
+            journal.get_status(&op_admitted_active).unwrap(),
+            Some(Status::Admitted)
+        );
+        assert_eq!(
+            journal.get_status(&op_admitted_custom).unwrap(),
+            Some(Status::Admitted)
+        );
+
+        // With max_age_secs=400 (age is 500s), only the non-excluded Admitted row expires.
+        let expired_admitted = journal
+            .expire_stale_admitted_excluding(1_500, 400, &exclude)
+            .unwrap();
+        assert_eq!(expired_admitted, vec![op_admitted_custom]);
+        assert_eq!(
+            journal.get_status(&op_admitted_active).unwrap(),
+            Some(Status::Admitted)
+        );
+        assert_eq!(
+            journal.get_status(&op_admitted_custom).unwrap(),
+            Some(Status::Failed)
+        );
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
     fn quarantine_in_flight_for_startup_handles_leaseless_rows_and_resume_rejects_inflight() {
         let sqlite_path = temp_path("quarantine-leaseless.db");
         let _ = fs::remove_file(&sqlite_path);
@@ -3704,7 +3847,7 @@ mod tests {
         }
 
         let journal = SqliteJournal::open(&sqlite_path).unwrap();
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
 
         // Existing in-flight row survives migration with NULL pre_dispatch_evidence_digest.
         let entry = journal.get_entry(&op).unwrap().unwrap();
@@ -3721,6 +3864,63 @@ mod tests {
                 found,
             }) if operation_id == op && expected == ContentHash::ZERO && found == evidence
         ));
+
+        let _ = fs::remove_file(&sqlite_path);
+        let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    }
+
+    #[test]
+    fn evidence_records_are_durable_and_append_only_via_triggers() {
+        let sqlite_path = temp_path("evidence-append-only");
+        let h = ContentHash::hash(b"evidence-trigger-key");
+        let payload = b"{\"kind\":\"approval\",\"ok\":true}";
+
+        {
+            let store = SqliteEvidenceStore::open(&sqlite_path).unwrap();
+            assert!(store.insert_raw(&h, payload).unwrap());
+            assert!(!store.insert_raw(&h, b"{\"tampered\":true}").unwrap());
+            assert_eq!(
+                store.get_raw(&h).unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+
+        // Reopen and verify persistence + append-only triggers abort UPDATE and DELETE
+        {
+            let store = SqliteEvidenceStore::open(&sqlite_path).unwrap();
+            assert_eq!(
+                store.get_raw(&h).unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
+
+            let conn = Connection::open(&sqlite_path).unwrap();
+            let update_err = conn
+                .execute(
+                    "UPDATE evidence_records SET payload = ?1 WHERE evidence_hash = ?2",
+                    params![b"mutated".as_slice(), h.to_hex()],
+                )
+                .unwrap_err();
+            assert!(
+                update_err
+                    .to_string()
+                    .contains("evidence_records is append-only"),
+                "expected append-only update abort, got: {update_err}"
+            );
+
+            let delete_err = conn
+                .execute(
+                    "DELETE FROM evidence_records WHERE evidence_hash = ?1",
+                    params![h.to_hex()],
+                )
+                .unwrap_err();
+            assert!(
+                delete_err
+                    .to_string()
+                    .contains("evidence_records is append-only"),
+                "expected append-only delete abort, got: {delete_err}"
+            );
+        }
 
         let _ = fs::remove_file(&sqlite_path);
         let _ = fs::remove_file(format!("{}-wal", sqlite_path.display()));

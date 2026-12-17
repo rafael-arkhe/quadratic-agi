@@ -326,6 +326,119 @@ def compute_signed_veto_digest(
     return bytes(Web3.keccak(encoded))
 
 
+def compute_request_v2_message_hash(
+    *,
+    chain_id: int,
+    gate_address: str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    prompt: bytes,
+    capability_flags: int = 0,
+    skill_id: bytes | str = b"\x00" * 32,
+    skill_hash: bytes | str = b"\x00" * 32,
+    action_type: int = 0,
+    dapp_name: str = "",
+    proof_scheme_id: bytes | str = b"\x00" * 32,
+) -> bytes:
+    """Calcula o digest V2 idêntico a `ActionGate.computeRequestV2MessageHash`."""
+    encoded = abi_encode(
+        [
+            "uint256",
+            "address",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "bytes32",
+            "uint8",
+            "bytes32",
+            "bytes32",
+        ],
+        [
+            chain_id,
+            Web3.to_checksum_address(gate_address),
+            _as_bytes32(gate_version, "gate_version"),
+            _as_bytes32(policy_id, "policy_id"),
+            _as_bytes32(proposal_hash, "proposal_hash"),
+            _as_bytes32(model_id, "model_id"),
+            nonce,
+            bytes(Web3.keccak(bytes(prompt))),
+            capability_flags,
+            _as_bytes32(skill_id, "skill_id"),
+            _as_bytes32(skill_hash, "skill_hash"),
+            int(action_type),
+            bytes(Web3.keccak(dapp_name.encode("utf-8"))),
+            _as_bytes32(proof_scheme_id, "proof_scheme_id"),
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
+def compute_receipt_hash_v2(
+    *,
+    proposal_hash: bytes | str,
+    model_id: bytes | str,
+    nonce: int,
+    chat_seed: bytes | str,
+    reply_hash: bytes | str,
+    gate_version: bytes | str,
+    policy_id: bytes | str,
+    signature_scheme: bytes | str,
+    capability_flags: int = 0,
+    action_type: int = 0,
+    dapp_name: str = "",
+    skill_id: bytes | str = b"\x00" * 32,
+    skill_hash: bytes | str = b"\x00" * 32,
+    proof_scheme_id: bytes | str = b"\x00" * 32,
+    proof_digest: bytes | str = b"\x00" * 32,
+) -> bytes:
+    """Calcula o `receiptHash` V2 de 15 campos ancorado em `ActionGate.executeRequestV2`."""
+    encoded = abi_encode(
+        [
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "uint256",
+            "uint8",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+            "bytes32",
+        ],
+        [
+            _as_bytes32(proposal_hash, "proposal_hash"),
+            _as_bytes32(model_id, "model_id"),
+            nonce,
+            _as_bytes32(chat_seed, "chat_seed"),
+            _as_bytes32(reply_hash, "reply_hash"),
+            _as_bytes32(gate_version, "gate_version"),
+            _as_bytes32(policy_id, "policy_id"),
+            _as_bytes32(signature_scheme, "signature_scheme"),
+            capability_flags,
+            int(action_type),
+            bytes(Web3.keccak(dapp_name.encode("utf-8"))),
+            _as_bytes32(skill_id, "skill_id"),
+            _as_bytes32(skill_hash, "skill_hash"),
+            _as_bytes32(proof_scheme_id, "proof_scheme_id"),
+            _as_bytes32(proof_digest, "proof_digest"),
+        ],
+    )
+    return bytes(Web3.keccak(encoded))
+
+
 def compute_signer_key(signature_scheme: bytes | str, pubkey: bytes) -> bytes:
     """Calcula `keccak256(abi.encodePacked(signatureScheme, pubkey))` como em `ActionGate.sol`."""
     scheme_bytes = _as_bytes32(signature_scheme, "signature_scheme")

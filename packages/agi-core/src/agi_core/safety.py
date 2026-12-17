@@ -50,7 +50,7 @@ def detect_raw_pii(payload: str) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class ConsentScopePolicy:
-    """Política de `consent_scope` espelhada do contrato `AgiN1Stage3SafetyPlane`."""
+    """Política de `consent_scope` espelhada do contrato `SafetyPlane`."""
 
     consent_scope: str
     allowed_actions: frozenset[str]
@@ -72,7 +72,7 @@ class SafetyEvaluation:
 
 
 class N1SafetyPlaneGuard:
-    """Guarda de segurança N1 (Estágio 3) alinhada ao ABI de `AgiN1Stage3SafetyPlane`."""
+    """Guarda de segurança N1 (Estágio 3) alinhada ao ABI de `SafetyPlane`."""
 
     def __init__(
         self,

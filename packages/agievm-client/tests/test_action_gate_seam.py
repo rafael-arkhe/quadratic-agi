@@ -11,16 +11,17 @@ from typing import Any, Self
 
 from agievm_client import (
     ARBITRUM_SEPOLIA_CHAIN_ID,
+    CAP_SKILL_PIN,
+    CAP_TYPED_ACTION,
     DEFAULT_GATE_VERSION,
     DEFAULT_POLICY_ID,
     ActionGateClient,
     ActionType,
     ReasonCodes,
     compute_receipt_hash,
+    compute_receipt_hash_v2,
     compute_signed_veto_digest,
     compute_signer_key,
-    compute_skill_bound_receipt_hash,
-    compute_typed_receipt_hash,
     sign_message_hash,
 )
 from eth_abi import decode as abi_decode
@@ -61,24 +62,17 @@ class _UnavailableSafetyPlane(FakeSafetyPlane):
 
 
 class _MockStage3ActionGateRPC:
-    """Servidor JSON-RPC local para `ActionGate` Stage 3 (8-field, 10-field skill e 11-field typed)."""
+    """Servidor JSON-RPC local para `ActionGate` Stage 3 (`executeAction` 7-arg e `executeRequestV2`)."""
 
+    _REQ_V2_TUPLE_TYPE = (
+        "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,"
+        "uint8,string,bytes32,bytes,bytes32[],bytes,"
+        "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes))"
+    )
     SEL_EXEC_8 = bytes(
         Web3.keccak(text="executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)")
     )[:4]
-    SEL_EXEC_SKILL = bytes(
-        Web3.keccak(
-            text="executeAction(bytes32,bytes32,uint256,bytes,bytes32,bytes32,bytes,bytes,bytes32)"
-        )
-    )[:4]
-    SEL_EXEC_TYPED = bytes(
-        Web3.keccak(
-            text=(
-                "executeTypedAction((bytes32,bytes32,uint256,bytes,bytes,bytes,"
-                "bytes32,uint8,string,bytes32))"
-            )
-        )
-    )[:4]
+    SEL_EXEC_V2 = bytes(Web3.keccak(text=f"executeRequestV2({_REQ_V2_TUPLE_TYPE})"))[:4]
 
     def __init__(self) -> None:
         self.eth_calls: list[bytes] = []
@@ -114,32 +108,28 @@ class _MockStage3ActionGateRPC:
             )
             return "0x" + encoded.hex()
 
-        if selector == self.SEL_EXEC_SKILL:
+        if selector == self.SEL_EXEC_V2:
+            (req,) = abi_decode([self._REQ_V2_TUPLE_TYPE], payload)
             (
                 proposal_hash,
                 model_id,
                 nonce,
                 _prompt,
-                skill_id,
-                skill_hash,
                 _sig,
                 _pk,
                 scheme,
-            ) = abi_decode(
-                [
-                    "bytes32",
-                    "bytes32",
-                    "uint256",
-                    "bytes",
-                    "bytes32",
-                    "bytes32",
-                    "bytes",
-                    "bytes",
-                    "bytes32",
-                ],
-                payload,
-            )
-            receipt_hash = compute_skill_bound_receipt_hash(
+                capability_flags,
+                skill_id,
+                skill_hash,
+                action_type,
+                dapp_name,
+                proof_scheme_id,
+                _proof_envelope,
+                _proof_public_inputs,
+                _tee_attestation,
+                _dual_factor,
+            ) = req
+            receipt_hash = compute_receipt_hash_v2(
                 proposal_hash=bytes(proposal_hash),
                 model_id=bytes(model_id),
                 nonce=int(nonce),
@@ -148,58 +138,16 @@ class _MockStage3ActionGateRPC:
                 gate_version=DEFAULT_GATE_VERSION,
                 policy_id=DEFAULT_POLICY_ID,
                 signature_scheme=bytes(scheme),
+                capability_flags=int(capability_flags),
+                action_type=int(action_type),
+                dapp_name=str(dapp_name),
                 skill_id=bytes(skill_id),
                 skill_hash=bytes(skill_hash),
+                proof_scheme_id=bytes(proof_scheme_id),
             )
             encoded = abi_encode(
                 ["(bool,bytes32,bytes32,bytes32,bytes32,bytes)"],
                 [(True, ReasonCodes.APPROVED, receipt_hash, CHAT_SEED, reply_hash, REPLY)],
-            )
-            return "0x" + encoded.hex()
-
-        if selector == self.SEL_EXEC_TYPED:
-            (req,) = abi_decode(
-                ["(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint8,string,bytes32)"],
-                payload,
-            )
-            (
-                proposal_hash,
-                model_id,
-                nonce,
-                _prompt,
-                _sig,
-                _pk,
-                scheme,
-                action_type,
-                dapp_name,
-                skill_hash,
-            ) = req
-            receipt_hash = compute_typed_receipt_hash(
-                proposal_hash=bytes(proposal_hash),
-                model_id=bytes(model_id),
-                nonce=int(nonce),
-                chat_seed=CHAT_SEED,
-                reply_hash=reply_hash,
-                gate_version=DEFAULT_GATE_VERSION,
-                policy_id=DEFAULT_POLICY_ID,
-                signature_scheme=bytes(scheme),
-                action_type=int(action_type),
-                dapp_name=str(dapp_name),
-                skill_hash=bytes(skill_hash),
-            )
-            encoded = abi_encode(
-                ["(bool,bytes32,bytes32,bytes32,bytes32,bytes,bytes32)"],
-                [
-                    (
-                        True,
-                        ReasonCodes.APPROVED,
-                        receipt_hash,
-                        CHAT_SEED,
-                        reply_hash,
-                        REPLY,
-                        bytes(skill_hash),
-                    )
-                ],
             )
             return "0x" + encoded.hex()
 
@@ -287,16 +235,17 @@ def test_action_gate_client_seam_evaluates_safety_plane_and_blocks_on_veto() -> 
         )
 
         # 1. Proposta vetada falha fechado em G1 (SafetyPlane.evaluateAction) sem chamar ActionGate.
-        vetoed_req = client.sign_skill_action(
+        vetoed_req = client.sign_request_v2(
             private_key=AGENT_PK,
             proposal_hash=PROPOSAL_VETO,
             model_id=MODEL_ID,
             nonce=1,
             prompt=PROMPT,
+            capability_flags=CAP_SKILL_PIN,
             skill_id=SKILL_ID,
             skill_hash=SKILL_HASH,
         )
-        veto_res = client.execute_skill_action_call(vetoed_req)
+        veto_res = client.execute_request_v2_call(vetoed_req)
         assert veto_res.approved is False
         assert veto_res.reason_code == ReasonCodes.SAFETY_VETO
         assert veto_res.receipt_hash == b"\x00" * 32
@@ -304,37 +253,36 @@ def test_action_gate_client_seam_evaluates_safety_plane_and_blocks_on_veto() -> 
         expected_signer_key = compute_signer_key(vetoed_req.signature_scheme, vetoed_req.pubkey)
         assert plane.evaluate_calls[-1] == (PROPOSAL_VETO, MODEL_ID, expected_signer_key)
 
-        # 2. Ação skill-bound (10 campos) aprovada pelo SafetyPlane executa executeAction Stage 3.
-        ok_skill_req = client.sign_skill_action(
+        # 2. Ação Stage 0 (7 argumentos) aprovada pelo SafetyPlane executa executeAction.
+        ok_stage0_req = client.sign_action(
             private_key=AGENT_PK,
             proposal_hash=PROPOSAL_OK,
             model_id=MODEL_ID,
             nonce=2,
             prompt=PROMPT,
-            skill_id=SKILL_ID,
-            skill_hash=SKILL_HASH,
         )
-        skill_res = client.execute_skill_action_call(ok_skill_req)
-        assert skill_res.approved is True
-        assert skill_res.reason_code == ReasonCodes.APPROVED
-        assert rpc.eth_calls[-1] == rpc.SEL_EXEC_SKILL
+        stage0_res = client.execute_action_call(ok_stage0_req)
+        assert stage0_res.approved is True
+        assert stage0_res.reason_code == ReasonCodes.APPROVED
+        assert rpc.eth_calls[-1] == rpc.SEL_EXEC_8
 
-        # 3. Ação tipada (11 campos) aprovada pelo SafetyPlane executa executeTypedAction Stage 3.
-        ok_typed_req = client.sign_typed_action(
+        # 3. Ação V2 (skill + typed) aprovada pelo SafetyPlane executa executeRequestV2.
+        ok_v2_req = client.sign_request_v2(
             private_key=AGENT_PK,
             proposal_hash=PROPOSAL_OK,
             model_id=MODEL_ID,
             nonce=3,
             prompt=PROMPT,
+            capability_flags=CAP_SKILL_PIN | CAP_TYPED_ACTION,
+            skill_id=SKILL_ID,
+            skill_hash=SKILL_HASH,
             action_type=ActionType.TOOL_CALL,
             dapp_name=DAPP_NAME,
-            skill_hash=SKILL_HASH,
         )
-        typed_res = client.execute_typed_action_call(ok_typed_req)
-        assert typed_res.approved is True
-        assert typed_res.reason_code == ReasonCodes.APPROVED
-        assert typed_res.skill_hash == SKILL_HASH
-        assert rpc.eth_calls[-1] == rpc.SEL_EXEC_TYPED
+        v2_res = client.execute_request_v2_call(ok_v2_req)
+        assert v2_res.approved is True
+        assert v2_res.reason_code == ReasonCodes.APPROVED
+        assert rpc.eth_calls[-1] == rpc.SEL_EXEC_V2
 
 
 def test_action_gate_client_seam_fails_closed_with_indeterminate_when_safety_plane_errors() -> None:
@@ -347,17 +295,18 @@ def test_action_gate_client_seam_fails_closed_with_indeterminate_when_safety_pla
             chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
             safety_plane=broken_plane,
         )
-        req = client.sign_typed_action(
+        req = client.sign_request_v2(
             private_key=AGENT_PK,
             proposal_hash=PROPOSAL_OK,
             model_id=MODEL_ID,
             nonce=1,
             prompt=PROMPT,
+            capability_flags=CAP_TYPED_ACTION,
             action_type=ActionType.TOOL_CALL,
             dapp_name=DAPP_NAME,
             skill_hash=SKILL_HASH,
         )
-        res = client.execute_typed_action_call(req)
+        res = client.execute_request_v2_call(req)
         assert res.approved is False
         assert res.reason_code == ReasonCodes.REJECTED_INDETERMINATE
         assert rpc.eth_calls == []
