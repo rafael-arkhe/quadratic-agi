@@ -117,11 +117,17 @@ def keccak256_hex(data: bytes) -> str:
     return "0x" + keccak256(data).hex()
 
 
-# Códigos canônicos de decisão alinhados a `AgiN1ReasonCodes` em `arkhe-chain`.
+# Códigos canônicos de decisão alinhados a `ReasonCodes.sol` em `arkhe-chain`.
 REASON_APPROVED = keccak256_hex(b"APPROVED")
 REASON_REJECTED_INVALID_SIGNATURE = keccak256_hex(b"REJECTED_INVALID_SIGNATURE")
+REASON_REJECTED_UNAUTHORIZED_SIGNER = keccak256_hex(b"REJECTED_UNAUTHORIZED_SIGNER")
+REASON_REJECTED_REPLAY_NONCE = keccak256_hex(b"REJECTED_REPLAY_NONCE")
+REASON_REJECTED_UNKNOWN_MODEL = keccak256_hex(b"REJECTED_UNKNOWN_MODEL")
+REASON_REJECTED_MODEL_NOT_PINNED = keccak256_hex(b"REJECTED_MODEL_NOT_PINNED")
 REASON_REJECTED_SAFETY_VETO = keccak256_hex(b"REJECTED_SAFETY_VETO")
 REASON_SAFETY_VETO = keccak256_hex(b"SAFETY_VETO")
+REASON_REJECTED_SAFETY_PLANE = keccak256_hex(b"REJECTED_SAFETY_PLANE")
+REASON_REJECTED_COMPLIANCE_VIOLATION = keccak256_hex(b"REJECTED_COMPLIANCE_VIOLATION")
 REASON_REJECTED_POLICY_VIOLATION = keccak256_hex(b"REJECTED_POLICY_VIOLATION")
 REASON_REJECTED_INSUFFICIENT_EVIDENCE = keccak256_hex(b"REJECTED_INSUFFICIENT_EVIDENCE")
 REASON_REJECTED_INDETERMINATE = keccak256_hex(b"REJECTED_INDETERMINATE")
@@ -131,8 +137,14 @@ SCHEME_ECDSA_SECP256K1 = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_CODE_LABELS: dict[str, str] = {
     REASON_APPROVED: "APPROVED",
     REASON_REJECTED_INVALID_SIGNATURE: "REJECTED_INVALID_SIGNATURE",
+    REASON_REJECTED_UNAUTHORIZED_SIGNER: "REJECTED_UNAUTHORIZED_SIGNER",
+    REASON_REJECTED_REPLAY_NONCE: "REJECTED_REPLAY_NONCE",
+    REASON_REJECTED_UNKNOWN_MODEL: "REJECTED_UNKNOWN_MODEL",
+    REASON_REJECTED_MODEL_NOT_PINNED: "REJECTED_MODEL_NOT_PINNED",
     REASON_REJECTED_SAFETY_VETO: "REJECTED_SAFETY_VETO",
     REASON_SAFETY_VETO: "SAFETY_VETO",
+    REASON_REJECTED_SAFETY_PLANE: "REJECTED_SAFETY_PLANE",
+    REASON_REJECTED_COMPLIANCE_VIOLATION: "REJECTED_COMPLIANCE_VIOLATION",
     REASON_REJECTED_POLICY_VIOLATION: "REJECTED_POLICY_VIOLATION",
     REASON_REJECTED_INSUFFICIENT_EVIDENCE: "REJECTED_INSUFFICIENT_EVIDENCE",
     REASON_REJECTED_INDETERMINATE: "REJECTED_INDETERMINATE",
@@ -380,6 +392,8 @@ class OnChainReceipt:
     pii_commitment: str = ZERO_BYTES32
     regulatory_trail_hash: str = ZERO_BYTES32
     pinned_model_id: str = ZERO_BYTES32
+    proposal_hash: str = ZERO_BYTES32
+    model_id: str = ZERO_BYTES32
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -414,6 +428,10 @@ class OnChainReceipt:
         object.__setattr__(
             self, "pinned_model_id", normalize_bytes32(self.pinned_model_id, "pinned_model_id")
         )
+        object.__setattr__(
+            self, "proposal_hash", normalize_bytes32(self.proposal_hash, "proposal_hash")
+        )
+        object.__setattr__(self, "model_id", normalize_bytes32(self.model_id, "model_id"))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -422,6 +440,8 @@ class OnChainReceipt:
             "decision_code": self.decision_code,
             "decision_label": self.decision_label,
             "receipt_hash": self.receipt_hash,
+            "proposal_hash": self.proposal_hash,
+            "model_id": self.model_id,
             "model_name": self.model_name,
             "model_version": self.model_version,
             "policy_id": self.policy_id,
@@ -473,6 +493,8 @@ class OnChainReceipt:
             pii_commitment=str(data.get("pii_commitment", ZERO_BYTES32)),
             regulatory_trail_hash=str(data.get("regulatory_trail_hash", ZERO_BYTES32)),
             pinned_model_id=str(data.get("pinned_model_id", ZERO_BYTES32)),
+            proposal_hash=str(data.get("proposal_hash", ZERO_BYTES32)),
+            model_id=str(data.get("model_id", ZERO_BYTES32)),
         )
 
 
