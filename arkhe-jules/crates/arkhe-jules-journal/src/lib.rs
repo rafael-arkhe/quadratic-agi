@@ -162,11 +162,60 @@ impl ReconciliationCommitProof {
     }
 }
 
+/// Prova selada de capacidade emitida exclusivamente por `ContainmentGate::authorize_review_promotion`
+/// autorizando uma promoção pós-revisão `AwaitingReview -> Completed` no journal.
+///
+/// Campos privados impedem chamadores externos de forjar uma prova sem passar por
+/// `ContainmentGate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewPromotionProof {
+    operation_id: ContentHash,
+    lease_token: LeaseToken,
+    policy_digest: ContentHash,
+    promotion_clearance_hash: ContentHash,
+}
+
+impl ReviewPromotionProof {
+    pub fn operation_id(&self) -> ContentHash {
+        self.operation_id
+    }
+
+    pub fn lease_token(&self) -> &LeaseToken {
+        &self.lease_token
+    }
+
+    pub fn policy_digest(&self) -> ContentHash {
+        self.policy_digest
+    }
+
+    pub fn promotion_clearance_hash(&self) -> ContentHash {
+        self.promotion_clearance_hash
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(
+        operation_id: ContentHash,
+        lease_token: LeaseToken,
+        policy_digest: ContentHash,
+        promotion_clearance_hash: ContentHash,
+    ) -> Self {
+        Self {
+            operation_id,
+            lease_token,
+            policy_digest,
+            promotion_clearance_hash,
+        }
+    }
+}
+
 /// Internal minting hook reserved exclusively for `arkhe-jules-kernel::containment::ContainmentGate`.
 /// Do not call directly from outside `ContainmentGate`.
 #[doc(hidden)]
 pub mod __containment_internal {
-    use super::{ContentHash, LeaseToken, ReconciliationCommitProof, SessionPromotionProof};
+    use super::{
+        ContentHash, LeaseToken, ReconciliationCommitProof, ReviewPromotionProof,
+        SessionPromotionProof,
+    };
 
     pub fn mint_session_promotion_proof(
         operation_id: ContentHash,
@@ -193,6 +242,20 @@ pub mod __containment_internal {
             lease_token,
             policy_digest,
             safety_clearance_hash,
+        }
+    }
+
+    pub fn mint_review_promotion_proof(
+        operation_id: ContentHash,
+        lease_token: LeaseToken,
+        policy_digest: ContentHash,
+        promotion_clearance_hash: ContentHash,
+    ) -> ReviewPromotionProof {
+        ReviewPromotionProof {
+            operation_id,
+            lease_token,
+            policy_digest,
+            promotion_clearance_hash,
         }
     }
 }

@@ -1456,6 +1456,18 @@ mod tests {
             Err(crate::lease::SafetyLeaseError::UnsupportedVersion(1))
         ));
 
+        // 10. Cross-repo v2 golden vector canonical bytes match Option-tagged v2 encoding
+        let golden: serde_json::Value = serde_json::from_str(crate::lease::GOLDEN_VECTORS_V2_JSON)
+            .expect("parse golden v2 vectors");
+        let golden_nominal: SafetyEpochLease =
+            serde_json::from_value(golden["nominal_none"]["lease"].clone()).unwrap();
+        assert_eq!(
+            hex::encode(golden_nominal.canonical_signing_bytes()),
+            golden["nominal_none"]["canonical_signing_bytes_hex"]
+                .as_str()
+                .unwrap()
+        );
+
         let _ = std::fs::remove_file(&lease_path);
     }
 

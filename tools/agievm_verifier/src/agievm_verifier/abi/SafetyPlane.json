@@ -226,6 +226,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "authorizedAttendants",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "authorizedGate",
       "outputs": [
@@ -325,19 +344,6 @@
     },
     {
       "inputs": [],
-      "name": "defaultMaxGas",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "",
-          "type": "uint256"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
       "name": "defaultWindowBudget",
       "outputs": [
         {
@@ -363,46 +369,7 @@
         },
         {
           "internalType": "bytes32",
-          "name": "signerKey",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "actionScope",
-          "type": "bytes32"
-        }
-      ],
-      "name": "evaluateAction",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "allowed",
-          "type": "bool"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "reasonCode",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signerKey",
+          "name": "",
           "type": "bytes32"
         }
       ],
@@ -549,25 +516,6 @@
           "internalType": "struct SafetyPlane.ConsentScopePolicy",
           "name": "",
           "type": "tuple"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        }
-      ],
-      "name": "getEffectiveMaxGas",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "maxGas",
-          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -766,32 +714,17 @@
     {
       "inputs": [
         {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "actionScope",
-          "type": "bytes32"
+          "internalType": "address",
+          "name": "attendant",
+          "type": "address"
         }
       ],
-      "name": "isActionAllowed",
+      "name": "isAuthorizedAttendant",
       "outputs": [
         {
           "internalType": "bool",
-          "name": "allowed",
+          "name": "",
           "type": "bool"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "reasonCode",
-          "type": "bytes32"
         }
       ],
       "stateMutability": "view",
@@ -863,25 +796,6 @@
           "internalType": "uint64",
           "name": "",
           "type": "uint64"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "name": "modelMaxGas",
-      "outputs": [
-        {
-          "internalType": "uint256",
-          "name": "",
-          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -1068,7 +982,7 @@
     },
     {
       "inputs": [],
-      "name": "requireActionScope",
+      "name": "requireRegisteredClaim",
       "outputs": [
         {
           "internalType": "bool",
@@ -1080,16 +994,16 @@
       "type": "function"
     },
     {
-      "inputs": [],
-      "name": "requireRegisteredClaim",
-      "outputs": [
+      "inputs": [
         {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
+          "internalType": "address",
+          "name": "attendant",
+          "type": "address"
         }
       ],
-      "stateMutability": "view",
+      "name": "revokeAuthorizedAttendant",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -1127,6 +1041,24 @@
       "inputs": [
         {
           "internalType": "address",
+          "name": "attendant",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAuthorizedAttendant",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
           "name": "gate",
           "type": "address"
         }
@@ -1145,19 +1077,6 @@
         }
       ],
       "name": "setCircuitBreaker",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "uint256",
-          "name": "maxGas",
-          "type": "uint256"
-        }
-      ],
-      "name": "setDefaultMaxGas",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1237,24 +1156,6 @@
           "type": "bytes32"
         },
         {
-          "internalType": "uint256",
-          "name": "maxGas",
-          "type": "uint256"
-        }
-      ],
-      "name": "setModelMaxGas",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
           "internalType": "bool",
           "name": "paused",
           "type": "bool"
@@ -1315,19 +1216,6 @@
         }
       ],
       "name": "setProposalVeto",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bool",
-          "name": "required",
-          "type": "bool"
-        }
-      ],
-      "name": "setRequireActionScope",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1496,6 +1384,25 @@
         {
           "indexed": true,
           "internalType": "address",
+          "name": "attendant",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "AuthorizedAttendantUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
           "name": "gate",
           "type": "address"
         }
@@ -1576,19 +1483,6 @@
         }
       ],
       "name": "ConsentScopeRevoked",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": false,
-          "internalType": "uint256",
-          "name": "defaultMaxGas",
-          "type": "uint256"
-        }
-      ],
-      "name": "DefaultMaxGasUpdated",
       "type": "event"
     },
     {
@@ -1715,25 +1609,6 @@
         },
         {
           "indexed": false,
-          "internalType": "uint256",
-          "name": "maxGas",
-          "type": "uint256"
-        }
-      ],
-      "name": "ModelMaxGasUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
           "internalType": "bool",
           "name": "paused",
           "type": "bool"
@@ -1809,19 +1684,6 @@
         }
       ],
       "name": "ProposalVetoUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": false,
-          "internalType": "bool",
-          "name": "required",
-          "type": "bool"
-        }
-      ],
-      "name": "RequireActionScopeUpdated",
       "type": "event"
     },
     {
@@ -2052,7 +1914,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "046792de84b1819f7db546e8d96c418623e165f8cc9212aaeabe77c402dd753a",
+  "abi_sha256": "04dd38be228d57be8df70535284d74594f64f92a5170d7b4f1f5339e02ee944b",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
