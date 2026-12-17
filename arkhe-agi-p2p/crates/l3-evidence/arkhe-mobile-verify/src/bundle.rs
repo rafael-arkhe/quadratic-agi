@@ -528,4 +528,123 @@ mod tests {
         assert!(!wrong_ckpt_report.overall_valid);
         assert!(!wrong_ckpt_report.checkpoint_signature_valid);
     }
+
+    #[test]
+    fn default_offline_bundle_verifier_rejects_forged_blake3_halo2_v1_payload() {
+        let keystore = StrongBoxKeyStore::init_keystore();
+        let nonce = 54321u64;
+        let app_meas = arkhe_core::hash_blake3(b"app_apk_hash_zkml");
+        let challenge = TitanM2AttestationBinding::compute_attestation_challenge(nonce, &app_meas);
+        let (attestation_blob, titan_root_cert) =
+            build_keymint_attestation_chain(b"test-device", &challenge, b"boot-key", true, 0);
+        let dev_hash = TitanM2AttestationBinding::compute_device_attestation_hash(
+            &attestation_blob,
+            nonce,
+            &app_meas,
+        );
+
+        let input_d = arkhe_core::hash_blake3(b"user_prompt_zkml");
+        let output_d = arkhe_core::hash_blake3(b"agent_reply_zkml");
+        let inference_root = arkhe_core::hash_blake3(b"root_zkml");
+
+        let afir_key = MlDsa65KeyPair::generate();
+        let afir_pub = afir_key.public.clone();
+        let signer = AfirSigner::new(afir_key);
+        let receipt = signer
+            .issue_receipt(
+                "sess-zkml-1",
+                1,
+                1770000000,
+                [0x4A; 16],
+                "bafk2-blake3-llama",
+                input_d,
+                output_d,
+                inference_root,
+            )
+            .unwrap();
+
+        let wer = MobileWER {
+            version: MOBILE_WER_VERSION,
+            device_attestation_hash: dev_hash,
+            app_id: arkhe_core::hash_blake3(b"arkhe.mobile"),
+            action: MobileAction::InferenceExecution {
+                model_name: "llama3".into(),
+                token_count: 64,
+            },
+            input_digest: input_d,
+            output_digest: output_d,
+            policy_digest: arkhe_core::hash_blake3(b"policy"),
+            performed_at: 1770000000,
+            evidence_refs: vec![inference_root],
+        };
+
+        let mut mmr = LocalMmr::new();
+        let wer_hash = wer.compute_hash().unwrap();
+        let idx = mmr.append_leaf(wer_hash);
+        let mmr_proof = mmr.generate_inclusion_proof(idx).unwrap();
+        let checkpoint = SealedCheckpoint::create_and_seal(
+            1,
+            &mmr,
+            1770000000,
+            keystore.strongbox_pqc(),
+            keystore.tee_ed25519(),
+        );
+
+        let model_commit = arkhe_core::hash_blake3(b"llama3-frozen-weights");
+        let vk_digest = arkhe_core::hash_blake3(b"attacker-vk");
+        let commitment = b"forged-halo2-commitment-bytes-32";
+
+        let mut transcript = Vec::new();
+        transcript.extend_from_slice(b"ARKHE:ZKML:HALO2:v1:");
+        transcript.extend_from_slice(vk_digest.as_bytes());
+        transcript.extend_from_slice(model_commit.as_bytes());
+        transcript.extend_from_slice(input_d.as_bytes());
+        transcript.extend_from_slice(output_d.as_bytes());
+        transcript.extend_from_slice(&(commitment.len() as u32).to_be_bytes());
+        transcript.extend_from_slice(commitment);
+        let forged_tag = arkhe_core::hash_blake3(&transcript);
+
+        let mut proof_bytes = Vec::with_capacity(14 + 32 + 32 + commitment.len());
+        proof_bytes.extend_from_slice(b"ARKHE-HALO2-v1");
+        proof_bytes.extend_from_slice(vk_digest.as_bytes());
+        proof_bytes.extend_from_slice(forged_tag.as_bytes());
+        proof_bytes.extend_from_slice(commitment);
+
+        let forged_zkml = ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model_commit,
+            proof_bytes,
+        };
+
+        let bundle = OfflineVerificationBundle {
+            wer,
+            mmr_proof,
+            sealed_checkpoint: checkpoint,
+            afir_receipt: Some(receipt),
+            titan_m2_attestation_blob: attestation_blob,
+            first_wer_nonce: nonce,
+            app_measurement: app_meas,
+            tee_quote: None,
+            dcap_collateral: None,
+            zkml_proof: Some(forged_zkml),
+        };
+
+        let trust_root = OfflineTrustRoot::strict(
+            vec![keystore.strongbox_pqc().public.clone()],
+            vec![keystore.tee_ed25519().verifying_key().to_bytes()],
+            vec![afir_pub],
+        )
+        .with_titan_m2_roots(vec![titan_root_cert])
+        .with_zkml_required(true);
+
+        let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
+        assert!(
+            !report.zkml_proof_valid,
+            "verificador offline padrão deve rejeitar payload ARKHE-HALO2-v1 forjado com BLAKE3"
+        );
+        assert!(
+            !report.overall_valid,
+            "overall_valid deve falhar de forma fechada quando a prova ZKML é forjada"
+        );
+    }
 }

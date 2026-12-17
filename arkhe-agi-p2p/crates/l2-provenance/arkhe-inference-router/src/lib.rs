@@ -869,4 +869,48 @@ mod tests {
         ));
         assert_eq!(router.chain_len(), 1);
     }
+
+    #[test]
+    fn default_router_rejects_forged_blake3_halo2_v1_payload() {
+        let mut router = SemanticInferenceRouter::new();
+        let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");
+        let in_d = arkhe_core::hash_blake3(b"prompt-forjado");
+        let out_d = arkhe_core::hash_blake3(b"saida-forjada");
+        let vk_digest = arkhe_core::hash_blake3(b"attacker-vk");
+        let commitment = b"forged-halo2-commitment-bytes-32";
+
+        let mut transcript = Vec::new();
+        transcript.extend_from_slice(b"ARKHE:ZKML:HALO2:v1:");
+        transcript.extend_from_slice(vk_digest.as_bytes());
+        transcript.extend_from_slice(model_commit.as_bytes());
+        transcript.extend_from_slice(in_d.as_bytes());
+        transcript.extend_from_slice(out_d.as_bytes());
+        transcript.extend_from_slice(&(commitment.len() as u32).to_be_bytes());
+        transcript.extend_from_slice(commitment);
+        let forged_tag = arkhe_core::hash_blake3(&transcript);
+
+        let mut proof_bytes = Vec::with_capacity(14 + 32 + 32 + commitment.len());
+        proof_bytes.extend_from_slice(b"ARKHE-HALO2-v1");
+        proof_bytes.extend_from_slice(vk_digest.as_bytes());
+        proof_bytes.extend_from_slice(forged_tag.as_bytes());
+        proof_bytes.extend_from_slice(commitment);
+
+        let forged_proof = ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: model_commit,
+            proof_bytes,
+        };
+
+        let result = router.route_inference(
+            "sess-forged-halo2-v1",
+            in_d,
+            out_d,
+            AttestationProof::Zkml(forged_proof),
+        );
+        assert!(
+            matches!(result, Err(RoutingError::ZkmlVerification(_))),
+            "roteador padrão deve rejeitar payload ARKHE-HALO2-v1 forjado com BLAKE3: {result:?}"
+        );
+        assert_eq!(router.chain_len(), 0);
+    }
 }
