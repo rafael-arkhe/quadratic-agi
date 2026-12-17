@@ -163,6 +163,18 @@ impl OfflineBundleVerifier {
         Self::verify_bundle_with_zkml(bundle, trust_root, &zkml_verifier)
     }
 
+    /// Verifica um bundle offline injetando um [`arkhe_spice::Halo2ZkmlBackend`] configurado
+    /// com SRS de cerimônia verificado e registro de artefatos de modelo.
+    #[cfg(feature = "zkml-halo2")]
+    pub fn verify_bundle_with_halo2(
+        bundle: &OfflineVerificationBundle,
+        trust_root: &OfflineTrustRoot,
+        halo2_backend: &arkhe_spice::Halo2ZkmlBackend,
+    ) -> VerificationReport {
+        let zkml_verifier = ZkmlVerifier::with_backend(halo2_backend.clone());
+        Self::verify_bundle_with_zkml(bundle, trust_root, &zkml_verifier)
+    }
+
     pub fn verify_bundle_with_zkml(
         bundle: &OfflineVerificationBundle,
         trust_root: &OfflineTrustRoot,

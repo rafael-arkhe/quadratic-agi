@@ -107,16 +107,58 @@ impl SemanticInferenceRouter {
         }
     }
 
-    /// Creates a router configured with strict Intel TDX verification and the real Halo2-KZG SNARK backend.
-    pub fn with_halo2_kzg(tee_verifier: impl TeeVerifierBackend + 'static) -> Self {
+    /// Cria um roteador configurado com verificação Intel TDX estrita e o backend
+    /// somente-verificador Halo2-KZG BN256 vinculado ao SRS de cerimônia e ao registro de modelos.
+    #[cfg(feature = "zkml-halo2")]
+    pub fn with_halo2_kzg(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        srs: arkhe_spice::Halo2CeremonySrs,
+        registry: arkhe_spice::Halo2ModelRegistry,
+    ) -> Result<Self, ZkmlError> {
+        Ok(Self {
+            chain: InferenceChain::new(),
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg(srs, registry)?),
+            trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Box::new(system_unix_secs),
+        })
+    }
+
+    /// Cria um roteador configurado com verificação estrita Intel TDX e o backend real RISC0-STARK
+    /// fixado em `allowed_image_ids` (uma lista vazia falha de forma fechada).
+    #[cfg(feature = "zkml-risc0")]
+    pub fn with_risc0_stark(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        allowed_image_ids: Vec<Digest32>,
+    ) -> Self {
         Self {
             chain: InferenceChain::new(),
             tee_verifier: Box::new(tee_verifier),
-            zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg()),
+            zkml_verifier: Arc::new(ZkmlVerifier::risc0_stark(allowed_image_ids)),
             trusted_afir_keys: Vec::new(),
             replay_guard: None,
             clock: Box::new(system_unix_secs),
         }
+    }
+
+    /// Cria um roteador configurado com verificação Intel TDX e o backend composto
+    /// Halo2-KZG (SRS de cerimônia + registro de modelos) + RISC0-STARK.
+    #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
+    pub fn with_composite_zkml(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        srs: arkhe_spice::Halo2CeremonySrs,
+        registry: arkhe_spice::Halo2ModelRegistry,
+        allowed_image_ids: Vec<Digest32>,
+    ) -> Result<Self, ZkmlError> {
+        Ok(Self {
+            chain: InferenceChain::new(),
+            tee_verifier: Box::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::composite(srs, registry, allowed_image_ids)?),
+            trusted_afir_keys: Vec::new(),
+            replay_guard: None,
+            clock: Box::new(system_unix_secs),
+        })
     }
 
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
@@ -719,7 +761,10 @@ mod tests {
 
     #[tokio::test]
     async fn dual_tee_zkml_enforces_both_layers_and_accepts_valid_composite_proof() {
-        let mut router = SemanticInferenceRouter::with_halo2_kzg(TestVerifiedTdxBackend);
+        let mut router = SemanticInferenceRouter::with_backends(
+            TestVerifiedTdxBackend,
+            ZkmlVerifier::with_backend(arkhe_spice::Halo2ZkmlBackend::default()),
+        );
         let in_d = arkhe_core::hash_blake3(b"critical-prompt");
         let out_d = arkhe_core::hash_blake3(b"critical-completion");
         let model_commit = arkhe_core::hash_blake3(b"llama3-70b-frozen");

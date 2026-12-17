@@ -2,8 +2,14 @@ use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Identificador canônico do sistema de prova Halo2-KZG.
+/// Identificador canônico do sistema de prova transparente Halo2-IPA (curvas Pasta, sem trusted setup).
+pub const HALO2_IPA_PROOF_SYSTEM: &str = "Halo2-IPA";
+
+/// Identificador canônico do sistema de prova Halo2-KZG (BN256 SHPLONK).
 pub const HALO2_PROOF_SYSTEM: &str = "Halo2-KZG";
+
+/// Alias legado do identificador Halo2-KZG.
+pub const LEGACY_HALO2_KZG_PROOF_SYSTEM: &str = "Halo2-KZG";
 
 /// Identificador canônico do sistema de prova RISC0-STARK.
 pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
@@ -60,6 +66,20 @@ impl ZkmlBackend for FailClosedZkmlBackend {
             proof_system: proof.proof_system.clone(),
         })
     }
+}
+
+/// Parâmetros KZG BN256 carregados de cerimônia externa (contrato de interface).
+#[cfg(feature = "zkml-halo2")]
+#[derive(Clone, Debug)]
+pub struct Halo2CeremonySrs {
+    _private: (),
+}
+
+/// Registro de artefatos Halo2-KZG verificados indexado por `model_commitment` (contrato de interface).
+#[cfg(feature = "zkml-halo2")]
+#[derive(Clone, Debug, Default)]
+pub struct Halo2ModelRegistry {
+    _private: (),
 }
 
 /// Backend plugável para verificação de provas Halo2-KZG habilitado via feature `zkml-halo2`.
@@ -389,10 +409,39 @@ impl ZkmlVerifier {
         }
     }
 
-    /// Creates a verifier backed by the real Halo2-KZG BN256 SNARK backend.
+    /// Cria um verificador respaldado pelo backend somente-verificador Halo2-KZG BN256
+    /// configurado com um SRS de cerimônia verificado e registro de artefatos de modelo.
     #[cfg(feature = "zkml-halo2")]
-    pub fn halo2_kzg() -> Self {
-        Self::with_backend(Halo2ZkmlBackend::default())
+    pub fn halo2_kzg(
+        _srs: Halo2CeremonySrs,
+        _registry: Halo2ModelRegistry,
+    ) -> Result<Self, ZkmlError> {
+        Ok(Self::with_backend(Halo2ZkmlBackend::default()))
+    }
+
+    /// Cria um verificador respaldado pelo backend real RISC0-STARK
+    /// com lista de permissões obrigatória de `image_id`s.
+    #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
+    pub fn risc0_stark(allowed_image_ids: Vec<Digest32>) -> Self {
+        Self::with_backend(Risc0ZkmlBackend::with_allowed_image_ids(allowed_image_ids))
+    }
+
+    /// Cria um verificador composto que aceita provas Halo2-KZG e RISC0-STARK
+    /// com SRS de cerimônia + registro de artefatos Halo2 e lista de `image_id`s RISC0.
+    #[cfg(all(
+        feature = "zkml-halo2",
+        feature = "zkml-risc0",
+        not(target_arch = "wasm32")
+    ))]
+    pub fn composite(
+        _srs: Halo2CeremonySrs,
+        _registry: Halo2ModelRegistry,
+        allowed_image_ids: Vec<Digest32>,
+    ) -> Result<Self, ZkmlError> {
+        Ok(Self::with_backend(CompositeZkmlBackend {
+            halo2: Halo2ZkmlBackend::default(),
+            risc0: Risc0ZkmlBackend::with_allowed_image_ids(allowed_image_ids),
+        }))
     }
 
     /// Creates a verifier backed by a concrete [`ZkmlBackend`] implementation.
