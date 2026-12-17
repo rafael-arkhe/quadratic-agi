@@ -6,11 +6,8 @@ on:
       - "tests/golden_vectors.json"
       - "tests/vectors/**"
       - "spec/fips-204-contexts-v1.md"
-      - "scripts/generate_afir_vectors.py"
       - "scripts/generate_tee_vectors.py"
-      - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
-      - "scripts/sync_vectors.py"
       - "scripts/verify_golden_vectors.sh"
       - "Cargo.toml"
       - "arkhe/**"
@@ -21,11 +18,8 @@ on:
       - "tests/golden_vectors.json"
       - "tests/vectors/**"
       - "spec/fips-204-contexts-v1.md"
-      - "scripts/generate_afir_vectors.py"
       - "scripts/generate_tee_vectors.py"
-      - "scripts/generate_rfc0002_vectors.py"
       - "scripts/generate_vector_index.py"
-      - "scripts/sync_vectors.py"
       - "scripts/verify_golden_vectors.sh"
       - "Cargo.toml"
       - "arkhe/**"
@@ -55,6 +49,9 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Verify TEE collateral vectors match standalone generator
+        run: python3 scripts/generate_tee_vectors.py --check
 
       - name: Verify federated vector index matches domain manifests
         run: python3 scripts/generate_vector_index.py --check
@@ -121,6 +118,9 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify TEE collateral vectors match standalone generator
+        run: python3 scripts/generate_tee_vectors.py --check
 
       - name: Verify federated vector index matches domain manifests
         run: python3 scripts/generate_vector_index.py --check

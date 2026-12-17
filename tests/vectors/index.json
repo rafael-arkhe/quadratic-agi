@@ -3,7 +3,7 @@
   "index_id": "arkhe-unified-vectors-index-v2",
   "version": "2.0.0",
   "generator": "scripts/generate_vector_index.py",
-  "unified_entrypoint": "scripts/sync_vectors.py",
+  "unified_entrypoint": "arkhe-vectors (rafael-arkhe/arkhe-chain)",
   "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
   "deprecation_notice": "tests/golden_vectors.json está descontinuado e mantido apenas para período de transição de consumidores legados; utilize os manifestos de domínio registrados neste índice (schema_version=2).",
   "fips204_contexts": [
