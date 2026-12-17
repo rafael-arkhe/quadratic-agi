@@ -8,9 +8,12 @@ use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
-    __containment_internal::{mint_reconciliation_commit_proof, mint_session_promotion_proof},
+    __containment_internal::{
+        mint_reconciliation_commit_proof, mint_review_promotion_proof, mint_session_promotion_proof,
+    },
     FileJournal, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
-    SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
+    ReviewPromotionProof, SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus,
+    DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1577,6 +1580,20 @@ impl ContainmentGate {
             policy_digest: self.policy_digest,
             commit_proof,
         }
+    }
+
+    /// Autoriza uma promoção pós-revisão (`AwaitingReview -> Completed`), validando
+    /// ausência de tentativa de override do plano de segurança e verificando o
+    /// `SafetyClearance` via `verify_safety_clearance` antes de emitir uma
+    /// `ReviewPromotionProof` selada.
+    pub fn authorize_review_promotion(
+        &self,
+        intent: &WorkIntent,
+        lease: &LeaseToken,
+        clearance: &SafetyClearance,
+    ) -> Result<ReviewPromotionProof, ContainmentRejection> {
+        let _ = (intent, lease, clearance, mint_review_promotion_proof);
+        todo!("implementado no commit 2")
     }
 
     fn verify_journal(

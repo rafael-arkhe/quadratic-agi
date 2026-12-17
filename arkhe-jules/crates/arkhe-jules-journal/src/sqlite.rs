@@ -2,7 +2,7 @@ use crate::state_machine::{self, EntrySnapshot};
 pub use crate::DEFAULT_ADMITTED_TTL_SECS;
 use crate::{
     AdmissionResult, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
-    SessionPromotionProof, Status,
+    ReviewPromotionProof, SessionPromotionProof, Status,
 };
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
@@ -2236,71 +2236,18 @@ impl SqliteJournal {
         )
     }
 
-    /// Promotes an `AwaitingReview` operation to `Completed` after post-execution review approval,
-    /// requiring a matching `lease_id` and matching active `expected_policy_digest`.
+    /// Promove uma operação `AwaitingReview` para `Completed` após aprovação de revisão
+    /// pós-execução, exigindo uma `ReviewPromotionProof` selada emitida por `ContainmentGate`
+    /// e o payload serializado de `Evidence::SafetyClearance` de promoção.
     pub fn promote_to_completed(
         &self,
         operation_id: ContentHash,
-        lease_id: &str,
-        expected_policy_digest: ContentHash,
+        proof: &ReviewPromotionProof,
+        promotion_clearance_payload: &[u8],
         response: Vec<u8>,
     ) -> Result<(), JournalError> {
-        let mut conn = self.conn.lock().map_err(|_| JournalError::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let op_hex = operation_id.to_hex();
-        let now = now_unix_secs();
-
-        let row =
-            load_row(&tx, &op_hex)?.ok_or(JournalError::OperationNotFound { operation_id })?;
-        if row.entry.conflicted || row.entry.status != Status::AwaitingReview {
-            return Err(JournalError::InvalidTransition {
-                operation_id,
-                from: row.entry.status,
-                to: Status::Completed,
-            });
-        }
-        if row.entry.lease_id.as_deref() != Some(lease_id) {
-            return Err(JournalError::LeaseMismatch { operation_id });
-        }
-        if row.entry.policy_digest != Some(expected_policy_digest) {
-            return Err(JournalError::PolicyDigestMismatch {
-                operation_id,
-                expected: expected_policy_digest,
-                found: row.entry.policy_digest.unwrap_or(ContentHash::ZERO),
-            });
-        }
-
-        let policy_hex = expected_policy_digest.to_hex();
-        tx.execute(
-            "UPDATE operations \
-             SET status = ?2, response_payload = ?3, \
-                 reconcile_owner_id = NULL, reconcile_lease_expires_at = NULL, \
-                 updated_at = ?4 \
-             WHERE operation_id = ?1 AND status = 'AwaitingReview' \
-               AND lease_id = ?5 AND policy_digest = ?6 AND conflicted = 0",
-            params![
-                op_hex,
-                status_to_str(Status::Completed),
-                response,
-                now,
-                lease_id,
-                policy_hex,
-            ],
-        )?;
-        record_event(
-            &tx,
-            &op_hex,
-            Some(Status::AwaitingReview),
-            Status::Completed,
-            row.entry.lease_id.as_deref(),
-            row.entry.policy_digest.as_ref(),
-            row.entry.safety_clearance_hash.as_ref(),
-            row.entry.pre_dispatch_evidence_digest.as_ref(),
-            Some("promoted_after_review"),
-            now,
-        )?;
-        tx.commit()?;
-        Ok(())
+        let _ = (operation_id, proof, promotion_clearance_payload, response);
+        todo!("implementado no commit 2")
     }
 
     /// Atomically imports entries from a legacy `FileJournal` JSON file into this `SqliteJournal`
