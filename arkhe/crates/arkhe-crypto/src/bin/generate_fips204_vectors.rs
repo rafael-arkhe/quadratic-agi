@@ -11,6 +11,7 @@
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,51 @@ struct MlDsa65Vector {
 }
 
 #[derive(Serialize)]
+struct AfirReceipt01 {
+    profile: u64,
+    receipt_id: &'static str,
+    agent_id: &'static str,
+    action_hash: String,
+    timestamp_us: u64,
+}
+
+#[derive(Serialize)]
+struct AfirReceipt03 {
+    profile: u64,
+    receipt_id: &'static str,
+    agent_id: &'static str,
+    action_hash: String,
+    tee_quote_hash: String,
+    timestamp_us: u64,
+}
+
+#[derive(Serialize)]
+struct AfirReceiptVector {
+    id: &'static str,
+    description: &'static str,
+    algorithm: &'static str,
+    context_id: &'static str,
+    fips204_context_hex: String,
+    fips204_context_ascii: &'static str,
+    profile_byte: &'static str,
+    receipt: Value,
+    seed_hex: String,
+    sign_seed_hex: String,
+    message_hex: String,
+    payload_blake3_hex: String,
+    public_key_hex: String,
+    signature_hex: String,
+    expected_valid: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AfirVector {
+    MlDsa65(MlDsa65Vector),
+    Receipt(AfirReceiptVector),
+}
+
+#[derive(Serialize)]
 struct AfirManifest {
     schema_version: u32,
     domain: &'static str,
@@ -70,7 +116,33 @@ struct AfirManifest {
     generator: &'static str,
     fips204_contexts_spec: &'static str,
     active_contexts: Vec<ContextEntry>,
-    vectors: Vec<MlDsa65Vector>,
+    vectors: Vec<AfirVector>,
+}
+
+#[derive(Serialize)]
+struct Rfc0002MlDsa65Vector {
+    #[serde(flatten)]
+    vector: MlDsa65Vector,
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct Rfc0002AppendixB1Vector {
+    id: &'static str,
+    kind: &'static str,
+    normative_source: &'static str,
+    description: &'static str,
+    input: Value,
+    expected_output: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fips204_context_hex: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Rfc0002Vector {
+    MlDsa65(Rfc0002MlDsa65Vector),
+    AppendixB1(Rfc0002AppendixB1Vector),
 }
 
 #[derive(Serialize)]
@@ -86,7 +158,437 @@ struct Rfc0002Manifest {
     generator: &'static str,
     fips204_contexts_spec: &'static str,
     active_contexts: Vec<ContextEntry>,
-    vectors: Vec<MlDsa65Vector>,
+    vectors: Vec<Rfc0002Vector>,
+}
+
+#[derive(Serialize)]
+struct DomainSeparatorOut {
+    hex: String,
+    byte_len: usize,
+    sample_blake3_hex: String,
+}
+
+#[derive(Serialize)]
+struct DomainSeparatorsOut {
+    #[serde(rename = "DomainIntent")]
+    domain_intent: DomainSeparatorOut,
+    #[serde(rename = "DomainIntentSig")]
+    domain_intent_sig: DomainSeparatorOut,
+    #[serde(rename = "DomainVerify")]
+    domain_verify: DomainSeparatorOut,
+    #[serde(rename = "DomainVerifySig")]
+    domain_verify_sig: DomainSeparatorOut,
+    #[serde(rename = "DomainAssess")]
+    domain_assess: DomainSeparatorOut,
+    #[serde(rename = "DomainAssessSig")]
+    domain_assess_sig: DomainSeparatorOut,
+    #[serde(rename = "DomainBranch")]
+    domain_branch: DomainSeparatorOut,
+    #[serde(rename = "DomainBranchSig")]
+    domain_branch_sig: DomainSeparatorOut,
+}
+
+#[derive(Clone, Serialize)]
+struct Rfc0002VerificationRecord {
+    author: &'static str,
+    claim_ref: &'static str,
+    environment: &'static str,
+    evidence_class: &'static str,
+    max_age_secs: u64,
+    status: &'static str,
+    verified_at: u64,
+    verifier: &'static str,
+}
+
+fn encode_cbor_major_and_arg(major: u8, val: u64, out: &mut Vec<u8>) {
+    let mt = major << 5;
+    if val < 24 {
+        out.push(mt | (val as u8));
+    } else if val <= u8::MAX as u64 {
+        out.push(mt | 24);
+        out.push(val as u8);
+    } else if val <= u16::MAX as u64 {
+        out.push(mt | 25);
+        out.extend_from_slice(&(val as u16).to_be_bytes());
+    } else if val <= u32::MAX as u64 {
+        out.push(mt | 26);
+        out.extend_from_slice(&(val as u32).to_be_bytes());
+    } else {
+        out.push(mt | 27);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+/// Codificador canônico determinístico AKG-CBOR-v1 (RFC 8949 §4.2.1).
+fn encode_canonical_cbor(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    match value {
+        Value::Null => out.push(0xf6),
+        Value::Bool(b) => out.push(if *b { 0xf5 } else { 0xf4 }),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                encode_cbor_major_and_arg(0, u, &mut out);
+            } else if let Some(i) = n.as_i64() {
+                let mag = (-1i128 - i as i128) as u64;
+                encode_cbor_major_and_arg(1, mag, &mut out);
+            } else {
+                panic!("números de ponto flutuante são proibidos em AKG-CBOR-v1");
+            }
+        }
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            encode_cbor_major_and_arg(3, bytes.len() as u64, &mut out);
+            out.extend_from_slice(bytes);
+        }
+        Value::Array(items) => {
+            encode_cbor_major_and_arg(4, items.len() as u64, &mut out);
+            for item in items {
+                out.extend_from_slice(&encode_canonical_cbor(item));
+            }
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = map
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        encode_canonical_cbor(&Value::String(k.clone())),
+                        encode_canonical_cbor(v),
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            encode_cbor_major_and_arg(5, entries.len() as u64, &mut out);
+            for (ek, ev) in entries {
+                out.extend_from_slice(&ek);
+                out.extend_from_slice(&ev);
+            }
+        }
+    }
+    out
+}
+
+fn make_afir_receipt_vector(
+    id: &'static str,
+    description: &'static str,
+    profile_byte: u8,
+    profile_byte_hex: &'static str,
+    receipt: Value,
+    keygen_seed: [u8; 32],
+    sign_seed: [u8; 32],
+) -> AfirReceiptVector {
+    let mut payload = Vec::with_capacity(1 + 256);
+    payload.push(profile_byte);
+    payload.extend_from_slice(&encode_canonical_cbor(&receipt));
+
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&keygen_seed);
+    let sig = sk
+        .try_sign_with_seed(&sign_seed, &payload, CTX_AFIR_V2)
+        .expect("assinatura determinística ML-DSA-65 para recibo AFiR deve suceder");
+    assert!(
+        pk.verify(&payload, &sig, CTX_AFIR_V2),
+        "autoverificação positiva falhou para {id}"
+    );
+
+    AfirReceiptVector {
+        id,
+        description,
+        algorithm: "ML-DSA-65",
+        context_id: "afir-v2",
+        fips204_context_hex: hex::encode(CTX_AFIR_V2),
+        fips204_context_ascii: "arkhe-afir-v2",
+        profile_byte: profile_byte_hex,
+        receipt,
+        seed_hex: hex::encode(keygen_seed),
+        sign_seed_hex: hex::encode(sign_seed),
+        message_hex: hex::encode(&payload),
+        payload_blake3_hex: blake3::hash(&payload).to_hex().to_string(),
+        public_key_hex: hex::encode(pk.into_bytes()),
+        signature_hex: hex::encode(sig),
+        expected_valid: true,
+    }
+}
+
+fn migrated_afir_receipt_vectors() -> Vec<AfirVector> {
+    let receipt_01 = serde_json::to_value(AfirReceipt01 {
+        profile: 1,
+        receipt_id: "afir-rec-0x01-0001",
+        agent_id: "agent:arkhe-alpha",
+        action_hash: blake3::hash(b"action:infer:v1").to_hex().to_string(),
+        timestamp_us: 1_735_689_600_000_000,
+    })
+    .expect("serialize receipt_01");
+
+    let receipt_03 = serde_json::to_value(AfirReceipt03 {
+        profile: 3,
+        receipt_id: "afir-rec-0x03-0001",
+        agent_id: "agent:arkhe-tdx-enclave",
+        action_hash: blake3::hash(b"action:attest-infer:v3").to_hex().to_string(),
+        tee_quote_hash: blake3::hash(b"tdx-quote-v4:sample").to_hex().to_string(),
+        timestamp_us: 1_735_689_660_000_000,
+    })
+    .expect("serialize receipt_03");
+
+    vec![
+        AfirVector::Receipt(make_afir_receipt_vector(
+            "AFIR-001",
+            "Valid AFiR profile 0x01 receipt signed with ML-DSA-65 under context arkhe-afir-v2",
+            0x01,
+            "01",
+            receipt_01,
+            [0x11u8; 32],
+            [0x22u8; 32],
+        )),
+        AfirVector::Receipt(make_afir_receipt_vector(
+            "AFIR-003",
+            "Valid AFiR profile 0x03 TEE-bound receipt signed with ML-DSA-65 under context arkhe-afir-v2",
+            0x03,
+            "03",
+            receipt_03,
+            [0x33u8; 32],
+            [0x44u8; 32],
+        )),
+    ]
+}
+
+fn domain_separator_out(sep: &[u8], sample_body: &[u8]) -> DomainSeparatorOut {
+    let mut preimage = Vec::with_capacity(sep.len() + sample_body.len());
+    preimage.extend_from_slice(sep);
+    preimage.extend_from_slice(sample_body);
+    DomainSeparatorOut {
+        hex: hex::encode(sep),
+        byte_len: sep.len(),
+        sample_blake3_hex: blake3::hash(&preimage).to_hex().to_string(),
+    }
+}
+
+fn migrated_rfc0002_appendix_vectors() -> Vec<Rfc0002Vector> {
+    let sample_body = encode_canonical_cbor(&json!({
+        "record": "rfc0002-domain-check",
+        "version": 1
+    }));
+    let separators = DomainSeparatorsOut {
+        domain_intent: domain_separator_out(b"AKG:INTENT:v1\0", &sample_body),
+        domain_intent_sig: domain_separator_out(b"AKG:INTENT-SIG:v1\0", &sample_body),
+        domain_verify: domain_separator_out(b"AKG:VERIFY:v1\0", &sample_body),
+        domain_verify_sig: domain_separator_out(b"AKG:VERIFY-SIG:v1\0", &sample_body),
+        domain_assess: domain_separator_out(b"AKG:ASSESS:v1\0", &sample_body),
+        domain_assess_sig: domain_separator_out(b"AKG:ASSESS-SIG:v1\0", &sample_body),
+        domain_branch: domain_separator_out(b"AKG:BRANCH:v1\0", &sample_body),
+        domain_branch_sig: domain_separator_out(b"AKG:BRANCH-SIG:v1\0", &sample_body),
+    };
+
+    let domain_verify_sig: &[u8] = b"AKG:VERIFY-SIG:v1\0";
+    let keygen_seed = [0x55u8; 32];
+    let sign_seed = [0x66u8; 32];
+
+    let record_c01 = Rfc0002VerificationRecord {
+        author: "principal:alice",
+        claim_ref: "claim:sha256:aaaa0001",
+        environment: "production",
+        evidence_class: "certified",
+        max_age_secs: 3600,
+        status: "CERTIFIED",
+        verified_at: 1_735_689_600,
+        verifier: "principal:bob",
+    };
+    let record_c01_val = serde_json::to_value(&record_c01).expect("serialize record_c01");
+    let mut signing_bytes_c01 = Vec::from(domain_verify_sig);
+    signing_bytes_c01.extend_from_slice(&encode_canonical_cbor(&record_c01_val));
+
+    let (pk_c01, sk_c01) = ml_dsa_65::KG::keygen_from_seed(&keygen_seed);
+    let sig_c01 = sk_c01
+        .try_sign_with_seed(&sign_seed, &signing_bytes_c01, CTX_RFC0002_V1)
+        .expect("assinatura determinística RFC0002-C01 deve suceder");
+    assert!(
+        pk_c01.verify(&signing_bytes_c01, &sig_c01, CTX_RFC0002_V1),
+        "autoverificação positiva falhou para RFC0002-C01"
+    );
+
+    let mut record_c02 = record_c01.clone();
+    record_c02.claim_ref = "claim:sha256:bbbb9999";
+    let record_c02_val = serde_json::to_value(&record_c02).expect("serialize record_c02");
+    let mut signing_bytes_c02 = Vec::from(domain_verify_sig);
+    signing_bytes_c02.extend_from_slice(&encode_canonical_cbor(&record_c02_val));
+    assert!(
+        !pk_c01.verify(&signing_bytes_c02, &sig_c01, CTX_RFC0002_V1),
+        "autoverificação negativa falhou para RFC0002-C02"
+    );
+
+    let mut record_c21_falsified = record_c01;
+    record_c21_falsified.status = "FALSIFIED";
+    record_c21_falsified.verifier = "principal:mallory";
+    let record_c21_val =
+        serde_json::to_value(&record_c21_falsified).expect("serialize record_c21_falsified");
+    let mut signing_bytes_c21_bad = Vec::from(domain_verify_sig);
+    signing_bytes_c21_bad.extend_from_slice(&encode_canonical_cbor(&record_c21_val));
+    let mut sig_c21_bad = sig_c01;
+    sig_c21_bad[0] ^= 0xFF;
+    assert!(
+        !pk_c01.verify(&signing_bytes_c21_bad, &sig_c21_bad, CTX_RFC0002_V1),
+        "autoverificação negativa falhou para RFC0002-C21"
+    );
+
+    let pk_c01_hex = hex::encode(pk_c01.into_bytes());
+    let sig_c01_hex = hex::encode(sig_c01);
+    let sig_c21_bad_hex = hex::encode(sig_c21_bad);
+    let rfc_ctx_hex = hex::encode(CTX_RFC0002_V1);
+
+    vec![
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-DOM-001",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (Domain Separators)",
+            description: "Exact normative domain separator byte encodings and domain-separated BLAKE3 digests",
+            input: json!({
+                "case": "DOM-001",
+                "sample_body_cbor_hex": hex::encode(&sample_body),
+            }),
+            expected_output: json!({
+                "separators": serde_json::to_value(separators).expect("serialize separators"),
+            }),
+            fips204_context_hex: None,
+        }),
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-C01",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (C01)",
+            description: "C01: Valid VerificationRecord with ML-DSA-65 signature over DomainVerifySig || CBOR(record)",
+            input: json!({
+                "case": "C01",
+                "record": record_c01_val,
+                "domain_separator_hex": hex::encode(domain_verify_sig),
+                "signing_payload_hex": hex::encode(&signing_bytes_c01),
+                "algorithm": "ML-DSA-65",
+                "fips204_context": "arkhe-rfc0002-v1",
+                "fips204_context_hex": rfc_ctx_hex,
+                "public_key_hex": pk_c01_hex,
+                "signature_hex": sig_c01_hex,
+                "now": 1_735_690_000u64,
+            }),
+            expected_output: json!({
+                "decision": "VALID",
+                "signature_valid": true,
+            }),
+            fips204_context_hex: Some(rfc_ctx_hex.clone()),
+        }),
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-C02",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (C02)",
+            description: "C02: claim_ref mutated after signing must fail ML-DSA-65 signature verification",
+            input: json!({
+                "case": "C02",
+                "record": record_c02_val,
+                "domain_separator_hex": hex::encode(domain_verify_sig),
+                "signing_payload_hex": hex::encode(&signing_bytes_c02),
+                "algorithm": "ML-DSA-65",
+                "fips204_context": "arkhe-rfc0002-v1",
+                "fips204_context_hex": rfc_ctx_hex,
+                "public_key_hex": pk_c01_hex,
+                "signature_hex": sig_c01_hex,
+                "now": 1_735_690_000u64,
+            }),
+            expected_output: json!({
+                "decision": "SIGNATURE_INVALID",
+                "signature_valid": false,
+            }),
+            fips204_context_hex: Some(rfc_ctx_hex.clone()),
+        }),
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-C04",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (C04)",
+            description: "C04: author and verifier being the same principal must be REJECTED",
+            input: json!({
+                "case": "C04",
+                "author": "principal:alice",
+                "verifier": "principal:alice",
+            }),
+            expected_output: json!({
+                "decision": "REJECTED",
+                "reason": "same_principal",
+            }),
+            fips204_context_hex: None,
+        }),
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-C07",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (C07)",
+            description: "C07: Freshness window exceeded must yield INSUFFICIENT",
+            input: json!({
+                "case": "C07",
+                "verified_at": 1_735_689_600u64,
+                "max_age_secs": 3600u64,
+                "now": 1_735_693_201u64,
+            }),
+            expected_output: json!({
+                "decision": "INSUFFICIENT",
+                "reason": "freshness_failed",
+            }),
+            fips204_context_hex: None,
+        }),
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-C16",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (C16)",
+            description: "C16: Bootstrap evidence presented in production environment must be REJECTED",
+            input: json!({
+                "case": "C16",
+                "environment": "production",
+                "evidence_class": "bootstrap",
+            }),
+            expected_output: json!({
+                "decision": "REJECTED",
+                "reason": "bootstrap_in_production",
+            }),
+            fips204_context_hex: None,
+        }),
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-C20",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (C20)",
+            description: "C20: Independent CERTIFIED and FALSIFIED records without resolution rule yield DISPUTED (CE-4a)",
+            input: json!({
+                "case": "C20",
+                "records": [
+                    {"verifier": "principal:bob", "status": "CERTIFIED", "signature_valid": true},
+                    {"verifier": "principal:carol", "status": "FALSIFIED", "signature_valid": true},
+                ],
+                "resolution_rule": Value::Null,
+            }),
+            expected_output: json!({
+                "decision": "DISPUTED",
+                "reason": "CE-4a",
+            }),
+            fips204_context_hex: None,
+        }),
+        Rfc0002Vector::AppendixB1(Rfc0002AppendixB1Vector {
+            id: "RFC0002-C21",
+            kind: "appendix_b1",
+            normative_source: "AKG-RFC-0002 Appendix B.1 (C21)",
+            description: "C21: FALSIFIED record with invalid signature is discarded and remaining valid CERTIFIED record prevails",
+            input: json!({
+                "case": "C21",
+                "certified_record": {
+                    "signing_payload_hex": hex::encode(&signing_bytes_c01),
+                    "public_key_hex": pk_c01_hex,
+                    "signature_hex": sig_c01_hex,
+                    "fips204_context_hex": rfc_ctx_hex,
+                },
+                "falsified_record": {
+                    "signing_payload_hex": hex::encode(&signing_bytes_c21_bad),
+                    "public_key_hex": pk_c01_hex,
+                    "signature_hex": sig_c21_bad_hex,
+                    "fips204_context_hex": rfc_ctx_hex,
+                },
+            }),
+            expected_output: json!({
+                "decision": "CERTIFIED",
+                "discarded_invalid_records": 1u64,
+            }),
+            fips204_context_hex: None,
+        }),
+    ]
 }
 
 fn active_contexts() -> Vec<ContextEntry> {
@@ -325,6 +827,16 @@ fn generate_afir() -> AfirManifest {
         failure_reason: Some("fips204_context_mismatch"),
     };
 
+    let mut vectors = vec![
+        AfirVector::MlDsa65(v1),
+        AfirVector::MlDsa65(v2),
+        AfirVector::MlDsa65(v3),
+        AfirVector::MlDsa65(v4),
+        AfirVector::MlDsa65(v5),
+        AfirVector::MlDsa65(v6),
+    ];
+    vectors.extend(migrated_afir_receipt_vectors());
+
     AfirManifest {
         schema_version: 1,
         domain: "afir_mldsa65",
@@ -335,7 +847,7 @@ fn generate_afir() -> AfirManifest {
         generator: CANONICAL_GENERATOR,
         fips204_contexts_spec: "spec/fips-204-contexts-v1.md",
         active_contexts: active_contexts(),
-        vectors: vec![v1, v2, v3, v4, v5, v6],
+        vectors,
     }
 }
 
@@ -421,6 +933,17 @@ fn generate_rfc0002() -> Rfc0002Manifest {
         failure_reason: Some("tampered_signature"),
     };
 
+    let mut vectors: Vec<Rfc0002Vector> = vec![v1, v2, v3, v4, v5]
+        .into_iter()
+        .map(|vector| {
+            Rfc0002Vector::MlDsa65(Rfc0002MlDsa65Vector {
+                vector,
+                kind: "mldsa65_signature",
+            })
+        })
+        .collect();
+    vectors.extend(migrated_rfc0002_appendix_vectors());
+
     Rfc0002Manifest {
         schema_version: 1,
         domain: "rfc0002_conformance",
@@ -433,7 +956,7 @@ fn generate_rfc0002() -> Rfc0002Manifest {
         generator: CANONICAL_GENERATOR,
         fips204_contexts_spec: "spec/fips-204-contexts-v1.md",
         active_contexts: active_contexts(),
-        vectors: vec![v1, v2, v3, v4, v5],
+        vectors,
     }
 }
 
