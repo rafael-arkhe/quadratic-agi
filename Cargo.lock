@@ -605,6 +605,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-jules-core",
  "arkhe-jules-kernel",
+ "arkhe-safety-lease-core",
  "arkhe-safety-protocol",
  "arkhe-supervisor",
  "async-trait",
@@ -756,6 +757,19 @@ dependencies = [
 name = "arkhe-safety-core"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev=ed9f2a4918998b196b3b2b1ad0be9043c8968412#ed9f2a4918998b196b3b2b1ad0be9043c8968412"
+
+[[package]]
+name = "arkhe-safety-lease-core"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7632fc86f5f66847baed3630a44571fc824dfe01#7632fc86f5f66847baed3630a44571fc824dfe01"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "arkhe-safety-mcu"
