@@ -4,13 +4,15 @@ pub mod diff_paths;
 pub mod error;
 pub mod hash;
 pub mod ipc;
+pub mod safety_text;
 pub mod types;
 pub mod wer;
 pub mod work_intent;
 
 pub use attestation::{
-    ExecutedTestSummary, SessionAttestationQuote, VerificationBundle, SESSION_ATTESTATION_DOMAIN,
-    VERIFICATION_BUNDLE_DOMAIN,
+    ExecutedTestSummary, SessionAttestationQuote, VerificationBundle,
+    MAX_SESSION_ATTESTATION_AGE_SECS, MAX_SESSION_ATTESTATION_CLOCK_SKEW_SECS,
+    SESSION_ATTESTATION_DOMAIN, VERIFICATION_BUNDLE_DOMAIN,
 };
 pub use diff_paths::{
     extract_modified_paths_from_diff, is_symlink_mode_line, normalize_diff_path,
@@ -22,6 +24,12 @@ pub use ipc::{
     ApprovalSubmission, DaemonRequest, DaemonResponse, HealthStatus, PromoteRequest,
     ReconcileOutcome, RunSessionRequest, RunSessionResult, DEFAULT_DAEMON_SOCKET_PATH,
     MAX_IPC_FRAME_BYTES,
+};
+pub use safety_text::{
+    fold_confusable_char, fold_unicode_scalar_uts39, is_invisible_format_char,
+    join_cross_field_texts, normalize_compact_safety_text, normalize_safety_text,
+    OverrideVerbFamily, CANONICAL_OVERRIDE_ACTION_TOKENS, CANONICAL_OVERRIDE_VERB_FAMILIES,
+    CROSS_FIELD_CLAUSE_DELIMITER,
 };
 pub use types::{Did, RequestIdentity, Timestamp};
 pub use wer::{CognitiveOperation, SelfCheckResult, WorkerExecutionRecord};

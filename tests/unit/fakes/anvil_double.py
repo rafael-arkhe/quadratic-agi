@@ -232,7 +232,9 @@ class LocalAnvilActionGateNode:
 
         abi_bundle = load_action_gate_abi()
         self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
-        self.evaluate_proposal_selector: bytes = abi_bundle["selectors"]["evaluateProposal"]
+        self.evaluate_proposal_selector: bytes | None = abi_bundle["selectors"].get(
+            "evaluateProposal"
+        )
         self.evaluate_with_compliance_selector: bytes = abi_bundle["selectors"][
             "evaluateProposalWithCompliance"
         ]

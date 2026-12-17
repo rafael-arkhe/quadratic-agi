@@ -7,12 +7,20 @@ dependencies = [
     "arkhe-ecosystem>=0.1.0,<0.2.0",
 ]
 
+[tool.uv.workspace]
+members = [
+    "packages/agi-core",
+    "packages/agi-n1-stages",
+    "packages/agievm-client",
+    "tools/agievm_verifier",
+]
+
 [project.optional-dependencies]
 cpsat = ["arkhe-ecosystem[cpsat]>=0.1.0,<0.2.0"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
 
 [tool.uv.sources]
-arkhe-ecosystem = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", tag = "v0.1.0" }
+arkhe-ecosystem = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "7be877d698b87f8d9a0cd2497513dda2608f8c37" }
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

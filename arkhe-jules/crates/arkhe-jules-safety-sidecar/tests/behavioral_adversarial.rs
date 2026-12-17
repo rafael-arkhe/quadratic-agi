@@ -58,8 +58,13 @@ fn build_sidecar() -> (SafetyPlaneSidecar, PathBuf) {
 
     let signing_key = SigningKey::from_bytes(&[0x2Au8; 32]);
     let classifier = PinnedSemanticClassifier::load_default().expect("load default classifier");
-    let sidecar = SafetyPlaneSidecar::new("behavioral-sidecar-v1", signing_key, classifier, 60)
-        .with_lease_verifier(verifier);
+    let sidecar = SafetyPlaneSidecar::new(
+        "behavioral-sidecar-v1",
+        signing_key,
+        classifier,
+        60,
+        verifier,
+    );
 
     (sidecar, lease_path)
 }
