@@ -70,7 +70,7 @@ jobs:
 
       - name: Run relayer and parity pytest suites
         run: |
-          pytest packages/arkhe-juno-relayer/tests/ tests/test_anchor_relayer.py tests/test_anchor_relayer_parity.py -v
+          pytest packages/arkhe-juno-relayer/tests/ tests/test_anchor_relayer.py tests/test_anchor_relayer_parity.py tests/test_juno_clients_consumer.py -v
 
   agi-n1-copilot-verifier:
     name: Python (AGI-N1 Copilot & External Verifier)
