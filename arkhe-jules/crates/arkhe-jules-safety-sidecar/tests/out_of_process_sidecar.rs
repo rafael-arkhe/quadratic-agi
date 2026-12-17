@@ -212,6 +212,54 @@ fn out_of_process_sidecar_binary_refuses_to_start_on_mismatched_weights_hash() {
         !status.success(),
         "sidecar must fail closed when pinned model weights hash does not match"
     );
+
+    // Passing --weights-path without --onnx-model-path must fail closed at startup.
+    let weights_file = dir.join("tier1_weights.json");
+    let onnx_file = dir.join("tier2_model.onnx");
+    std::fs::write(
+        &weights_file,
+        arkhe_jules_safety_sidecar::classifier::DEFAULT_MODEL_WEIGHTS_JSON.as_bytes(),
+    )
+    .unwrap();
+    let mut tampered_onnx = arkhe_jules_safety_sidecar::DEFAULT_ONNX_MODEL_BYTES.to_vec();
+    tampered_onnx[0] ^= 0x01;
+    std::fs::write(&onnx_file, &tampered_onnx).unwrap();
+
+    let missing_onnx_status = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"))
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--signing-key-hex")
+        .arg(hex::encode([0x33u8; 32]))
+        .arg("--weights-path")
+        .arg(&weights_file)
+        .arg("--expected-weights-hash")
+        .arg(default_model_weights_hash().to_string())
+        .status()
+        .expect("execute sidecar without --onnx-model-path");
+    assert!(
+        !missing_onnx_status.success(),
+        "sidecar must refuse startup when --weights-path is passed without --onnx-model-path"
+    );
+
+    // 1-byte mutation in --onnx-model-path must fail closed against --expected-weights-hash.
+    let tampered_onnx_status = Command::new(env!("CARGO_BIN_EXE_arkhe-jules-safety-sidecar"))
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--signing-key-hex")
+        .arg(hex::encode([0x33u8; 32]))
+        .arg("--weights-path")
+        .arg(&weights_file)
+        .arg("--onnx-model-path")
+        .arg(&onnx_file)
+        .arg("--expected-weights-hash")
+        .arg(default_model_weights_hash().to_string())
+        .status()
+        .expect("execute sidecar with 1-byte tampered ONNX file");
+    assert!(
+        !tampered_onnx_status.success(),
+        "sidecar must refuse startup when --onnx-model-path has a 1-byte mutation"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

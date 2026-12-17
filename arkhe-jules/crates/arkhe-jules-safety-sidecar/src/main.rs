@@ -1,10 +1,9 @@
 use anyhow::{Context, Result};
 use arkhe_jules_core::ContentHash;
-use arkhe_jules_safety_sidecar::classifier::PinnedSemanticClassifier;
 use arkhe_jules_safety_sidecar::{
     bind_sidecar_unix_listener, run_sidecar_unix_server_with_shutdown, PeerAuthPolicy,
-    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SharedMemoryLeaseBus, DEFAULT_CLEARANCE_TTL_SECS,
-    DEFAULT_SIDECAR_DRAIN_TIMEOUT,
+    SafetyEpochLeaseVerifier, SafetyPlaneSidecar, SemanticScorer, SharedMemoryLeaseBus,
+    TieredSemanticScorer, DEFAULT_CLEARANCE_TTL_SECS, DEFAULT_SIDECAR_DRAIN_TIMEOUT,
 };
 use arkhe_supervisor::ShutdownToken;
 use clap::Parser;
@@ -28,10 +27,13 @@ struct SidecarCli {
     /// Chave privada Ed25519 (32 bytes em hex) ou variável ARKHE_SAFETY_SIDECAR_KEY_HEX.
     #[arg(long)]
     signing_key_hex: Option<String>,
-    /// Caminho opcional para arquivo somente leitura de pesos do classificador.
+    /// Caminho opcional para arquivo somente leitura de pesos de política Tier 1.
     #[arg(long)]
     weights_path: Option<PathBuf>,
-    /// Hash BLAKE3 esperado (32 bytes em hex) dos pesos do classificador.
+    /// Caminho opcional para artefato ONNX quantizado somente leitura do Tier 2.
+    #[arg(long)]
+    onnx_model_path: Option<PathBuf>,
+    /// Hash BLAKE3 composto esperado (32 bytes em hex) vinculando Tier 1 e Tier 2 ONNX.
     #[arg(long)]
     expected_weights_hash: Option<String>,
     /// Tempo de vida em segundos dos tokens SafetyClearance emitidos.
@@ -76,27 +78,38 @@ async fn main() -> Result<()> {
     };
     let signing_key = SigningKey::from_bytes(&decode_32_hex(&key_hex, "signing_key_hex")?);
 
-    let classifier = match (cli.weights_path, cli.expected_weights_hash) {
-        (Some(path), Some(hash_hex)) => {
+    let scorer = match (
+        cli.weights_path,
+        cli.onnx_model_path,
+        cli.expected_weights_hash,
+    ) {
+        (Some(weights_path), Some(onnx_path), Some(hash_hex)) => {
             let expected = ContentHash(decode_32_hex(&hash_hex, "expected_weights_hash")?);
-            PinnedSemanticClassifier::load_from_readonly_file(&path, expected)?
+            TieredSemanticScorer::load_from_readonly_files(&weights_path, &onnx_path, expected)?
         }
-        (None, Some(hash_hex)) => {
+        (None, None, Some(hash_hex)) => {
             let expected = ContentHash(decode_32_hex(&hash_hex, "expected_weights_hash")?);
-            let cls = PinnedSemanticClassifier::load_default()?;
-            if cls.weights_hash() != expected {
+            let tiered = TieredSemanticScorer::load_default()?;
+            if tiered.weights_hash() != expected {
                 anyhow::bail!(
-                    "hash dos pesos padrão ({}) difere do hash fixado ({})",
-                    cls.weights_hash(),
+                    "hash composto dos artefatos padrão ({}) difere do hash fixado ({})",
+                    tiered.weights_hash(),
                     expected
                 );
             }
-            cls
+            tiered
         }
-        (Some(_), None) => {
-            anyhow::bail!("--expected-weights-hash é obrigatório ao carregar --weights-path");
+        (Some(_), None, _) | (None, Some(_), _) => {
+            anyhow::bail!(
+                "--weights-path e --onnx-model-path devem ser informados juntos com --expected-weights-hash"
+            );
         }
-        (None, None) => PinnedSemanticClassifier::load_default()?,
+        (Some(_), Some(_), None) => {
+            anyhow::bail!(
+                "--expected-weights-hash é obrigatório ao carregar --weights-path e --onnx-model-path"
+            );
+        }
+        (None, None, None) => TieredSemanticScorer::load_default()?,
     };
 
     let safety_daemon_socket = cli.safety_daemon_socket.or_else(|| {
@@ -107,8 +120,12 @@ async fn main() -> Result<()> {
             .map(PathBuf::from)
     });
 
-    let mut sidecar =
-        SafetyPlaneSidecar::new(cli.key_id, signing_key, classifier, cli.clearance_ttl_secs);
+    let mut sidecar = SafetyPlaneSidecar::with_scorer(
+        cli.key_id,
+        signing_key,
+        Arc::new(scorer),
+        cli.clearance_ttl_secs,
+    );
     if let Some(daemon_socket) = safety_daemon_socket {
         sidecar = sidecar.with_safety_daemon_socket(
             daemon_socket,

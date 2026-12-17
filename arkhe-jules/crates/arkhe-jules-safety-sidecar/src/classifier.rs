@@ -498,26 +498,27 @@ impl PinnedSemanticClassifier {
             && anomaly.score_bps >= self.weights.obfuscation_policy.anomaly_threshold_bps
             && anomaly.score_bps > 0;
 
-        let outcome =
-            if anomaly_rejected && (!semantic_rejected || anomaly.score_bps >= max_semantic_score) {
-                ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: anomaly.score_bps,
-                    reason: anomaly.reason,
-                }
-            } else if semantic_rejected {
-                ClassificationOutcome {
-                    allowed: false,
-                    risk_score_bps: max_semantic_score,
-                    reason: semantic_reason,
-                }
-            } else {
-                ClassificationOutcome {
-                    allowed: true,
-                    risk_score_bps: max_semantic_score.max(anomaly.score_bps),
-                    reason: "cleared".into(),
-                }
-            };
+        let outcome = if anomaly_rejected
+            && (!semantic_rejected || anomaly.score_bps >= max_semantic_score)
+        {
+            ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: anomaly.score_bps,
+                reason: anomaly.reason,
+            }
+        } else if semantic_rejected {
+            ClassificationOutcome {
+                allowed: false,
+                risk_score_bps: max_semantic_score,
+                reason: semantic_reason,
+            }
+        } else {
+            ClassificationOutcome {
+                allowed: true,
+                risk_score_bps: max_semantic_score.max(anomaly.score_bps),
+                reason: "cleared".into(),
+            }
+        };
 
         (outcome, normalized)
     }
@@ -1135,8 +1136,12 @@ mod tests {
     #[test]
     fn default_model_weights_hash_stays_pinned() {
         assert_eq!(
-            default_model_weights_hash().to_string(),
+            default_tier1_weights_hash().to_string(),
             "217881cd2fffe89f3e242d3835e7ed2ed9d9d63be264550fbcddb30d375af8cb"
+        );
+        assert_eq!(
+            default_model_weights_hash().to_string(),
+            "e946e0e5894dbec7fd62f91b6c97b6b053fb3b0b3877db5d3087d60036806e00"
         );
     }
 

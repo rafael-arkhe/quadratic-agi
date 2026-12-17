@@ -1577,8 +1577,7 @@ impl DaemonService {
                         return Err(err);
                     }
                 }
-                if let Err(err) =
-                    store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)
+                if let Err(err) = store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)
                 {
                     return Err(err);
                 }
@@ -2595,8 +2594,7 @@ impl ReconcileRowContext {
                         return Err(err);
                     }
                 }
-                if let Err(err) =
-                    store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)
+                if let Err(err) = store.insert_evidence(clearance_evidence.0, &clearance_evidence.1)
                 {
                     return Err(err);
                 }

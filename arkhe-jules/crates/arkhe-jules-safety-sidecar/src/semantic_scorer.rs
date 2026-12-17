@@ -45,11 +45,8 @@ pub enum Tier2Error {
 /// Interface de inferência semântica local Tier 2 (sem rede, CG-7).
 pub trait Tier2SemanticModel: Send + Sync {
     /// Pontua texto já normalizado em passagem única (0..=10_000 bps) respeitando `deadline`.
-    fn score_normalized(
-        &self,
-        normalized_text: &str,
-        deadline: Instant,
-    ) -> Result<u32, Tier2Error>;
+    fn score_normalized(&self, normalized_text: &str, deadline: Instant)
+        -> Result<u32, Tier2Error>;
 
     /// Identificador de versão do modelo Tier 2.
     fn model_version(&self) -> &str;
@@ -255,8 +252,7 @@ impl SemanticScorer for TieredSemanticScorer {
         intent: &WorkIntent,
         deadline: Option<Instant>,
     ) -> ClassificationOutcome {
-        let effective_deadline =
-            deadline.unwrap_or_else(|| Instant::now() + self.tier2_budget);
+        let effective_deadline = deadline.unwrap_or_else(|| Instant::now() + self.tier2_budget);
         let texts_to_classify = match self.tier1.validate_and_extract_texts(intent) {
             Ok(texts) => texts,
             Err(rejection) => return rejection,

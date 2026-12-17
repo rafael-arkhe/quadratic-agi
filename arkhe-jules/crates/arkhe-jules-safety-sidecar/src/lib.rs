@@ -157,8 +157,7 @@ impl SafetyPlaneSidecar {
 
     /// Configures the per-request evaluation deadline (strictly capped at `DEFAULT_TIER2_INFERENCE_BUDGET` = 250 ms).
     pub fn with_eval_budget(mut self, budget: Duration) -> Self {
-        self.eval_budget = budget
-            .clamp(Duration::from_millis(1), DEFAULT_TIER2_INFERENCE_BUDGET);
+        self.eval_budget = budget.clamp(Duration::from_millis(1), DEFAULT_TIER2_INFERENCE_BUDGET);
         self
     }
 
