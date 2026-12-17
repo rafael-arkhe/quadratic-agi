@@ -17,12 +17,17 @@ halo2-axiom = { version = "0.5.3", default-features = false, features = ["circui
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 arkhe-tee.workspace = true
 async-trait.workspace = true
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std", "disable-dev-mode"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom.workspace = true
 
 [features]
-default = ["zkml-halo2"]
+default = []
 zkml-halo2 = ["dep:halo2-axiom"]
 pccs = ["arkhe-tee/pccs"]
-zkml-risc0 = []
+zkml-risc0 = ["dep:risc0-zkvm"]
 
 [dev-dependencies]
+rand.workspace = true
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
