@@ -11,13 +11,13 @@ import sys
 from pathlib import Path
 
 import pytest
-from agi_core.copilot.governance import (
+from agi_n1_stages.governance import (
     AdaptiveMode,
     AdaptiveN1Orchestrator,
     CaseInput,
+    ConsentScopeRecord,
     LocalModelVersionRegistry,
 )
-from agi_core.schema import ConsentScopeRecord
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

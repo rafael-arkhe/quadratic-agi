@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agi-n1-stages"
+version = "0.1.0"
+description = "Extensões AGI-N1 (Estágios 1 a 3 e conformidade regulatória M6) isoladas do copiloto de Estágio 0"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=42.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["agi_n1_stages", "agi_n1_stages.*"]
+
+[tool.setuptools.package-data]
+"agi_n1_stages" = ["abi/*.json"]

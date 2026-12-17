@@ -1,0 +1,32 @@
+{
+  "contracts": {
+    "AgiN1GateFacade": {
+      "abi_sha256": "8d3224417ba1d12d4a9008b897f1f376d2ba324b631d43e9ca473a1f5f36b573",
+      "file": "AgiN1GateFacade.json",
+      "file_sha256": "b6218771384d30efb1cd873c92547bc748190a0168529266dde752b7c6f5a111",
+      "source": "contracts/agievm/src/AgiN1GateFacade.sol"
+    },
+    "ModelRegistry": {
+      "abi_sha256": "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
+      "file": "ModelRegistry.json",
+      "file_sha256": "fcbc9ab001efe8d785bfd506d3fb3150e96e251b0e4dd7eb101d7d41c4fd0c6f",
+      "source": "contracts/agievm/src/ModelRegistry.sol"
+    },
+    "N1EpisodeAnchor": {
+      "abi_sha256": "77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d",
+      "file": "N1EpisodeAnchor.json",
+      "file_sha256": "721b5b784b23818a196881457ca13957367dc27958f22077852d95493c783da7",
+      "source": "contracts/agi-n1/N1EpisodeAnchor.sol"
+    },
+    "SafetyPlane": {
+      "abi_sha256": "04dd38be228d57be8df70535284d74594f64f92a5170d7b4f1f5339e02ee944b",
+      "file": "SafetyPlane.json",
+      "file_sha256": "7c10979c6c406ce22d7e68492bcad2af8218ef3893289b8dbeb6d12fcfa2cfd6",
+      "source": "contracts/agievm/src/SafetyPlane.sol"
+    }
+  },
+  "evm_version": "cancun",
+  "schema_version": "agi-n1-abi-v1",
+  "solc_version": "0.8.28",
+  "source_repo": "rafael-arkhe/arkhe-chain"
+}
