@@ -18,9 +18,11 @@ permissions:
 
 jobs:
   lint:
-    name: Ruff lint & consumer manifest check
+    name: Ruff lint, uv lock & ABI drift gate
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      ARKHE_CHAIN_PINNED_REV: "7be877d698b87f8d9a0cd2497513dda2608f8c37"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,22 +35,52 @@ jobs:
       - name: Validate Python syntax across repository
         run: python3 -m compileall -q packages scripts tools tests
 
-      - name: Install pinned Ruff
-        run: python -m pip install --no-cache-dir ruff==0.17.6
+      - name: Install pinned Ruff and uv
+        run: python -m pip install --no-cache-dir ruff==0.17.6 uv==0.13.10
 
       - name: Ruff lint check
         run: ruff check .
 
-      - name: Verify versioned arkhe-ecosystem consumer manifest
+      - name: Verify versioned arkhe-ecosystem consumer manifest and commit pin
         run: |
           python3 - <<'PY'
+          import os
           import tomllib
           from pathlib import Path
+
           data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
           assert data["project"]["requires-python"] == ">=3.11,<3.14"
           assert any(d.startswith("arkhe-ecosystem") for d in data["project"]["dependencies"])
-          print("ok: quadratic-agi consumes versioned arkhe-ecosystem from arkhe-chain.")
+          source = data["tool"]["uv"]["sources"]["arkhe-ecosystem"]
+          expected_rev = os.environ["ARKHE_CHAIN_PINNED_REV"]
+          assert source.get("rev") == expected_rev, (
+              f"Pin divergente de arkhe-ecosystem: esperado rev={expected_rev}, obtido {source!r}"
+          )
+          assert "tag" not in source and "branch" not in source, (
+              f"arkhe-ecosystem deve fixar apenas 'rev' imutável: {source!r}"
+          )
+          print(f"ok: quadratic-agi consome arkhe-ecosystem fixado em {expected_rev}.")
           PY
+
+      - name: Verify deterministic uv.lock
+        run: uv lock --check
+
+      - name: Check local AGIEVM and AGI-N1 ABI drift
+        run: python3 scripts/check_agievm_abi_drift.py
+
+      - name: Checkout pinned arkhe-chain canonical ABI manifests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe-chain
+          ref: 7be877d698b87f8d9a0cd2497513dda2608f8c37
+          path: .arkhe-chain-canonical
+          sparse-checkout: |
+            contracts/agievm/abi
+            contracts/agi-n1/abi
+          persist-credentials: false
+
+      - name: Check ABI parity against pinned arkhe-chain canonical manifest
+        run: python3 scripts/check_agievm_abi_drift.py --canonical-manifest .arkhe-chain-canonical/contracts/agievm/abi/manifest.json
 
   test-relayer:
     name: Python (arkhe-juno-relayer)
@@ -73,7 +105,7 @@ jobs:
 
       - name: Run relayer and parity pytest suites
         run: |
-          pytest packages/arkhe-juno-relayer/tests/ tests/test_anchor_relayer.py tests/test_anchor_relayer_parity.py -v
+          pytest packages/arkhe-juno-relayer/tests/ tests/test_anchor_relayer.py tests/test_anchor_relayer_parity.py tests/test_juno_clients_consumer.py -v
 
   agi-n1-copilot-verifier:
     name: Python (AGI-N1 Copilot & External Verifier)
