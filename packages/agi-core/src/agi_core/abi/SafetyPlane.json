@@ -943,6 +943,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "requireRegisteredClaim",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1134,6 +1147,19 @@
         }
       ],
       "name": "setProposalVeto",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setRequireRegisteredClaim",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1576,6 +1602,19 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "RequireRegisteredClaimUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "bytes32",
           "name": "proposalHash",
@@ -1787,7 +1826,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "aba6a127d2d043a11db3172509787109d281210bc5045d2dfa1998fa1f201009",
+  "abi_sha256": "183b94c9e702f74c4b618747071f88aee439cb5115ce6062d8184d6562badde9",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",

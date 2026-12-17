@@ -27,10 +27,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Validar cargo metadata --no-deps e unicidade de pacotes nos workspaces
+      - name: Validar cargo metadata --no-deps --locked e unicidade de pacotes nos workspaces
         run: |
           python3 - <<'PY'
           import json
+          from pathlib import Path
           import subprocess
           import sys
 
@@ -38,9 +39,11 @@ jobs:
               ".",
               "arkhe-linux/verify/arkhe-verify-host",
           ]
+          if (Path("packages/arkhe-attestation") / "Cargo.toml").is_file():
+              workspaces.append("packages/arkhe-attestation")
           for ws in workspaces:
               proc = subprocess.run(
-                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"],
                   cwd=ws,
                   capture_output=True,
                   text=True,
@@ -70,7 +73,7 @@ jobs:
   behavioral-redteam:
     name: Behavioral Red-Team PR Suite
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,6 +83,12 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run deterministic behavioral red-team PR harness
         run: python3 scripts/run_behavioral_redteam.py --repo quadratic-agi --output /tmp/quadratic-agi-behavioral-report.json
       - name: Run behavioral red-team regression unit tests
@@ -178,7 +187,9 @@ jobs:
           persist-credentials: false
 
       - name: Verify arkhe workspace members
-        run: python3 scripts/check_arkhe_workspace_members.py
+        run: |
+          python3 scripts/check_arkhe_workspace_members.py
+          python3 -m unittest tests/test_check_arkhe_workspace_members.py -v
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -210,28 +221,18 @@ jobs:
         run: |
           cargo test --locked -p arkhe-verify --test behavioral_adversarial
           cargo test --locked -p integration-tests --test behavioral_adversarial
+          cargo test --locked -p arkhe-jules-safety-sidecar --test behavioral_adversarial
 
       - name: Run tests
         run: cargo test --locked --workspace
 
+      - name: Run RFC-0002 attestation conformance and legacy verification tests
+        run: |
+          cargo test --locked -p arkhe-rfc0002-attestation --test federated_conformance
+          cargo test --locked -p arkhe-rfc0002-attestation --features legacy-empty-ctx-verify
+
       - name: Run doctests
         run: cargo test --doc
-
-  attestation:
-    name: Build and Test Attestation Kernel (Rust)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Cache attestation Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Rust attestation tests
-        run: cargo test --locked -p arkhe-rfc0002-attestation
 
   verify-maturity:
     name: Verify Maturity Claims

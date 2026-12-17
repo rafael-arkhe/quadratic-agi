@@ -53,6 +53,25 @@
     {
       "inputs": [
         {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        }
+      ],
+      "name": "activeVersionOf",
+      "outputs": [
+        {
+          "internalType": "string",
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "modelId",
           "type": "bytes32"
@@ -391,6 +410,30 @@
           "type": "string"
         }
       ],
+      "name": "pin",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        }
+      ],
       "name": "pinModelVersion",
       "outputs": [],
       "stateMutability": "nonpayable",
@@ -405,6 +448,25 @@
         }
       ],
       "name": "pinnedVersion",
+      "outputs": [
+        {
+          "internalType": "string",
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        }
+      ],
+      "name": "pinnedVersionOf",
       "outputs": [
         {
           "internalType": "string",
@@ -590,6 +652,40 @@
         }
       ],
       "name": "registerModelVersion",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        },
+        {
+          "internalType": "address",
+          "name": "modelAddress",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "registerModelVersionWithScheme",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -904,6 +1000,19 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        }
+      ],
+      "name": "unpin",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -1396,6 +1505,27 @@
           "internalType": "bytes32",
           "name": "modelId",
           "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "expected",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "actual",
+          "type": "address"
+        }
+      ],
+      "name": "ModelAddressMismatch",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
         }
       ],
       "name": "ModelAlreadyRegistered",
@@ -1410,6 +1540,17 @@
         }
       ],
       "name": "ModelNotRegistered",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelProofSchemeAlreadyBound",
       "type": "error"
     },
     {
@@ -1497,7 +1638,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "8933df624925d737fcd2f19793d5b281a436a421e46f40654cc1ef67c95b996c",
+  "abi_sha256": "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",

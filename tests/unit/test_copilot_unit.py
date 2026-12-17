@@ -22,8 +22,8 @@ from agi_core.copilot.propose import (
 )
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
-    REASON_REJECTED_SAFETY_VETO,
     ZERO_BYTES32,
     HumanDecision,
     N1Proposal,
@@ -47,10 +47,12 @@ def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
     assert bundle["contract"] == "AgiN1GateFacade"
-    assert "evaluateProposalWithCompliance" in bundle["selectors"]
-    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
+    assert "computeSigningDigest" in bundle["selectors"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
 
 def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) -> None:
@@ -204,7 +206,7 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
         backend.generate_proposal("rejected_safety_veto"), attendant_callback=attendant
     )
     assert veto.receipt.approved is False
-    assert veto.receipt.decision_code == REASON_REJECTED_SAFETY_VETO
+    assert veto.receipt.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
     assert veto.forwarded_to_attendant is False
     assert veto.human_decision is None
 
@@ -288,21 +290,22 @@ def test_unit_isolated_verifier_validates_19_field_receipt_and_rejects_tampering
         )
         assert proc.returncode != 0, f"Verificador deveria rejeitar adulteração em {label}"
 
-    # Confirma guarda constitucional: pré-carregar agi_core.copilot dispara AssertionError.
+    # Confirma guarda constitucional: pré-carregar agi_core.copilot falha fechado (exit 2).
+    script_dir = str(VERIFIER_SCRIPT.parent)
     isolation_probe = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import importlib.util, agi_core.copilot; "
-                f"spec = importlib.util.spec_from_file_location('v', {str(VERIFIER_SCRIPT)!r}); "
-                "mod = importlib.util.module_from_spec(spec); "
-                "spec.loader.exec_module(mod)"
+                f"import sys, types; sys.path.insert(0, {script_dir!r}); "
+                "sys.modules['agi_core.copilot'] = types.ModuleType('agi_core.copilot'); "
+                "import verify_proposal_receipt as v; "
+                "raise SystemExit(v.main(['--receipt', 'nao-usado.json', '--rpc-url', 'http://127.0.0.1:1']))"
             ),
         ],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert isolation_probe.returncode != 0
-    assert "AssertionError" in isolation_probe.stderr
+    assert isolation_probe.returncode == 2
+    assert "agi_core.copilot" in isolation_probe.stderr
