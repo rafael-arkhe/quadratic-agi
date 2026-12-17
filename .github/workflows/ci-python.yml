@@ -69,9 +69,7 @@ jobs:
           python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core
 
       - name: Verify pytest test collection across tests/
-        run: |
-          # test_proof_scheme_migration.py depende de arkhe-attestation (migrado para arkhe-chain)
-          PYTHONPATH=. pytest --collect-only tests/ --ignore=tests/test_proof_scheme_migration.py
+        run: PYTHONPATH=. pytest --collect-only tests/
 
       - name: Run relayer and parity pytest suites
         run: |

@@ -44,10 +44,7 @@ def build_index() -> dict:
         if not full_path.exists():
             raise FileNotFoundError(
                 f"Manifesto de domínio ausente: {rel_path}. "
-                "Regenere os manifestos via CLI oficial `arkhe-vectors` em "
-                "`rafael-arkhe/arkhe-chain` (ou `cargo run -p arkhe-crypto --bin "
-                "generate_fips204_vectors` / `python3 scripts/generate_tee_vectors.py --write`) "
-                "antes do índice."
+                "Execute `cargo run --locked -p arkhe-crypto --bin generate_fips204_vectors -- --write all` antes do índice."
             )
         data = json.loads(full_path.read_text(encoding="utf-8"))
         if data.get("domain") != expected_domain:
@@ -72,7 +69,7 @@ def build_index() -> dict:
         "index_id": "arkhe-unified-vectors-index-v2",
         "version": "2.0.0",
         "generator": "scripts/generate_vector_index.py",
-        "unified_entrypoint": "arkhe-vectors (rafael-arkhe/arkhe-chain)",
+        "unified_entrypoint": "arkhe/crates/arkhe-crypto/src/bin/generate_fips204_vectors.rs",
         "fips204_contexts_spec": "spec/fips-204-contexts-v1.md",
         "deprecation_notice": (
             "tests/golden_vectors.json está descontinuado e mantido apenas para período de "

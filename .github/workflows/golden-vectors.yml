@@ -50,7 +50,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify TEE collateral vectors match standalone generator
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify FIPS 204 AFiR and RFC-0002 manifests match Rust generator
+        run: cargo run --locked -p arkhe-crypto --bin generate_fips204_vectors -- --check all
+
+      - name: Verify TEE collateral manifest matches generator
         run: python3 scripts/generate_tee_vectors.py --check
 
       - name: Verify federated vector index matches domain manifests
