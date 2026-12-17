@@ -12,7 +12,7 @@ pip install -e packages/agievm-client[dev]
 
 ## Artefatos de ABI Fixados (`agievm-abi-v1`)
 
-Os 7 arquivos JSON em `src/agievm_client/abi/` e `src/agievm_client/abi/manifest.json` são sincronizados a partir de `rafael-arkhe/arkhe-chain/contracts/agievm/abi/` (`solc 0.8.28`, `evm_version: cancun`, schema `agievm-abi-v1`). A integridade e a paridade com `tools/agievm_verifier` são validadas continuamente por:
+Os 15 arquivos JSON em `src/agievm_client/abi/` e `src/agievm_client/abi/manifest.json` são sincronizados a partir de `rafael-arkhe/arkhe-chain/contracts/agievm/abi/` (`solc 0.8.28`, `evm_version: cancun`, schema `agievm-abi-v1`). A integridade e a paridade com `tools/agievm_verifier` e `packages/agi-core` são validadas continuamente por:
 
 ```bash
 python3 scripts/check_agievm_abi_drift.py
