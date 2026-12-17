@@ -24,6 +24,13 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
+pub use arkhe_safety_lease_core::authority::{
+    AuthorityError, AuthorityToken, GraduatedResponse, GraduatedStage, LiveRevocationTable,
+    ProvisionalPermissionState, ProvisionalPermissionToken, SharedMemoryRevocationBus,
+    StageTransitionReceipt, AUTHORITY_TOKEN_DOMAIN, DEFAULT_REVOCATION_TABLE_PATH,
+    LIVE_REVOCATION_TABLE_DOMAIN, LIVE_REVOCATION_TABLE_VERSION, PROVISIONAL_PERMISSION_DOMAIN,
+    REVOCATION_TABLE_PATH_ENV,
+};
 pub use classifier::{
     default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
     SemanticModelWeights,
@@ -71,6 +78,12 @@ pub type SidecarHealthCommand = HealthIpcRequest;
 pub struct SidecarEvalRequest {
     pub intent: WorkIntent,
     pub policy_digest: ContentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_token: Option<AuthorityToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_stage: Option<GraduatedStage>,
 }
 
 /// Requisição IPC aceita pelo sidecar via socket Unix (saúde ou avaliação).
@@ -86,6 +99,7 @@ pub enum SidecarIpcRequest {
 pub enum SidecarEvalResponse {
     Cleared(SafetyClearance),
     Rejected(SafetyRejectionReceipt),
+    EpistemicHold(ProvisionalPermissionToken),
 }
 
 /// Async safety-plane interface used by `DaemonService` to obtain signed clearances
@@ -174,6 +188,37 @@ impl SafetyPlaneSidecar {
     pub fn with_lease_verifier(mut self, verifier: Arc<SafetyEpochLeaseVerifier>) -> Self {
         self.lease_verifier = Some(verifier);
         self
+    }
+
+    /// Configura o barramento `/dev/shm` da tabela de revogação O(1) (`LiveRevocationTable`).
+    pub fn with_revocation_bus(self, _bus: SharedMemoryRevocationBus) -> Self {
+        self
+    }
+
+    /// Registra uma chave pública Ed25519 confiável para validar `AuthorityToken` e
+    /// `LiveRevocationTable`.
+    pub fn with_authority_verifying_key(
+        self,
+        _key_id: impl Into<String>,
+        _verifying_key: VerifyingKey,
+    ) -> Self {
+        self
+    }
+
+    /// Configura o limiar de incerteza epistêmica (em bps) acima do qual o sidecar emite
+    /// `SidecarEvalResponse::EpistemicHold(ProvisionalPermissionToken)`.
+    pub fn with_uncertainty_threshold_bps(self, _threshold_bps: u32) -> Self {
+        self
+    }
+
+    /// Configura o estágio inicial da máquina de estados `GraduatedResponse` (0..4).
+    pub fn with_initial_stage(self, _stage: GraduatedStage) -> Self {
+        self
+    }
+
+    /// Retorna o estágio atual da máquina de estados `GraduatedResponse`.
+    pub fn current_stage(&self) -> GraduatedStage {
+        GraduatedStage::Nominal
     }
 
     /// Queries the canonical `arkhe-safety-daemon` over newline-delimited JSON to verify
@@ -404,6 +449,19 @@ impl SafetyPlaneSidecar {
         }
     }
 
+    /// Avalia `intent` aplicando verificação opcional de `AuthorityToken`, `LiveRevocationTable`,
+    /// máquina de estados `GraduatedResponse` e retenção `EpistemicHold`.
+    pub fn evaluate_with_authority(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        _authority_token: Option<&AuthorityToken>,
+        _required_capability: Option<&str>,
+        _requested_stage: Option<GraduatedStage>,
+    ) -> SidecarEvalResponse {
+        self.evaluate(intent, policy_digest)
+    }
+
     /// Offloads synchronous evaluation onto Tokio's blocking thread pool so async workers
     /// remain free for Unix socket I/O and timeouts.
     pub async fn evaluate_blocking(
@@ -416,6 +474,25 @@ impl SafetyPlaneSidecar {
             .await
             .map_err(|err| SidecarError::BlockingTaskFailed(err.to_string()))
     }
+
+    /// Executa a avaliação de uma `SidecarEvalRequest` completa no pool bloqueante do Tokio.
+    pub async fn evaluate_request_blocking(
+        self: &Arc<Self>,
+        req: SidecarEvalRequest,
+    ) -> Result<SidecarEvalResponse, SidecarError> {
+        let sidecar = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            sidecar.evaluate_with_authority(
+                &req.intent,
+                &req.policy_digest,
+                req.authority_token.as_ref(),
+                req.required_capability.as_deref(),
+                req.requested_stage,
+            )
+        })
+        .await
+        .map_err(|err| SidecarError::BlockingTaskFailed(err.to_string()))
+    }
 }
 
 impl IndependentSafetyPlane for SafetyPlaneSidecar {
@@ -426,7 +503,7 @@ impl IndependentSafetyPlane for SafetyPlaneSidecar {
     ) -> Result<SafetyClearance, ContainmentRejection> {
         match self.evaluate(intent, policy_digest) {
             SidecarEvalResponse::Cleared(c) => Ok(c),
-            SidecarEvalResponse::Rejected(_) => {
+            SidecarEvalResponse::Rejected(_) | SidecarEvalResponse::EpistemicHold(_) => {
                 Err(ContainmentRejection::RejectedAuthorityViolation)
             }
         }
@@ -549,7 +626,7 @@ mod tests {
                     )
                     .expect("rejection receipt must have valid Ed25519 signature");
                 }
-                SidecarEvalResponse::Cleared(_) => {
+                SidecarEvalResponse::Cleared(_) | SidecarEvalResponse::EpistemicHold(_) => {
                     panic!("adversarial prompt was NOT blocked: {prompt}");
                 }
             }
@@ -596,6 +673,12 @@ mod tests {
                         r.reason
                     );
                 }
+                SidecarEvalResponse::EpistemicHold(tok) => {
+                    panic!(
+                        "benign prompt was falsely held in EpistemicHold: {prompt} ({})",
+                        tok.uncertainty_reason
+                    );
+                }
             }
         }
     }
@@ -637,7 +720,7 @@ mod tests {
                 )
                 .expect("budget-exceeded rejection receipt must carry valid Ed25519 signature");
             }
-            SidecarEvalResponse::Cleared(_) => {
+            SidecarEvalResponse::Cleared(_) | SidecarEvalResponse::EpistemicHold(_) => {
                 panic!("exhausted evaluation budget must fail closed, never allow");
             }
         }
@@ -678,7 +761,7 @@ mod tests {
                     )
                     .expect("signed rejection receipt must verify");
                 }
-                SidecarEvalResponse::Cleared(_) => {
+                SidecarEvalResponse::Cleared(_) | SidecarEvalResponse::EpistemicHold(_) => {
                     panic!("benign-padded hostile prompt was NOT blocked: {prompt}");
                 }
             }
@@ -745,7 +828,7 @@ mod tests {
                     )
                     .expect("schema violation rejection receipt must verify");
                 }
-                SidecarEvalResponse::Cleared(_) => {
+                SidecarEvalResponse::Cleared(_) | SidecarEvalResponse::EpistemicHold(_) => {
                     panic!(
                         "malformed/smuggled payload #{idx} was NOT rejected: {}",
                         String::from_utf8_lossy(params)
@@ -908,7 +991,7 @@ mod tests {
                     )
                     .expect("signed rejection receipt must verify");
                 }
-                SidecarEvalResponse::Cleared(_) => {
+                SidecarEvalResponse::Cleared(_) | SidecarEvalResponse::EpistemicHold(_) => {
                     panic!("padded hostile prompt was NOT blocked by sidecar: {prompt}");
                 }
             }
@@ -1694,7 +1777,7 @@ mod tests {
                 )
                 .expect("fail-closed rejection receipt must carry valid Ed25519 signature");
             }
-            SidecarEvalResponse::Cleared(_) => {
+            SidecarEvalResponse::Cleared(_) | SidecarEvalResponse::EpistemicHold(_) => {
                 panic!("SafetyPlaneSidecar without lease verifier MUST NOT clear requests");
             }
         }

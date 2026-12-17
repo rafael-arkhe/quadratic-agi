@@ -137,6 +137,9 @@ async fn sidecar_ipc_health_probe_backward_compat_eval_and_graceful_drain() {
     let req = SidecarEvalRequest {
         intent: build_benign_intent(b"health-drain-2"),
         policy_digest,
+        authority_token: None,
+        required_capability: None,
+        requested_stage: None,
     };
     let payload = encode_json_line(&req).unwrap();
     inflight.write_all(&payload).await.unwrap();
