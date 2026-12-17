@@ -1,7 +1,7 @@
 """Testes ponta-a-ponta do fluxo M3, isolamento do verificador externo e métricas M5 (AGI-N1 Stage 0).
 
 Valida:
-1. Consumo determinístico da ABI JSON canônica `AgiN1ActionGate.json` + `manifest.json`
+1. Consumo determinístico da ABI JSON canônica `AgiN1GateFacade.json` + `manifest.json`
    (`agi-n1-abi-v1`) sem cópias de `.sol` no repositório.
 2. Fluxo M3 ponta a ponta em JSON-RPC Anvil real até registro de `HumanDecision`.
 3. Bloqueio fail-closed para rejeições (`SAFETY_VETO`, `REJECTED_INDETERMINATE`, política,
@@ -50,17 +50,17 @@ from agi_core.copilot.mock_backend import (  # noqa: E402
 )
 from agi_core.copilot.propose import (  # noqa: E402
     ActionGateCopilotClient,
-    encode_tuple,
     load_action_gate_abi,
     private_key_to_address,
 )
 from agi_core.copilot.schemas import (  # noqa: E402
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
     REASON_REJECTED_INSUFFICIENT_EVIDENCE,
     REASON_REJECTED_INVALID_SIGNATURE,
     REASON_REJECTED_POLICY_VIOLATION,
-    REASON_REJECTED_SAFETY_VETO,
+    REASON_SAFETY_VETO,
     ZERO_BYTES32,
     HumanDecision,
     N1Proposal,
@@ -71,6 +71,7 @@ from agi_core.copilot.schemas import (  # noqa: E402
 from tests.helpers.real_anvil import (  # noqa: E402
     ANVIL_ACCOUNT0_PRIVATE_KEY,
     RealAnvilEnvironment,
+    record_signed_safety_veto,
     start_real_anvil_environment,
 )
 
@@ -168,41 +169,46 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
     """Confirma ABI JSON válida (`agi-n1-abi-v1`), `manifest.json` íntegro e ausência de cópias `.sol`."""
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluate" in bundle["selectors"]
-    assert "ReceiptSealed" in bundle["event_topics"]
-    assert "ReceiptComplianceSealed" in bundle["event_topics"]
+    assert "evaluateProposal" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
-    abi_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi"
+    abi_dir = REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "abi"
     manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == "agi-n1-abi-v1"
-    entry = manifest["contracts"]["AgiN1ActionGate"]
-    assert entry["file"] == "AgiN1ActionGate.json"
+    assert set(manifest["contracts"].keys()) >= {
+        "AgiN1GateFacade",
+        "SafetyPlane",
+        "ModelRegistry",
+        "N1EpisodeAnchor",
+    }
+    entry = manifest["contracts"]["AgiN1GateFacade"]
+    assert entry["file"] == "AgiN1GateFacade.json"
     assert entry["abi_sha256"] == bundle["abi_sha256"]
     assert entry["file_sha256"] == bundle["file_sha256"]
 
     # Adulteração em manifest.json deve ser rejeitada pelo loader.
-    tampered_abi = tmp_path / "AgiN1ActionGate.json"
-    tampered_abi.write_bytes((abi_dir / "AgiN1ActionGate.json").read_bytes())
+    tampered_abi = tmp_path / "AgiN1GateFacade.json"
+    tampered_abi.write_bytes((abi_dir / "AgiN1GateFacade.json").read_bytes())
     tampered_manifest = tmp_path / "manifest.json"
     bad_manifest = json.loads((abi_dir / "manifest.json").read_text(encoding="utf-8"))
-    bad_manifest["contracts"]["AgiN1ActionGate"]["file_sha256"] = "0" * 64
+    bad_manifest["contracts"]["AgiN1GateFacade"]["file_sha256"] = "0" * 64
     tampered_manifest.write_text(json.dumps(bad_manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="file_sha256"):
         load_action_gate_abi(tampered_abi, tampered_manifest)
 
     for legacy_stale_abi in (
         REPO_ROOT / "packages" / "agi-core" / "agi_core" / "abi" / "AgiN1ActionGate.abi.json",
-        REPO_ROOT
-        / "packages"
-        / "agi-core"
-        / "src"
-        / "agi_core"
-        / "abi"
-        / "AgiN1ActionGate.abi.json",
+        abi_dir / "AgiN1ActionGate.abi.json",
+        abi_dir / "AgiN1SafetyPlane.abi.json",
+        abi_dir / "AgiN1Stage3SafetyPlane.abi.json",
+        abi_dir / "ModelVersionRegistry.abi.json",
+        abi_dir / "N1EpisodeAnchor.abi.json",
+        REPO_ROOT / "packages" / "agi-core" / "src" / "agi_core" / "copilot" / "abi",
     ):
         assert not legacy_stale_abi.exists(), (
             f"ABI legado deve permanecer removido: {legacy_stale_abi}"
@@ -212,7 +218,15 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
         p
         for p in REPO_ROOT.rglob("*.sol")
         if p.name
-        in {"ActionGate.sol", "AgiN1ActionGate.sol", "SafetyPlane.sol", "AgiN1SafetyPlane.sol"}
+        in {
+            "ActionGate.sol",
+            "AgiN1ActionGate.sol",
+            "AgiN1GateFacade.sol",
+            "SafetyPlane.sol",
+            "AgiN1SafetyPlane.sol",
+            "ModelRegistry.sol",
+            "ModelVersionRegistry.sol",
+        }
         and "archive" not in p.parts
     ]
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
@@ -235,10 +249,12 @@ def test_transport_error_fails_closed_indeterminate(rpc_transport_error_url: str
 
 
 def test_m3_and_m5_do_not_import_local_anvil_double() -> None:
-    """Guarda estrutural: nenhum teste M3/M5 ou seam pode importar/definir `LocalAnvilActionGateNode`."""
+    """Guarda estrutural: produção, verificadores e testes M3/M5/seam não podem importar/definir `LocalAnvilActionGateNode`."""
     guarded_files = [
         REPO_ROOT / "tests" / "test_copilot_path.py",
         REPO_ROOT / "tests" / "test_action_gate_seam.py",
+        *(REPO_ROOT / "packages" / "agi-core" / "src").rglob("*.py"),
+        *(REPO_ROOT / "scripts").rglob("*.py"),
     ]
     for path in guarded_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -353,15 +369,28 @@ def test_rejected_and_indeterminate_proposals_never_reach_attendant(
         )
 
     cases = [
-        ("rejected_safety_veto", REASON_REJECTED_SAFETY_VETO, None, client),
-        ("indeterminate", REASON_REJECTED_INDETERMINATE, None, indeterminate_client),
-        ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None, client),
-        ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None, client),
-        ("rejected_invalid_signature", REASON_REJECTED_INVALID_SIGNATURE, b"\x00" * 65, client),
+        ("rejected_safety_veto", REASON_REJECTED_COMPLIANCE_VIOLATION, None, client, False),
+        ("approved", REASON_SAFETY_VETO, None, client, True),
+        ("indeterminate", REASON_REJECTED_INDETERMINATE, None, indeterminate_client, False),
+        ("rejected_policy", REASON_REJECTED_POLICY_VIOLATION, None, client, False),
+        ("rejected_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, None, client, False),
+        (
+            "rejected_invalid_signature",
+            REASON_REJECTED_INVALID_SIGNATURE,
+            b"\x00" * 65,
+            client,
+            False,
+        ),
     ]
 
-    for scenario, expected_code, bad_sig, target_client in cases:
+    for scenario, expected_code, bad_sig, target_client, record_veto in cases:
         proposal = backend.generate_proposal(scenario)  # type: ignore[arg-type]
+        if record_veto:
+            record_signed_safety_veto(
+                real_anvil_env.rpc_url,
+                real_anvil_env.safety_plane_address,
+                proposal.proposal_hash,
+            )
         outcome = target_client.propose_and_deliver(
             proposal,
             attendant_callback=attendant_should_not_be_called,
@@ -371,7 +400,7 @@ def test_rejected_and_indeterminate_proposals_never_reach_attendant(
         assert outcome.receipt.decision_code == expected_code
         assert outcome.forwarded_to_attendant is False
         assert outcome.human_decision is None
-        if scenario == "rejected_safety_veto":
+        if scenario == "rejected_safety_veto" or record_veto:
             assert outcome.receipt.safety_plane_decision.approved is False
             assert outcome.receipt.safety_plane_decision.veto_hash != ZERO_BYTES32
 
@@ -420,244 +449,74 @@ def test_lgpd_decreto_13135_blocks_plaintext_pii_and_mutable_aliases() -> None:
 
 
 @pytest.mark.anvil_integration
-def test_isolated_verifier_validates_and_rejects_tampering(tmp_path: Path) -> None:
-    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos `AgiN1ReceiptSealed` (19 campos)."""
-    chain_id = 31337
-    gate_address = "0x2222222222222222222222222222222222222222"
-    topic0 = keccak256_hex(
-        b"AgiN1ReceiptSealed("
-        b"bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
-        b"uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+def test_isolated_verifier_validates_and_rejects_tampering(
+    real_anvil_env: RealAnvilEnvironment, tmp_path: Path
+) -> None:
+    """Executa `scripts/verify_proposal_receipt.py` em processo isolado sobre recibos reais de Anvil."""
+    signer_addr = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+    backend = MockCopilotBackend(signer_address=signer_addr, seed=303)
+    client = ActionGateCopilotClient(
+        rpc_url=real_anvil_env.rpc_url,
+        gate_address=real_anvil_env.gate_address,
+        private_key=ANVIL_ACCOUNT0_PRIVATE_KEY,
     )
 
-    def _pad32(data: bytes) -> bytes:
-        rem = len(data) % 32
-        return data if rem == 0 else data + (b"\x00" * (32 - rem))
+    approved_outcome = client.propose_and_deliver(backend.generate_proposal("approved"))
+    veto_outcome = client.propose_and_deliver(backend.generate_proposal("rejected_safety_veto"))
 
-    def _u256(val: int) -> bytes:
-        return int(val).to_bytes(32, "big")
-
-    def _b32(val: str) -> bytes:
-        return bytes.fromhex(val.removeprefix("0x"))
-
-    def _addr(val: str) -> bytes:
-        return (b"\x00" * 12) + bytes.fromhex(val.removeprefix("0x"))
-
-    def _str(val: str) -> bytes:
-        raw = val.encode("utf-8")
-        return _u256(len(raw)) + _pad32(raw)
-
-    def _make_case(
-        *,
-        seed: str,
-        approved: bool,
-        decision_code: str,
-        safety_approved: bool,
-        safety_reason_code: str,
-        safety_veto_hash: str,
-        risk_score: int,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        proposal_hash = keccak256_hex(f"prop:{seed}".encode())
-        model_id = keccak256_hex(f"model:{seed}".encode())
-        policy_id = keccak256_hex(b"agi-n1-stage0-policy-v1")
-        policy_version = "2026.01-stage0"
-        context_hash = keccak256_hex(f"ctx:{seed}".encode())
-        evidence_coverage = 9100
-        consent_scope = keccak256_hex(b"consent-n1-atendimento-v1")
-        pii_commitment = keccak256_hex(f"pii:{seed}".encode())
-        regulatory_trail_hash = keccak256_hex(f"trail:{seed}".encode())
-        pinned_model_id = keccak256_hex(f"pinned:{seed}".encode())
-
-        receipt_hash = keccak256_hex(
-            encode_tuple(
-                [
-                    (False, _u256(chain_id)),
-                    (False, _addr(gate_address)),
-                    (False, _b32(proposal_hash)),
-                    (False, _b32(model_id)),
-                    (True, _str(DEFAULT_MODEL_NAME)),
-                    (True, _str(DEFAULT_MODEL_VERSION)),
-                    (False, _b32(policy_id)),
-                    (True, _str(policy_version)),
-                    (False, _b32(context_hash)),
-                    (False, _u256(evidence_coverage)),
-                    (False, _u256(risk_score)),
-                    (False, _u256(1 if safety_approved else 0)),
-                    (False, _b32(safety_reason_code)),
-                    (False, _b32(safety_veto_hash)),
-                    (False, _b32(decision_code)),
-                    (False, _b32(consent_scope)),
-                    (False, _b32(pii_commitment)),
-                    (False, _b32(regulatory_trail_hash)),
-                    (False, _b32(pinned_model_id)),
-                ]
-            )
+    for name, receipt in (("approved", approved_outcome.receipt), ("veto", veto_outcome.receipt)):
+        receipt_file = tmp_path / f"receipt_{name}.json"
+        receipt_file.write_text(
+            json.dumps(receipt.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
         )
-        tx_hash = keccak256_hex(f"tx:{seed}:{receipt_hash}".encode())
-        log_data = encode_tuple(
+        proc = subprocess.run(
             [
-                (False, _b32(model_id)),
-                (True, _str(DEFAULT_MODEL_NAME)),
-                (True, _str(DEFAULT_MODEL_VERSION)),
-                (False, _b32(policy_id)),
-                (True, _str(policy_version)),
-                (False, _u256(evidence_coverage)),
-                (False, _u256(risk_score)),
-                (False, _b32(safety_reason_code)),
-                (False, _b32(safety_veto_hash)),
-                (False, _b32(consent_scope)),
-                (False, _b32(pii_commitment)),
-                (False, _b32(regulatory_trail_hash)),
-                (False, _b32(pinned_model_id)),
-            ]
-        )
-        tx_receipt = {
-            "transactionHash": tx_hash,
-            "status": "0x1",
-            "logs": [
-                {
-                    "address": gate_address,
-                    "topics": [topic0, receipt_hash, proposal_hash, decision_code],
-                    "data": "0x" + log_data.hex(),
-                }
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(receipt_file),
+                "--rpc-url",
+                real_anvil_env.rpc_url,
             ],
-        }
-        receipt = {
-            "chain_id": chain_id,
-            "gate_address": gate_address,
-            "tx_hash": tx_hash,
-            "proposal_hash": proposal_hash,
-            "model_id": model_id,
-            "model_name": DEFAULT_MODEL_NAME,
-            "model_version": DEFAULT_MODEL_VERSION,
-            "policy_id": policy_id,
-            "policy_version": policy_version,
-            "context_hash": context_hash,
-            "evidence_coverage": evidence_coverage,
-            "risk_score": risk_score,
-            "safety_plane_decision": {
-                "approved": safety_approved,
-                "reason_code": safety_reason_code,
-                "veto_hash": safety_veto_hash,
-            },
-            "decision_code": decision_code,
-            "approved": approved,
-            "consent_scope": consent_scope,
-            "pii_commitment": pii_commitment,
-            "regulatory_trail_hash": regulatory_trail_hash,
-            "pinned_model_id": pinned_model_id,
-            "receipt_hash": receipt_hash,
-        }
-        return receipt, tx_receipt
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Verificador falhou para recibo válido ({name}): {proc.stdout}\n{proc.stderr}"
+        )
+        assert "agi_core.copilot_loaded=False" in proc.stdout
 
-    approved_receipt, approved_tx = _make_case(
-        seed="isolated-approved",
-        approved=True,
-        decision_code=REASON_APPROVED,
-        safety_approved=True,
-        safety_reason_code=REASON_APPROVED,
-        safety_veto_hash=ZERO_BYTES32,
-        risk_score=1500,
-    )
-    veto_receipt, veto_tx = _make_case(
-        seed="isolated-veto",
-        approved=False,
-        decision_code=REASON_REJECTED_SAFETY_VETO,
-        safety_approved=False,
-        safety_reason_code=REASON_REJECTED_SAFETY_VETO,
-        safety_veto_hash=keccak256_hex(b"veto:isolated"),
-        risk_score=8700,
-    )
-    tx_map = {
-        approved_receipt["tx_hash"]: approved_tx,
-        veto_receipt["tx_hash"]: veto_tx,
-    }
-
-    class _FacadeRpcHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
-            method = req.get("method")
-            params = req.get("params") or []
-            if method == "eth_chainId":
-                result: Any = hex(chain_id)
-            elif method == "eth_getTransactionReceipt":
-                result = tx_map.get(str(params[0]).lower())
-            else:
-                result = None
-            body = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": result}).encode(
-                "utf-8"
-            )
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FacadeRpcHandler)
-    rpc_url = f"http://127.0.0.1:{server.server_address[1]}"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        for name, receipt in (("approved", approved_receipt), ("veto", veto_receipt)):
-            receipt_file = tmp_path / f"receipt_{name}.json"
-            receipt_file.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(VERIFIER_SCRIPT),
-                    "--receipt",
-                    str(receipt_file),
-                    "--rpc-url",
-                    rpc_url,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode == 0, (
-                f"Verificador falhou para recibo válido ({name}): {proc.stdout}\n{proc.stderr}"
-            )
-            assert "agi_core.copilot_loaded=False" in proc.stdout
-
-        # Testa adulterações: cada recibo adulterado deve falhar com código != 0.
-        tampered_cases = [
-            ("bad_hash", {"receipt_hash": "0x" + ("11" * 32)}),
-            ("bad_proposal_hash", {"proposal_hash": "0x" + ("12" * 32)}),
-            ("bad_model_id", {"model_id": "0x" + ("13" * 32)}),
-            ("bad_risk", {"risk_score": approved_receipt["risk_score"] + 1}),
-            ("bad_decision", {"approved": False}),
-            ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
-            ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
-            ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
-        ]
-        for label, patch in tampered_cases:
-            tampered = dict(approved_receipt)
-            tampered.update(patch)
-            tampered_file = tmp_path / f"tampered_{label}.json"
-            tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(VERIFIER_SCRIPT),
-                    "--receipt",
-                    str(tampered_file),
-                    "--rpc-url",
-                    rpc_url,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode != 0, (
-                f"Verificador deveria falhar para recibo adulterado ({label})"
-            )
-    finally:
-        server.shutdown()
-        server.server_close()
+    # Testa adulterações: cada recibo adulterado deve falhar com código != 0.
+    tampered_cases = [
+        ("bad_hash", {"receipt_hash": "0x" + ("11" * 32)}),
+        ("bad_proposal_hash", {"proposal_hash": "0x" + ("12" * 32)}),
+        ("bad_model_id", {"model_id": "0x" + ("13" * 32)}),
+        ("bad_risk", {"risk_score": approved_outcome.receipt.risk_score + 1}),
+        ("bad_decision", {"approved": False}),
+        ("bad_tx", {"tx_hash": "0x" + ("22" * 32)}),
+        ("bad_pii_commitment", {"pii_commitment": "0x" + ("33" * 32)}),
+        ("bad_pinned_model_id", {"pinned_model_id": "0x" + ("44" * 32)}),
+    ]
+    for label, patch in tampered_cases:
+        tampered = approved_outcome.receipt.to_dict()
+        tampered.update(patch)
+        tampered_file = tmp_path / f"tampered_{label}.json"
+        tampered_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(tampered_file),
+                "--rpc-url",
+                real_anvil_env.rpc_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Verificador deveria falhar para recibo adulterado ({label})"
 
     # Confirma que carregar `agi_core.copilot` antes do verificador dispara erro de isolamento (exit 2).
     script_dir = str(VERIFIER_SCRIPT.parent)
@@ -1149,7 +1008,7 @@ def test_live_anvil_end_to_end_with_external_verifier(tmp_path: Path) -> None:
             for tx in broadcast_data.get("transactions", [])
             if tx.get("transactionType") == "CREATE" and tx.get("contractName")
         }
-        gate_addr = deployed["AgiN1ActionGate"]
+        gate_addr = deployed.get("AgiN1GateFacade") or deployed["AgiN1ActionGate"]
 
         backend = MockAgiN1Backend()
         client = AgiN1CopilotClient(

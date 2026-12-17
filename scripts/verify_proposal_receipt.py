@@ -2,7 +2,8 @@
 """Verificador externo independente de recibos selados AGI-N1 (Estágio 0 — M3).
 
 Audita recibos JSON emitidos por `AgiN1GateFacade.sol` consultando diretamente o nó Anvil/EVM
-via JSON-RPC, re-derivando o `receiptHash` canônico de 19 campos de forma autônoma em Python puro
+via JSON-RPC, re-derivando o `receiptHash` canônico de 19 campos e o `modelId`
+(`keccak256(abi.encode(modelName, modelVersion))`) de forma autônoma em Python puro
 (stdlib apenas) e falhando fechado caso qualquer módulo do copiloto (`arkhe_runtime`, `agi_core`
 ou `agi_n1_copilot`) esteja presente em `sys.modules`.
 
@@ -287,6 +288,17 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
     return body.get("result")
 
 
+def compute_model_id(model_name: str, model_version: str) -> str:
+    """Calcula `keccak256(abi.encode(modelName, modelVersion))` alinhado a `ModelRegistry.sol`."""
+    encoded = _abi_encode_fields(
+        [
+            (True, _encode_string(model_name)),
+            (True, _encode_string(model_version)),
+        ]
+    )
+    return keccak256_hex(encoded)
+
+
 def rederive_receipt_hash(
     *,
     chain_id: int,
@@ -477,6 +489,13 @@ def verify_receipt(
     safety_reason_code = _norm_hex32(str(safety_reason_raw))
     safety_veto_hash = _norm_hex32(str(safety_veto_raw))
 
+    expected_model_id = compute_model_id(model_name, model_version)
+    if model_id != expected_model_id:
+        errors.append(
+            f"model_id divergente de keccak256(abi.encode(modelName, modelVersion)): "
+            f"recibo={model_id}, calculado={expected_model_id}"
+        )
+
     is_approved = decision_code == REASON_APPROVED
     if "approved" in receipt_data and bool(receipt_data["approved"]) != is_approved:
         errors.append(
@@ -597,7 +616,6 @@ def verify_receipt(
                         f"divergência on-chain no campo {field_name}: "
                         f"recibo={local_val!r}, evento={onchain_val!r}"
                     )
-
     return {
         "ok": len(errors) == 0,
         "errors": errors,

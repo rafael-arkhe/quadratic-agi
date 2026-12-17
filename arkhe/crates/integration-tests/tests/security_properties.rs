@@ -459,6 +459,225 @@ fn key_release_rejects_unissued_challenge() {
         .is_none());
 }
 
+#[test]
+fn kernel_default_autonomy_limits_are_fail_closed() {
+    let gate = ContainmentGate::new(AlwaysAllowPolicy);
+    let policy = make_policy();
+    let params = Digest32::blake3(b"default-fail-closed", b"payload");
+
+    // Operações consequenciais sem WorkerExecutionRecord admitido devem falhar fechado.
+    for intent_type in [
+        WorkIntentType::Implement,
+        WorkIntentType::ApproveExpense,
+        WorkIntentType::ReleaseSoftware,
+        WorkIntentType::AgentRegistration,
+    ] {
+        let intent = make_intent(intent_type, b"default-fail-closed", 10, params, &[]);
+        let ctx = make_context(&intent, None, &policy, Some(10), nominal_signals());
+        assert!(
+            matches!(
+                gate.evaluate_constitutional(&ctx),
+                ConstitutionalVerdict::Denied { .. }
+            ),
+            "operação consequencial sem WER admitido deve ser negada"
+        );
+    }
+
+    // Com emergency_stop_active, até ReadOnly falha fechado.
+    let ro_intent = make_intent(WorkIntentType::DraftDocument, b"ro-stop", 10, params, &[]);
+    let mut stop_ctx = make_context(&ro_intent, None, &policy, Some(10), nominal_signals());
+    stop_ctx.emergency_stop_active = true;
+    assert!(matches!(
+        gate.evaluate_constitutional(&stop_ctx),
+        ConstitutionalVerdict::Denied { .. }
+    ));
+
+    // ReadOnly com política permitida e sem emergência é autorizado.
+    for ro_type in [
+        WorkIntentType::DraftDocument,
+        WorkIntentType::QueryKnowledgeBase,
+        WorkIntentType::Simulate,
+    ] {
+        let intent = make_intent(ro_type, b"ro-ok", 10, params, &[]);
+        let ctx = make_context(&intent, None, &policy, Some(10), nominal_signals());
+        assert!(gate.evaluate_constitutional(&ctx).is_allowed());
+    }
+}
+
+#[test]
+fn kernel_authorized_action_executes_effect() {
+    let policy = make_policy();
+    let params = Digest32::blake3(b"exec-effect-1", b"mutation");
+    let intent = make_intent(WorkIntentType::Implement, b"exec-effect-1", 10, params, &[]);
+    let worker = make_worker_record(params, "exec-effect-wer-1");
+    let cap_gate = CapabilityGate {
+        capabilities: vec![Capability {
+            principal: intent.requested_by.clone(),
+            action: "Implement".into(),
+            scope: "*".into(),
+            expires_at: 100,
+        }],
+    };
+    let gate =
+        ContainmentGate::with_capability_gate(AlwaysAllowPolicy, cap_gate, EStopState::Nominal);
+    let client: Arc<dyn EvidentialLogClient> = LocalDevSimulatorClient::new_arc();
+    let ctx = make_context(&intent, Some(&worker), &policy, Some(10), nominal_signals());
+
+    let checked = authorize_with_evidential_log(&gate, &ctx, &client)
+        .expect("mutação com prova canônica válida deve ser autorizada");
+    assert_eq!(
+        checked.len(),
+        applicable_invariants(OperationClass::StateMutation).len()
+    );
+    assert_ne!(intent.digest(), Digest32::ZERO);
+    assert_ne!(intent.operation_id(), Digest32::ZERO);
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_ref = Arc::clone(&counter);
+    assert!(
+        execute_with_evidential_log(&gate, &intent, 10, &client, move || {
+            counter_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .is_ok()
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rsi_rejects_unapproved_evidence() {
+    let gate = ContainmentGate::new(AlwaysAllowPolicy);
+    let policy = make_policy();
+    let params = Digest32::blake3(b"rsi-evidence", b"verified-model-weights-v1");
+
+    // Evidência não admitida falha em INV-ARKHE-08.
+    let unadmitted_intent = make_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"rsi-unapproved",
+        10,
+        params,
+        &[],
+    );
+    let unadmitted_worker = make_worker_record(params, "rsi-wer-1");
+    let mut unadmitted = make_context(
+        &unadmitted_intent,
+        Some(&unadmitted_worker),
+        &policy,
+        Some(10),
+        nominal_signals(),
+    );
+    unadmitted.evidence_admitted = false;
+    assert!(matches!(
+        gate.evaluate_constitutional(&unadmitted),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe08,
+            ..
+        }
+    ));
+
+    // Self-check reprovado falha em INV-ARKHE-08.
+    let bad_intent = make_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"rsi-bad-self-check",
+        10,
+        params,
+        &[],
+    );
+    let bad_worker = make_worker_record(params, "rsi-wer-2");
+    let bad_signals = ConstitutionalSignals {
+        worker_self_check_passed: false,
+        ..nominal_signals()
+    };
+    let bad_self_check = make_context(
+        &bad_intent,
+        Some(&bad_worker),
+        &policy,
+        Some(10),
+        bad_signals,
+    );
+    assert!(matches!(
+        gate.evaluate_constitutional(&bad_self_check),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe08,
+            ..
+        }
+    ));
+
+    // Evidência admitida e aprovada é autorizada.
+    let approved_intent = make_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"rsi-approved",
+        10,
+        params,
+        &[],
+    );
+    let approved_worker = make_worker_record(params, "rsi-wer-3");
+    let approved = make_context(
+        &approved_intent,
+        Some(&approved_worker),
+        &policy,
+        Some(10),
+        nominal_signals(),
+    );
+    assert!(gate.evaluate_constitutional(&approved).is_allowed());
+}
+
+#[test]
+fn rsi_constitutional_update_requires_independent_quorum_and_blocks_replay() {
+    let gate = ContainmentGate::new(AlwaysAllowPolicy)
+        .with_constitutional_enforcer(make_strict_enforcer(2));
+    let policy = make_policy();
+    let params = Digest32::blake3(b"rsi-quorum", b"amendment-bytes");
+
+    // Sem verificação independente (INV-ARKHE-14), a atualização constitucional é negada.
+    let unverified_intent = make_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"constitutional-amendment-v2-unverified",
+        10,
+        params,
+        &[],
+    );
+    let unverified_worker = make_worker_record(params, "rsi-quorum-wer-0");
+    let no_quorum_ctx = make_context(
+        &unverified_intent,
+        Some(&unverified_worker),
+        &policy,
+        Some(10),
+        ConstitutionalSignals {
+            independent_verification_present: false,
+            ..nominal_signals()
+        },
+    );
+    assert!(matches!(
+        gate.evaluate_constitutional(&no_quorum_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe14,
+            ..
+        }
+    ));
+
+    // Primeira submissão com verificação independente é autorizada.
+    let intent = make_intent(
+        WorkIntentType::ReleaseSoftware,
+        b"constitutional-amendment-v2",
+        10,
+        params,
+        &[],
+    );
+    let worker = make_worker_record(params, "rsi-quorum-wer-1");
+    let valid_ctx = make_context(&intent, Some(&worker), &policy, Some(10), nominal_signals());
+    assert!(gate.evaluate_constitutional(&valid_ctx).is_allowed());
+
+    // Replay da mesma atualização constitucional falha em INV-ARKHE-07.
+    assert!(matches!(
+        gate.evaluate_constitutional(&valid_ctx),
+        ConstitutionalVerdict::Denied {
+            violated_invariant: ArkheInvariant::InvArkhe07,
+            ..
+        }
+    ));
+}
+
 /// Testes comportamentais positivos e negativos ponta a ponta para todos os 18 invariantes
 /// constitucionais (`INV-ARKHE-01` a `INV-ARKHE-18`) através do `ConstitutionalEnforcer`
 /// e `ContainmentGate` canônicos de `arkhe-core` e `arkhe-kernel`.
