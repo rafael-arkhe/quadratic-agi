@@ -1683,3 +1683,231 @@ def test_s3_mode_stage3_v2_htn_receipt_metadata_and_chain_reconstruction(tmp_pat
         assert cli_out["plan_id"] == bytes_to_hex(plan_id)
         assert cli_out["step_index"] == 1
         assert cli_out["parent_receipt_hash"] == bytes_to_hex(r0_hash)
+
+
+def test_verify_receipt_s6_rejects_hold_or_root_mismatch(tmp_path: Path) -> None:
+    """Valida decodificação de `constitutionalRoot`/`quorumDigest` e rejeição fail-closed em HOLD ou divergência de raiz."""
+    from agievm_verifier.abi import CANONICAL_CONSTITUTIONAL_ROOT
+
+    quorum_digest = keccak256(b"quorum-l7-camada0-v1")
+    wrong_root = keccak256(b"wrong-constitutional-root")
+    chat_seed = keccak256(b"s6-seed-1")
+    reply_hash = keccak256(DEFAULT_REPLY)
+
+    # 1. Recibo V2 válido com constitutionalRoot canônico e quorumDigest não-nulo
+    valid_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=99,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+        quorum_digest=quorum_digest,
+    )
+    valid_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=valid_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=99,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=0,
+        action_type=0,
+        dapp_name="",
+        skill_id=ZERO_BYTES32,
+        skill_hash=ZERO_BYTES32,
+        proof_scheme_id=ZERO_BYTES32,
+        proof_digest=ZERO_BYTES32,
+        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+        quorum_digest=quorum_digest,
+        emitter=GATE_ADDR,
+    )
+    valid_log = encode_action_receipt_v2_anchored_log(valid_event, GATE_ADDR)
+    decoded = decode_action_receipt_v2_anchored_log(valid_log)
+    assert decoded.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+    assert decoded.quorum_digest == quorum_digest
+
+    # 2. Recibo V2 com raiz constitucional divergente
+    wrong_root_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=100,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        constitutional_root=wrong_root,
+        quorum_digest=quorum_digest,
+    )
+    wrong_root_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=wrong_root_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=100,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=0,
+        action_type=0,
+        dapp_name="",
+        skill_id=ZERO_BYTES32,
+        skill_hash=ZERO_BYTES32,
+        proof_scheme_id=ZERO_BYTES32,
+        proof_digest=ZERO_BYTES32,
+        constitutional_root=wrong_root,
+        quorum_digest=quorum_digest,
+        emitter=GATE_ADDR,
+    )
+    wrong_root_log = encode_action_receipt_v2_anchored_log(wrong_root_event, GATE_ADDR)
+
+    # 3. Recibo V2 sem ancoragem S6 (raiz zero) quando S6 é obrigatório
+    zero_s6_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=101,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    zero_s6_event = ActionReceiptV2AnchoredEvent(
+        receipt_hash=zero_s6_hash,
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=101,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        gate_version=GATE_VERSION,
+        policy_id=POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        capability_flags=0,
+        action_type=0,
+        dapp_name="",
+        skill_id=ZERO_BYTES32,
+        skill_hash=ZERO_BYTES32,
+        proof_scheme_id=ZERO_BYTES32,
+        proof_digest=ZERO_BYTES32,
+        emitter=GATE_ADDR,
+    )
+    zero_s6_log = encode_action_receipt_v2_anchored_log(zero_s6_event, GATE_ADDR)
+
+    tx_ok = bytes_to_hex(keccak256(b"tx-s6-ok"))
+    tx_wrong_root = bytes_to_hex(keccak256(b"tx-s6-wrong-root"))
+    tx_zero_s6 = bytes_to_hex(keccak256(b"tx-s6-zero"))
+
+    def replay_ok(prompt: bytes, seed: bytes) -> Answer:
+        return Answer(read=prompt, reply=DEFAULT_REPLY, seed=seed)
+
+    with MockJsonRpcServer(
+        tx_receipts={
+            tx_ok: {
+                "transactionHash": tx_ok,
+                "blockNumber": "0x40",
+                "status": "0x1",
+                "logs": [valid_log],
+            },
+            tx_wrong_root: {
+                "transactionHash": tx_wrong_root,
+                "blockNumber": "0x41",
+                "status": "0x1",
+                "logs": [wrong_root_log],
+            },
+            tx_zero_s6: {
+                "transactionHash": tx_zero_s6,
+                "blockNumber": "0x42",
+                "status": "0x1",
+                "logs": [zero_s6_log],
+            },
+        },
+        models={MODEL_ID: MOCK_MODEL_ADDR},
+        replay_handler=replay_ok,
+    ) as rpc_server:
+        client = JsonRpcClient(rpc_server.url)
+
+        # Aprova quando raiz canônica + quórum batem
+        res_ok = verify_stage3_receipt(
+            client,
+            tx_hash=tx_ok,
+            prompt=PROMPT,
+            expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+            require_seam_s6=True,
+        )
+        assert isinstance(res_ok.event, ActionReceiptV2AnchoredEvent)
+        assert res_ok.event.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+        assert res_ok.event.quorum_digest == quorum_digest
+
+        # Rejeita fail-closed em WARDEN_HOLD
+        with pytest.raises(ReceiptVerificationError, match="WARDEN_HOLD"):
+            verify_stage3_receipt(
+                client,
+                tx_hash=tx_ok,
+                prompt=PROMPT,
+                expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+                require_seam_s6=True,
+                reason_code=ReasonCodes.WARDEN_HOLD,
+            )
+
+        # Rejeita fail-closed em divergência de raiz constitucional
+        with pytest.raises(ReceiptVerificationError, match="constitutionalRoot"):
+            verify_stage3_receipt(
+                client,
+                tx_hash=tx_wrong_root,
+                prompt=PROMPT,
+                expected_constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+                require_seam_s6=True,
+            )
+
+        # Rejeita fail-closed quando S6 é exigido mas raiz constitucional é nula
+        with pytest.raises(ReceiptVerificationError, match="constitutionalRoot"):
+            verify_stage3_receipt(
+                client,
+                tx_hash=tx_zero_s6,
+                prompt=PROMPT,
+                require_seam_s6=True,
+            )
+
+        # CLI verify_receipt.py reporta constitutional_root e quorum_digest e rejeita divergência
+        receipt_file = tmp_path / "s6_valid.json"
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "tx_hash": tx_ok,
+                    "prompt": PROMPT.decode("utf-8"),
+                    "nonce": 99,
+                    "expected_constitutional_root": bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT),
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_RECEIPT_SCRIPT),
+                "--mode",
+                "stage3",
+                "--rpc-url",
+                rpc_server.url,
+                "--receipt",
+                str(receipt_file),
+                "--require-seam-s6",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        cli_out = json.loads(proc.stdout)
+        assert cli_out["verified"] is True
+        assert cli_out["constitutional_root"] == bytes_to_hex(CANONICAL_CONSTITUTIONAL_ROOT)
+        assert cli_out["quorum_digest"] == bytes_to_hex(quorum_digest)
+

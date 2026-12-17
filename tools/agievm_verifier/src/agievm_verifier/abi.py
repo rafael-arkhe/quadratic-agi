@@ -224,6 +224,12 @@ def bytes_to_hex(value: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Raiz SHA-256 canônica de `formal/constitutional_invariants.json` (INV-ARKHE-01..18).
+CANONICAL_CONSTITUTIONAL_ROOT: bytes = bytes.fromhex(
+    "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
+)
+
+
 class ReasonCodes:
     """Constantes `bytes32` canônicas de `ReasonCodes.sol`."""
 
@@ -242,6 +248,9 @@ class ReasonCodes:
     REJECTED_SKILL_HASH_MISMATCH: bytes = keccak256(b"REJECTED_SKILL_HASH_MISMATCH")
     REJECTED_POLICY_SCOPE_MISMATCH: bytes = keccak256(b"REJECTED_POLICY_SCOPE_MISMATCH")
     REJECTED_GAS_LIMIT_EXCEEDED: bytes = keccak256(b"REJECTED_GAS_LIMIT_EXCEEDED")
+    WARDEN_HOLD: bytes = keccak256(b"WARDEN_HOLD")
+    REJECTED_AXIOMATIC_INVARIANT: bytes = keccak256(b"REJECTED_AXIOMATIC_INVARIANT")
+    REJECTED_SEAM_S6_UNAVAILABLE: bytes = keccak256(b"REJECTED_SEAM_S6_UNAVAILABLE")
 
     SCHEME_ECDSA_SECP256K1: bytes = keccak256(b"ECDSA_SECP256K1")
     SCHEME_ED25519: bytes = keccak256(b"ED25519")

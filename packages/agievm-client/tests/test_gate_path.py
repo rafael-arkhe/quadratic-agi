@@ -808,3 +808,114 @@ def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
     )
     assert eval_res.allowed is False
     assert eval_res.reason_code == ReasonCodes.REJECTED_INDETERMINATE
+
+
+def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
+    """Valida decodificação de `WARDEN_HOLD`, `constitutionalRoot` e `quorumDigest` no Seam S6."""
+    from agievm_client import (
+        CANONICAL_CONSTITUTIONAL_ROOT,
+        SeamS6Client,
+        SeamS6Evaluation,
+        SeamS6Verdict,
+    )
+    from eth_abi import encode as abi_encode
+
+    seam_s6_addr = Web3.to_checksum_address("0x00000000000000000000000000000000000000s6".replace("s", "5"))
+    quorum_digest = bytes(Web3.keccak(text="quorum-l7-camada0-v1"))
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+
+    # 1. Codificação de calldata ISeamS6.evaluateSeamS6(bytes32,bytes32,bytes32,bytes32)
+    s6_client = SeamS6Client(Web3(), seam_s6_addr)
+    calldata = s6_client.encode_evaluate_seam_s6(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+        policy_id=DEFAULT_POLICY_ID,
+    )
+    expected_selector = (
+        "0x"
+        + Web3.keccak(text="evaluateSeamS6(bytes32,bytes32,bytes32,bytes32)")[:4].hex()
+    )
+    assert calldata.startswith(expected_selector)
+
+    # 2. Decodificação de retorno ABI em estado HOLD (WARDEN_HOLD + raiz + quorum)
+    raw_hold = abi_encode(
+        ["uint8", "bytes32", "bytes32", "bytes32"],
+        [
+            int(SeamS6Verdict.HOLD),
+            ReasonCodes.WARDEN_HOLD,
+            CANONICAL_CONSTITUTIONAL_ROOT,
+            quorum_digest,
+        ],
+    )
+    decoded_hold = s6_client.decode_seam_s6_evaluation(raw_hold)
+    assert isinstance(decoded_hold, SeamS6Evaluation)
+    assert decoded_hold.verdict == SeamS6Verdict.HOLD
+    assert decoded_hold.is_allowed is False
+    assert decoded_hold.is_hold is True
+    assert decoded_hold.reason_code == ReasonCodes.WARDEN_HOLD
+    assert decoded_hold.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+    assert decoded_hold.quorum_digest == quorum_digest
+
+    # 3. Decodificação de retorno ABI em estado ALLOW com quórum ancorado
+    raw_allow = abi_encode(
+        ["uint8", "bytes32", "bytes32", "bytes32"],
+        [
+            int(SeamS6Verdict.ALLOW),
+            ReasonCodes.APPROVED,
+            CANONICAL_CONSTITUTIONAL_ROOT,
+            quorum_digest,
+        ],
+    )
+    decoded_allow = s6_client.decode_seam_s6_evaluation(raw_allow)
+    assert decoded_allow.verdict == SeamS6Verdict.ALLOW
+    assert decoded_allow.is_allowed is True
+    assert decoded_allow.is_hold is False
+    assert decoded_allow.reason_code == ReasonCodes.APPROVED
+    assert decoded_allow.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+    assert decoded_allow.quorum_digest == quorum_digest
+
+    # 4. Fail-closed quando o contrato Seam S6 não está acessível via RPC
+    gate_client = ActionGateClient(
+        Web3(),
+        GATE_ADDRESS,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        seam_s6_address=seam_s6_addr,
+    )
+    unavailable = gate_client.evaluate_seam_s6(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    )
+    assert unavailable.verdict == SeamS6Verdict.REJECT
+    assert unavailable.is_allowed is False
+    assert unavailable.reason_code == ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE
+
+    # 5. Hash V2 ancorando constitutional_root e quorum_digest difere do hash sem S6
+    base_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=77,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    anchored_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=77,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+        quorum_digest=quorum_digest,
+    )
+    assert len(anchored_hash) == 32
+    assert anchored_hash != base_hash
+
