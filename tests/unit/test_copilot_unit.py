@@ -19,8 +19,8 @@ from agi_core.copilot.propose import (
 )
 from agi_core.copilot.schemas import (
     REASON_APPROVED,
+    REASON_REJECTED_COMPLIANCE_VIOLATION,
     REASON_REJECTED_INDETERMINATE,
-    REASON_REJECTED_SAFETY_VETO,
     ZERO_BYTES32,
     HumanDecision,
     N1Proposal,
@@ -41,9 +41,12 @@ def unit_double_rpc() -> str:
 def test_unit_abi_loader_verifies_agi_n1_v1_manifest() -> None:
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
-    assert bundle["contract"] == "AgiN1ActionGate"
+    assert bundle["contract"] == "AgiN1GateFacade"
     assert len(bundle["abi_sha256"]) == 64
     assert len(bundle["file_sha256"]) == 64
+    assert "computeSigningDigest" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
+    assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
 
 def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) -> None:
@@ -57,6 +60,15 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         {
             "type": "function",
             "name": "evaluateProposal",
+            "inputs": [
+                {"name": "proposalHash", "type": "bytes32"},
+                {"name": "signature", "type": "bytes"},
+            ],
+            "outputs": [{"name": "approved", "type": "bool"}],
+        },
+        {
+            "type": "function",
+            "name": "evaluateProposalWithCompliance",
             "inputs": [
                 {"name": "proposalHash", "type": "bytes32"},
                 {"name": "signature", "type": "bytes"},
@@ -111,10 +123,12 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
     assert bundle["contract"] == "AgiN1GateFacade"
     assert bundle["abi_sha256"] == abi_sha256
     assert "computeSigningDigest" in bundle["selectors"]
-    assert "evaluateProposal" in bundle["selectors"]
+    assert "evaluateProposalWithCompliance" in bundle["selectors"]
     assert "AgiN1ReceiptSealed" in bundle["event_topics"]
 
-    incomplete_abi = [entry for entry in facade_abi if entry["name"] != "evaluateProposal"]
+    incomplete_abi = [
+        entry for entry in facade_abi if entry["name"] != "evaluateProposalWithCompliance"
+    ]
     incomplete_sha = hashlib.sha256(
         json.dumps(incomplete_abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -149,7 +163,7 @@ def test_unit_abi_loader_verifies_agi_n1_gate_facade_contract(tmp_path: Path) ->
         + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="evaluateProposal"):
+    with pytest.raises(ValueError, match="evaluateProposalWithCompliance"):
         load_action_gate_abi(bad_file)
 
 
@@ -187,7 +201,7 @@ def test_unit_client_fail_closed_routing_and_14_field_receipt(unit_double_rpc: s
         backend.generate_proposal("rejected_safety_veto"), attendant_callback=attendant
     )
     assert veto.receipt.approved is False
-    assert veto.receipt.decision_code == REASON_REJECTED_SAFETY_VETO
+    assert veto.receipt.decision_code == REASON_REJECTED_COMPLIANCE_VIOLATION
     assert veto.forwarded_to_attendant is False
     assert veto.human_decision is None
 

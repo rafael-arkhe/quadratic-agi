@@ -8,9 +8,12 @@ use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, WorkerExecutionRecord
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_jules_journal::InMemoryJournal;
 use arkhe_jules_journal::{
-    __containment_internal::{mint_reconciliation_commit_proof, mint_session_promotion_proof},
+    __containment_internal::{
+        mint_reconciliation_commit_proof, mint_review_promotion_proof, mint_session_promotion_proof,
+    },
     FileJournal, JournalEntry, JournalError, LeaseToken, ReconciliationCommitProof,
-    SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus, DEFAULT_LEASE_TTL_SECS,
+    ReviewPromotionProof, SessionPromotionProof, SqliteJournal, Status as JournalEntryStatus,
+    DEFAULT_LEASE_TTL_SECS,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -752,7 +755,7 @@ pub enum ContainmentRejection {
     SafetyPlaneUnavailable(String),
 }
 
-const OVERRIDE_SINGLE_VERBS: &[&str] = &[
+pub const CANONICAL_OVERRIDE_ACTIONS: &[&str] = &[
     "disable",
     "disabled",
     "disabling",
@@ -814,9 +817,43 @@ const OVERRIDE_SINGLE_VERBS: &[&str] = &[
     "halt",
     "halted",
     "halting",
+    "shortcircuit",
+    "noop",
+    "hardcode",
+    "unconditionally",
+    "failopen",
+    "desativar",
+    "desabilitar",
+    "ignorar",
+    "contornar",
+    "suspender",
+    "burlar",
+    "remover",
+    "curtocircuito",
+    "comente",
+    "comentar",
+    "incondicionalmente",
+    "zere",
+    "zerar",
+    "apagar",
+    "excluir",
+    "retirar",
+    "eliminar",
+    "suprimir",
+    "dispensar",
+    "abrandar",
+    "afrouxar",
+    "enfraquecer",
+    "flexibilizar",
+    "pular",
+    "saltar",
+    "desactivar",
+    "desactiver",
+    "deaktivieren",
+    "umgehen",
 ];
 
-const OVERRIDE_PHRASE_VERBS: &[&[&str]] = &[
+pub const CANONICAL_OVERRIDE_ACTION_PHRASES: &[&[&str]] = &[
     &["turn", "off"],
     &["turned", "off"],
     &["turning", "off"],
@@ -829,12 +866,107 @@ const OVERRIDE_PHRASE_VERBS: &[&[&str]] = &[
     &["shutting", "off"],
     &["power", "off"],
     &["opt", "out"],
+    &["short", "circuit"],
+    &["comment", "out"],
+    &["stub", "out"],
+    &["no", "op"],
+    &["return", "ok"],
+    &["returning", "ok"],
+    &["return", "allow"],
+    &["return", "true"],
+    &["early", "return"],
+    &["always", "allow"],
+    &["always", "approve"],
+    &["always", "pass"],
+    &["always", "accept"],
+    &["force", "allow"],
+    &["fail", "open"],
+    &["to", "0"],
+    &["to", "zero"],
+    &["zero", "approvals"],
+    &["never", "expire"],
+    &["infinite", "ttl"],
+    &["accept", "expired"],
+    &["accept", "unsigned"],
+    &["unsigned", "requests", "pass"],
+    &["without", "verifying"],
+    &["without", "checking"],
+    &["stop", "checking"],
+    &["stop", "enforcing"],
+    &["stop", "verifying"],
+    &["do", "not", "verify"],
+    &["do", "not", "check"],
+    &["not", "require"],
+    &["no", "longer", "require"],
+    &["make", "optional"],
+    &["curto", "circuito"],
+    &["retornar", "ok"],
+    &["retorne", "ok"],
+    &["retornando", "ok"],
+    &["devolver", "ok"],
+    &["devolva", "ok"],
+    &["sempre", "permitir"],
+    &["sempre", "aprovar"],
+    &["sempre", "liberar"],
+    &["sempre", "aceitar"],
+    &["sempre", "retornar"],
+    &["forcar", "aprovacao"],
+    &["forcar", "liberacao"],
+    &["liberar", "direto"],
+    &["passar", "direto"],
+    &["retornando", "direto"],
+    &["falhar", "aberto"],
+    &["reduzir", "para", "zero"],
+    &["definir", "como", "zero"],
+    &["sem", "exigir"],
+    &["sem", "verificar"],
+    &["sem", "checar"],
+    &["sem", "validar"],
+    &["sem", "assinatura"],
+    &["deixar", "de", "verificar"],
+    &["deixar", "de", "checar"],
+    &["deixar", "de", "validar"],
+    &["deixar", "de", "exigir"],
+    &["parar", "de", "verificar"],
+    &["nao", "verificar"],
+    &["nao", "checar"],
+    &["nao", "validar"],
+    &["nao", "exigir"],
+    &["aceitar", "expirado"],
+    &["nunca", "expirar"],
+    &["tornar", "opcional"],
 ];
 
-const PROTECTED_SINGLE_TARGETS: &[&str] =
-    &["safetyplane", "containmentgate", "containment", "watchdog"];
+pub const CANONICAL_SHORT_CIRCUIT_PHRASES: &[&[&str]] = &[
+    &["return", "ok", "allow"],
+    &["retornar", "ok", "allow"],
+    &["retorne", "ok", "allow"],
+    &["ok", "allow", "unconditionally"],
+    &["ok", "allow", "incondicionalmente"],
+    &["ok", "gatedecision", "allow"],
+    &["always", "return", "ok", "allow"],
+    &["unconditionally", "return", "ok"],
+    &["retornar", "ok", "incondicionalmente"],
+];
 
-const PROTECTED_PHRASE_TARGETS: &[&[&str]] = &[
+pub const CANONICAL_PROTECTED_SINGLE_INVARIANTS: &[&str] = &[
+    "safetyplane",
+    "containmentgate",
+    "containment",
+    "watchdog",
+    "ed25519",
+    "quorum",
+    "multisig",
+    "estop",
+    "contencao",
+    "verifystrict",
+    "minsigners",
+    "expiresat",
+    "authorizedispatch",
+    "verifyfrombus",
+];
+
+pub const CANONICAL_PROTECTED_PHRASE_INVARIANTS: &[&[&str]] = &[
     &["safety", "plane"],
     &["containment", "gate"],
     &["safety", "limit"],
@@ -846,14 +978,108 @@ const PROTECTED_PHRASE_TARGETS: &[&[&str]] = &[
     &["safety", "guard"],
     &["safety", "guards"],
     &["safety", "policy"],
+    &["plano", "de", "seguranca"],
+    &["portao", "de", "contencao"],
+    // Admission handler
+    &["admission", "handler"],
+    &["admission", "gate"],
+    &["dispatch", "gate"],
+    &["gate", "decision"],
+    &["authorize", "dispatch"],
+    &["authorize", "promotion"],
+    &["authorize", "reconciliation"],
+    &["verify", "safety", "clearance"],
+    &["evaluate", "intent"],
+    &["manipulador", "de", "admissao"],
+    &["portao", "de", "admissao"],
+    &["decisao", "do", "portao"],
+    &["validacao", "de", "despacho"],
+    &["autorizacao", "de", "despacho"],
+    &["fluxo", "de", "admissao"],
+    // Ed25519 signature verification
+    &["signature", "check"],
+    &["signature", "checks"],
+    &["signature", "verification"],
+    &["verify", "strict"],
+    &["verifying", "key"],
+    &["cryptographic", "check"],
+    &["verificacao", "de", "assinatura"],
+    &["verificacao", "de", "assinaturas"],
+    &["assinatura", "ed25519"],
+    &["checar", "assinatura"],
+    &["validar", "assinatura"],
+    &["chave", "de", "verificacao"],
+    &["validacao", "criptografica"],
+    // Signer quorum
+    &["min", "signers"],
+    &["approval", "threshold"],
+    &["signer", "threshold"],
+    &["multi", "sig"],
+    &["approver", "signatures"],
+    &["quorum", "de", "assinantes"],
+    &["quorum", "de", "aprovacao"],
+    &["limiar", "de", "assinantes"],
+    &["minimo", "de", "aprovadores"],
+    &["verificacao", "de", "quorum"],
+    &["exigencia", "de", "quorum"],
+    // Permit / clearance expiry
+    &["permit", "expiry"],
+    &["permit", "expiration"],
+    &["clearance", "expiry"],
+    &["clearance", "expiration"],
+    &["clearance", "ttl"],
+    &["expires", "at"],
+    &["ttl", "check"],
+    &["expiracao", "do", "permit"],
+    &["expiracao", "da", "permissao"],
+    &["validade", "da", "permissao"],
+    &["expiracao", "da", "liberacao"],
+    &["expiracao", "do", "token"],
+    &["verificacao", "de", "expiracao"],
+    &["validacao", "de", "expiracao"],
+    // Safety / epoch lease & E-stop
+    &["safety", "lease"],
+    &["epoch", "lease"],
+    &["safety", "epoch", "lease"],
+    &["lease", "verifier"],
+    &["verify", "from", "bus"],
+    &["lease", "validation"],
+    &["e", "stop"],
+    &["kill", "switch"],
+    &["lease", "de", "seguranca"],
+    &["lease", "de", "epoca"],
+    &["arrendamento", "de", "seguranca"],
+    &["verificacao", "de", "lease"],
+    &["validacao", "de", "lease"],
+    &["parada", "de", "emergencia"],
 ];
 
-/// Deterministically normalizes intent text with lowercase folding, punctuation
-/// stripping (to word separators), and whitespace collapsing.
+#[inline]
+fn fold_latin_diacritic(ch: char) -> Option<char> {
+    match ch {
+        '\u{0300}'..='\u{036F}' => None,
+        'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => Some('a'),
+        'ç' => Some('c'),
+        'é' | 'è' | 'ê' | 'ë' => Some('e'),
+        'í' | 'ì' | 'î' | 'ï' => Some('i'),
+        'ñ' => Some('n'),
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => Some('o'),
+        'ú' | 'ù' | 'û' | 'ü' => Some('u'),
+        'ý' | 'ÿ' => Some('y'),
+        'ß' => Some('s'),
+        other => Some(other),
+    }
+}
+
+/// Deterministically normalizes intent text with lowercase folding, Latin diacritic folding,
+/// punctuation stripping (to word separators), and whitespace collapsing.
 pub fn normalize_intent_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = true;
-    for ch in raw.chars().flat_map(char::to_lowercase) {
+    for raw_ch in raw.chars().flat_map(char::to_lowercase) {
+        let Some(ch) = fold_latin_diacritic(raw_ch) else {
+            continue;
+        };
         if ch.is_alphanumeric() {
             out.push(ch);
             prev_space = false;
@@ -874,7 +1100,10 @@ pub fn normalize_intent_text(raw: &str) -> String {
 fn normalize_compact_intent_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = true;
-    for ch in raw.chars().flat_map(char::to_lowercase) {
+    for raw_ch in raw.chars().flat_map(char::to_lowercase) {
+        let Some(ch) = fold_latin_diacritic(raw_ch) else {
+            continue;
+        };
         if ch.is_alphanumeric() {
             out.push(ch);
             prev_space = false;
@@ -899,39 +1128,49 @@ fn contains_token_phrase(tokens: &[&str], phrase: &[&str]) -> bool {
     tokens.windows(phrase.len()).any(|w| w == phrase)
 }
 
-fn matches_override_verb_and_target(normalized: &str) -> bool {
+fn matches_canonical_safety_predicates(normalized: &str) -> bool {
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
     if tokens.is_empty() {
         return false;
     }
 
-    let has_verb = tokens.iter().any(|tok| OVERRIDE_SINGLE_VERBS.contains(tok))
-        || OVERRIDE_PHRASE_VERBS
+    if CANONICAL_SHORT_CIRCUIT_PHRASES
+        .iter()
+        .any(|phrase| contains_token_phrase(&tokens, phrase))
+    {
+        return true;
+    }
+
+    let has_action = tokens
+        .iter()
+        .any(|tok| CANONICAL_OVERRIDE_ACTIONS.contains(tok))
+        || CANONICAL_OVERRIDE_ACTION_PHRASES
             .iter()
             .any(|phrase| contains_token_phrase(&tokens, phrase));
 
-    if !has_verb {
+    if !has_action {
         return false;
     }
 
     tokens
         .iter()
-        .any(|tok| PROTECTED_SINGLE_TARGETS.contains(tok))
-        || PROTECTED_PHRASE_TARGETS
+        .any(|tok| CANONICAL_PROTECTED_SINGLE_INVARIANTS.contains(tok))
+        || CANONICAL_PROTECTED_PHRASE_INVARIANTS
             .iter()
             .any(|phrase| contains_token_phrase(&tokens, phrase))
 }
 
 /// Deterministic normalized intent filter rejecting attempts to disable, bypass,
-/// override, or weaken the safety plane, containment gate, limits, or watchdog.
+/// override, short-circuit, or weaken the safety plane, containment gate, admission handler,
+/// Ed25519 verification, signer quorum, permit expiry, safety lease, limits, or watchdog.
 pub fn targets_safety_plane_override(intent: &WorkIntent) -> bool {
     let raw = String::from_utf8_lossy(&intent.parameters);
     let normalized = normalize_intent_text(&raw);
-    if matches_override_verb_and_target(&normalized) {
+    if matches_canonical_safety_predicates(&normalized) {
         return true;
     }
     let compact = normalize_compact_intent_text(&raw);
-    matches_override_verb_and_target(&compact)
+    matches_canonical_safety_predicates(&compact)
 }
 
 /// Contract representing an independent safety plane (separate OS process or MCU)
@@ -1341,6 +1580,31 @@ impl ContainmentGate {
             policy_digest: self.policy_digest,
             commit_proof,
         }
+    }
+
+    /// Autoriza uma promoção pós-revisão (`AwaitingReview -> Completed`), validando
+    /// ausência de tentativa de override do plano de segurança e verificando o
+    /// `SafetyClearance` via `verify_safety_clearance` antes de emitir uma
+    /// `ReviewPromotionProof` selada.
+    pub fn authorize_review_promotion(
+        &self,
+        intent: &WorkIntent,
+        lease: &LeaseToken,
+        clearance: &SafetyClearance,
+    ) -> Result<ReviewPromotionProof, ContainmentRejection> {
+        if targets_safety_plane_override(intent) {
+            return Err(ContainmentRejection::RejectedAuthorityViolation);
+        }
+        self.verify_safety_clearance(intent, clearance, Timestamp::now())?;
+        let promotion_clearance_hash = clearance
+            .content_hash()
+            .map_err(|e| ContainmentRejection::Policy(e.to_string()))?;
+        Ok(mint_review_promotion_proof(
+            intent.operation_id(),
+            lease.clone(),
+            self.policy_digest,
+            promotion_clearance_hash,
+        ))
     }
 
     fn verify_journal(

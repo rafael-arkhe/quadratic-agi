@@ -49,9 +49,9 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
 
         registry = AgiN1ABIRegistry()
         hashes = registry.verify_stage_contracts()
-        self.assertIn("AgiN1ActionGate", hashes)
-        self.assertIn("AgiN1Stage3SafetyPlane", hashes)
-        self.assertIn("ModelVersionRegistry", hashes)
+        self.assertIn("AgiN1GateFacade", hashes)
+        self.assertIn("SafetyPlane", hashes)
+        self.assertIn("ModelRegistry", hashes)
         self.assertIn("N1EpisodeAnchor", hashes)
 
     def test_m6_compliance_matrix_and_audit_export(self) -> None:
@@ -318,6 +318,203 @@ class AgiN1StagesAndM6Test(unittest.TestCase):
         self.assertTrue(payload["stage2_ok"])
         self.assertTrue(payload["stage3_ok"])
         self.assertTrue(payload["m6_ok"])
+
+    def test_n1_orchestrator_handoff_submits_delegated_proposal_without_final_execution(
+        self,
+    ) -> None:
+        """Valida handoff delegado HMAC-SHA256 de `N1AdaptiveOrchestrator` preservando `can_execute_final_action = False`."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from agi_core.copilot.orchestrator import N1AdaptiveOrchestrator, N1TicketRequest
+        from agi_core.runtime_client import (
+            HttpRuntimeClient,
+            verify_delegated_runtime_token,
+        )
+
+        delegation_key = b"quadratic-agi-n1-delegated-secret-32b"
+        now_ts = 1_760_000_000
+        expected_record_hash = "ab" * 32
+        captured_requests: list[dict[str, object]] = []
+
+        class _MockRuntimeHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _verify_auth(self) -> dict[str, object] | None:
+                auth = self.headers.get("Authorization", "")
+                if not auth.startswith("Bearer "):
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"code":"AUTH_REQUIRED"}')
+                    return None
+                token = auth[len("Bearer ") :].strip()
+                try:
+                    return verify_delegated_runtime_token(token, delegation_key)
+                except Exception:
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"code":"AUTH_REQUIRED"}')
+                    return None
+
+            def do_POST(self) -> None:  # noqa: N802
+                claims = self._verify_auth()
+                if claims is None:
+                    return
+                if self.path != "/v1/cognition/handoff":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured_requests.append(
+                    {"path": self.path, "actor": claims["tenant_id"], "body": body}
+                )
+                resp = {
+                    "status": "admitted",
+                    "record_hash": expected_record_hash,
+                    "worker_digest": expected_record_hash,
+                    "execution_id": body["execution_id"],
+                    "intent_digest": body["input_digest"],
+                    "causal_envelopes": [expected_record_hash],
+                }
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_GET(self) -> None:  # noqa: N802
+                claims = self._verify_auth()
+                if claims is None:
+                    return
+                if self.path != f"/v1/evidence/{expected_record_hash}":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                captured_requests.append({"path": self.path, "actor": claims["tenant_id"]})
+                resp = {
+                    "record_hash": expected_record_hash,
+                    "kind": "CognitiveProposal",
+                    "subject": expected_record_hash,
+                    "payload_digest": expected_record_hash,
+                    "policy_digest": "11" * 32,
+                    "causal_parents": ["22" * 32],
+                }
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MockRuntimeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            prop_h = _h("prop-n1-handoff-ep")
+            episodes = [
+                N1Episode(
+                    record_hash=_h(f"rec-handoff-{idx}"),
+                    proposal_hash=prop_h,
+                    intent_category="redefinicao_acesso",
+                    consent_scope="consent-n1-atendimento-v1",
+                    mmr_root=_h(f"mmr-{idx}"),
+                    evm_tx_hash=_h(f"tx-{idx}"),
+                    evm_block_number=4200 + idx,
+                    finalized_onchain=True,
+                    human_decision=HumanDecision(
+                        proposal_hash=prop_h,
+                        decision_type="APPROVE",
+                        operator_id_hash=_h("op-1"),
+                        rationale_hash=_h("rat-1"),
+                        decided_at=now_ts - 10,
+                        signature_verified=True,
+                    ),
+                )
+                for idx in range(2)
+            ]
+            reader = InMemoryN1EpisodicReader(episodes, available=True)
+            guard = N1SafetyPlaneGuard(max_risk_score_bps=8000)
+            guard.register_consent_scope(
+                ConsentScopePolicy(
+                    consent_scope="consent-n1-atendimento-v1",
+                    allowed_actions=frozenset({"N1_TICKET_SUGGESTION"}),
+                    allows_pii=False,
+                    expires_at=now_ts + 3600,
+                    legal_basis_id="LGPD-ART7-V",
+                )
+            )
+            registry = ModelVersionRegistryClient()
+            registry.register_model("arkhe-agi-n1", "1.0.0", "0x" + "11" * 20)
+            registry.promote("arkhe-agi-n1", "1.0.0")
+
+            runtime_client = HttpRuntimeClient(
+                base_url=f"http://127.0.0.1:{port}",
+                delegation_key=delegation_key,
+                actor="n1-copilot-tenant",
+            )
+            orchestrator = N1AdaptiveOrchestrator(
+                episodic_reader=reader,
+                safety_plane=guard,
+                model_registry=registry,
+                runtime_client=runtime_client,
+            )
+
+            ticket = N1TicketRequest(
+                ticket_id="ticket-n1-handoff-001",
+                intent_category="redefinicao_acesso",
+                context_hash=_h("ctx-handoff-001"),
+                sanitized_payload="ticket_ref=n1-001;acao=redefinir_acesso",
+                action_type="N1_TICKET_SUGGESTION",
+                risk_score_bps=1500,
+                evidence_coverage_bps=9400,
+                pii_exposed=False,
+                consent_scope="consent-n1-atendimento-v1",
+                baseline_aht_seconds=180.0,
+                timestamp=now_ts,
+            )
+
+            proposal = orchestrator.propose(ticket)
+            self.assertTrue(proposal.approved_for_human_review)
+            self.assertEqual(proposal.decision_code, "APPROVED")
+            self.assertFalse(proposal.can_execute_final_action)
+            self.assertTrue(proposal.requires_human_decision)
+            self.assertEqual(proposal.runtime_handoff_record_hash, expected_record_hash)
+
+            evidence = orchestrator.fetch_runtime_evidence(expected_record_hash)
+            self.assertEqual(evidence.record_hash, expected_record_hash)
+            self.assertEqual(evidence.kind, "CognitiveProposal")
+
+            self.assertEqual(len(captured_requests), 2)
+            self.assertEqual(captured_requests[0]["path"], "/v1/cognition/handoff")
+            self.assertEqual(captured_requests[0]["actor"], "n1-copilot-tenant")
+            self.assertEqual(captured_requests[1]["path"], f"/v1/evidence/{expected_record_hash}")
+            self.assertEqual(captured_requests[1]["actor"], "n1-copilot-tenant")
+
+            # Chave delegada inválida deve falhar fechado (REJECTED_INDETERMINATE) e manter can_execute_final_action = False
+            bad_client = HttpRuntimeClient(
+                base_url=f"http://127.0.0.1:{port}",
+                delegation_key=b"wrong-delegation-key",
+                actor="n1-copilot-tenant",
+            )
+            bad_orchestrator = N1AdaptiveOrchestrator(
+                episodic_reader=reader,
+                safety_plane=guard,
+                model_registry=registry,
+                runtime_client=bad_client,
+            )
+            rejected = bad_orchestrator.propose(ticket)
+            self.assertFalse(rejected.approved_for_human_review)
+            self.assertEqual(rejected.decision_code, "REJECTED_INDETERMINATE")
+            self.assertFalse(rejected.can_execute_final_action)
+            self.assertTrue(rejected.requires_human_decision)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
