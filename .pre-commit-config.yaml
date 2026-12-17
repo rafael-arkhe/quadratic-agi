@@ -56,18 +56,6 @@ repos:
         language: system
         files: '^arkhe/.*\.(rs|toml)$'
         pass_filenames: false
-      - id: rustfmt-arkhe-agi-p2p
-        name: rustfmt (arkhe-agi-p2p)
-        entry: bash -c 'cd arkhe-agi-p2p && cargo fmt --check'
-        language: system
-        files: '^arkhe-agi-p2p/.*\.rs$'
-        pass_filenames: false
-      - id: clippy-arkhe-agi-p2p
-        name: clippy (arkhe-agi-p2p)
-        entry: bash -c 'cd arkhe-agi-p2p && cargo clippy --workspace -- -D warnings'
-        language: system
-        files: '^arkhe-agi-p2p/.*\.(rs|toml)$'
-        pass_filenames: false
       - id: rustfmt-arkhe-jules
         name: rustfmt (arkhe-jules)
         entry: bash -c 'cd arkhe-jules && cargo fmt --check'

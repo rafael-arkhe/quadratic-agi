@@ -2,7 +2,7 @@
 
 Verificador independente **S3** de recibos do **AGIEVM** usando JSON-RPC puro (`urllib.request`) e apenas duas dependências criptográficas mínimas (`eth-hash[pycryptodome]` e `eth-keys`), sem `web3`, sem `arkhe`, sem Rust e sem `maturin`.
 
-Os contratos Solidity canônicos permanecem exclusivamente em `rafael-arkhe/arkhe-chain/contracts/agievm/`. Os 7 artefatos ABI `agievm-abi-v1` sincronizados em `src/agievm_verifier/abi/` derivam automaticamente todos os seletores e tópicos de eventos e são validados contra drift por `scripts/check_agievm_abi_drift.py`.
+Os contratos Solidity canônicos permanecem exclusivamente em `rafael-arkhe/arkhe-chain/contracts/agievm/`. Os 15 artefatos ABI `agievm-abi-v1` sincronizados em `src/agievm_verifier/abi/` derivam automaticamente todos os seletores e tópicos de eventos e são validados contra drift por `scripts/check_agievm_abi_drift.py`.
 
 ## Instalação
 

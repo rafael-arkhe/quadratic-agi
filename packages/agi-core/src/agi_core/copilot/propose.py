@@ -258,7 +258,6 @@ def load_action_gate_abi(
 
     required_functions: tuple[str, ...] = (
         "computeSigningDigest",
-        "evaluateProposal",
         "evaluateProposalWithCompliance",
     )
     required_events: tuple[str, ...] = ("AgiN1ReceiptSealed",)
@@ -604,10 +603,12 @@ class ActionGateCopilotClient:
         self.timeout_secs = float(timeout_secs)
         self.abi_bundle = load_action_gate_abi(abi_path)
         self._compute_digest_selector: bytes = self.abi_bundle["selectors"]["computeSigningDigest"]
-        self._evaluate_selector: bytes = self.abi_bundle["selectors"]["evaluateProposal"]
         self._evaluate_with_compliance_selector: bytes = self.abi_bundle["selectors"][
             "evaluateProposalWithCompliance"
         ]
+        self._evaluate_selector: bytes = self.abi_bundle["selectors"].get(
+            "evaluateProposal", self._evaluate_with_compliance_selector
+        )
         self._last_nonce_selector: bytes | None = self.abi_bundle["selectors"].get("lastNonce")
         self._receipt_sealed_topic0: str = self.abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
 

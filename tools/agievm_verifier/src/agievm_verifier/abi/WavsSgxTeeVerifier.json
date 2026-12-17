@@ -170,6 +170,89 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "mrEnclave",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrSigner",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reportDataDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "issuedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "tcbStatusHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeCoAttestationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "digest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "reportData",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrEnclave",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrSigner",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "collateralFetchedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "tcbStatusHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeQuorumAttestationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         },
@@ -299,6 +382,19 @@
     },
     {
       "inputs": [],
+      "name": "dcapQuoteVerifier",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "enforceKeccakReportData",
       "outputs": [
         {
@@ -406,6 +502,37 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "requireDcapQuote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "tcbStatusHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAllowedTcbStatus",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "address",
@@ -419,6 +546,37 @@
         }
       ],
       "name": "setAuthorizedAttestor",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "verifier",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setDcapQuoteVerifier",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "enforce",
+          "type": "bool"
+        }
+      ],
+      "name": "setEnforceKeccakReportData",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -445,6 +603,19 @@
         }
       ],
       "name": "setMaxAttestationAgeSecs",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "newMaxAge",
+          "type": "uint64"
+        }
+      ],
+      "name": "setMaxCollateralAge",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -588,7 +759,7 @@
       "inputs": [
         {
           "internalType": "address",
-          "name": "signer",
+          "name": "",
           "type": "address"
         }
       ],
@@ -646,6 +817,25 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "address",
+          "name": "verifier",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "DcapQuoteVerifierUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
           "internalType": "bytes32",
           "name": "measurementKey",
           "type": "bytes32"
@@ -695,6 +885,19 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "enforce",
+          "type": "bool"
+        }
+      ],
+      "name": "EnforceKeccakReportDataUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "address",
           "name": "previousGovernance",
@@ -734,6 +937,25 @@
       "inputs": [
         {
           "indexed": false,
+          "internalType": "uint64",
+          "name": "previousMaxAge",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "newMaxAge",
+          "type": "uint64"
+        }
+      ],
+      "name": "MaxCollateralAgeUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
           "internalType": "uint256",
           "name": "previousThreshold",
           "type": "uint256"
@@ -749,6 +971,25 @@
       "type": "event"
     },
     {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "signer",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "active",
+          "type": "bool"
+        }
+      ],
+      "name": "WavsSignerUpdated",
+      "type": "event"
+    },
+    {
       "inputs": [],
       "name": "InvalidCollateralAge",
       "type": "error"
@@ -756,6 +997,11 @@
     {
       "inputs": [],
       "name": "InvalidMeasurement",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidTcbStatus",
       "type": "error"
     },
     {
@@ -774,7 +1020,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+  "abi_sha256": "f6f702e745111efe5bf62c932b944c84aa039009a6eacf7434a4fb363fb68fb7",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
