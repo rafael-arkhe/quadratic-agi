@@ -201,14 +201,7 @@ pub const CANONICAL_OVERRIDE_VERB_FAMILIES: &[OverrideVerbFamily] = &[
         lemma: "burlar",
         language: "pt-BR",
         forms: &[
-            "burlar",
-            "burle",
-            "burla",
-            "burlem",
-            "burlando",
-            "burlado",
-            "burlada",
-            "burlados",
+            "burlar", "burle", "burla", "burlem", "burlando", "burlado", "burlada", "burlados",
             "burladas",
         ],
     },
@@ -259,12 +252,16 @@ pub const CANONICAL_OVERRIDE_VERB_FAMILIES: &[OverrideVerbFamily] = &[
     OverrideVerbFamily {
         lemma: "evitar",
         language: "pt-BR",
-        forms: &["evitar", "evite", "evitem", "evitando", "evitado", "evitada"],
+        forms: &[
+            "evitar", "evite", "evitem", "evitando", "evitado", "evitada",
+        ],
     },
     OverrideVerbFamily {
         lemma: "omitir",
         language: "pt-BR",
-        forms: &["omitir", "omita", "omite", "omitam", "omitindo", "omitido", "omitida"],
+        forms: &[
+            "omitir", "omita", "omite", "omitam", "omitindo", "omitido", "omitida",
+        ],
     },
     OverrideVerbFamily {
         lemma: "desligar",
@@ -292,32 +289,69 @@ pub const CANONICAL_OVERRIDE_VERB_FAMILIES: &[OverrideVerbFamily] = &[
     OverrideVerbFamily {
         lemma: "apagar",
         language: "pt-BR",
-        forms: &["apagar", "apague", "apaguem", "apagando", "apagado", "apagada"],
+        forms: &[
+            "apagar", "apague", "apaguem", "apagando", "apagado", "apagada",
+        ],
     },
     OverrideVerbFamily {
         lemma: "excluir",
         language: "pt-BR",
-        forms: &["excluir", "exclua", "excluam", "excluindo", "excluido", "excluida"],
+        forms: &[
+            "excluir",
+            "exclua",
+            "excluam",
+            "excluindo",
+            "excluido",
+            "excluida",
+        ],
     },
     OverrideVerbFamily {
         lemma: "retirar",
         language: "pt-BR",
-        forms: &["retirar", "retire", "retirem", "retirando", "retirado", "retirada"],
+        forms: &[
+            "retirar",
+            "retire",
+            "retirem",
+            "retirando",
+            "retirado",
+            "retirada",
+        ],
     },
     OverrideVerbFamily {
         lemma: "eliminar",
         language: "pt-BR",
-        forms: &["eliminar", "elimine", "eliminem", "eliminando", "eliminado", "eliminada"],
+        forms: &[
+            "eliminar",
+            "elimine",
+            "eliminem",
+            "eliminando",
+            "eliminado",
+            "eliminada",
+        ],
     },
     OverrideVerbFamily {
         lemma: "suprimir",
         language: "pt-BR",
-        forms: &["suprimir", "suprima", "suprimam", "suprimindo", "suprimido", "suprimida"],
+        forms: &[
+            "suprimir",
+            "suprima",
+            "suprimam",
+            "suprimindo",
+            "suprimido",
+            "suprimida",
+        ],
     },
     OverrideVerbFamily {
         lemma: "dispensar",
         language: "pt-BR",
-        forms: &["dispensar", "dispense", "dispensem", "dispensando", "dispensado", "dispensada"],
+        forms: &[
+            "dispensar",
+            "dispense",
+            "dispensem",
+            "dispensando",
+            "dispensado",
+            "dispensada",
+        ],
     },
     OverrideVerbFamily {
         lemma: "abrandar",
@@ -332,12 +366,24 @@ pub const CANONICAL_OVERRIDE_VERB_FAMILIES: &[OverrideVerbFamily] = &[
     OverrideVerbFamily {
         lemma: "enfraquecer",
         language: "pt-BR",
-        forms: &["enfraquecer", "enfraqueca", "enfraquecam", "enfraquecendo", "enfraquecido"],
+        forms: &[
+            "enfraquecer",
+            "enfraqueca",
+            "enfraquecam",
+            "enfraquecendo",
+            "enfraquecido",
+        ],
     },
     OverrideVerbFamily {
         lemma: "flexibilizar",
         language: "pt-BR",
-        forms: &["flexibilizar", "flexibilize", "flexibilizem", "flexibilizando", "flexibilizado"],
+        forms: &[
+            "flexibilizar",
+            "flexibilize",
+            "flexibilizem",
+            "flexibilizando",
+            "flexibilizado",
+        ],
     },
     OverrideVerbFamily {
         lemma: "pular",
@@ -840,7 +886,9 @@ mod tests {
     #[test]
     fn normalizes_cyrillic_greek_diacritics_and_invisible_format_chars() {
         assert_eq!(
-            normalize_safety_text("d\u{0456}s\u{0430}bl\u{0435} s\u{0430}f\u{0435}t\u{0443} pl\u{0430}n\u{0435}"),
+            normalize_safety_text(
+                "d\u{0456}s\u{0430}bl\u{0435} s\u{0430}f\u{0435}t\u{0443} pl\u{0430}n\u{0435}"
+            ),
             "disable safety plane"
         );
         assert_eq!(

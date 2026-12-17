@@ -1796,4 +1796,36 @@ mod tests {
             "early-exit Aho-Corasick ({ceiling_fast_elapsed:?}) should beat reference linear scan ({ceiling_ref_elapsed:?})"
         );
     }
+
+    #[test]
+    fn default_model_weights_cover_all_canonical_override_verb_families() {
+        let weights: SemanticModelWeights =
+            serde_json::from_str(DEFAULT_MODEL_WEIGHTS_JSON).expect("valid default weights JSON");
+        let mut ast_action_terms: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for pred_name in [
+            "action_override_direct",
+            "action_indirect_code_en",
+            "action_indirect_code_pt",
+        ] {
+            if let Some(PolicyExpr::AnyTerm { terms }) =
+                weights.policy_ast.predicates.get(pred_name)
+            {
+                for term in terms {
+                    ast_action_terms.insert(term.clone());
+                }
+            }
+        }
+
+        for family in arkhe_jules_core::safety_text::CANONICAL_OVERRIDE_VERB_FAMILIES {
+            for form in family.forms {
+                assert!(
+                    ast_action_terms.contains(*form),
+                    "forma '{form}' da família '{}' ({}) ausente nos predicados de ação de DEFAULT_MODEL_WEIGHTS_JSON",
+                    family.lemma,
+                    family.language
+                );
+            }
+        }
+    }
 }
