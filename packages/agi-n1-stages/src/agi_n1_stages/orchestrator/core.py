@@ -19,6 +19,12 @@ from enum import StrEnum
 from agi_n1_stages.abi_client import AgiN1ABIRegistry
 from agi_n1_stages.episodic import N1EpisodicReader
 from agi_n1_stages.model_registry import ModelVersionRegistryClient
+from agi_n1_stages.runtime_client import (
+    CognitionHandoffRequest,
+    RuntimeClientError,
+    RuntimeEvidenceEnvelope,
+    RuntimeHandoffPort,
+)
 from agi_n1_stages.safety import N1SafetyPlaneGuard
 
 
@@ -67,6 +73,7 @@ class CopilotProposal:
     veto_hash: str | None
     assisted_aht_seconds: float
     abi_manifest_hashes: dict[str, str]
+    runtime_handoff_record_hash: str | None = None
 
 
 class N1AdaptiveOrchestrator:
@@ -80,6 +87,7 @@ class N1AdaptiveOrchestrator:
         model_registry: ModelVersionRegistryClient,
         abi_registry: AgiN1ABIRegistry | None = None,
         model_name: str = "arkhe-agi-n1",
+        runtime_client: RuntimeHandoffPort | None = None,
     ) -> None:
         self.episodic_reader = episodic_reader
         self.safety_plane = safety_plane
@@ -87,6 +95,20 @@ class N1AdaptiveOrchestrator:
         self.abi_registry = abi_registry or AgiN1ABIRegistry()
         self.abi_hashes = self.abi_registry.verify_stage_contracts()
         self.model_name = model_name
+        self.runtime_client = runtime_client
+
+    def fetch_runtime_evidence(
+        self,
+        digest: str,
+        *,
+        actor: str | None = None,
+    ) -> RuntimeEvidenceEnvelope:
+        """Consulta evidência no `arkhe-runtime` via porta opcional `runtime_client` (fail-closed)."""
+        if self.runtime_client is None:
+            raise RuntimeClientError(
+                "FAIL_CLOSED: runtime_client não configurado em N1AdaptiveOrchestrator."
+            )
+        return self.runtime_client.get_evidence(digest, actor=actor)
 
     @staticmethod
     def select_mode(
@@ -204,6 +226,32 @@ class N1AdaptiveOrchestrator:
             },
         )
 
+        runtime_handoff_record_hash: str | None = None
+        if self.runtime_client is not None:
+            evidence_refs = (
+                matched_hashes if len(matched_hashes) >= 2 else (proposal_hash, receipt_hash)
+            )
+            handoff_req = CognitionHandoffRequest(
+                module_id=self.model_name,
+                module_version=resolved.model_version,
+                input_digest=request.context_hash,
+                output_digest=proposal_hash,
+                evidence_refs=evidence_refs,
+                execution_id=request.ticket_id,
+                confidence_bps=min(max(request.evidence_coverage_bps, 0), 10_000),
+            )
+            try:
+                handoff_resp = self.runtime_client.submit_cognition_handoff(handoff_req)
+            except RuntimeClientError:
+                return self._build_rejected_proposal(
+                    request=request,
+                    model_version=resolved.model_version,
+                    decision_code="REJECTED_INDETERMINATE",
+                    veto_hash=None,
+                    matched_episodes=matched_hashes,
+                )
+            runtime_handoff_record_hash = handoff_resp.record_hash
+
         return CopilotProposal(
             ticket_id=request.ticket_id,
             proposal_hash=proposal_hash,
@@ -220,6 +268,7 @@ class N1AdaptiveOrchestrator:
             veto_hash=None,
             assisted_aht_seconds=assisted_aht,
             abi_manifest_hashes=dict(self.abi_hashes),
+            runtime_handoff_record_hash=runtime_handoff_record_hash,
         )
 
     def _build_rejected_proposal(
