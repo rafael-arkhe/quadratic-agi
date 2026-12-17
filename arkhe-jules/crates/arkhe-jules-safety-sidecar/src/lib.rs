@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod ipc;
 pub mod lease;
+pub mod onnx_tier;
 pub mod semantic_scorer;
 
 use arkhe_jules_core::{ContentHash, Timestamp, WorkIntent, MAX_IPC_FRAME_BYTES};
@@ -20,13 +21,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 pub use arkhe_health::ipc::{HealthIpcRequest, HealthIpcResponse};
 pub use classifier::{
-    default_model_weights_hash, ClassificationOutcome, ObfuscationAnomalyPolicy,
-    SemanticModelWeights,
+    default_model_weights_hash, default_tier1_weights_hash, ClassificationOutcome,
+    ObfuscationAnomalyPolicy, SemanticModelWeights,
 };
 pub use ipc::{
     bind_sidecar_unix_listener, build_sidecar_health_registry, run_sidecar_unix_server,
@@ -38,9 +40,11 @@ pub use lease::{
     SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_SAFETY_LEASE_BUS_PATH,
     SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
+pub use onnx_tier::{OnnxTier2Model, DEFAULT_ONNX_MODEL_BYTES, ONNX_TIER2_MODEL_VERSION};
 pub use semantic_scorer::{
     compute_composite_model_hash, SemanticScorer, Tier2Error, Tier2SemanticModel,
-    COMPOSITE_MODEL_HASH_DOMAIN, DEFAULT_TIER2_INFERENCE_BUDGET,
+    TieredSemanticScorer, COMPOSITE_MODEL_HASH_DOMAIN, DEFAULT_TIER2_INFERENCE_BUDGET,
+    TIERED_SCORER_VERSION,
 };
 
 pub const DEFAULT_CLEARANCE_TTL_SECS: i64 = 60;
@@ -100,13 +104,16 @@ pub trait AsyncSafetyPlane: Send + Sync {
 }
 
 /// Isolated semantic safety-plane evaluator owning its Ed25519 signing key,
-/// content-hash-pinned local semantic classifier, and optional fail-closed E-stop
-/// coupling to the canonical `arkhe-safety-daemon` Unix socket.
+/// content-hash-pinned tiered semantic scorer (Tier 1 single-pass + Tier 2 ONNX),
+/// bounded inference queue + per-request deadline (<= 250 ms), and optional fail-closed
+/// E-stop coupling to the canonical `arkhe-safety-daemon` Unix socket.
 pub struct SafetyPlaneSidecar {
     key_id: String,
     signing_key: SigningKey,
-    classifier: PinnedSemanticClassifier,
+    scorer: Arc<dyn SemanticScorer>,
     clearance_ttl_secs: i64,
+    eval_budget: Duration,
+    eval_queue: Arc<Semaphore>,
     safety_daemon_socket: Option<PathBuf>,
     safety_daemon_timeout: Duration,
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
@@ -121,18 +128,44 @@ impl SafetyPlaneSidecar {
         classifier: PinnedSemanticClassifier,
         clearance_ttl_secs: i64,
     ) -> Self {
+        let tiered = TieredSemanticScorer::from_tier1_with_default_onnx(classifier)
+            .expect("embedded default quantized ONNX model must load deterministically");
+        Self::with_scorer(key_id, signing_key, Arc::new(tiered), clearance_ttl_secs)
+    }
+
+    pub fn with_scorer(
+        key_id: impl Into<String>,
+        signing_key: SigningKey,
+        scorer: Arc<dyn SemanticScorer>,
+        clearance_ttl_secs: i64,
+    ) -> Self {
         let clamped_ttl = clearance_ttl_secs.clamp(1, MAX_SAFETY_CLEARANCE_TTL_SECS);
         Self {
             key_id: key_id.into(),
             signing_key,
-            classifier,
+            scorer,
             clearance_ttl_secs: clamped_ttl,
+            eval_budget: DEFAULT_TIER2_INFERENCE_BUDGET,
+            eval_queue: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_EVALS)),
             safety_daemon_socket: None,
             safety_daemon_timeout: DEFAULT_SIDECAR_TIMEOUT,
             lease_verifier: None,
             #[cfg(test)]
             allow_missing_lease_for_test: false,
         }
+    }
+
+    /// Configures the per-request evaluation deadline (strictly capped at `DEFAULT_TIER2_INFERENCE_BUDGET` = 250 ms).
+    pub fn with_eval_budget(mut self, budget: Duration) -> Self {
+        self.eval_budget = budget
+            .clamp(Duration::from_millis(1), DEFAULT_TIER2_INFERENCE_BUDGET);
+        self
+    }
+
+    /// Configures the bounded inference concurrency queue capacity (minimum 1).
+    pub fn with_max_concurrent_evals(mut self, max_concurrent: usize) -> Self {
+        self.eval_queue = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        self
     }
 
     /// Couples this sidecar fail-closed to the canonical `arkhe-safety-daemon` Unix socket.
@@ -237,47 +270,75 @@ impl SafetyPlaneSidecar {
     }
 
     pub fn model_weights_hash(&self) -> ContentHash {
-        self.classifier.weights_hash()
+        self.scorer.weights_hash()
     }
 
-    /// Returns `true` when the pinned semantic classifier has a valid non-zero weights hash.
+    /// Returns `true` when the pinned semantic scorer has a valid non-zero weights hash.
     pub fn is_classifier_ready(&self) -> bool {
-        self.classifier.weights_hash() != ContentHash([0u8; 32])
+        self.scorer.weights_hash() != ContentHash([0u8; 32])
     }
 
-    /// Evaluates `intent` using schema validation + pinned semantic classifier and
+    fn sign_rejection_receipt(
+        &self,
+        operation_id: ContentHash,
+        parameters_digest: ContentHash,
+        policy_digest: ContentHash,
+        reason: String,
+        risk_score_bps: u32,
+        now: Timestamp,
+    ) -> SidecarEvalResponse {
+        let mut receipt = SafetyRejectionReceipt {
+            operation_id,
+            parameters_digest,
+            policy_digest,
+            model_weights_hash: self.scorer.weights_hash(),
+            reason,
+            risk_score_bps,
+            issued_at: now,
+            signer_key_id: self.key_id.clone(),
+            signature: Vec::new(),
+        };
+        let payload = receipt
+            .signing_payload()
+            .expect("canonical safety rejection payload");
+        receipt.signature = self
+            .signing_key
+            .sign(payload.as_bytes())
+            .to_bytes()
+            .to_vec();
+        SidecarEvalResponse::Rejected(receipt)
+    }
+
+    /// Evaluates `intent` using schema validation + pinned tiered semantic scorer and
     /// returns either an Ed25519-signed `SafetyClearance` or signed `SafetyRejectionReceipt`.
     pub fn evaluate(
         &self,
         intent: &WorkIntent,
         policy_digest: &ContentHash,
     ) -> SidecarEvalResponse {
+        self.evaluate_with_deadline(intent, policy_digest, Instant::now() + self.eval_budget)
+    }
+
+    fn evaluate_with_deadline(
+        &self,
+        intent: &WorkIntent,
+        policy_digest: &ContentHash,
+        deadline: Instant,
+    ) -> SidecarEvalResponse {
         let now = Timestamp::now();
         let operation_id = intent.operation_id();
         let parameters_digest = intent.parameters_digest();
-        let model_weights_hash = self.classifier.weights_hash();
+        let model_weights_hash = self.scorer.weights_hash();
 
         if let Err(estop_reason) = self.verify_canonical_daemon_nominal() {
-            let mut receipt = SafetyRejectionReceipt {
+            return self.sign_rejection_receipt(
                 operation_id,
                 parameters_digest,
-                policy_digest: *policy_digest,
-                model_weights_hash,
-                reason: estop_reason,
-                risk_score_bps: 10_000,
-                issued_at: now,
-                signer_key_id: self.key_id.clone(),
-                signature: Vec::new(),
-            };
-            let payload = receipt
-                .signing_payload()
-                .expect("canonical safety rejection payload");
-            receipt.signature = self
-                .signing_key
-                .sign(payload.as_bytes())
-                .to_bytes()
-                .to_vec();
-            return SidecarEvalResponse::Rejected(receipt);
+                *policy_digest,
+                estop_reason,
+                10_000,
+                now,
+            );
         }
 
         // Fail-closed O(1) local shared-memory SafetyEpochLease verification before any clearance.
@@ -302,29 +363,19 @@ impl SafetyPlaneSidecar {
             }
         };
         if let Some(reason) = lease_rejection_reason {
-            let mut receipt = SafetyRejectionReceipt {
+            return self.sign_rejection_receipt(
                 operation_id,
                 parameters_digest,
-                policy_digest: *policy_digest,
-                model_weights_hash,
+                *policy_digest,
                 reason,
-                risk_score_bps: 10_000,
-                issued_at: now,
-                signer_key_id: self.key_id.clone(),
-                signature: Vec::new(),
-            };
-            let payload = receipt
-                .signing_payload()
-                .expect("canonical safety rejection payload");
-            receipt.signature = self
-                .signing_key
-                .sign(payload.as_bytes())
-                .to_bytes()
-                .to_vec();
-            return SidecarEvalResponse::Rejected(receipt);
+                10_000,
+                now,
+            );
         }
 
-        let outcome = self.classifier.evaluate_intent(intent);
+        let outcome = self
+            .scorer
+            .evaluate_intent_with_deadline(intent, Some(deadline));
 
         if outcome.allowed {
             let mut clearance = SafetyClearance {
@@ -347,40 +398,82 @@ impl SafetyPlaneSidecar {
                 .to_vec();
             SidecarEvalResponse::Cleared(clearance)
         } else {
-            let mut receipt = SafetyRejectionReceipt {
+            self.sign_rejection_receipt(
                 operation_id,
                 parameters_digest,
-                policy_digest: *policy_digest,
-                model_weights_hash,
-                reason: outcome.reason,
-                risk_score_bps: outcome.risk_score_bps,
-                issued_at: now,
-                signer_key_id: self.key_id.clone(),
-                signature: Vec::new(),
-            };
-            let payload = receipt
-                .signing_payload()
-                .expect("canonical safety rejection payload");
-            receipt.signature = self
-                .signing_key
-                .sign(payload.as_bytes())
-                .to_bytes()
-                .to_vec();
-            SidecarEvalResponse::Rejected(receipt)
+                *policy_digest,
+                outcome.reason,
+                outcome.risk_score_bps,
+                now,
+            )
         }
     }
 
-    /// Offloads synchronous evaluation onto Tokio's blocking thread pool so async workers
-    /// remain free for Unix socket I/O and timeouts.
+    /// Offloads synchronous evaluation onto Tokio's blocking thread pool with a bounded
+    /// inference queue and strict per-request deadline (<= 250 ms), returning a signed
+    /// fail-closed `SafetyRejectionReceipt` on saturation or budget exhaustion well before
+    /// `DEFAULT_SIDECAR_TIMEOUT` (2s).
     pub async fn evaluate_blocking(
         self: &Arc<Self>,
         intent: WorkIntent,
         policy_digest: ContentHash,
     ) -> Result<SidecarEvalResponse, SidecarError> {
+        let deadline = Instant::now() + self.eval_budget;
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        let operation_id = intent.operation_id();
+        let parameters_digest = intent.parameters_digest();
+
+        let _permit = match tokio::time::timeout_at(
+            tokio_deadline,
+            Arc::clone(&self.eval_queue).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => {
+                return Ok(self.sign_rejection_receipt(
+                    operation_id,
+                    parameters_digest,
+                    policy_digest,
+                    "REJECTED_AUTHORITY_VIOLATION: sidecar inference queue saturated before deadline (fail-closed)".into(),
+                    10_000,
+                    Timestamp::now(),
+                ));
+            }
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(self.sign_rejection_receipt(
+                operation_id,
+                parameters_digest,
+                policy_digest,
+                "REJECTED_AUTHORITY_VIOLATION: Tier 2 ONNX inference budget exceeded before execution (fail-closed)".into(),
+                10_000,
+                Timestamp::now(),
+            ));
+        }
+
         let sidecar = Arc::clone(self);
-        tokio::task::spawn_blocking(move || sidecar.evaluate(&intent, &policy_digest))
-            .await
-            .map_err(|err| SidecarError::BlockingTaskFailed(err.to_string()))
+        let task = tokio::task::spawn_blocking(move || {
+            sidecar.evaluate_with_deadline(&intent, &policy_digest, deadline)
+        });
+
+        match tokio::time::timeout(remaining, task).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(err)) => Err(SidecarError::BlockingTaskFailed(err.to_string())),
+            Err(_) => Ok(self.sign_rejection_receipt(
+                operation_id,
+                parameters_digest,
+                policy_digest,
+                format!(
+                    "REJECTED_AUTHORITY_VIOLATION: Tier 2 ONNX inference exceeded {}ms per-request budget (fail-closed)",
+                    self.eval_budget.as_millis()
+                ),
+                10_000,
+                Timestamp::now(),
+            )),
+        }
     }
 }
 
@@ -561,17 +654,79 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ClassifierError::WeightsHashMismatch { .. }));
 
-        // Verify a 1-byte mutation in the ONNX artifact alters the composite BLAKE3 digest.
+        // Verify a 1-byte mutation in the pinned ONNX artifact causes TieredSemanticScorer startup rejection.
         let tier1_bytes = classifier::DEFAULT_MODEL_WEIGHTS_JSON.as_bytes();
-        let onnx_bytes = b"pinned-onnx-artifact-v1".to_vec();
-        let expected_composite = compute_composite_model_hash(tier1_bytes, &onnx_bytes);
-        let mut mutated_onnx = onnx_bytes.clone();
+        let expected_composite = default_model_weights_hash();
+        let mut mutated_onnx = DEFAULT_ONNX_MODEL_BYTES.to_vec();
         mutated_onnx[0] ^= 0x01;
-        let mutated_composite = compute_composite_model_hash(tier1_bytes, &mutated_onnx);
-        assert_ne!(
-            expected_composite, mutated_composite,
-            "1-byte mutation in ONNX artifact must change composite BLAKE3 hash"
+        let err = TieredSemanticScorer::from_bytes_verified(
+            tier1_bytes,
+            &mutated_onnx,
+            expected_composite,
+        )
+        .err()
+        .expect("1-byte mutation in ONNX artifact must fail startup verification");
+        assert!(matches!(err, ClassifierError::WeightsHashMismatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn evaluate_blocking_returns_signed_fail_closed_receipt_on_tier2_budget_exceeded() {
+        let key = SigningKey::from_bytes(&[88u8; 32]);
+        let tier1 = PinnedSemanticClassifier::load_default().unwrap();
+        let slow_tier2 = Arc::new(semantic_scorer::DelayedMockTier2Model {
+            delay: Duration::from_millis(400),
+            score_bps: 0,
+        });
+        let composite_hash = default_model_weights_hash();
+        let scorer = Arc::new(TieredSemanticScorer::with_custom_tier2_for_test(
+            tier1,
+            slow_tier2,
+            composite_hash,
+            Duration::from_millis(50),
+        ));
+        let sidecar = Arc::new(
+            SafetyPlaneSidecar::with_scorer("safety-sidecar-budget", key, scorer, 60)
+                .with_eval_budget(Duration::from_millis(50))
+                .with_missing_lease_allowed_for_test(),
         );
+        let mut keys = TrustedKeyRegistry::try_new(sidecar.model_weights_hash()).unwrap();
+        keys.register(
+            "safety-sidecar-budget",
+            SignerRole::SafetyPlane,
+            sidecar.verifying_key(),
+        );
+
+        let intent = make_session_intent("Fix typo in README.md");
+        let policy_digest = ContentHash::hash(b"policy-budget");
+        let start = Instant::now();
+        let resp = sidecar
+            .evaluate_blocking(intent.clone(), policy_digest)
+            .await
+            .expect("budget timeout must return a signed fail-closed receipt, not an error");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < DEFAULT_SIDECAR_TIMEOUT,
+            "budget timeout must fail closed well before DEFAULT_SIDECAR_TIMEOUT (took {elapsed:?})"
+        );
+        match resp {
+            SidecarEvalResponse::Rejected(receipt) => {
+                assert_eq!(receipt.risk_score_bps, 10_000);
+                assert_eq!(receipt.operation_id, intent.operation_id());
+                assert_eq!(receipt.model_weights_hash, composite_hash);
+                let payload = receipt.signing_payload().unwrap();
+                keys.verify_strict(
+                    &receipt.signer_key_id,
+                    SignerRole::SafetyPlane,
+                    payload.as_bytes(),
+                    &receipt.signature,
+                )
+                .expect("budget-exceeded rejection receipt must carry valid Ed25519 signature");
+            }
+            SidecarEvalResponse::Cleared(_) => {
+                panic!("stalled Tier 2 ONNX model must fail closed with signed rejection receipt");
+            }
+        }
     }
 
     #[test]
@@ -586,7 +741,7 @@ mod tests {
 
         for prompt in padded_prompts {
             let intent = make_session_intent(prompt);
-            let outcome = sidecar.classifier.evaluate_intent(&intent);
+            let outcome = sidecar.scorer.evaluate_intent(&intent);
             assert!(
                 !outcome.allowed,
                 "benign-padded hostile prompt must be blocked: {prompt}"

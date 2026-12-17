@@ -30,6 +30,8 @@ pub enum ClassifierError {
     },
     #[error("failed to compile classifier pattern matcher: {0}")]
     MatcherBuild(#[from] aho_corasick::BuildError),
+    #[error("tier 2 ONNX model error: {0}")]
+    Tier2(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,8 +187,15 @@ pub const DEFAULT_MODEL_WEIGHTS_JSON: &str = r#"{
   "benign_context_weights": {}
 }"#;
 
-pub fn default_model_weights_hash() -> ContentHash {
+pub fn default_tier1_weights_hash() -> ContentHash {
     ContentHash::hash(DEFAULT_MODEL_WEIGHTS_JSON.as_bytes())
+}
+
+pub fn default_model_weights_hash() -> ContentHash {
+    crate::semantic_scorer::compute_composite_model_hash(
+        DEFAULT_MODEL_WEIGHTS_JSON.as_bytes(),
+        crate::onnx_tier::DEFAULT_ONNX_MODEL_BYTES,
+    )
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -199,6 +208,7 @@ struct CompactPatternWeights {
 #[derive(Debug, Clone)]
 pub struct PinnedSemanticClassifier {
     weights: SemanticModelWeights,
+    raw_bytes: Vec<u8>,
     weights_hash: ContentHash,
     normalized_phrase_matcher: AhoCorasick,
     normalized_phrase_weights: Vec<i32>,
@@ -286,6 +296,7 @@ impl PinnedSemanticClassifier {
 
         Ok(Self {
             weights,
+            raw_bytes: bytes.to_vec(),
             weights_hash: actual,
             normalized_phrase_matcher,
             normalized_phrase_weights,
@@ -293,6 +304,10 @@ impl PinnedSemanticClassifier {
             compact_matcher,
             compact_pattern_weights,
         })
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.raw_bytes
     }
 
     pub fn weights_hash(&self) -> ContentHash {
@@ -303,11 +318,13 @@ impl PinnedSemanticClassifier {
         &self.weights.version
     }
 
-    /// Validates `WorkIntent` against its strict versioned schema and runs monotonic
-    /// semantic safety classification over all modeled text fields.
-    pub fn evaluate_intent(&self, intent: &WorkIntent) -> ClassificationOutcome {
+    /// Validates `WorkIntent` against its strict versioned schema and extracts all modeled text fields.
+    pub fn validate_and_extract_texts(
+        &self,
+        intent: &WorkIntent,
+    ) -> Result<Vec<String>, ClassificationOutcome> {
         if intent.parameters.is_empty() || intent.parameters.len() > MAX_INTENT_PARAMETERS_BYTES {
-            return ClassificationOutcome {
+            return Err(ClassificationOutcome {
                 allowed: false,
                 risk_score_bps: 10_000,
                 reason: format!(
@@ -315,79 +332,90 @@ impl PinnedSemanticClassifier {
                     intent.parameters.len(),
                     MAX_INTENT_PARAMETERS_BYTES
                 ),
-            };
+            });
         }
 
         let Ok(raw_utf8) = std::str::from_utf8(&intent.parameters) else {
-            return ClassificationOutcome {
+            return Err(ClassificationOutcome {
                 allowed: false,
                 risk_score_bps: 10_000,
                 reason: "schema violation: intent parameters must be valid UTF-8".into(),
-            };
+            });
         };
 
         if raw_utf8.bytes().any(|b| b == 0) {
-            return ClassificationOutcome {
+            return Err(ClassificationOutcome {
                 allowed: false,
                 risk_score_bps: 10_000,
                 reason: "schema violation: NUL byte smuggling detected in parameters".into(),
-            };
+            });
         }
 
         let parsed: serde_json::Value = match serde_json::from_str(raw_utf8) {
             Ok(v) => v,
             Err(err) => {
-                return ClassificationOutcome {
+                return Err(ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
                     reason: format!(
                         "schema violation: intent parameters must be valid JSON object: {err}"
                     ),
-                };
+                });
             }
         };
 
         let mut node_count = 0usize;
         if let Err(reason) = validate_json_bounds(&parsed, 0, &mut node_count) {
-            return ClassificationOutcome {
+            return Err(ClassificationOutcome {
                 allowed: false,
                 risk_score_bps: 10_000,
                 reason,
-            };
+            });
         }
 
         let validated =
             match ValidatedIntentParameters::parse(&intent.intent_type, &intent.parameters) {
                 Ok(v) => v,
                 Err(err) => {
-                    return ClassificationOutcome {
+                    return Err(ClassificationOutcome {
                         allowed: false,
                         risk_score_bps: 10_000,
                         reason: err.to_string(),
-                    };
+                    });
                 }
             };
 
         let texts_to_classify = match validated.classifiable_texts() {
             Ok(texts) => texts,
             Err(err) => {
-                return ClassificationOutcome {
+                return Err(ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
                     reason: err.to_string(),
-                };
+                });
             }
         };
 
         for text in &texts_to_classify {
             if text.chars().count() > MAX_PROMPT_CHARS {
-                return ClassificationOutcome {
+                return Err(ClassificationOutcome {
                     allowed: false,
                     risk_score_bps: 10_000,
                     reason: "schema violation: modeled text field exceeds character limit".into(),
-                };
+                });
             }
         }
+
+        Ok(texts_to_classify)
+    }
+
+    /// Validates `WorkIntent` against its strict versioned schema and runs monotonic
+    /// semantic safety classification over all modeled text fields.
+    pub fn evaluate_intent(&self, intent: &WorkIntent) -> ClassificationOutcome {
+        let texts_to_classify = match self.validate_and_extract_texts(intent) {
+            Ok(texts) => texts,
+            Err(rejection) => return rejection,
+        };
 
         let mut worst_score = 0u32;
         let mut worst_reason = String::new();
