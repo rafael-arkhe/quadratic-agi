@@ -1185,7 +1185,9 @@ class ActionGateAbi:
         elif isinstance(tau_label, int) and not isinstance(tau_label, bool) and 0 <= tau_label <= 4:
             tau_code = tau_label
         else:
-            raise Uni7QueryError(f"tau_label deve ser uint8 em [0, 4] ou rótulo τ válido: {tau_label!r}.")
+            raise Uni7QueryError(
+                f"tau_label deve ser uint8 em [0, 4] ou rótulo τ válido: {tau_label!r}."
+            )
 
         args = b"".join(
             [

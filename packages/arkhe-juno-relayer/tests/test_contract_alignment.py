@@ -383,9 +383,7 @@ def test_uni7_client_rejects_elevated_trust_without_anchored_evidence() -> None:
             f"/cosmwasm/wasm/v1/contract/{agent_registry}/smart/": {
                 "data": {"agent": agent_payload}
             },
-            f"/cosmwasm/wasm/v1/contract/{agent_registry}": {
-                "contract_info": {"code_id": "69"}
-            },
+            f"/cosmwasm/wasm/v1/contract/{agent_registry}": {"contract_info": {"code_id": "69"}},
         }
 
         def _get_json(url: str, _timeout: float) -> Mapping[str, Any]:
@@ -473,7 +471,15 @@ def test_uni7_client_rejects_elevated_trust_without_anchored_evidence() -> None:
     assert valid_record.tau_label == "CONFIRMADO"
     assert valid_record.provenance == "hardware_attested"
 
-    action_gate_abi = REPO_ROOT / "packages" / "agievm-client" / "src" / "agievm_client" / "abi" / "ActionGate.json"
+    action_gate_abi = (
+        REPO_ROOT
+        / "packages"
+        / "agievm-client"
+        / "src"
+        / "agievm_client"
+        / "abi"
+        / "ActionGate.json"
+    )
     adapter = Uni7EvmAdapter.from_abi_paths(action_gate_abi_path=action_gate_abi)
     calldata = adapter.encode_trust_attestation("0x" + ("11" * 32), valid_record)
     assert adapter.action_gate_abi is not None
@@ -489,4 +495,3 @@ def test_uni7_client_rejects_elevated_trust_without_anchored_evidence() -> None:
     )
     with pytest.raises(Uni7QueryError, match="evidence_digest"):
         adapter.encode_trust_attestation("0x" + ("11" * 32), unverified_record)
-
