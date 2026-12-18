@@ -826,10 +826,7 @@ impl AsyncSqliteJournal {
         .await
     }
 
-    pub async fn list_reconcilable(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<JournalEntry>, JournalError> {
+    pub async fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
         self.send_read(|reply| ReadCommand::ListReconcilable { limit, reply })
             .await
     }

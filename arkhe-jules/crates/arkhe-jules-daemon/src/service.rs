@@ -71,6 +71,9 @@ fn verified_attestation_payload(
 /// Default maximum number of journal rows reconciled concurrently during crash recovery.
 pub const DEFAULT_RECONCILE_CONCURRENCY: usize = 8;
 
+/// Limite padrão de linhas reconciliáveis processadas por ciclo de reconciliação.
+pub const DEFAULT_RECONCILE_BATCH_LIMIT: usize = 100;
+
 /// Default bounded command queue capacity for the reconciliation actor.
 pub const DEFAULT_RECONCILE_QUEUE_CAPACITY: usize = 64;
 
@@ -463,6 +466,7 @@ struct ReconcileActorConfig {
     review_policy: ReviewPolicy,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
+    reconcile_batch_limit: usize,
     sweep_interval: Duration,
     admitted_ttl: Duration,
     owner_lease_ttl: Duration,
@@ -718,7 +722,8 @@ impl ReconcileActor {
 
         self.run_expired_sweep().await;
 
-        let rows = match self.journal.list_reconcilable(usize::MAX).await {
+        let batch_limit = self.config.reconcile_batch_limit.max(1);
+        let rows = match self.journal.list_reconcilable(batch_limit).await {
             Ok(rows) => rows,
             Err(err) => {
                 let _ = respond_to.send(DaemonResponse::Error {
@@ -1054,6 +1059,7 @@ pub struct DaemonService {
     promotion_min_signers: usize,
     reconcile_poll_timeout: Duration,
     reconcile_concurrency: usize,
+    reconcile_batch_limit: usize,
     daemon_instance_id: String,
     reconcile_sweep_interval: Duration,
     admitted_ttl: Duration,
@@ -1205,6 +1211,7 @@ impl DaemonService {
             review_policy: review_policy.clone(),
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
+            reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
             owner_lease_ttl: DEFAULT_OWNER_LEASE_TTL,
@@ -1245,6 +1252,7 @@ impl DaemonService {
             promotion_min_signers: 1,
             reconcile_poll_timeout: DEFAULT_RECONCILE_POLL_TIMEOUT,
             reconcile_concurrency: DEFAULT_RECONCILE_CONCURRENCY,
+            reconcile_batch_limit: DEFAULT_RECONCILE_BATCH_LIMIT,
             daemon_instance_id,
             reconcile_sweep_interval: DEFAULT_RECONCILE_SWEEP_INTERVAL,
             admitted_ttl: DEFAULT_ADMITTED_TTL,
@@ -1261,6 +1269,7 @@ impl DaemonService {
             review_policy: self.review_policy.clone(),
             reconcile_poll_timeout: self.reconcile_poll_timeout,
             reconcile_concurrency: self.reconcile_concurrency,
+            reconcile_batch_limit: self.reconcile_batch_limit,
             sweep_interval: self.reconcile_sweep_interval,
             admitted_ttl: self.admitted_ttl,
             owner_lease_ttl: self.owner_lease_ttl,
@@ -1347,6 +1356,13 @@ impl DaemonService {
 
     pub fn with_reconcile_concurrency(mut self, concurrency: usize) -> Self {
         self.reconcile_concurrency = concurrency.max(1);
+        self.sync_actor_config();
+        self
+    }
+
+    /// Configura o limite máximo de linhas reconciliadas por ciclo (mínimo de 1).
+    pub fn with_reconcile_batch_limit(mut self, limit: usize) -> Self {
+        self.reconcile_batch_limit = limit.max(1);
         self.sync_actor_config();
         self
     }

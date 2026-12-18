@@ -1644,7 +1644,7 @@ impl FileJournal {
         )
     }
 
-    pub fn list_reconcilable(&self, _limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
+    pub fn list_reconcilable(&self, limit: usize) -> Result<Vec<JournalEntry>, JournalError> {
         self.with_locked_read(|map| {
             let mut entries: Vec<JournalEntry> = map
                 .iter()
@@ -1676,6 +1676,7 @@ impl FileJournal {
                 })
                 .collect();
             entries.sort_by_key(|e| e.operation_id.to_hex());
+            entries.truncate(limit);
             entries
         })
     }
