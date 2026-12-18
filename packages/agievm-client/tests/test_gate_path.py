@@ -194,8 +194,8 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
     verified = verify_pinned_abis()
     expected_hashes: dict[str, tuple[str, str]] = {
         "ActionGate": (
-            "cb760352c8d56369401ba9643655a6f7d954d2f7a9e8c6f6554bd4fba911c6d5",
-            "7246dff89d50de050f7410a80c70a7cade8c6cd1d5614580c10319dfd250d22a",
+            "e9fdc303eab290675fa1eebb150b3675648acd41d8ca9893ae0413e9cfa9e9a1",
+            "10891f5d85b98c33061fdb0056fc8795430a8072c33529be0c2516d368ddf856",
         ),
         "AegisPolicyRegistry": (
             "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -220,6 +220,10 @@ def test_pinned_abis_match_arkhe_chain_hashes() -> None:
         "IOpenACVerifier": (
             "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
             "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8",
+        ),
+        "ISeamS6": (
+            "bfd399f1c2b85f67690f1e00969796e3f15a7b53841f529674a0fd02fd2b0bf0",
+            "e8362f6622f912f5733fad228b6a2fdc49ada0bf830a86ef6fcab02973f7ce2f",
         ),
         "LeanIMTPlus": (
             "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
@@ -716,6 +720,8 @@ def test_action_gate_abi_exposes_only_stage0_and_v2_entrypoints() -> None:
         "skillHash",
         "proofSchemeId",
         "proofDigest",
+        "constitutionalRoot",
+        "quorumDigest",
     ]
 
 
@@ -928,3 +934,117 @@ def test_stage3_s1_skill_bound_typed_and_safety_plane_client() -> None:
     v2_res = client.execute_request_v2_call(v2_req)
     assert v2_res.approved is False
     assert v2_res.reason_code == ReasonCodes.REJECTED_INDETERMINATE
+    eval_res = client.evaluate_safety_action(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    )
+    assert eval_res.allowed is False
+    assert eval_res.reason_code == ReasonCodes.REJECTED_INDETERMINATE
+
+
+def test_agievm_client_decodes_seam_s6_hold_and_quorum() -> None:
+    """Valida decodificação de `WARDEN_HOLD`, `constitutionalRoot` e `quorumDigest` no Seam S6."""
+    from agievm_client import (
+        CANONICAL_CONSTITUTIONAL_ROOT,
+        SeamS6Client,
+        SeamS6Evaluation,
+        SeamS6Verdict,
+    )
+
+    seam_s6_addr = Web3.to_checksum_address(
+        "0x00000000000000000000000000000000000000s6".replace("s", "5")
+    )
+    quorum_digest = bytes(Web3.keccak(text="quorum-l7-camada0-v1"))
+    signer_key = compute_signer_key(ReasonCodes.SCHEME_ECDSA_SECP256K1, b"\x11" * 20)
+
+    # 1. Codificação de calldata ISeamS6.evaluateSeamS6(bytes32,bytes32,bytes32)
+    s6_client = SeamS6Client(Web3(), seam_s6_addr)
+    calldata = s6_client.encode_evaluate_seam_s6(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    )
+    expected_selector = "0x" + Web3.keccak(text="evaluateSeamS6(bytes32,bytes32,bytes32)")[:4].hex()
+    assert calldata.startswith(expected_selector)
+
+    # 2. Decodificação de retorno ABI em estado HOLD (WARDEN_HOLD + raiz + quorum)
+    raw_hold = abi_encode(
+        ["bool", "bytes32", "bytes32", "bytes32"],
+        [
+            False,
+            ReasonCodes.WARDEN_HOLD,
+            CANONICAL_CONSTITUTIONAL_ROOT,
+            quorum_digest,
+        ],
+    )
+    decoded_hold = s6_client.decode_seam_s6_evaluation(raw_hold)
+    assert isinstance(decoded_hold, SeamS6Evaluation)
+    assert decoded_hold.verdict == SeamS6Verdict.HOLD
+    assert decoded_hold.is_allowed is False
+    assert decoded_hold.is_hold is True
+    assert decoded_hold.reason_code == ReasonCodes.WARDEN_HOLD
+    assert decoded_hold.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+    assert decoded_hold.quorum_digest == quorum_digest
+
+    # 3. Decodificação de retorno ABI em estado ALLOW com quórum ancorado
+    raw_allow = abi_encode(
+        ["bool", "bytes32", "bytes32", "bytes32"],
+        [
+            True,
+            ReasonCodes.APPROVED,
+            CANONICAL_CONSTITUTIONAL_ROOT,
+            quorum_digest,
+        ],
+    )
+    decoded_allow = s6_client.decode_seam_s6_evaluation(raw_allow)
+    assert decoded_allow.verdict == SeamS6Verdict.ALLOW
+    assert decoded_allow.is_allowed is True
+    assert decoded_allow.is_hold is False
+    assert decoded_allow.reason_code == ReasonCodes.APPROVED
+    assert decoded_allow.constitutional_root == CANONICAL_CONSTITUTIONAL_ROOT
+    assert decoded_allow.quorum_digest == quorum_digest
+
+    # 4. Fail-closed quando o contrato Seam S6 não está acessível via RPC
+    gate_client = ActionGateClient(
+        Web3(),
+        GATE_ADDRESS,
+        chain_id=ARBITRUM_SEPOLIA_CHAIN_ID,
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        seam_s6_address=seam_s6_addr,
+    )
+    unavailable = gate_client.evaluate_seam_s6(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        signer_key=signer_key,
+    )
+    assert unavailable.verdict == SeamS6Verdict.REJECT
+    assert unavailable.is_allowed is False
+    assert unavailable.reason_code == ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE
+
+    # 5. Hash V2 ancorando constitutional_root e quorum_digest difere do hash sem S6
+    base_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=77,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+    )
+    anchored_hash = compute_receipt_hash_v2(
+        proposal_hash=PROPOSAL_HASH,
+        model_id=MODEL_ID,
+        nonce=77,
+        chat_seed=SEED_SALT,
+        reply_hash=bytes(Web3.keccak(DEFAULT_REPLY)),
+        gate_version=DEFAULT_GATE_VERSION,
+        policy_id=DEFAULT_POLICY_ID,
+        signature_scheme=ReasonCodes.SCHEME_ECDSA_SECP256K1,
+        constitutional_root=CANONICAL_CONSTITUTIONAL_ROOT,
+        quorum_digest=quorum_digest,
+    )
+    assert len(anchored_hash) == 32
+    assert anchored_hash != base_hash

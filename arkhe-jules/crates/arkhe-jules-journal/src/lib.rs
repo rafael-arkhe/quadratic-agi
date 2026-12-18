@@ -8,7 +8,7 @@ pub use sqlite::{
 use arkhe_jules_core::ContentHash;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
@@ -808,10 +808,11 @@ fn promote_to_completed_in_map(
 fn expire_stale_leases_in_map(
     map: &mut HashMap<ContentHash, Entry>,
     now_unix_secs: i64,
+    exclude: &HashSet<ContentHash>,
 ) -> Vec<ContentHash> {
     let mut expired = Vec::new();
     for (&op_id, entry) in map.iter_mut() {
-        if entry.conflicted {
+        if entry.conflicted || exclude.contains(&op_id) {
             continue;
         }
         if entry.status == Status::Leased
@@ -1122,8 +1123,16 @@ impl InMemoryJournal {
         &self,
         now_unix_secs: i64,
     ) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases_excluding(now_unix_secs, &HashSet::new())
+    }
+
+    pub fn expire_stale_leases_excluding(
+        &self,
+        now_unix_secs: i64,
+        exclude: &HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
         let mut g = self.inner.lock().map_err(|_| JournalError::LockPoisoned)?;
-        Ok(expire_stale_leases_in_map(&mut g, now_unix_secs))
+        Ok(expire_stale_leases_in_map(&mut g, now_unix_secs, exclude))
     }
 
     pub fn expire_stale_leases_now(&self) -> Result<Vec<ContentHash>, JournalError> {
@@ -1717,8 +1726,16 @@ impl FileJournal {
         &self,
         now_unix_secs: i64,
     ) -> Result<Vec<ContentHash>, JournalError> {
+        self.expire_stale_leases_excluding(now_unix_secs, &HashSet::new())
+    }
+
+    pub fn expire_stale_leases_excluding(
+        &self,
+        now_unix_secs: i64,
+        exclude: &HashSet<ContentHash>,
+    ) -> Result<Vec<ContentHash>, JournalError> {
         self.with_locked_write(|map| {
-            let expired = expire_stale_leases_in_map(map, now_unix_secs);
+            let expired = expire_stale_leases_in_map(map, now_unix_secs, exclude);
             let mutated = !expired.is_empty();
             Ok((expired, mutated))
         })

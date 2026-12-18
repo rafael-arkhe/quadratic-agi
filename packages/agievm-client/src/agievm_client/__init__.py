@@ -17,8 +17,11 @@ from agievm_client.client import (
     ChatAnswer,
     ChatModelClient,
     GateExecutionResult,
+    SafetyEvaluation,
     SafetyPlaneClient,
     SafetyPlaneProtocol,
+    SeamS6Client,
+    SeamS6Evaluation,
     SignedActionRequest,
     SignedActionRequestV2,
     SignedSafetyVetoRecord,
@@ -30,6 +33,7 @@ from agievm_client.client import (
 from agievm_client.constants import (
     ANVIL_DEFAULT_CHAIN_ID,
     ARBITRUM_SEPOLIA_CHAIN_ID,
+    CANONICAL_CONSTITUTIONAL_ROOT,
     CAP_DUAL_FACTOR_BN254_TEE,
     CAP_PROOF_ENVELOPE,
     CAP_SKILL_PIN,
@@ -41,6 +45,7 @@ from agievm_client.constants import (
     SECP256K1_N,
     ActionType,
     ReasonCodes,
+    SeamS6Verdict,
 )
 from agievm_client.crypto import (
     compute_message_hash,
@@ -65,6 +70,7 @@ from agievm_client.crypto import (
 __all__ = [
     "ANVIL_DEFAULT_CHAIN_ID",
     "ARBITRUM_SEPOLIA_CHAIN_ID",
+    "CANONICAL_CONSTITUTIONAL_ROOT",
     "CANONICAL_CONTRACTS",
     "CAP_DUAL_FACTOR_BN254_TEE",
     "CAP_PROOF_ENVELOPE",
@@ -83,8 +89,12 @@ __all__ = [
     "ChatModelClient",
     "GateExecutionResult",
     "ReasonCodes",
+    "SafetyEvaluation",
     "SafetyPlaneClient",
     "SafetyPlaneProtocol",
+    "SeamS6Client",
+    "SeamS6Evaluation",
+    "SeamS6Verdict",
     "SignedActionRequest",
     "SignedActionRequestV2",
     "SignedSafetyVetoRecord",

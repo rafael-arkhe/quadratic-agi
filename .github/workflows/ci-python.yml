@@ -65,6 +65,12 @@ jobs:
       - name: Verify deterministic uv.lock
         run: uv lock --check
 
+      - name: Verify locked arkhe-formal-bundle SHA-256 (fail-closed)
+        run: python3 scripts/verify_formal_bundle.py --check
+
+      - name: Run formal bundle unit tests
+        run: python3 -m unittest tests/test_formal_bundle.py -v
+
       - name: Check local AGIEVM and AGI-N1 ABI drift
         run: python3 scripts/check_agievm_abi_drift.py
 
@@ -83,25 +89,44 @@ jobs:
         run: python3 scripts/check_agievm_abi_drift.py --canonical-manifest .arkhe-chain-canonical/contracts/agievm/abi/manifest.json
 
   test:
-    name: Python (agievm-client)
+    name: Python (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: agievm-client
+            package: packages/agievm-client
+            tests: packages/agievm-client/tests/
+          - name: agi-core-copilot
+            package: packages/agi-core
+            tests: tests/unit/test_copilot_unit.py
+          - name: agi-n1-stages
+            package: packages/agi-n1-stages
+            tests: tests/test_agi_n1_stages_and_m6.py tests/test_agi_n1_governance_compliance.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Python CI (with pip cache)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: packages/agievm-client/pyproject.toml
       - name: Install package and test dependencies
+        env:
+          MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
-          pip install pytest
-          pip install -e packages/agievm-client
+          python -m pip install --no-cache-dir pytest
+          python -m pip install --no-cache-dir -e "${MATRIX_PACKAGE}"
       - name: Run pytest
-        run: pytest packages/agievm-client/tests/ -v
+        env:
+          MATRIX_TESTS: ${{ matrix.tests }}
+        run: |
+          read -ra test_paths <<< "${MATRIX_TESTS}"
+          python -m pytest "${test_paths[@]}" -v
+      - name: Verify Stage 0 receipt verifier CLI isolation
+        if: matrix.name == 'agi-core-copilot'
+        run: python3 scripts/verify_proposal_receipt.py --help
 
   verify-receipt-and-abi-drift:
     name: Unified Receipt Verifier & ABI Drift Check
@@ -111,14 +136,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Python CI (with pip cache)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-python-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: pyproject.toml
       - name: Install pytest
-        run: pip install pytest
+        run: python -m pip install --no-cache-dir pytest
       - name: Run unified receipt verifier tests
         run: pytest tests/test_verify_receipt.py -v
       - name: Check agievm-abi-v1 manifest drift
@@ -138,8 +160,11 @@ jobs:
 
       - name: Install arkhe-juno-relayer and pytest
         run: |
-          python -m pip install --no-cache-dir pytest
-          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer
+          python -m pip install --no-cache-dir pytest pyyaml
+          python -m pip install --no-cache-dir -e packages/arkhe-juno-relayer -e packages/agi-core
+
+      - name: Verify pytest test collection across tests/
+        run: PYTHONPATH=. pytest --collect-only tests/
 
       - name: Run relayer and parity pytest suites
         run: |

@@ -398,44 +398,51 @@ def compute_receipt_hash_v2(
     skill_hash: bytes | str = b"\x00" * 32,
     proof_scheme_id: bytes | str = b"\x00" * 32,
     proof_digest: bytes | str = b"\x00" * 32,
+    constitutional_root: bytes | str = b"\x00" * 32,
+    quorum_digest: bytes | str = b"\x00" * 32,
 ) -> bytes:
-    """Calcula o `receiptHash` V2 de 15 campos ancorado em `ActionGate.executeRequestV2`."""
-    encoded = abi_encode(
-        [
-            "bytes32",
-            "bytes32",
-            "uint256",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-            "uint256",
-            "uint8",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-            "bytes32",
-        ],
-        [
-            _as_bytes32(proposal_hash, "proposal_hash"),
-            _as_bytes32(model_id, "model_id"),
-            nonce,
-            _as_bytes32(chat_seed, "chat_seed"),
-            _as_bytes32(reply_hash, "reply_hash"),
-            _as_bytes32(gate_version, "gate_version"),
-            _as_bytes32(policy_id, "policy_id"),
-            _as_bytes32(signature_scheme, "signature_scheme"),
-            capability_flags,
-            int(action_type),
-            bytes(Web3.keccak(dapp_name.encode("utf-8"))),
-            _as_bytes32(skill_id, "skill_id"),
-            _as_bytes32(skill_hash, "skill_hash"),
-            _as_bytes32(proof_scheme_id, "proof_scheme_id"),
-            _as_bytes32(proof_digest, "proof_digest"),
-        ],
-    )
+    """Calcula o `receiptHash` V2 ancorado em `ActionGate.executeRequestV2` (15 campos ou 17 com Seam S6)."""
+    s6_root = _as_bytes32(constitutional_root, "constitutional_root")
+    s6_quorum = _as_bytes32(quorum_digest, "quorum_digest")
+    zero32 = b"\x00" * 32
+    types = [
+        "bytes32",
+        "bytes32",
+        "uint256",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "uint256",
+        "uint8",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "bytes32",
+    ]
+    values: list[object] = [
+        _as_bytes32(proposal_hash, "proposal_hash"),
+        _as_bytes32(model_id, "model_id"),
+        nonce,
+        _as_bytes32(chat_seed, "chat_seed"),
+        _as_bytes32(reply_hash, "reply_hash"),
+        _as_bytes32(gate_version, "gate_version"),
+        _as_bytes32(policy_id, "policy_id"),
+        _as_bytes32(signature_scheme, "signature_scheme"),
+        capability_flags,
+        int(action_type),
+        bytes(Web3.keccak(dapp_name.encode("utf-8"))),
+        _as_bytes32(skill_id, "skill_id"),
+        _as_bytes32(skill_hash, "skill_hash"),
+        _as_bytes32(proof_scheme_id, "proof_scheme_id"),
+        _as_bytes32(proof_digest, "proof_digest"),
+    ]
+    if s6_root != zero32 or s6_quorum != zero32:
+        types.extend(["bytes32", "bytes32"])
+        values.extend([s6_root, s6_quorum])
+    encoded = abi_encode(types, values)
     return bytes(Web3.keccak(encoded))
 
 

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agievm-verifier"
+version = "0.2.0"
+description = "Verificador independente S3 (zero-web3, zero-arkhe) de recibos AGIEVM Stage 0, Stage 1, Stage 3 e AKG-MMR-v2 offline"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "eth-hash[pycryptodome]>=0.7.0",
+    "eth-keys>=0.5.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agievm_verifier = ["abi/*.json"]

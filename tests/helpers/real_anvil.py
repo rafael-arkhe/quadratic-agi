@@ -33,6 +33,7 @@ from agi_core.copilot.propose import (
     sign_digest_secp256k1,
 )
 from agi_core.copilot.schemas import (
+    REASON_APPROVED,
     REASON_SAFETY_VETO,
     SCHEME_ECDSA_SECP256K1,
     ZERO_BYTES32,
@@ -44,9 +45,13 @@ from agi_core.copilot.schemas import (
 # Conta #0 padrão do Anvil (uso exclusivo em testes locais e CI).
 ANVIL_ACCOUNT0_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 ANVIL_ACCOUNT0_ADDRESS = private_key_to_address(ANVIL_ACCOUNT0_PRIVATE_KEY)
+ANVIL_ACCOUNT1_PRIVATE_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 SAFETY_SIGNER_ADDRESS = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
 MODEL_IMPL_ADDRESS = "0x0000000000000000000000000000000000001001"
 EMPTY_CODE_SAFETY_PLANE_ADDRESS = "0x000000000000000000000000000000000000dead"
+FACADE_MODEL_ID = keccak256_hex(f"{DEFAULT_MODEL_NAME}@{DEFAULT_MODEL_VERSION}".encode())
+FACADE_ACTION_READ = keccak256_hex(b"action:read:context")
+FACADE_ACTION_WRITE = keccak256_hex(b"reset_session_token")
 
 DEFAULT_POLICY_ID = keccak256_hex(b"agi-n1-stage0-policy-v1")
 DEFAULT_POLICY_VERSION = "2026.01-stage0"
@@ -81,6 +86,10 @@ def _enc_bytes32(hex_val: str) -> bytes:
 
 def _enc_bytes(data: bytes) -> bytes:
     return _enc_uint(len(data)) + _pad32(data)
+
+
+def _enc_bytes32_array(items: list[str]) -> bytes:
+    return _enc_uint(len(items)) + b"".join(_enc_bytes32(item) for item in items)
 
 
 def _enc_string(text: str) -> bytes:
@@ -188,6 +197,32 @@ def ensure_agi_n1_artifacts(arkhe_chain_dir: Path, *, include_anchor: bool = Fal
     return out_dir
 
 
+def ensure_agievm_artifacts(arkhe_chain_dir: Path) -> Path:
+    """Garante que os artefatos compilados de `contracts/agievm/out` existam para `AgiN1GateFacade`."""
+    agievm_dir = arkhe_chain_dir / "contracts" / "agievm"
+    out_dir = agievm_dir / "out"
+    required = [
+        ("AegisPolicyRegistry.sol", "AegisPolicyRegistry"),
+        ("SafetyPlane.sol", "SafetyPlane"),
+        ("ECDSAVerifier.sol", "ECDSAVerifier"),
+        ("ModelRegistry.sol", "ModelRegistry"),
+        ("MockChatModel.sol", "MockChatModel"),
+        ("AgiN1GateFacade.sol", "AgiN1GateFacade"),
+    ]
+    if all((out_dir / sol / f"{name}.json").is_file() for sol, name in required):
+        return out_dir
+
+    forge_bin = _find_binary("forge")
+    subprocess.run(
+        [forge_bin, "build"],
+        cwd=agievm_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return out_dir
+
+
 def _pick_ephemeral_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -281,6 +316,8 @@ class RealAnvilEnvironment:
     verifier_address: str
     policy_id: str
     policy_version: str
+    facade_address: str = ""
+    facade_safety_plane_address: str = ""
     worm_graph_anchor_address: str | None = None
 
 
@@ -294,6 +331,7 @@ def start_real_anvil_environment(
     anvil_bin = _find_binary("anvil")
     chain_dir = arkhe_chain_dir or resolve_arkhe_chain_dir()
     out_dir = ensure_agi_n1_artifacts(chain_dir, include_anchor=deploy_worm_graph_anchor)
+    agievm_out_dir = ensure_agievm_artifacts(chain_dir)
 
     port = _pick_ephemeral_port()
     rpc_url = f"http://127.0.0.1:{port}"
@@ -568,6 +606,142 @@ def start_real_anvil_environment(
             ).hex(),
         )
 
+        # Implanta pilha canônica `AgiN1GateFacade` (19 campos + `AgiN1ReceiptSealed`) de `contracts/agievm`.
+        facade_policy_registry = _deploy(
+            rpc_url,
+            _load_bytecode(agievm_out_dir, "AegisPolicyRegistry.sol", "AegisPolicyRegistry"),
+        )
+        _send_tx(
+            rpc_url,
+            to=facade_policy_registry,
+            data="0x"
+            + (
+                _selector("registerPolicy(bytes32,bytes32,uint8,bytes32,uint64,bytes32)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(DEFAULT_POLICY_ID)),
+                        (False, _enc_bytes32(FACADE_MODEL_ID)),
+                        (False, _enc_uint(1)),
+                        (False, _enc_bytes32(keccak256_hex(b"scope:agi-n1:stage0"))),
+                        (False, _enc_uint(2_000_000_000)),
+                        (False, _enc_bytes32(keccak256_hex(b"agi-n1-policy-doc-v1"))),
+                    ]
+                )
+            ).hex(),
+        )
+        facade_verifier = _deploy(
+            rpc_url, _load_bytecode(agievm_out_dir, "ECDSAVerifier.sol", "ECDSAVerifier")
+        )
+        facade_safety_plane = _deploy(
+            rpc_url,
+            _load_bytecode(agievm_out_dir, "SafetyPlane.sol", "SafetyPlane"),
+            encode_tuple([(False, _enc_address(facade_policy_registry))]),
+        )
+        for sel, args in (
+            (
+                "setActivePolicy(bytes32,uint256)",
+                [(False, _enc_bytes32(DEFAULT_POLICY_ID)), (False, _enc_uint(1))],
+            ),
+            (
+                "setModelAllowed(bytes32,bool)",
+                [(False, _enc_bytes32(FACADE_MODEL_ID)), (False, _enc_bool(True))],
+            ),
+            (
+                "setWindowConfig(uint64,uint256)",
+                [(False, _enc_uint(3600)), (False, _enc_uint(100))],
+            ),
+            ("setSignatureVerifier(address)", [(False, _enc_address(facade_verifier))]),
+            (
+                "setGuardian(address,bool)",
+                [(False, _enc_address(ANVIL_ACCOUNT0_ADDRESS)), (False, _enc_bool(True))],
+            ),
+        ):
+            _send_tx(
+                rpc_url,
+                to=facade_safety_plane,
+                data="0x" + (_selector(sel) + encode_tuple(args)).hex(),
+            )
+
+        facade_model_registry = _deploy(
+            rpc_url, _load_bytecode(agievm_out_dir, "ModelRegistry.sol", "ModelRegistry")
+        )
+        facade_mock_model = _deploy(
+            rpc_url,
+            _load_bytecode(agievm_out_dir, "MockChatModel.sol", "MockChatModel"),
+            encode_tuple(
+                [
+                    (True, _enc_string("mock-agi-n1")),
+                    (True, _enc_bytes(b"ok")),
+                    (False, _enc_bytes32(keccak256_hex(b"salt-agi-n1"))),
+                ]
+            ),
+        )
+        _send_tx(
+            rpc_url,
+            to=facade_model_registry,
+            data="0x"
+            + (
+                _selector("setModel(bytes32,address)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(FACADE_MODEL_ID)),
+                        (False, _enc_address(facade_mock_model)),
+                    ]
+                )
+            ).hex(),
+        )
+        facade_addr = _deploy(
+            rpc_url,
+            _load_bytecode(agievm_out_dir, "AgiN1GateFacade.sol", "AgiN1GateFacade"),
+            encode_tuple(
+                [
+                    (False, _enc_address(facade_verifier)),
+                    (False, _enc_address(facade_model_registry)),
+                    (False, _enc_address(facade_safety_plane)),
+                    (False, _enc_bytes32(DEFAULT_POLICY_ID)),
+                    (True, _enc_string(DEFAULT_POLICY_VERSION)),
+                    (False, _enc_uint(DEFAULT_GATE_MAX_RISK)),
+                    (False, _enc_uint(DEFAULT_MIN_EVIDENCE_COVERAGE)),
+                    (False, _enc_uint(DEFAULT_MIN_EVIDENCE_REFS)),
+                ]
+            ),
+        )
+        _send_tx(
+            rpc_url,
+            to=facade_addr,
+            data="0x"
+            + (
+                _selector("setWriteActionAllowed(bytes32,bool)")
+                + encode_tuple(
+                    [(False, _enc_bytes32(FACADE_ACTION_WRITE)), (False, _enc_bool(True))]
+                )
+            ).hex(),
+        )
+        _send_tx(
+            rpc_url,
+            to=facade_addr,
+            data="0x"
+            + (
+                _selector("setAuthorizedSigner(bytes32,bytes,bool)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(SCHEME_ECDSA_SECP256K1)),
+                        (True, _enc_bytes(bytes.fromhex(ANVIL_ACCOUNT0_ADDRESS[2:]))),
+                        (False, _enc_bool(True)),
+                    ]
+                )
+            ).hex(),
+        )
+        _send_tx(
+            rpc_url,
+            to=facade_safety_plane,
+            data="0x"
+            + (
+                _selector("setAuthorizedGate(address)")
+                + encode_tuple([(False, _enc_address(facade_addr))])
+            ).hex(),
+        )
+
         yield RealAnvilEnvironment(
             rpc_url=rpc_url,
             chain_id=DEFAULT_CHAIN_ID,
@@ -579,6 +753,8 @@ def start_real_anvil_environment(
             verifier_address=verifier_addr,
             policy_id=DEFAULT_POLICY_ID,
             policy_version=DEFAULT_POLICY_VERSION,
+            facade_address=facade_addr,
+            facade_safety_plane_address=facade_safety_plane,
             worm_graph_anchor_address=worm_graph_anchor_addr,
         )
     finally:
@@ -588,3 +764,178 @@ def start_real_anvil_environment(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def _encode_facade_proposal(
+    *,
+    proposal_hash: str,
+    context_hash: str,
+    nonce: int,
+    risk_score: int = 1_500,
+    evidence_coverage: int = 9_000,
+) -> bytes:
+    pubkey_raw = bytes.fromhex(ANVIL_ACCOUNT0_ADDRESS[2:])
+    return encode_tuple(
+        [
+            (False, _enc_bytes32(proposal_hash)),
+            (False, _enc_bytes32(FACADE_MODEL_ID)),
+            (True, _enc_string(DEFAULT_MODEL_NAME)),
+            (True, _enc_string(DEFAULT_MODEL_VERSION)),
+            (False, _enc_bytes32(context_hash)),
+            (True, _enc_bytes(b"executar proposta governada agi-n1")),
+            (False, _enc_bytes32(FACADE_ACTION_READ)),
+            (False, _enc_uint(risk_score)),
+            (False, _enc_bool(False)),
+            (True, _enc_bytes32_array([keccak256_hex(b"evidence-ref-001")])),
+            (False, _enc_uint(evidence_coverage)),
+            (True, _enc_bytes(pubkey_raw)),
+            (False, _enc_bytes32(SCHEME_ECDSA_SECP256K1)),
+            (False, _enc_uint(nonce)),
+        ]
+    )
+
+
+def submit_facade_proposal(
+    env: RealAnvilEnvironment,
+    *,
+    scenario: str,
+    nonce: int,
+) -> dict[str, Any]:
+    """Submete uma proposta ao `AgiN1GateFacade` real no Anvil e retorna o recibo canônico de 19 campos."""
+    import sys
+
+    agievm_src = Path(__file__).resolve().parents[2] / "tools" / "agievm_verifier" / "src"
+    if agievm_src.is_dir() and str(agievm_src) not in sys.path:
+        sys.path.insert(0, str(agievm_src))
+    from agievm_verifier.agi_n1_receipt_canon import (
+        AGI_N1_RECEIPT_SEALED_TOPIC0,
+        decode_agi_n1_receipt_sealed_log,
+    )
+
+    proposal_hash = keccak256_hex(f"facade-proposal:{scenario}:{nonce}".encode())
+    context_hash = keccak256_hex(f"facade-context:{scenario}:{nonce}".encode())
+
+    if scenario == "rejected_safety_veto":
+        veto_digest_call = (
+            "0x"
+            + (
+                _selector("computeSignedVetoDigest(bytes32,bytes32)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(proposal_hash)),
+                        (False, _enc_bytes32(REASON_SAFETY_VETO)),
+                    ]
+                )
+            ).hex()
+        )
+        veto_digest = str(
+            _json_rpc(
+                env.rpc_url,
+                "eth_call",
+                [{"to": env.facade_safety_plane_address, "data": veto_digest_call}, "latest"],
+            )
+        )
+        veto_sig = sign_digest_secp256k1(ANVIL_ACCOUNT0_PRIVATE_KEY, veto_digest)
+        _send_tx(
+            env.rpc_url,
+            to=env.facade_safety_plane_address,
+            data="0x"
+            + (
+                _selector("recordSignedSafetyVeto(bytes32,bytes32,bytes,bytes,bytes32)")
+                + encode_tuple(
+                    [
+                        (False, _enc_bytes32(proposal_hash)),
+                        (False, _enc_bytes32(REASON_SAFETY_VETO)),
+                        (True, _enc_bytes(veto_sig)),
+                        (True, _enc_bytes(bytes.fromhex(ANVIL_ACCOUNT0_ADDRESS[2:]))),
+                        (False, _enc_bytes32(SCHEME_ECDSA_SECP256K1)),
+                    ]
+                )
+            ).hex(),
+        )
+
+    proposal_tuple = _encode_facade_proposal(
+        proposal_hash=proposal_hash,
+        context_hash=context_hash,
+        nonce=nonce,
+    )
+    prop_sig_tuple = (
+        "(bytes32,bytes32,string,string,bytes32,bytes,bytes32,uint16,bool,"
+        "bytes32[],uint16,bytes,bytes32,uint256)"
+    )
+    digest_calldata = (
+        "0x"
+        + (
+            _selector(f"computeSigningDigest({prop_sig_tuple})")
+            + encode_tuple([(True, proposal_tuple)])
+        ).hex()
+    )
+    signing_digest = str(
+        _json_rpc(
+            env.rpc_url,
+            "eth_call",
+            [{"to": env.facade_address, "data": digest_calldata}, "latest"],
+        )
+    )
+    signer_pk = (
+        ANVIL_ACCOUNT1_PRIVATE_KEY
+        if scenario == "rejected_invalid_signature"
+        else ANVIL_ACCOUNT0_PRIVATE_KEY
+    )
+    signature = sign_digest_secp256k1(signer_pk, signing_digest)
+    eval_calldata = (
+        "0x"
+        + (
+            _selector(f"evaluateProposal({prop_sig_tuple},bytes)")
+            + encode_tuple([(True, proposal_tuple), (True, _enc_bytes(signature))])
+        ).hex()
+    )
+    tx_receipt = _send_tx(env.rpc_url, to=env.facade_address, data=eval_calldata)
+
+    decoded: dict[str, Any] | None = None
+    for log in tx_receipt.get("logs") or []:
+        topics = log.get("topics") or []
+        if (
+            topics
+            and str(log.get("address", "")).lower() == env.facade_address
+            and str(topics[0]).lower() == AGI_N1_RECEIPT_SEALED_TOPIC0
+        ):
+            decoded = decode_agi_n1_receipt_sealed_log(log)
+            break
+    if decoded is None:
+        raise RuntimeError("Evento AgiN1ReceiptSealed não encontrado no recibo da transação")
+
+    is_approved = decoded["decision_code"] == REASON_APPROVED
+    safety_approved = is_approved
+    return {
+        "schema_version": "agi-n1-receipt-v1",
+        "approved": is_approved,
+        "signature_valid": scenario != "rejected_invalid_signature",
+        "dependency_unavailable": False,
+        "evidence_refs_count": 1,
+        "policy_max_risk_bps": DEFAULT_GATE_MAX_RISK,
+        "policy_min_evidence_coverage_bps": DEFAULT_MIN_EVIDENCE_COVERAGE,
+        "chain_id": env.chain_id,
+        "gate_address": env.facade_address,
+        "tx_hash": str(tx_receipt["transactionHash"]),
+        "proposal_hash": decoded["proposal_hash"],
+        "model_id": decoded["model_id"],
+        "model_name": decoded["model_name"],
+        "model_version": decoded["model_version"],
+        "policy_id": decoded["policy_id"],
+        "policy_version": decoded["policy_version"],
+        "context_hash": context_hash,
+        "evidence_coverage": decoded["evidence_coverage"],
+        "risk_score": decoded["risk_score"],
+        "safety_plane_decision": {
+            "approved": safety_approved,
+            "reason_code": decoded["safety_reason_code"],
+            "veto_hash": decoded["safety_veto_hash"],
+        },
+        "decision_code": decoded["decision_code"],
+        "consent_scope": decoded["consent_scope"],
+        "pii_commitment": decoded["pii_commitment"],
+        "regulatory_trail_hash": decoded["regulatory_trail_hash"],
+        "pinned_model_id": decoded["pinned_model_id"],
+        "receipt_hash": decoded["receipt_hash"],
+    }

@@ -1,4 +1,6 @@
-use arkhe_jules_core::{cbor, ArkheError, ContentHash, Timestamp, WorkerExecutionRecord};
+use arkhe_jules_core::{
+    cbor, ArkheError, ContentHash, SessionAttestationQuote, Timestamp, WorkerExecutionRecord,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -386,6 +388,35 @@ impl EvidenceStore for InMemoryEvidenceStore {
     fn get(&self, hash: &ContentHash) -> Option<Evidence> {
         self.inner.lock().unwrap().get(hash).cloned()
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AttestationVerificationError {
+    #[error("session attestation quote parse/metadata error: {0}")]
+    InvalidQuote(#[from] ArkheError),
+    #[error("session attestation quote signature verification failed: {0:?}")]
+    KeyVerification(KeyVerificationError),
+}
+
+/// Parses and cryptographically verifies a `SessionAttestationQuote` against
+/// `expected_session_name`, `expected_diff_digest`, `now`, and a `SignerRole::Verifier`
+/// key in `TrustedKeyRegistry`.
+pub fn verify_session_attestation_quote(
+    quote: &SessionAttestationQuote,
+    expected_session_name: &str,
+    expected_diff_digest: ContentHash,
+    keys: &TrustedKeyRegistry,
+    now: Timestamp,
+) -> Result<(), AttestationVerificationError> {
+    quote.verify(
+        expected_session_name,
+        expected_diff_digest,
+        now,
+        |key_id, payload, sig| {
+            keys.verify_strict(key_id, SignerRole::Verifier, payload, sig)
+                .map_err(AttestationVerificationError::KeyVerification)
+        },
+    )
 }
 
 #[cfg(test)]

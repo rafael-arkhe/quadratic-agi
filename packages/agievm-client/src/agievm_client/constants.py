@@ -21,6 +21,20 @@ class ActionType(IntEnum):
     TOOL_CALL = 1
 
 
+class SeamS6Verdict(IntEnum):
+    """Espelho canônico do enum `ISeamS6.SeamS6Verdict` (Camada L7 constitucional)."""
+
+    ALLOW = 0
+    HOLD = 1
+    REJECT = 2
+
+
+# Raiz SHA-256 canônica de `formal/constitutional_invariants.json` (INV-ARKHE-01..18).
+CANONICAL_CONSTITUTIONAL_ROOT: bytes = bytes.fromhex(
+    "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e"
+)
+
+
 def _keccak_str(value: str) -> bytes:
     return bytes(Web3.keccak(text=value))
 
@@ -54,6 +68,9 @@ class ReasonCodes:
     REJECTED_UNPINNED_SKILL: bytes = _keccak_str("REJECTED_UNPINNED_SKILL")
     REJECTED_REVOKED_SKILL: bytes = _keccak_str("REJECTED_REVOKED_SKILL")
     REJECTED_SKILL_HASH_MISMATCH: bytes = _keccak_str("REJECTED_SKILL_HASH_MISMATCH")
+    WARDEN_HOLD: bytes = _keccak_str("WARDEN_HOLD")
+    REJECTED_AXIOMATIC_INVARIANT: bytes = _keccak_str("REJECTED_AXIOMATIC_INVARIANT")
+    REJECTED_SEAM_S6_UNAVAILABLE: bytes = _keccak_str("REJECTED_SEAM_S6_UNAVAILABLE")
 
     SCHEME_ECDSA_SECP256K1: bytes = _keccak_str("ECDSA_SECP256K1")
     SCHEME_EIP1271: bytes = _keccak_str("EIP1271")
