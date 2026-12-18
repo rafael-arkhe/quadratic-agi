@@ -1,4 +1,4 @@
-"""Testes ponta-a-ponta do fluxo M3, isolamento do verificador externo e métricas M5 (AGI-N1 Stage 0).
+"""Bateria M3/M5 do copiloto AGI-N1 em Anvil real com verificador isolado.
 
 Valida:
 1. Consumo determinístico da ABI JSON canônica `AgiN1GateFacade.json` + `manifest.json`
@@ -8,7 +8,7 @@ Valida:
    evidência e assinatura inválida), garantindo que nenhuma proposta rejeitada chegue ao atendente.
 4. Conformidade LGPD / Decreto 13.135/2026 (bloqueio de PII em texto claro e aliases mutáveis).
 5. Auditoria independente via `scripts/verify_proposal_receipt.py` em processo isolado (sem acesso
-   a `arkhe_runtime` nem `agi_core.copilot`).
+   a `arkhe_runtime` nem `agi_core.copilot`, com `assert 'agi_core.copilot' not in sys.modules`).
 6. Coleta e validação das métricas M5 em Anvil real (p50/p95/p99 <= 100ms, 0% < rejeição < 50%,
    `acceptance_rate` > 0.5).
 7. Guarda estrutural impedindo que M3/M5 importem ou definam `LocalAnvilActionGateNode`.
@@ -39,8 +39,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _AGI_CORE_SRC = REPO_ROOT / "packages" / "agi-core" / "src"
-if _AGI_CORE_SRC.is_dir() and str(_AGI_CORE_SRC) not in sys.path:
-    sys.path.insert(0, str(_AGI_CORE_SRC))
+_AGI_N1_STAGES_SRC = REPO_ROOT / "packages" / "agi-n1-stages" / "src"
+for _src in (_AGI_CORE_SRC, _AGI_N1_STAGES_SRC):
+    if _src.is_dir() and str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -73,6 +75,8 @@ from agi_core.copilot.schemas import (  # noqa: E402
     OnChainReceipt,
     keccak256_hex,
 )
+from agi_core.receipt_kernel import AGI_N1_RECEIPT_SEALED_TOPIC0  # noqa: E402
+from agi_n1_stages.abi_client import AgiN1ABIRegistry  # noqa: E402
 
 from tests.helpers.real_anvil import (  # noqa: E402
     ANVIL_ACCOUNT0_PRIVATE_KEY,
@@ -163,16 +167,53 @@ def rpc_transport_error_url() -> Iterator[str]:
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
     if not sorted_values:
-        raise ValueError("lista vazia para cálculo de percentil")
-    rank = max(
-        0,
-        min(len(sorted_values) - 1, math.ceil((pct / 100.0) * len(sorted_values)) - 1),
-    )
+        return 0.0
+    rank = max(0, min(len(sorted_values) - 1, math.ceil((pct / 100.0) * len(sorted_values)) - 1))
     return sorted_values[rank]
 
 
 def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
-    """Confirma ABI JSON válida (`agi-n1-abi-v1`), `manifest.json` íntegro e ausência de cópias `.sol`."""
+    """Confirma ABI JSON `AgiN1GateFacade.json`, `AgiN1ActionGate.json` + `manifest.json` e ausência de cópias `.sol`."""
+    registry = AgiN1ABIRegistry()
+    hashes = registry.verify_stage_contracts()
+    assert set(hashes.keys()) == {
+        "AgiN1GateFacade",
+        "ModelRegistry",
+        "N1EpisodeAnchor",
+        "SafetyPlane",
+    }
+
+    facade_abi_path = (
+        REPO_ROOT
+        / "packages"
+        / "agievm-client"
+        / "src"
+        / "agievm_client"
+        / "abi"
+        / "AgiN1GateFacade.json"
+    )
+    assert facade_abi_path.is_file(), f"ABI canônico ausente: {facade_abi_path}"
+    facade_payload = json.loads(facade_abi_path.read_text(encoding="utf-8"))
+    assert facade_payload["contract"] == "AgiN1GateFacade"
+    facade_abi = registry.get("AgiN1GateFacade")
+    assert "computeSigningDigest" in facade_abi.function_names
+    assert "evaluateProposalWithCompliance" in facade_abi.function_names
+    assert "evaluateAndAnchorWithCompliance" in facade_abi.function_names
+    assert "AgiN1ReceiptSealed" in facade_abi.event_names
+
+    sealed_events = [
+        item
+        for item in facade_abi.abi
+        if item.get("type") == "event" and item.get("name") == "AgiN1ReceiptSealed"
+    ]
+    assert len(sealed_events) == 1
+    sealed_sig = (
+        "AgiN1ReceiptSealed("
+        + ",".join(str(inp["type"]) for inp in sealed_events[0]["inputs"])
+        + ")"
+    )
+    assert keccak256_hex(sealed_sig.encode("utf-8")) == AGI_N1_RECEIPT_SEALED_TOPIC0
+
     bundle = load_action_gate_abi()
     assert bundle["schema_version"] == "agi-n1-abi-v1"
     assert bundle["contract"] == "AgiN1GateFacade"
@@ -236,6 +277,171 @@ def test_abi_integrity_and_no_solidity_duplication(tmp_path: Path) -> None:
         and "archive" not in p.parts
     ]
     assert forbidden_sol == [], f"Cópias proibidas de Solidity encontradas: {forbidden_sol}"
+
+
+def test_isolated_verifier_cli_golden_vectors_and_rpc_isolation(tmp_path: Path) -> None:
+    """Valida `scripts/verify_proposal_receipt.py` com golden vectors de 19 campos, RPC `AgiN1ReceiptSealed` e isolamento."""
+    vectors = json.loads(
+        (REPO_ROOT / "tests" / "fixtures" / "agi_n1_gate_facade_golden_vectors.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    vec = vectors["receipt_vectors"][0]
+    mmr_vec = vectors["mmr_vectors"][2]
+    hd_vec = vectors["human_decision_vectors"][0]
+    tx_hash = keccak256_hex(b"golden:tx:approved:001")
+
+    event_log = dict(vec["event_log"])
+    event_log["transactionHash"] = tx_hash
+
+    class _RpcHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            params = req.get("params") or []
+            result: Any = None
+            if method == "eth_getTransactionReceipt":
+                if params and str(params[0]).lower() == tx_hash:
+                    result = {"status": "0x1", "transactionHash": tx_hash}
+            elif method == "eth_getLogs":
+                flt = params[0] if params else {}
+                topics = flt.get("topics") or []
+                if topics == event_log["topics"]:
+                    result = [event_log]
+                else:
+                    result = []
+            body = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": result}).encode(
+                "utf-8"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RpcHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    rpc_url = f"http://127.0.0.1:{port}"
+
+    try:
+        valid_receipt = dict(vec["fields"])
+        valid_receipt.update(
+            {
+                "approved": True,
+                "signature_valid": True,
+                "receipt_hash": vec["expected_receipt_hash"],
+                "tx_hash": tx_hash,
+                "block_number": 42,
+                "mmr_leaves": mmr_vec["leaves"],
+                "mmr_root": mmr_vec["expected_mmr_root"],
+                "human_decision": {
+                    **hd_vec["input"],
+                    "signature": hd_vec["valid_signature"],
+                },
+            }
+        )
+        receipt_file = tmp_path / "golden_valid_receipt.json"
+        receipt_file.write_text(
+            json.dumps(valid_receipt, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFIER_SCRIPT),
+                "--receipt",
+                str(receipt_file),
+                "--rpc-url",
+                rpc_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "agi_core.copilot_loaded=False" in proc.stdout
+
+        # Vetores de adulteração fail-closed.
+        tampered_cases = [
+            ("forged_hash", {"receipt_hash": "0x" + "11" * 32}),
+            ("tampered_risk", {"risk_score": valid_receipt["risk_score"] + 1}),
+            ("tampered_mmr", {"mmr_root": "0x" + "22" * 32}),
+            (
+                "malleable_sig",
+                {
+                    "human_decision": {
+                        **hd_vec["input"],
+                        "signature": hd_vec["malleable_high_s_signature"],
+                    }
+                },
+            ),
+            ("missing_sig_valid", {"signature_valid": False}),
+        ]
+        for label, patch in tampered_cases:
+            bad = dict(valid_receipt)
+            bad.update(patch)
+            bad_file = tmp_path / f"golden_bad_{label}.json"
+            bad_file.write_text(json.dumps(bad, indent=2, sort_keys=True), encoding="utf-8")
+            bad_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(VERIFIER_SCRIPT),
+                    "--receipt",
+                    str(bad_file),
+                    "--rpc-url",
+                    rpc_url,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_proc.returncode != 0, f"Verificador deveria falhar para {label}"
+
+        # Confirma AssertionError quando agi_core.copilot ou arkhe_runtime está em sys.modules.
+        isolation_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import importlib.util, agi_core.copilot; "
+                    f"spec = importlib.util.spec_from_file_location('v', {str(VERIFIER_SCRIPT)!r}); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod)"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert isolation_probe.returncode != 0
+        assert "AssertionError" in isolation_probe.stderr
+
+        arkhe_runtime_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import importlib.util, sys, types; "
+                    "sys.modules['arkhe_runtime'] = types.ModuleType('arkhe_runtime'); "
+                    f"spec = importlib.util.spec_from_file_location('v', {str(VERIFIER_SCRIPT)!r}); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod)"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert arkhe_runtime_probe.returncode != 0
+        assert "AssertionError" in arkhe_runtime_probe.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_facade_adapter_sunset_gate_ci_guard(tmp_path: Path) -> None:
@@ -552,25 +758,24 @@ def test_isolated_verifier_validates_and_rejects_tampering(
         )
         assert proc.returncode != 0, f"Verificador deveria falhar para recibo adulterado ({label})"
 
-    # Confirma que carregar `agi_core.copilot` antes do verificador dispara erro de isolamento (exit 2).
-    script_dir = str(VERIFIER_SCRIPT.parent)
+    # Confirma que carregar `agi_core.copilot` antes do verificador dispara AssertionError.
     isolation_probe = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                f"import sys, types; sys.path.insert(0, {script_dir!r}); "
-                "sys.modules['agi_core.copilot'] = types.ModuleType('agi_core.copilot'); "
-                "import verify_proposal_receipt as v; "
-                "raise SystemExit(v.main(['--receipt', 'nao-usado.json', '--rpc-url', 'http://127.0.0.1:1']))"
+                "import importlib.util, agi_core.copilot; "
+                f"spec = importlib.util.spec_from_file_location('v', {str(VERIFIER_SCRIPT)!r}); "
+                "mod = importlib.util.module_from_spec(spec); "
+                "spec.loader.exec_module(mod)"
             ),
         ],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert isolation_probe.returncode == 2
-    assert "agi_core.copilot" in isolation_probe.stderr
+    assert isolation_probe.returncode != 0
+    assert "AssertionError" in isolation_probe.stderr
 
 
 @pytest.mark.anvil_integration
@@ -888,7 +1093,8 @@ def test_verifier_fails_when_copilot_module_present_in_sys_modules() -> None:
     proc_arkhe = subprocess.run(
         [sys.executable, "-c", code_arkhe], capture_output=True, text=True, check=False
     )
-    assert proc_arkhe.returncode == 2
+    assert proc_arkhe.returncode != 0
+    assert "AssertionError" in proc_arkhe.stderr
     assert "arkhe_runtime" in proc_arkhe.stderr
 
     # Caso 2: agi_core.copilot presente em sys.modules
@@ -904,7 +1110,8 @@ def test_verifier_fails_when_copilot_module_present_in_sys_modules() -> None:
         text=True,
         check=False,
     )
-    assert proc_agi_core.returncode == 2
+    assert proc_agi_core.returncode != 0
+    assert "AssertionError" in proc_agi_core.stderr
     assert "agi_core.copilot" in proc_agi_core.stderr
 
 

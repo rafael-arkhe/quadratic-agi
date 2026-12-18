@@ -1,0 +1,763 @@
+"""Núcleo criptográfico puro de verificação de recibos AGI-N1 (biblioteca padrão Python).
+
+Fonte única de verdade off-chain alinhada aos contratos canônicos de `rafael-arkhe/arkhe-chain`:
+- `contracts/agievm/src/AgiN1GateFacade.sol` (hash de recibo de 19 campos e evento `AgiN1ReceiptSealed`)
+- `contracts/agievm/src/WormGraphReceiptAnchor.sol` (recomputação da raiz MMR em `_appendMmrLeaf`)
+- `contracts/agi-n1/N1EpisodeAnchor.sol` (`computeHumanDecisionDigest`)
+- `contracts/agievm/src/ECDSAVerifier.sol` (verificação ECDSA secp256k1 low-s)
+
+INVARIANTE CONSTITUCIONAL:
+Este módulo usa exclusivamente biblioteca padrão Python e NUNCA importa `agi_core.copilot`
+nem módulos de rede.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+ZERO_BYTES32: str = "0x" + ("00" * 32)
+ZERO_ADDRESS: str = "0x" + ("00" * 20)
+
+# Constantes do Keccak-f[1600] (Ethereum Keccak-256 com padding 0x01).
+_KECCAK_RC: tuple[int, ...] = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+_KECCAK_ROT: tuple[tuple[int, ...], ...] = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_MASK64: int = (1 << 64) - 1
+
+# Parâmetros da curva secp256k1 (Ethereum ECDSA).
+_SECP256K1_P: int = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP256K1_N: int = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP256K1_HALF_N: int = _SECP256K1_N >> 1
+_SECP256K1_GX: int = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+_SECP256K1_GY: int = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+_SECP256K1_G: tuple[int, int] = (_SECP256K1_GX, _SECP256K1_GY)
+
+
+def _rotl64(value: int, shift: int) -> int:
+    return ((value << shift) | (value >> (64 - shift))) & _MASK64
+
+
+def keccak256(data: bytes) -> bytes:
+    """Calcula Ethereum Keccak-256 (padding 0x01) em biblioteca padrão Python."""
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != 0:
+        padded.append(0x00)
+    padded[-1] |= 0x80
+
+    state = [0] * 25
+    for offset in range(0, len(padded), rate):
+        block = padded[offset : offset + rate]
+        for lane in range(rate // 8):
+            state[lane] ^= int.from_bytes(block[lane * 8 : (lane + 1) * 8], "little")
+        for rc in _KECCAK_RC:
+            c = [
+                state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+                for x in range(5)
+            ]
+            d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+            for x in range(5):
+                for y in range(5):
+                    state[x + 5 * y] ^= d[x]
+            b = [0] * 25
+            for x in range(5):
+                for y in range(5):
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
+            for x in range(5):
+                for y in range(5):
+                    state[x + 5 * y] = b[x + 5 * y] ^ (
+                        (~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]
+                    )
+            state[0] ^= rc
+
+    out = bytearray()
+    for lane in range(4):
+        out.extend(state[lane].to_bytes(8, "little"))
+    return bytes(out)
+
+
+def keccak256_hex(data: bytes) -> str:
+    """Retorna o resumo Ethereum Keccak-256 em hexadecimal com prefixo `0x`."""
+    return "0x" + keccak256(data).hex()
+
+
+AGI_N1_RECEIPT_SEALED_SIGNATURE: str = (
+    "AgiN1ReceiptSealed("
+    "bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,"
+    "uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
+)
+AGI_N1_RECEIPT_SEALED_TOPIC0: str = keccak256_hex(AGI_N1_RECEIPT_SEALED_SIGNATURE.encode("utf-8"))
+APPROVED_CODE: str = keccak256_hex(b"APPROVED")
+SCHEME_ECDSA_SECP256K1: str = keccak256_hex(b"ECDSA_SECP256K1")
+
+HUMAN_DECISION_TYPE_TO_UINT8: dict[str, int] = {
+    "APPROVE": 0,
+    "EDIT_AND_APPROVE": 1,
+    "ESCALATE": 2,
+    "REJECT": 3,
+}
+
+FORBIDDEN_MODEL_ALIASES: frozenset[str] = frozenset(
+    {
+        "latest",
+        "current",
+        "stable",
+        "prod",
+        "production",
+        "default",
+        "canary",
+        "staging",
+        "head",
+        "main",
+    }
+)
+
+
+def normalize_bytes32(value: str, name: str = "bytes32") -> str:
+    """Normaliza e valida um valor hexadecimal `bytes32` (64 caracteres hex com prefixo `0x`)."""
+    cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
+    if len(cleaned) != 64:
+        raise ValueError(f"{name} inválido (esperados 64 hex chars): {value!r}")
+    bytes.fromhex(cleaned)
+    return "0x" + cleaned
+
+
+def normalize_address(value: str, name: str = "address") -> str:
+    """Normaliza e valida um endereço EVM de 20 bytes (40 caracteres hex com prefixo `0x`)."""
+    cleaned = value.lower()[2:] if value.lower().startswith("0x") else value.lower()
+    if len(cleaned) != 40:
+        raise ValueError(f"{name} inválido (esperados 40 hex chars): {value!r}")
+    bytes.fromhex(cleaned)
+    return "0x" + cleaned
+
+
+def _pad32(data: bytes) -> bytes:
+    rem = len(data) % 32
+    return data if rem == 0 else data + (b"\x00" * (32 - rem))
+
+
+def _enc_uint(val: int) -> bytes:
+    int_val = int(val)
+    if int_val < 0:
+        raise ValueError(f"Inteiro ABI sem sinal não pode ser negativo: {int_val}")
+    return int_val.to_bytes(32, "big")
+
+
+def _enc_bool(val: bool) -> bytes:
+    return _enc_uint(1 if val else 0)
+
+
+def _enc_address(addr: str) -> bytes:
+    return (b"\x00" * 12) + bytes.fromhex(normalize_address(addr, "address")[2:])
+
+
+def _enc_bytes32(val: str) -> bytes:
+    return bytes.fromhex(normalize_bytes32(val, "bytes32")[2:])
+
+
+def _enc_string(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return _enc_uint(len(raw)) + _pad32(raw)
+
+
+def _abi_encode_fields(fields: Sequence[tuple[bool, bytes]]) -> bytes:
+    head_size = 32 * len(fields)
+    head: list[bytes] = []
+    tail: list[bytes] = []
+    offset = head_size
+    for is_dynamic, data in fields:
+        if is_dynamic:
+            head.append(_enc_uint(offset))
+            tail.append(data)
+            offset += len(data)
+        else:
+            if len(data) != 32:
+                raise ValueError(f"Campo estático ABI deve ter 32 bytes, obtido {len(data)}")
+            head.append(data)
+    return b"".join(head) + b"".join(tail)
+
+
+def _read_word(buf: bytes, idx: int) -> bytes:
+    start = idx * 32
+    end = start + 32
+    if end > len(buf):
+        raise ValueError(f"Log ABI truncado na palavra {idx}")
+    return buf[start:end]
+
+
+def _read_uint(buf: bytes, idx: int) -> int:
+    return int.from_bytes(_read_word(buf, idx), "big")
+
+
+def _read_bytes32(buf: bytes, idx: int) -> str:
+    return "0x" + _read_word(buf, idx).hex()
+
+
+def _read_dynamic_bytes(buf: bytes, offset: int) -> bytes:
+    if offset + 32 > len(buf):
+        raise ValueError("Log ABI truncado no cabeçalho dinâmico")
+    length = int.from_bytes(buf[offset : offset + 32], "big")
+    start = offset + 32
+    end = start + length
+    if end > len(buf):
+        raise ValueError("Log ABI truncado no corpo dinâmico")
+    return buf[start:end]
+
+
+def _normalize_decision_code_bytes32(value: str) -> str:
+    """Aceita tanto `bytes32` hex quanto rótulo canônico (ex.: `APPROVED`) convertendo via Keccak-256."""
+    text = str(value)
+    cleaned = text.lower()[2:] if text.lower().startswith("0x") else text.lower()
+    if len(cleaned) == 64:
+        try:
+            bytes.fromhex(cleaned)
+            return "0x" + cleaned
+        except ValueError:
+            pass
+    if not text.strip():
+        raise ValueError("decision_code não pode ser vazio")
+    return keccak256_hex(text.encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class AgiN1ReceiptSealed:
+    """Representação tipada dos 19 campos canônicos selados por `AgiN1GateFacade._finalize`."""
+
+    chain_id: int
+    gate_address: str
+    proposal_hash: str
+    model_id: str
+    model_name: str
+    model_version: str
+    policy_id: str
+    policy_version: str
+    context_hash: str
+    evidence_coverage: int
+    risk_score: int
+    safety_approved: bool
+    safety_reason_code: str
+    safety_veto_hash: str
+    decision_code: str
+    consent_scope: str
+    pii_commitment: str
+    regulatory_trail_hash: str
+    pinned_model_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "chain_id", int(self.chain_id))
+        object.__setattr__(
+            self, "gate_address", normalize_address(self.gate_address, "gate_address")
+        )
+        object.__setattr__(
+            self, "proposal_hash", normalize_bytes32(self.proposal_hash, "proposal_hash")
+        )
+        object.__setattr__(self, "model_id", normalize_bytes32(self.model_id, "model_id"))
+        object.__setattr__(self, "policy_id", normalize_bytes32(self.policy_id, "policy_id"))
+        object.__setattr__(
+            self, "context_hash", normalize_bytes32(self.context_hash, "context_hash")
+        )
+        object.__setattr__(self, "evidence_coverage", int(self.evidence_coverage))
+        object.__setattr__(self, "risk_score", int(self.risk_score))
+        object.__setattr__(self, "safety_approved", bool(self.safety_approved))
+        object.__setattr__(
+            self,
+            "safety_reason_code",
+            _normalize_decision_code_bytes32(self.safety_reason_code),
+        )
+        object.__setattr__(
+            self,
+            "safety_veto_hash",
+            normalize_bytes32(self.safety_veto_hash, "safety_veto_hash"),
+        )
+        object.__setattr__(
+            self, "decision_code", _normalize_decision_code_bytes32(self.decision_code)
+        )
+        object.__setattr__(
+            self, "consent_scope", normalize_bytes32(self.consent_scope, "consent_scope")
+        )
+        object.__setattr__(
+            self, "pii_commitment", normalize_bytes32(self.pii_commitment, "pii_commitment")
+        )
+        object.__setattr__(
+            self,
+            "regulatory_trail_hash",
+            normalize_bytes32(self.regulatory_trail_hash, "regulatory_trail_hash"),
+        )
+        object.__setattr__(
+            self, "pinned_model_id", normalize_bytes32(self.pinned_model_id, "pinned_model_id")
+        )
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> AgiN1ReceiptSealed:
+        """Constrói `AgiN1ReceiptSealed` a partir de um dicionário de recibo."""
+        safety = data.get("safety_plane_decision")
+        safety_map = safety if isinstance(safety, Mapping) else {}
+
+        if "safety_approved" in data:
+            safety_approved = bool(data["safety_approved"])
+        elif "approved" in safety_map:
+            safety_approved = bool(safety_map["approved"])
+        else:
+            raise KeyError("Campo obrigatório ausente: safety_approved")
+
+        if "safety_reason_code" in data:
+            safety_reason_code = str(data["safety_reason_code"])
+        elif "reason_code" in safety_map:
+            safety_reason_code = str(safety_map["reason_code"])
+        else:
+            raise KeyError("Campo obrigatório ausente: safety_reason_code")
+
+        if "safety_veto_hash" in data:
+            safety_veto_hash = str(data["safety_veto_hash"])
+        elif "veto_hash" in safety_map:
+            safety_veto_hash = str(safety_map["veto_hash"])
+        else:
+            raise KeyError("Campo obrigatório ausente: safety_veto_hash")
+
+        return cls(
+            chain_id=int(data["chain_id"]),
+            gate_address=str(data["gate_address"]),
+            proposal_hash=str(data["proposal_hash"]),
+            model_id=str(data["model_id"]),
+            model_name=str(data["model_name"]),
+            model_version=str(data["model_version"]),
+            policy_id=str(data["policy_id"]),
+            policy_version=str(data["policy_version"]),
+            context_hash=str(data["context_hash"]),
+            evidence_coverage=int(data["evidence_coverage"]),
+            risk_score=int(data["risk_score"]),
+            safety_approved=safety_approved,
+            safety_reason_code=safety_reason_code,
+            safety_veto_hash=safety_veto_hash,
+            decision_code=str(data["decision_code"]),
+            consent_scope=str(data["consent_scope"]),
+            pii_commitment=str(data["pii_commitment"]),
+            regulatory_trail_hash=str(data["regulatory_trail_hash"]),
+            pinned_model_id=str(data["pinned_model_id"]),
+        )
+
+
+def abi_encode_receipt_19_fields(receipt: AgiN1ReceiptSealed | Mapping[str, Any]) -> bytes:
+    """Codifica em ABI os 19 campos canônicos exatamente conforme `AgiN1GateFacade._finalize`."""
+    item = (
+        receipt
+        if isinstance(receipt, AgiN1ReceiptSealed)
+        else AgiN1ReceiptSealed.from_mapping(receipt)
+    )
+    return _abi_encode_fields(
+        [
+            (False, _enc_uint(item.chain_id)),
+            (False, _enc_address(item.gate_address)),
+            (False, _enc_bytes32(item.proposal_hash)),
+            (False, _enc_bytes32(item.model_id)),
+            (True, _enc_string(item.model_name)),
+            (True, _enc_string(item.model_version)),
+            (False, _enc_bytes32(item.policy_id)),
+            (True, _enc_string(item.policy_version)),
+            (False, _enc_bytes32(item.context_hash)),
+            (False, _enc_uint(item.evidence_coverage)),
+            (False, _enc_uint(item.risk_score)),
+            (False, _enc_bool(item.safety_approved)),
+            (False, _enc_bytes32(item.safety_reason_code)),
+            (False, _enc_bytes32(item.safety_veto_hash)),
+            (False, _enc_bytes32(item.decision_code)),
+            (False, _enc_bytes32(item.consent_scope)),
+            (False, _enc_bytes32(item.pii_commitment)),
+            (False, _enc_bytes32(item.regulatory_trail_hash)),
+            (False, _enc_bytes32(item.pinned_model_id)),
+        ]
+    )
+
+
+def rederive_receipt_hash(receipt: AgiN1ReceiptSealed | Mapping[str, Any]) -> str:
+    """Re-deriva `receiptHash` sobre os 19 campos canônicos de `AgiN1GateFacade._finalize`."""
+    return keccak256_hex(abi_encode_receipt_19_fields(receipt))
+
+
+def decode_agi_n1_receipt_sealed_log(log: Mapping[str, Any]) -> dict[str, Any]:
+    """Decodifica um log EVM `AgiN1ReceiptSealed` retornado por `eth_getLogs`."""
+    topics = [str(t).lower() for t in (log.get("topics") or [])]
+    if len(topics) < 4 or topics[0] != AGI_N1_RECEIPT_SEALED_TOPIC0:
+        raise ValueError("Log não corresponde ao evento AgiN1ReceiptSealed")
+
+    raw_data = str(log.get("data", "0x"))
+    buf = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
+
+    model_id = _read_bytes32(buf, 0)
+    model_name = _read_dynamic_bytes(buf, _read_uint(buf, 1)).decode("utf-8")
+    model_version = _read_dynamic_bytes(buf, _read_uint(buf, 2)).decode("utf-8")
+    policy_id = _read_bytes32(buf, 3)
+    policy_version = _read_dynamic_bytes(buf, _read_uint(buf, 4)).decode("utf-8")
+    evidence_coverage = _read_uint(buf, 5)
+    risk_score = _read_uint(buf, 6)
+    safety_reason_code = _read_bytes32(buf, 7)
+    safety_veto_hash = _read_bytes32(buf, 8)
+    consent_scope = _read_bytes32(buf, 9)
+    pii_commitment = _read_bytes32(buf, 10)
+    regulatory_trail_hash = _read_bytes32(buf, 11)
+    pinned_model_id = _read_bytes32(buf, 12)
+
+    return {
+        "receipt_hash": normalize_bytes32(topics[1], "topics[1]"),
+        "proposal_hash": normalize_bytes32(topics[2], "topics[2]"),
+        "decision_code": normalize_bytes32(topics[3], "topics[3]"),
+        "model_id": model_id,
+        "model_name": model_name,
+        "model_version": model_version,
+        "policy_id": policy_id,
+        "policy_version": policy_version,
+        "evidence_coverage": evidence_coverage,
+        "risk_score": risk_score,
+        "safety_reason_code": safety_reason_code,
+        "safety_veto_hash": safety_veto_hash,
+        "consent_scope": consent_scope,
+        "pii_commitment": pii_commitment,
+        "regulatory_trail_hash": regulatory_trail_hash,
+        "pinned_model_id": pinned_model_id,
+    }
+
+
+def compute_mmr_root(leaves: Sequence[str]) -> str:
+    """Recomputa a raiz MMR conforme `WormGraphReceiptAnchor._appendMmrLeaf`."""
+    if not leaves:
+        raise ValueError("Lista de folhas MMR não pode ser vazia")
+
+    peaks: dict[int, bytes] = {}
+    max_peak_height = 0
+    for leaf_index, leaf_hex in enumerate(leaves):
+        node = _enc_bytes32(leaf_hex)
+        height = 0
+        idx = leaf_index
+        while (idx & 1) == 1:
+            left_peak = peaks.pop(height)
+            node = keccak256(left_peak + node)
+            idx >>= 1
+            height += 1
+        peaks[height] = node
+        if height > max_peak_height:
+            max_peak_height = height
+
+    root: bytes | None = None
+    for current in range(max_peak_height, -1, -1):
+        peak = peaks.get(current)
+        if peak is not None:
+            root = peak if root is None else keccak256(root + peak)
+
+    return "0x" + (root.hex() if root is not None else ("00" * 32))
+
+
+def _resolve_decision_type_uint8(decision_type: str | int) -> int:
+    if isinstance(decision_type, bool):
+        raise ValueError(f"decision_type inválido: {decision_type!r}")
+    if isinstance(decision_type, int):
+        if not (0 <= decision_type <= 3):
+            raise ValueError(f"decision_type fora do intervalo [0, 3]: {decision_type}")
+        return decision_type
+    key = str(decision_type).strip().upper()
+    if key not in HUMAN_DECISION_TYPE_TO_UINT8:
+        raise ValueError(f"decision_type desconhecido: {decision_type!r}")
+    return HUMAN_DECISION_TYPE_TO_UINT8[key]
+
+
+def compute_human_decision_digest(
+    *,
+    chain_id: int,
+    anchor_address: str,
+    receipt_hash: str,
+    proposal_hash: str,
+    decision_type: str | int,
+    operator_id_hash: str,
+    rationale_hash: str,
+    consent_scope: str,
+    decided_at: int,
+) -> str:
+    """Calcula o digest canônico de `N1EpisodeAnchor.computeHumanDecisionDigest`."""
+    dt_uint8 = _resolve_decision_type_uint8(decision_type)
+    encoded = _abi_encode_fields(
+        [
+            (True, _enc_string("AGI_N1_HUMAN_DECISION")),
+            (False, _enc_uint(int(chain_id))),
+            (False, _enc_address(anchor_address)),
+            (False, _enc_bytes32(receipt_hash)),
+            (False, _enc_bytes32(proposal_hash)),
+            (False, _enc_uint(dt_uint8)),
+            (False, _enc_bytes32(operator_id_hash)),
+            (False, _enc_bytes32(rationale_hash)),
+            (False, _enc_bytes32(consent_scope)),
+            (False, _enc_uint(int(decided_at))),
+        ]
+    )
+    return keccak256_hex(encoded)
+
+
+# ---------------------------------------------------------------------------
+# Aritmética secp256k1 em Python puro (assinatura determinística e ecrecover)
+# ---------------------------------------------------------------------------
+
+
+def _jacobian_double(p: tuple[int, int, int]) -> tuple[int, int, int]:
+    x1, y1, z1 = p
+    if y1 == 0 or z1 == 0:
+        return (0, 1, 0)
+    p_mod = _SECP256K1_P
+    y1_sq = (y1 * y1) % p_mod
+    s = (4 * x1 * y1_sq) % p_mod
+    m = (3 * x1 * x1) % p_mod
+    x3 = (m * m - 2 * s) % p_mod
+    y3 = (m * (s - x3) - 8 * y1_sq * y1_sq) % p_mod
+    z3 = (2 * y1 * z1) % p_mod
+    return (x3, y3, z3)
+
+
+def _jacobian_add(p1: tuple[int, int, int], p2: tuple[int, int, int]) -> tuple[int, int, int]:
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    if z1 == 0:
+        return p2
+    if z2 == 0:
+        return p1
+    p_mod = _SECP256K1_P
+    z1_sq = (z1 * z1) % p_mod
+    z2_sq = (z2 * z2) % p_mod
+    u1 = (x1 * z2_sq) % p_mod
+    u2 = (x2 * z1_sq) % p_mod
+    s1 = (y1 * z2 * z2_sq) % p_mod
+    s2 = (y2 * z1 * z1_sq) % p_mod
+    if u1 == u2:
+        if s1 != s2:
+            return (0, 1, 0)
+        return _jacobian_double(p1)
+    h = (u2 - u1) % p_mod
+    r = (s2 - s1) % p_mod
+    h_sq = (h * h) % p_mod
+    h_cu = (h * h_sq) % p_mod
+    u1_h_sq = (u1 * h_sq) % p_mod
+    x3 = (r * r - h_cu - 2 * u1_h_sq) % p_mod
+    y3 = (r * (u1_h_sq - x3) - s1 * h_cu) % p_mod
+    z3 = (h * z1 * z2) % p_mod
+    return (x3, y3, z3)
+
+
+def _point_mul(k: int, point: tuple[int, int]) -> tuple[int, int] | None:
+    scalar = k % _SECP256K1_N
+    if scalar == 0:
+        return None
+    result = (0, 1, 0)
+    addend = (point[0], point[1], 1)
+    while scalar > 0:
+        if scalar & 1:
+            result = _jacobian_add(result, addend)
+        addend = _jacobian_double(addend)
+        scalar >>= 1
+    rx, ry, rz = result
+    if rz == 0:
+        return None
+    z_inv = pow(rz, -1, _SECP256K1_P)
+    z_inv2 = (z_inv * z_inv) % _SECP256K1_P
+    return ((rx * z_inv2) % _SECP256K1_P, (ry * z_inv2 * z_inv) % _SECP256K1_P)
+
+
+def _point_add_affine(
+    p1: tuple[int, int] | None, p2: tuple[int, int] | None
+) -> tuple[int, int] | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    rx, ry, rz = _jacobian_add((p1[0], p1[1], 1), (p2[0], p2[1], 1))
+    if rz == 0:
+        return None
+    z_inv = pow(rz, -1, _SECP256K1_P)
+    z_inv2 = (z_inv * z_inv) % _SECP256K1_P
+    return ((rx * z_inv2) % _SECP256K1_P, (ry * z_inv2 * z_inv) % _SECP256K1_P)
+
+
+def private_key_to_address(private_key_hex: str) -> str:
+    """Deriva o endereço Ethereum de 20 bytes a partir da chave privada secp256k1."""
+    cleaned = private_key_hex[2:] if private_key_hex.startswith("0x") else private_key_hex
+    priv_int = int(cleaned, 16)
+    if not (1 <= priv_int < _SECP256K1_N):
+        raise ValueError("Chave privada secp256k1 fora do intervalo válido")
+    pub = _point_mul(priv_int, _SECP256K1_G)
+    if pub is None:
+        raise ValueError("Falha ao derivar ponto público secp256k1")
+    pub_bytes = pub[0].to_bytes(32, "big") + pub[1].to_bytes(32, "big")
+    return "0x" + keccak256(pub_bytes)[-20:].hex()
+
+
+def _rfc6979_nonce(private_key_int: int, digest_bytes: bytes) -> int:
+    x_bytes = private_key_int.to_bytes(32, "big")
+    v = b"\x01" * 32
+    k = b"\x00" * 32
+    k = hmac.new(k, v + b"\x00" + x_bytes + digest_bytes, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    k = hmac.new(k, v + b"\x01" + x_bytes + digest_bytes, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    while True:
+        v = hmac.new(k, v, hashlib.sha256).digest()
+        candidate = int.from_bytes(v, "big")
+        if 1 <= candidate < _SECP256K1_N:
+            return candidate
+        k = hmac.new(k, v + b"\x00", hashlib.sha256).digest()
+        v = hmac.new(k, v, hashlib.sha256).digest()
+
+
+def sign_digest_secp256k1(private_key_hex: str, digest_hex: str) -> str:
+    """Assina um digest de 32 bytes em secp256k1 low-s retornando `0x` + 65 bytes (`r || s || v`)."""
+    cleaned_pk = private_key_hex[2:] if private_key_hex.startswith("0x") else private_key_hex
+    priv_int = int(cleaned_pk, 16)
+    if not (1 <= priv_int < _SECP256K1_N):
+        raise ValueError("Chave privada secp256k1 inválida")
+    digest_bytes = _enc_bytes32(digest_hex)
+    z = int.from_bytes(digest_bytes, "big")
+    k = _rfc6979_nonce(priv_int, digest_bytes)
+    point = _point_mul(k, _SECP256K1_G)
+    if point is None:
+        raise RuntimeError("Ponto efêmero inválido na assinatura ECDSA")
+    rx, ry = point
+    r = rx % _SECP256K1_N
+    if r == 0:
+        raise RuntimeError("Componente r nulo na assinatura ECDSA")
+    s = (pow(k, -1, _SECP256K1_N) * (z + r * priv_int)) % _SECP256K1_N
+    if s == 0:
+        raise RuntimeError("Componente s nulo na assinatura ECDSA")
+    rec_id = (ry & 1) | (2 if rx >= _SECP256K1_N else 0)
+    if s > _SECP256K1_HALF_N:
+        s = _SECP256K1_N - s
+        rec_id ^= 1
+    v = 27 + (rec_id & 1)
+    return "0x" + (r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([v])).hex()
+
+
+def ecrecover_secp256k1(digest_hex: str, signature: str | bytes) -> str | None:
+    """Recupera o endereço EVM signatário exigindo `v in {27, 28}` e `s <= N/2` (OpenZeppelin ECDSA)."""
+    try:
+        digest_bytes = _enc_bytes32(digest_hex)
+    except ValueError:
+        return None
+
+    if isinstance(signature, bytes):
+        sig_bytes = signature
+    else:
+        cleaned = signature.lower()[2:] if signature.lower().startswith("0x") else signature.lower()
+        try:
+            sig_bytes = bytes.fromhex(cleaned)
+        except ValueError:
+            return None
+
+    if len(sig_bytes) != 65:
+        return None
+
+    r = int.from_bytes(sig_bytes[0:32], "big")
+    s = int.from_bytes(sig_bytes[32:64], "big")
+    v = sig_bytes[64]
+
+    if v not in (27, 28):
+        return None
+    if not (1 <= r < _SECP256K1_N):
+        return None
+    # Rejeição estrita de maleabilidade ECDSA (low-s, igual a OpenZeppelin ECDSA / ECDSAVerifier.sol).
+    if not (1 <= s <= _SECP256K1_HALF_N):
+        return None
+
+    x = r
+    if x >= _SECP256K1_P:
+        return None
+
+    y_sq = (pow(x, 3, _SECP256K1_P) + 7) % _SECP256K1_P
+    y = pow(y_sq, (_SECP256K1_P + 1) // 4, _SECP256K1_P)
+    if (y * y) % _SECP256K1_P != y_sq:
+        return None
+
+    rec_parity = v - 27
+    if (y & 1) != rec_parity:
+        y = _SECP256K1_P - y
+
+    r_point = (x, y)
+    z = int.from_bytes(digest_bytes, "big")
+    r_inv = pow(r, -1, _SECP256K1_N)
+    u1 = (-z * r_inv) % _SECP256K1_N
+    u2 = (s * r_inv) % _SECP256K1_N
+
+    pub_point = _point_add_affine(_point_mul(u1, _SECP256K1_G), _point_mul(u2, r_point))
+    if pub_point is None:
+        return None
+
+    pub_bytes = pub_point[0].to_bytes(32, "big") + pub_point[1].to_bytes(32, "big")
+    return "0x" + keccak256(pub_bytes)[-20:].hex()
+
+
+def verify_human_decision_signature(
+    *,
+    chain_id: int,
+    anchor_address: str,
+    receipt_hash: str,
+    proposal_hash: str,
+    decision_type: str | int,
+    operator_id_hash: str,
+    rationale_hash: str,
+    consent_scope: str,
+    decided_at: int,
+    operator_pubkey: str,
+    signature: str | bytes,
+    signature_scheme: str = SCHEME_ECDSA_SECP256K1,
+) -> bool:
+    """Verifica criptograficamente assinatura ECDSA secp256k1 low-s de `HumanDecision`."""
+    try:
+        scheme = normalize_bytes32(signature_scheme, "signature_scheme")
+        if scheme != SCHEME_ECDSA_SECP256K1:
+            return False
+        expected_signer = normalize_address(operator_pubkey, "operator_pubkey")
+        if expected_signer == ZERO_ADDRESS:
+            return False
+        digest = compute_human_decision_digest(
+            chain_id=chain_id,
+            anchor_address=anchor_address,
+            receipt_hash=receipt_hash,
+            proposal_hash=proposal_hash,
+            decision_type=decision_type,
+            operator_id_hash=operator_id_hash,
+            rationale_hash=rationale_hash,
+            consent_scope=consent_scope,
+            decided_at=decided_at,
+        )
+    except (TypeError, ValueError):
+        return False
+
+    recovered = ecrecover_secp256k1(digest, signature)
+    return recovered is not None and recovered == expected_signer

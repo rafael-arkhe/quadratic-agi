@@ -14,6 +14,7 @@ __all__ = [
     "episodic",
     "model_registry",
     "pii_guard",
+    "receipt_kernel",
     "safety",
     "schema",
     "telemetry",

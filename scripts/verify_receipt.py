@@ -1,466 +1,132 @@
 #!/usr/bin/env python3
-"""Verificador externo unificado e autônomo de recibos AGIEVM (Seam S3).
+"""Verificador externo unificado de recibos AGIEVM (Seam S3 — wrapper fino sobre `agievm_verifier`).
 
-Este módulo utiliza exclusivamente a biblioteca padrão do Python (zero importações
-`arkhe`, `arkhe_runtime` ou `web3`) e suporta quatro modos explícitos via `--mode`:
-
-- `stage0`: Consulta `eth_getTransactionReceipt` (ou recibo JSON Stage 0), decodifica
-  logs `ActionGate` `ReceiptAnchored` (8 campos), resolve `IChatModel` e chama
-  `IChatModel.replay(bytes,bytes32)`.
-- `stage1`: Consulta `eth_getLogs`, decodifica logs `WormGraphReceiptAnchor`
-  `ReceiptAnchored` (6 campos), valida sequência monotônica, encadeamento `parentHash`,
-  raiz MMR Keccak-256 e chama `IChatModel.replay(bytes,bytes32)`.
-- `stage3`: Decodifica recibos Stage 3 de `ActionGate` (`executeAction` skill-bound de
-  10 campos e `executeTypedAction` / `ActionReceiptAnchored` de 11 campos), rederiva
-  `receiptHash`, resolve `IChatModel` e chama `IChatModel.replay(bytes,bytes32)`.
-- `offline-mmr`: Verifica offline o `receiptHash` de 8 campos do `ActionGate` e provas
-  de inclusão `AKG-MMR-v2` com BLAKE3 puro em Python.
+Delega toda a codificação/decodificação ABI (incluindo `ActionReceiptV2Anchored` de 18 parâmetros),
+rederivação de `receiptHash`, MMR e validação `IChatModel.replay()` para a fonte canônica única
+`tools/agievm_verifier`, preservando a CLI (`--mode stage0|stage1|stage3|offline-mmr`), a
+compatibilidade `eth_hash`/stdlib e a regra estrita de zero importações de `arkhe` ou `web3`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import struct
 import sys
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-ZERO_BYTES32_HEX = "0x" + ("00" * 32)
+# Permite executar `python3 scripts/verify_receipt.py` sem instalação prévia do pacote.
+_VERIFIER_SRC = Path(__file__).resolve().parents[1] / "tools" / "agievm_verifier" / "src"
+if _VERIFIER_SRC.is_dir() and str(_VERIFIER_SRC) not in sys.path:
+    sys.path.insert(0, str(_VERIFIER_SRC))
+
+from agievm_verifier.abi import (  # noqa: E402
+    ACTION_RECEIPT_V2_ANCHORED_SIGNATURE,
+    ACTION_RECEIPT_V2_ANCHORED_TOPIC,
+    RECEIPT_ANCHORED_SIGNATURE,
+    RECEIPT_ANCHORED_TOPIC,
+    SELECTOR_MODEL_REGISTRY,
+    SELECTOR_REPLAY,
+    SELECTOR_RESOLVE,
+    WORMGRAPH_RECEIPT_ANCHORED_SIGNATURE,
+    WORMGRAPH_RECEIPT_ANCHORED_TOPIC,
+    AbiError,
+    ActionReceiptV2AnchoredEvent,
+    bytes_to_hex,
+    compute_receipt_hash,
+    compute_receipt_hash_v2,
+    compute_skill_bound_receipt_hash,
+    compute_typed_receipt_hash,
+    decode_action_receipt_v2_anchored_log,
+    decode_answer,
+    decode_resolve,
+    decode_wormgraph_receipt_log,
+    encode_replay,
+    encode_resolve,
+    hex_to_bytes,
+    keccak256,
+)
+from agievm_verifier.abi import (  # noqa: E402
+    ActionReceiptAnchoredEvent as _LegacyActionReceiptAnchoredEvent,
+)
+from agievm_verifier.client import (  # noqa: E402
+    AutoReceiptVerificationResult,
+    ReceiptVerificationError,
+    verify_tx_receipt_auto,
+)
+from agievm_verifier.mmr import (  # noqa: E402
+    ZERO_BYTES32_HEX,
+    bag_mmr_peaks,
+    blake3_hash,
+    compute_wormgraph_mmr_root,
+    hash_mmr_leaf,
+    hash_mmr_node,
+    verify_action_gate_receipt,
+    verify_anchored_receipt_bundle,
+    verify_mmr_inclusion_proof,
+    verify_wormgraph_receipt_chain,
+)
+from agievm_verifier.rpc import JsonRpcClient, JsonRpcError  # noqa: E402
+
 ZERO_ADDRESS = "0x" + ("00" * 20)
 
-# Assinaturas canônicas de eventos e seletores (rafael-arkhe/arkhe-chain/contracts/agievm/src/)
-STAGE0_RECEIPT_ANCHORED_SIGNATURE = (
-    "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)"
-)
-RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
-ACTION_RECEIPT_ANCHORED_SIGNATURE = (
-    "ActionReceiptAnchored(bytes32,bytes32,bytes32,uint8,string,bytes32,"
-    "bytes32,bytes32,bytes32,bytes32,bytes32)"
-)
-REPLAY_FUNCTION_SIGNATURE = "replay(bytes,bytes32)"
-RESOLVE_FUNCTION_SIGNATURE = "resolve(bytes32)"
-MODEL_REGISTRY_FUNCTION_SIGNATURE = "modelRegistry()"
+# Assinaturas e tópicos derivados da fonte canônica `agievm_verifier.abi`
+STAGE0_RECEIPT_ANCHORED_SIGNATURE = RECEIPT_ANCHORED_SIGNATURE
+RECEIPT_ANCHORED_EVENT_SIGNATURE = WORMGRAPH_RECEIPT_ANCHORED_SIGNATURE
+STAGE0_RECEIPT_ANCHORED_TOPIC0 = bytes_to_hex(RECEIPT_ANCHORED_TOPIC)
+RECEIPT_ANCHORED_TOPIC0 = bytes_to_hex(WORMGRAPH_RECEIPT_ANCHORED_TOPIC)
+ACTION_RECEIPT_V2_ANCHORED_TOPIC0 = bytes_to_hex(ACTION_RECEIPT_V2_ANCHORED_TOPIC)
+REPLAY_SELECTOR = SELECTOR_REPLAY
+RESOLVE_SELECTOR = SELECTOR_RESOLVE
+MODEL_REGISTRY_SELECTOR = SELECTOR_MODEL_REGISTRY
+
+_STAGE3_VARIANT_LABELS = {
+    "v2-15": "v2-anchored",
+    "typed-11": "typed-11-field",
+    "skill-bound-10": "skill-bound-10-field",
+}
 
 
 class VerificationError(RuntimeError):
     """Erro levantado quando a verificação do recibo falha (fail-closed)."""
 
 
-# ---------------------------------------------------------------------------
-# Keccak-256 puro em Python (compatível com Solidity keccak256, padding 0x01)
-# ---------------------------------------------------------------------------
+class _TransportRpcClient(JsonRpcClient):
+    """Adaptador de `transport(method, params)` para `agievm_verifier.rpc.JsonRpcClient`."""
 
-_KECCAK_RC = (
-    0x0000000000000001,
-    0x0000000000008082,
-    0x800000000000808A,
-    0x8000000080008000,
-    0x000000000000808B,
-    0x0000000080000001,
-    0x8000000080008081,
-    0x8000000000008009,
-    0x000000000000008A,
-    0x0000000000000088,
-    0x0000000080008009,
-    0x000000008000000A,
-    0x000000008000808B,
-    0x800000000000008B,
-    0x8000000000008089,
-    0x8000000000008003,
-    0x8000000000008002,
-    0x8000000000000080,
-    0x000000000000800A,
-    0x800000008000000A,
-    0x8000000080008081,
-    0x8000000000008080,
-    0x0000000080000001,
-    0x8000000080008008,
-)
+    def __init__(self, transport: Callable[[str, list[Any]], Any]) -> None:
+        super().__init__("http://transport.local")
+        self._transport = transport
 
-_KECCAK_ROT = (
-    (0, 36, 3, 41, 18),
-    (1, 44, 10, 45, 2),
-    (62, 6, 43, 15, 61),
-    (28, 55, 25, 21, 56),
-    (27, 20, 39, 8, 14),
-)
-
-_MASK64 = (1 << 64) - 1
+    def call(self, method: str, params: list[Any] | None = None) -> Any:
+        return self._transport(method, params if params is not None else [])
 
 
-def _rotl64(value: int, shift: int) -> int:
-    return ((value << shift) | (value >> (64 - shift))) & _MASK64
-
-
-def _keccak_f1600(state: list[int]) -> None:
-    for rc in _KECCAK_RC:
-        c = [
-            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
-            for x in range(5)
-        ]
-        d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
-        for x in range(5):
-            for y in range(5):
-                state[x + 5 * y] ^= d[x]
-        b = [0] * 25
-        for x in range(5):
-            for y in range(5):
-                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
-        for x in range(5):
-            for y in range(5):
-                state[x + 5 * y] = b[x + 5 * y] ^ (
-                    (~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]
-                )
-        state[0] ^= rc
-
-
-def keccak256(data: bytes) -> bytes:
-    """Calcula Ethereum Keccak-256 (padding 0x01) apenas com Python padrão."""
-    rate = 136
-    padded = bytearray(data)
-    padded.append(0x01)
-    while len(padded) % rate != 0:
-        padded.append(0x00)
-    padded[-1] |= 0x80
-
-    state = [0] * 25
-    for offset in range(0, len(padded), rate):
-        block = padded[offset : offset + rate]
-        for lane in range(rate // 8):
-            state[lane] ^= int.from_bytes(block[lane * 8 : (lane + 1) * 8], "little")
-        _keccak_f1600(state)
-
-    out = bytearray()
-    for lane in range(4):
-        out.extend(state[lane].to_bytes(8, "little"))
-    return bytes(out)
-
-
-def keccak256_hex(data: bytes) -> str:
-    return "0x" + keccak256(data).hex()
-
-
-STAGE0_RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(STAGE0_RECEIPT_ANCHORED_SIGNATURE.encode("utf-8"))
-RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(RECEIPT_ANCHORED_EVENT_SIGNATURE.encode("utf-8"))
-ACTION_RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(ACTION_RECEIPT_ANCHORED_SIGNATURE.encode("utf-8"))
-REPLAY_SELECTOR = keccak256(REPLAY_FUNCTION_SIGNATURE.encode("utf-8"))[:4]
-RESOLVE_SELECTOR = keccak256(RESOLVE_FUNCTION_SIGNATURE.encode("utf-8"))[:4]
-MODEL_REGISTRY_SELECTOR = keccak256(MODEL_REGISTRY_FUNCTION_SIGNATURE.encode("utf-8"))[:4]
-
-
-# ---------------------------------------------------------------------------
-# BLAKE3 puro em Python (mensagens de até 1024 bytes — cobre todos os nós MMR)
-# ---------------------------------------------------------------------------
-
-_B3_IV = (
-    0x6A09E667,
-    0xBB67AE85,
-    0x3C6EF372,
-    0xA54FF53A,
-    0x510E527F,
-    0x9B05688C,
-    0x1F83D9AB,
-    0x5BE0CD19,
-)
-_B3_MSG_PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
-_B3_CHUNK_START = 1 << 0
-_B3_CHUNK_END = 1 << 1
-_B3_ROOT = 1 << 3
-_MASK32 = 0xFFFFFFFF
-
-
-def _rotr32(x: int, n: int) -> int:
-    return ((x >> n) | (x << (32 - n))) & _MASK32
-
-
-def _b3_g(s: list[int], a: int, b: int, c: int, d: int, mx: int, my: int) -> None:
-    s[a] = (s[a] + s[b] + mx) & _MASK32
-    s[d] = _rotr32(s[d] ^ s[a], 16)
-    s[c] = (s[c] + s[d]) & _MASK32
-    s[b] = _rotr32(s[b] ^ s[c], 12)
-    s[a] = (s[a] + s[b] + my) & _MASK32
-    s[d] = _rotr32(s[d] ^ s[a], 8)
-    s[c] = (s[c] + s[d]) & _MASK32
-    s[b] = _rotr32(s[b] ^ s[c], 7)
-
-
-def _b3_compress(
-    cv: tuple[int, ...],
-    block_words: list[int],
-    counter: int,
-    block_len: int,
-    flags: int,
-) -> list[int]:
-    s = [
-        cv[0],
-        cv[1],
-        cv[2],
-        cv[3],
-        cv[4],
-        cv[5],
-        cv[6],
-        cv[7],
-        _B3_IV[0],
-        _B3_IV[1],
-        _B3_IV[2],
-        _B3_IV[3],
-        counter & _MASK32,
-        (counter >> 32) & _MASK32,
-        block_len & _MASK32,
-        flags & _MASK32,
-    ]
-    m = list(block_words)
-    for _ in range(7):
-        _b3_g(s, 0, 4, 8, 12, m[0], m[1])
-        _b3_g(s, 1, 5, 9, 13, m[2], m[3])
-        _b3_g(s, 2, 6, 10, 14, m[4], m[5])
-        _b3_g(s, 3, 7, 11, 15, m[6], m[7])
-        _b3_g(s, 0, 5, 10, 15, m[8], m[9])
-        _b3_g(s, 1, 6, 11, 12, m[10], m[11])
-        _b3_g(s, 2, 7, 8, 13, m[12], m[13])
-        _b3_g(s, 3, 4, 9, 14, m[14], m[15])
-        m = [m[i] for i in _B3_MSG_PERM]
-    for i in range(8):
-        s[i] ^= s[i + 8]
-        s[i + 8] ^= cv[i]
-    return s
-
-
-def blake3_hash(data: bytes) -> bytes:
-    """Computa BLAKE3-256 para entradas de até 1024 bytes (sem dependências externas)."""
-    if len(data) > 1024:
-        raise ValueError("pure-Python blake3_hash supports inputs up to 1024 bytes")
-    cv = _B3_IV
-    if len(data) == 0:
-        out = _b3_compress(cv, [0] * 16, 0, 0, _B3_CHUNK_START | _B3_CHUNK_END | _B3_ROOT)
-        return struct.pack("<8I", *out[:8])
-    blocks = [data[i : i + 64] for i in range(0, len(data), 64)]
-    for idx, blk in enumerate(blocks):
-        flags = 0
-        if idx == 0:
-            flags |= _B3_CHUNK_START
-        if idx == len(blocks) - 1:
-            flags |= _B3_CHUNK_END | _B3_ROOT
-        padded = blk + b"\x00" * (64 - len(blk))
-        words = list(struct.unpack("<16I", padded))
-        out = _b3_compress(cv, words, 0, len(blk), flags)
-        if idx == len(blocks) - 1:
-            return struct.pack("<8I", *out[:8])
-        cv = tuple(out[:8])
-    raise AssertionError("unreachable")
-
-
-# ---------------------------------------------------------------------------
-# Utilitários hex, ABI e JSON-RPC
-# ---------------------------------------------------------------------------
-
-
-def _normalize_hex32(value: str) -> str:
-    raw = value.strip().lower().removeprefix("0x")
-    if len(raw) != 64:
-        raise ValueError(f"bytes32 inválido (esperados 64 hex chars): {value!r}")
-    bytes.fromhex(raw)
-    return "0x" + raw
-
-
-def _parse_bytes32(hex_str: str) -> bytes:
-    return bytes.fromhex(_normalize_hex32(hex_str)[2:])
-
-
-def _parse_hex_bytes(value: str | bytes, expected_len: int | None = None) -> bytes:
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        raw = bytes(value)
-    elif isinstance(value, str):
-        cleaned = value.strip()
-        if cleaned.startswith(("0x", "0X")):
-            cleaned = cleaned[2:]
-        if len(cleaned) % 2 != 0:
-            cleaned = "0" + cleaned
-        raw = bytes.fromhex(cleaned)
-    else:
-        raise TypeError(f"valor hexadecimal esperado, obtido {type(value).__name__}")
-    if expected_len is not None and len(raw) != expected_len:
-        raise ValueError(f"esperados {expected_len} bytes, obtido {len(raw)}")
-    return raw
-
-
-def _normalize_address(value: str) -> str:
-    raw = value.strip().lower().removeprefix("0x")
-    if len(raw) != 40:
-        raise ValueError(f"endereço EVM inválido: {value!r}")
-    bytes.fromhex(raw)
-    return "0x" + raw
-
-
-def _parse_int_hex(value: Any) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return int(value, 16) if value.startswith(("0x", "0X")) else int(value)
-    raise ValueError(f"inteiro hexadecimal inválido: {value!r}")
-
-
-def _encode_uint256(value: int) -> bytes:
-    if value < 0 or value >= (1 << 256):
-        raise ValueError(f"uint256 fora dos limites: {value}")
-    return value.to_bytes(32, "big")
-
-
-def encode_replay_calldata(prompt: bytes, seed_hex: str) -> str:
-    """Codifica calldata ABI para `IChatModel.replay(bytes,bytes32)`."""
-    seed_bytes = _parse_bytes32(seed_hex)
-    pad_len = (32 - (len(prompt) % 32)) % 32
-    prompt_encoded = len(prompt).to_bytes(32, "big") + prompt + (b"\x00" * pad_len)
-    head = (64).to_bytes(32, "big") + seed_bytes
-    return "0x" + (REPLAY_SELECTOR + head + prompt_encoded).hex()
-
-
-def encode_resolve_calldata(model_id_hex: str) -> str:
-    """Codifica calldata ABI para `ModelRegistry.resolve(bytes32)`."""
-    return "0x" + (RESOLVE_SELECTOR + _parse_bytes32(model_id_hex)).hex()
-
-
-def decode_address_abi(raw_hex: str) -> str:
-    """Decodifica retorno ABI de `address` (32 bytes)."""
-    raw = _parse_hex_bytes(raw_hex)
-    if len(raw) < 32:
-        raise ValueError(f"retorno ABI de address truncado ({len(raw)} bytes)")
-    if raw[:12] != b"\x00" * 12:
-        raise ValueError("endereço ABI inválido: bytes superiores não zerados")
-    return "0x" + raw[12:32].hex()
-
-
-def decode_answer_abi(raw_hex: str) -> tuple[bytes, bytes, str]:
-    """Decodifica o retorno ABI de `IChatModel.Answer{bytes read, bytes reply, bytes32 seed}`."""
-    raw = bytes.fromhex(raw_hex.removeprefix("0x"))
-    if len(raw) < 32 * 4:
-        raise ValueError(f"retorno ABI de Answer truncado ({len(raw)} bytes)")
-    tuple_offset = int.from_bytes(raw[0:32], "big")
-    base = raw[tuple_offset:]
-    read_offset = int.from_bytes(base[0:32], "big")
-    reply_offset = int.from_bytes(base[32:64], "big")
-    seed = "0x" + base[64:96].hex()
-
-    read_len = int.from_bytes(base[read_offset : read_offset + 32], "big")
-    read_bytes = base[read_offset + 32 : read_offset + 32 + read_len]
-
-    reply_len = int.from_bytes(base[reply_offset : reply_offset + 32], "big")
-    reply_bytes = base[reply_offset + 32 : reply_offset + 32 + reply_len]
-    return read_bytes, reply_bytes, seed
-
-
-def json_rpc_call(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 15.0) -> Any:
-    payload = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        separators=(",", ":"),
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        rpc_url,
-        data=payload,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise VerificationError(f"HTTP {exc.code} em {method}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise VerificationError(f"Falha de rede em {method}: {exc.reason}") from exc
-    if "error" in body and body["error"] is not None:
-        raise VerificationError(f"erro JSON-RPC em {method}: {body['error']}")
-    return body.get("result")
-
-
-def _rpc_call(
+def _build_rpc_client(
     *,
-    method: str,
-    params: list[Any],
     rpc_url: str | None = None,
     transport: Callable[[str, list[Any]], Any] | None = None,
     timeout_secs: float = 15.0,
-) -> Any:
+) -> JsonRpcClient:
     if transport is not None:
-        return transport(method, params)
+        return _TransportRpcClient(transport)
     if rpc_url:
-        return json_rpc_call(rpc_url, method, params, timeout_secs=timeout_secs)
+        return JsonRpcClient(rpc_url, timeout=timeout_secs)
     raise ValueError("rpc_url ou transport deve ser informado")
 
 
-def _resolve_model_address(
-    *,
-    model_id_hex: str,
-    block: str,
-    model_address: str | None = None,
-    model_registry: str | None = None,
-    gate_address: str | None = None,
-    rpc_url: str | None = None,
-    transport: Callable[[str, list[Any]], Any] | None = None,
-) -> str:
-    registry_addr = _normalize_address(model_registry) if model_registry else None
-
-    if model_address is not None:
-        resolved = _normalize_address(model_address)
-        if registry_addr is not None:
-            raw_model = _rpc_call(
-                method="eth_call",
-                params=[
-                    {"to": registry_addr, "data": encode_resolve_calldata(model_id_hex)},
-                    block,
-                ],
-                rpc_url=rpc_url,
-                transport=transport,
-            )
-            onchain_resolved = decode_address_abi(str(raw_model))
-            if onchain_resolved != resolved:
-                raise VerificationError(
-                    f"Divergência no ModelRegistry: resolve(model_id)={onchain_resolved} "
-                    f"!= model_address={resolved}"
-                )
-        return resolved
-
-    if registry_addr is None:
-        if not gate_address:
-            raise VerificationError("Endereço do ActionGate ausente para resolver ModelRegistry")
-        raw_registry = _rpc_call(
-            method="eth_call",
-            params=[
-                {
-                    "to": _normalize_address(gate_address),
-                    "data": "0x" + MODEL_REGISTRY_SELECTOR.hex(),
-                },
-                block,
-            ],
-            rpc_url=rpc_url,
-            transport=transport,
-        )
-        registry_addr = decode_address_abi(str(raw_registry))
-
-    raw_model = _rpc_call(
-        method="eth_call",
-        params=[{"to": registry_addr, "data": encode_resolve_calldata(model_id_hex)}, block],
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    resolved = decode_address_abi(str(raw_model))
-    if resolved == ZERO_ADDRESS:
-        raise VerificationError(
-            f"model_id {model_id_hex} resolveu para address(0) no ModelRegistry"
-        )
-    return resolved
+def keccak256_hex(data: bytes) -> str:
+    return bytes_to_hex(keccak256(data))
 
 
-# ---------------------------------------------------------------------------
-# Fórmulas canônicas de receiptHash (`ActionGate.sol`: 8, 10 e 11 campos)
-# ---------------------------------------------------------------------------
+def _normalize_hex32(value: str) -> str:
+    return bytes_to_hex(hex_to_bytes(value, expected_len=32))
+
+
+def _normalize_address(value: str) -> str:
+    return bytes_to_hex(hex_to_bytes(value, expected_len=20))
 
 
 def compute_action_gate_receipt_hash(
@@ -474,20 +140,19 @@ def compute_action_gate_receipt_hash(
     policy_id: str,
     signature_scheme: str,
 ) -> str:
-    """Recomputa `ActionGate.sol` receiptHash de 8 campos = keccak256(abi.encode(...))."""
-    encoded = b"".join(
-        [
-            _parse_bytes32(proposal_hash),
-            _parse_bytes32(model_id),
-            _encode_uint256(int(nonce)),
-            _parse_bytes32(chat_seed),
-            _parse_bytes32(reply_hash),
-            _parse_bytes32(gate_version),
-            _parse_bytes32(policy_id),
-            _parse_bytes32(signature_scheme),
-        ]
+    """Delega o cálculo de `receiptHash` (8 campos) para `agievm_verifier.abi`."""
+    return bytes_to_hex(
+        compute_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=int(nonce),
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=signature_scheme,
+        )
     )
-    return keccak256_hex(encoded)
 
 
 def compute_stage3_skill_receipt_hash(
@@ -503,22 +168,21 @@ def compute_stage3_skill_receipt_hash(
     skill_id: str,
     skill_hash: str,
 ) -> str:
-    """Recomputa `ActionGate.sol` receiptHash skill-bound de 10 campos (`L620-633`)."""
-    encoded = b"".join(
-        [
-            _parse_bytes32(proposal_hash),
-            _parse_bytes32(model_id),
-            _encode_uint256(int(nonce)),
-            _parse_bytes32(chat_seed),
-            _parse_bytes32(reply_hash),
-            _parse_bytes32(gate_version),
-            _parse_bytes32(policy_id),
-            _parse_bytes32(signature_scheme),
-            _parse_bytes32(skill_id),
-            _parse_bytes32(skill_hash),
-        ]
+    """Delega o cálculo de `receiptHash` skill-bound (10 campos) para `agievm_verifier.abi`."""
+    return bytes_to_hex(
+        compute_skill_bound_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=int(nonce),
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=signature_scheme,
+        )
     )
-    return keccak256_hex(encoded)
 
 
 def compute_stage3_typed_receipt_hash(
@@ -535,103 +199,71 @@ def compute_stage3_typed_receipt_hash(
     dapp_name: str,
     skill_hash: str,
 ) -> str:
-    """Recomputa `ActionGate.sol` receiptHash tipado de 11 campos (`L723-737`)."""
-    if action_type < 0 or action_type > 255:
-        raise ValueError(f"action_type uint8 inválido: {action_type}")
-    encoded = b"".join(
-        [
-            _parse_bytes32(proposal_hash),
-            _parse_bytes32(model_id),
-            _encode_uint256(int(nonce)),
-            _parse_bytes32(chat_seed),
-            _parse_bytes32(reply_hash),
-            _parse_bytes32(gate_version),
-            _parse_bytes32(policy_id),
-            _parse_bytes32(signature_scheme),
-            _encode_uint256(int(action_type)),
-            keccak256(dapp_name.encode("utf-8")),
-            _parse_bytes32(skill_hash),
-        ]
-    )
-    return keccak256_hex(encoded)
-
-
-# ---------------------------------------------------------------------------
-# Modo `stage0`: ActionGate 8-field ReceiptAnchored + JSON receipt + replay()
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ActionGateReceiptLog:
-    """Evento `ActionGate.ReceiptAnchored` (8 campos)."""
-
-    receipt_hash: str
-    proposal_hash: str
-    model_id: str
-    chat_seed: str
-    reply_hash: str
-    gate_version: str
-    policy_id: str
-    signature_scheme: str
-    gate_address: str | None = None
-
-
-def decode_stage0_receipt_log(log: Mapping[str, Any]) -> ActionGateReceiptLog:
-    """Decodifica um log `ActionGate.ReceiptAnchored` (8 campos)."""
-    topics = log.get("topics")
-    if not isinstance(topics, Sequence) or isinstance(topics, (str, bytes)) or len(topics) != 4:
-        raise VerificationError("log ActionGate.ReceiptAnchored requer exatamente 4 topics")
-    topic0 = _normalize_hex32(str(topics[0]))
-    if topic0 != STAGE0_RECEIPT_ANCHORED_TOPIC0:
-        raise VerificationError(
-            f"topic0 inválido: obtido {topic0}, esperado {STAGE0_RECEIPT_ANCHORED_TOPIC0}"
+    """Delega o cálculo de `receiptHash` tipado (11 campos) para `agievm_verifier.abi`."""
+    return bytes_to_hex(
+        compute_typed_receipt_hash(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=int(nonce),
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=signature_scheme,
+            action_type=int(action_type),
+            dapp_name=dapp_name,
+            skill_hash=skill_hash,
         )
-    raw = _parse_hex_bytes(str(log.get("data", "0x")), expected_len=160)
-    gate_addr = str(log["address"]).lower() if log.get("address") else None
-    return ActionGateReceiptLog(
-        receipt_hash=_normalize_hex32(str(topics[1])),
-        proposal_hash=_normalize_hex32(str(topics[2])),
-        model_id=_normalize_hex32(str(topics[3])),
-        chat_seed="0x" + raw[0:32].hex(),
-        reply_hash="0x" + raw[32:64].hex(),
-        gate_version="0x" + raw[64:96].hex(),
-        policy_id="0x" + raw[96:128].hex(),
-        signature_scheme="0x" + raw[128:160].hex(),
-        gate_address=gate_addr,
     )
 
 
-def _check_replay_against_rpc(
+def compute_stage3_v2_receipt_hash(
     *,
-    model_address: str,
-    prompt: bytes,
-    chat_seed_hex: str,
-    expected_reply_hash: str,
-    expected_reply: bytes | None = None,
-    block: str = "latest",
-    rpc_url: str | None = None,
-    transport: Callable[[str, list[Any]], Any] | None = None,
-) -> tuple[bytes, str]:
-    calldata = encode_replay_calldata(prompt, chat_seed_hex)
-    raw_ret = _rpc_call(
-        method="eth_call",
-        params=[{"to": model_address, "data": calldata}, block],
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    read_bytes, reply_bytes, returned_seed = decode_answer_abi(str(raw_ret))
-    if read_bytes != prompt:
-        raise VerificationError("Divergência em replay().read em relação ao prompt original")
-    if returned_seed.lower() != chat_seed_hex.lower():
-        raise VerificationError(f"Divergência em replay().seed: {returned_seed} != {chat_seed_hex}")
-    if expected_reply is not None and reply_bytes != expected_reply:
-        raise VerificationError("Divergência em replay().reply em relação à resposta do recibo")
-    computed_reply_hash = keccak256_hex(reply_bytes)
-    if computed_reply_hash.lower() != _normalize_hex32(expected_reply_hash).lower():
-        raise VerificationError(
-            f"keccak256(replay().reply) ({computed_reply_hash}) diverge de replyHash ({expected_reply_hash})"
+    proposal_hash: str,
+    model_id: str,
+    nonce: int,
+    chat_seed: str,
+    reply_hash: str,
+    gate_version: str,
+    policy_id: str,
+    signature_scheme: str,
+    capability_flags: int = 0,
+    action_type: int = 0,
+    dapp_name: str = "",
+    skill_id: str = ZERO_BYTES32_HEX,
+    skill_hash: str = ZERO_BYTES32_HEX,
+    proof_scheme_id: str = ZERO_BYTES32_HEX,
+    proof_digest: str = ZERO_BYTES32_HEX,
+    constitutional_root: str = ZERO_BYTES32_HEX,
+    quorum_digest: str = ZERO_BYTES32_HEX,
+) -> str:
+    """Delega o cálculo de `receiptHash` V2 canônico (17 campos) para `agievm_verifier.abi`."""
+    return bytes_to_hex(
+        compute_receipt_hash_v2(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            nonce=int(nonce),
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            gate_version=gate_version,
+            policy_id=policy_id,
+            signature_scheme=signature_scheme,
+            capability_flags=int(capability_flags),
+            action_type=int(action_type),
+            dapp_name=dapp_name,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            proof_scheme_id=proof_scheme_id,
+            proof_digest=proof_digest,
+            constitutional_root=constitutional_root,
+            quorum_digest=quorum_digest,
         )
-    return reply_bytes, computed_reply_hash
+    )
+
+
+def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
+    """Delega a raiz MMR Keccak-256 de `WormGraphReceiptAnchor` para `agievm_verifier.mmr`."""
+    return bytes_to_hex(compute_wormgraph_mmr_root(receipt_hashes_hex))
 
 
 def verify_stage0_tx_receipt(
@@ -646,90 +278,43 @@ def verify_stage0_tx_receipt(
     nonce: int | None = None,
     block: str | None = None,
 ) -> dict[str, Any]:
-    """Verifica um recibo Stage 0 via `eth_getTransactionReceipt`, `ModelRegistry` e `replay()`."""
-    tx_receipt = _rpc_call(
-        method="eth_getTransactionReceipt",
-        params=[tx_hash],
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    if not isinstance(tx_receipt, dict):
-        raise VerificationError(f"Recibo de transação não encontrado para {tx_hash}")
-    status = tx_receipt.get("status")
-    if status is not None and _parse_int_hex(status) != 1:
-        raise VerificationError(f"Transação falhou on-chain (status={status!r})")
-
-    target_gate = _normalize_address(gate_address) if gate_address else None
-    matched: ActionGateReceiptLog | None = None
-    for log in tx_receipt.get("logs", []):
-        if not isinstance(log, dict):
-            continue
-        emitter = str(log.get("address", "")).lower()
-        if target_gate is not None and emitter != target_gate:
-            continue
-        topics = log.get("topics")
-        if isinstance(topics, list) and len(topics) == 4:
-            if _normalize_hex32(str(topics[0])) == STAGE0_RECEIPT_ANCHORED_TOPIC0:
-                matched = decode_stage0_receipt_log(log)
-                break
-    if matched is None:
-        raise VerificationError("Evento ActionGate.ReceiptAnchored não encontrado nos logs da tx")
-
-    computed_receipt_hash: str | None = None
-    if nonce is not None:
-        computed_receipt_hash = compute_action_gate_receipt_hash(
-            proposal_hash=matched.proposal_hash,
-            model_id=matched.model_id,
+    """Verifica recibo Stage 0 delegando para `agievm_verifier.client.verify_tx_receipt_auto`."""
+    rpc_client = _build_rpc_client(rpc_url=rpc_url, transport=transport)
+    try:
+        auto_res = verify_tx_receipt_auto(
+            rpc_client,
+            mode="stage0",
+            tx_hash=tx_hash,
+            prompt=prompt,
+            gate_address=gate_address,
+            model_registry_address=model_registry,
+            model_address=model_address,
             nonce=nonce,
-            chat_seed=matched.chat_seed,
-            reply_hash=matched.reply_hash,
-            gate_version=matched.gate_version,
-            policy_id=matched.policy_id,
-            signature_scheme=matched.signature_scheme,
+            block=block,
         )
-        if computed_receipt_hash != matched.receipt_hash:
-            raise VerificationError(
-                f"receiptHash rederivado ({computed_receipt_hash}) diverge do ancorado ({matched.receipt_hash})"
-            )
+    except (ReceiptVerificationError, JsonRpcError, ValueError) as exc:
+        raise VerificationError(str(exc)) from exc
 
-    call_block = block or str(tx_receipt.get("blockNumber") or "latest")
-    resolved_gate = target_gate or matched.gate_address
-    resolved_model = _resolve_model_address(
-        model_id_hex=matched.model_id,
-        block=call_block,
-        model_address=model_address,
-        model_registry=model_registry,
-        gate_address=resolved_gate,
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    reply_bytes, reply_hash = _check_replay_against_rpc(
-        model_address=resolved_model,
-        prompt=prompt,
-        chat_seed_hex=matched.chat_seed,
-        expected_reply_hash=matched.reply_hash,
-        block=call_block,
-        rpc_url=rpc_url,
-        transport=transport,
-    )
+    assert auto_res.stage0 is not None
+    res = auto_res.stage0
     return {
         "valid": True,
         "ok": True,
         "mode": "stage0",
-        "tx_hash": tx_hash,
-        "block": call_block,
-        "gate_address": resolved_gate,
-        "model_address": resolved_model,
-        "model_id": matched.model_id,
-        "chat_seed": matched.chat_seed,
-        "reply_hash": reply_hash,
-        "receipt_hash": matched.receipt_hash,
-        "proposal_hash": matched.proposal_hash,
-        "gate_version": matched.gate_version,
-        "policy_id": matched.policy_id,
-        "signature_scheme": matched.signature_scheme,
-        "replay_reply_hex": "0x" + reply_bytes.hex(),
-        "receipt_hash_rederived": computed_receipt_hash is not None,
+        "tx_hash": res.tx_hash,
+        "block": block or "latest",
+        "gate_address": res.gate_address,
+        "model_address": res.model_address,
+        "model_id": bytes_to_hex(res.event.model_id),
+        "chat_seed": bytes_to_hex(res.event.chat_seed),
+        "reply_hash": bytes_to_hex(res.computed_reply_hash),
+        "receipt_hash": bytes_to_hex(res.event.receipt_hash),
+        "proposal_hash": bytes_to_hex(res.event.proposal_hash),
+        "gate_version": bytes_to_hex(res.event.gate_version),
+        "policy_id": bytes_to_hex(res.event.policy_id),
+        "signature_scheme": bytes_to_hex(res.event.signature_scheme),
+        "replay_reply_hex": bytes_to_hex(res.replay_answer.reply),
+        "receipt_hash_rederived": res.computed_receipt_hash is not None,
     }
 
 
@@ -741,18 +326,21 @@ def verify_stage0_json_receipt(
     model_address_override: str | None = None,
     model_registry_override: str | None = None,
 ) -> dict[str, Any]:
-    """Valida recibo Stage 0 em JSON rederivando `model_id`, `chat_seed`, `receiptHash` e `replay()`."""
-    prompt = _parse_hex_bytes(receipt["prompt"])
-    expected_reply = _parse_hex_bytes(receipt["reply"])
-    proposal_hash = _normalize_hex32(str(receipt["proposal_hash"]))
-    receipt_model_id = _normalize_hex32(str(receipt["model_id"]))
-    receipt_chat_seed = _normalize_hex32(str(receipt["chat_seed"]))
-    expected_reply_hash = _normalize_hex32(str(receipt["reply_hash"]))
-    expected_receipt_hash = _normalize_hex32(str(receipt["receipt_hash"]))
-    gate_version = _normalize_hex32(str(receipt["gate_version"]))
-    policy_id = _normalize_hex32(str(receipt["policy_id"]))
-    signature_scheme = _normalize_hex32(str(receipt["signature_scheme"]))
-    nonce = int(receipt["nonce"])
+    """Valida recibo Stage 0 em JSON usando os codecs canônicos de `agievm_verifier.abi`."""
+    try:
+        prompt = hex_to_bytes(receipt["prompt"])
+        expected_reply = hex_to_bytes(receipt["reply"])
+        proposal_hash = _normalize_hex32(str(receipt["proposal_hash"]))
+        receipt_model_id = _normalize_hex32(str(receipt["model_id"]))
+        receipt_chat_seed = _normalize_hex32(str(receipt["chat_seed"]))
+        expected_reply_hash = _normalize_hex32(str(receipt["reply_hash"]))
+        expected_receipt_hash = _normalize_hex32(str(receipt["receipt_hash"]))
+        gate_version = _normalize_hex32(str(receipt["gate_version"]))
+        policy_id = _normalize_hex32(str(receipt["policy_id"]))
+        signature_scheme = _normalize_hex32(str(receipt["signature_scheme"]))
+        nonce = int(receipt["nonce"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise VerificationError(f"Recibo JSON Stage 0 inválido: {exc}") from exc
 
     model_name = receipt.get("model_name")
     if model_name is not None:
@@ -768,7 +356,7 @@ def verify_stage0_json_receipt(
 
     seed_salt_raw = receipt.get("seed_salt")
     if seed_salt_raw is not None:
-        seed_salt = _parse_bytes32(str(seed_salt_raw))
+        seed_salt = hex_to_bytes(str(seed_salt_raw), expected_len=32)
         derived_chat_seed = keccak256_hex(seed_salt + prompt)
         if derived_chat_seed != receipt_chat_seed:
             raise VerificationError(
@@ -798,24 +386,42 @@ def verify_stage0_json_receipt(
             f"Divergência de receipt_hash: calculado={computed_receipt_hash} != recibo={expected_receipt_hash}"
         )
 
-    resolved_model = _resolve_model_address(
-        model_id_hex=derived_model_id,
-        block="latest",
-        model_address=model_address_override or str(receipt["model_address"]),
-        model_registry=model_registry_override or receipt.get("model_registry_address"),
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    _check_replay_against_rpc(
-        model_address=resolved_model,
-        prompt=prompt,
-        chat_seed_hex=derived_chat_seed,
-        expected_reply_hash=computed_reply_hash,
-        expected_reply=expected_reply,
-        block="latest",
-        rpc_url=rpc_url,
-        transport=transport,
-    )
+    rpc_client = _build_rpc_client(rpc_url=rpc_url, transport=transport)
+    resolved_model = _normalize_address(model_address_override or str(receipt["model_address"]))
+    registry_addr = model_registry_override or receipt.get("model_registry_address")
+    try:
+        if registry_addr is not None:
+            raw_model = rpc_client.eth_call(
+                _normalize_address(str(registry_addr)),
+                encode_resolve(derived_model_id),
+                block="latest",
+            )
+            onchain_resolved = decode_resolve(raw_model)
+            if onchain_resolved != resolved_model:
+                raise VerificationError(
+                    f"Divergência no ModelRegistry: resolve(model_id)={onchain_resolved} "
+                    f"!= model_address={resolved_model}"
+                )
+        raw_answer = rpc_client.eth_call(
+            resolved_model,
+            encode_replay(prompt, derived_chat_seed),
+            block="latest",
+        )
+        answer = decode_answer(raw_answer)
+    except (JsonRpcError, ValueError) as exc:
+        raise VerificationError(str(exc)) from exc
+
+    if answer.read != prompt:
+        raise VerificationError("Divergência em replay().read em relação ao prompt original")
+    if bytes_to_hex(answer.seed) != derived_chat_seed:
+        raise VerificationError(
+            f"Divergência em replay().seed: {bytes_to_hex(answer.seed)} != {derived_chat_seed}"
+        )
+    if answer.reply != expected_reply:
+        raise VerificationError("Divergência em replay().reply em relação à resposta do recibo")
+    if keccak256_hex(answer.reply) != computed_reply_hash:
+        raise VerificationError("keccak256(replay().reply) diverge de replyHash")
+
     return {
         "valid": True,
         "ok": True,
@@ -826,11 +432,6 @@ def verify_stage0_json_receipt(
         "reply_hash": computed_reply_hash,
         "receipt_hash": computed_receipt_hash,
     }
-
-
-# ---------------------------------------------------------------------------
-# Modo `stage1`: WormGraphReceiptAnchor 6-field ReceiptAnchored + Keccak MMR
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -859,92 +460,6 @@ class ReplayVerificationResult:
     error: str | None = None
 
 
-def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
-    """Recomputa a raiz MMR Keccak-256 determinística de `WormGraphReceiptAnchor`."""
-    peaks: dict[int, bytes] = {}
-    max_height = 0
-    for leaf_index, receipt_hex in enumerate(receipt_hashes_hex):
-        node = _parse_bytes32(receipt_hex)
-        height = 0
-        idx = leaf_index
-        while (idx & 1) == 1:
-            left_peak = peaks.pop(height)
-            node = keccak256(left_peak + node)
-            idx >>= 1
-            height += 1
-        peaks[height] = node
-        max_height = max(max_height, height)
-
-    root = b""
-    for h in range(max_height, -1, -1):
-        peak = peaks.get(h)
-        if peak is not None:
-            root = peak if not root else keccak256(root + peak)
-    return "0x" + (root.hex() if root else ("00" * 32))
-
-
-def decode_receipt_log(log: Mapping[str, Any]) -> VerifiedAnchoredReceipt:
-    """Decodifica um log JSON-RPC `WormGraphReceiptAnchor.ReceiptAnchored` (6 campos)."""
-    topics = log.get("topics")
-    if not isinstance(topics, Sequence) or isinstance(topics, (str, bytes)) or len(topics) != 4:
-        raise ValueError("log ReceiptAnchored requer exatamente 4 topics")
-
-    topic0 = _normalize_hex32(str(topics[0]))
-    if topic0 != RECEIPT_ANCHORED_TOPIC0:
-        raise ValueError(f"topic0 inválido: obtido {topic0}, esperado {RECEIPT_ANCHORED_TOPIC0}")
-
-    receipt_hash = _normalize_hex32(str(topics[1]))
-    parent_hash = _normalize_hex32(str(topics[2]))
-    model_id = _normalize_hex32(str(topics[3]))
-
-    data_hex = str(log.get("data", "")).removeprefix("0x")
-    if len(data_hex) != 192:
-        raise ValueError(f"campo data inválido: esperados 192 hex chars, obtido {len(data_hex)}")
-
-    raw = bytes.fromhex(data_hex)
-    return VerifiedAnchoredReceipt(
-        receipt_hash=receipt_hash,
-        parent_hash=parent_hash,
-        model_id=model_id,
-        chat_seed="0x" + raw[0:32].hex(),
-        sequence=int.from_bytes(raw[32:64], "big"),
-        mmr_root="0x" + raw[64:96].hex(),
-        block_number=_parse_int_hex(log.get("blockNumber")),
-        tx_hash=str(log["transactionHash"]).lower() if log.get("transactionHash") else None,
-    )
-
-
-def verify_receipt_chain(receipts: Sequence[VerifiedAnchoredReceipt]) -> tuple[bool, list[str]]:
-    """Valida sequência monotônica, `parentHash` encadeado e `mmrRoot`."""
-    errors: list[str] = []
-    if not receipts:
-        return False, ["nenhum recibo ReceiptAnchored encontrado"]
-
-    leaves: list[str] = []
-    expected_parent = ZERO_BYTES32_HEX
-    for idx, receipt in enumerate(receipts):
-        expected_seq = idx + 1
-        if receipt.sequence != expected_seq:
-            errors.append(
-                f"sequência inválida na posição {idx}: esperado {expected_seq}, obtido {receipt.sequence}"
-            )
-        if receipt.parent_hash != expected_parent:
-            errors.append(
-                f"parentHash inválido na sequência {receipt.sequence}: "
-                f"esperado {expected_parent}, obtido {receipt.parent_hash}"
-            )
-        leaves.append(receipt.receipt_hash)
-        expected_mmr = compute_mmr_root(leaves)
-        if receipt.mmr_root != expected_mmr:
-            errors.append(
-                f"mmrRoot inválido na sequência {receipt.sequence}: "
-                f"esperado {expected_mmr}, obtido {receipt.mmr_root}"
-            )
-        expected_parent = receipt.receipt_hash
-
-    return len(errors) == 0, errors
-
-
 def fetch_and_verify_receipts(
     *,
     rpc_url: str | None = None,
@@ -953,7 +468,8 @@ def fetch_and_verify_receipts(
     to_block: int | str = "latest",
     transport: Callable[[str, list[Any]], Any] | None = None,
 ) -> tuple[bool, list[VerifiedAnchoredReceipt], list[str]]:
-    """Busca logs `WormGraphReceiptAnchor.ReceiptAnchored` via JSON-RPC e valida toda a cadeia."""
+    """Busca logs `WormGraphReceiptAnchor` via `agievm_verifier` e valida toda a cadeia."""
+    rpc_client = _build_rpc_client(rpc_url=rpc_url, transport=transport)
     filter_params: dict[str, Any] = {
         "fromBlock": hex(from_block) if isinstance(from_block, int) else from_block,
         "toBlock": hex(to_block) if isinstance(to_block, int) else to_block,
@@ -962,18 +478,23 @@ def fetch_and_verify_receipts(
     if anchor_address:
         filter_params["address"] = anchor_address
 
-    raw_logs = (
-        _rpc_call(
-            method="eth_getLogs",
-            params=[filter_params],
-            rpc_url=rpc_url,
-            transport=transport,
+    raw_logs = rpc_client.eth_get_logs(filter_params)
+    events = [decode_wormgraph_receipt_log(item) for item in raw_logs]
+    events.sort(key=lambda item: (item.sequence, item.block_number or 0))
+    ok, errors = verify_wormgraph_receipt_chain(events)
+    receipts = [
+        VerifiedAnchoredReceipt(
+            receipt_hash=bytes_to_hex(ev.receipt_hash),
+            parent_hash=bytes_to_hex(ev.parent_hash),
+            model_id=bytes_to_hex(ev.model_id),
+            chat_seed=bytes_to_hex(ev.chat_seed),
+            sequence=ev.sequence,
+            mmr_root=bytes_to_hex(ev.mmr_root),
+            block_number=ev.block_number,
+            tx_hash=ev.tx_hash,
         )
-        or []
-    )
-    receipts = [decode_receipt_log(item) for item in raw_logs]
-    receipts.sort(key=lambda item: (item.sequence, item.block_number or 0))
-    ok, errors = verify_receipt_chain(receipts)
+        for ev in events
+    ]
     return ok, receipts, errors
 
 
@@ -987,30 +508,30 @@ def verify_receipt_replay(
     transport: Callable[[str, list[Any]], Any] | None = None,
 ) -> ReplayVerificationResult:
     """Confirma o recibo ancorado chamando `IChatModel.replay(prompt, receipt.chat_seed)`."""
-    calldata = encode_replay_calldata(prompt, receipt.chat_seed)
-    raw_ret = _rpc_call(
-        method="eth_call",
-        params=[{"to": model_address, "data": calldata}, "latest"],
-        rpc_url=rpc_url,
-        transport=transport,
+    rpc_client = _build_rpc_client(rpc_url=rpc_url, transport=transport)
+    raw_ret = rpc_client.eth_call(
+        model_address,
+        encode_replay(prompt, receipt.chat_seed),
+        block="latest",
     )
-    read_bytes, reply_bytes, returned_seed = decode_answer_abi(str(raw_ret))
-    reply_hash = keccak256_hex(reply_bytes)
+    answer = decode_answer(raw_ret)
+    returned_seed = bytes_to_hex(answer.seed)
+    reply_hash = keccak256_hex(answer.reply)
 
     if returned_seed.lower() != receipt.chat_seed.lower():
         return ReplayVerificationResult(
             ok=False,
-            read=read_bytes,
-            reply=reply_bytes,
+            read=answer.read,
+            reply=answer.reply,
             seed=returned_seed,
             reply_hash=reply_hash,
             error=f"seed divergente em replay(): esperado {receipt.chat_seed}, obtido {returned_seed}",
         )
-    if read_bytes != prompt:
+    if answer.read != prompt:
         return ReplayVerificationResult(
             ok=False,
-            read=read_bytes,
-            reply=reply_bytes,
+            read=answer.read,
+            reply=answer.reply,
             seed=returned_seed,
             reply_hash=reply_hash,
             error="prompt retornado em Answer.read diverge do prompt original",
@@ -1020,8 +541,8 @@ def verify_receipt_replay(
         if reply_hash.lower() != norm_expected.lower():
             return ReplayVerificationResult(
                 ok=False,
-                read=read_bytes,
-                reply=reply_bytes,
+                read=answer.read,
+                reply=answer.reply,
                 seed=returned_seed,
                 reply_hash=reply_hash,
                 error=f"replyHash divergente: esperado {norm_expected}, obtido {reply_hash}",
@@ -1029,82 +550,64 @@ def verify_receipt_replay(
 
     return ReplayVerificationResult(
         ok=True,
-        read=read_bytes,
-        reply=reply_bytes,
+        read=answer.read,
+        reply=answer.reply,
         seed=returned_seed,
         reply_hash=reply_hash,
     )
 
 
-# ---------------------------------------------------------------------------
-# Modo `stage3`: ActionGate 10-field skill-bound e 11-field ActionReceiptAnchored
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
-class ActionReceiptAnchoredLog:
-    """Evento `ActionGate.ActionReceiptAnchored` (11 campos tipados)."""
+class ActionReceiptV2AnchoredLog:
+    """Visão serializada em hex do evento canônico `ActionReceiptV2Anchored` (18 parâmetros)."""
 
     receipt_hash: str
     proposal_hash: str
     model_id: str
-    action_type: int
-    dapp_name: str
-    skill_hash: str
+    nonce: int
     chat_seed: str
     reply_hash: str
     gate_version: str
     policy_id: str
     signature_scheme: str
-    gate_address: str | None = None
+    capability_flags: int
+    action_type: int
+    dapp_name: str
+    skill_id: str
+    skill_hash: str
+    proof_scheme_id: str
+    proof_digest: str
+    constitutional_root: str
+    quorum_digest: str
+    gate_address: str
 
 
-def decode_action_receipt_log(log: Mapping[str, Any]) -> ActionReceiptAnchoredLog:
-    """Decodifica um log `ActionGate.ActionReceiptAnchored` (11 campos com string dinâmica)."""
-    topics = log.get("topics")
-    if not isinstance(topics, Sequence) or isinstance(topics, (str, bytes)) or len(topics) != 4:
-        raise VerificationError("log ActionReceiptAnchored requer exatamente 4 topics")
-    topic0 = _normalize_hex32(str(topics[0]))
-    if topic0 != ACTION_RECEIPT_ANCHORED_TOPIC0:
-        raise VerificationError(
-            f"topic0 inválido: obtido {topic0}, esperado {ACTION_RECEIPT_ANCHORED_TOPIC0}"
-        )
-    raw = _parse_hex_bytes(str(log.get("data", "0x")))
-    if len(raw) < 256:
-        raise VerificationError(
-            f"campo data de ActionReceiptAnchored truncado ({len(raw)} bytes, mínimo 256)"
-        )
-    action_type = int.from_bytes(raw[0:32], "big")
-    dapp_offset = int.from_bytes(raw[32:64], "big")
-    skill_hash = "0x" + raw[64:96].hex()
-    chat_seed = "0x" + raw[96:128].hex()
-    reply_hash = "0x" + raw[128:160].hex()
-    gate_version = "0x" + raw[160:192].hex()
-    policy_id = "0x" + raw[192:224].hex()
-    signature_scheme = "0x" + raw[224:256].hex()
-
-    if dapp_offset + 32 > len(raw):
-        raise VerificationError("offset de dappName fora dos limites em ActionReceiptAnchored")
-    dapp_len = int.from_bytes(raw[dapp_offset : dapp_offset + 32], "big")
-    dapp_end = dapp_offset + 32 + dapp_len
-    if dapp_end > len(raw):
-        raise VerificationError("string dappName truncada em ActionReceiptAnchored")
-    dapp_name = raw[dapp_offset + 32 : dapp_end].decode("utf-8")
-
-    gate_addr = str(log["address"]).lower() if log.get("address") else None
-    return ActionReceiptAnchoredLog(
-        receipt_hash=_normalize_hex32(str(topics[1])),
-        proposal_hash=_normalize_hex32(str(topics[2])),
-        model_id=_normalize_hex32(str(topics[3])),
-        action_type=action_type,
-        dapp_name=dapp_name,
-        skill_hash=skill_hash,
-        chat_seed=chat_seed,
-        reply_hash=reply_hash,
-        gate_version=gate_version,
-        policy_id=policy_id,
-        signature_scheme=signature_scheme,
-        gate_address=gate_addr,
+def decode_action_receipt_v2_log(log: Mapping[str, Any]) -> ActionReceiptV2AnchoredLog:
+    """Delega a decodificação de `ActionReceiptV2Anchored` para `agievm_verifier.abi`."""
+    try:
+        ev = decode_action_receipt_v2_anchored_log(dict(log))
+    except (AbiError, ValueError, TypeError, KeyError) as exc:
+        raise VerificationError(str(exc)) from exc
+    return ActionReceiptV2AnchoredLog(
+        receipt_hash=bytes_to_hex(ev.receipt_hash),
+        proposal_hash=bytes_to_hex(ev.proposal_hash),
+        model_id=bytes_to_hex(ev.model_id),
+        nonce=ev.nonce,
+        chat_seed=bytes_to_hex(ev.chat_seed),
+        reply_hash=bytes_to_hex(ev.reply_hash),
+        gate_version=bytes_to_hex(ev.gate_version),
+        policy_id=bytes_to_hex(ev.policy_id),
+        signature_scheme=bytes_to_hex(ev.signature_scheme),
+        capability_flags=ev.capability_flags,
+        action_type=ev.action_type,
+        dapp_name=ev.dapp_name,
+        skill_id=bytes_to_hex(ev.skill_id),
+        skill_hash=bytes_to_hex(ev.skill_hash),
+        proof_scheme_id=bytes_to_hex(ev.proof_scheme_id),
+        proof_digest=bytes_to_hex(ev.proof_digest),
+        constitutional_root=bytes_to_hex(ev.constitutional_root),
+        quorum_digest=bytes_to_hex(ev.quorum_digest),
+        gate_address=ev.emitter,
     )
 
 
@@ -1112,7 +615,7 @@ def verify_stage3_tx_receipt(
     *,
     tx_hash: str,
     prompt: bytes,
-    nonce: int,
+    nonce: int | None = None,
     rpc_url: str | None = None,
     transport: Callable[[str, list[Any]], Any] | None = None,
     gate_address: str | None = None,
@@ -1120,297 +623,113 @@ def verify_stage3_tx_receipt(
     model_address: str | None = None,
     skill_id: str | None = None,
     skill_hash: str | None = None,
+    expected_constitutional_root: str | None = None,
+    require_seam_s6: bool = False,
+    reason_code: str | None = None,
     block: str | None = None,
+    allow_legacy: bool = False,
 ) -> dict[str, Any]:
-    """Verifica recibo Stage 3 (10-field skill-bound ou 11-field `ActionReceiptAnchored`) + `replay()`."""
-    tx_receipt = _rpc_call(
-        method="eth_getTransactionReceipt",
-        params=[tx_hash],
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    if not isinstance(tx_receipt, dict):
-        raise VerificationError(f"Recibo de transação não encontrado para {tx_hash}")
-    status = tx_receipt.get("status")
-    if status is not None and _parse_int_hex(status) != 1:
-        raise VerificationError(f"Transação falhou on-chain (status={status!r})")
-
-    target_gate = _normalize_address(gate_address) if gate_address else None
-    typed_log: ActionReceiptAnchoredLog | None = None
-    base_log: ActionGateReceiptLog | None = None
-
-    for log in tx_receipt.get("logs", []):
-        if not isinstance(log, dict):
-            continue
-        emitter = str(log.get("address", "")).lower()
-        if target_gate is not None and emitter != target_gate:
-            continue
-        topics = log.get("topics")
-        if not isinstance(topics, list) or len(topics) != 4:
-            continue
-        t0 = _normalize_hex32(str(topics[0]))
-        if t0 == ACTION_RECEIPT_ANCHORED_TOPIC0 and typed_log is None:
-            typed_log = decode_action_receipt_log(log)
-        elif t0 == STAGE0_RECEIPT_ANCHORED_TOPIC0 and base_log is None:
-            base_log = decode_stage0_receipt_log(log)
-
-    call_block = block or str(tx_receipt.get("blockNumber") or "latest")
-
-    if typed_log is not None:
-        recomputed = compute_stage3_typed_receipt_hash(
-            proposal_hash=typed_log.proposal_hash,
-            model_id=typed_log.model_id,
-            nonce=nonce,
-            chat_seed=typed_log.chat_seed,
-            reply_hash=typed_log.reply_hash,
-            gate_version=typed_log.gate_version,
-            policy_id=typed_log.policy_id,
-            signature_scheme=typed_log.signature_scheme,
-            action_type=typed_log.action_type,
-            dapp_name=typed_log.dapp_name,
-            skill_hash=typed_log.skill_hash,
-        )
-        if recomputed != typed_log.receipt_hash:
-            raise VerificationError(
-                f"receiptHash tipado (11 campos) divergente: calculado={recomputed}, "
-                f"ancorado={typed_log.receipt_hash}"
-            )
-        if base_log is not None and base_log.receipt_hash != typed_log.receipt_hash:
-            raise VerificationError(
-                "Divergência entre receiptHash de ActionReceiptAnchored e ReceiptAnchored"
-            )
-        resolved_gate = target_gate or typed_log.gate_address
-        resolved_model = _resolve_model_address(
-            model_id_hex=typed_log.model_id,
-            block=call_block,
-            model_address=model_address,
-            model_registry=model_registry,
-            gate_address=resolved_gate,
-            rpc_url=rpc_url,
-            transport=transport,
-        )
-        reply_bytes, reply_hash = _check_replay_against_rpc(
-            model_address=resolved_model,
+    """Verifica recibo Stage 3 / V2 delegando para `agievm_verifier.client.verify_tx_receipt_auto`."""
+    rpc_client = _build_rpc_client(rpc_url=rpc_url, transport=transport)
+    allow_skill_bound_fallback = allow_legacy or (skill_id is not None and skill_hash is not None)
+    try:
+        auto_res: AutoReceiptVerificationResult = verify_tx_receipt_auto(
+            rpc_client,
+            mode="stage3",
+            tx_hash=tx_hash,
             prompt=prompt,
-            chat_seed_hex=typed_log.chat_seed,
-            expected_reply_hash=typed_log.reply_hash,
-            block=call_block,
-            rpc_url=rpc_url,
-            transport=transport,
+            gate_address=gate_address,
+            model_registry_address=model_registry,
+            model_address=model_address,
+            nonce=nonce,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            expected_constitutional_root=expected_constitutional_root,
+            require_seam_s6=require_seam_s6,
+            reason_code=reason_code,
+            block=block,
+            allow_legacy_stage3=allow_skill_bound_fallback,
         )
-        return {
-            "valid": True,
-            "ok": True,
-            "mode": "stage3",
-            "variant": "typed-11-field",
-            "tx_hash": tx_hash,
-            "block": call_block,
-            "gate_address": resolved_gate,
-            "model_address": resolved_model,
-            "model_id": typed_log.model_id,
-            "chat_seed": typed_log.chat_seed,
-            "reply_hash": reply_hash,
-            "receipt_hash": typed_log.receipt_hash,
-            "action_type": typed_log.action_type,
-            "dapp_name": typed_log.dapp_name,
-            "skill_hash": typed_log.skill_hash,
-            "replay_reply_hex": "0x" + reply_bytes.hex(),
-        }
+    except (ReceiptVerificationError, JsonRpcError, ValueError) as exc:
+        raise VerificationError(str(exc)) from exc
 
-    if base_log is None:
+    assert auto_res.stage3 is not None
+    res = auto_res.stage3
+    if not allow_legacy and isinstance(res.event, _LegacyActionReceiptAnchoredEvent):
         raise VerificationError(
-            "Nenhum evento ActionReceiptAnchored ou ReceiptAnchored encontrado nos logs da tx"
+            "Evento legado ActionReceiptAnchored rejeitado fail-closed; utilize ActionReceiptV2Anchored"
         )
-    if not skill_id or not skill_hash:
-        raise VerificationError(
-            "Modo stage3 skill-bound (10 campos) exige --skill-id e --skill-hash"
-        )
-
-    recomputed = compute_stage3_skill_receipt_hash(
-        proposal_hash=base_log.proposal_hash,
-        model_id=base_log.model_id,
-        nonce=nonce,
-        chat_seed=base_log.chat_seed,
-        reply_hash=base_log.reply_hash,
-        gate_version=base_log.gate_version,
-        policy_id=base_log.policy_id,
-        signature_scheme=base_log.signature_scheme,
-        skill_id=skill_id,
-        skill_hash=skill_hash,
-    )
-    if recomputed != base_log.receipt_hash:
-        raise VerificationError(
-            f"receiptHash skill-bound (10 campos) divergente: calculado={recomputed}, "
-            f"ancorado={base_log.receipt_hash}"
-        )
-    resolved_gate = target_gate or base_log.gate_address
-    resolved_model = _resolve_model_address(
-        model_id_hex=base_log.model_id,
-        block=call_block,
-        model_address=model_address,
-        model_registry=model_registry,
-        gate_address=resolved_gate,
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    reply_bytes, reply_hash = _check_replay_against_rpc(
-        model_address=resolved_model,
-        prompt=prompt,
-        chat_seed_hex=base_log.chat_seed,
-        expected_reply_hash=base_log.reply_hash,
-        block=call_block,
-        rpc_url=rpc_url,
-        transport=transport,
-    )
-    return {
+    payload: dict[str, Any] = {
         "valid": True,
         "ok": True,
         "mode": "stage3",
-        "variant": "skill-bound-10-field",
-        "tx_hash": tx_hash,
-        "block": call_block,
-        "gate_address": resolved_gate,
-        "model_address": resolved_model,
-        "model_id": base_log.model_id,
-        "chat_seed": base_log.chat_seed,
-        "reply_hash": reply_hash,
-        "receipt_hash": base_log.receipt_hash,
-        "skill_id": _normalize_hex32(skill_id),
-        "skill_hash": _normalize_hex32(skill_hash),
-        "replay_reply_hex": "0x" + reply_bytes.hex(),
+        "variant": _STAGE3_VARIANT_LABELS.get(res.variant, res.variant),
+        "tx_hash": res.tx_hash,
+        "block": block or "latest",
+        "gate_address": res.gate_address,
+        "model_address": res.model_address,
+        "model_id": bytes_to_hex(res.event.model_id),
+        "chat_seed": bytes_to_hex(res.event.chat_seed),
+        "reply_hash": bytes_to_hex(res.computed_reply_hash),
+        "receipt_hash": bytes_to_hex(res.event.receipt_hash),
+        "proposal_hash": bytes_to_hex(res.event.proposal_hash),
+        "gate_version": bytes_to_hex(res.event.gate_version),
+        "policy_id": bytes_to_hex(res.event.policy_id),
+        "signature_scheme": bytes_to_hex(res.event.signature_scheme),
+        "replay_reply_hex": bytes_to_hex(res.replay_answer.reply),
+        "receipt_hash_rederived": res.computed_receipt_hash is not None,
     }
-
-
-# ---------------------------------------------------------------------------
-# Modo `offline-mmr`: ActionGate 8-field receiptHash + AKG-MMR-v2 BLAKE3
-# ---------------------------------------------------------------------------
-
-
-def verify_action_gate_receipt(receipt: Mapping[str, Any]) -> tuple[bool, str]:
-    """Valida o digest canônico de 8 campos de um recibo emitido pelo `ActionGate.sol`."""
-    try:
-        expected = _normalize_hex32(str(receipt["receipt_hash"]))
-        recomputed = compute_action_gate_receipt_hash(
-            proposal_hash=str(receipt["proposal_hash"]),
-            model_id=str(receipt["model_id"]),
-            nonce=int(receipt["nonce"]),
-            chat_seed=str(receipt["chat_seed"]),
-            reply_hash=str(receipt["reply_hash"]),
-            gate_version=str(receipt["gate_version"]),
-            policy_id=str(receipt["policy_id"]),
-            signature_scheme=str(receipt["signature_scheme"]),
+    if isinstance(res.event, ActionReceiptV2AnchoredEvent):
+        payload.update(
+            {
+                "nonce": res.event.nonce,
+                "capability_flags": res.event.capability_flags,
+                "action_type": res.event.action_type,
+                "dapp_name": res.event.dapp_name,
+                "skill_id": bytes_to_hex(res.event.skill_id),
+                "skill_hash": bytes_to_hex(res.event.skill_hash),
+                "proof_scheme_id": bytes_to_hex(res.event.proof_scheme_id),
+                "proof_digest": bytes_to_hex(res.event.proof_digest),
+                "constitutional_root": bytes_to_hex(res.event.constitutional_root),
+                "quorum_digest": bytes_to_hex(res.event.quorum_digest),
+            }
         )
-    except (KeyError, ValueError, TypeError) as exc:
-        return False, f"invalid_receipt_fields:{exc}"
-    if recomputed != expected:
-        return False, f"receipt_hash_mismatch:expected={expected},got={recomputed}"
-    return True, "ok"
-
-
-def hash_mmr_leaf(leaf_digest: bytes) -> bytes:
-    """Hash de folha AKG-MMR-v2: BLAKE3(0x00 || leaf_digest)."""
-    return blake3_hash(b"\x00" + leaf_digest)
-
-
-def hash_mmr_node(left: bytes, right: bytes) -> bytes:
-    """Hash de nó interno AKG-MMR-v2: BLAKE3(0x01 || left || right)."""
-    return blake3_hash(b"\x01" + left + right)
-
-
-def bag_mmr_peaks(peaks: list[bytes]) -> bytes:
-    """Bagging canônico da direita para a esquerda dos picos AKG-MMR-v2."""
-    if not peaks:
-        raise ValueError("peaks must not be empty")
-    acc = peaks[-1]
-    for peak in reversed(peaks[:-1]):
-        acc = blake3_hash(b"\x02" + peak + acc)
-    return acc
-
-
-def verify_mmr_inclusion_proof(
-    *,
-    leaf_digest_hex: str,
-    siblings: list[dict[str, Any]],
-    peaks_hex: list[str],
-    peak_index: int,
-    expected_root_hex: str,
-) -> tuple[bool, str]:
-    """Verifica prova de inclusão AKG-MMR-v2 contra a raiz `ReceiptAnchored` on-chain."""
-    try:
-        current = hash_mmr_leaf(_parse_bytes32(leaf_digest_hex))
-        for step in siblings:
-            sib = _parse_bytes32(str(step["hash"]))
-            side = str(step.get("side", "right")).lower()
-            if side == "left":
-                current = hash_mmr_node(sib, current)
-            elif side == "right":
-                current = hash_mmr_node(current, sib)
-            else:
-                return False, f"invalid_sibling_side:{side}"
-
-        peaks = [_parse_bytes32(p) for p in peaks_hex]
-        if peak_index < 0 or peak_index >= len(peaks):
-            return False, f"peak_index_out_of_range:{peak_index}"
-        if peaks[peak_index] != current:
-            return False, "computed_peak_mismatch"
-
-        computed_root = bag_mmr_peaks(peaks)
-        expected_root = _parse_bytes32(expected_root_hex)
-        if computed_root != expected_root:
-            return (
-                False,
-                f"mmr_root_mismatch:expected=0x{expected_root.hex()},got=0x{computed_root.hex()}",
-            )
-        return True, "ok"
-    except (KeyError, ValueError, TypeError) as exc:
-        return False, f"invalid_mmr_proof:{exc}"
-
-
-def verify_anchored_receipt_bundle(bundle: Mapping[str, Any]) -> tuple[bool, list[str]]:
-    """Verifica recibo individual (8 campos) + prova de inclusão AKG-MMR-v2 contra a raiz on-chain."""
-    errors: list[str] = []
-    ok_receipt, msg_receipt = verify_action_gate_receipt(bundle["receipt"])
-    if not ok_receipt:
-        errors.append(msg_receipt)
-
-    proof = bundle["mmr_proof"]
-    onchain_root = str(bundle["onchain_root"])
-    ok_mmr, msg_mmr = verify_mmr_inclusion_proof(
-        leaf_digest_hex=str(proof["leaf_digest"]),
-        siblings=list(proof.get("siblings", [])),
-        peaks_hex=list(proof["peaks"]),
-        peak_index=int(proof.get("peak_index", 0)),
-        expected_root_hex=onchain_root,
-    )
-    if not ok_mmr:
-        errors.append(msg_mmr)
-
-    return len(errors) == 0, errors
-
-
-# ---------------------------------------------------------------------------
-# CLI unificada (`--mode stage0|stage1|stage3|offline-mmr`)
-# ---------------------------------------------------------------------------
+    elif isinstance(res.event, _LegacyActionReceiptAnchoredEvent):
+        payload.update(
+            {
+                "action_type": res.event.action_type,
+                "dapp_name": res.event.dapp_name,
+                "skill_hash": bytes_to_hex(res.event.skill_hash),
+            }
+        )
+    elif skill_id is not None and skill_hash is not None:
+        payload.update(
+            {
+                "skill_id": _normalize_hex32(skill_id),
+                "skill_hash": _normalize_hex32(skill_hash),
+            }
+        )
+    return payload
 
 
 def _load_prompt_from_args(args: argparse.Namespace, receipt_data: Mapping[str, Any]) -> bytes:
     if args.prompt_hex is not None:
-        return _parse_hex_bytes(args.prompt_hex)
+        return hex_to_bytes(args.prompt_hex)
     if args.prompt is not None:
         return args.prompt.encode("utf-8")
     if receipt_data.get("prompt_hex") is not None:
-        return _parse_hex_bytes(str(receipt_data["prompt_hex"]))
+        return hex_to_bytes(str(receipt_data["prompt_hex"]))
     if receipt_data.get("prompt") is not None:
         raw = str(receipt_data["prompt"])
-        return _parse_hex_bytes(raw) if raw.startswith(("0x", "0X")) else raw.encode("utf-8")
+        return hex_to_bytes(raw) if raw.startswith(("0x", "0X")) else raw.encode("utf-8")
     raise VerificationError("Prompt obrigatório via --prompt, --prompt-hex ou arquivo --receipt")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Verificador externo unificado AGIEVM (Seam S3, somente biblioteca padrão Python). "
-            "Suporta modos stage0, stage1, stage3 e offline-mmr."
+            "Verificador externo unificado AGIEVM (Seam S3, delegado a tools/agievm_verifier). "
+            "Suporta modos stage0, stage1, stage3 (ActionReceiptV2Anchored) e offline-mmr."
         )
     )
     parser.add_argument(
@@ -1447,8 +766,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--expected-reply-hash", default=None, help="Hash keccak256 esperado de Answer.reply."
     )
     parser.add_argument("--nonce", type=int, default=None, help="Nonce para rederivar receiptHash.")
-    parser.add_argument("--skill-id", default=None, help="bytes32 skillId (stage3 10 campos).")
-    parser.add_argument("--skill-hash", default=None, help="bytes32 skillHash (stage3 10 campos).")
+    parser.add_argument("--skill-id", default=None, help="bytes32 skillId (stage3).")
+    parser.add_argument("--skill-hash", default=None, help="bytes32 skillHash (stage3).")
+    parser.add_argument(
+        "--expected-constitutional-root",
+        default=None,
+        help="Raiz constitucional bytes32 esperada no Seam S6 (stage3 V2).",
+    )
+    parser.add_argument(
+        "--require-seam-s6",
+        action="store_true",
+        help="Exige âncoras constitutionalRoot e quorumDigest não-nulas (fail-closed).",
+    )
+    parser.add_argument(
+        "--no-legacy",
+        action="store_true",
+        help="Rejeita eventos Stage 3 legados, aceitando apenas ActionReceiptV2Anchored.",
+    )
     parser.add_argument(
         "--sequence", type=int, default=None, help="Sequência específica para replay() (stage1)."
     )
@@ -1565,17 +899,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     json_output=args.json_output,
                 )
             nonce_val = args.nonce if args.nonce is not None else receipt_data.get("nonce")
-            if nonce_val is None:
-                return _emit_error(
-                    "Informe --nonce ou forneça 'nonce' em --receipt para --mode stage3",
-                    json_output=args.json_output,
-                )
             prompt_bytes = _load_prompt_from_args(args, receipt_data)
             summary = verify_stage3_tx_receipt(
                 rpc_url=args.rpc_url,
                 tx_hash=str(tx_hash),
                 prompt=prompt_bytes,
-                nonce=int(nonce_val),
+                nonce=int(nonce_val) if nonce_val is not None else None,
                 gate_address=args.gate_address or receipt_data.get("gate_address"),
                 model_registry=args.model_registry
                 or receipt_data.get("model_registry")
@@ -1583,7 +912,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model_address=args.model_address or receipt_data.get("model_address"),
                 skill_id=args.skill_id or receipt_data.get("skill_id"),
                 skill_hash=args.skill_hash or receipt_data.get("skill_hash"),
+                expected_constitutional_root=(
+                    args.expected_constitutional_root
+                    or receipt_data.get("expected_constitutional_root")
+                    or receipt_data.get("constitutional_root")
+                ),
+                require_seam_s6=bool(
+                    args.require_seam_s6 or receipt_data.get("require_seam_s6", False)
+                ),
+                reason_code=receipt_data.get("reason_code"),
                 block=args.block or receipt_data.get("block"),
+                allow_legacy=False,
             )
             if args.json_output:
                 print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
@@ -1618,7 +957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if target is None:
                 return _emit_error(f"sequência {args.sequence} não encontrada", json_output=True)
             prompt_bytes = (
-                _parse_hex_bytes(args.prompt_hex)
+                hex_to_bytes(args.prompt_hex)
                 if args.prompt_hex
                 else str(args.prompt).encode("utf-8")
             )
@@ -1668,6 +1007,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     ) as exc:
         return _emit_error(str(exc), json_output=args.json_output)
 
+
+__all__ = [
+    "ACTION_RECEIPT_V2_ANCHORED_SIGNATURE",
+    "ACTION_RECEIPT_V2_ANCHORED_TOPIC0",
+    "MODEL_REGISTRY_SELECTOR",
+    "RECEIPT_ANCHORED_EVENT_SIGNATURE",
+    "RECEIPT_ANCHORED_TOPIC0",
+    "REPLAY_SELECTOR",
+    "RESOLVE_SELECTOR",
+    "STAGE0_RECEIPT_ANCHORED_SIGNATURE",
+    "STAGE0_RECEIPT_ANCHORED_TOPIC0",
+    "ZERO_ADDRESS",
+    "ZERO_BYTES32_HEX",
+    "ActionReceiptV2AnchoredLog",
+    "ReplayVerificationResult",
+    "VerificationError",
+    "VerifiedAnchoredReceipt",
+    "bag_mmr_peaks",
+    "blake3_hash",
+    "build_arg_parser",
+    "compute_action_gate_receipt_hash",
+    "compute_mmr_root",
+    "compute_stage3_skill_receipt_hash",
+    "compute_stage3_typed_receipt_hash",
+    "compute_stage3_v2_receipt_hash",
+    "decode_action_receipt_v2_log",
+    "fetch_and_verify_receipts",
+    "hash_mmr_leaf",
+    "hash_mmr_node",
+    "keccak256",
+    "keccak256_hex",
+    "main",
+    "verify_action_gate_receipt",
+    "verify_anchored_receipt_bundle",
+    "verify_mmr_inclusion_proof",
+    "verify_receipt_replay",
+    "verify_stage0_json_receipt",
+    "verify_stage0_tx_receipt",
+    "verify_stage3_tx_receipt",
+]
 
 if __name__ == "__main__":
     raise SystemExit(main())

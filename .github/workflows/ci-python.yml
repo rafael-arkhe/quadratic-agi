@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      ARKHE_CHAIN_PINNED_REV: "9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b"
+      ARKHE_CHAIN_PINNED_REV: "b3e91cf5e5d3b0a055f4235c9f2e26f21af0c120"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,6 +120,9 @@ jobs:
           MATRIX_PACKAGE: ${{ matrix.package }}
         run: |
           python -m pip install --no-cache-dir pytest
+          if [ "${MATRIX_PACKAGE}" = "packages/agi-n1-stages" ]; then
+            python -m pip install --no-cache-dir -e packages/agi-core
+          fi
           python -m pip install --no-cache-dir -e "${MATRIX_PACKAGE}"
       - name: Run pytest
         env:
@@ -192,7 +195,7 @@ jobs:
     permissions:
       contents: read
     env:
-      ARKHE_CHAIN_CONTRACTS_REV: "9c5f2dd6ec2859e5b8f654b35be9ea70036cda6b"
+      ARKHE_CHAIN_CONTRACTS_REV: "b3e91cf5e5d3b0a055f4235c9f2e26f21af0c120"
       FOUNDRY_VERSION: "v1.10.1"
       FOUNDRY_SHA256: "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"
       ARKHE_CHAIN_DIR: "${{ github.workspace }}/.arkhe-chain-contracts"
